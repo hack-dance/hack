@@ -208,18 +208,30 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                 // stopped container was stopped with the run: `stopped`,
                 // its exit code (the stop's) not a failure of its own.
                 let reason = ps.failure_reason(&i.service);
-                let stopped_with_run = ps.failure.is_some() && !running && reason.is_none();
+                let failed_here = reason.is_some();
+                let stopped_with_run = ps.failure.is_some() && !running && !failed_here;
                 let status = match (reason, &i.health) {
                     (Some(reason), _) => reason,
                     (None, _) if stopped_with_run => "stopped".into(),
                     (None, Some(h)) => format!("{} ({h})", i.state),
                     (None, None) => i.state.clone(),
                 };
-                let exit_code = i.exit_code.filter(|_| !stopped_with_run);
+                // The failed service shows the record's own exit code (with
+                // `exited` only), never the stop's: a `not ready` service the
+                // run's cleanup stopped would otherwise read `exited 137`.
+                let exit_code = if failed_here {
+                    ps.failure.as_ref().and_then(|f| {
+                        f.exit_code
+                            .filter(|_| f.reason.as_deref() == Some("exited"))
+                    })
+                } else {
+                    i.exit_code.filter(|_| !stopped_with_run)
+                };
                 ServiceView {
                     created: true,
                     compose_container: false,
-                    intentionally_stopped: false,
+                    // Stopped with the run, not by a failure of its own.
+                    intentionally_stopped: stopped_with_run,
                     name: i.service.clone(),
                     running,
                     status,
@@ -704,9 +716,12 @@ mod tests {
         let svcs = services(&row);
         let api = svcs.iter().find(|s| s.name == "api").unwrap();
         assert_eq!(api.status, "not ready");
-        assert_eq!(api.exit_code, Some(137));
+        // The 137 is the run's stop, not the failure: not shown.
+        assert_eq!(api.exit_code, None);
+        assert!(api.is_down());
         let web = svcs.iter().find(|s| s.name == "web").unwrap();
         assert_eq!((web.status.as_str(), web.exit_code), ("stopped", None));
+        assert!(web.intentionally_stopped && !web.is_down());
         assert_eq!(
             derive(&row, &LocalContext::default()).label(),
             "Failed to start: api"

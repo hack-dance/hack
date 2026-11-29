@@ -28,10 +28,10 @@ import {
 import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
 
 /**
- * Most tests here start the real CLI several times (about 0.5 s each), and
- * some wait out a timed-out create's lookups and settle window (about 3.6 s).
- * Bun's 5 s default is shorter than the longest of them (CI shard 8/8 at
- * c835b1e0d), so the file gets a wider budget.
+ * Most tests here start the real CLI several times (about 0.5 s each); some
+ * start it four or more times (up to about 3.5 s on CI). Bun's 5 s default
+ * is shorter than the longest of them (CI shard 8/8 at c835b1e0d), so the
+ * file gets a wider budget.
  */
 setDefaultTimeout(30_000);
 /** Twenty CLI runs: two engine lines, five failure points, text and JSON. */

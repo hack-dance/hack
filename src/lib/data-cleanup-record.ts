@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { HackCliError } from "./cli-result.ts";
 import { HELPER_NONCE_PATTERN } from "./data-backup-cleanup-instruction.ts";
 import type { DataBackupDocker } from "./data-backup-docker.ts";
@@ -127,7 +127,13 @@ export async function writeDataCleanupRecord(opts: {
   readonly record: DataCleanupRecord;
 }): Promise<void> {
   const dir = join(opts.hackHome, DATA_CLEANUP_RECORDS_DIR);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const firstCreated = await mkdir(dir, { recursive: true, mode: 0o700 });
+  // A directory created here is durable only once its entry in its parent
+  // is: otherwise a power loss after the first container create could lose
+  // the whole records directory, and with it the way to clean up.
+  for (const parent of parentsOfCreatedDirectories({ dir, firstCreated })) {
+    await syncDirectory(parent);
+  }
   const path = dataCleanupRecordPath({
     hackHome: opts.hackHome,
     nonce: opts.record.nonce,
@@ -143,11 +149,40 @@ export async function writeDataCleanupRecord(opts: {
     await handle.close();
   }
   await rename(temp, path);
-  const dirHandle = await open(dir, "r");
+  await syncDirectory(dir);
+}
+
+/**
+ * The directories whose entries changed when `mkdir -p dir` created
+ * `firstCreated` (the shallowest new directory, as `mkdir` returns it) and
+ * everything below it: the parent of each new directory, deepest first.
+ * Nothing when nothing was created.
+ */
+export function parentsOfCreatedDirectories(opts: {
+  readonly dir: string;
+  readonly firstCreated: string | undefined;
+}): readonly string[] {
+  if (opts.firstCreated === undefined) {
+    return [];
+  }
+  const parents: string[] = [];
+  let current = opts.dir;
+  while (true) {
+    const parent = dirname(current);
+    parents.push(parent);
+    if (current === opts.firstCreated || parent === current) {
+      return parents;
+    }
+    current = parent;
+  }
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  const handle = await open(path, "r");
   try {
-    await dirHandle.sync();
+    await handle.sync();
   } finally {
-    await dirHandle.close();
+    await handle.close();
   }
 }
 

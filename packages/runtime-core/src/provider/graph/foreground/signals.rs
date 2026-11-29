@@ -20,10 +20,15 @@ extern "C" fn notified(_: libc::c_int) {
 }
 /// The caller retains Events for the entire callback lifetime.
 pub(in crate::provider::graph) fn startup_pending() -> bool {
+    PENDING.load(Ordering::Acquire) || frontend_lost()
+}
+/// Whether the watched frontend has exited (HACK-2775): this owner was
+/// reparented away from the frontend it recorded. Unset (no watch) is never lost.
+pub(in crate::provider::graph) fn frontend_lost() -> bool {
     let frontend = FRONTEND.load(Ordering::Acquire);
     // SAFETY: getppid is a read-only kernel observation. A dead parent is
     // reparented, so its PID cannot be confused with a reused incarnation.
-    PENDING.load(Ordering::Acquire) || (frontend > 1 && unsafe { libc::getppid() } != frontend)
+    frontend > 1 && unsafe { libc::getppid() } != frontend
 }
 pub(in crate::provider::graph) struct Events {
     queue: OwnedFd,
@@ -41,6 +46,37 @@ impl Events {
         let frontend = crate::provider::identity::observe(pid)?;
         FRONTEND.store(pid, Ordering::Release);
         if !self.watch_exit(&frontend, FRONTEND_EXIT)? {
+            PENDING.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    /// Watch the frontend a native owner recorded when it started (HACK-2775).
+    /// The owner registers this only after its Ready line, so `frontend` is the
+    /// parent it had at startup: a frontend already gone by then is reported as
+    /// lost (the owner was reparented, so its parent no longer matches), never
+    /// as a new frontend to watch.
+    #[cfg(feature = "native-config-plan")]
+    pub(in crate::provider::graph) fn watch_started_frontend(
+        &self,
+        frontend: i32,
+    ) -> Result<(), CandidateError> {
+        if frontend <= 1 {
+            return Err(refused());
+        }
+        FRONTEND.store(frontend, Ordering::Release);
+        // SAFETY: read-only observation of this process's current supervisor.
+        if unsafe { libc::getppid() } != frontend {
+            PENDING.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let watched = match crate::provider::identity::observe(frontend) {
+            Ok(identity) => self.watch_exit(&identity, FRONTEND_EXIT)?,
+            Err(_) => false,
+        };
+        // An exit between the parent check and the registration leaves a dead
+        // PID that the one-shot watch can no longer report: the parent check
+        // in `startup_pending` still sees it, but wake the loop now.
+        if !watched {
             PENDING.store(true, Ordering::Release);
         }
         Ok(())

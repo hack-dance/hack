@@ -2054,6 +2054,36 @@ selection's own dispatch, owner internals, the runtime's proofs and the real VM
 are outside the model; see `native-publisher-stop` and
 `native-frontend-recovery`.
 
+## Down after a lost authored foreground
+
+`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775) starts
+with a native authored project's foreground `hack up` Ready and its graph owner
+running in its own process group. The frontend may be killed (`Kill`, SIGKILL to
+its group) or its terminal closed (`Hangup`, SIGHUP). With `Hup`, SIGHUP asks for
+the same retaining stop as Ctrl-C: the owner stops, finishes its publication for
+the present frontend, and the frontend retires its own records (`Retire`) and
+exits 129. Without a frontend, the owner, which watches its frontend once Ready
+(`Watch`), stops the run itself (`BeginStop`, `FinishStop`) and exits keeping its
+publication (`Exit`, `Keep`). It may also be killed while running (`Die`). The
+user's `hack down` (`Down`) finds the frontend's stop endpoint gone and runs the
+dead-owner recovery, which first waits while the owner still runs (`WaitOwner`,
+`Wait`, at most `MaxPolls` polls, then the "still stopping" refusal that
+`Rerun` follows), then recovers (`Recover`): a ready receipt through
+`recover-live-owner`, a removed one only with `AdmitRemoved`, and never without
+the owner's publication. The positive configuration explores 40 states and checks
+`TypeOK`, `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery` and `Recovers`
+(`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
+frontend's retirement, the down's steps and the rerun; `Kill`, `Hangup` and
+`Die` are never forced. `negative` (every constant `FALSE`, the code before),
+`finished-publication` (`Keep = FALSE`), `no-wait` (`Wait = FALSE`) and
+`ready-only` (`AdmitRemoved = FALSE`) must each violate `NoDeadEnd` with an
+unnamed refusal. With `Watch = FALSE` alone (an owner started by an earlier
+release) the refusal stays named but `Recovers` fails: the owner never exits, so
+the rerun never succeeds; the runner checks invariant controls only, so this
+case is a documented manual check. An owner killed during its own stop, a
+frontend killed during the stop it requested, hook projects and the runtime's
+proofs are outside the model.
+
 ## Foreground port publisher shutdown
 
 `native-publisher-stop/PublisherStop.tla` bounds one graph and publisher, one

@@ -53,6 +53,7 @@ import type { NativeAuthoredProcessIncarnation } from "./native-authored-process
 import {
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
+  NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredStopUnavailableError,
 } from "./native-authored-stop-errors.ts";
 import {
@@ -445,9 +446,12 @@ async function storage<T>(
     // Recovery must still acquire its leases and prove the selected state itself.
     // The owner-exited hint routes `hack down` to the dead-owner recovery in the
     // same command (HACK-2715); the live stop raises it inside this storage.
+    // The still-stopping hint names the wait for a lost frontend's owner
+    // (HACK-2775); the recovery raises it before any lock.
     if (
       error instanceof NativeAuthoredStopUnavailableError ||
       error instanceof NativeAuthoredStopOwnerExitedError ||
+      error instanceof NativeAuthoredStopOwnerStillStoppingError ||
       error instanceof NativeAuthoredReservedStartError ||
       isNativeEnvironmentNameError(error)
     ) {

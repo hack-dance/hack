@@ -382,6 +382,90 @@ export async function waitForNativeAuthoredStopOwnerExit(
   return false;
 }
 
+/**
+ * How long a recovery waits for a graph owner that is stopping its run on its
+ * own because its frontend was lost (HACK-2775). An answered `hack down` waits
+ * for the same cleanup; this bound stays inside the recovery's own budget.
+ */
+export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
+
+function processPresent(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // EPERM is a live process of another user: never treated as gone.
+    return !hasCode(error, "ESRCH");
+  }
+}
+
+/**
+ * What a recovery found about the original graph owner of a ready run
+ * (HACK-2775). `frontend-present`: the frontend that recorded it still runs,
+ * so nothing is awaited and the recovery's own checks decide. `exited`: the
+ * frontend is gone and so is the owner's process group. `running`: the
+ * frontend is gone and the owner was still running when the wait ended.
+ */
+export type NativeAuthoredLostFrontendOwner =
+  | "frontend-present"
+  | "exited"
+  | "running";
+
+/**
+ * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
+ * HACK-2775 such an owner stops the run with data retained by itself and then
+ * exits; the dead-owner recovery can act only after that. Observation only,
+ * by PID and process group as the stop-owner wait above: the recovery proves
+ * the exact incarnation absent again before any effect.
+ */
+export async function waitForNativeAuthoredLostFrontendOwner(opts: {
+  readonly original: NativeAuthoredProcessIncarnation;
+  readonly remaining: () => number;
+  readonly signal?: AbortSignal;
+  readonly waitMs?: number;
+  /** Called once, when the wait starts. */
+  readonly onWaiting?: () => void;
+}): Promise<NativeAuthoredLostFrontendOwner> {
+  const { pid, group, parent } = opts.original;
+  if (
+    !(
+      Number.isSafeInteger(pid) &&
+      Number.isSafeInteger(group) &&
+      Number.isSafeInteger(parent)
+    ) ||
+    pid <= 1 ||
+    parent <= 1 ||
+    pid === process.pid
+  ) {
+    return "frontend-present";
+  }
+  if (processPresent(parent)) {
+    return "frontend-present";
+  }
+  const running = () =>
+    processPresent(pid) || (group > 1 && processPresent(-group));
+  if (!running()) {
+    return "exited";
+  }
+  opts.onWaiting?.();
+  const deadline =
+    performance.now() +
+    (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
+  while (!opts.signal?.aborted && performance.now() < deadline) {
+    try {
+      opts.remaining();
+    } catch {
+      // The command's own budget ended first: the owner is still running.
+      return "running";
+    }
+    await Bun.sleep(250);
+    if (!running()) {
+      return "exited";
+    }
+  }
+  return "running";
+}
+
 /** Returns false only for a missing new-format record, allowing the unchanged
  * hook-owner client. Incomplete/malformed/foreign no-host records never fall back. */
 export async function requestNativeAuthoredLiveStop(input: {

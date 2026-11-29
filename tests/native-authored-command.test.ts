@@ -852,6 +852,7 @@ macTest(
 macTest.each([
   { signal: "SIGINT", code: 130 },
   { signal: "SIGTERM", code: 143 },
+  { signal: "SIGHUP", code: 129 },
 ] as const)(
   "recovery $signal cancellation preserves exit $code and restores command signal listeners",
   async ({ signal, code }) =>
@@ -860,6 +861,7 @@ macTest.each([
       const before = [
         process.listenerCount("SIGINT"),
         process.listenerCount("SIGTERM"),
+        process.listenerCount("SIGHUP"),
       ];
       const entered = Promise.withResolvers<void>();
       let aborted = false;
@@ -887,8 +889,116 @@ macTest.each([
       expect([
         process.listenerCount("SIGINT"),
         process.listenerCount("SIGTERM"),
+        process.listenerCount("SIGHUP"),
       ]).toEqual(before);
     })
+);
+
+// HACK-2775: closing the terminal of a foreground `hack up` sends SIGHUP to its
+// group. It killed the frontend and left the graph owner running. Like Compose
+// `hack up`, it now asks for the same retaining stop as Ctrl-C, waits for the
+// owner's confirmed result and exits 129.
+macTest(
+  "HACK-2775: a closed terminal (SIGHUP) stops a foreground up like Ctrl-C and exits 129",
+  async () =>
+    withOwnedProcessListeners("SIGHUP", async () => {
+      const selected = await fixture();
+      const before = process.listenerCount("SIGHUP");
+      const entered = Promise.withResolvers<void>();
+      let reason: unknown;
+      const result = tryNativeAuthoredCommand({
+        ...selected,
+        serve: (startup) =>
+          new Promise((_, reject) => {
+            startup.signal?.addEventListener(
+              "abort",
+              () => {
+                reason = startup.signal?.reason;
+                reject(
+                  new NativeAuthoredProjectStartError({
+                    outcome: "removed",
+                    canceled: true,
+                  })
+                );
+              },
+              { once: true }
+            );
+            entered.resolve();
+          }),
+      }).catch((error: unknown) => error);
+      await entered.promise;
+      expect(process.listenerCount("SIGHUP")).toBe(before + 1);
+      process.emit("SIGHUP");
+      expect(await result).toBe(129);
+      // The first SIGHUP is the graceful stop, never the forced one.
+      expect(reason).toBe(129);
+      expect(process.listenerCount("SIGHUP")).toBe(before);
+    })
+);
+
+macTest(
+  "HACK-2775: an owner still stopping after its frontend was lost is named with the command that then works",
+  async () => {
+    const selected = await fixture();
+    const { NativeAuthoredStopOwnerStillStoppingError } = await import(
+      "../src/backends/native-authored-stop-errors.ts"
+    );
+    const { NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT } = await import(
+      "../src/lib/native-authored-command.ts"
+    );
+    const { logger } = await import("../src/ui/logger.ts");
+    const info = spyOn(logger, "info");
+    try {
+      for (const recover of [false, true]) {
+        const order: string[] = [];
+        const failed = await tryNativeAuthoredCommand({
+          ...selected,
+          options: {
+            ...selected.options,
+            operation: "down",
+            ...(recover ? { recover: true } : {}),
+          },
+          serve: () => {
+            throw new Error("A stop cannot invoke startup.");
+          },
+          unreservedSelected: () => Promise.resolve(false),
+          nothingToRecover: () => Promise.resolve(false),
+          stoppedPoolRun: () => Promise.resolve("none"),
+          startStoppedPool: () => Promise.resolve(false),
+          // The frontend's endpoint no longer answers: it was killed.
+          stop: () => {
+            order.push("stop");
+            return Promise.reject(new NativeAuthoredStopUnavailableError());
+          },
+          recover: (value) => {
+            order.push("recover");
+            value.onOwnerStopping?.();
+            return Promise.reject(
+              new NativeAuthoredStopOwnerStillStoppingError()
+            );
+          },
+        }).catch((error: unknown) => error);
+        expect(order).toEqual(recover ? ["recover"] : ["stop", "recover"]);
+        expect(failed).toBeInstanceOf(HackCliError);
+        expect(failed).toHaveProperty("code", "E_LIFECYCLE_FAILED");
+        const message = String((failed as HackCliError).message);
+        expect(message).toContain("still stopping the project");
+        expect(message).toMatch(
+          recover
+            ? /run hack down --recover again\.$/
+            : /run hack down again\.$/
+        );
+      }
+      expect(
+        info.mock.calls.filter(
+          ([input]) =>
+            input.message === NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT
+        ).length
+      ).toBe(2);
+    } finally {
+      info.mockRestore();
+    }
+  }
 );
 macTest(
   "foreground dispatch captures exact selection and delegates to the lifetime owner",

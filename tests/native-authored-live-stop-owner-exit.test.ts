@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { waitForNativeAuthoredStopOwnerExit } from "../src/backends/native-authored-live-stop.ts";
+import {
+  waitForNativeAuthoredLostFrontendOwner,
+  waitForNativeAuthoredStopOwnerExit,
+} from "../src/backends/native-authored-live-stop.ts";
 
 const budget = () => 60_000;
 
@@ -55,5 +58,88 @@ test("HACK-2715 review round 2: a stop requester sees its owner exit, and only t
     expect(
       await waitForNativeAuthoredStopOwnerExit(pid, budget, undefined, 100)
     ).toBe(false);
+  }
+});
+
+// HACK-2775 (seen on a real VM): once the foreground `hack up` is gone, its
+// graph owner stops the run by itself and exits. A recovery waits, bounded,
+// for that exit; with the frontend still present it does not wait at all.
+function incarnation(pid: number, parent: number) {
+  return {
+    pid,
+    group: pid,
+    parent,
+  } as unknown as Parameters<
+    typeof waitForNativeAuthoredLostFrontendOwner
+  >[0]["original"];
+}
+async function goneFrontend(): Promise<number> {
+  const frontend = Bun.spawn(["true"], { stdout: "ignore" });
+  await frontend.exited;
+  return frontend.pid;
+}
+test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and only then", async () => {
+  const parent = await goneFrontend();
+  const owner = Bun.spawn(["sleep", "30"], {
+    stdout: "ignore",
+    detached: true,
+  });
+  let announced = 0;
+  setTimeout(() => owner.kill("SIGTERM"), 300);
+  expect(
+    await waitForNativeAuthoredLostFrontendOwner({
+      original: incarnation(owner.pid, parent),
+      remaining: budget,
+      onWaiting: () => announced++,
+    })
+  ).toBe("exited");
+  expect(announced).toBe(1);
+  await owner.exited;
+  // An owner already gone is not waited for or announced.
+  expect(
+    await waitForNativeAuthoredLostFrontendOwner({
+      original: incarnation(owner.pid, parent),
+      remaining: budget,
+      onWaiting: () => announced++,
+    })
+  ).toBe("exited");
+  expect(announced).toBe(1);
+});
+test("HACK-2775: an owner still running at the bound is named, and a present frontend is never waited for", async () => {
+  const parent = await goneFrontend();
+  const owner = Bun.spawn(["sleep", "30"], {
+    stdout: "ignore",
+    detached: true,
+  });
+  try {
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: incarnation(owner.pid, parent),
+        remaining: budget,
+        waitMs: 300,
+      })
+    ).toBe("running");
+    // The command's own budget ending first reports the same.
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: incarnation(owner.pid, parent),
+        remaining: () => {
+          throw new Error("expired");
+        },
+      })
+    ).toBe("running");
+    // This process stands for a frontend that is still present.
+    let announced = 0;
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: incarnation(owner.pid, process.pid),
+        remaining: budget,
+        onWaiting: () => announced++,
+      })
+    ).toBe("frontend-present");
+    expect(announced).toBe(0);
+  } finally {
+    owner.kill("SIGKILL");
+    await owner.exited;
   }
 });

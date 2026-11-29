@@ -22,6 +22,7 @@ import {
 import {
   type NativeAuthoredLiveStopRecovery,
   readNativeAuthoredLiveStopRecovery,
+  waitForNativeAuthoredLostFrontendOwner,
 } from "./native-authored-live-stop.ts";
 import {
   assertNativeAuthoredProcessQuiescent,
@@ -42,6 +43,7 @@ import {
   parseNativeAuthoredRecoveryResult,
   parseNativeAuthoredRecoverySelection,
 } from "./native-authored-recovery-protocol.ts";
+import { NativeAuthoredStopOwnerStillStoppingError } from "./native-authored-stop-errors.ts";
 import {
   invokeNativeRuntime,
   type NativeRuntimeSelection,
@@ -761,7 +763,58 @@ type RecoveryOptions = {
   readonly signal?: AbortSignal;
   /** Exact public native-request seam for isolated owner tests. */
   readonly request?: typeof invokeNativeRuntime;
+  /**
+   * Announces the bounded wait for a graph owner that is stopping its run by
+   * itself because its frontend was lost (HACK-2775). Advisory only.
+   */
+  readonly onOwnerStopping?: () => void;
+  /** Test seam for that wait; the CLI always uses the real one. */
+  readonly awaitLostFrontendOwner?: typeof waitForNativeAuthoredLostFrontendOwner;
 };
+
+/**
+ * Before a first recovery of a ready run takes any lock (HACK-2775): when the
+ * frontend that recorded its graph owner is gone, that owner stops the run
+ * with data retained by itself and then exits. Wait, bounded, for that exit,
+ * so the recovery that follows finds a dead owner instead of refusing a live
+ * one. Read-only; every selection below is made again under the locks, and a
+ * record that cannot be read here is left to those checks.
+ */
+async function awaitLostFrontendOwner(
+  store: Store,
+  opts: RecoveryOptions,
+  remaining: () => number
+): Promise<void> {
+  let original: NativeAuthoredLiveStopRecovery["original"];
+  try {
+    if ((await absent(store.ready)) || (await absent(store.liveStop))) {
+      return;
+    }
+    const ready = await store.readReady();
+    const run = ready.record.receipt.review.provenance.run;
+    ({ original } = await readNativeAuthoredLiveStopRecovery({
+      scope: store.scope,
+      path: store.liveStop,
+      ready: store.ready,
+      start: store.start,
+      source: store.sourcePath(run),
+      run,
+    }));
+  } catch {
+    return;
+  }
+  const found = await (
+    opts.awaitLostFrontendOwner ?? waitForNativeAuthoredLostFrontendOwner
+  )({
+    original,
+    remaining,
+    signal: opts.signal,
+    onWaiting: opts.onOwnerStopping,
+  });
+  if (found === "running" && !opts.signal?.aborted) {
+    throw new NativeAuthoredStopOwnerStillStoppingError();
+  }
+}
 async function selectInitialIntent(opts: {
   readonly store: Store;
   readonly held?: NativeComposeMutationLease;
@@ -889,6 +942,9 @@ async function recoverUsing(
     opts.scope,
     async (store) => {
       let saved = await readIntent(store);
+      if (!(saved || held)) {
+        await awaitLostFrontendOwner(store, opts, remaining);
+      }
       if (
         !(saved || held) &&
         (await absent(store.ready)) &&

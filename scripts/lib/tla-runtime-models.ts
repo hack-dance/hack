@@ -3740,6 +3740,54 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2775: a native authored foreground `hack up` whose frontend is
+    // killed (or whose terminal closes) while its detached graph owner runs a
+    // ready graph, then `hack down`. `negative` is the code before: the owner
+    // ran on, and the down refused it without naming a step that works.
+    // `finished-publication` lets the owner retire its publication after its
+    // own stop, which leaves the dead-owner recovery nothing to select.
+    // `no-wait` refuses an owner still stopping without the bounded wait, and
+    // `ready-only` refuses the removed receipt of a ready run.
+    name: "native-authored-lost-frontend",
+    module: "AuthoredLostFrontend",
+    states: 40,
+    invariant: "NoDeadEnd",
+    fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+    additionalControls: [
+      {
+        name: "finished-publication",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = FALSE",
+        ],
+      },
+      {
+        name: "no-wait",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+        alternativeWitnesses: [
+          ['pc = "refused"', 'why = "unnamed"', 'owner = "stopping"'],
+        ],
+      },
+      {
+        name: "ready-only",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = TRUE",
+        ],
+      },
+    ],
+  },
+  {
     // HACK-2456: a pool that stops or dies under a live run. Positive: the
     // stopped-pool recovery plus recovery from any earlier boot of the pool,
     // with every fault (other boots, a stop between a recovery's boot and its

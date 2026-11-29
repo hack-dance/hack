@@ -147,9 +147,31 @@ function selectionFields(qualifier: string, endedBoot: boolean): string[] {
   return endedBoot ? [...names, "ended_boot"] : names;
 }
 /**
+ * A readied run whose own owner completed its retaining stop after its
+ * frontend was lost (HACK-2775): every member it created is removed and the
+ * owner kept its publication for this recovery. A stop the owner did not
+ * finish (`stop-intent`, `stopped`, `removal-intent`) is still refused.
+ */
+function removedAfterReady(value: unknown): NativeAuthoredReceipt {
+  const receipt = settled(value);
+  if (
+    receipt.phase !== "removed" ||
+    receipt.failure !== undefined ||
+    Object.values(receipt.resources).some(
+      (resource) => resource.id === null || resource.phase !== "removed"
+    )
+  ) {
+    return refused();
+  }
+  return receipt;
+}
+
+/**
  * The selected receipt's admission rule. A readied run of an ended boot may
  * have recorded a failure since Ready, or be caught in its own stop; its
- * binding to the admitted Ready is still checked by the caller.
+ * binding to the admitted Ready is still checked by the caller. In the
+ * current boot a readied run is selected Ready, or removed by its own owner
+ * after its frontend was lost.
  */
 function selectedReceipt(
   value: unknown,
@@ -158,7 +180,11 @@ function selectedReceipt(
   if (opts.endedBoot) {
     return endedBootSettled(value);
   }
-  return opts.admitted ? ready(value) : settled(value);
+  if (!opts.admitted) {
+    return settled(value);
+  }
+  const receipt = settled(value);
+  return receipt.phase === "removed" ? removedAfterReady(value) : ready(value);
 }
 
 /** Raw selectors belong to Rust's secure reader. This copied, closed envelope

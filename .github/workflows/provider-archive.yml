@@ -163,21 +163,21 @@ jobs:
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             # Idempotent: an existing provider release must serve exactly this archive. A
             # draft left by an interrupted run gets the checked assets again and is published.
-            mkdir existing
-            served=""
-            if gh release download "$tag" --pattern "$asset" --dir existing 2>/dev/null; then
-              served=$(sha256sum "existing/$asset" | cut -d' ' -f1)
-            fi
             if [ "$draft" = true ]; then
-              if [ "$served" != "$expected" ]; then
-                gh release upload "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json --clobber
-              fi
+              # Every asset again: an interrupted upload may have left any of them missing.
+              gh release upload "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json --clobber
               gh release edit "$tag" --draft=false --prerelease --latest=false
               echo "Published the existing draft $tag."
-            elif [ "$served" != "$expected" ]; then
-              echo "::error::$tag is published without this $asset; publish a new -hack.N version instead."
-              exit 1
             else
+              mkdir existing
+              served=""
+              if gh release download "$tag" --pattern "$asset" --dir existing; then
+                served=$(sha256sum "existing/$asset" | cut -d' ' -f1)
+              fi
+              if [ "$served" != "$expected" ]; then
+                echo "::error::$tag is published without this $asset; publish a new -hack.N version instead."
+                exit 1
+              fi
               echo "$tag already publishes this archive."
             fi
           else

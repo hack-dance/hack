@@ -109,6 +109,17 @@ fn status(receipt: Receipt) -> Reply {
 
 #[test]
 fn authored_interactive_exec_half_close_keeps_client_alive_until_reader_closes() {
+    // A macOS socket pair can be inherited if an unrelated thread forks
+    // before the close-on-exec flags are set (HACK-2745).
+    crate::provider::run_isolated(
+        "provider::graph::native::foreground::tests::authored_interactive_exec_half_close_child",
+        crate::provider::ISOLATED_HANG_GUARD,
+    );
+}
+
+#[test]
+#[ignore = "isolated child launched by authored_interactive_exec_half_close_keeps_client_alive_until_reader_closes"]
+fn authored_interactive_exec_half_close_child() {
     use std::os::unix::net::UnixStream;
 
     let fixture = Fixture::new();
@@ -1342,6 +1353,8 @@ fn finite_exec_wire_authenticates_owner_member_and_binary_nonzero_completion() {
                     stdout_base64: "AP9B".into(),
                     stderr_base64: "ZXJyCg==".into(),
                     truncated: false,
+                    stdout_dropped: 0,
+                    stderr_dropped: 0,
                 },
             },
         };
@@ -1430,6 +1443,8 @@ fn finite_one_off_wire_authenticates_owner_member_fresh_container_and_binary_non
             stdout_base64: "AP9B".into(),
             stderr_base64: "ZXJyCg==".into(),
             truncated: false,
+            stdout_dropped: 0,
+            stderr_dropped: 0,
         };
         let name = format!("hkn-{RUN}-oneoff-{}", "a".repeat(32));
         let reply = |one_off: runtime::ServiceRun| Reply {
@@ -2044,6 +2059,8 @@ fn a_command_reply_at_the_output_cap_is_delivered() {
                 stdout_base64: stream_at_cap.clone(),
                 stderr_base64: stream_at_cap.clone(),
                 truncated: true,
+                stdout_dropped: 0,
+                stderr_dropped: 0,
             },
         },
     };
@@ -2129,6 +2146,8 @@ fn an_owner_from_before_the_upgrade_still_runs_exec_and_run() {
                         stdout_base64: "AP9B".into(),
                         stderr_base64: String::new(),
                         truncated: false,
+                        stdout_dropped: 0,
+                        stderr_dropped: 0,
                     },
                 },
                 _ => Outcome::OneOff {
@@ -2142,6 +2161,8 @@ fn an_owner_from_before_the_upgrade_still_runs_exec_and_run() {
                         stdout_base64: "AP9B".into(),
                         stderr_base64: String::new(),
                         truncated: false,
+                        stdout_dropped: 0,
+                        stderr_dropped: 0,
                     },
                 },
             };

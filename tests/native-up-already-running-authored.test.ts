@@ -99,10 +99,17 @@ async function answer(opts: {
         home: join(projectRoot, "home"),
       },
       json: opts.json,
-      selection: { path: projectRoot, env: opts.env, profiles: opts.profiles },
+      // As handleUpUnlocked passes them: the shared selection drops an empty
+      // --profile, the authored selection keeps it.
+      selection: {
+        path: projectRoot,
+        env: opts.env,
+        profiles: opts.profiles?.length ? opts.profiles : undefined,
+      },
       resolveAuthored: async () => ({
         projectRoot,
         branch: opts.branch ?? null,
+        ...(opts.profiles === undefined ? {} : { profiles: opts.profiles }),
       }),
       // The Compose-file resolution refuses authored projects; it must not run.
       resolveProject: () => Promise.reject(new Error("not a Compose project")),
@@ -251,6 +258,8 @@ test("a different or unknown env or profile selection on a running authored proj
     [{ env: null }, { overlay: "staging" }],
     [{ profiles: ["a"] }, { profiles: ["a", "b"] }],
     [{ profiles: ["a"] }, {}],
+    // `--profile ""` selects no profiles; a run with profiles is another selection.
+    [{ profiles: [] }, { profiles: ["debug"] }],
     [{ env: "staging" }, null],
   ] as const) {
     const refused = answer({
@@ -369,4 +378,15 @@ test("up -d SERVICE is refused for an authored project and left alone for a Comp
       select: () => Promise.reject(new Error("conflict")),
     })
   ).resolves.toBeUndefined();
+});
+
+test("an explicit empty --profile matches a run started without profiles", async () => {
+  const result = await answer({
+    json: true,
+    profiles: [],
+    saved: { profiles: [] },
+    result: status("ready-observed", [web]),
+  });
+  expect(result.code).toBe(0);
+  expect(result.selections).toHaveLength(1);
 });

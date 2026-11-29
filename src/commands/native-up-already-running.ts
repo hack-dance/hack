@@ -507,6 +507,11 @@ export type NativeAuthoredUpSelection = {
   readonly projectRoot: string;
   /** `--branch` as given: authored commands use it unresolved. */
   readonly branch: string | null;
+  /**
+   * `--profile` as authored dispatch reads it: absent when not given, and an
+   * explicit empty `--profile ""` is the empty selection, not "no selection".
+   */
+  readonly profiles?: readonly string[];
 };
 
 /**
@@ -534,6 +539,7 @@ export async function selectNativeAuthoredUp(opts: {
   readonly path?: string;
   readonly project?: string;
   readonly branch?: string;
+  readonly profiles?: readonly string[];
 }): Promise<NativeAuthoredUpSelection | null> {
   const selected = await selectNativeComposeProject(opts);
   // Authored dispatch scopes every command by the real root, so a symlinked
@@ -542,6 +548,7 @@ export async function selectNativeAuthoredUp(opts: {
     ? {
         projectRoot: await realpath(selected.projectRoot),
         branch: opts.branch ?? null,
+        ...(opts.profiles === undefined ? {} : { profiles: opts.profiles }),
       }
     : null;
 }
@@ -672,16 +679,18 @@ async function answerAuthoredAlreadyRunning(opts: {
     ...opts.selection,
     branch: branch ?? opts.selection.branch,
   };
-  if (
-    opts.selection.env !== undefined ||
-    opts.selection.profiles !== undefined
-  ) {
+  // The authored reading of --profile: `--profile ""` selects no profiles.
+  const requested = {
+    env: opts.selection.env,
+    profiles: opts.authored.profiles,
+  };
+  if (requested.env !== undefined || requested.profiles !== undefined) {
     const saved = await (opts.authoredSelection ?? savedAuthoredSelection)({
       projectDir,
       branch,
       run,
     }).catch(() => null);
-    if (!authoredSelectionMatches(saved, opts.selection)) {
+    if (!authoredSelectionMatches(saved, requested)) {
       throw nativeSelectionMismatchRefusal(selection, opts.selection);
     }
   }

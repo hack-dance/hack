@@ -8170,6 +8170,10 @@ async function handleUpUnlocked({
           path: args.options.path,
           project: args.options.project,
           branch: args.options.branch,
+          profiles:
+            args.options.profile === undefined
+              ? undefined
+              : parseCsvList(args.options.profile),
         }),
       selection: {
         path: args.options.path,

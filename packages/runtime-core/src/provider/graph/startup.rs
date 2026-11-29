@@ -195,6 +195,8 @@ pub(super) trait Driver {
     fn check_cancelled(&self) -> Result<(), CandidateError> {
         Ok(())
     }
+    #[cfg(target_os = "macos")]
+    fn resume_publications(&mut self, _: &Receipt, _: &std::collections::BTreeSet<String>) {}
     /// Services whose process this driver wraps behind its release barrier.
     /// Their inherited image process is materialized before admission, exactly
     /// as for private environment delivery, so the wrapper runs what Docker would.
@@ -205,6 +207,16 @@ pub(super) trait Driver {
         &self,
         inputs: &project::inputs::ExecutionInputs,
     ) -> Result<(), CandidateError>;
+    /// Called with a created container's identity right before its start request:
+    /// the last point where nothing it writes can have been missed (HACK-2759).
+    fn before_start(
+        &mut self,
+        _engine: &Engine<'_>,
+        _service: &str,
+        _id: &str,
+    ) -> Result<(), CandidateError> {
+        Ok(())
+    }
     fn verify(
         &mut self,
         engine: &Engine<'_>,
@@ -280,6 +292,7 @@ fn shadows_name_resolution(target: &str) -> bool {
 /// Wrap the already composed environment launcher, never its inner application.
 /// The directory and executable are immutable read-only mounts owned by this run.
 pub(super) fn attach(
+    layout: crate::provider::PoolLayout,
     config: &mut Value,
     service: &Service,
     directory: &str,
@@ -412,8 +425,12 @@ pub(super) fn attach(
         (executable.to_owned(), "/run/hack-relay-guest".to_owned()),
     ];
     let sockets = service.bindings.values().map(|binding| {
-        let path = format!("/run/hack-dependencies/dependency-{:02}.sock", binding.slot);
-        (path.clone(), path)
+        // Keep the container-side contract stable. The bound guest source is
+        // selected by the pool, and the relay opens only the legacy target.
+        (
+            layout.dependency(binding.slot),
+            crate::provider::PoolLayout::Legacy.dependency(binding.slot),
+        )
     });
     for (source, target) in fixed.into_iter().chain(sockets) {
         mounts.push(json!({"Type":"bind","Source":source,"Target":target,"ReadOnly":true,"BindOptions":{"Propagation":"rprivate"}}));

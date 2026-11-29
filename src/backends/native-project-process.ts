@@ -146,6 +146,8 @@ export async function serveNativeProjectGraph(
     readonly onAllReady?: () => void;
     /** After a started return, each service that becomes ready, once, until all are. */
     readonly onServiceReady?: (service: string) => void;
+    /** A targeted start committed additional route publications. */
+    readonly onRoutesAdded?: () => void;
   }
 ): Promise<number> {
   const started = opts.returnAtStarted === true;
@@ -208,6 +210,17 @@ export async function serveNativeProjectGraph(
         if (started && !allReadySeen) {
           opts.onServiceReady?.(ready);
         }
+        return;
+      }
+      if (
+        ownerFrame(
+          line,
+          "graph_foreground_routes_added",
+          opts.run,
+          "ready-observed"
+        )
+      ) {
+        opts.onRoutesAdded?.();
         return;
       }
       const notice = nativePublisherExitNotice(line, opts.run);

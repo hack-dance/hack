@@ -200,7 +200,11 @@ function displayNativeServiceRows(
     output.line();
     output.blocker({
       thing: service ? nativeFailedServicesLabel(result.failure) : "project",
-      problem: `${describeNativeFailureAfterStarted(result.failure)} after up returned`,
+      // A record without a reason (written before reasons, or naming no
+      // observation) keeps the code form.
+      problem: result.failure.reason
+        ? `${describeNativeFailureAfterStarted(result.failure)} after up returned`
+        : `failed after up returned · ${result.failure.code}`,
       which: new Date(at * 1000).toISOString(),
       needs: "see why it did not become ready",
       command: service ? `hack logs ${service}` : "hack ps --json",

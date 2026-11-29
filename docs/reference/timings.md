@@ -66,6 +66,12 @@ is recorded. `services.ready` ends when all observed readiness conditions
 hold. A milestone without a successful record has no observed time for
 this invocation.
 
+Native `hack down` and `hack ps` collect records only with `--timings` or
+`--timings-file`. Each runtime request they make joins the same trace under
+`command.total`. `--timings` writes the timeline to stderr and leaves stdout,
+including `--json` output, unchanged. Without either flag the timing transport
+is not loaded and runtime requests receive no timing descriptor.
+
 For image acquisition, `image.engine.preflight` measures the initial guest
 check and `image.tag.resolve` measures mutable tag resolution.
 `image.cache.inventory` measures receipt and archive metadata checks across
@@ -75,8 +81,14 @@ stored metadata it hashes the small manifest, selected child and config. If the
 metadata is missing it includes the registry lookup.
 `image.import.connect` includes provider lease wait and engine authentication.
 `image.inspect` measures exact image readback, including guest ownership checks.
-`image.archive.digest` measures the standalone archive SHA-256 pass and is absent
-when a completed load receipt and live readback satisfy `ensure-image`.
+`image.archive.validate` measures the import's single streaming pass that hashes
+every archive byte against its SHA-256 and checks its structure and layer
+identities before upload.
+`image.archive.digest` measures a standalone archive SHA-256 pass. An explicit
+archive load takes one before the provider lease. A cached archive takes one only
+when a reused load receipt lets the import succeed without validation; otherwise
+its digest is checked inside `image.archive.validate`. Both are absent when a
+completed load receipt and live readback satisfy `ensure-image`.
 
 `image.ensure` and `image.cache` report `attrs.registry_requests`, the count
 of attempted HTTP sends in that runtime command, including registry
@@ -97,15 +109,17 @@ its role to declare the mode.
 
 Start-graph steps are `start.observe`, `start.decide`, `start.wave.record`,
 `container.create`, `container.start`, `container.remove`, `container.ready`,
-`container.publish`, and `spec.digest`. Kept services use `ok` with `cached:true`;
+`container.publish`, `spec.digest`, and `env.stage`. Kept services use `ok` with `cached:true`;
 created/recreated services use `ok` without `cached`. Dependency-blocked work uses
 `skipped` with `attrs.blocked:true`. A still-warming service has no completed
 `container.ready` span until readiness is observed; the owner may outlive the CLI.
 Between a dependency's gate and its dependent's create, a fresh start records
 `start.wave.record` (the durable start-intent receipt write), `container.inspect`
 (the check that no container already has the planned name) and `container.create`
-(the create request). Managed-environment staging, when the service has managed
-values, runs between `spec.digest` and `container.create` without a span of its own.
+(the create request). A service with managed values also records `env.stage`
+(staging its values into the guest and checking the staged path) between
+`spec.digest` and `container.create`. Its durable attachment marker is part of the
+start-intent write; a second `start.wave.record` appears only when it was not.
 
 Numeric keys include `service_index`, `attempt`, `engine_requests`, `dropped`,
 `services`, `wave`, `syncs`, `waited_on_index`, and `generation`. Boolean keys include
@@ -155,3 +169,9 @@ alive. Between `services.ready` and that reply, `graph.ready.commit` covers
 final verification and durable receipt publication. The `graph.publish.*`
 spans distinguish probe-generation seeding, endpoint reservation, relay
 startup, and publisher readiness verification.
+
+Before provider spawn, `vm.startup.lease` covers acquiring the startup lease,
+`vm.admission.wait` covers the remaining Development host-sampling window
+when it actually sleeps, and `vm.release.verify` covers verifying the retained
+pool's provider release. The existing `vm.ensure` reuse attribute distinguishes
+a recorded sample that replaced the wait. The sampling interval is unchanged.

@@ -221,7 +221,10 @@ export function nativeFailedServicesLabel(
 export function nativeFailureRetryNotice(
   failure: NativeFailureAfterStarted
 ): string {
-  return `The last start failed after up returned: ${nativeFailedServicesLabel(failure)} ${describeNativeFailureAfterStarted(failure)} at ${new Date(failure.at * 1000).toISOString()}. Starting again.`;
+  const what = failure.reason
+    ? describeNativeFailureAfterStarted(failure)
+    : `(${failure.code})`;
+  return `The last start failed after up returned: ${nativeFailedServicesLabel(failure)} ${what} at ${new Date(failure.at * 1000).toISOString()}. Starting again.`;
 }
 /** `exited (1)`, `unhealthy`, `dead`, `not ready`, else the code. */
 export function describeNativeFailureAfterStarted(

@@ -2353,6 +2353,42 @@ describe("a run killed while a create is in flight", () => {
     expect(await readdir(recordsDir())).toEqual([]);
   });
 
+  test("a create whose client call throws stays unknown and the refusal names the cleanup", async () => {
+    const fake = engine({ only: "db" });
+    const real = fake.docker();
+    let thrown = false;
+    const docker: DataBackupDocker = {
+      ...real,
+      capture: async (argv, opts) => {
+        if (
+          !thrown &&
+          argv[1] === "create" &&
+          argv.some((arg) => arg.startsWith("type=bind,"))
+        ) {
+          thrown = true;
+          // The daemon got it, then the client call failed.
+          await real.capture(argv, opts);
+          throw new Error("spawn failed after the request was sent");
+        }
+        return await real.capture(argv, opts);
+      },
+    };
+    const error = await caught(exportProjectData({ ...input(fake), docker }));
+    const cleanup = (error.detail as { cleanup: Record<string, unknown> })
+      .cleanup;
+    expect(cleanup).toMatchObject({ outcome: "unknown" });
+    const nonce = String(cleanup.label).split("=")[1] ?? "";
+    expect(cleanup.hackCommand).toBe(`hack data cleanup --nonce=${nonce}`);
+    const record = await readDataCleanupRecord({
+      hackHome: join(root, "home"),
+      nonce,
+    });
+    expect(record.unresolvedCreates).toHaveLength(1);
+    expect(record.unresolvedCreates?.[0]).toMatch(
+      /^hack-data-export-[a-f0-9]{24}$/
+    );
+  });
+
   test("a record write that fails stops the run before any further create", async () => {
     const fake = engine({ only: "db" });
     const real = fake.docker();
@@ -2371,9 +2407,13 @@ describe("a run killed while a create is in flight", () => {
         return await real.capture(argv, opts);
       },
     };
-    await expect(
-      exportProjectData({ ...input(fake), docker })
-    ).rejects.toThrow();
+    const failure = await exportProjectData({ ...input(fake), docker }).then(
+      () => null,
+      (error: unknown) => error
+    );
+    // The record write before the second create failed (the records
+    // directory is now a file), not something later in the unwind.
+    expect(failure).toMatchObject({ syscall: "mkdir", code: "EEXIST" });
     expect(creates).toBe(1);
     // The one container that was created is tracked and removed.
     expect(fake.leftovers()).toEqual([]);

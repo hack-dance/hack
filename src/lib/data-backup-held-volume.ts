@@ -718,7 +718,16 @@ async function createTracked(opts: {
   // In the cleanup record before Docker sees it, so a run killed while the
   // create is in flight still names it; cleared once the outcome is known.
   await opts.helpers.beginCreate(opts.name);
-  const outcome = await reconcileCreate({ ...opts, nonce });
+  let outcome: Awaited<ReturnType<typeof reconcileCreate>>;
+  try {
+    outcome = await reconcileCreate({ ...opts, nonce });
+  } catch (error: unknown) {
+    // The create may have reached Docker (a spawn or output failure after
+    // sending it): unknown, and the error says how to clean up.
+    opts.helpers.markUnknown(opts.name);
+    await opts.helpers.endCreate(opts.name);
+    throw withUnknownCleanup(error, { nonce, docker: opts.docker });
+  }
   if (outcome.unknownNonce !== null) {
     opts.helpers.markUnknown(opts.name);
   }

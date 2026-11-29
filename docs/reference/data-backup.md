@@ -106,11 +106,11 @@ this adds one short helper run to each running check and to the end of
 the window.
 
 The proof resolves each path now, not when the foreign container started.
-A container already running before the export, whose bind `Source` went
-through a symlink that was later pointed elsewhere, still reaches what the
-symlink named at its start, while the proof sees the new target. Catching
-that needs the foreign container's own mount table, which the export does
-not read. The guarantee is against writers nobody coordinated with, such
+A foreign container whose bind `Source` was resolved before the proof ran
+(a symlink later pointed elsewhere, a directory renamed or replaced, or a
+mount placed over it) still reaches what the path named then, while the
+proof sees what it names now. Catching that needs the foreign container's
+own mount table, which the export does not read. The guarantee is against writers nobody coordinated with, such
 as a forgotten container; it is not a defence against someone who controls
 containers on the same engine, who can change volume data in other ways
 too.

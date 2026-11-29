@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { HackCliError } from "./cli-result.ts";
@@ -132,7 +132,9 @@ export async function writeDataCleanupRecord(opts: {
     hackHome: opts.hackHome,
     nonce: opts.record.nonce,
   });
-  const temp = `${path}.tmp`;
+  // A unique name: a run killed between open and rename leaves its temp
+  // file behind, which must not block later writes of the same record.
+  const temp = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temp, "wx", 0o600);
   try {
     await handle.writeFile(`${JSON.stringify(opts.record, null, 2)}\n`);
@@ -342,21 +344,34 @@ export async function withDataCleanupRecord<T>(
       record: withCreates(names),
     })
   );
+  let failed = false;
   try {
     return await work();
+  } catch (error: unknown) {
+    failed = true;
+    throw error;
   } finally {
-    if (opts.helpers.settled) {
-      await removeDataCleanupRecord({
-        hackHome: opts.hackHome,
-        nonce: opts.helpers.nonce,
-      });
-    } else if (opts.helpers.outstanding.length > 0) {
-      // Cleanup must not trust an empty listing for these creates. The
-      // rename replaces the record atomically: it is never absent.
-      await writeDataCleanupRecord({
-        hackHome: opts.hackHome,
-        record: withCreates(opts.helpers.outstanding),
-      });
+    try {
+      if (opts.helpers.settled) {
+        await removeDataCleanupRecord({
+          hackHome: opts.hackHome,
+          nonce: opts.helpers.nonce,
+        });
+      } else if (opts.helpers.outstanding.length > 0) {
+        // Cleanup must not trust an empty listing for these creates. The
+        // rename replaces the record atomically: it is never absent.
+        await writeDataCleanupRecord({
+          hackHome: opts.hackHome,
+          record: withCreates(opts.helpers.outstanding),
+        });
+      }
+    } catch (recordError: unknown) {
+      // The run's own failure is the one to report; a record that could not
+      // be settled after it stays as it was, which is only more cautious.
+      if (!failed) {
+        // biome-ignore lint/correctness/noUnsafeFinally: a successful run whose record cannot be settled must fail.
+        throw recordError;
+      }
     }
   }
 }

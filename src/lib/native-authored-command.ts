@@ -22,6 +22,7 @@ import {
 import {
   type NativeAuthoredProjectRunScope,
   nativeAuthoredProjectNothingToRecover,
+  nativeAuthoredSelectedRun,
   stopNativeAuthoredProject,
 } from "../backends/native-authored-project-run.ts";
 import {
@@ -31,17 +32,31 @@ import {
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredReservedStartError,
+  NativeAuthoredStopOwnerExitedError,
   NativeAuthoredStopUnavailableError,
 } from "../backends/native-authored-stop-errors.ts";
+import {
+  isNativeAuthoredEndedBootRefusal,
+  NATIVE_GRAPH_ENDED_BOOT_UNSUPPORTED,
+  type NativeAuthoredStoppedPoolRun,
+  nativeAuthoredEndedBootRefusal,
+  nativeAuthoredEndedBootRefusalError,
+  nativeAuthoredStoppedPoolRun,
+  startNativeRuntimeForAuthoredRecovery,
+  startStoppedPoolForAuthoredRecovery,
+} from "../backends/native-authored-stopped-pool.ts";
 import {
   nativeAuthoredUnreservedStartSelected,
   retireNativeAuthoredUnreservedStart,
 } from "../backends/native-authored-unreserved-start.ts";
+import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
 import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
+import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
   isNativeRuntimeNotRunning,
   NATIVE_RUNTIME_NOT_RUNNING,
+  NativeRuntimeRequestError,
   nativeCodesReportRuntimeNotRunning,
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
@@ -52,6 +67,7 @@ import { logger } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
 import { nativeDetachedUpReady } from "./native-detached-up.ts";
@@ -504,11 +520,24 @@ function commandFailure(options: {
     if (options.signal.aborted) {
       return options.signal.reason === 143 ? 143 : 130;
     }
+    if (isNativeAuthoredEndedBootRefusal(options.error)) {
+      // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
+      // owner its stop before it reports this refusal; the stop needs no pool.
+      const owner =
+        options.mode === "stop"
+          ? " Its owner, if it still ran, was asked to stop first (that needs no running pool); it exits without removing anything and leaves its owner record as evidence."
+          : "";
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message: `Native project recovery is not supported for this run: its pool stopped under it (runtime down --force, a crash or a host reboot), and it keeps persistent data, a live source, a custom network or a managed environment, which recovery from an ended pool boot does not support.${owner} Its containers, data and evidence are kept; nothing was removed.`,
+        detail: { nativeCode: NATIVE_GRAPH_ENDED_BOOT_UNSUPPORTED },
+      });
+    }
     throw new HackCliError({
       code: "E_LIFECYCLE_FAILED",
       message:
         options.mode === "stop"
-          ? "Native project stop is unconfirmed or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted. No request was replayed."
+          ? "Native project stop is unconfirmed or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted. No request was replayed. If its owner was still exiting, run hack down again."
           : "Native project recovery is incomplete or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted.",
     });
   }
@@ -540,6 +569,14 @@ type Seams = {
   readonly retireUnreserved?: typeof retireNativeAuthoredUnreservedStart;
   /** Read-only empty-selection seam for repeated recovery (HACK-1312). */
   readonly nothingToRecover?: typeof nativeAuthoredProjectNothingToRecover;
+  /** Starts a stopped pool before a stop or recovery of an ended boot's run (HACK-2715). */
+  readonly startStoppedPool?: typeof startStoppedPoolForAuthoredRecovery;
+  /** Names a boot-bound ended-boot run after a failed stop (HACK-2715 review round 2). */
+  readonly endedBootRefusal?: typeof nativeAuthoredEndedBootRefusal;
+  /** The read-only stopped-pool check of plain `hack down` (HACK-2715 review round 2). */
+  readonly stoppedPoolRun?: typeof nativeAuthoredStoppedPoolRun;
+  /** Starts the stopped pool once that check found a recoverable run. */
+  readonly startPool?: typeof startNativeRuntimeForAuthoredRecovery;
   readonly observe?: typeof nativeAuthoredProjectPs;
   readonly logs?: typeof nativeAuthoredProjectLogs;
   readonly stop?: typeof stopNativeAuthoredProject;
@@ -583,7 +620,91 @@ async function runStatus(input: LifecycleInput): Promise<number> {
   return 0;
 }
 
-async function runRecovery(input: LifecycleInput): Promise<number> {
+/**
+ * Start a stopped pool for a run whose pool boot ended under it, only when its
+ * cleanup can then proceed (HACK-2715): see {@link startStoppedPoolForAuthoredRecovery}.
+ */
+async function startPoolForEndedBoot(input: LifecycleInput): Promise<boolean> {
+  return await (
+    input.seams.startStoppedPool ?? startStoppedPoolForAuthoredRecovery
+  )({
+    runtime: input.runtime,
+    projectRoot: input.scope.projectRoot,
+    run: () => nativeAuthoredSelectedRun(input.scope),
+    signal: input.signal,
+  });
+}
+
+/**
+ * The pool check `runStop` already made, passed to its recovery fallback (L4):
+ * nothing the stop did can change it, so the recovery acts on it instead of
+ * checking again.
+ */
+type PoolChecked = { readonly found: NativeAuthoredStoppedPoolRun };
+
+/** Start the stopped pool for a recoverable run the check already found. */
+async function startPoolFor(
+  input: LifecycleInput,
+  checked: PoolChecked
+): Promise<boolean> {
+  if (checked.found === "bound") {
+    throw nativeAuthoredEndedBootRefusalError();
+  }
+  if (checked.found === "none") {
+    return false;
+  }
+  await (input.seams.startPool ?? startNativeRuntimeForAuthoredRecovery)({
+    runtime: input.runtime,
+    projectRoot: input.scope.projectRoot,
+    signal: input.signal,
+  });
+  return true;
+}
+
+/**
+ * After a failed owner's stop on a pool this command did not start: the named
+ * refusal of a boot-bound run of an ended boot, if the read-only check shows
+ * one (HACK-2715 review round 2), so a running pool and a stopped one report
+ * the same outcome. An unreadable check names nothing.
+ */
+async function endedBootRefusalAfterStop(
+  input: LifecycleInput
+): Promise<unknown> {
+  return await (input.seams.endedBootRefusal ?? nativeAuthoredEndedBootRefusal)(
+    {
+      runtime: input.runtime,
+      projectRoot: input.scope.projectRoot,
+      run: () => nativeAuthoredSelectedRun(input.scope),
+      signal: input.signal,
+    }
+  ).catch(() => undefined);
+}
+
+/**
+ * Run a stop or recovery that may follow a pool this command started. If it
+ * fails, the pool is left running and the note says so (HACK-2715 review M3),
+ * as the Compose recovery does (HACK-2456). It is not stopped again: other
+ * projects may already use it, and stopping a pool under them is what plain
+ * `runtime down` refuses.
+ */
+async function noteStartedPoolOnFailure<T>(
+  started: boolean,
+  action: () => Promise<T>
+): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    if (started) {
+      logger.info({ message: NATIVE_RECOVERY_RUNTIME_STARTED_NOTE });
+    }
+    throw error;
+  }
+}
+
+async function runRecovery(
+  input: LifecycleInput,
+  checked?: PoolChecked
+): Promise<number> {
   if (
     await (
       input.seams.unreservedSelected ?? nativeAuthoredUnreservedStartSelected
@@ -627,12 +748,22 @@ async function runRecovery(input: LifecycleInput): Promise<number> {
     });
     return 0;
   }
-  await (input.seams.recover ?? recoverNativeAuthoredProject)({
-    runtime: input.runtime,
-    scope: input.scope,
-    timeoutMs: input.startupTimeoutMs,
-    signal: input.signal,
-  });
+  // HACK-2715: a run whose pool stopped under it (runtime down --force, a crash
+  // or a host reboot) is recovered in a new boot, so a stopped pool starts
+  // first, but only when the run's receipt shows the recovery can proceed. A
+  // plain `hack down` that already checked the pool does not check it again:
+  // nothing it did since could change the result (L4).
+  const started = checked
+    ? await startPoolFor(input, checked)
+    : await startPoolForEndedBoot(input);
+  await noteStartedPoolOnFailure(started, () =>
+    (input.seams.recover ?? recoverNativeAuthoredProject)({
+      runtime: input.runtime,
+      scope: input.scope,
+      timeoutMs: input.startupTimeoutMs,
+      signal: input.signal,
+    })
+  );
   logger.info({
     message: "Selected native project recovered; persistent data is retained.",
   });
@@ -641,6 +772,23 @@ async function runRecovery(input: LifecycleInput): Promise<number> {
 
 async function runStop(input: LifecycleInput): Promise<number> {
   const startedAt = performance.now();
+  // HACK-2715 review round 2: after the pool stopped under the run, its
+  // detached owner may still run (seen on a real VM). On a stopped pool its stop
+  // is sent first, and the pool stays stopped: the stop needs no pool, the
+  // owner's cleanup refuses without an effect and the owner exits. Its run is
+  // then settled in this same command, by the dead-owner recovery, which starts
+  // the pool only for a run whose receipt shows the cleanup can proceed. (An
+  // owner's stop sent right after this command started the pool did not
+  // confirm on a real VM, and left `up -d` refused.) A boot-bound run is named
+  // after its owner's stop, and no pool starts for it.
+  const found = await (
+    input.seams.stoppedPoolRun ?? nativeAuthoredStoppedPoolRun
+  )({
+    runtime: input.runtime,
+    projectRoot: input.scope.projectRoot,
+    run: () => nativeAuthoredSelectedRun(input.scope),
+    signal: input.signal,
+  });
   try {
     await (input.seams.stop ?? stopNativeAuthoredProject)({
       scope: input.scope,
@@ -648,13 +796,25 @@ async function runStop(input: LifecycleInput): Promise<number> {
       signal: input.signal,
     });
   } catch (error) {
-    if (
-      input.signal.aborted ||
-      !(error instanceof NativeAuthoredStopUnavailableError)
-    ) {
+    if (input.signal.aborted) {
       throw error;
     }
-    return await runRecovery(input);
+    if (found === "bound") {
+      // With the owner asked to stop, or none left to ask, the dead-owner
+      // recovery would only repeat this refusal.
+      throw nativeAuthoredEndedBootRefusalError();
+    }
+    if (
+      error instanceof NativeAuthoredStopUnavailableError ||
+      error instanceof NativeAuthoredStopOwnerExitedError
+    ) {
+      return await runRecovery(input, { found });
+    }
+    if (found === "none") {
+      // A running pool sent the stop as well: name a boot-bound run there too.
+      throw (await endedBootRefusalAfterStop(input)) ?? error;
+    }
+    throw error;
   }
   writeLifecycleStopped(performance.now() - startedAt, { retained: true });
   return 0;
@@ -1046,7 +1206,6 @@ function assertCommandOptions(
   }
 }
 type CommandContract = {
-  readonly truncated: string;
   readonly unconfirmed: string;
   /** Closed refusals when no Ready generation is saved; nothing was sent. */
   readonly notStarted: string;
@@ -1054,7 +1213,6 @@ type CommandContract = {
 };
 const COMMAND_CONTRACTS: Readonly<Record<"exec" | "run", CommandContract>> = {
   exec: {
-    truncated: "Native exec output was truncated.\n",
     unconfirmed:
       "Native authored exec completion is unconfirmed; command effects may have occurred. Values omitted. No request was replayed.",
     notStarted:
@@ -1063,7 +1221,6 @@ const COMMAND_CONTRACTS: Readonly<Record<"exec" | "run", CommandContract>> = {
       "Native project startup is pending and has not reached Ready; nothing was executed. Check `hack ps` before retrying.",
   },
   run: {
-    truncated: "Native run output was truncated.\n",
     unconfirmed:
       "Native authored run completion is unconfirmed; command effects may have occurred and its one-off container may remain until down. Values omitted. No request was replayed.",
     notStarted:
@@ -1075,8 +1232,10 @@ const COMMAND_CONTRACTS: Readonly<Record<"exec" | "run", CommandContract>> = {
 /**
  * The closed CLI refusal for a failed exec or one-off run. A selection with no
  * saved Ready generation never sent a request, so it reports not started (or a
- * pending startup) instead of an unknown command outcome (HACK-1312). Every
- * other failure keeps the unconfirmed-completion contract.
+ * pending startup) instead of an unknown command outcome (HACK-1312). An exec
+ * whose lease wait expired before anything ran says so, names the holder and
+ * gives a retry step (HACK-2739). Every other failure keeps the
+ * unconfirmed-completion contract.
  */
 export function nativeAuthoredCommandFailure(input: {
   readonly error: unknown;
@@ -1091,16 +1250,56 @@ export function nativeAuthoredCommandFailure(input: {
       detail: { status: pending ? "pending" : "not_started" },
     });
   }
+  if (
+    isNativeCommandNotRun(input.error) &&
+    input.error instanceof NativeRuntimeRequestError
+  ) {
+    // The wire code and cause as they arrived: the requester's raw
+    // `provider_busy`, or `native_graph_foreground` caused by the owner's
+    // `graph_authored_exec_lease_busy`.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message: input.error.message,
+      detail: {
+        status: "not_run",
+        nativeCode: input.error.nativeCode,
+        ...(input.error.nativeCauseCode
+          ? { nativeCauseCode: input.error.nativeCauseCode }
+          : {}),
+      },
+    });
+  }
   return new HackCliError({
     code: "E_LIFECYCLE_FAILED",
     message: contract.unconfirmed,
   });
+}
+/**
+ * Write one captured stream of an authored exec or one-off run to this
+ * process's stdout or stderr (HACK-2744). `Bun.write` with an empty payload
+ * truncates a regular-file destination to zero bytes, even one opened for
+ * append: with `>> log 2>&1`, a command with no stderr erased the whole file,
+ * its earlier content and the command's stdout included, and with `>> log`
+ * a command with no stdout erased the log. An empty stream therefore writes
+ * nothing; a non-empty one is written at the stream's current position, so
+ * append and truncate redirects behave as they do for any other command.
+ */
+export async function writeNativeCommandStream(
+  destination: typeof Bun.stdout,
+  bytes: Uint8Array
+): Promise<void> {
+  if (bytes.byteLength === 0) {
+    return;
+  }
+  await Bun.write(destination, bytes);
 }
 type CommandCompletion = {
   readonly exitCode: number;
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly truncated: boolean;
+  /** Bytes of each stream past the 1 MiB cap; absent from an owner that predates them. */
+  readonly dropped?: { readonly stdout: number; readonly stderr: number };
 };
 /** One owner-mediated command whose validated completion is written in order; cancellation stops further writes. */
 async function runAuthoredCommand(input: {
@@ -1151,16 +1350,21 @@ async function runAuthoredCommand(input: {
     if (controller.signal.aborted) {
       return 130;
     }
-    await Bun.write(Bun.stdout, result.stdout);
+    await writeNativeCommandStream(Bun.stdout, result.stdout);
     if (controller.signal.aborted) {
       return 130;
     }
-    await Bun.write(Bun.stderr, result.stderr);
+    await writeNativeCommandStream(Bun.stderr, result.stderr);
     if (controller.signal.aborted) {
       return 130;
     }
     if (result.truncated) {
-      process.stderr.write(COMMAND_CONTRACTS[input.operation].truncated);
+      process.stderr.write(
+        nativeCommandTruncatedMessage({
+          operation: input.operation,
+          dropped: result.dropped,
+        })
+      );
     }
     return controller.signal.aborted ? 130 : result.exitCode;
   } catch (error: unknown) {

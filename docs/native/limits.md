@@ -24,7 +24,7 @@ service, have their own codes.
 
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
-| `hack up` | Whole project in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for a service subset or `--target` | Start selected services or use a remote target. See the configuration gaps below. |
+| `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | Use a remote target. See the configuration gaps below. |
 | `hack restart` | Whole project in the foreground. Since next.22, Compose-backed projects also support detached restart through `--json`. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms and for `--json`. The parser rejects `--detach` on either backend. | Restart selected services or target another host. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run | `E_NATIVE_PROJECT_UNSUPPORTED` for authored `down --json` or env/profile overrides | Use JSON for ordinary stops with an authored project. Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
@@ -123,6 +123,12 @@ Details and the exact checks:
   behind. This is a fault in the virtual machine's file share and is still present in
   the pinned SmolVM 1.35.4. Run the command again, remove the folder from the Mac, or
   keep that folder on a named volume.
+- **Large command output.** Native `hack exec` can lose the end of its output,
+  from a few hundred KB upward, in about 1 in 4 runs. `hack run` can lose it when
+  the Mac reads its output slowly. This is a fault in the pinned virtual machine
+  provider; a fix is verified and ships with a new provider pin. For large output,
+  redirect it to a file in the container and copy the file out with `docker cp`.
+  See [known issues](../guides/native-candidate.md#known-issues).
 - **Hot reload with a large checkout.** Normally an edit made on the Mac reaches
   services within about a tenth of a second and file watchers inside them fire.
   When the project folders shared into the virtual machine hold more than 100,000

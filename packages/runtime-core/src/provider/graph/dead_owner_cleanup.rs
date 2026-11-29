@@ -2,6 +2,7 @@
 //! ready owner (including a journal-bound one-off) from an earlier boot of the same
 //! pool: the one boot its receipt's evidence names (`boot_match`), never the current one.
 //! No endpoint-file deletion is treated as a relay retirement acknowledgement.
+pub(super) use super::cleanup_enrollment::immutable;
 use super::*;
 use crate::provider::{identity, lifecycle, state::Owner};
 use sha2::{Digest, Sha256};
@@ -55,27 +56,105 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
         &serde_json::to_vec_pretty(receipt).map_err(|_| refused())?,
     ))
 }
-pub(super) fn immutable(receipt: &Receipt) -> Result<Value, CandidateError> {
-    let mut value = serde_json::to_value(receipt).map_err(|_| refused())?;
-    {
-        // `started_from` is part of the phase (`Receipt::set_phase`).
-        let value = value.as_object_mut().ok_or_else(refused)?;
-        value.remove("phase");
-        value.remove("started_from");
-    }
-    for group in ["resources", "probes"] {
-        if let Some(items) = value.get_mut(group).and_then(Value::as_object_mut) {
-            for item in items.values_mut() {
-                item.as_object_mut().ok_or_else(refused)?.remove("phase");
-            }
-        }
-    }
-    Ok(value)
-}
 /// A graph whose start completed: ready, or (with `--report-started`) every service
 /// started. Both are live runs a dead owner may leave behind across a boot.
 fn live(phase: &str) -> bool {
     matches!(phase, "ready-observed" | STARTED_OBSERVED)
+}
+
+/// A start whose owner died before it was ready, recovered across a boot
+/// (HACK-2714): the owner's own unwind left `failed-retained`, or it died without
+/// unwinding (killed, crashed, or ended with its frontend) while `preparing` or
+/// `restoring`. Only a settled relay startup is admitted (every dependency service
+/// released or completed), so no prepared host reservation is left to a later boot.
+///
+/// A `restoring` receipt on disk is always an admitted restore: a fresh owner
+/// commits it only with its startup enrollment (`restore.rs`), and before that the
+/// acknowledged stopped receipt stays, retired as an unadmitted owner. The restore's
+/// own failure path (`retain_restore_failure`) changes nothing else in it but the
+/// phase, to `failed-retained`, which `prepare` already admits. So a `restoring`
+/// receipt whose owner died holds the same resources and evidence as the
+/// `failed-retained` one an unwind would have left, and the same cleanup retires it.
+/// A restart in progress (`restarting`), which replaces a ready generation's
+/// containers in place, keeps its refusal.
+pub(super) fn unconfirmed_start(receipt: &Receipt) -> bool {
+    matches!(
+        receipt.phase.as_str(),
+        "failed-retained" | "preparing" | "restoring"
+    ) && receipt.relay_cleanup.is_none()
+        && receipt.relay_startup.as_ref().is_some_and(|startup| {
+            startup.valid(receipt)
+                && startup.services.values().all(|service| {
+                    matches!(
+                        service.phase,
+                        startup::Phase::Released | startup::Phase::Completed
+                    )
+                })
+        })
+}
+
+/// A stop its owner left inside its enrolled relay cleanup, at `cleanup-intent`,
+/// when its VM was lost (HACK-2746, real VM: Ctrl-C, then the provider killed while
+/// the receipt read `cleanup-intent`). The relay cleanup marker is still `pending`
+/// for a boot that has ended, and the bridge selection it persisted is beside it.
+/// The cross-boot recovery admits that receipt once the pool boots again
+/// (`interrupted_enrollment` in `execute`, and in `archive_completed_prior`; the
+/// explicit cleanup's `prepare` refuses it), provided it can prove the dead relay
+/// owner: by the run's slots, or by a persisted selection its capture accepts
+/// (`bridges::cleanup::interrupted_stop_provable`). So a caller starts a stopped
+/// pool, or names `hack down --recover`, only for one this returns.
+///
+/// The ended boot is one of the pool's earlier boots, or its last recorded boot
+/// unless that boot is still live: the record says `running` and its provider is
+/// alive (the check `runtime status` makes, [`identity::provider_gone`]). A provider
+/// killed with its VM leaves the record `running` with the dead boot until
+/// `runtime recover` writes `recovered-unclean`; that boot has ended (`status` reads
+/// it `process-exited`), so it counts (#1291 review). A live boot never counts
+/// (HACK-2757): the cross-boot recovery never selects the current boot, so an owner
+/// that died while its VM kept running is not one. A provider whose state cannot
+/// be read counts as live, so nothing is promised. Selection only, read from host
+/// files; the recovery revalidates the dead owner, the ended boot and every
+/// inventory.
+pub(super) fn interrupted_stop(
+    candidate: &Candidate,
+    root: &std::path::Path,
+    receipt: &Receipt,
+    owner: &Owner,
+) -> bool {
+    let Some(marker) = receipt
+        .relay_cleanup
+        .as_ref()
+        .filter(|marker| marker.valid() && marker.phase == cleanup_enrollment::Phase::Pending)
+    else {
+        return false;
+    };
+    if receipt.phase != "cleanup-intent" || receipt.relay_startup.is_none() {
+        return false;
+    }
+    let current = owner.guest_boot_id.as_deref().filter(|_| live_boot(owner));
+    let mut boots: Vec<String> = owner.guest_boot_id.iter().cloned().collect();
+    boots
+        .extend(crate::provider::boot_history::earlier_boots(candidate, owner).unwrap_or_default());
+    let Some(old_boot) = boots.iter().find(|boot| {
+        current != Some(boot.as_str())
+            && host_relay::context(&receipt.owner, boot).is_ok_and(|context| {
+                marker.runtime == context.runtime && marker.boot == context.boot
+            })
+    }) else {
+        return false;
+    };
+    exists(&root.join("relay-cleanup-bridges.json")).unwrap_or(false)
+        && bridges::cleanup::interrupted_stop_provable(candidate, root, owner, receipt, old_boot)
+}
+
+/// Whether the pool record's boot is still live: `running`, with a provider that
+/// is not proven gone. An unreadable provider state counts as live.
+fn live_boot(owner: &Owner) -> bool {
+    owner.phase == "running"
+        && owner
+            .process
+            .as_ref()
+            .is_none_or(|process| !identity::provider_gone(process).unwrap_or(false))
 }
 
 fn validate(
@@ -99,7 +178,7 @@ fn validate(
         || intent.owner_sha256 != owner
         || !hex(owner, 64)
         || intent.old_boot.is_empty()
-        || immutable(&intent.original)? != immutable(receipt)?
+        || !cleanup_enrollment::matches_cleanup_progress(&intent.original, receipt)?
     {
         return Err(refused());
     }
@@ -154,10 +233,11 @@ pub(super) fn recovery_selection(
     }
     if exists(&root.join(FILE))? {
         let intent: Intent = state::read(&root.join(FILE))?;
-        if intent.complete_sha256.is_none() && immutable(&intent.original)? != immutable(receipt)? {
+        let matches = cleanup_enrollment::matches_cleanup_progress(&intent.original, receipt)?;
+        if intent.complete_sha256.is_none() && !matches {
             return Err(refused());
         }
-        if immutable(&intent.original)? == immutable(receipt)?
+        if matches
             && earlier.contains(&intent.old_boot)
             && intent.new_boot.as_ref() == Some(current)
         {
@@ -181,7 +261,9 @@ pub(super) fn recovery_selection(
     // A new selection may recover only the phases admitted by execute. Retained
     // stops without an intent keep their existing unadmitted/ordinary path.
     if !publication_present
-        || (!(live(&receipt.phase) || receipt.phase == "cleanup-intent")
+        || (!(live(&receipt.phase)
+            || unconfirmed_start(receipt)
+            || receipt.phase == "cleanup-intent")
             && !exists(&root.join("one-off.json"))?)
     {
         return Ok(None);
@@ -266,7 +348,7 @@ fn archive_completed_prior(
         && current.relay_cleanup.as_ref().is_some_and(|marker| {
             marker.valid() && marker.phase == cleanup_enrollment::Phase::Pending
         });
-    if (!live(&current.phase) && !interrupted_enrollment)
+    if (!live(&current.phase) && !unconfirmed_start(current) && !interrupted_enrollment)
         || selected(current)? != expected
         || prior.one_off_sha256.is_some()
         || prior
@@ -1012,7 +1094,10 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
                     })
             })
             && exists(&root.join("relay-cleanup-bridges.json"))?;
-        if (!live(&receipt.phase) && !interrupted_enrollment && one_off_sha256.is_none())
+        if (!live(&receipt.phase)
+            && !unconfirmed_start(&receipt)
+            && !interrupted_enrollment
+            && one_off_sha256.is_none())
             || receipt.relay_startup.is_none()
             || (receipt.relay_cleanup.is_some() && !interrupted_enrollment)
             || selected(&receipt)? != expected
@@ -1037,6 +1122,7 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
             &receipt,
             &old_boot,
             pin_guard.as_ref().map(|guard| guard.witness()),
+            Some(dead.process()),
         )?;
         let prior_bridges = bridges::cleanup::capture_prior_generation(&root, &bridges, &receipt)?;
         require_prior_bridge_history(&root, &bridges, &receipt, prior_bridges.as_ref())?;
@@ -1118,6 +1204,7 @@ fn execute(candidate: &Candidate, run: &str, expected: &str) -> Result<Value, Ca
                 &receipt,
                 &intent.old_boot,
                 pin_guard.as_ref().map(|guard| guard.witness()),
+                Some(dead.process()),
             )?;
             let prior = bridges::cleanup::capture_prior_generation(&root, &selection, &receipt)?;
             require_prior_bridge_history(&root, &selection, &receipt, prior.as_ref())?;
@@ -1480,7 +1567,6 @@ pub(super) fn retained(root: &std::path::Path, receipt: &Receipt) -> Result<bool
     )?;
     if intent.complete_sha256.as_deref() != Some(selected(&original_receipt)?.as_str())
         || receipt.phase != "stopped-data-retained"
-        || immutable(&intent.original)? != immutable(&original_receipt)?
     {
         return Err(refused());
     }
@@ -1655,6 +1741,67 @@ mod tests {
             one_off_sha256: None,
             enrollment: None,
         }
+    }
+    #[test]
+    fn dead_owner_selection_accepts_observed_id_and_refuses_changed_known_id() {
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let root = fixture.graph();
+        let mut owner = Owner::load(&fixture.candidate).unwrap();
+        let mut original = fixture.receipt();
+        original.set_phase("cleanup-intent");
+        let resource = original.resources.get_mut("container:web").unwrap();
+        resource.id = None;
+        resource.phase = "uncertain".into();
+        let mut selection = intent(&original);
+        let old_boot = owner
+            .guest_boot_id
+            .replace("22222222-2222-2222-2222-222222222222".into());
+        owner.previous_guest_boot_id = old_boot.clone();
+        owner.phase = "running".into();
+        selection.old_boot = old_boot.unwrap();
+        selection.new_boot = owner.guest_boot_id.clone();
+        state::write(&root.join(FILE), &selection).unwrap();
+
+        let mut current = original.clone();
+        let resource = current.resources.get_mut("container:web").unwrap();
+        resource.id = Some("a".repeat(64));
+        resource.cleanup_observed_create = true;
+        validate(
+            &selection,
+            &current,
+            &selection.original_sha256,
+            &selection.owner_sha256,
+        )
+        .unwrap();
+        let resume = |receipt: &Receipt| {
+            recovery_selection(&fixture.candidate, &root, receipt, &owner, true)
+        };
+        assert_eq!(
+            resume(&current).unwrap().as_deref(),
+            Some(selection.original_sha256.as_str())
+        );
+
+        let mut pinned = intent(&current);
+        pinned.old_boot = selection.old_boot;
+        pinned.new_boot = selection.new_boot;
+        state::write(&root.join(FILE), &pinned).unwrap();
+        assert_eq!(
+            resume(&current).unwrap().as_deref(),
+            Some(pinned.original_sha256.as_str())
+        );
+        current.resources.get_mut("container:web").unwrap().id = Some("b".repeat(64));
+        assert_eq!(
+            validate(
+                &pinned,
+                &current,
+                &pinned.original_sha256,
+                &pinned.owner_sha256
+            )
+            .unwrap_err()
+            .code,
+            refused().code
+        );
+        assert_eq!(resume(&current).unwrap_err().code, refused().code);
     }
     #[test]
     fn interrupted_bridge_selection_does_not_require_a_restored_generation() {
@@ -2216,6 +2363,95 @@ mod tests {
         foreign["entries"][0]["owner"] = json!("f".repeat(32));
         state::write(&root.join("restore-history.json"), &foreign).unwrap();
         assert!(retained(root, &later).is_err());
+    }
+
+    #[test]
+    fn a_start_lost_before_ready_is_recovered_across_boots_by_its_control_root() {
+        // HACK-2714 (real VM): the provider died after "Project started"; the owner's
+        // own unwind left `failed-retained`, with no relay cleanup marker and a
+        // control root derived from the boot it ran in.
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let mut owner = Owner::load(&fixture.candidate).unwrap();
+        let previous = owner.guest_boot_id.clone().unwrap();
+        owner.previous_guest_boot_id = Some(previous.clone());
+        owner.guest_boot_id = Some("22222222-2222-2222-2222-222222222222".into());
+        owner.phase = "running".into();
+        let mut receipt = fixture.receipt();
+        receipt.phase = "failed-retained".into();
+        receipt.relay_startup = Some(serde_json::from_value(json!({"control_only":true,"guest_root":null,"control_root":"/private/owned","control_generation":"a".repeat(32),"artifact":"e".repeat(64),"services":{}})).unwrap());
+        receipt.relay_startup.as_mut().unwrap().control_root =
+            startup::receipt_control_root(&fixture.candidate.state_root, &receipt, &previous)
+                .unwrap();
+        assert!(unconfirmed_start(&receipt));
+        let hint = |receipt: &Receipt, owner: &Owner, published: bool| {
+            recovery_selection(
+                &fixture.candidate,
+                &fixture.graph(),
+                receipt,
+                owner,
+                published,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            hint(&receipt, &owner, true),
+            Some(selected(&receipt).unwrap())
+        );
+        // An owner that died without unwinding leaves the start's own phase: a
+        // fresh start's `preparing`, or an admitted restore's `restoring`.
+        for phase in ["preparing", "restoring"] {
+            let mut starting = receipt.clone();
+            starting.phase = phase.into();
+            assert!(unconfirmed_start(&starting));
+            assert_eq!(
+                hint(&starting, &owner, true),
+                Some(selected(&starting).unwrap())
+            );
+        }
+        let mut preparing = receipt.clone();
+        preparing.phase = "preparing".into();
+        // No exited publication, or the run's own boot still current: nothing.
+        assert!(hint(&receipt, &owner, false).is_none());
+        let mut same_boot = owner.clone();
+        same_boot.guest_boot_id = Some(previous.clone());
+        assert!(hint(&receipt, &same_boot, true).is_none());
+        // A restart in progress keeps its refusal, and so does an enrolled cleanup
+        // marker or an unsettled relay startup.
+        for phase in ["restarting", "stopped-data-retained"] {
+            let mut other = receipt.clone();
+            other.phase = phase.into();
+            assert!(!unconfirmed_start(&other));
+            assert!(hint(&other, &owner, true).is_none());
+        }
+        let mut enrolled = receipt.clone();
+        let context = host_relay::context(&enrolled.owner, &previous).unwrap();
+        enrolled.relay_cleanup = Some(
+            serde_json::from_value(json!({
+                "version":1,"runtime":context.runtime,"boot":context.boot,"operation":([3;16]),
+                "effect":([4;32]),"control_root":"/private/owned","phase":"pending"
+            }))
+            .unwrap(),
+        );
+        assert!(!unconfirmed_start(&enrolled));
+        let mut unsettled = receipt.clone();
+        unsettled.relay_startup.as_mut().unwrap().control_only = false;
+        assert!(!unconfirmed_start(&unsettled));
+        // Before this change (the negative control) only a ready or started run
+        // was a cross-boot selection.
+        assert!(!live(&receipt.phase) && !live(&preparing.phase));
+        // Real VM at d19aa31a: a restore whose services had all started when its
+        // graph owner and provider were killed together leaves `started-observed`
+        // (`started_from: restoring`). It is a live run, admitted as one, while
+        // `cross_boot_start` (`unconfirmed_start`) stays false for it.
+        let mut started = receipt.clone();
+        started.phase = "restoring".into();
+        mark_started(&mut started).unwrap();
+        assert_eq!(started.phase, STARTED_OBSERVED);
+        assert!(live(&started.phase) && !unconfirmed_start(&started));
+        assert_eq!(
+            hint(&started, &owner, true),
+            Some(selected(&started).unwrap())
+        );
     }
 
     #[test]
@@ -2943,5 +3179,239 @@ mod tests {
         fs::remove_file(pending).unwrap();
         fs::remove_file(fixture.0.join("restore-history.json")).unwrap();
         assert!(require_historical_recovery(&fixture.0, &current).is_err());
+    }
+
+    #[test]
+    fn a_live_run_relay_owner_is_provable_by_its_bridge_slot_or_a_settled_relay() {
+        // HACK-2731: a run with no published port proves its dead relay owner only
+        // through a settled relay startup (`select_predecessor`), so
+        // `graph foreground-owner` reports `cross_boot_relay` false for one with
+        // neither a bridge slot nor a settled relay, and the CLI names no
+        // `hack down --recover` for it.
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let token = Owner::load(&fixture.candidate).unwrap().token;
+        let provable = |receipt: &Receipt| {
+            bridges::cleanup::relay_owner_provable(&fixture.candidate, &token, receipt)
+        };
+        let mut receipt = fixture.receipt();
+        receipt.phase = "ready-observed".into();
+        assert!(!provable(&receipt));
+        receipt.relay_startup = Some(serde_json::from_value(json!({"control_only":true,"guest_root":null,"control_root":"/private/owned","control_generation":"a".repeat(32),"artifact":"e".repeat(64),"services":{}})).unwrap());
+        assert!(provable(&receipt));
+        let mut unsettled = receipt.clone();
+        unsettled.relay_startup.as_mut().unwrap().control_only = false;
+        assert!(!provable(&unsettled));
+        assert_eq!(
+            foreground_owner(&fixture.candidate, &fixture.run).unwrap()["cross_boot_relay"],
+            false
+        );
+        // A bridge slot of this run proves it through the run's routes, whatever
+        // the relay startup; another run's slot or a foreign registry does not.
+        let registry = fixture.candidate.state_root.join("run/bridge-assignments");
+        state::private_directory(&registry).unwrap();
+        let store = |run: &str, version: u32, owner: &str| {
+            json!({"version":version,"owner":owner,"next_launch_serial":0,"slots":{"1":{
+                "reservation":"r","run":run,"service":"web","generation":"g",
+                "container_id":"c","network_id":"n","boot_id":"b","phase":"reserved"}}})
+        };
+        let write = |value: serde_json::Value| {
+            state::write(&registry.join("state.json"), &value).unwrap();
+        };
+        write(store(&receipt.run, 1, &token));
+        assert!(provable(&unsettled));
+        assert_eq!(
+            foreground_owner(&fixture.candidate, &fixture.run).unwrap()["cross_boot_relay"],
+            true
+        );
+        write(store(&"f".repeat(32), 1, &token));
+        assert!(!provable(&unsettled));
+        write(store(&receipt.run, 2, &token));
+        assert!(!provable(&unsettled));
+        // #1279 review: a registry another pool owner wrote is foreign.
+        write(store(&receipt.run, 1, &"9".repeat(32)));
+        assert!(!provable(&unsettled));
+    }
+
+    #[test]
+    fn foreground_owner_reports_an_unconfirmed_lost_removal_repair() {
+        // HACK-2731: read from the repair's host marker, so `hack down --recover`
+        // starts a stopped pool to finish it.
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let pending = |fixture: &super::super::retained_startup::tests::Fixture| {
+            foreground_owner(&fixture.candidate, &fixture.run).unwrap()["lost_removal_pending"]
+                .clone()
+        };
+        assert_eq!(pending(&fixture), false);
+        fs::write(
+            fixture.graph().join(super::super::LOST_REMOVAL_REPAIR),
+            b"{}",
+        )
+        .unwrap();
+        assert_eq!(pending(&fixture), true);
+    }
+
+    #[test]
+    fn a_stop_interrupted_inside_its_enrolled_relay_cleanup_is_a_cross_boot_stop() {
+        // HACK-2746 (real VM, 3 of 3): Ctrl-C, then the provider killed while the
+        // receipt read `cleanup-intent`. The enrolled cleanup's marker is pending for
+        // the run's boot, its bridge selection is persisted beside it, and its slots
+        // were already released. The cross-boot recovery admits that receipt
+        // (`interrupted_enrollment` in `execute`), so `graph foreground-owner`
+        // reports `cross_boot_stop` and `hack up` names `hack down --recover`.
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let owner = Owner::load(&fixture.candidate).unwrap();
+        let boot = owner.guest_boot_id.clone().unwrap();
+        let root = fixture.graph();
+        let mut receipt = fixture.receipt();
+        receipt.phase = "cleanup-intent".into();
+        let stop = |receipt: &Receipt| interrupted_stop(&fixture.candidate, &root, receipt, &owner);
+        let marker = |boot: &str, phase: &str| {
+            let context = host_relay::context(&receipt.owner, boot).unwrap();
+            serde_json::from_value::<cleanup_enrollment::RelayCleanup>(json!({
+                "version":1,"runtime":context.runtime,"boot":context.boot,"operation":([3;16]),
+                "effect":([4;32]),"control_root":"/private/owned","phase":phase
+            }))
+            .unwrap()
+        };
+        // Before HACK-2746 nothing reported it: no relay startup or marker.
+        assert!(!stop(&receipt));
+        receipt.relay_startup = Some(serde_json::from_value(json!({"control_only":true,"guest_root":null,"control_root":"/private/owned","control_generation":"a".repeat(32),"artifact":"e".repeat(64),"services":{}})).unwrap());
+        receipt.relay_cleanup = Some(marker(&boot, "pending"));
+        // The persisted selection is required.
+        assert!(!stop(&receipt));
+        let selection = |selected: serde_json::Value| {
+            json!({"version":1,"owner":owner.token,"boot":boot,"run":receipt.run,
+                "plan":receipt.plan_id,
+                "capacity":owner.application_bridge.map_or(0, |intent| intent.slots),
+                "serial":0,"selected":selected})
+        };
+        state::write(
+            &root.join("relay-cleanup-bridges.json"),
+            &selection(json!({})),
+        )
+        .unwrap();
+        assert!(stop(&receipt));
+        state::write(&root.join("state.json"), &receipt).unwrap();
+        assert_eq!(
+            foreground_owner(&fixture.candidate, &fixture.run).unwrap()["cross_boot_stop"],
+            true
+        );
+        // A confirmed marker, one of another boot, or another phase is not one.
+        let mut confirmed = receipt.clone();
+        confirmed.relay_cleanup = Some(marker(&boot, "confirmed"));
+        assert!(!stop(&confirmed));
+        let mut foreign = receipt.clone();
+        foreign.relay_cleanup = Some(marker("33333333-3333-3333-3333-333333333333", "pending"));
+        assert!(!stop(&foreign));
+        let mut ready = receipt.clone();
+        ready.phase = "ready-observed".into();
+        assert!(!stop(&ready));
+        // Without a settled relay startup, only persisted routes the recovery's
+        // capture accepts prove the dead relay owner (HACK-2757): none, nor a
+        // reserved route without its helper evidence, which that capture refuses
+        // (`bridges::cleanup` tests cover the accepted shape).
+        let mut unsettled = receipt.clone();
+        unsettled.relay_startup.as_mut().unwrap().control_only = false;
+        assert!(!stop(&unsettled));
+        state::write(
+            &root.join("relay-cleanup-bridges.json"),
+            &selection(json!({"1":{"assignment":{
+                "reservation":"r","run":receipt.run,"service":"web","generation":"g",
+                "container_id":"c","network_id":"n","boot_id":boot,"phase":"reserved"}}})),
+        )
+        .unwrap();
+        assert!(!stop(&unsettled));
+        // A selection of another plan, capacity or boot is refused by that capture.
+        for changed in [
+            json!({"plan":"9".repeat(64)}),
+            json!({"capacity":9}),
+            json!({"boot":"33333333-3333-3333-3333-333333333333"}),
+            json!({"previous_boot":"33333333-3333-3333-3333-333333333333"}),
+        ] {
+            let mut value = selection(json!({}));
+            for (key, field) in changed.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            state::write(&root.join("relay-cleanup-bridges.json"), &value).unwrap();
+            assert!(!stop(&receipt), "{changed}");
+        }
+        state::write(
+            &root.join("relay-cleanup-bridges.json"),
+            &selection(json!({})),
+        )
+        .unwrap();
+        assert!(stop(&receipt));
+    }
+
+    #[test]
+    fn an_owner_that_died_while_its_vm_kept_running_is_not_a_cross_boot_stop_but_a_killed_provider_is()
+     {
+        // HACK-2757 (review of #1290): the cross-boot recovery never selects the
+        // pool's current boot, so while the pool runs a marker of that boot is not a
+        // cross-boot stop; `hack up` and the advice do not send it to
+        // `hack down --recover`. Once the pool has booted again, the same marker is
+        // one of an earlier boot.
+        let fixture = super::super::retained_startup::tests::Fixture::new();
+        let mut owner = Owner::load(&fixture.candidate).unwrap();
+        let boot = owner.guest_boot_id.clone().unwrap();
+        let root = fixture.graph();
+        let mut receipt = fixture.receipt();
+        receipt.phase = "cleanup-intent".into();
+        receipt.relay_startup = Some(serde_json::from_value(json!({"control_only":true,"guest_root":null,"control_root":"/private/owned","control_generation":"a".repeat(32),"artifact":"e".repeat(64),"services":{}})).unwrap());
+        let context = host_relay::context(&receipt.owner, &boot).unwrap();
+        receipt.relay_cleanup = Some(
+            serde_json::from_value(json!({
+                "version":1,"runtime":context.runtime,"boot":context.boot,"operation":([3;16]),
+                "effect":([4;32]),"control_root":"/private/owned","phase":"pending"
+            }))
+            .unwrap(),
+        );
+        state::write(
+            &root.join("relay-cleanup-bridges.json"),
+            &json!({"version":1,"owner":owner.token,"boot":boot,"run":receipt.run,
+                "plan":receipt.plan_id,
+                "capacity":owner.application_bridge.map_or(0, |intent| intent.slots),
+                "serial":0,"selected":{}}),
+        )
+        .unwrap();
+        // The VM was lost and `runtime recover` ran: the pool is stopped with that
+        // boot recorded.
+        assert_ne!(owner.phase, "running");
+        assert!(interrupted_stop(
+            &fixture.candidate,
+            &root,
+            &receipt,
+            &owner
+        ));
+        // #1291 review: the provider was killed and nothing rewrote the record, so
+        // it still says `running` with the dead boot (`runtime status` reads it
+        // `process-exited`). That boot has ended: still a cross-boot stop, so the
+        // lost-VM advice and `hack up` name `hack down --recover` (HACK-2746 rows).
+        owner.phase = "running".into();
+        assert!(identity::provider_gone(owner.process.as_ref().unwrap()).unwrap());
+        assert!(interrupted_stop(
+            &fixture.candidate,
+            &root,
+            &receipt,
+            &owner
+        ));
+        // The owner died while its VM kept running: a live provider, so the boot is
+        // still current and nothing is promised.
+        owner.process = Some(identity::observe(std::process::id() as i32).unwrap());
+        assert!(!interrupted_stop(
+            &fixture.candidate,
+            &root,
+            &receipt,
+            &owner
+        ));
+        // The pool booted again: the run's boot is now an earlier one.
+        owner.previous_guest_boot_id = Some(boot.clone());
+        owner.guest_boot_id = Some("44444444-4444-4444-4444-444444444444".into());
+        assert!(interrupted_stop(
+            &fixture.candidate,
+            &root,
+            &receipt,
+            &owner
+        ));
     }
 }

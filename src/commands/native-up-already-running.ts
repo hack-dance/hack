@@ -1,4 +1,5 @@
 import { declaredComposeProfiles } from "../backends/native-profile-selection.ts";
+import { nativeServiceActive } from "../backends/native-project-builds.ts";
 import {
   type NativeProjectPsResult,
   nativeProjectPs,
@@ -58,7 +59,11 @@ export type NativeAlreadyRunning =
       readonly readiness: "warming" | "ready";
     }
   /** The graph is live and ready, but these services are not up. */
-  | { readonly kind: "partial"; readonly down: string[] };
+  | {
+      readonly kind: "partial";
+      readonly down: string[];
+      readonly resumable: boolean;
+    };
 
 /** Byte-wise order, so output does not depend on the caller's locale. */
 function byCodePoint(a: string, b: string): number {
@@ -117,14 +122,19 @@ export function classifyNativeAlreadyRunning(
     "started" | "completed" | "warming" | "down",
     string[]
   >;
+  let resumable = !startedRun;
   for (const item of result.items) {
-    by[classifyItem(item, startedRun)].push(item.service);
+    const status = classifyItem(item, startedRun);
+    by[status].push(item.service);
+    if (status === "down" && item.state !== "exited") {
+      resumable = false;
+    }
   }
   if (result.items.length === 0) {
     return { kind: "launch" };
   }
   return by.down.length > 0
-    ? { kind: "partial", down: by.down.sort(byCodePoint) }
+    ? { kind: "partial", down: by.down.sort(byCodePoint), resumable }
     : {
         kind: "running",
         started: by.started.sort(byCodePoint),
@@ -135,17 +145,33 @@ export function classifyNativeAlreadyRunning(
 }
 
 /**
- * Native `up` starts a whole project and cannot start part of a running one.
- * Naming the services and the commands that do work replaces the launcher's
- * generic refusal; nothing was started or stopped.
+ * A running service with an unmet goal cannot be resumed in place.
+ *
+ * The JSON message keeps its inline restart command. Text output shows the
+ * shared start blocker instead, with the single-line scoped restart only when
+ * the selection can be printed safely.
  */
 export function nativePartiallyRunningRefusal(
   down: readonly string[],
-  restartCommand: string
+  selection: NativeUpSelection
 ): HackCliError {
+  const restartCommand = nativeScopedCommand({ action: "restart", selection });
   return new HackCliError({
     code: "E_STARTUP_INCOMPLETE",
-    message: `Native project is already running, but these services have not reached their required state: ${down.join(", ")}. Native up cannot start part of a running project: run ${restartCommand}. Nothing was started or stopped.`,
+    message: `Native project is already running, but these services have not reached their required state: ${down.join(", ")}. To start them again, run ${restartCommand}. Nothing was started or stopped.`,
+    startBlocker: {
+      thing: "project",
+      problem: "already running with services not at their required state",
+      which: down.join(", "),
+      needs: "this start needs the running instance restarted",
+      command: canPrintStartSelection(selection)
+        ? nativeScopedCommand({
+            action: "restart",
+            selection,
+            singleLine: true,
+          })
+        : undefined,
+    },
   });
 }
 
@@ -341,6 +367,20 @@ export async function answerNativeAlreadyRunning(opts: {
       return null;
     }
     const compose = await readNativeComposeDocument(project.composeFile);
+    const names = new Set(result.items.map((item) => item.service));
+    if (
+      result.phase === "ready-observed" &&
+      isRecord(compose) &&
+      isRecord(compose.services) &&
+      Object.entries(compose.services).some(
+        ([name, service]) =>
+          !names.has(name) &&
+          isRecord(service) &&
+          nativeServiceActive(service, saved.profiles ?? [])
+      )
+    ) {
+      return null;
+    }
     observed = {
       state,
       branch,
@@ -392,7 +432,10 @@ export async function answerNativeAlreadyRunning(opts: {
     });
   }
   if (observed.state.kind === "partial") {
-    throw nativePartiallyRunningRefusal(observed.state.down, restartCommand);
+    if (observed.state.resumable) {
+      return null;
+    }
+    throw nativePartiallyRunningRefusal(observed.state.down, selection);
   }
   if (observed.state.kind === "running") {
     await opts.notifyRunning?.(observed.saved, observed.project);

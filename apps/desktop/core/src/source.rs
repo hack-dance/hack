@@ -429,9 +429,50 @@ impl From<RunError> for CopiesError {
 }
 
 pub trait Source: Send + Sync {
+    fn resource_inventory(&self) -> Result<crate::resource_inventory::InventoryReport, String> {
+        Err("Resource inventory is unavailable for this source.".into())
+    }
+
+    fn resource_removal(
+        &self,
+        _id: &str,
+        _confirmation: Option<&str>,
+    ) -> Result<crate::resource_inventory::RemovalPlan, String> {
+        Err("Resource removal is unavailable for this source.".into())
+    }
+
+    /// Preview a catalog edit, or save the exact revision previously previewed.
+    ///
+    /// # Errors
+    /// The Compose file or CLI cannot perform the requested edit.
+    fn catalog_edit(
+        &self,
+        _root: &Path,
+        _id: &str,
+        _revision: Option<&str>,
+    ) -> Result<crate::service_catalog::CatalogEdit, String> {
+        Err("Service editing is unavailable for this source".into())
+    }
+
     /// Observe the project family in the selected checkout.
     fn copies(&self, _root: &Path, _native: bool) -> Result<CopiesReport, CopiesError> {
         Err(RunError::NotFound.into())
+    }
+
+    fn config_read(
+        &self,
+        _root: Option<&Path>,
+        _field: crate::config_form::Field,
+    ) -> Result<crate::config_form::Report, &'static str> {
+        Err("Configuration is unavailable")
+    }
+    fn config_write(
+        &self,
+        _report: &crate::config_form::Report,
+        _field: crate::config_form::Field,
+        _input: &str,
+    ) -> Result<crate::config_form::Report, &'static str> {
+        Err("Configuration is unavailable")
     }
 
     /// Read names-only env metadata; diagnostics must never contain CLI output.
@@ -557,6 +598,14 @@ pub trait Source: Send + Sync {
         Err("Usage is unavailable for this source".into())
     }
 
+    /// One machine-wide, Compose-only sample, with per-container counters.
+    ///
+    /// # Errors
+    /// The CLI could not read usage or its output could not be parsed.
+    fn stats_sample(&self) -> Result<crate::stats::StatsReport, String> {
+        Err("Usage is unavailable for this source".into())
+    }
+
     /// The services of one instance whose image architecture differs from
     /// the engine's (`hack ps --json --path <root> [--branch <name>]`).
     ///
@@ -654,10 +703,11 @@ pub trait Source: Send + Sync {
         self.act(repo_root, native, branch, action)
     }
 
-    /// Run a service-scoped lifecycle action on a Compose instance.
+    /// Start a selected service on either backend, or stop or restart on Compose.
     fn act_on_service(
         &self,
         _repo_root: &Path,
+        _native: bool,
         _branch: Option<&str>,
         _compose_project: Option<&str>,
         _service: &str,
@@ -1179,6 +1229,7 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
     }
     let mut coverage = DoctorRun::machine(Ok(crate::models::DoctorReport {
         checks: vec![crate::models::DoctorCheck {
+            native_pool: None,
             id: "desktop tool coverage".into(),
             status: "unknown".into(),
             detail: note,
@@ -1323,6 +1374,7 @@ impl LiveSource {
                 let why = format!("Could not check Doctor executable discovery: {reason}");
                 let report = crate::models::DoctorReport {
                     checks: vec![crate::models::DoctorCheck {
+                        native_pool: None,
                         id: "desktop preflight".into(),
                         status: "unknown".into(),
                         detail: why.clone(),
@@ -1918,6 +1970,77 @@ impl LiveSource {
 }
 
 impl Source for LiveSource {
+    fn resource_inventory(&self) -> Result<crate::resource_inventory::InventoryReport, String> {
+        self.runner
+            .run_schema_json(&["resources", "list", "--json"], None, Duration::from_secs(60), "hack.resources.v1")
+            .map_err(|_| "Resource inventory unavailable. Check that the selected CLI supports hack resources.".into())
+    }
+
+    fn resource_removal(
+        &self,
+        id: &str,
+        confirmation: Option<&str>,
+    ) -> Result<crate::resource_inventory::RemovalPlan, String> {
+        let mut args = vec!["resources", "remove", id, "--json"];
+        if let Some(token) = confirmation {
+            args.extend(["--confirm", token]);
+        } else {
+            args.push("--dry-run");
+        }
+        self.runner
+            .run_schema_json(
+                &args,
+                None,
+                Duration::from_secs(30),
+                "hack.resource-remove.v1",
+            )
+            .map_err(|error| match error {
+                RunError::Cli(error) => error.message,
+                _ => "Resource removal could not be confirmed. Refresh the inventory.".into(),
+            })
+    }
+
+    fn config_read(
+        &self,
+        root: Option<&Path>,
+        field: crate::config_form::Field,
+    ) -> Result<crate::config_form::Report, &'static str> {
+        let root = root
+            .map(|path| trusted_root(path).map_err(|_| "Checkout unavailable"))
+            .transpose()?;
+        let runner = self.runner.fixed();
+        let mut report = crate::config_form::read(&runner, root, field)?;
+        if field.kind == crate::config_form::Kind::Overlay
+            && let Some(root) = report.root.as_deref()
+            && let crate::env::EnvView::Report(env) = self.env(root, false)
+        {
+            report.names = env
+                .overlays
+                .iter()
+                .map(|overlay| overlay.name.clone())
+                .collect();
+        }
+        Ok(report)
+    }
+
+    fn config_write(
+        &self,
+        report: &crate::config_form::Report,
+        field: crate::config_form::Field,
+        input: &str,
+    ) -> Result<crate::config_form::Report, &'static str> {
+        let runner = self.runner.fixed();
+        if runner.resolve_program().ok().as_ref() != Some(&report.executable) {
+            return Err("The selected CLI changed. Check again.");
+        }
+        if let Some(root) = &report.root
+            && trusted_root(root).ok().as_ref() != Some(root)
+        {
+            return Err("The checkout changed. Check again.");
+        }
+        crate::config_form::write(&runner, report, field, input)
+    }
+
     fn open_logs(
         &self,
         repo_root: &Path,
@@ -2069,6 +2192,25 @@ impl Source for LiveSource {
             )
             .map_err(|e| e.to_string())?;
         crate::usage::UsageReport::from_value(v)
+    }
+
+    fn stats_sample(&self) -> Result<crate::stats::StatsReport, String> {
+        let value: serde_json::Value = self
+            .runner_for(false)
+            .fixed()
+            .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
+            .run_json(
+                &["usage", "--json", "--details", "--no-host"],
+                None,
+                Self::USAGE,
+            )
+            .map_err(|e| e.to_string())?;
+        if value.get("runtime_ok").and_then(serde_json::Value::as_bool) != Some(true)
+            || value.get("error").is_some()
+        {
+            return Err("Container usage is unavailable".into());
+        }
+        serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
     fn emulated_services(
@@ -2264,9 +2406,33 @@ impl Source for LiveSource {
         })
     }
 
+    fn catalog_edit(
+        &self,
+        root: &Path,
+        id: &str,
+        revision: Option<&str>,
+    ) -> Result<crate::service_catalog::CatalogEdit, String> {
+        let root = trusted_root(root)
+            .map_err(|_| "Can’t edit this checkout. Verify ownership and write permissions.")?;
+        let mut args = vec!["service", "add", id, "--json"];
+        if let Some(revision) = revision {
+            args.extend(["--expect-revision", revision]);
+        } else {
+            args.push("--dry-run");
+        }
+        self.runner
+            .run_schema_json(&args, Some(&root), Self::READ, "hack.service-add.v1")
+            .map_err(|error| match error {
+                RunError::Cli(error) => format!("{} ({})", error.message, error.code),
+                _ => "Could not run hack service add. Check that the selected CLI supports it."
+                    .into(),
+            })
+    }
+
     fn act_on_service(
         &self,
         repo_root: &Path,
+        native: bool,
         branch: Option<&str>,
         compose_project: Option<&str>,
         service: &str,
@@ -2277,7 +2443,7 @@ impl Source for LiveSource {
         // `--service=<name>` always stays the value of the service selector.
         let stop_option = format!("--service={service}");
         let mut args = match action {
-            Action::Stop => vec![
+            Action::Stop if !native => vec![
                 "down",
                 "--json",
                 "--no-interactive",
@@ -2285,7 +2451,20 @@ impl Source for LiveSource {
                 "local",
                 &stop_option,
             ],
-            Action::Restart if !service.is_empty() && !service.starts_with('-') => {
+            Action::Start if native => {
+                validate_branch(service)?;
+                let mut args = with_branch(Action::Start.cli_args(), branch);
+                args.push(service);
+                return Ok(self
+                    .runner_for(true)
+                    .run_json_to_completion(&args, Some(&root))?);
+            }
+            Action::Start if !service.is_empty() && !service.starts_with('-') => {
+                let mut args = Action::Start.cli_args().to_vec();
+                args.extend(["--target", "local", service]);
+                args
+            }
+            Action::Restart if !native && !service.is_empty() && !service.starts_with('-') => {
                 vec![
                     "restart",
                     "--json",
@@ -3982,9 +4161,9 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         assert!(tools.unchecked.contains("docker"));
         for native in [false, true] {
             let checks = vec![
-                crate::models::DoctorCheck { id: "project".into(), status: "ok".into(), detail: format!("Found .hack/ (or legacy .dev/) at {}", root.join(".hack").display()), fix: None },
-                crate::models::DoctorCheck { id: "compose networks".into(), status: "warn".into(), detail: "Internal services attached to hack-dev without Caddy labels: worker".into(), fix: None },
-                crate::models::DoctorCheck { id: "compose backend features".into(), status: "warn".into(), detail: "External network blocks native up; select the Compose backend or documented isolatedNetworks adaptation.".into(), fix: None },
+                crate::models::DoctorCheck { native_pool: None, id: "project".into(), status: "ok".into(), detail: format!("Found .hack/ (or legacy .dev/) at {}", root.join(".hack").display()), fix: None },
+                crate::models::DoctorCheck { native_pool: None, id: "compose networks".into(), status: "warn".into(), detail: "Internal services attached to hack-dev without Caddy labels: worker".into(), fix: None },
+                crate::models::DoctorCheck { native_pool: None, id: "compose backend features".into(), status: "warn".into(), detail: "External network blocks native up; select the Compose backend or documented isolatedNetworks adaptation.".into(), fix: None },
             ];
             let mut run = DoctorRun::project(
                 "fixture",
@@ -4031,6 +4210,7 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         assert!(!tools.unchecked.contains("docker"));
         let mut runs = vec![DoctorRun::machine(Ok(crate::models::DoctorReport {
             checks: vec![crate::models::DoctorCheck {
+                native_pool: None,
                 id: "docker daemon".into(),
                 status: "error".into(),
                 detail: "validated Docker reported an engine error".into(),
@@ -4078,6 +4258,7 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             ("host tls trust", "missing host trust bundle"),
         ]
         .map(|(id, detail)| crate::models::DoctorCheck {
+            native_pool: None,
             id: id.into(),
             status: "error".into(),
             detail: detail.into(),
@@ -4231,6 +4412,7 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
                 "project",
             ]
             .map(|id| crate::models::DoctorCheck {
+                native_pool: None,
                 id: id.into(),
                 status: "ok".into(),
                 detail: "independently observed".into(),
@@ -5615,6 +5797,44 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
     }
 
     #[test]
+    fn catalog_start_uses_native_runner_and_preserves_branch() {
+        let b = std::fs::canonicalize(base("catalog-native-argv")).unwrap();
+        let hack = b.join("hack");
+        crate::test_support::script(
+            &hack,
+            "#!/bin/sh\nprintf '%s\n' \"$HACK_RUNTIME_BACKEND\" \"$@\" > \"$HACK_HOME/argv\"\necho '{\"ok\":true,\"data\":{\"action\":\"up\",\"services\":{\"failed\":[]}}}'\n",
+        );
+        let source = LiveSource::new(fixture_runner(&hack), None);
+        let project = b.join("project");
+        make_project(&project, ".hack", "docker-compose.yml");
+        let result = source.act_on_service(
+            &project,
+            true,
+            Some("test"),
+            Some("copy"),
+            "redis",
+            Action::Start,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let args = argv(&b);
+        assert_eq!(
+            args,
+            [
+                "native",
+                "up",
+                "--branch",
+                "test",
+                "--detach",
+                "--json",
+                "--no-interactive",
+                "redis",
+                "--path",
+                project.to_str().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
     fn branch_is_passed_to_logs_and_actions() {
         // Canonical once: on macOS the temp directory is reached through a
         // link (/var -> /private/var) and the runner passes canonical roots.
@@ -5736,7 +5956,13 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
             r#"#!/bin/sh
 printf '%s %s\n' "$HACK_RUNTIME_BACKEND" "$*" >> "$HACK_HOME/calls"
 case "$1" in
-  usage) echo '{"ok":true,"data":{"schema":"hack.usage.by-service.v1","project":"shop","services":[{"composeProject":"shop","service":"api","containers":1,"cpuPercent":1.5,"memUsedBytes":1048576,"memLimitBytes":null}]}}' ;;
+  usage)
+    if [ "$3" = "--details" ]; then
+      echo '{"runtime_ok":true,"containers":[{"containerId":"aaaaaaaaaaaa","project":"shop","service":"api","netInputBytes":1000,"configuredMemoryLimitBytes":67108864}]}'
+    else
+      echo '{"ok":true,"data":{"schema":"hack.usage.by-service.v1","project":"shop","services":[{"composeProject":"shop","service":"api","containers":1,"cpuPercent":1.5,"memUsedBytes":1048576,"memLimitBytes":null}]}}'
+    fi
+    ;;
   ps) echo '{"ok":true,"data":{"items":[{"Service":"api","emulated":true},{"Service":"db"}]}}' ;;
 esac
 "#,
@@ -5754,6 +5980,12 @@ esac
         let root = Path::new("/work/shop");
         let report = src.service_usage(root).unwrap();
         assert_eq!(report.for_instance("shop")["api"].cpu_percent, Some(1.5));
+        let stats = src.stats_sample().unwrap();
+        assert_eq!(stats.containers[0].net_input_bytes, Some(1000));
+        assert_eq!(
+            stats.containers[0].configured_memory_limit_bytes,
+            Some(67_108_864)
+        );
         let base = src.emulated_services(root, None).unwrap();
         assert_eq!(base, std::collections::BTreeSet::from(["api".to_owned()]));
         src.emulated_services(root, Some("preview")).unwrap();
@@ -5767,6 +5999,7 @@ esac
             calls.lines().collect::<Vec<_>>(),
             vec![
                 "compose usage --json --by-service --path /work/shop",
+                "compose usage --json --details --no-host",
                 "compose ps --json --path /work/shop",
                 "compose ps --json --branch preview --path /work/shop",
             ]

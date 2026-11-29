@@ -335,7 +335,7 @@ Runs the command array in .hack/dev.json from its repository root. The runner ow
 
 ## `hack up [services...]`
 
-Start project services (docker compose up)
+Start the project or selected services
 
 ### Usage
 
@@ -399,11 +399,13 @@ hack down [options]
 | `--service <name>` | Stop only this local Compose service, keeping its containers and project resources |
 | `--timeout <seconds>` | Compose backend: container stop timeout in seconds (0-600) passed to docker compose down --timeout |
 | `--prune-caches` | After down, remove confirmed Compose-owned disposable cache volumes |
-| `--remove-data` | Native backend: delete a stopped project's owned data volumes so the next up starts fresh (asks first) |
+| `--remove-data` | Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first) |
 | `--yes` | Confirm --prune-caches or --remove-data without prompting |
 | `--json` | Output JSON (machine-readable) |
 | `--progress` | With --json: stream ndjson progress lines before the result envelope (Compose backend) |
 | `--recover` | Explicitly reconcile an interrupted native stop, or stop the services of a native run whose foreground owner exited, while retaining data |
+| `--timings` | Native backend: print the command timeline to stderr |
+| `--timings-file <file>` | Native backend: write command timing records to a new JSONL file |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -468,6 +470,8 @@ hack ps [options]
 | `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--profile <name[,name...]>` | Enable one or more compose profiles (comma-separated) |
 | `--json` | Output JSON (machine-readable) |
+| `--timings` | Native backend: print the command timeline to stderr |
+| `--timings-file <file>` | Native backend: write command timing records to a new JSONL file |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -707,6 +711,61 @@ hack files cat <service> <container-path> [options]
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--expect-compose-project <name>` | Require this exact local Compose project |
 | `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+
+## `hack service`
+
+Manage catalog services in a Compose project
+
+### Usage
+
+```bash
+hack service <subcommand> [options]
+```
+
+### Subcommands
+
+| Command | Summary |
+| --- | --- |
+| `hack service add <catalog-id>` | Add a catalog service to the project's Compose file |
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack service add <catalog-id>`
+
+Add a catalog service to the project's Compose file
+
+### Usage
+
+```bash
+hack service add <catalog-id> [options]
+```
+
+### Arguments
+
+| Arg | Description |
+| --- | --- |
+| `catalog-id` | redis, postgres, mysql, mongodb, minio, or mailpit |
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
+| `--json` | Output JSON (machine-readable) |
+| `--name <service>` | Use a custom Compose service name |
+| `--dry-run` | Show the diff without saving |
+| `--expect-revision <revision>` | Save only if the dry-run revision still matches |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -1896,6 +1955,78 @@ hack projects prune [options]
 | `--include-global` | Include global infra projects under ~/.hack (e.g. logging stack) |
 | `--dry-run` | Report prune candidates without changing registry entries or containers |
 | `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+
+## `hack resources`
+
+Inspect and clean up Hack-managed resources
+
+### Usage
+
+```bash
+hack resources <subcommand> [options]
+```
+
+### Subcommands
+
+| Command | Summary |
+| --- | --- |
+| `hack resources list` | List observed Hack resources and disk use |
+| `hack resources remove <id>` | Preview or confirm removal of a verified unused resource |
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack resources list`
+
+List observed Hack resources and disk use
+
+### Usage
+
+```bash
+hack resources list [options]
+```
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack resources remove <id>`
+
+Preview or confirm removal of a verified unused resource
+
+### Usage
+
+```bash
+hack resources remove <id> [options]
+```
+
+### Arguments
+
+| Arg | Description |
+| --- | --- |
+| `id` | A container:<id> or volume:<name> from resources list |
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--json` | Output JSON (machine-readable) |
+| `--dry-run` | Show exactly what would be removed without changing anything |
+| `--confirm <token>` | Confirm the exact removal reviewed with --dry-run |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |

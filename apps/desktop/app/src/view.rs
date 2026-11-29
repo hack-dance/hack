@@ -134,8 +134,10 @@ pub struct HackApp {
     pub(crate) source: Arc<dyn Source>,
     pub(crate) logs: crate::logs_view::LogsPane,
     pub(crate) tab: usize,
+    pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     pub(crate) sidebar_menu: Option<String>,
     pub(crate) changes: crate::changes_view::ChangesPane,
+    pub(crate) configuration: crate::config_view::Configuration,
     pub(crate) catalog: crate::service_catalog::ServiceCatalog,
     pub(crate) service_pane: crate::service_view::ServicePane,
     pub(crate) service_focus: gpui_kit::FocusHandle,
@@ -180,6 +182,7 @@ pub struct HackApp {
     /// Resource use of the shown instance (Services tab).
     pub(crate) usage: Option<crate::usage_view::UsageState>,
     pub(crate) usage_loading: bool,
+    pub(crate) stats: crate::stats_view::ServiceStats,
     /// [`Self::hackd_evidence_key`] when hackd was last read: a project read
     /// that changes it makes the stored read stale.
     pub(crate) hackd_evidence_seen: String,
@@ -221,16 +224,30 @@ impl HackApp {
             }
         })
         .detach();
+        let config_input = cx.new(|cx| InputState::new(window, cx).placeholder("Setting value"));
+        cx.subscribe(
+            &config_input,
+            |this: &mut HackApp, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.configuration.clear_feedback();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let mut this = Self {
             model: AppModel::new(),
             source,
             logs,
             tab: 0,
+            resource_inventory: Default::default(),
             sidebar_menu: None,
             changes: Default::default(),
+            configuration: crate::config_view::Configuration::new(config_input),
             catalog: crate::service_catalog::ServiceCatalog {
                 input: catalog_input,
                 selected: 0,
+                edit: None,
             },
             service_pane: Default::default(),
             service_focus: cx.focus_handle(),
@@ -260,6 +277,7 @@ impl HackApp {
             upgrade: crate::upgrade_view::UpgradePane::default(),
             usage: None,
             usage_loading: false,
+            stats: Default::default(),
             hackd_evidence_seen: String::new(),
             action_started: std::collections::HashMap::new(),
             setup: Default::default(),
@@ -492,6 +510,7 @@ impl HackApp {
             self.sidebar_menu = None;
         }
         if selection_changed {
+            self.configuration.invalidate_project();
             // Only accepted snapshots may invalidate a tail or replace a
             // stream. Root/backend changes also change stream ownership.
             self.files = Default::default();
@@ -574,11 +593,13 @@ impl HackApp {
         let query = match name {
             "catalog-empty" => "unlisted",
             "catalog-all" => "",
+            "catalog-search" | "catalog-diff" | "catalog-saved" | "catalog-native-saved" => "redis",
             _ => "postgres",
         };
         self.catalog
             .input
             .update(cx, |input, cx| input.set_value(query, window, cx));
+        self.show_catalog_edit_fixture(name);
     }
 
     /// Fixtures: mark an action as in flight without running it.
@@ -775,6 +796,18 @@ impl HackApp {
         if !valid_service {
             return;
         }
+        self.dispatch_service_action(key, root, false, service, action, cx);
+    }
+
+    pub(crate) fn dispatch_service_action(
+        &mut self,
+        key: InstanceKey,
+        root: PathBuf,
+        native: bool,
+        service: &str,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
         if !self.live || !self.model.start_service_action(&key, service) {
             return;
         }
@@ -793,6 +826,7 @@ impl HackApp {
                 .spawn(async move {
                     source.act_on_service(
                         &root,
+                        native,
                         branch.as_deref(),
                         compose_project.as_deref(),
                         &service,
@@ -1163,6 +1197,7 @@ impl HackApp {
         if before != after {
             self.clear_selected_service();
             self.model.source_changed();
+            self.configuration.invalidate();
             self.changes = Default::default();
             self.action_started.clear();
             self.copies = Default::default();
@@ -1180,6 +1215,7 @@ impl HackApp {
             // The upgrade and usage reads were the previous CLI's.
             self.upgrade = crate::upgrade_view::UpgradePane::default();
             self.usage = None;
+            self.reset_stats_source();
             if self.pane == Pane::Upgrade {
                 self.load_upgrade(cx);
             }
@@ -1346,6 +1382,18 @@ impl HackApp {
                 .on_click(cx.listener(|this, _, _, cx| this.open_upgrade(cx))),
             )
             .child(
+                machine_row("resources", Glyph::Container, "Resources", div(), ui)
+                    .when(self.pane == Pane::Resources, |d| d.bg(p.surface_1))
+                    .on_click(cx.listener(|this, _, _, cx| this.show_resources(cx))),
+            )
+            .child(
+                machine_row("configuration", Glyph::Pencil, "Configuration", div(), ui)
+                    .when(self.pane == Pane::Configuration, |d| d.bg(p.surface_1))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_configuration(window, cx)),
+                    ),
+            )
+            .child(
                 machine_row(
                     "doctor",
                     Glyph::Stethoscope,
@@ -1368,6 +1416,23 @@ impl HackApp {
             })
             .child(projects)
             .child(machine)
+    }
+
+    pub(crate) fn observed_pool(&self) -> Option<hack_desktop_core::models::NativePoolReport> {
+        if self.doctor.stale {
+            return None;
+        }
+        match &self.doctor.result {
+            DoctorStateView::Loaded(view) => view.native_pool,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn show_resources(&mut self, cx: &mut Context<Self>) {
+        self.pane = Pane::Resources;
+        self.user_navigated();
+        self.refresh_resource_inventory(cx);
+        cx.notify();
     }
 
     /// Routing and DNS: from the last completed Doctor run when there is
@@ -1970,6 +2035,13 @@ impl HackApp {
 }
 
 impl HackApp {
+    #[cfg(hack_terminal)]
+    fn stats_tab_open(&self) -> bool {
+        self.pane == Pane::Project
+            && self.selected_service().is_some()
+            && self.service_pane.tab == crate::service_view::ServiceTab::Stats
+    }
+
     /// The panel's window-level handlers: drag the handle, and the panel
     /// actions wherever focus is.
     #[cfg(hack_terminal)]
@@ -2004,7 +2076,7 @@ impl HackApp {
         .on_action(cx.listener(|this, _: &ToggleMaximize, _, cx| {
             if this.panels.command.visible() {
                 this.make_command_taller(cx);
-            } else {
+            } else if !this.stats_tab_open() {
                 this.toggle_maximize(cx);
             }
         }))
@@ -2021,17 +2093,17 @@ impl HackApp {
         .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
             if this.panels.command.visible() {
                 this.close_command_drawer(cx);
-            } else {
+            } else if !this.stats_tab_open() {
                 this.close_active_tab(window, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &NextTab, window, cx| {
-            if !this.panels.command.visible() {
+            if !this.panels.command.visible() && !this.stats_tab_open() {
                 this.step_tab(true, window, cx);
             }
         }))
         .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
-            if !this.panels.command.visible() {
+            if !this.panels.command.visible() && !this.stats_tab_open() {
                 this.step_tab(false, window, cx);
             }
         }))
@@ -2071,12 +2143,19 @@ impl Render for HackApp {
             None
         };
         let main: AnyElement = match &list.phase {
+            _ if self.pane == Pane::Configuration => self.render_configuration(&ui, cx),
             _ if self.pane == Pane::BannersSheet => crate::health_fixtures::banners(&ui, cx),
             _ if self.pane == Pane::ErrorsSheet => {
                 crate::health_fixtures::errors(self, &ui, window, cx)
             }
             // Setup applies whatever the project list shows, a missing CLI
             // included.
+            _ if self.pane == Pane::Resources
+                && (self.live || self.resource_inventory.report.is_some()) =>
+            {
+                crate::resource_inventory_view::render(self, &ui, cx).into_any_element()
+            }
+            _ if self.pane == Pane::Resources => crate::resources_view::render(self, &ui, cx),
             _ if self.pane == Pane::Hackd => crate::machine_view::render(self, &ui, cx),
             _ if self.pane == Pane::Upgrade => crate::upgrade_view::render(self, &ui, cx),
             _ if self.pane == Pane::Setup => crate::setup_view::render(self, &ui, cx),
@@ -2288,6 +2367,97 @@ mod tests {
         let mut m = AppModel::new();
         m.apply(Event::Refreshed(FixtureSource(f).snapshot()));
         m.list()
+    }
+
+    #[cfg(all(feature = "screenshots", hack_terminal))]
+    #[test]
+    fn stats_keeps_the_hidden_shell_open_and_selected() {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{HeadlessAppContext, WindowOptions};
+        use hack_desktop_term::actions::CloseTab;
+        use hack_desktop_term::launch::{Launch, SessionKind, SessionPlan};
+        use hack_desktop_term::pty::PtyOptions;
+        use hack_desktop_term::terminal::{Status, TerminalCore};
+        use hack_desktop_term::view::TerminalView;
+
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_kit::NoopTextSystem::new()),
+            Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        let (handle, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        focus: false,
+                        show: false,
+                        ..crate::window_options()
+                    },
+                    cx,
+                    |window, cx| {
+                        cx.new(|cx| {
+                            let mut app = HackApp::new(
+                                Arc::new(FixtureSource(Fixture::Usage)),
+                                false,
+                                window,
+                                cx,
+                            );
+                            app.select("storefront");
+                            app
+                        })
+                    },
+                )
+            })
+            .unwrap();
+
+        let (sessions, shell) = cx
+            .update_window(handle, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.ensure_panel(window, cx);
+                    let key = app.model.selected_key().unwrap();
+                    let sessions = app.panels.by_key[&key].sessions.clone();
+                    let mut options = PtyOptions::new("/bin/sh")
+                        .arg("-c")
+                        .arg("IFS= read -r line");
+                    options.env_clear = true;
+                    let core = TerminalCore::session(SessionPlan {
+                        attempts: vec![Launch {
+                            kind: SessionKind::HostShell { shell: "sh".into() },
+                            options,
+                        }],
+                    })
+                    .unwrap();
+                    let shell = cx.new(|cx| TerminalView::from_core(core, cx));
+                    sessions.update(cx, |panel, cx| panel.add_tab(shell.clone(), window, cx));
+                    app.select_service(key, "api".into(), window, cx);
+                    app.set_service_tab(crate::service_view::ServiceTab::Stats, window, cx);
+                    app.search.update(cx, |search, cx| search.focus(window, cx));
+                    (sessions, shell)
+                })
+            })
+            .unwrap();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(CloseTab), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.stats_tab_open());
+                app.clear_selected_service();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(sessions.read(cx).active(), Some(&shell));
+            assert_eq!(shell.read(cx).status(), &Status::Running);
+            window.dispatch_action(Box::new(CloseTab), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(sessions.read(cx).tab_count(), 1));
     }
 
     #[test]

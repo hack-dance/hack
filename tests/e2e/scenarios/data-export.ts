@@ -226,7 +226,11 @@ export const dataExportScenario: Scenario = {
           /^-rw-r----- +(?:\d+ +)?1234(?:\/| +)5678 .* \.\/d\/secret$/m.test(
             listing.stdout
           ) &&
-          /^l.* \.\/link -> a\.txt$/m.test(listing.stdout) &&
+          // `link2` is a hard link to the symlink `link`; tar archives
+          // whichever name it reads first as the symlink and the other as a
+          // hard link to it, and readdir order is not fixed.
+          /^l.* \.\/link2? -> a\.txt$/m.test(listing.stdout) &&
+          /^h.* \.\/link2? link to \.\/link2?$/m.test(listing.stdout) &&
           /^-.* \.\/a\.txt$/m.test(listing.stdout),
         message: `tar should keep owner, mode and the symlink:\n${listing.stdout}`,
       });

@@ -122,10 +122,11 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
     let gate = publication_gate::Guard::acquire(candidate)?;
     let target = retention::consumed(candidate, run)?;
     if absent(&target)? {
-        // Before `graph prune` commits its marker, say so rather than "no such file".
+        // No marker: the prune never committed, or housekeeping already expired
+        // the marker of a finished retirement. Say so rather than "no such file".
         return Err(error(
             "graph_host_root_retirement",
-            "Graph prune is not fully committed.",
+            "Graph prune is not committed for this run, or its retirement record has expired.",
         ));
     }
     state::check_private_directory(&target)?;

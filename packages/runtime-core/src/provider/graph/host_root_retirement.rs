@@ -132,9 +132,10 @@ fn lock_lifecycle(
     }
 }
 
-/// Unlink a quarantined relay's lifecycle store: after checking the held lock,
-/// its settled journal, then the lock, then the directory. Each step checks the recorded identity, so a retry
-/// resumes after whichever step an interruption ended.
+/// Unlink a quarantined relay's lifecycle store. After checking the held lock,
+/// remove its settled journal, then the lock, then the directory. Each step
+/// checks the recorded identity, so a retry resumes after whichever step an
+/// interruption ended.
 fn retire_lifecycle(
     target: &Path,
     selection: &Selection,

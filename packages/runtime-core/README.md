@@ -892,7 +892,10 @@ history format. Stable v4 uses its separate state and is unaffected.
 ## How a provider pin bump is qualified
 
 [`provider-pins.json`](provider-pins.json) pins SmolVM, the guest Docker engine and
-the BuildKit client by version, SHA-256 and exact `size_bytes`. Bump about every four weeks, or sooner
+the BuildKit client by version, SHA-256 and exact `size_bytes`. The SmolVM pin is Hack's
+build of an upstream release (`smolvm.upstream`) with patched host libraries; how it is
+built, reproduced, published and upgraded in place is in
+[`provider-patches/README.md`](provider-patches/README.md). Bump about every four weeks, or sooner
 for a security fix, so each bump stays small enough to review against upstream notes.
 
 1. Read every upstream release note since the current pin and record, for each
@@ -938,7 +941,10 @@ for a security fix, so each bump stays small enough to review against upstream n
    step's pools are stopped and shown gone before the next step; if that cannot be
    shown, the remaining steps are skipped.
 4. A home prepared under one pin refuses another pin (`provider_pin_changed`);
-   say so in the release notes, because users prepare a fresh candidate home.
+   say so in the release notes, because users prepare a fresh candidate home. The one
+   exception is a Hack build of the same upstream release that changes only host-side
+   files: list the pin it replaces in `SMOLVM.upgrades_from` (`artifact::Predecessor`)
+   and setup upgrades such homes in place (`upgrade_available`).
 
 ### What the qualification script does
 

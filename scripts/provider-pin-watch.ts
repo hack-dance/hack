@@ -432,6 +432,11 @@ export interface Delta {
   advisories: AffectingAdvisory[];
   /** The release listing stopped at its paging bound before reaching the pin. */
   truncated: boolean;
+  /**
+   * Hack's own build of the pinned upstream release (for example `1.35.4-hack.1`), when
+   * the pin names one; `pinned` is then the upstream version it is compared by.
+   */
+  build?: string;
 }
 
 /** Stable releases newer than the pinned version, oldest first, classified; and advisories. */
@@ -569,7 +574,7 @@ export function renderBody(
     const unread = entry.advisories.length - certain.length;
     const advised = `${certain.length}${unread > 0 ? ` (+${unread} to read)` : ""}`;
     lines.push(
-      `| ${entry.component.label} | ${entry.pinned} | ${latest} | ${behind} | ${advised} |`
+      `| ${entry.component.label} | ${entry.pinned}${entry.build ? ` (Hack build ${entry.build} with local patches)` : ""} | ${latest} | ${behind} | ${advised} |`
     );
   }
   for (const entry of deltas) {
@@ -610,16 +615,51 @@ export function renderBody(
   return `${lines.join("\n")}\n`;
 }
 
+/**
+ * The upstream version each watched component is compared by. A pin for Hack's own build
+ * of an upstream release (SmolVM's `upstream` block, see
+ * `packages/runtime-core/provider-patches/README.md`) is compared by that release.
+ */
 export function readPins(path: string): Map<string, string> {
-  const value: unknown = JSON.parse(readFileSync(path, "utf8"));
   const pins = new Map<string, string>();
+  for (const [key, { upstream }] of readPinVersions(path)) {
+    pins.set(key, upstream);
+  }
+  return pins;
+}
+
+/** Hack's build version for each component whose pin names one (`version` beside `upstream`). */
+export function readBuilds(path: string): Map<string, string> {
+  const builds = new Map<string, string>();
+  for (const [key, { build }] of readPinVersions(path)) {
+    if (build) {
+      builds.set(key, build);
+    }
+  }
+  return builds;
+}
+
+function readPinVersions(
+  path: string
+): Map<string, { upstream: string; build?: string }> {
+  const value: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const pins = new Map<string, { upstream: string; build?: string }>();
   for (const component of COMPONENTS) {
     const entry = (value as Record<string, unknown>)[component.key];
-    const version = (entry as Record<string, unknown> | undefined)?.version;
+    const version = isRecord(entry) ? entry.version : undefined;
     if (typeof version !== "string") {
       throw new Error(`provider-pins.json has no ${component.key}.version`);
     }
-    pins.set(component.key, version);
+    const upstream = isRecord(entry) ? entry.upstream : undefined;
+    if (upstream === undefined) {
+      pins.set(component.key, { upstream: version });
+    } else if (isRecord(upstream) && typeof upstream.version === "string") {
+      pins.set(component.key, { upstream: upstream.version, build: version });
+    } else {
+      throw new Error(
+        `provider-pins.json has no ${component.key}.upstream.version`
+      );
+    }
   }
   return pins;
 }
@@ -1195,20 +1235,21 @@ export async function main(
     "../packages/runtime-core/provider-pins.json"
   );
   const pins = readPins(pinPath);
+  const builds = readBuilds(pinPath);
   const availability = await checkPinnedUrls(readPinnedFiles(pinPath), fetcher);
   const deltas: Delta[] = [];
   for (const component of COMPONENTS) {
     const pinned = pins.get(component.key) as string;
     const { releases, truncated } = await github.releases(component);
-    deltas.push(
-      delta(
-        component,
-        pinned,
-        releases,
-        await github.advisories(component),
-        truncated
-      )
+    const entry = delta(
+      component,
+      pinned,
+      releases,
+      await github.advisories(component),
+      truncated
     );
+    const build = builds.get(component.key);
+    deltas.push(build ? { ...entry, build } : entry);
   }
   const existing = await github.findIssue(repository);
   const next = plan(

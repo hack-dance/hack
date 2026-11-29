@@ -1296,13 +1296,22 @@ export class Qualification {
         (pins.buildx as Record<string, string>).archive_sha256
     );
     if (this.options.upstreamChecksums) {
-      const name = String(smolvm.url).split("/").pop();
+      // Hack's build is checked against the upstream file it was made from; the build
+      // script checks that the two differ only in the rebuilt library.
+      const upstream = (pins.smolvm as Record<string, unknown>).upstream as
+        | Record<string, string>
+        | undefined;
+      const name = String(upstream?.url ?? smolvm.url)
+        .split("/")
+        .pop();
       const line = readFileSync(this.options.upstreamChecksums, "utf8")
         .split("\n")
         .find((row) => row.trim().endsWith(` ${name}`));
       this.check(
-        "archive matches upstream checksums.sha256",
-        line?.split(/\s+/)[0] === actual,
+        upstream
+          ? "pinned upstream archive matches upstream checksums.sha256"
+          : "archive matches upstream checksums.sha256",
+        line?.split(/\s+/)[0] === (upstream?.archive_sha256 ?? actual),
         line ?? "missing"
       );
     }
@@ -1315,7 +1324,12 @@ export class Qualification {
       "-C",
       extract,
     ]);
-    const tree = join(extract, `smolvm-${smolvm.version}-darwin-arm64`);
+    // Hack's build keeps the upstream directory name (`directory`); older pins did not
+    // record one and used the version.
+    const tree = join(
+      extract,
+      smolvm.directory ?? `smolvm-${smolvm.version}-darwin-arm64`
+    );
     const listed = readFileSync(join(tree, "checksums.txt"), "utf8")
       .trim()
       .split("\n");

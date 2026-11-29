@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -7,6 +8,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -161,7 +163,12 @@ process.exit(1);
   return { projectRoot, env, calls, observe };
 }
 
-async function up(f: Awaited<ReturnType<typeof fixture>>, json: boolean) {
+async function up(
+  f: Awaited<ReturnType<typeof fixture>>,
+  json: boolean,
+  path = f.projectRoot,
+  extra: readonly string[] = []
+) {
   const child = Bun.spawn(
     [
       process.execPath,
@@ -170,7 +177,8 @@ async function up(f: Awaited<ReturnType<typeof fixture>>, json: boolean) {
       "-d",
       ...(json ? ["--json"] : []),
       "--path",
-      f.projectRoot,
+      path,
+      ...extra,
     ],
     { cwd: f.projectRoot, env: f.env, stdout: "pipe", stderr: "pipe" }
   );
@@ -216,4 +224,41 @@ test.each([
   // Only setup inspection and the one read-only observation reached the runtime.
   const calls = (await readFile(f.calls, "utf8")).trim().split("\n");
   expect(calls).toEqual([f.observe]);
+}, 90_000);
+
+test("a symlinked --path to a running authored project is answered by its real root", async () => {
+  const f = await fixture();
+  // Outside the project, so ancestor discovery cannot find the real root.
+  const links = await realpath(
+    await mkdtemp(join(tmpdir(), "native-up-authored-cli-link-"))
+  );
+  roots.push(links);
+  const link = join(links, "project");
+  await symlink(f.projectRoot, link);
+  const result = await up(f, true, link);
+  expect({ exitCode: result.exitCode, stderr: result.stderr }).toMatchObject({
+    exitCode: 0,
+  });
+  expect(JSON.parse(result.stdout).data).toMatchObject({
+    alreadyRunning: true,
+    project: "authored-running",
+  });
+  const calls = (await readFile(f.calls, "utf8")).trim().split("\n");
+  expect(calls).toEqual([f.observe]);
+}, 90_000);
+
+test.each([
+  true,
+  false,
+])("up -d SERVICE on an authored project refuses as unsupported before launching (json=%s)", async (json) => {
+  // Native up accepts service names (HACK-2633); authored up does not yet.
+  // The detached child would refuse it where the launcher cannot hear it.
+  const f = await fixture();
+  const result = await up(f, json, f.projectRoot, ["web"]);
+  expect(result.exitCode).not.toBe(0);
+  const output = `${result.stdout}${result.stderr}`;
+  expect(output).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(output).not.toContain("E_STARTUP_INCOMPLETE");
+  // Nothing past setup inspection reached the runtime: no observe, no start.
+  expect(existsSync(f.calls)).toBe(false);
 }, 90_000);

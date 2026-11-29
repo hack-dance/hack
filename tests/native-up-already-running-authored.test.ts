@@ -1,12 +1,26 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { NativeAuthoredProjectStatus } from "../src/backends/native-authored-project-observe.ts";
 import {
   answerNativeAlreadyRunning,
   nativeAuthoredProjectName,
+  savedAuthoredSelection,
+  selectNativeAuthoredUp,
 } from "../src/commands/native-up-already-running.ts";
+import {
+  createNativeEnvFingerprintEntry,
+  type NativeEnvSelection,
+  saveNativeEnvFingerprint,
+} from "../src/lib/native-env-fingerprint-state.ts";
 
 /**
  * HACK-2620. `hack up -d` on an authored (`.hack/hack.project.json`) project
@@ -60,7 +74,10 @@ async function answer(opts: {
   readonly json: boolean;
   readonly result: NativeAuthoredProjectStatus | Error;
   readonly branch?: string | null;
-  readonly env?: string;
+  readonly env?: string | null;
+  readonly profiles?: readonly string[];
+  /** The selectors the run started with; omitted: none recorded. */
+  readonly saved?: NativeEnvSelection | null;
 }) {
   const projectRoot = await authoredProject(
     JSON.stringify({ name: "authored-fixture" })
@@ -73,6 +90,7 @@ async function answer(opts: {
     }
   );
   const observed: unknown[] = [];
+  const selections: unknown[] = [];
   try {
     const code = await answerNativeAlreadyRunning({
       native: {
@@ -80,7 +98,7 @@ async function answer(opts: {
         home: join(projectRoot, "home"),
       },
       json: opts.json,
-      selection: { path: projectRoot, env: opts.env },
+      selection: { path: projectRoot, env: opts.env, profiles: opts.profiles },
       resolveAuthored: async () => ({
         projectRoot,
         branch: opts.branch ?? null,
@@ -95,8 +113,12 @@ async function answer(opts: {
         }
         return opts.result;
       },
+      authoredSelection: async (scope) => {
+        selections.push(scope);
+        return opts.saved ?? null;
+      },
     });
-    return { code, stdout: stdout.join(""), observed };
+    return { code, stdout: stdout.join(""), observed, selections };
   } finally {
     write.mockRestore();
   }
@@ -192,14 +214,117 @@ test("a live authored project with a service down is refused with the partial-ru
   ).rejects.toMatchObject({ code: "E_STARTUP_INCOMPLETE" });
 });
 
-test("an env selection on authored up is left to the authored start, which refuses it", async () => {
+test("authored up -d without an env or profile selection does not read the saved selection", async () => {
+  const result = await answer({
+    json: true,
+    result: status("ready-observed", [web]),
+  });
+  expect(result.code).toBe(0);
+  expect(result.selections).toHaveLength(0);
+});
+
+test("the env and profile selection the authored run started with is answered as already running", async () => {
+  for (const requested of [
+    { env: "staging" },
+    { profiles: ["b", "a"] },
+    { env: "staging", profiles: ["a", "b"] },
+  ]) {
+    const result = await answer({
+      json: true,
+      ...requested,
+      saved: { overlay: "staging", profiles: ["a", "b"] },
+      result: status("ready-observed", [web]),
+    });
+    expect(result.code).toBe(0);
+    expect(result.selections).toEqual([
+      expect.objectContaining({ run: "a".repeat(32), branch: null }),
+    ]);
+    expect(JSON.parse(result.stdout).data.alreadyRunning).toBe(true);
+  }
+});
+
+test("a different or unknown env or profile selection on a running authored project is refused, not launched", async () => {
+  for (const [requested, saved] of [
+    [{ env: "staging" }, { overlay: "preview", profiles: [] }],
+    [{ env: "staging" }, { profiles: [] }],
+    [{ env: null }, { overlay: "staging" }],
+    [{ profiles: ["a"] }, { profiles: ["a", "b"] }],
+    [{ profiles: ["a"] }, {}],
+    [{ env: "staging" }, null],
+  ] as const) {
+    const refused = answer({
+      json: true,
+      ...requested,
+      saved,
+      result: status("ready-observed", [web]),
+    });
+    await expect(refused).rejects.toMatchObject({
+      code: "E_STARTUP_INCOMPLETE",
+      message: expect.stringContaining(
+        "different or unknown environment/profile selection"
+      ),
+    });
+  }
+});
+
+test("an authored project that is not running launches as before whatever its selection", async () => {
   const result = await answer({
     json: true,
     env: "staging",
-    result: status("ready-observed", [web]),
+    result: {
+      backend: "native",
+      status: "not_started",
+      run: null,
+      phase: null,
+      items: [],
+    },
   });
   expect(result.code).toBeNull();
-  expect(result.observed).toHaveLength(0);
+  expect(result.selections).toHaveLength(0);
+});
+
+test("the saved authored selection is the env record of the same run only", async () => {
+  const projectRoot = await authoredProject(JSON.stringify({ name: "x" }));
+  const projectDir = join(projectRoot, ".hack");
+  const run = "b".repeat(32);
+  expect(
+    await savedAuthoredSelection({ projectDir, branch: null, run })
+  ).toBeNull();
+  await saveNativeEnvFingerprint(
+    { projectDir, owner: "authored", branch: null },
+    createNativeEnvFingerprintEntry({
+      owner: "authored",
+      run,
+      fingerprint: { version: 1, salt: "c".repeat(32), services: {} },
+      selection: { overlay: "staging", profiles: ["a"] },
+    })
+  );
+  expect(
+    await savedAuthoredSelection({ projectDir, branch: null, run })
+  ).toEqual({ overlay: "staging", profiles: ["a"] });
+  expect(
+    await savedAuthoredSelection({
+      projectDir,
+      branch: null,
+      run: "d".repeat(32),
+    })
+  ).toBeNull();
+  expect(
+    await savedAuthoredSelection({ projectDir, branch: "feature", run })
+  ).toBeNull();
+});
+
+test("a symlinked --path selects the authored project by its real root", async () => {
+  const projectRoot = await authoredProject(JSON.stringify({ name: "x" }));
+  const links = await realpath(
+    await mkdtemp(join(tmpdir(), "native-up-authored-link-"))
+  );
+  roots.push(links);
+  const link = join(links, "project");
+  await symlink(projectRoot, link);
+  expect(
+    await selectNativeAuthoredUp({ cwd: links, path: link, branch: "feature" })
+  ).toEqual({ projectRoot, branch: "feature" });
 });
 
 test("the authored name is the manifest's name; a missing or unreadable name is not authored", async () => {

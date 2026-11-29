@@ -656,6 +656,7 @@ import { displayNativePs } from "./native-ps-display.ts";
 import {
   answerNativeAlreadyRunning,
   explainUnconfirmedNativeDetachedStart,
+  refuseAuthoredTargetedUp,
   selectNativeAuthoredUp,
 } from "./native-up-already-running.ts";
 import {
@@ -8136,6 +8137,11 @@ async function handleUpUnlocked({
       options: args.options,
     });
     if (args.positionals.services?.length) {
+      await refuseAuthoredTargetedUp({
+        cwd: ctx.cwd,
+        path: args.options.path,
+        project: args.options.project,
+      });
       await reportNativeLocalDirectoriesBeforeLaunch({
         ctx,
         path: args.options.path,

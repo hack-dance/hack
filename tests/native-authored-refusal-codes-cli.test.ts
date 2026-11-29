@@ -21,19 +21,10 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 let root = "";
 let project = "";
-let env: Record<string, string> = {};
 
-beforeAll(async () => {
-  root = await realpath(
-    await mkdtemp(join(tmpdir(), "native-authored-refusal-codes-"))
-  );
-  project = join(root, "project");
-  await mkdir(join(project, ".hack"), { recursive: true });
-  await writeFile(
-    join(project, ".hack", "hack.project.json"),
-    JSON.stringify({ name: "refusal-codes" })
-  );
-  env = privateCliEnv({
+/** The child's private environment, built at each spawn from the fixture root. */
+function cliEnv(): Record<string, string> {
+  return privateCliEnv({
     root,
     env: {
       HACK_RUNTIME_BACKEND: "native",
@@ -48,6 +39,18 @@ beforeAll(async () => {
       XDG_DATA_HOME: join(root, "xdg-data"),
     },
   });
+}
+
+beforeAll(async () => {
+  root = await realpath(
+    await mkdtemp(join(tmpdir(), "native-authored-refusal-codes-"))
+  );
+  project = join(root, "project");
+  await mkdir(join(project, ".hack"), { recursive: true });
+  await writeFile(
+    join(project, ".hack", "hack.project.json"),
+    JSON.stringify({ name: "refusal-codes" })
+  );
 });
 
 afterAll(async () => {
@@ -63,7 +66,13 @@ const PARSER_USAGE =
 async function refusalCode(args: readonly string[]): Promise<unknown> {
   const child = Bun.spawn(
     [process.execPath, resolve(import.meta.dir, "../index.ts"), ...args],
-    { cwd: project, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" }
+    {
+      cwd: project,
+      env: cliEnv(),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
   );
   const timer = setTimeout(() => child.kill("SIGKILL"), 30_000);
   try {
@@ -95,7 +104,6 @@ async function refusalCode(args: readonly string[]): Promise<unknown> {
 const usage: readonly (readonly string[])[] = [
   // up
   ["up", "--recover"],
-  ["up", "web"],
   ["up", "--workdir", "/srv"],
   ["up", "--follow"],
   ["up", "--target", "local"],
@@ -104,9 +112,11 @@ const usage: readonly (readonly string[])[] = [
   ["down", "--detach"],
   ["down", "web"],
   ["down", "--workdir", "/srv"],
+  ["down", "--timeout", "5"],
   // down --recover
   ["down", "--recover", "--detach"],
   ["down", "--recover", "web"],
+  ["down", "--recover", "--timeout", "5"],
   // ps
   ["ps", "--env", "staging"],
   ["ps", "web"],
@@ -131,11 +141,18 @@ const usage: readonly (readonly string[])[] = [
   // restart
   ["restart", "--detach"],
   ["restart", "--target", "nowhere"],
+  ["restart", "--recover"],
 ];
 
 const unsupported: readonly (readonly string[])[] = [
+  // `up SERVICE` passes native setup inspection first, which `/bin/false`
+  // cannot answer; tests/native-up-already-running-authored-cli.test.ts pins it.
   ["down", "--profile", "jobs"],
   ["down", "--env", "staging"],
+  ["down", "--remove-data"],
+  ["down", "--prune-caches"],
+  ["down", "--yes"],
+  ["down", "--target", "local"],
   ["down", "--recover", "--profile", "jobs"],
   ["down", "--recover", "--env", "staging"],
   ["ps", "--profile", "jobs"],

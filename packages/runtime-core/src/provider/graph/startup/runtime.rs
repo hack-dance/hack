@@ -1110,6 +1110,16 @@ fn startup_cancelled(
 /// Print the started line once per owner: the flag is cleared after the first
 /// print, so a later start through the same driver (a redelivery restore after
 /// ready) neither records `started-observed` nor prints the line again.
+/// Whether a service that met its goal gets its `graph_foreground_service_ready`
+/// line: only after this owner printed the started line, and only while the run
+/// is in `started-observed`, the window between that line and ready. A later
+/// targeted start (`ready-observed`) or an in-owner restore (`restoring`)
+/// through the same runtime prints none. Not `verify`: it runs on every pass.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reports_service_ready(started_announced: bool, phase: &str) -> bool {
+    started_announced && phase == super::super::STARTED_OBSERVED
+}
+
 fn announce_started(
     armed: &mut bool,
     out: &mut impl std::io::Write,
@@ -1166,7 +1176,7 @@ impl Driver for HostRelayRuntime {
                 startup_cancelled(check, requests)
             })?;
         }
-        if self.started_announced {
+        if reports_service_ready(self.started_announced, &receipt.phase) {
             // Best effort, like the routes-added notice: the frontend may be gone,
             // and the line is progress only, so a failed write never fails the start.
             let _ = report_service_ready(&mut std::io::stdout().lock(), &receipt.run, service);
@@ -1213,9 +1223,6 @@ impl Driver for HostRelayRuntime {
         receipt: &mut Receipt,
         root: &Path,
     ) -> Result<(), CandidateError> {
-        // The run is ready: per-service ready lines belong to the started window
-        // only, never to a later targeted start or restore through this runtime.
-        self.started_announced = false;
         self.verify_with(
             engine,
             receipt,
@@ -2085,6 +2092,16 @@ mod all_started_tests {
             line,
             json!({"kind": "graph_foreground_service_ready", "run": run, "service": "slow"})
         );
+    }
+    #[test]
+    fn service_ready_lines_belong_to_the_started_window_only() {
+        assert!(reports_service_ready(true, "started-observed"));
+        // Without --report-started, or before the started line.
+        assert!(!reports_service_ready(false, "started-observed"));
+        assert!(!reports_service_ready(false, "preparing"));
+        // After ready: a targeted start, or an in-owner restore.
+        assert!(!reports_service_ready(true, "ready-observed"));
+        assert!(!reports_service_ready(true, "restoring"));
     }
     #[test]
     fn a_redelivery_restore_after_ready_neither_reports_nor_prints_again() {

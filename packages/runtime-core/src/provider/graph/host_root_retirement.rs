@@ -94,6 +94,22 @@ fn lifecycle_dir(root: &Path) -> PathBuf {
     root.join("relay-lifecycle")
 }
 
+/// A relay lifecycle journal that may be discarded, as the relay owner judges it.
+#[cfg(target_os = "macos")]
+fn settled_journal(path: &Path) -> Result<Option<FileId>, CandidateError> {
+    crate::provider::relay_owner::lifecycle_intent::settled_journal(path)
+}
+
+/// Relay owners are macOS-only, so elsewhere no journal can be judged settled.
+#[cfg(not(target_os = "macos"))]
+fn settled_journal(path: &Path) -> Result<Option<FileId>, CandidateError> {
+    if absent(&path.join("state.json"))? && absent(&path.join("state.pending"))? {
+        Ok(None)
+    } else {
+        Err(refused())
+    }
+}
+
 /// Select a relay root's lifecycle store under its own lock. A held lock means a
 /// live owner; an interrupted or unacknowledged journal is evidence to keep.
 fn select_lifecycle(root: &Path) -> Result<Option<(Lifecycle, state::Lock)>, CandidateError> {
@@ -105,7 +121,7 @@ fn select_lifecycle(root: &Path) -> Result<Option<(Lifecycle, state::Lock)>, Can
     let lock = state::Lock::acquire_existing(&path)?;
     lock.verify_path(&path)?;
     only_entries(&path, LIFECYCLE_ENTRIES)?;
-    let journal = crate::provider::relay_owner::lifecycle_intent::settled_journal(&path)?;
+    let journal = settled_journal(&path)?;
     if directory_id(&path)? != directory {
         return Err(refused());
     }

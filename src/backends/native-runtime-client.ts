@@ -1212,7 +1212,7 @@ function validNativeAuthoredRecoveryDrainSelection(
 }
 
 export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. Use the native executor from the release that started its pool to run runtime down --json on this home. Preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, stop its native pool (runtime down --json) and run hack native setup to upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
 
 /**
  * The whole line for an exec that brought fresh values to a service container

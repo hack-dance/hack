@@ -12,7 +12,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveNativeHome } from "../src/backends/native-runtime-client.ts";
-import { parseNativeSetupInspection } from "../src/backends/native-runtime-setup.ts";
+import {
+  nativeSetupCanResume,
+  nativeSetupDownloadPins,
+  nativeSetupGuidance,
+  parseNativeSetupInspection,
+} from "../src/backends/native-runtime-setup.ts";
 import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -23,6 +28,11 @@ const BUILDER_PIN = {
   url: "https://example.invalid/builder.bin",
   size_bytes: 7,
   archive_sha256: "b".repeat(64),
+};
+const ENGINE_PIN = {
+  url: "https://example.invalid/engine.tgz",
+  size_bytes: 9,
+  archive_sha256: "c".repeat(64),
 };
 const BUILDER_PATHS = {
   directory: ".hack-local/providers/builder-1.0.0",
@@ -56,7 +66,8 @@ const home = args[1];
 appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args.slice(2)) + "\\n");
 if (args.includes("inspect")) {
   const reply = ${JSON.stringify(nativeSetupInspection())};
-  reply.state = reply.installation_state = existsSync(join(home, "installed")) ? "ready" : existsSync(home) ? "partial_resumable" : "not_set_up";
+  reply.state = reply.installation_state = existsSync(join(home, "installed")) ? "ready" : existsSync(${JSON.stringify(join(root, "upgrade"))}) ? "upgrade_available" : existsSync(home) ? "partial_resumable" : "not_set_up";
+  reply.pins.push(...(existsSync(${JSON.stringify(join(root, "upgrade"))}) ? [${JSON.stringify(ENGINE_PIN)}] : []));
   reply.code = reply.state === "ready" ? "native_setup_ready" : "E_NATIVE_SETUP_REQUIRED";
   if (existsSync(${JSON.stringify(join(root, "report-builder"))})) {
     reply.pins.push(${JSON.stringify(BUILDER_PIN)});
@@ -442,6 +453,63 @@ test("a set-up home without the image builder gains it only with consent", async
     ["runtime", "setup", "--no-interactive", "--accept-downloads"],
   ]);
 }, 60_000);
+
+test("a home on an earlier build of the provider release is upgraded by setup, downloading only the provider", async () => {
+  const inspection = parseNativeSetupInspection(
+    nativeSetupInspection("upgrade_available")
+  );
+  expect(inspection.code).toBe("E_NATIVE_SETUP_REQUIRED");
+  expect(nativeSetupCanResume(inspection)).toBe(true);
+  expect(nativeSetupGuidance(inspection)).toContain(
+    "upgrade the home in place"
+  );
+  const [provider] = inspection.pins;
+  if (!provider) {
+    throw new Error("the fixture lists the provider pin first");
+  }
+  const withEngine = {
+    ...inspection,
+    pins: [...inspection.pins, ENGINE_PIN],
+  };
+  expect(nativeSetupDownloadPins(withEngine)).toEqual([provider]);
+  expect(
+    nativeSetupDownloadPins({
+      ...withEngine,
+      builder: { state: "not_prepared" as const, pin: BUILDER_PIN },
+    })
+  ).toEqual([provider, BUILDER_PIN]);
+  expect(
+    nativeSetupDownloadPins({ ...withEngine, state: "not_set_up" })
+  ).toEqual(withEngine.pins);
+
+  const f = await fixture();
+  await mkdir(f.home, { mode: 0o700 });
+  await writeFile(join(f.root, "upgrade"), "the home records the predecessor");
+  // A noninteractive up names the upgrade and the setup command, and starts nothing.
+  const refused = await f.cli(["up", "-d"]);
+  expect(refused.exitCode).not.toBe(0);
+  expect(refused.stdout + refused.stderr).toContain(
+    "provider upgrade required"
+  );
+  expect(refused.stdout + refused.stderr).toContain(
+    "native setup --accept-downloads"
+  );
+  const upgraded = await f.cli(["native", "setup", "--accept-downloads"]);
+  expect(upgraded.exitCode).toBe(0);
+  expect(upgraded.stderr).toContain(
+    "Provider upgrade: this home is upgraded in place"
+  );
+  expect(upgraded.stderr).toContain("provider.tgz: 5 bytes");
+  expect(upgraded.stderr).not.toContain("engine.tgz");
+  expect(upgraded.stdout).toBe("Native runtime is set up.\n");
+  const calls = (await readFile(f.calls, "utf8")).trim().split("\n");
+  expect(JSON.parse(calls.at(-1) ?? "[]")).toEqual([
+    "runtime",
+    "setup",
+    "--no-interactive",
+    "--accept-downloads",
+  ]);
+}, 30_000);
 
 test("a fresh home is shown the image builder with the other pinned downloads", async () => {
   const f = await fixture();

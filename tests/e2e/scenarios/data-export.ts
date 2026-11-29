@@ -219,9 +219,13 @@ export const dataExportScenario: Scenario = {
         argv: ["tar", "--numeric-owner", "-tvf", tarPath],
         cwd: ctx.tempRoot,
       });
+      // GNU tar lists `1234/5678`; bsdtar (macOS) lists a link count, then
+      // `1234   5678`.
       expect({
         that:
-          /^-rw-r----- 1234\/5678 .* \.\/d\/secret$/m.test(listing.stdout) &&
+          /^-rw-r----- +(?:\d+ +)?1234(?:\/| +)5678 .* \.\/d\/secret$/m.test(
+            listing.stdout
+          ) &&
           /^l.* \.\/link -> a\.txt$/m.test(listing.stdout) &&
           /^-.* \.\/a\.txt$/m.test(listing.stdout),
         message: `tar should keep owner, mode and the symlink:\n${listing.stdout}`,

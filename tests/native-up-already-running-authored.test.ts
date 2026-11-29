@@ -13,6 +13,7 @@ import type { NativeAuthoredProjectStatus } from "../src/backends/native-authore
 import {
   answerNativeAlreadyRunning,
   nativeAuthoredProjectName,
+  refuseAuthoredTargetedUp,
   savedAuthoredSelection,
   selectNativeAuthoredUp,
 } from "../src/commands/native-up-already-running.ts";
@@ -342,4 +343,30 @@ test("the authored name is the manifest's name; a missing or unreadable name is 
       await nativeAuthoredProjectName(await authoredProject(manifest))
     ).toBeNull();
   }
+});
+
+test("up -d SERVICE is refused for an authored project and left alone for a Compose-file project", async () => {
+  const authored = await authoredProject(JSON.stringify({ name: "x" }));
+  await expect(
+    refuseAuthoredTargetedUp({ cwd: authored, path: authored })
+  ).rejects.toMatchObject({ code: "E_NATIVE_PROJECT_UNSUPPORTED" });
+  const compose = await realpath(
+    await mkdtemp(join(tmpdir(), "native-up-compose-"))
+  );
+  roots.push(compose);
+  await mkdir(join(compose, ".hack"));
+  await writeFile(
+    join(compose, ".hack", "docker-compose.yml"),
+    "services:\n  web:\n    image: busybox\n"
+  );
+  await expect(
+    refuseAuthoredTargetedUp({ cwd: compose, path: compose })
+  ).resolves.toBeUndefined();
+  // An unreadable selection launches as before rather than refusing.
+  await expect(
+    refuseAuthoredTargetedUp({
+      cwd: compose,
+      select: () => Promise.reject(new Error("conflict")),
+    })
+  ).resolves.toBeUndefined();
 });

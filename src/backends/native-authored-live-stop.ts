@@ -5,6 +5,7 @@ import {
   type HeldDirectory,
   hasCode,
   keys,
+  readNativeComposeHostBootId,
   readPrivate,
   sameFile,
   synchronizeDirectories,
@@ -22,7 +23,9 @@ import {
   assertNativeAuthoredOriginalGroupAbsent,
   isCapturedNativeAuthoredProcess,
   type NativeAuthoredProcessIncarnation,
+  type NativeAuthoredProcessRow,
   parseNativeAuthoredProcessIncarnation,
+  readNativeAuthoredProcessCensus,
 } from "./native-authored-process-incarnation.ts";
 import {
   NativeAuthoredStopOwnerExitedError,
@@ -390,42 +393,39 @@ export async function waitForNativeAuthoredStopOwnerExit(
  */
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
 
-function processPresent(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM is a live process of another user: never treated as gone.
-    return !hasCode(error, "ESRCH");
-  }
-}
-
 /**
- * The current parent of `pid`, or null when no such process exists. A lost
- * frontend is told the way the owner tells it (`getppid`): the owner was
- * reparented. That holds even while the dead frontend is an unreaped zombie,
- * whose PID a liveness probe would still report present.
+ * The recorded owner's current row, matched by PID, birth and UID so a reused
+ * PID is never taken for it; null when it is gone. A census that cannot be
+ * read is `unknown`.
  */
-function parentOf(pid: number): number | null {
-  const ps = Bun.spawnSync(["/bin/ps", "-o", "ppid=", "-p", String(pid)], {
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "ignore",
-  });
-  const text = ps.stdout.toString().trim();
-  if (ps.exitCode !== 0 || text === "") {
-    return null;
+async function ownerRow(
+  original: NativeAuthoredProcessIncarnation
+): Promise<NativeAuthoredProcessRow | null | "unknown"> {
+  try {
+    const rows = await readNativeAuthoredProcessCensus(3000, {
+      interest: original,
+    });
+    return (
+      rows.find(
+        (row) =>
+          row.pid === original.pid &&
+          row.birth === original.birth &&
+          row.uid === original.uid &&
+          row.state !== "zombie"
+      ) ?? null
+    );
+  } catch {
+    return "unknown";
   }
-  const parent = Number(text);
-  return Number.isSafeInteger(parent) ? parent : null;
 }
 
 /**
  * What a recovery found about the original graph owner of a ready run
  * (HACK-2775). `frontend-present`: the owner is still the child of the
- * frontend that recorded it, so nothing is awaited and the recovery's own
- * checks decide. `exited`: the owner's process group is gone. `running`: the
- * frontend is gone and the owner was still running when the wait ended.
+ * frontend that recorded it, or nothing could be told, so nothing is awaited
+ * and the recovery's own checks decide. `exited`: the exact owner is gone
+ * (or belongs to an earlier host boot). `running`: the frontend is gone and
+ * the exact owner was still running when the wait ended.
  */
 export type NativeAuthoredLostFrontendOwner =
   | "frontend-present"
@@ -435,9 +435,11 @@ export type NativeAuthoredLostFrontendOwner =
 /**
  * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
  * HACK-2775 such an owner stops the run with data retained by itself and then
- * exits; the dead-owner recovery can act only after that. Observation only,
- * by PID, parent and process group: the recovery proves the exact incarnation
- * absent again before any effect.
+ * exits; the dead-owner recovery can act only after that. A lost frontend is
+ * told the way the owner tells it (`getppid`): the owner was reparented, which
+ * also holds while the dead frontend is an unreaped zombie. The owner is
+ * matched by boot, PID, birth and UID, never by a bare PID. Observation only:
+ * the recovery proves the exact incarnation absent again before any effect.
  */
 export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   readonly original: NativeAuthoredProcessIncarnation;
@@ -446,27 +448,24 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   /** Called once, when the wait starts. */
   readonly onWaiting?: () => void;
 }): Promise<NativeAuthoredLostFrontendOwner> {
-  const { pid, group, parent } = opts.original;
-  if (
-    !(
-      Number.isSafeInteger(pid) &&
-      Number.isSafeInteger(group) &&
-      Number.isSafeInteger(parent)
-    ) ||
-    pid <= 1 ||
-    parent <= 1 ||
-    pid === process.pid
-  ) {
+  const original = opts.original;
+  try {
+    if (original.boot !== (await readNativeComposeHostBootId())) {
+      // An owner of an earlier host boot is gone; its PID may be reused.
+      return "exited";
+    }
+  } catch {
     return "frontend-present";
   }
-  const running = () =>
-    processPresent(pid) || (group > 1 && processPresent(-group));
-  const current = parentOf(pid);
-  if (current === parent) {
+  const first = await ownerRow(original);
+  if (first === "unknown") {
     return "frontend-present";
   }
-  if (!running()) {
+  if (first === null) {
     return "exited";
+  }
+  if (first.parent === original.parent) {
+    return "frontend-present";
   }
   opts.onWaiting?.();
   const deadline =
@@ -474,7 +473,7 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
     (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
   while (!opts.signal?.aborted && performance.now() < deadline) {
     await Bun.sleep(250);
-    if (!running()) {
+    if ((await ownerRow(original)) === null) {
       return "exited";
     }
   }

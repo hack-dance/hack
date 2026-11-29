@@ -520,6 +520,7 @@ pub(super) fn run(
         leases: BTreeMap::new(),
         launcher,
         probe_findings: BTreeMap::new(),
+        below_goal: Vec::new(),
     };
     // A single journal commit enrolls every new name before the first create.
     // Keep the active phase and all old entries until the extension commits.

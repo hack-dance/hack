@@ -1,4 +1,3 @@
-import { noteNativeExitConfirmed } from "../lib/background-command/native-exit.ts";
 import { isRecord } from "../lib/guards.ts";
 import { keys } from "../lib/native-compose-private-state.ts";
 import { nativeAuthoredExecOptions } from "./native-authored-exec-options.ts";
@@ -18,10 +17,8 @@ import {
   withPinnedRuntimeBinary,
 } from "./native-authored-runtime-binary.ts";
 import {
-  isNativeCommandLeaseRefusal,
-  isNativeOwnerAuthoredExecLeaseRefusal,
-  NATIVE_COMMAND_LEASE_WAIT_SECONDS,
-  nativeCommandLeaseRefusal,
+  NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS,
+  nativeAuthoredCommandNotRun,
   nativeCommandLeaseWaitReporter,
 } from "./native-command-lease.ts";
 import {
@@ -42,44 +39,7 @@ const CONTAINER = /^[a-f0-9]{64}$/;
  * and a 5 s margin. It was 45 s before that wait.
  */
 export const NATIVE_AUTHORED_EXEC_REQUEST_TIMEOUT_MS =
-  (NATIVE_COMMAND_LEASE_WAIT_SECONDS + 5 + 40 + 5) * 1000;
-
-/**
- * The plain refusal for a request whose lease wait expired before anything ran
- * (HACK-2739), or undefined. Two refusals are pre-effect: the requesting
- * process's own wait, which ends before anything is sent (a raw
- * `provider_busy` that names the holder), and the owner's own wait, which is
- * the first thing the owner does for the exec (its code, forwarded as the
- * cause of `native_graph_foreground`, names no holder). Every other failure
- * keeps the unconfirmed report. No guest process exists for a command that
- * never ran, so this also releases a native background command's admission
- * slot, as the Compose exec does.
- */
-async function authoredExecLeaseRefusal(
-  error: unknown
-): Promise<NativeRuntimeRequestError | undefined> {
-  if (
-    !(
-      isNativeCommandLeaseRefusal(error) ||
-      isNativeOwnerAuthoredExecLeaseRefusal(error)
-    )
-  ) {
-    return;
-  }
-  const refusal = nativeCommandLeaseRefusal({
-    nativeMessage: isNativeCommandLeaseRefusal(error)
-      ? error.nativeMessage
-      : undefined,
-    command: "hack exec",
-    stage: "authored",
-    // The wire codes as they arrived: the requester's raw `provider_busy`, or
-    // the owner's code as the cause of `native_graph_foreground`.
-    nativeCode: error.nativeCode,
-    nativeCauseCode: error.nativeCauseCode,
-  });
-  await noteNativeExitConfirmed();
-  return refusal;
-}
+  NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS;
 
 function refused(): never {
   throw new Error(
@@ -95,7 +55,58 @@ export type NativeAuthoredExec = {
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly truncated: boolean;
+  /** Absent means nothing was reported dropped (HACK-2759). */
+  readonly dropped?: NativeOutputDrops;
 };
+/**
+ * Bytes of each stream past the owner's 1 MiB cap, read to the end and dropped
+ * (HACK-2759). The kept bytes are the beginning. An owner that predates the
+ * counts, or dropped nothing, sends none.
+ */
+export type NativeOutputDrops = {
+  readonly stdout: number;
+  readonly stderr: number;
+};
+const DROPPED_KEYS: readonly string[] = ["stderr_dropped", "stdout_dropped"];
+/** The record's keys, other than the optional dropped counts, are exactly `expected`. */
+export function nativeCommandReplyKeys(
+  value: Record<string, unknown>,
+  expected: string
+): boolean {
+  return (
+    Object.keys(value)
+      .filter((key) => !DROPPED_KEYS.includes(key))
+      .sort()
+      .join(",") === expected
+  );
+}
+/** The optional dropped counts of a command reply; counts imply truncation. */
+export function nativeOutputDrops(
+  value: Record<string, unknown>,
+  truncated: boolean
+): NativeOutputDrops {
+  const count = (entry: unknown): number => {
+    if (entry === undefined) {
+      return 0;
+    }
+    if (
+      typeof entry !== "number" ||
+      !Number.isSafeInteger(entry) ||
+      entry < 1
+    ) {
+      return refused();
+    }
+    return entry;
+  };
+  const dropped = {
+    stdout: count(value.stdout_dropped),
+    stderr: count(value.stderr_dropped),
+  };
+  if (!truncated && dropped.stdout + dropped.stderr > 0) {
+    return refused();
+  }
+  return dropped;
+}
 function output(value: unknown): Uint8Array {
   if (typeof value !== "string" || value.length > 1_398_104) {
     return refused();
@@ -126,7 +137,7 @@ export function parseNativeAuthoredExec(
   if (
     !(
       isRecord(exec) &&
-      keys(
+      nativeCommandReplyKeys(
         exec,
         "container,exit_code,receipt,service,stderr_base64,stdout_base64,truncated"
       )
@@ -161,6 +172,7 @@ export function parseNativeAuthoredExec(
     stdout: output(exec.stdout_base64),
     stderr: output(exec.stderr_base64),
     truncated: exec.truncated,
+    dropped: nativeOutputDrops(exec, exec.truncated),
   };
 }
 /** One finite noninteractive command through the live owner; no input acquisition or fallback. */
@@ -239,6 +251,7 @@ export async function nativeAuthoredProjectExec(input: {
       stdout: new Uint8Array(),
       stderr: new Uint8Array(),
       truncated: false,
+      dropped: { stdout: 0, stderr: 0 },
     };
   }
   const result = await withStatus(scope, async (saved) => {
@@ -291,7 +304,7 @@ export async function nativeAuthoredProjectExec(input: {
         } catch (error) {
           // Returned, not thrown: the held saved-status owner reports any
           // failure thrown inside it as an unconfirmed artifact failure.
-          const notRun = await authoredExecLeaseRefusal(error);
+          const notRun = await nativeAuthoredCommandNotRun(error, "hack exec");
           if (notRun) {
             return notRun;
           }

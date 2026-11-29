@@ -11,7 +11,10 @@
 \*   GraphReady: ready and mapped, the rest of the frontend's readiness work
 \*     (HTTPS, `up.after`, and for a restart the retirement of its pending
 \*     intent and its operation lock) still running;
-\*   Serving.
+\*   Serving;
+\*   Stopping: Ctrl-C while serving; the owner's own stop is under way, inside
+\*     its enrolled relay cleanup, and the receipt reads `cleanup-intent`
+\*     (HACK-2746, real VM: the provider killed about 50 ms after Ctrl-C).
 \* Two things then race to end the start: the pool watch (it prints the
 \* message, releases the restart lock and exits 1), or the start's own error
 \* path (a request, image preparation or the foreground unwind fails first;
@@ -27,6 +30,10 @@
 \* `ports`: the project publishes a port, so its run holds bridge routes once
 \* ready. A run without one has no route to prove its relay owner by, only the
 \* relay owner's own publication, which the owner's unwind removes (HACK-2711).
+\* `settled`: whether the run's relay and host dependency startup had settled
+\* when the VM died (every dependency service released or completed). An owner
+\* that dies with a host dependency service still `Prepared` or `Provisioned`
+\* leaves it unsettled (HACK-2731), which `Unsettled` lets the model choose.
 \* `left`: what the dead owner of a recorded run lost at Requested left in its
 \* receipt: "failed" when its own unwind ran (`failed-retained`), "restoring"
 \* when it died without unwinding (killed, crashed, or taken down with the CLI
@@ -64,6 +71,21 @@
 \*   RouteProof = "exit": a run with no route proves its dead owner's relay by
 \*     the relay's clean exit (HACK-2711); "pinned": only a still-published
 \*     relay endpoint counts, which a no-port run's unwound owner no longer has.
+\*     Either proof needs a settled relay startup; routes do not.
+\*   Unsettled: a relay startup may be left unsettled when the VM dies after
+\*     services were requested (HACK-2731).
+\*   StopRecovery = "cross-boot": the runtime's cross-boot recovery finishes a
+\*     stop interrupted at `cleanup-intent` once the pool boots again, and
+\*     `hack down --recover` starts the stopped pool for it (`cross_boot_stop`,
+\*     HACK-2746); "none": before, the down kept `runtime_not_running`.
+\*   StopAdvice: the message for a run lost while stopping names
+\*     `hack down --recover` only when the runtime finishes that stop (this
+\*     fix); FALSE names it always, as the ready-stage message did.
+\*   LiveRelayAdvice: the message once ready names `hack down --recover` only
+\*     when the runtime can prove the dead owner's relay (`cross_boot_relay`:
+\*     routes, or a settled relay startup; this fix). FALSE is #1273, which
+\*     checked settlement only for a start lost before ready
+\*     (`cross_boot_start`).
 \*   ClassifyRule = "veto": a start error counts as a lost VM from the pool
 \*     record (a gone provider pid in any phase, or an ended boot); only a
 \*     `running` record with a live pid vetoes a lost-provider code (this
@@ -79,15 +101,18 @@
 EXTENDS Naturals, Sequences
 
 CONSTANTS MessageRule, ErrorRule, ReleaseLock, RetireIntent, RepairLeftover,
-          ClassifyRule, StorageBarrier, CrossBootStart, RouteProof
+          ClassifyRule, StorageBarrier, CrossBootStart, RouteProof, Unsettled,
+          LiveRelayAdvice, StopRecovery, StopAdvice
 
 VARIABLES kind, recorded, ports, start, lostAt, endedBy, leftover, stale,
-          left, receipt, intent, lock, msg, todo, outcome
+          left, settled, receipt, intent, lock, msg, todo, outcome
 vars == <<kind, recorded, ports, start, lostAt, endedBy, leftover, stale,
-          left, receipt, intent, lock, msg, todo, outcome>>
+          left, settled, receipt, intent, lock, msg, todo, outcome>>
 
 Commands == {"down", "up", "restart"}
-Stages == {"Preparing", "Requested", "GraphReady", "Serving"}
+Stages == {"Preparing", "Requested", "GraphReady", "Serving", "Stopping"}
+\* Stages once the graph was ready and mapped.
+ReadyStages == {"GraphReady", "Serving", "Stopping"}
 
 TypeOK ==
     /\ kind \in {"up", "restart"}
@@ -99,7 +124,8 @@ TypeOK ==
     /\ leftover \in BOOLEAN
     /\ stale \in BOOLEAN
     /\ left \in {"none", "failed", "restoring"}
-    /\ receipt \in {"none", "stopped", "unready", "ready"}
+    /\ settled \in BOOLEAN
+    /\ receipt \in {"none", "stopped", "unready", "ready", "stopping"}
     /\ intent \in {"none", "cleaned"}
     /\ lock \in BOOLEAN
     /\ msg \in {"none", "up", "downUp", "downRestart", "inspect",
@@ -117,13 +143,14 @@ Init ==
     /\ kind = "restart" => recorded
     /\ ports \in BOOLEAN
     /\ start = "Preparing" /\ lostAt = "none" /\ endedBy = "none"
-    /\ leftover = FALSE /\ stale = FALSE /\ left = "none"
+    /\ leftover = FALSE /\ stale = FALSE /\ left = "none" /\ settled = TRUE
     /\ receipt = IF recorded THEN "stopped" ELSE "none"
     /\ intent = IF kind = "restart" THEN "cleaned" ELSE "none"
     /\ lock = (kind = "restart")
     /\ msg = "none" /\ todo = <<>> /\ outcome = "pending"
 
-Frozen == <<kind, recorded, ports, endedBy, leftover, stale, left, msg, todo,
+Frozen == <<kind, recorded, ports, endedBy, leftover, stale, left, settled,
+            msg, todo,
             outcome>>
 
 \* The first service of this run is requested (`graph.onRequested`).
@@ -147,6 +174,13 @@ Serve ==
     /\ intent' = "none" /\ lock' = FALSE
     /\ UNCHANGED <<lostAt, receipt>> /\ UNCHANGED Frozen
 
+\* Ctrl-C while serving: the owner starts its own stop, enrolled in its relay
+\* cleanup, and the receipt reads `cleanup-intent`.
+Stop ==
+    /\ start = "Serving"
+    /\ start' = "Stopping" /\ receipt' = "stopping"
+    /\ UNCHANGED <<lostAt, intent, lock>> /\ UNCHANGED Frozen
+
 \* The provider VM dies under the start. A recorded run lost before any
 \* service was requested may get its removed containers back (row 8), unless
 \* the down that removed them flushed the guest disk first. The record may
@@ -160,8 +194,19 @@ Die ==
     /\ stale' \in BOOLEAN
     /\ left' \in IF recorded /\ start = "Requested"
                  THEN {"failed", "restoring"} ELSE {"none"}
+    /\ settled' \in IF Unsettled /\ start # "Preparing"
+                    THEN BOOLEAN ELSE {TRUE}
     /\ UNCHANGED <<kind, recorded, ports, endedBy, receipt, intent, lock, msg,
                    todo, outcome>>
+
+\* The dead owner's relay is proved by the run's routes, or with no published
+\* port by the relay's clean exit (RouteProof, HACK-2711), which needs a
+\* settled relay startup (HACK-2731).
+RelayProved == ports \/ (settled /\ RouteProof = "exit")
+\* The cross-boot recovery finishes a stop interrupted at `cleanup-intent`: its
+\* persisted bridge selection (the run's routes) or a settled relay startup
+\* proves the dead relay owner (HACK-2746).
+StopFinished == StopRecovery = "cross-boot" /\ RelayProved
 
 ByIntent == IF intent = "cleaned" THEN "downRestart" ELSE "downUp"
 
@@ -170,18 +215,27 @@ StageMessage(at) ==
       [] at = "Requested" -> "inspect"
       [] OTHER -> "downUp"
 
-\* This fix: a recorded run lost at Requested is retired like one lost once
-\* ready; a fresh `up` lost there has no record for the down to find.
+\* A recorded run lost at Requested is retired like one lost once ready, when
+\* the runtime admits that start (`cross_boot_start`, which needs a settled
+\* relay startup); a fresh `up` lost there has no record for the down to find.
+\* With LiveRelayAdvice, a run lost once ready that publishes no port and whose
+\* relay startup had not settled names no command (HACK-2731).
 RecoverMessage(at) ==
-    IF at = "Requested" /\ recorded THEN "downUp" ELSE StageMessage(at)
+    CASE at = "Requested" /\ recorded ->
+            IF settled THEN "downUp" ELSE "inspect"
+      [] at \in {"GraphReady", "Serving"} /\ LiveRelayAdvice
+            /\ ~ports /\ ~settled -> "inspect"
+      [] at = "Stopping" /\ StopAdvice ->
+            IF StopFinished THEN "downUp" ELSE "inspect"
+      [] OTHER -> StageMessage(at)
 
 Message(at) ==
     CASE MessageRule = "recover" -> RecoverMessage(at)
       [] MessageRule = "stage" -> StageMessage(at)
       [] MessageRule = "graph" ->
-            IF at \in {"GraphReady", "Serving"} THEN "downUp" ELSE "inspect"
+            IF at \in ReadyStages THEN "downUp" ELSE "inspect"
       [] MessageRule = "intent" ->
-            IF at \in {"GraphReady", "Serving"} THEN ByIntent
+            IF at \in ReadyStages THEN ByIntent
             ELSE StageMessage(at)
       [] OTHER -> ByIntent
 
@@ -204,7 +258,7 @@ End(by, m, lockAfter) ==
     /\ lock' = lockAfter
     /\ outcome' = IF Steps(m) = <<>> THEN "ok" ELSE "pending"
     /\ UNCHANGED <<kind, recorded, ports, lostAt, leftover, stale, left,
-                   receipt, intent>>
+                   settled, receipt, intent>>
 
 \* The pool watch sees the lost VM, prints the message, runs `beforeLostExit`
 \* (the restart's lock release) and exits 1; nothing else of the start runs.
@@ -234,8 +288,8 @@ OrdinaryFail ==
     /\ start' = "Lost" /\ lostAt' = start /\ endedBy' = "ordinary"
     /\ todo' = <<>> /\ outcome' = "ok"
     /\ lock' = FALSE
-    /\ UNCHANGED <<kind, recorded, ports, leftover, stale, left, receipt,
-                   intent>>
+    /\ UNCHANGED <<kind, recorded, ports, leftover, stale, left, settled,
+                   receipt, intent>>
 
 \* `hack down --recover` depends on where the start was lost, not on what the
 \* message said. Lost while preparing, the record (if any) is still the
@@ -244,16 +298,20 @@ OrdinaryFail ==
 \* with data kept: once ready and mapped always, and lost in between only a
 \* recorded run, with the recovery of a lost start (CrossBootStart, HACK-2714).
 \* Either needs the dead owner's relay proved: by the run's routes, or with no
-\* published port by the relay's clean exit (RouteProof, HACK-2711).
+\* published port by the relay's clean exit (RouteProof, HACK-2711), which
+\* needs a settled relay startup (HACK-2731). A lost start also needs it
+\* settled whatever its ports (`cross_boot_start`).
 \* Containers a lost VM brought back fail the confirmation unless the down
 \* removes them again.
-RelayProved == ports \/ RouteProof = "exit"
+\* (RelayProved and StopFinished are defined before the messages.)
 LostStartAdmitted ==
     \/ CrossBootStart = "restoring"
     \/ CrossBootStart = "failed" /\ left = "failed"
 Retirable ==
     CASE lostAt = "Preparing" -> TRUE
-      [] lostAt = "Requested" -> recorded /\ LostStartAdmitted /\ RelayProved
+      [] lostAt = "Requested" ->
+            recorded /\ LostStartAdmitted /\ settled /\ RelayProved
+      [] lostAt = "Stopping" -> StopFinished
       [] OTHER -> RelayProved
 DownAccepts ==
     /\ Retirable
@@ -286,9 +344,10 @@ Step ==
                          THEN "none"
                          ELSE IF c = "restart" THEN "none" ELSE intent
     /\ UNCHANGED <<kind, recorded, ports, start, lostAt, endedBy, stale, left,
+                   settled,
                    lock, msg>>
 
-Next == Request \/ GraphReady \/ Serve \/ Die \/ Watch \/ StartFails
+Next == Request \/ GraphReady \/ Serve \/ Stop \/ Die \/ Watch \/ StartFails
         \/ OrdinaryFail \/ Step
 Spec == Init /\ [][Next]_vars
 
@@ -296,11 +355,16 @@ Spec == Init /\ [][Next]_vars
 NoRefusedAdvice == outcome # "refused"
 \* The message withholds a command only when none can work: the run was lost
 \* after its services were requested and before it was ready and mapped, and
-\* no cross-boot recovery retires it (a fresh `up`, or the runtime before
-\* HACK-2714).
+\* no cross-boot recovery retires it (a fresh `up`, the runtime before
+\* HACK-2714, or a start whose relay startup had not settled), or once ready
+\* when the run publishes no port and its relay startup had not settled
+\* (HACK-2731).
 NoNeedlessWithholding ==
     msg = "inspect" =>
-        lostAt = "Requested" /\ ~(recorded /\ CrossBootStart # "none")
+        \/ lostAt = "Requested"
+           /\ ~(recorded /\ CrossBootStart # "none" /\ settled)
+        \/ lostAt \in {"GraphReady", "Serving"} /\ ~ports /\ ~settled
+        \/ lostAt = "Stopping" /\ ~StopFinished
 \* Reachability witness (expected to fail): a lost restart is recovered by
 \* following its message.
 NoRestartRecovery ==

@@ -35,7 +35,9 @@
  * on a graph owner whose VM was gone and never exited. `onEnded` receives the
  * evidence, so a foreground start can name the lost VM before it exits.
  */
+
 import { isRecord } from "../lib/guards.ts";
+import type { NativeReadyLossWithheld } from "./native-cross-boot-recovery.ts";
 import {
   nativeHttpsPoolBootEnded,
   readNativePoolRecord,
@@ -67,7 +69,10 @@ export type NativeStartPoolEnd = {
  *   reported ready by the runtime and mapped. `recorded` as for `preparing`:
  *   a resumed retained run or a restart's replacement has a run record.
  * - `ready`: the runtime reported the graph ready (receipt `ready-observed`)
- *   and the run mapping is saved.
+ *   and the run mapping is saved. `retirable` is false when the runtime's
+ *   selection, read once the VM was lost, shows it cannot prove the dead
+ *   owner's relay (a run with no published port whose host relay startup had
+ *   not settled, HACK-2731); unknown keeps the down advice.
  */
 export type NativeForegroundLossStage =
   | { readonly stage: "preparing"; readonly recorded: boolean }
@@ -82,7 +87,12 @@ export type NativeForegroundLossStage =
        */
       readonly retirable?: boolean;
     }
-  | { readonly stage: "ready" };
+  | {
+      readonly stage: "ready";
+      readonly retirable?: boolean;
+      /** With `retirable` false: why no command retires it (HACK-2757). */
+      readonly withheld?: NativeReadyLossWithheld;
+    };
 
 /**
  * What a foreground start prints when its VM is lost (HACK-2096): which VM, that
@@ -110,6 +120,9 @@ export type NativeForegroundLossStage =
  *   whose host dependency startup had not settled (#1273 review: the runtime
  *   refuses it). The message names no command and says to keep the native home
  *   for inspection.
+ * - `ready` that the runtime cannot retire (`retirable` false: no published
+ *   port and an unsettled host relay startup, which the runtime refuses with
+ *   `relay_owner_refused`; HACK-2731): no command either, as for `requested`.
  */
 export function nativeForegroundPoolEndMessage(
   end: NativeStartPoolEnd,
@@ -129,11 +142,34 @@ export function nativeForegroundPoolEndMessage(
   return [
     lost,
     "This foreground start ends now with exit code 1; the run's data is kept.",
-    loss.stage === "requested" && !(loss.recorded && loss.retirable === true)
-      ? UNRECORDED_REQUESTED_ADVICE
-      : LOSS_ADVICE[loss.stage],
+    lossAdvice(loss),
   ].join("\n");
 }
+
+/** What to run next for a loss at `loss`, or why nothing can be run yet. */
+function lossAdvice(loss: NativeForegroundLossStage): string {
+  if (
+    loss.stage === "requested" &&
+    !(loss.recorded && loss.retirable === true)
+  ) {
+    return UNRECORDED_REQUESTED_ADVICE;
+  }
+  if (loss.stage === "ready" && loss.retirable === false) {
+    return WITHHELD_READY_ADVICE[loss.withheld ?? "relay"];
+  }
+  return LOSS_ADVICE[loss.stage];
+}
+
+const KEEP_HOME =
+  "Keep this native home unchanged for inspection; hack ps --json shows what the run left.";
+
+/** Why a ready-stage loss names no command, by its selection (HACK-2757). */
+const WITHHELD_READY_ADVICE: Readonly<Record<NativeReadyLossWithheld, string>> =
+  {
+    relay: `It was lost once it was ready, but the runtime cannot prove which relay owner it had (the run publishes no port and its host relay startup had not settled), so no hack command can retire it yet. ${KEEP_HOME}`,
+    stop: `It was lost during its own stop (Ctrl-C), and the runtime cannot finish that stop after the VM restarts: its relay cleanup marker names no ended boot of this pool, or the bridge selection the stop saved is missing or does not match. No hack command can retire it yet. ${KEEP_HOME}`,
+    "stop-unreported": `It was lost during its own stop (Ctrl-C), and this native runtime is too old to report whether it can finish that stop after the VM restarts, so no hack command is named. ${KEEP_HOME}`,
+  };
 
 const UNRECORDED_REQUESTED_ADVICE =
   "It was lost before its services were ready, and no hack command can retire a run lost at that point yet. Keep this native home unchanged for inspection; hack ps --json shows what the run left.";

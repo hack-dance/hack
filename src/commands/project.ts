@@ -170,6 +170,7 @@ import { preflightNativeProjectSource } from "../backends/native-project-source-
 import {
   NativeStartupCanceledError,
   type NativeStartupProgress,
+  nativeLostStartRetirable,
   restartPreflightLossStage,
   routeNativeLostVm,
   startNativeProject,
@@ -481,6 +482,7 @@ import {
 } from "../lib/logs.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
 import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
 import {
   readNativeComposeDocument,
@@ -7598,12 +7600,24 @@ async function restartNativeImageProject({
     // its intent or stops anything) gets the stage message (HACK-2096 real-VM
     // row 6). The old run is still the live run, so a loss is retired like a
     // ready one; a retry of a cleaned restart has its old run stopped; a
-    // prepared one has an unconfirmed stop, which no command retires yet.
-    preflight: async (run, { cleanedRetry, preparedRetry, signal }) =>
-      await routeNativeLostVm({
+    // prepared one has an unconfirmed stop, which no command retires yet. A
+    // live old run with no published port and an unsettled relay startup
+    // cannot be retired either, as the runtime's selection then shows
+    // (HACK-2731).
+    preflight: async (run, { cleanedRetry, preparedRetry, signal }) => {
+      const loss = restartPreflightLossStage({ cleanedRetry, preparedRetry });
+      return await routeNativeLostVm({
         home: startup.runtime.home,
         signal,
-        loss: restartPreflightLossStage({ cleanedRetry, preparedRetry }),
+        loss,
+        resolveLoss: () =>
+          nativeLostStartRetirable({
+            loss,
+            runtime: native,
+            projectRoot: startup.scope.projectRoot,
+            run,
+            invoke: invokeNativeRuntime,
+          }),
         run: async () => {
           await preflightNativeProjectSource({
             runtime: native,
@@ -7632,7 +7646,8 @@ async function restartNativeImageProject({
             recoverStopped: recovery !== undefined,
           });
         },
-      }),
+      });
+    },
     down: async () => {
       dropEnvFingerprint();
       const code = await handleDown({
@@ -14697,7 +14712,11 @@ async function handleRun({
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
     if (result.truncated) {
-      process.stderr.write("Native run output was truncated.\n");
+      process.stderr.write(
+        nativeCommandTruncatedMessage({
+          operation: "run",
+        })
+      );
     }
     return result.exitCode;
   }

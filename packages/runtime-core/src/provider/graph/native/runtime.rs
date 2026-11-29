@@ -13,6 +13,8 @@ pub(super) use exec::ServiceExec;
 pub(super) use exec::execute as service_exec;
 #[cfg(target_os = "macos")]
 pub(super) use exec::interactive as interactive_exec;
+#[cfg(target_os = "macos")]
+pub(super) use exec::{OWNER_COMMAND_NOT_STARTED, owner_pre_effect_code};
 #[cfg(any(target_os = "macos", test))]
 mod run;
 #[cfg(target_os = "macos")]
@@ -21,9 +23,29 @@ pub(super) use run::RunSelection;
 pub(super) use run::ServiceRun;
 #[cfg(target_os = "macos")]
 pub(super) use run::execute as service_run;
-/// Engine identity, exit code, bounded stdout/stderr and truncation of one reaped one-off.
+/// Bytes of an exec's or one-off's stdout and stderr past the per-stream output
+/// cap, read to the end and dropped (HACK-2759). The kept bytes are the beginning.
+/// `lost` is an output whose end the engine socket lost past the kept range: the
+/// output is incomplete by an unknown amount, so both counts are zero.
 #[cfg(any(target_os = "macos", test))]
-type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, bool);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Dropped {
+    pub stdout: u64,
+    pub stderr: u64,
+    pub lost: bool,
+}
+#[cfg(any(target_os = "macos", test))]
+impl Dropped {
+    pub(super) fn any(self) -> bool {
+        self.lost || self.stdout + self.stderr > 0
+    }
+}
+/// Exit code, bounded stdout/stderr and dropped bytes of one service exec.
+#[cfg(any(target_os = "macos", test))]
+type ExecCompletion = (i32, Vec<u8>, Vec<u8>, Dropped);
+/// Engine identity, exit code, bounded stdout/stderr and dropped bytes of one reaped one-off.
+#[cfg(any(target_os = "macos", test))]
+type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, Dropped);
 
 /// Status has no mutation, guest-program or storage-witness capability.
 trait ReadBackend {
@@ -43,7 +65,7 @@ trait Backend {
         _selected: &ExecSelection,
         _deadline: Instant,
         _fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         Err(refused())
     }
     /// Create, start, await, read and remove one named one-off container; the
@@ -129,7 +151,7 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         selected: &ExecSelection,
         deadline: Instant,
         fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         let check = || {
             check_startup(self.guard)?;
             fresh()
@@ -250,7 +272,7 @@ impl Backend for OwnedBackend<'_> {
         selected: &ExecSelection,
         deadline: Instant,
         fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         self.engine
             .service_exec_until(
                 id,
@@ -259,7 +281,14 @@ impl Backend for OwnedBackend<'_> {
                 deadline,
                 fresh,
             )
-            .map(|v| (v.exit_code, v.stdout, v.stderr, v.truncated))
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.exit_code, v.stdout, v.stderr, dropped)
+            })
     }
     #[cfg(any(target_os = "macos", test))]
     fn one_off(
@@ -271,7 +300,14 @@ impl Backend for OwnedBackend<'_> {
     ) -> Result<OneOffCompletion, CandidateError> {
         self.engine
             .service_one_off_until(name, config, deadline, fresh)
-            .map(|v| (v.container, v.exit_code, v.stdout, v.stderr, v.truncated))
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.container, v.exit_code, v.stdout, v.stderr, dropped)
+            })
     }
     #[cfg(any(target_os = "macos", test))]
     fn logs(&self, id: &str, tail: u16) -> Result<(String, String, bool), CandidateError> {
@@ -1390,16 +1426,53 @@ fn snapshot_until<B: Backend>(
     receipt: Receipt,
     deadline: Option<Instant>,
 ) -> Result<Snapshot, CandidateError> {
+    snapshot_checked_until(backend, receipt, deadline, true)
+}
+
+/// [`snapshot_until`] without the persistent-data witness, for the recheck
+/// around each engine transport of a command in a running member (HACK-2752).
+/// The witness reopens the guest data tool and reads each enrolled volume's
+/// retained witness through it, twice per snapshot. A finite exec took eleven
+/// snapshots (one before and one after each of its three transports, plus the
+/// outer checks), 22 witness reads, so a storage-backed service's exec spent
+/// about 16 s of its fixed 30 s budget on a real VM proving the same volumes
+/// again. A transport into the
+/// running member cannot change its mounts: those are fixed by the member's
+/// start generation, which every recheck still compares. The command proves the
+/// witness with a full snapshot before its first transport and again after its
+/// last response, before any output is released.
+#[cfg(any(target_os = "macos", test))]
+fn snapshot_unwitnessed_until<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    deadline: Option<Instant>,
+) -> Result<Snapshot, CandidateError> {
+    snapshot_checked_until(backend, receipt, deadline, false)
+}
+
+fn snapshot_checked_until<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    deadline: Option<Instant>,
+    witness: bool,
+) -> Result<Snapshot, CandidateError> {
     let verify_source = || match deadline {
         Some(deadline) => backend.verify_source_until(&receipt, deadline),
         None => backend.verify_source(&receipt, receipt.phase != Phase::Removed),
     };
-    verify_source()?;
     let data_deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(40));
-    backend.verify_data(&receipt, data_deadline, &|| Ok(()))?;
+    let verify_data = || {
+        if witness {
+            backend.verify_data(&receipt, data_deadline, &|| Ok(()))
+        } else {
+            Ok(())
+        }
+    };
+    verify_source()?;
+    verify_data()?;
     let observations = service_observations(backend, &receipt)?;
     verify_source()?;
-    backend.verify_data(&receipt, data_deadline, &|| Ok(()))?;
+    verify_data()?;
     Ok(Snapshot {
         receipt,
         observations,

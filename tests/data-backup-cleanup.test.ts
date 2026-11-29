@@ -191,7 +191,7 @@ describe("cleanup resolves a recorded create only by finding and removing it", (
 });
 
 describe("a newly created records directory is made durable", () => {
-  test("the parent of every directory mkdir created is flushed, deepest first", () => {
+  test("the parent of every directory mkdir created is flushed, deepest first, and always the records directory's parent", () => {
     expect(
       parentsOfCreatedDirectories({
         dir: "/srv/hk/state/data-cleanup",
@@ -209,10 +209,10 @@ describe("a newly created records directory is made durable", () => {
         dir: "/srv/hk/state/data-cleanup",
         firstCreated: undefined,
       })
-    ).toEqual([]);
+    ).toEqual(["/srv/hk/state"]);
   });
 
-  test("the first record write creates and flushes a missing Hack home", async () => {
+  test("the first record write creates a missing Hack home", async () => {
     const root = await mkdtemp(join(tmpdir(), "hack-data-cleanup-dir-"));
     try {
       const hackHome = join(root, "missing", "home");

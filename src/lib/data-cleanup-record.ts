@@ -153,17 +153,19 @@ export async function writeDataCleanupRecord(opts: {
 }
 
 /**
- * The directories whose entries changed when `mkdir -p dir` created
- * `firstCreated` (the shallowest new directory, as `mkdir` returns it) and
- * everything below it: the parent of each new directory, deepest first.
- * Nothing when nothing was created.
+ * The directories to fsync so `dir`'s entry is durable: when `mkdir -p dir`
+ * created `firstCreated` (the shallowest new directory, as `mkdir` returns
+ * it) and everything below it, the parent of each new directory, deepest
+ * first; when it created nothing, still `dir`'s parent, because the run
+ * that created `dir` may not have flushed that entry (or died first).
  */
 export function parentsOfCreatedDirectories(opts: {
   readonly dir: string;
   readonly firstCreated: string | undefined;
 }): readonly string[] {
   if (opts.firstCreated === undefined) {
-    return [];
+    // Another run may have created it and not flushed its entry yet.
+    return [dirname(opts.dir)];
   }
   const parents: string[] = [];
   let current = opts.dir;

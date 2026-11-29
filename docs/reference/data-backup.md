@@ -407,8 +407,10 @@ Every export (and import) run has one random nonce: the
 `io.hack.data-backup.nonce` label of every container it creates. Before its
 first container create the run writes a cleanup record,
 `$HACK_HOME/data-cleanup/<nonce>.json` (0600, in a 0700 directory, written
-to a new file, fsynced, renamed into place, the directory fsynced, and the
-parent of any directory the write created fsynced too). It
+to a new file, fsynced, renamed into place, the directory and its parent
+fsynced, and the parent of any further directory the write created fsynced
+too; a directory that cannot be opened to fsync refuses the run before any
+create). It
 holds the nonce, the command, Hack's project and branch, the env selection
 (an overlay name, base, or the configured default), which setting selected
 the engine (a managed `DOCKER_CONTEXT` by name, the fact that a managed

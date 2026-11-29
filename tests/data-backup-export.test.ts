@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,7 +27,11 @@ import {
   dataBackupHelperImage,
   dataBackupTimestamp,
 } from "../src/lib/data-backup-format.ts";
-import { TIMED_OUT_CREATE_LOOKUPS } from "../src/lib/data-backup-held-volume.ts";
+import {
+  TIMED_OUT_CREATE_LOOKUP_GAP_MS,
+  TIMED_OUT_CREATE_LOOKUPS,
+  TIMED_OUT_CREATE_SETTLE_MS,
+} from "../src/lib/data-backup-held-volume.ts";
 import { refuseRunning } from "../src/lib/data-backup-helper.ts";
 import { planDeclaredVolumes } from "../src/lib/data-backup-volumes.ts";
 import { readDataCleanupRecord } from "../src/lib/data-cleanup-record.ts";
@@ -31,6 +42,19 @@ import {
   type FakeVolume,
   fakePsId,
 } from "./helpers/data-backup-fake-engine.ts";
+
+/**
+ * A create that times out is waited out for real: its lookups and the
+ * settle window take {@link TIMED_OUT_CREATE_PER_RUN_MS} (about 3.6 s), and
+ * one test makes two such runs. Bun's 5 s default is shorter than that
+ * test and close to the rest; a timed-out test also leaves the export's
+ * signal handlers behind for the next one (CI shard 4/8 at c835b1e0d), so
+ * this file gets a budget of several runs.
+ */
+const TIMED_OUT_CREATE_PER_RUN_MS =
+  (TIMED_OUT_CREATE_LOOKUPS - 1) * TIMED_OUT_CREATE_LOOKUP_GAP_MS +
+  TIMED_OUT_CREATE_SETTLE_MS;
+setDefaultTimeout(8 * TIMED_OUT_CREATE_PER_RUN_MS);
 
 const PROJECT = "shop";
 const NOW = new Date("2026-11-23T14:05:01.250Z");

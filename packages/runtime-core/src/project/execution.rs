@@ -564,8 +564,11 @@ fn run_with_clock_seeded(
     if failure.code != "graph_timeout" {
         return Err(failure);
     }
+    // A targeted start's existing services (`run_seeded`) are never inspected
+    // here, only observed as dependencies: they are not the blockers.
     let below: Vec<&str> = order
         .iter()
+        .filter(|name| !existing.contains(**name))
         .filter(|name| {
             !started.contains(**name)
                 || !seen
@@ -1713,6 +1716,12 @@ mod below_goal_tests {
     fn attempt(
         services: &[(&str, Service, Observation)],
     ) -> (Result<(), CandidateError>, Option<Vec<String>>) {
+        attempt_seeded(services, &[])
+    }
+    fn attempt_seeded(
+        services: &[(&str, Service, Observation)],
+        existing: &[&str],
+    ) -> (Result<(), CandidateError>, Option<Vec<String>>) {
         let graph = Graph::from_services(
             services
                 .iter()
@@ -1729,12 +1738,13 @@ mod below_goal_tests {
         let start = Instant::now();
         let late = Rc::new(Cell::new(false));
         let waited = Rc::clone(&late);
-        let outcome = run_with_clock(
+        let outcome = run_with_clock_seeded(
             &graph,
             &mut driver,
             Duration::from_secs(1),
             move |_| waited.set(true),
             move || start + Duration::from_secs(if late.get() { 2 } else { 0 }),
+            &existing.iter().map(|&name| name.to_owned()).collect(),
         );
         (outcome, driver.below)
     }
@@ -1760,6 +1770,20 @@ mod below_goal_tests {
         assert_eq!(outcome.unwrap_err().service.as_deref(), Some("api"));
         // `worker` never started: its dependency stayed below its goal.
         assert_eq!(below.unwrap(), ["api", "db", "worker"]);
+    }
+    #[test]
+    fn a_targeted_start_deadline_names_the_new_service_not_its_running_dependency() {
+        // `db` is already running (a targeted start of `worker`): it is observed
+        // only as a dependency, so it must not be named as the blocker.
+        let (outcome, below) = attempt_seeded(
+            &[
+                ("db", healthy_goal(&[]), HEALTHY),
+                ("worker", healthy_goal(&["db"]), STARTING),
+            ],
+            &["db"],
+        );
+        assert_eq!(outcome.unwrap_err().service.as_deref(), Some("worker"));
+        assert_eq!(below.unwrap(), ["worker"]);
     }
     #[test]
     fn any_other_failure_reports_no_deadline_list() {

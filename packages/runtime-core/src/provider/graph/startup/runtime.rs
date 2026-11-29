@@ -1167,7 +1167,9 @@ impl Driver for HostRelayRuntime {
             })?;
         }
         if self.started_announced {
-            report_service_ready(&mut std::io::stdout().lock(), &receipt.run, service)?;
+            // Best effort, like the routes-added notice: the frontend may be gone,
+            // and the line is progress only, so a failed write never fails the start.
+            let _ = report_service_ready(&mut std::io::stdout().lock(), &receipt.run, service);
         }
         Ok(())
     }
@@ -1211,6 +1213,9 @@ impl Driver for HostRelayRuntime {
         receipt: &mut Receipt,
         root: &Path,
     ) -> Result<(), CandidateError> {
+        // The run is ready: per-service ready lines belong to the started window
+        // only, never to a later targeted start or restore through this runtime.
+        self.started_announced = false;
         self.verify_with(
             engine,
             receipt,

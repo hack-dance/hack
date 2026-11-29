@@ -53,9 +53,11 @@ export type DataCleanupRecord = {
    */
   readonly daemonId: string;
   /**
-   * Names of this run's creates whose outcome stayed unknown (a timed-out
-   * create that never settled). While any are listed, an empty listing
-   * proves nothing: cleanup runs the settle check first.
+   * Names of this run's creates whose outcome is not known: a timed-out
+   * create that never settled, or a create in flight when the run was
+   * killed (each is listed before Docker sees it). While any are listed, an
+   * empty listing proves nothing: cleanup resolves a name only by removing
+   * a container of that name with the run's nonce.
    */
   readonly unresolvedCreates?: readonly string[];
   readonly createdAt: string;
@@ -287,7 +289,11 @@ export async function withDataCleanupRecord<T>(
     readonly helpers: {
       readonly nonce: string;
       readonly settled: boolean;
-      readonly unresolved: ReadonlySet<string>;
+      /** Creates the record must name: unknown or still in flight. */
+      readonly outstanding: readonly string[];
+      readonly recordCreatesWith: (
+        persist: (names: readonly string[]) => Promise<void>
+      ) => void;
     };
     readonly now: Date;
     /** Bound for reading the daemon's ID. */
@@ -325,6 +331,17 @@ export async function withDataCleanupRecord<T>(
     createdAt: opts.now.toISOString(),
   };
   await writeDataCleanupRecord({ hackHome: opts.hackHome, record });
+  // Each create is named in the record before Docker sees it and dropped
+  // once its outcome is known, so a run killed mid-create leaves a record
+  // that cleanup cannot settle on an empty listing.
+  const withCreates = (names: readonly string[]): DataCleanupRecord =>
+    names.length === 0 ? record : { ...record, unresolvedCreates: [...names] };
+  opts.helpers.recordCreatesWith((names) =>
+    writeDataCleanupRecord({
+      hackHome: opts.hackHome,
+      record: withCreates(names),
+    })
+  );
   try {
     return await work();
   } finally {
@@ -333,15 +350,12 @@ export async function withDataCleanupRecord<T>(
         hackHome: opts.hackHome,
         nonce: opts.helpers.nonce,
       });
-    } else if (opts.helpers.unresolved.size > 0) {
+    } else if (opts.helpers.outstanding.length > 0) {
       // Cleanup must not trust an empty listing for these creates. The
       // rename replaces the record atomically: it is never absent.
       await writeDataCleanupRecord({
         hackHome: opts.hackHome,
-        record: {
-          ...record,
-          unresolvedCreates: [...opts.helpers.unresolved].sort(),
-        },
+        record: withCreates(opts.helpers.outstanding),
       });
     }
   }

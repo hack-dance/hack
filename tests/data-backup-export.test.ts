@@ -7,7 +7,7 @@ import {
   test,
 } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -2271,6 +2271,113 @@ describe("the run's cleanup record", () => {
       (error.detail as { cleanup: { label: string } }).cleanup.label
     ).split("=")[1];
     expect(await readdir(recordsDir())).toEqual([`${nonce}.json`]);
+  });
+});
+
+describe("a run killed while a create is in flight", () => {
+  const recordsDir = (): string => join(root, "home", "data-cleanup");
+
+  test("left a record that names the create, which cleanup settles only by removing it", async () => {
+    // Codex P2 at c466d6c3b: a create was recorded only while the run
+    // unwound, so a killed run left a record without it, and a cleanup
+    // could delete that record on an empty listing.
+    const fake = engine({ only: "db" });
+    const real = fake.docker();
+    let inFlight: readonly string[] | null = null;
+    let atKill = "";
+    const docker: DataBackupDocker = {
+      ...real,
+      capture: async (argv, opts) => {
+        if (
+          inFlight === null &&
+          argv[1] === "create" &&
+          argv.some((arg) => arg.startsWith("type=bind,"))
+        ) {
+          // What the record holds when Docker first sees the hold's create:
+          // what a run killed right now leaves on disk.
+          inFlight = argv;
+          const [file] = await readdir(recordsDir());
+          atKill = await readFile(join(recordsDir(), file ?? ""), "utf8");
+          // The client dies here: the daemon has not created it (yet).
+          return {
+            exitCode: 1,
+            stdout: "",
+            stderr: "Error response from daemon: client gone",
+          };
+        }
+        return await real.capture(argv, opts);
+      },
+    };
+    await caught(exportProjectData({ ...input(fake), docker }));
+    // Assigned in the capture above; TypeScript cannot see that.
+    const createArgv = (inFlight ?? []) as readonly string[];
+    const name = createArgv[createArgv.indexOf("--name") + 1] ?? "";
+    expect(name).toMatch(/^hack-data-export-[a-f0-9]{24}$/);
+    const killed = JSON.parse(atKill) as { nonce: string };
+    expect(killed).toMatchObject({ unresolvedCreates: [name] });
+    // The run itself settled the refused create and removed its record.
+    expect(await readdir(recordsDir())).toEqual([]);
+    expect(fake.leftovers()).toEqual([]);
+
+    // Put back the record the killed run would have left.
+    const hackHome = join(root, "home");
+    await writeFile(join(recordsDir(), `${killed.nonce}.json`), atKill, {
+      mode: 0o600,
+    });
+    const early = await caught(
+      cleanupRecordedRun({
+        hackHome,
+        record: await readDataCleanupRecord({ hackHome, nonce: killed.nonce }),
+        docker: fake.docker(),
+        deadlines: DEADLINES,
+      })
+    );
+    expect(early.code).toBe("E_UNEXPECTED");
+    expect(early.detail).toMatchObject({
+      outcome: "unknown",
+      unresolvedCreates: [name],
+    });
+    expect(await readdir(recordsDir())).toEqual([`${killed.nonce}.json`]);
+
+    // The daemon lands the create after all; cleanup now removes it.
+    await real.capture(createArgv);
+    expect(fake.leftovers()).toHaveLength(1);
+    const result = await cleanupRecordedRun({
+      hackHome,
+      record: await readDataCleanupRecord({ hackHome, nonce: killed.nonce }),
+      docker: fake.docker(),
+      deadlines: DEADLINES,
+    });
+    expect(result.removed).toHaveLength(1);
+    expect(fake.leftovers()).toEqual([]);
+    expect(await readdir(recordsDir())).toEqual([]);
+  });
+
+  test("a record write that fails stops the run before any further create", async () => {
+    const fake = engine({ only: "db" });
+    const real = fake.docker();
+    let creates = 0;
+    const docker: DataBackupDocker = {
+      ...real,
+      capture: async (argv, opts) => {
+        if (argv[1] === "create") {
+          creates += 1;
+          if (creates === 1) {
+            // Every later record write fails.
+            await rm(recordsDir(), { recursive: true, force: true });
+            await writeFile(recordsDir(), "not a directory");
+          }
+        }
+        return await real.capture(argv, opts);
+      },
+    };
+    await expect(
+      exportProjectData({ ...input(fake), docker })
+    ).rejects.toThrow();
+    expect(creates).toBe(1);
+    // The one container that was created is tracked and removed.
+    expect(fake.leftovers()).toEqual([]);
+    await rm(recordsDir(), { force: true });
   });
 });
 

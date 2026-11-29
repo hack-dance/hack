@@ -105,6 +105,16 @@ refuses with `unchecked_volume_backing`. On a host with busy containers
 this adds one short helper run to each running check and to the end of
 the window.
 
+The proof resolves each path now, not when the foreign container started.
+A container already running before the export, whose bind `Source` went
+through a symlink that was later pointed elsewhere, still reaches what the
+symlink named at its start, while the proof sees the new target. Catching
+that needs the foreign container's own mount table, which the export does
+not read. The guarantee is against writers nobody coordinated with, such
+as a forgotten container; it is not a defence against someone who controls
+containers on the same engine, who can change volume data in other ways
+too.
+
 `error.detail.running` lists their short (12 character) container IDs, never
 their names; stop the project with `hack down` and retry. Hack never stops anything for an export.
 
@@ -409,10 +419,15 @@ ID (`docker info --format {{.ID}}`, read through the same engine selection
 and bounded by `HACK_DATA_COMMAND_TIMEOUT_MS` before the run's first create;
 a run that cannot read it refuses with `E_DOCKER_UNAVAILABLE`,
 `detail.reason: daemon_id_unreadable`, and creates nothing), plus the names
-of any creates whose outcome stayed unknown. It never holds an endpoint
+of any creates whose outcome is not known. Each create's name is written to
+the record (durably, as above) before Docker sees the create, and dropped
+once its outcome is known (its container is tracked by ID, Docker refused
+it, or it stays unknown), so a run killed while a create is in flight
+leaves a record that names it. A run whose record write fails before a
+create stops without sending it. It never holds an endpoint
 value or any other managed value. The run removes the record once
-every container it created is confirmed removed and no create is unknown;
-otherwise it stays.
+every container it created is confirmed removed and no create is unknown
+or in flight; otherwise it stays.
 
 A refusal with an unknown cleanup outcome (see Deadlines) prints this
 command with the run's project and instance. It takes no `--env`: it reads
@@ -434,7 +449,8 @@ and keeps the record for a retry. Only an empty listing is a no-op ("No
 container is labeled …"), which exits 0. The record is removed only once
 every labeled container's removal is confirmed and no create it names is
 still unresolved. A create the record names (one that timed out or was
-interrupted and was never found) is resolved only when this or an earlier
+interrupted and was never found, or one in flight when the run was killed)
+is resolved only when this or an earlier
 cleanup found and removed a container of that exact name with the nonce
 label; Docker reports no event for a create that ended with no container,
 so there is no other way to resolve it, and cleanup does not wait or watch

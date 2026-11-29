@@ -198,6 +198,9 @@ pub fn services(row: &ProjectRow) -> Vec<ServiceView> {
 
 pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec<ServiceView> {
     if let Some(ps) = row.native.as_ref().filter(|_| row.is_native()) {
+        // Only a record that names its failed services makes the others
+        // "stopped with the run"; one that names none keeps every row as is.
+        let names_failed = !ps.failed_services().is_empty();
         let mut out: Vec<ServiceView> = ps
             .items
             .iter()
@@ -209,7 +212,7 @@ pub(crate) fn services_with_stops(row: &ProjectRow, local: &LocalContext) -> Vec
                 // its exit code (the stop's) not a failure of its own.
                 let reason = ps.failure_reason(&i.service);
                 let failed_here = reason.is_some();
-                let stopped_with_run = ps.failure.is_some() && !running && !failed_here;
+                let stopped_with_run = names_failed && !running && !failed_here;
                 let status = match (reason, &i.health) {
                     (Some(reason), _) => reason,
                     (None, _) if stopped_with_run => "stopped".into(),
@@ -725,6 +728,26 @@ mod tests {
         assert_eq!(
             derive(&row, &LocalContext::default()).label(),
             "Failed to start: api"
+        );
+
+        // A record that names no service marks no row stopped with the run.
+        let unnamed = NativePs {
+            failure: Some(crate::models::NativeFailure {
+                code: "graph_service_failed".into(),
+                at: Some(1),
+                ..Default::default()
+            }),
+            failed: vec![],
+            ..ps.clone()
+        };
+        let unnamed_row = ProjectRow {
+            native: Some(unnamed),
+            ..row.clone()
+        };
+        assert!(
+            services(&unnamed_row)
+                .iter()
+                .all(|s| !s.intentionally_stopped && s.is_down())
         );
 
         // Without the record, both stopped containers read as failed.

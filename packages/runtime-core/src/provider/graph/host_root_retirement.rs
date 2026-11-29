@@ -18,7 +18,31 @@ pub(super) struct Selection {
     pub lock_directory: FileId,
     pub lock: FileId,
     pub files: BTreeMap<String, FileId>,
+    /// A relay root's `relay-lifecycle` store, which every bound relay owner
+    /// creates and a clean shutdown leaves: its lock and, when one was ever
+    /// written, its settled journal. Absent when the root has no such store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<Lifecycle>,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Lifecycle {
+    pub directory: FileId,
+    pub lock: FileId,
+    pub journal: Option<FileId>,
+}
+
+/// The locks a selection holds: the root's (or `relay-control`'s) and a relay's
+/// `relay-lifecycle` lock. Either is absent once retirement has unlinked it.
+#[derive(Default)]
+pub(super) struct Held {
+    pub control: Option<state::Lock>,
+    pub lifecycle: Option<state::Lock>,
+}
+
+const RELAY_ENTRIES: &[&str] = &["relay-control", "relay-lifecycle"];
+const LIFECYCLE_ENTRIES: &[&str] = &["operation.lock", "state.json"];
 
 fn refused() -> CandidateError {
     error(
@@ -53,12 +77,104 @@ fn lock_dir(root: &Path, relay: bool) -> PathBuf {
 }
 
 fn only_entry(path: &Path, name: &str) -> Result<(), CandidateError> {
-    for entry in fs::read_dir(path).map_err(state::io)?.take(2) {
-        if entry.map_err(state::io)?.file_name() != name {
+    only_entries(path, &[name])
+}
+
+fn only_entries(path: &Path, names: &[&str]) -> Result<(), CandidateError> {
+    for entry in fs::read_dir(path).map_err(state::io)?.take(names.len() + 1) {
+        let name = entry.map_err(state::io)?.file_name();
+        if !names.iter().any(|allowed| name == *allowed) {
             return Err(refused());
         }
     }
     Ok(())
+}
+
+fn lifecycle_dir(root: &Path) -> PathBuf {
+    root.join("relay-lifecycle")
+}
+
+/// Select a relay root's lifecycle store under its own lock. A held lock means a
+/// live owner; an interrupted or unacknowledged journal is evidence to keep.
+fn select_lifecycle(root: &Path) -> Result<Option<(Lifecycle, state::Lock)>, CandidateError> {
+    let path = lifecycle_dir(root);
+    if absent(&path)? {
+        return Ok(None);
+    }
+    let directory = directory_id(&path)?;
+    let lock = state::Lock::acquire_existing(&path)?;
+    lock.verify_path(&path)?;
+    only_entries(&path, LIFECYCLE_ENTRIES)?;
+    let journal = crate::provider::relay_owner::lifecycle_intent::settled_journal(&path)?;
+    if directory_id(&path)? != directory {
+        return Err(refused());
+    }
+    Ok(Some((
+        Lifecycle {
+            directory,
+            lock: lock.identity()?,
+            journal,
+        },
+        lock,
+    )))
+}
+
+/// The lifecycle store of an unmoved relay root is still the selected one.
+fn lock_lifecycle(
+    root: &Path,
+    selected: Option<&Lifecycle>,
+) -> Result<Option<state::Lock>, CandidateError> {
+    let current = select_lifecycle(root)?;
+    match (current, selected) {
+        (None, None) => Ok(None),
+        (Some((current, lock)), Some(selected)) if current == *selected => Ok(Some(lock)),
+        _ => Err(refused()),
+    }
+}
+
+/// Unlink a quarantined relay's lifecycle store: its settled journal, then its
+/// lock, then the directory. Each step checks the recorded identity, so a retry
+/// resumes after whichever step an interruption ended.
+fn retire_lifecycle(
+    target: &Path,
+    selection: &Selection,
+    held: &Held,
+    fault: &dyn Fn(&str) -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    let path = lifecycle_dir(target);
+    if absent(&path)? {
+        return Ok(());
+    }
+    let selected = selection.lifecycle.as_ref().ok_or_else(refused)?;
+    if directory_id(&path)? != selected.directory {
+        return Err(refused());
+    }
+    only_entries(&path, LIFECYCLE_ENTRIES)?;
+    let journal = path.join("state.json");
+    if !absent(&journal)? {
+        let expected = selected.journal.ok_or_else(refused)?;
+        let metadata = fs::symlink_metadata(&journal).map_err(state::io)?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || (metadata.dev(), metadata.ino()) != expected
+        {
+            return Err(refused());
+        }
+        fs::remove_file(&journal).map_err(state::io)?;
+        fault("after-journal-unlink")?;
+    }
+    let lock_path = path.join("operation.lock");
+    if !absent(&lock_path)? {
+        let lock = held.lifecycle.as_ref().ok_or_else(refused)?;
+        lock.verify_path(&path)?;
+        if lock.identity()? != selected.lock {
+            return Err(refused());
+        }
+        fs::remove_file(lock_path).map_err(state::io)?;
+        fault("after-lifecycle-lock-unlink")?;
+    }
+    fs::remove_dir(&path).map_err(state::io)?;
+    fault("after-lifecycle-rmdir")
 }
 
 fn inventory_matches(
@@ -83,27 +199,33 @@ fn inventory_matches(
     Ok(())
 }
 
-pub(super) fn select(root: &Path, relay: bool) -> Result<(Selection, state::Lock), CandidateError> {
+pub(super) fn select(root: &Path, relay: bool) -> Result<(Selection, Held), CandidateError> {
     let directory = directory_id(root)?;
     let locks = lock_dir(root, relay);
     let lock_directory = directory_id(&locks)?;
     let lock = state::Lock::acquire_existing(&locks)?;
     lock.verify_path(&locks)?;
     if relay {
-        only_entry(root, "relay-control")?;
+        only_entries(root, RELAY_ENTRIES)?;
     }
     only_entry(&locks, "operation.lock")?;
+    let lifecycle = if relay { select_lifecycle(root)? } else { None };
     if directory_id(root)? != directory || directory_id(&locks)? != lock_directory {
         return Err(refused());
     }
+    let (lifecycle, lifecycle_lock) = lifecycle.unzip();
     Ok((
         Selection {
             directory,
             lock_directory,
             lock: lock.identity()?,
             files: BTreeMap::new(),
+            lifecycle,
         },
-        lock,
+        Held {
+            control: Some(lock),
+            lifecycle: lifecycle_lock,
+        },
     ))
 }
 
@@ -152,20 +274,28 @@ pub(super) fn lock_selection(
     root: &Path,
     relay: bool,
     selection: &Selection,
-) -> Result<Option<state::Lock>, CandidateError> {
+) -> Result<Held, CandidateError> {
     let target = quarantine(root);
     if !absent(&target)? {
         if directory_id(&target)? != selection.directory {
             return Err(refused());
         }
         let locks = lock_dir(&target, relay);
-        if absent(&locks.join("operation.lock"))? {
-            return Ok(None);
-        }
-        return Ok(Some(state::Lock::acquire_existing(&locks)?));
+        let control = if absent(&locks.join("operation.lock"))? {
+            None
+        } else {
+            Some(state::Lock::acquire_existing(&locks)?)
+        };
+        let lifecycle = lifecycle_dir(&target);
+        let lifecycle = if relay && !absent(&lifecycle.join("operation.lock"))? {
+            Some(state::Lock::acquire_existing(&lifecycle)?)
+        } else {
+            None
+        };
+        return Ok(Held { control, lifecycle });
     }
     if absent(root)? {
-        return Ok(None);
+        return Ok(Held::default());
     }
     let locks = lock_dir(root, relay);
     let lock = state::Lock::acquire_existing(&locks)?;
@@ -177,16 +307,26 @@ pub(super) fn lock_selection(
         return Err(refused());
     }
     inventory_matches(&locks, true, &selection.files)?;
-    Ok(Some(lock))
+    let lifecycle = if relay {
+        only_entries(root, RELAY_ENTRIES)?;
+        lock_lifecycle(root, selection.lifecycle.as_ref())?
+    } else {
+        None
+    };
+    Ok(Held {
+        control: Some(lock),
+        lifecycle,
+    })
 }
 
 pub(super) fn retire(
     root: &Path,
     relay: bool,
     selection: &Selection,
-    lock: Option<&state::Lock>,
+    held: &Held,
     fault: &dyn Fn(&str) -> Result<(), CandidateError>,
 ) -> Result<(), CandidateError> {
+    let lock = held.control.as_ref();
     let target = quarantine(root);
     if absent(&target)? {
         if absent(root)? {
@@ -202,7 +342,21 @@ pub(super) fn retire(
             return Err(refused());
         }
         if relay {
-            only_entry(root, "relay-control")?;
+            only_entries(root, RELAY_ENTRIES)?;
+            let lifecycle = lifecycle_dir(root);
+            match (&selection.lifecycle, absent(&lifecycle)?) {
+                (None, true) => {}
+                (Some(selected), false) => {
+                    let held = held.lifecycle.as_ref().ok_or_else(refused)?;
+                    held.verify_path(&lifecycle)?;
+                    if directory_id(&lifecycle)? != selected.directory
+                        || held.identity()? != selected.lock
+                    {
+                        return Err(refused());
+                    }
+                }
+                _ => return Err(refused()),
+            }
         }
         inventory_matches(&locks, true, &selection.files)?;
         fault("before-move")?;
@@ -214,7 +368,7 @@ pub(super) fn retire(
     }
     let locks = lock_dir(&target, relay);
     if relay {
-        only_entry(&target, "relay-control")?;
+        only_entries(&target, RELAY_ENTRIES)?;
     }
     if !absent(&locks)? {
         if directory_id(&locks)? != selection.lock_directory {
@@ -255,6 +409,9 @@ pub(super) fn retire(
             fault("after-control-rmdir")?;
         }
     }
+    if relay {
+        retire_lifecycle(&target, selection, held, fault)?;
+    }
     fs::remove_dir(&target).map_err(state::io)?;
     fs::File::open(target.parent().ok_or_else(refused)?)
         .and_then(|directory| directory.sync_all())
@@ -291,7 +448,7 @@ mod tests {
                 select(&root, true).unwrap()
             };
             assert!(
-                retire(&root, true, &selected, Some(&lock), &|point| {
+                retire(&root, true, &selected, &lock, &|point| {
                     if point == boundary {
                         Err(refused())
                     } else {
@@ -303,9 +460,84 @@ mod tests {
             );
             drop(lock);
             let resumed = lock_selection(&root, true, &selected).unwrap();
-            retire(&root, true, &selected, resumed.as_ref(), &|_| Ok(())).unwrap();
+            retire(&root, true, &selected, &resumed, &|_| Ok(())).unwrap();
             assert!(!root.exists() && !quarantine(&root).exists());
         }
+    }
+
+    /// The layout a clean relay shutdown leaves: `relay-control` and the
+    /// `relay-lifecycle` store every bound relay owner opens.
+    fn relay_with_lifecycle(fixture: &crate::provider::graph::tests::Fixture) -> PathBuf {
+        let root = fixture.0.join("relay");
+        drop(state::Lock::acquire(&lock_dir(&root, true)).unwrap());
+        drop(state::Lock::acquire(&lifecycle_dir(&root)).unwrap());
+        root
+    }
+
+    #[test]
+    fn relay_lifecycle_store_is_retired_with_retry_at_each_boundary() {
+        for boundary in [
+            "before-move",
+            "after-move",
+            "after-control-rmdir",
+            "after-lifecycle-lock-unlink",
+            "after-lifecycle-rmdir",
+            "after-remove",
+        ] {
+            let fixture = crate::provider::graph::tests::Fixture::new();
+            let root = relay_with_lifecycle(&fixture);
+            let (selected, held) = select(&root, true).unwrap();
+            assert!(
+                selected
+                    .lifecycle
+                    .as_ref()
+                    .is_some_and(|l| l.journal.is_none())
+            );
+            assert!(
+                retire(&root, true, &selected, &held, &|point| {
+                    if point == boundary {
+                        Err(refused())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err(),
+                "{boundary}"
+            );
+            drop(held);
+            let resumed = lock_selection(&root, true, &selected).unwrap();
+            retire(&root, true, &selected, &resumed, &|_| Ok(())).unwrap();
+            assert!(!root.exists() && !quarantine(&root).exists(), "{boundary}");
+        }
+    }
+
+    #[test]
+    fn live_changed_or_unsettled_relay_lifecycle_store_is_preserved() {
+        // A live owner holds the lifecycle lock.
+        let fixture = crate::provider::graph::tests::Fixture::new();
+        let root = relay_with_lifecycle(&fixture);
+        let live = state::Lock::acquire_existing(&lifecycle_dir(&root)).unwrap();
+        assert!(select(&root, true).is_err());
+        drop(live);
+        // Unknown contents, a pending write or a malformed journal stay.
+        for name in ["unknown", "state.pending", "state.json"] {
+            let fixture = crate::provider::graph::tests::Fixture::new();
+            let root = relay_with_lifecycle(&fixture);
+            let path = lifecycle_dir(&root).join(name);
+            fs::write(&path, "retain").unwrap();
+            assert!(select(&root, true).is_err(), "{name}");
+            assert_eq!(fs::read(&path).unwrap(), b"retain");
+        }
+        // A store created or replaced after selection blocks the move.
+        let fixture = crate::provider::graph::tests::Fixture::new();
+        let root = fixture.0.join("relay");
+        drop(state::Lock::acquire(&lock_dir(&root, true)).unwrap());
+        let (selected, held) = select(&root, true).unwrap();
+        assert!(selected.lifecycle.is_none());
+        drop(held);
+        drop(state::Lock::acquire(&lifecycle_dir(&root)).unwrap());
+        assert!(lock_selection(&root, true, &selected).is_err());
+        assert!(lifecycle_dir(&root).join("operation.lock").exists());
     }
 
     #[test]
@@ -341,7 +573,7 @@ mod tests {
             }
             let durable: Selection = state::read(&journal).unwrap();
             let lock = lock_selection(&root, false, &durable).unwrap();
-            retire(&root, false, &durable, lock.as_ref(), &|_| Ok(())).unwrap();
+            retire(&root, false, &durable, &lock, &|_| Ok(())).unwrap();
             assert!(!root.exists());
         }
     }
@@ -361,7 +593,7 @@ mod tests {
                 .insert(name.into(), (metadata.dev(), metadata.ino()));
         }
         assert!(
-            retire(&root, false, &selection, Some(&lock), &|phase| {
+            retire(&root, false, &selection, &lock, &|phase| {
                 if phase == "after-evidence-unlink" {
                     Err(refused())
                 } else {
@@ -372,7 +604,7 @@ mod tests {
         );
         drop(lock);
         let lock = lock_selection(&root, false, &selection).unwrap();
-        retire(&root, false, &selection, lock.as_ref(), &|_| Ok(())).unwrap();
+        retire(&root, false, &selection, &lock, &|_| Ok(())).unwrap();
         assert!(!quarantine(&root).exists());
     }
 

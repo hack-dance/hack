@@ -46,4 +46,5 @@ After an attempt has been archived, exported and pruned, run
 `hack-local graph retire-pruned-host-roots --run-id <id> --json` from the same
 native candidate to dispose of its proven host owner roots on macOS. The
 command is retryable after an interruption. Older relay roots without a recorded
-ownership identity are preserved, as are roots containing uncertain evidence.
+ownership identity are preserved, as are roots containing uncertain evidence,
+such as a relay lifecycle journal that is not confirmed and acknowledged.

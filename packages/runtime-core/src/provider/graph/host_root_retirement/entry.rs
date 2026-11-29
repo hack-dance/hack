@@ -63,7 +63,7 @@ struct Root {
     selection: Selection,
 }
 
-fn select_root(path: PathBuf, relay: bool) -> Result<Option<(Root, state::Lock)>, CandidateError> {
+fn select_root(path: PathBuf, relay: bool) -> Result<Option<(Root, Held)>, CandidateError> {
     if absent(&path)? {
         if !absent(&quarantine(&path))? {
             return Err(refused());
@@ -144,7 +144,10 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
                     relay: false,
                     selection,
                 },
-                Some(lock),
+                Held {
+                    control: Some(lock),
+                    lifecycle: None,
+                },
             ));
         } else if !absent(&quarantine(&foreground))? {
             return Err(refused());
@@ -158,8 +161,8 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
             {
                 return Err(refused());
             }
-            if let Some((root, lock)) = select_root(relay.root.clone(), true)? {
-                selected.push((root, Some(lock)));
+            if let Some((root, held)) = select_root(relay.root.clone(), true)? {
+                selected.push((root, held));
             }
         }
     } else {
@@ -198,13 +201,7 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
     }
     for (root, lock) in &selected {
         gate.verify(candidate)?;
-        retire(
-            &root.path,
-            root.relay,
-            &root.selection,
-            lock.as_ref(),
-            &|_| Ok(()),
-        )?;
+        retire(&root.path, root.relay, &root.selection, lock, &|_| Ok(()))?;
     }
     super::super::journal::retain_file(
         &target,

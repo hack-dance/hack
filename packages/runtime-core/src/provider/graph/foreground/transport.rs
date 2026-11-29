@@ -334,6 +334,7 @@ pub(in crate::provider::graph) fn prunable_root(
             lock_directory: guard.identity,
             lock: guard.lock_identity,
             files,
+            lifecycle: None,
         },
         guard._lock,
     ))

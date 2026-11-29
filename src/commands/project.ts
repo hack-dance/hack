@@ -656,6 +656,8 @@ import { displayNativePs } from "./native-ps-display.ts";
 import {
   answerNativeAlreadyRunning,
   explainUnconfirmedNativeDetachedStart,
+  refuseAuthoredTargetedUp,
+  selectNativeAuthoredUp,
 } from "./native-up-already-running.ts";
 import {
   type AutostartDownTarget,
@@ -8147,6 +8149,11 @@ async function handleUpUnlocked({
       options: args.options,
     });
     if (args.positionals.services?.length) {
+      await refuseAuthoredTargetedUp({
+        cwd: ctx.cwd,
+        path: args.options.path,
+        project: args.options.project,
+      });
       await reportNativeLocalDirectoriesBeforeLaunch({
         ctx,
         path: args.options.path,
@@ -8169,6 +8176,17 @@ async function handleUpUnlocked({
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
+      resolveAuthored: () =>
+        selectNativeAuthoredUp({
+          cwd: ctx.cwd,
+          path: args.options.path,
+          project: args.options.project,
+          branch: args.options.branch,
+          profiles:
+            args.options.profile === undefined
+              ? undefined
+              : parseCsvList(args.options.profile),
+        }),
       selection: {
         path: args.options.path,
         project: args.options.project,

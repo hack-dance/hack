@@ -178,7 +178,13 @@ adopting an unrelated branch or project.
 
 ### Command output can lose its end (HACK-2766)
 
-On the native VM's pinned provider, the stream that carries a command's output can
+Fixed from the first prerelease after 5.0.0-next.29, which pins Hack's provider build
+SmolVM 1.35.4-hack.1. An existing native home moves to it on its first `hack up` or
+`hack native setup`, after the usual download consent (see "In-place provider
+upgrades" under the provider pins below). The rest of this entry describes
+5.0.0-next.29 and earlier.
+
+On the native VM's earlier pinned provider, the stream that carries a command's output can
 close before the output ends, and the provider gives no error. The cause is in the
 provider's socket proxy: it closes the stream's Mac side while output from the
 virtual machine is still queued. It affects:
@@ -190,8 +196,7 @@ virtual machine is still queued. It affects:
   `hack run` and `docker run`. At normal read speed they were not cut; a slow
   reader lost the end every time.
 
-`docker cp` is not affected. A provider fix is verified; it ships with a new
-provider pin.
+`docker cp` is not affected. The fix ships in the provider build 1.35.4-hack.1.
 
 From the first prerelease after 5.0.0-next.28 (HACK-2759), Hack reports the loss
 instead of returning shortened output as complete. If the cut comes after a
@@ -201,7 +206,7 @@ stream may then be missing its end, stderr included. If the cut comes inside the
 first 1 MiB, the outcome is unconfirmed. 5.0.0-next.28 and earlier can return
 shortened output without saying so.
 
-For large output, do not read it through the command's output stream. Redirect it
+On those releases, for large output, do not read it through the command's output stream. Redirect it
 to a file inside the container, then copy the file out with `docker cp`. For
 example, run `hack exec web -- sh -c 'npm test > /tmp/test.log 2>&1'`, then copy
 `/tmp/test.log`. The `sh -c` command still exits with the command's own status.
@@ -1701,12 +1706,37 @@ profile unless you pass `--profile development`; the research profile can report
 hashes are listed in `provider-pins.json` and under
 [network tool packages](#network-tool-packages).
 
-The current SmolVM pin is 1.35.4 (`smolvm-1.35.4-darwin-arm64.tar.gz`, SHA-256
-`4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e`, the value
-upstream publishes in the release's `checksums.sha256`). `provider-pins.json` is the
-source of truth; the executor refuses any other archive.
+The current SmolVM pin is Hack's build 1.35.4-hack.1
+(`smolvm-1.35.4-hack.1-darwin-arm64.tar.gz`, a prerelease asset of this repository under
+the `provider-smolvm-1.35.4-hack.1` tag). It is the official SmolVM 1.35.4 archive
+(SHA-256 `4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e`, the value
+upstream publishes in the release's `checksums.sha256`) with `lib/libkrun.dylib` rebuilt
+from the libkrun commit 1.35.4 ships plus Hack's patches; every other file is the upstream
+file, and the archive still extracts to `smolvm-1.35.4-darwin-arm64`. How it is built,
+reproduced and published is in
+[`packages/runtime-core/provider-patches`](../../packages/runtime-core/provider-patches/README.md).
+`provider-pins.json` is the source of truth; the executor refuses any other archive.
 
-**Provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
+**In-place provider upgrades.** A build of the same upstream release that changes only
+host-side files (as 1.35.4-hack.1 changes only `lib/libkrun.dylib`) upgrades an existing
+home in place. A home prepared with the official 1.35.4 archive is reported as
+`upgrade_available` by `runtime setup inspect`, and `hack up` and `hack native setup` ask
+for download consent as for a first setup. `runtime setup` then downloads only the SmolVM
+archive, stops the native pool if it still runs the official build and nothing uses it, and
+replaces the prepared SmolVM tree after checking that the new tree's guest inputs (agent root
+filesystem and disk templates) equal the prepared tree's. The result's `status` is
+`upgraded` and its `upgrade` field names the versions and whether an idle pool was stopped.
+The engine, guest packages, image builder, runtime state, disks and volumes are kept, and
+the previous tree is removed. A pool with a live project run, a pending recovery or an open
+session is left running and the upgrade refuses with
+`provider_upgrade_requires_stopped_runtime`; run `hack down` in each native project, then
+`runtime down --json` (this executor can stop a pool the official build started), and run
+setup again.
+Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
+command. Prepared bases (`runtime prepared-base`) record the upstream release, so bases built
+before the upgrade stay usable.
+
+**Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
 disks and provider database are made by the SmolVM release it was prepared with. When
 an executor pins a different release, every start and `runtime prepare` in that home
 refuses with `provider_pin_changed` and names both versions. Nothing in the home is

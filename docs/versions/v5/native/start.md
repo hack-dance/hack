@@ -254,6 +254,8 @@ owner that died during its own stop, keeps its data in this home, and the
 [explicit dead-owner cleanup](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#explicit-cleanup-after-a-dead-foreground-owner)
 recovers it across a pool stop. That cleanup does not cover an owner that died
 while restoring or restarting a retained run; keep the home and its receipts.
+After a recovery that completed, `"$CANDIDATE" ps` reports `not_started` until
+the next `up`.
 
 If stop reports retained or unknown cleanup, follow its inspection instructions
 before switching. Keep the home and receipts; use the

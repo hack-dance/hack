@@ -1,3 +1,9 @@
+import { readFile, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  type NativeAuthoredProjectStatus,
+  nativeAuthoredProjectPs,
+} from "../backends/native-authored-project-observe.ts";
 import { declaredComposeProfiles } from "../backends/native-profile-selection.ts";
 import { nativeServiceActive } from "../backends/native-project-builds.ts";
 import {
@@ -19,13 +25,20 @@ import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveLifecycleComposeProjectName } from "../lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../lib/logs.ts";
+import { nativeAuthoredUnsupportedError } from "../lib/native-authored-command.ts";
 import { readNativeComposeDocument } from "../lib/native-compose-backend-features.ts";
+import { selectNativeComposeProject } from "../lib/native-compose-selection.ts";
+import {
+  loadNativeEnvFingerprint,
+  type NativeEnvSelection,
+} from "../lib/native-env-fingerprint-state.ts";
 import { warmingItem } from "../lib/native-start-wait.ts";
 import {
   canPrintStartSelection,
   scopedHackCommand,
 } from "../lib/printed-shell-command.ts";
 import { type ProjectContext, readProjectConfig } from "../lib/project.ts";
+import { runtimeHostMetadataComposeProject } from "../lib/runtime-host-metadata.ts";
 
 /**
  * `hack up --detach` on a native project that is already up (HACK-2102).
@@ -175,6 +188,30 @@ export function nativePartiallyRunningRefusal(
   });
 }
 
+/**
+ * The instance is up with a different or unknown env/profile selection.
+ * `selection` names the instance; `requested` is the selection as given, which
+ * decides whether a single-line command can be printed.
+ */
+function nativeSelectionMismatchRefusal(
+  selection: NativeUpSelection,
+  requested: NativeUpSelection
+): HackCliError {
+  const command = nativeScopedCommand({ action: "down", selection });
+  return new HackCliError({
+    code: "E_STARTUP_INCOMPLETE",
+    message: `Native project is already running with a different or unknown environment/profile selection. Stop it with ${command}, then rerun this up command. Nothing was started or stopped.`,
+    startBlocker: {
+      thing: "project",
+      problem: "already running with a different or unknown selection",
+      needs: "this start needs the running instance stopped first",
+      command: canPrintStartSelection(requested)
+        ? nativeScopedCommand({ action: "down", selection, singleLine: true })
+        : undefined,
+    },
+  });
+}
+
 /** The successful no-op, in the same shape as a detached start that became ready. */
 export function reportNativeAlreadyRunning(opts: {
   readonly json: boolean;
@@ -315,8 +352,26 @@ export async function answerNativeAlreadyRunning(opts: {
     saved: NativeProjectRun,
     project: ProjectContext
   ) => Promise<void>;
+  /**
+   * The authored (`.hack/hack.project.json`) project this `up` selects, or
+   * null for a Compose-file project. Authored projects are resolved before
+   * `resolveProject`, which refuses them. Omitted: no authored answer.
+   */
+  readonly resolveAuthored?: () => Promise<NativeAuthoredUpSelection | null>;
+  /** Test seam for the authored read-only observation. */
+  readonly authoredPs?: typeof nativeAuthoredProjectPs;
+  /** Test seam for the env and profile selectors the authored run started with. */
+  readonly authoredSelection?: typeof savedAuthoredSelection;
 }): Promise<number | null> {
   const startedAtMs = Date.now();
+  const authored = await opts.resolveAuthored?.().catch(() => null);
+  if (authored) {
+    return await answerAuthoredAlreadyRunning({
+      ...opts,
+      authored,
+      startedAtMs,
+    });
+  }
   let observed: {
     state: NativeAlreadyRunning;
     projectName: string;
@@ -402,19 +457,7 @@ export async function answerNativeAlreadyRunning(opts: {
   };
   const restartCommand = nativeScopedCommand({ action: "restart", selection });
   if (!observed.matches) {
-    const command = nativeScopedCommand({ action: "down", selection });
-    throw new HackCliError({
-      code: "E_STARTUP_INCOMPLETE",
-      message: `Native project is already running with a different or unknown environment/profile selection. Stop it with ${command}, then rerun this up command. Nothing was started or stopped.`,
-      startBlocker: {
-        thing: "project",
-        problem: "already running with a different or unknown selection",
-        needs: "this start needs the running instance stopped first",
-        command: canPrintStartSelection(opts.selection)
-          ? nativeScopedCommand({ action: "down", selection, singleLine: true })
-          : undefined,
-      },
-    });
+    throw nativeSelectionMismatchRefusal(selection, opts.selection);
   }
   if (observed.state.kind === "partial") {
     if (observed.state.resumable) {
@@ -441,5 +484,216 @@ export async function answerNativeAlreadyRunning(opts: {
       restartCommand,
     });
   }
+  return 0;
+}
+
+/** An authored project's root and instance, as authored dispatch selects them. */
+export type NativeAuthoredUpSelection = {
+  readonly projectRoot: string;
+  /** `--branch` as given: authored commands use it unresolved. */
+  readonly branch: string | null;
+  /**
+   * `--profile` as authored dispatch reads it: absent when not given, and an
+   * explicit empty `--profile ""` is the empty selection, not "no selection".
+   */
+  readonly profiles?: readonly string[];
+};
+
+/**
+ * The admitted project name of an authored project: the plan's `name`, the
+ * `name` of `.hack/hack.project.json`. Null when it cannot be read, so the
+ * start reports its own reason as before.
+ */
+export async function nativeAuthoredProjectName(
+  projectRoot: string
+): Promise<string | null> {
+  try {
+    const manifest: unknown = JSON.parse(
+      await readFile(join(projectRoot, ".hack", "hack.project.json"), "utf8")
+    );
+    const name = isRecord(manifest) ? getString(manifest, "name") : undefined;
+    return name && name.length > 0 ? name : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The authored selection of an `up`, before Compose-file project resolution. */
+export async function selectNativeAuthoredUp(opts: {
+  readonly cwd: string;
+  readonly path?: string;
+  readonly project?: string;
+  readonly branch?: string;
+  readonly profiles?: readonly string[];
+}): Promise<NativeAuthoredUpSelection | null> {
+  const selected = await selectNativeComposeProject(opts);
+  // Authored dispatch scopes every command by the real root, so a symlinked
+  // --path names the same run (macOS /tmp is a symlink).
+  return selected
+    ? {
+        projectRoot: await realpath(selected.projectRoot),
+        branch: opts.branch ?? null,
+        ...(opts.profiles === undefined ? {} : { profiles: opts.profiles }),
+      }
+    : null;
+}
+
+/**
+ * `up -d <service>` (or `up --json <service>`) on an authored project. Service
+ * selection starts a detached child, which authored dispatch refuses where the
+ * launcher cannot hear it, so the launcher used to report only
+ * `E_STARTUP_INCOMPLETE`. Refuse with authored dispatch's own code first. A
+ * selection that cannot be read launches as before.
+ */
+export async function refuseAuthoredTargetedUp(opts: {
+  readonly cwd: string;
+  readonly path?: string;
+  readonly project?: string;
+  readonly select?: typeof selectNativeAuthoredUp;
+}): Promise<void> {
+  const authored = await (opts.select ?? selectNativeAuthoredUp)({
+    cwd: opts.cwd,
+    path: opts.path,
+    project: opts.project,
+  }).catch(() => null);
+  if (authored) {
+    throw nativeAuthoredUnsupportedError();
+  }
+}
+
+/**
+ * The public env and profile selectors the given authored run started with,
+ * from its value-free env record (HACK-1140), or null when no record for that
+ * run is readable. The record is written once the run is ready.
+ */
+export async function savedAuthoredSelection(opts: {
+  readonly projectDir: string;
+  readonly branch: string | null;
+  readonly run: string;
+}): Promise<NativeEnvSelection | null> {
+  const entry = await loadNativeEnvFingerprint({
+    projectDir: opts.projectDir,
+    owner: "authored",
+    branch: opts.branch,
+  });
+  return entry?.run === opts.run ? entry.selection : null;
+}
+
+/** Whether a requested env/profile selection is the one the run started with. */
+function authoredSelectionMatches(
+  saved: NativeEnvSelection | null,
+  requested: NativeUpSelection
+): boolean {
+  if (saved === null) {
+    return false;
+  }
+  if (requested.env !== undefined && saved.overlay !== requested.env) {
+    return false;
+  }
+  return (
+    requested.profiles === undefined ||
+    (saved.profiles !== undefined &&
+      JSON.stringify(normalizeNativeProfiles(saved.profiles)) ===
+        JSON.stringify(normalizeNativeProfiles(requested.profiles)))
+  );
+}
+
+/** Authored status in the shape the already-running classifier reads. */
+function authoredPsResult(
+  status: NativeAuthoredProjectStatus
+): NativeProjectPsResult {
+  return {
+    backend: "native",
+    status: status.status === "observed" ? "observed" : "not_started",
+    run: status.run,
+    phase: status.phase,
+    items: status.items.map((item) => ({
+      ...item,
+      phase: status.phase ?? "",
+    })),
+  };
+}
+
+/**
+ * HACK-2620: `hack up -d` on an authored project that is already running.
+ * The detached child refuses the live generation, and the launcher used to
+ * report only `E_STARTUP_INCOMPLETE`. Answer from the same read-only status
+ * `hack ps` makes, in the Compose-file path's shape. Anything but a confirmed
+ * live, ready generation launches as before. An explicit env or profile
+ * selection is compared with the selectors the run started with: the same
+ * selection is answered, and a different or unknown one is refused, as on the
+ * Compose-file path, because the child would refuse the live run anyway.
+ */
+async function answerAuthoredAlreadyRunning(opts: {
+  readonly native: NativeRuntimeSelection;
+  readonly json: boolean;
+  readonly selection: NativeUpSelection;
+  readonly authored: NativeAuthoredUpSelection;
+  readonly startedAtMs: number;
+  readonly authoredPs?: typeof nativeAuthoredProjectPs;
+  readonly authoredSelection?: typeof savedAuthoredSelection;
+}): Promise<number | null> {
+  const { projectRoot, branch } = opts.authored;
+  const projectName = await nativeAuthoredProjectName(projectRoot);
+  if (projectName === null) {
+    return null;
+  }
+  const projectDir = join(projectRoot, ".hack");
+  let state: NativeAlreadyRunning;
+  let run: string | null;
+  try {
+    const status = await (opts.authoredPs ?? nativeAuthoredProjectPs)({
+      runtime: opts.native,
+      scope: {
+        projectRoot,
+        projectDir,
+        nativeHome: opts.native.home,
+        branch,
+      },
+      includeReadiness: true,
+    });
+    run = status.run;
+    state = classifyNativeAlreadyRunning(authoredPsResult(status));
+  } catch {
+    return null;
+  }
+  if (state.kind === "launch" || run === null) {
+    return null;
+  }
+  const selection = {
+    ...opts.selection,
+    branch: branch ?? opts.selection.branch,
+  };
+  // The authored reading of --profile: `--profile ""` selects no profiles.
+  const requested = {
+    env: opts.selection.env,
+    profiles: opts.authored.profiles,
+  };
+  if (requested.env !== undefined || requested.profiles !== undefined) {
+    const saved = await (opts.authoredSelection ?? savedAuthoredSelection)({
+      projectDir,
+      branch,
+      run,
+    }).catch(() => null);
+    if (!authoredSelectionMatches(saved, requested)) {
+      throw nativeSelectionMismatchRefusal(selection, opts.selection);
+    }
+  }
+  if (state.kind === "partial") {
+    // Unlike a Compose-file run, the authored owner never resumes in place.
+    throw nativePartiallyRunningRefusal(state.down, selection);
+  }
+  reportNativeAlreadyRunning({
+    json: opts.json,
+    project: projectName,
+    branch,
+    composeProject: runtimeHostMetadataComposeProject({ projectName, branch }),
+    started: state.started,
+    completed: state.completed,
+    warming: state.warming,
+    readiness: state.readiness,
+    startedAtMs: opts.startedAtMs,
+    restartCommand: nativeScopedCommand({ action: "restart", selection }),
+  });
   return 0;
 }

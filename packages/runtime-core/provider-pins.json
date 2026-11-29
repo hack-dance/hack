@@ -5,11 +5,11 @@
     "platform": "darwin-arm64",
     "directory": "smolvm-1.35.4-darwin-arm64",
     "url": "https://github.com/hack-dance/hack/releases/download/provider-smolvm-1.35.4-hack.1/smolvm-1.35.4-hack.1-darwin-arm64.tar.gz",
-    "archive_sha256": "9fcad5d585acf1d63d0d8532abc40d6cbccc74c790229fb54bab01c993195f69",
+    "archive_sha256": "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542",
     "max_bytes": 134217728,
     "redirect_hosts": ["release-assets.githubusercontent.com"],
     "agent_protocol_version": 1,
-    "size_bytes": 43430403,
+    "size_bytes": 43454645,
     "upstream": {
       "version": "1.35.4",
       "url": "https://github.com/smol-machines/smolvm/releases/download/v1.35.4/smolvm-1.35.4-darwin-arm64.tar.gz",

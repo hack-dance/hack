@@ -87,6 +87,14 @@ the release workflows run only for `v*` tags.
 
 ## Upgrading an existing native home
 
+![An existing home moves from the official 1.35.4 to 1.35.4-hack.1 through native setup](_diagrams/home-upgrade.svg)
+
+<details><summary>Chart source</summary>
+
+[`_diagrams/home-upgrade.mmd`](_diagrams/home-upgrade.mmd), rendered with Pele 1.9.0 (light theme); `home-upgrade.png` is the 2x render.
+
+</details>
+
 A home prepared with the official 1.35.4 archive records `version: 1.35.4` and the upstream
 digest. This build lists that pin as its in-place predecessor (`artifact::Predecessor`).
 `runtime setup inspect` reports `upgrade_available`, and `hack up` or `hack native setup`

@@ -17,7 +17,7 @@ use std::time::Duration;
 /// `provider-patches/` (HACK-2766), and `checksums.txt` updated for it. Every other file,
 /// `smolvm-bin` included, is the upstream file. `scripts/build-provider-archive.ts` produces
 /// it reproducibly; the `provider-archive` workflow publishes it.
-pub const ARCHIVE_SHA256: &str = "9fcad5d585acf1d63d0d8532abc40d6cbccc74c790229fb54bab01c993195f69";
+pub const ARCHIVE_SHA256: &str = "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542";
 /// Hack's build of the provider: the upstream release plus a `-hack.N` build suffix.
 pub const VERSION: &str = "1.35.4-hack.1";
 // Bridge freshness relies on the pinned launcher's unlink-before-guest-ready

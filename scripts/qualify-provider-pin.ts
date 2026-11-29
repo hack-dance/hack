@@ -273,7 +273,7 @@ export function sourceTemplatePins(
   source: string
 ): { archive: string; templates: Record<string, string> } | null {
   const archive =
-    /"([0-9a-f]{64})",\s*super::super::artifact::ARCHIVE_SHA256/.exec(
+    /"([0-9a-f]{64})",\s*super::super::artifact::(?:UPSTREAM_)?ARCHIVE_SHA256/.exec(
       source
     )?.[1];
   const templates: Record<string, string> = {};
@@ -2093,7 +2093,10 @@ export class Qualification {
     const pins = existsSync(source)
       ? sourceTemplatePins(readFileSync(source, "utf8"))
       : null;
-    const archive = (this.pins.smolvm as Record<string, string>).archive_sha256;
+    // The templates come from the upstream archive; Hack's build carries them unchanged.
+    const smolvm = this.pins.smolvm as Record<string, unknown>;
+    const upstream = smolvm.upstream as Record<string, string> | undefined;
+    const archive = upstream?.archive_sha256 ?? String(smolvm.archive_sha256);
     if (pins && pins.archive === archive) {
       for (const [name, expected] of Object.entries(pins.templates)) {
         this.check(

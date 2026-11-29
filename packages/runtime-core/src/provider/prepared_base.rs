@@ -107,7 +107,10 @@ pub struct Receipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pins {
+    /// The upstream SmolVM release whose guest inputs (templates and agent rootfs) the base
+    /// was built from; Hack's host-library builds of one release share it.
     pub smolvm_version: String,
+    /// SHA-256 of that upstream release's official archive.
     pub smolvm_archive_sha256: String,
     /// The pool's private agent rootfs digest: the overlay is an upper layer over exactly it.
     pub agent_rootfs_sha256: String,
@@ -122,8 +125,10 @@ impl Pins {
     /// This candidate's pins for a pool with `profile` and agent rootfs digest `rootfs_digest`.
     pub fn current(profile: Profile, rootfs_digest: &str) -> Self {
         Self {
-            smolvm_version: artifact::VERSION.into(),
-            smolvm_archive_sha256: artifact::ARCHIVE_SHA256.into(),
+            // The upstream release, not Hack's build of it: a base's disks derive only from
+            // the release's guest inputs, which every build of that release carries unchanged.
+            smolvm_version: artifact::UPSTREAM_VERSION.into(),
+            smolvm_archive_sha256: artifact::UPSTREAM_ARCHIVE_SHA256.into(),
             agent_rootfs_sha256: rootfs_digest.into(),
             engine_version: artifact::ENGINE_VERSION.into(),
             engine_sha256: artifact::ENGINE_SHA256.into(),

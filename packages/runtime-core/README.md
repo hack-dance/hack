@@ -594,6 +594,16 @@ another test's spawned child to inherit a socket and delay EOF. Retries are zero
 The admission-pool test group retains the old mutex's serialization of whole-host
 disk-handle scans. Ignored helpers remain ignored and their owning tests still invoke
 them explicitly; `cargo test --doc` runs separately because nextest omits doctests.
+Use the existing `run_isolated` helper for a fixture that asserts a closed
+descriptor number is invalid or waits for EOF on a macOS socket pair. This
+also isolates those assertions when stock Cargo runs tests in one process.
+For a TCP transport failure in a test, keep the loopback listener from
+`provider::test_socket::closing_loopback_tcp` alive through the assertion.
+It shuts down connections before replying. Dropping a port-zero listener releases
+its port while the test still uses the address, and macOS can silently drop
+connection attempts to a TCP socket that is bound without listening. A test
+that stalls an HTTP reply can hold that connection open while its server
+accepts the retry.
 Candidate core runs the rest of each scheduled test suite and its doctests after
 a test failure. A failed qualification pass still stops subsequent repetitions.
 The job runs independent later checks and summarizes failed step IDs. Setup
@@ -892,7 +902,10 @@ history format. Stable v4 uses its separate state and is unaffected.
 ## How a provider pin bump is qualified
 
 [`provider-pins.json`](provider-pins.json) pins SmolVM, the guest Docker engine and
-the BuildKit client by version, SHA-256 and exact `size_bytes`. Bump about every four weeks, or sooner
+the BuildKit client by version, SHA-256 and exact `size_bytes`. The SmolVM pin is Hack's
+build of an upstream release (`smolvm.upstream`) with patched host libraries; how it is
+built, reproduced, published and upgraded in place is in
+[`provider-patches/README.md`](provider-patches/README.md). Bump about every four weeks, or sooner
 for a security fix, so each bump stays small enough to review against upstream notes.
 
 1. Read every upstream release note since the current pin and record, for each
@@ -938,7 +951,10 @@ for a security fix, so each bump stays small enough to review against upstream n
    step's pools are stopped and shown gone before the next step; if that cannot be
    shown, the remaining steps are skipped.
 4. A home prepared under one pin refuses another pin (`provider_pin_changed`);
-   say so in the release notes, because users prepare a fresh candidate home.
+   say so in the release notes, because users prepare a fresh candidate home. The one
+   exception is a Hack build of the same upstream release that changes only host-side
+   files: list the pin it replaces in `SMOLVM.upgrades_from` (`artifact::Predecessor`)
+   and setup upgrades such homes in place (`upgrade_available`).
 
 ### What the qualification script does
 

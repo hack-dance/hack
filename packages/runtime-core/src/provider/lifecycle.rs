@@ -3210,7 +3210,7 @@ fn down_observed(
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
-        artifact::verify(candidate)?;
+        artifact::verify_for_stop(candidate)?;
     }
     let release = |owner: &Owner| -> Result<(), CandidateError> {
         super::hostname_authority::managed::stop(candidate, owner)?;
@@ -3366,6 +3366,61 @@ fn repair_trees(
     }
     Ok(ProviderRepair {
         trees,
+        runtime: status(candidate)?,
+    })
+}
+
+/// The outcome of the in-place provider upgrade that native setup applies.
+#[derive(Serialize)]
+pub struct ProviderUpgrade {
+    pub tree: artifact::TreeUpgrade,
+    /// The pool ran idle on the previous build and was stopped for the upgrade.
+    pub stopped_idle_pool: bool,
+    pub runtime: RuntimeStatus,
+}
+
+/// Upgrade a home prepared with a predecessor of this executor's SmolVM pin (see
+/// `artifact::Predecessor`) from the pinned `archive`, in place.
+///
+/// A pool that still runs the previous build is stopped first when nothing uses it
+/// ([`stop_idle_pool`], checked twice under the provider lease, as a stopped-pool share
+/// update does); a pool with a live project run, a pending recovery or an open session is
+/// left running and the upgrade refuses. The upgrade itself then runs under the provider
+/// lock with the pool stopped or uninitialized and no active image build, like
+/// [`repair_provider_trees`], so no provider runs from the tree while it is replaced and
+/// no start can begin meanwhile; a start that boots the pool between the stop and the lock
+/// makes it refuse. Runtime state, disks and volumes are kept.
+pub fn upgrade_provider_tree(
+    candidate: &Candidate,
+    archive: &Path,
+) -> Result<ProviderUpgrade, CandidateError> {
+    const RUNNING: &str = "This home's native pool still runs the previous provider build and is in use, so it was not upgraded. Stop its projects (hack down in each native project, then runtime down --json) and run setup again; volumes and project state are kept.";
+    let before = status(candidate)?;
+    let stopped_idle_pool =
+        before.phase != "uninitialized" && !provider_stopped(&before.phase, before.process_alive);
+    if stopped_idle_pool {
+        stop_idle_pool(candidate).map_err(|error| {
+            CandidateError::new(
+                "provider_upgrade_requires_stopped_runtime",
+                format!("{RUNNING} ({}: {})", error.code, error.message),
+            )
+        })?;
+    }
+    let lock = state::Lock::acquire(&root(candidate))?;
+    super::image_build::require_no_active_build(candidate)?;
+    let current = status(candidate)?;
+    if current.phase != "uninitialized" && !provider_stopped(&current.phase, current.process_alive)
+    {
+        return Err(CandidateError::new(
+            "provider_upgrade_requires_stopped_runtime",
+            RUNNING,
+        ));
+    }
+    lock.verify_path(&root(candidate))?;
+    let tree = artifact::upgrade_tree(candidate, &artifact::SMOLVM, archive, &lock)?;
+    Ok(ProviderUpgrade {
+        tree,
+        stopped_idle_pool,
         runtime: status(candidate)?,
     })
 }

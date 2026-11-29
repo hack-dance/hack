@@ -273,7 +273,7 @@ export function sourceTemplatePins(
   source: string
 ): { archive: string; templates: Record<string, string> } | null {
   const archive =
-    /"([0-9a-f]{64})",\s*super::super::artifact::ARCHIVE_SHA256/.exec(
+    /"([0-9a-f]{64})",\s*super::super::artifact::(?:UPSTREAM_)?ARCHIVE_SHA256/.exec(
       source
     )?.[1];
   const templates: Record<string, string> = {};
@@ -1296,13 +1296,22 @@ export class Qualification {
         (pins.buildx as Record<string, string>).archive_sha256
     );
     if (this.options.upstreamChecksums) {
-      const name = String(smolvm.url).split("/").pop();
+      // Hack's build is checked against the upstream file it was made from; the build
+      // script checks that the two differ only in the rebuilt library.
+      const upstream = (pins.smolvm as Record<string, unknown>).upstream as
+        | Record<string, string>
+        | undefined;
+      const name = String(upstream?.url ?? smolvm.url)
+        .split("/")
+        .pop();
       const line = readFileSync(this.options.upstreamChecksums, "utf8")
         .split("\n")
         .find((row) => row.trim().endsWith(` ${name}`));
       this.check(
-        "archive matches upstream checksums.sha256",
-        line?.split(/\s+/)[0] === actual,
+        upstream
+          ? "pinned upstream archive matches upstream checksums.sha256"
+          : "archive matches upstream checksums.sha256",
+        line?.split(/\s+/)[0] === (upstream?.archive_sha256 ?? actual),
         line ?? "missing"
       );
     }
@@ -1315,7 +1324,12 @@ export class Qualification {
       "-C",
       extract,
     ]);
-    const tree = join(extract, `smolvm-${smolvm.version}-darwin-arm64`);
+    // Hack's build keeps the upstream directory name (`directory`); older pins did not
+    // record one and used the version.
+    const tree = join(
+      extract,
+      smolvm.directory ?? `smolvm-${smolvm.version}-darwin-arm64`
+    );
     const listed = readFileSync(join(tree, "checksums.txt"), "utf8")
       .trim()
       .split("\n");
@@ -2079,7 +2093,10 @@ export class Qualification {
     const pins = existsSync(source)
       ? sourceTemplatePins(readFileSync(source, "utf8"))
       : null;
-    const archive = (this.pins.smolvm as Record<string, string>).archive_sha256;
+    // The templates come from the upstream archive; Hack's build carries them unchanged.
+    const smolvm = this.pins.smolvm as Record<string, unknown>;
+    const upstream = smolvm.upstream as Record<string, string> | undefined;
+    const archive = upstream?.archive_sha256 ?? String(smolvm.archive_sha256);
     if (pins && pins.archive === archive) {
       for (const [name, expected] of Object.entries(pins.templates)) {
         this.check(

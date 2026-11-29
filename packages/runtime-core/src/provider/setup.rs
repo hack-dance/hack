@@ -298,6 +298,11 @@ pub fn reuse_existing(
     offline: bool,
 ) -> Result<Option<serde_json::Value>, CandidateError> {
     let (files, _) = pin_set()?;
+    // A home on an earlier build of the same provider release is upgraded, not reused;
+    // `run` applies the upgrade after consent.
+    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+        return Ok(None);
+    }
     if !observe_existing(candidate, &verified_install, (!offline).then_some(&files))? {
         return Ok(None);
     }
@@ -329,6 +334,9 @@ pub fn run(
             "Native setup requires Apple Silicon macOS.",
         ));
     }
+    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+        return upgrade(candidate, inputs, builder);
+    }
     let installation = install(
         candidate,
         inputs,
@@ -342,6 +350,63 @@ pub fn run(
         candidate,
         super::Profile::Development,
     )?))
+}
+
+/// Upgrade a home prepared with an earlier build of this executor's SmolVM release in place
+/// (`artifact::Predecessor`). Only the SmolVM archive is read: from the offline inputs, or
+/// downloaded into the private cache after consent. A pool that runs the previous build idle
+/// is stopped first; one in use refuses (`lifecycle::upgrade_provider_tree`). Runtime state,
+/// disks and volumes are kept; the engine and guest packages must still verify under this
+/// executor's pins. The result's `status` is `upgraded` and `upgrade` reports the tree.
+fn upgrade(
+    candidate: &Candidate,
+    inputs: Option<OfflineInputs<'_>>,
+    builder: BuilderSource<'_>,
+) -> Result<serde_json::Value, CandidateError> {
+    let (files, _) = pin_set()?;
+    let pin = &files[0];
+    let (upgrade, result) = {
+        let _setup_lock = state::Lock::acquire(&candidate.state_root.join("setup"))?;
+        let downloads = download_directory(candidate);
+        let (archive, result) = if let Some(inputs) = inputs {
+            download::verify_input(inputs.archive, pin)?;
+            (
+                inputs.archive.to_path_buf(),
+                FileResult::new(pin, Outcome::Offline, 0)?,
+            )
+        } else {
+            state::private_directory(&downloads)?;
+            let result = download::acquire_provider_archive(&download::client()?, &downloads, pin)?;
+            (downloads.join(pin.name()?), result)
+        };
+        let upgrade = super::upgrade_provider_tree(candidate, &archive)?;
+        verified_install(candidate).map_err(|error| {
+            CandidateError::new(
+                "setup_existing_invalid",
+                format!(
+                    "{}: the SmolVM tree was upgraded, but the rest of .hack-local/providers does not verify under this executor's pins.",
+                    error.code
+                ),
+            )
+        })?;
+        if inputs.is_none() && download::remove_provider_archive(&downloads, pin).is_err() {
+            eprintln!(
+                "Native setup kept {} because safe archive removal could not be proven.",
+                pin.name().unwrap_or("provider archive")
+            );
+        }
+        (upgrade, result)
+    };
+    let installation = Installation::new("upgraded", vec![result])
+        .with_builder(ensure_pinned_builder(candidate, builder)?);
+    let mut value = installation.with_probe(super::probe_with_profile(
+        candidate,
+        super::Profile::Development,
+    )?);
+    value["upgrade"] = serde_json::to_value(&upgrade.tree)
+        .map_err(|e| CandidateError::new("invalid_receipt", e.to_string()))?;
+    value["upgrade"]["stopped_idle_pool"] = upgrade.stopped_idle_pool.into();
+    Ok(value)
 }
 
 fn ensure_pinned_builder(

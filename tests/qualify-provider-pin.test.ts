@@ -447,7 +447,10 @@ describe("provider pin qualification", () => {
       )
     );
     const parsed = sourceTemplatePins(source);
-    expect(parsed?.archive).toBe(pins.smolvm.archive_sha256);
+    // Templates are derived from the upstream archive Hack's build is made from.
+    expect(parsed?.archive).toBe(
+      pins.smolvm.upstream?.archive_sha256 ?? pins.smolvm.archive_sha256
+    );
     expect(Object.keys(parsed?.templates ?? {}).sort()).toEqual([
       "overlay-template.ext4",
       "storage-template.ext4",

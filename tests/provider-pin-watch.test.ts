@@ -20,6 +20,7 @@ import {
   patched,
   plan,
   type Release,
+  readBuilds,
   readPinnedFiles,
   readPins,
   renderBody,
@@ -335,6 +336,32 @@ describe("provider pin watch", () => {
       join(repository, "packages/runtime-core/provider-pins.json")
     );
     expect([...pins.keys()]).toEqual(["smolvm", "docker", "buildx"]);
+  });
+
+  test("Hack's own SmolVM build is compared by the upstream release it patches", () => {
+    const path = join(repository, "packages/runtime-core/provider-pins.json");
+    expect(readPins(path).get("smolvm")).toBe(
+      pinnedManifest.smolvm.upstream.version
+    );
+    expect(readBuilds(path)).toEqual(
+      new Map([["smolvm", pinnedManifest.smolvm.version]])
+    );
+    expect(pinnedManifest.smolvm.version).toStartWith(
+      `${pinnedManifest.smolvm.upstream.version}-hack.`
+    );
+    const body = plan(
+      [
+        {
+          ...delta(smolvm, pinnedManifest.smolvm.upstream.version, []),
+          build: pinnedManifest.smolvm.version,
+        },
+      ],
+      null,
+      "2026-11-28"
+    ).body;
+    expect(body).toContain(
+      `| SmolVM | ${pinnedManifest.smolvm.upstream.version} (Hack build ${pinnedManifest.smolvm.version} with local patches) |`
+    );
   });
 
   test("the plan follows releases and advisories, and respects a not-planned close", () => {

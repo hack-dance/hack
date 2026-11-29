@@ -485,6 +485,15 @@ test("a home on an earlier build of the provider release is upgraded by setup, d
   const f = await fixture();
   await mkdir(f.home, { mode: 0o700 });
   await writeFile(join(f.root, "upgrade"), "the home records the predecessor");
+  // A noninteractive up names the upgrade and the setup command, and starts nothing.
+  const refused = await f.cli(["up", "-d"]);
+  expect(refused.exitCode).not.toBe(0);
+  expect(refused.stdout + refused.stderr).toContain(
+    "provider upgrade required"
+  );
+  expect(refused.stdout + refused.stderr).toContain(
+    "native setup --accept-downloads"
+  );
   const upgraded = await f.cli(["native", "setup", "--accept-downloads"]);
   expect(upgraded.exitCode).toBe(0);
   expect(upgraded.stderr).toContain(

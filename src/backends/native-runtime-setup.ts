@@ -313,7 +313,10 @@ function refuse(inspection: Pick<NativeSetupInspection, "state">): never {
     startBlocker: nativeSetupCanResume(inspection)
       ? {
           thing: "native runtime",
-          problem: "setup required",
+          problem:
+            inspection.state === "upgrade_available"
+              ? "provider upgrade required"
+              : "setup required",
           needs: "this start needs the native runtime",
           command: printedShellCommand([
             currentCandidateLauncher().command,

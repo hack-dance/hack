@@ -243,7 +243,9 @@ say. Export creates no volume, so every such event is someone else's.
 
 On Docker Desktop and OrbStack the daemon runs in a VM, and the
 `Mountpoint` is a path inside that VM; the daemon resolves the bind there.
-That has not been checked on macOS yet.
+This has been checked on macOS with OrbStack (Docker 29.8.2): the real-engine
+export scenario passes there, including the bind hold, the volume reference
+and the separate-path check. Docker Desktop has not been checked yet.
 
 Every read then runs in that container through `docker exec`, so all of them
 use the same mount:

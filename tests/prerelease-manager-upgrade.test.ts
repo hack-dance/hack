@@ -175,6 +175,21 @@ test("the released compiled managers are reviewed predecessors", () => {
     "892c4cdf3a99e309df4b4d406f7e76e2b422b72f4dd2a47bef1f0b36dd29ee27", // next.24
     "00e6e01b05bd6f05ac32a41ab06b7309767d701653b220ede5148c2ffb66388c", // next.24 linux-x86_64
     "f52beab69e5ec62e237da74ae64a0cdef7887bcae51380ca6a0270e4b45e4d27", // next.24 linux-arm64
+    "dfba3ea7bfcfbeffd5de38e0d3b0818657912764cd184d949e04deec00edb153", // next.25
+    "6219e16a7b2d3eb83eaa440315829c4d77fb20af0f74664d04d8491899ea6404", // next.25 linux-x86_64
+    "a07bd7d5cd8cf6c0788c1ab2d9cd29d481850e73065709683d3c2c372182fbc4", // next.25 linux-arm64
+    "8467fe1b4ff48074ab1fd8d1ad96dcbc9f72639de9432dae59b1817fa9f97748", // next.26
+    "03a03c78db05cfe0e60504e6cdbc27816398fdd310a984fa09058f037c966179", // next.26 linux-x86_64
+    "3a4c3eca6e3c6df615342a3e4b39ac2dae2dd74d6b74e001595d87f7d244e4d9", // next.26 linux-arm64
+    "a6d93f87e701383de9341fa08aa9df1cce029f8dd44d03cac0e5b68ee6d93152", // next.27
+    "22d201e99bb4d31aead14b0685c8853f38fce6167a2f5ea8940da5d44fbbe946", // next.27 linux-x86_64
+    "61ec352c6dd8c09830f29bbf53e8acec262e0e0d001d2664fa64ca14cfdcc849", // next.27 linux-arm64
+    "90bf732b23d413df314352632b8808cc191e3681543746ce2e81ccbf0ad4d894", // next.28
+    "44769f55357ca18dad0374a83fc506f9f72723c42ce5424d2fe30d39ba766901", // next.28 linux-x86_64
+    "6f9c44bd3fb8c251aa8dad45105ac97609c37a6ac8ad9e1dadea58713c42c8bc", // next.28 linux-arm64
+    "cb5fe2ca7ce491bdd3ade6708ad39dfeea395cd182fb232d9e9d1955b24463e0", // next.29
+    "9f1579c35c2f20a6a0e741ebac39e326e0c22f4f38167fa950351b7473c72220", // next.29 linux-x86_64
+    "772d719cdcb048f5eb67a6a36151970962cbc2595a357f064a57991fb12099ab", // next.29 linux-arm64
   ]);
 });
 
@@ -283,6 +298,36 @@ test("the gate runs a previous release only from its own reviewed pins", () => {
         "892c4cdf3a99e309df4b4d406f7e76e2b422b72f4dd2a47bef1f0b36dd29ee27",
       archive:
         "b77eb0908d62db66fda707ec66e2c237ae217ea340b128ebafcb57d0ee60e59d",
+    },
+    "5.0.0-next.25": {
+      manager:
+        "dfba3ea7bfcfbeffd5de38e0d3b0818657912764cd184d949e04deec00edb153",
+      archive:
+        "01f5a7a469a6087c78a1491a9ac82feffb48018a534fa227a8a636e1b8c3aed1",
+    },
+    "5.0.0-next.26": {
+      manager:
+        "8467fe1b4ff48074ab1fd8d1ad96dcbc9f72639de9432dae59b1817fa9f97748",
+      archive:
+        "3146de32ea692882f9be489ce4f6fc2bc264ea7cdc9905ad1388305281e84718",
+    },
+    "5.0.0-next.27": {
+      manager:
+        "a6d93f87e701383de9341fa08aa9df1cce029f8dd44d03cac0e5b68ee6d93152",
+      archive:
+        "2f1ddbbc85b9e356568709fd95de968f3d909254055eb1897cfc40187ba793aa",
+    },
+    "5.0.0-next.28": {
+      manager:
+        "90bf732b23d413df314352632b8808cc191e3681543746ce2e81ccbf0ad4d894",
+      archive:
+        "d85593a034f19043fd3c91894f7b28a91a9116fe2e63c0d3968aa359fc173af9",
+    },
+    "5.0.0-next.29": {
+      manager:
+        "cb5fe2ca7ce491bdd3ade6708ad39dfeea395cd182fb232d9e9d1955b24463e0",
+      archive:
+        "ea85a932a229a3a9d5e735c9edbb6ed22c506b6bee0d81ac01178f704e26f766",
     },
   });
   for (const { manager } of Object.values(PUBLISHED_RELEASES)) {

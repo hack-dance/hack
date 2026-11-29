@@ -1107,9 +1107,6 @@ fn startup_cancelled(
     Ok(())
 }
 
-/// Print the started line once per owner: the flag is cleared after the first
-/// print, so a later start through the same driver (a redelivery restore after
-/// ready) neither records `started-observed` nor prints the line again.
 /// Whether a service that met its goal gets its `graph_foreground_service_ready`
 /// line: only after this owner printed the started line, and only while the run
 /// is in `started-observed`, the window between that line and ready. A later
@@ -1120,6 +1117,9 @@ fn reports_service_ready(started_announced: bool, phase: &str) -> bool {
     started_announced && phase == super::super::STARTED_OBSERVED
 }
 
+/// Print the started line once per owner: the flag is cleared after the first
+/// print, so a later start through the same driver (a redelivery restore after
+/// ready) neither records `started-observed` nor prints the line again.
 fn announce_started(
     armed: &mut bool,
     out: &mut impl std::io::Write,

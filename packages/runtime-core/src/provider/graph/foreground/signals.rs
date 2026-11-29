@@ -54,32 +54,21 @@ impl Events {
     /// The owner registers this only after its Ready line, so `frontend` is the
     /// parent it had at startup: a frontend already gone by then is reported as
     /// lost (the owner was reparented, so its parent no longer matches), never
-    /// as a new frontend to watch.
+    /// as a new frontend to watch. Infallible on purpose: after Ready an error
+    /// here would leave the run with no owner. A watch that cannot be
+    /// registered falls back to the parent check every wake makes, which the
+    /// owner's one-second pool-boot timeout bounds; only a parent that no
+    /// longer matches counts as lost, so a live frontend is never stopped.
     #[cfg(feature = "native-config-plan")]
-    pub(in crate::provider::graph) fn watch_started_frontend(
-        &self,
-        frontend: i32,
-    ) -> Result<(), CandidateError> {
+    pub(in crate::provider::graph) fn watch_started_frontend(&self, frontend: i32) {
         if frontend <= 1 {
-            return Err(refused());
+            return;
         }
         FRONTEND.store(frontend, Ordering::Release);
-        // SAFETY: read-only observation of this process's current supervisor.
-        if unsafe { libc::getppid() } != frontend {
-            PENDING.store(true, Ordering::Release);
-            return Ok(());
+        if let Ok(identity) = crate::provider::identity::observe(frontend) {
+            // A failed or stale registration is covered by the parent check.
+            let _ = self.watch_exit(&identity, FRONTEND_EXIT);
         }
-        let watched = match crate::provider::identity::observe(frontend) {
-            Ok(identity) => self.watch_exit(&identity, FRONTEND_EXIT)?,
-            Err(_) => false,
-        };
-        // An exit between the parent check and the registration leaves a dead
-        // PID that the one-shot watch can no longer report: the parent check
-        // in `startup_pending` still sees it, but wake the loop now.
-        if !watched {
-            PENDING.store(true, Ordering::Release);
-        }
-        Ok(())
     }
     /// Caller retains the exact listener for the entire signal queue lifetime.
     pub(in crate::provider::graph) fn new_descriptor(

@@ -5159,7 +5159,10 @@ foreground group) is not a lost frontend: like Compose `hack up`, the frontend
 asks for the same retaining stop as Ctrl-C, waits for it and exits 129, and the
 project is stopped, not left running detached. An owner started by an earlier
 release does not watch its frontend; after its frontend is lost it keeps
-running, and `hack down` reports it as still stopping until it exits. The
+running, and `hack down` reports it as still stopping until it exits. A project
+with lifecycle hooks or host processes is not covered yet: its frontend runs the
+down hooks and owns the host processes, so its owner keeps serving after a lost
+frontend as before. The
 sequence is checked as the TLA+ model
 `tests/models/tla/native-authored-lost-frontend`.
 

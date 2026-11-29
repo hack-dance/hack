@@ -467,12 +467,24 @@ pub fn serve(
     candidate: &Candidate,
     prepared: selection::Prepared,
 ) -> Result<Receipt, CandidateError> {
-    serve_with_storage_tool(candidate, prepared, None)
+    serve_with_storage_tool(candidate, prepared, None, FrontendLoss::Stop)
+}
+/// What a ready owner does when its frontend exits (HACK-2775).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontendLoss {
+    /// `graph native serve`: stop the run with data retained, keep the
+    /// publication for the dead-owner recovery, and exit.
+    Stop,
+    /// `graph native frontend-serve`: the frontend owns the project's down
+    /// hooks and host processes, which a lost frontend can no longer run or
+    /// retire, so the owner keeps serving until it is asked to stop.
+    Ignore,
 }
 pub fn serve_with_storage_tool(
     candidate: &Candidate,
     prepared: selection::Prepared,
     storage_tool: Option<&StorageTool>,
+    frontend_loss: FrontendLoss,
 ) -> Result<Receipt, CandidateError> {
     prepared.assert_fresh(candidate)?;
     let read_pin = prepared.read_pin();
@@ -571,8 +583,12 @@ pub fn serve_with_storage_tool(
     // refused. Like a Compose owner, it now watches its frontend once Ready
     // and stops the run with data retained when the frontend goes. The watch
     // starts only here: before Ready a lost frontend ends the startup through
-    // its Ready line, which no longer has a reader.
-    signals.watch_started_frontend(frontend)?;
+    // its Ready line, which no longer has a reader. A hook project's owner
+    // (`frontend-serve`) does not: its down hooks and host processes belong
+    // to the frontend, and stopping without them is a separate decision.
+    if frontend_loss == FrontendLoss::Stop {
+        signals.watch_started_frontend(frontend);
+    }
     let mut ended_seen = false;
     loop {
         match signals.wait_until(Some(Instant::now() + POOL_BOOT_CHECK))? {

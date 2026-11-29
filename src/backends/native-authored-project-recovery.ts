@@ -773,45 +773,55 @@ type RecoveryOptions = {
 };
 
 /**
- * Before a first recovery of a ready run takes any lock (HACK-2775): when the
- * frontend that recorded its graph owner is gone, that owner stops the run
- * with data retained by itself and then exits. Wait, bounded, for that exit,
- * so the recovery that follows finds a dead owner instead of refusing a live
- * one. Read-only; every selection below is made again under the locks, and a
- * record that cannot be read here is left to those checks.
+ * Before a recovery of a ready run takes any lock or starts its own budget
+ * (HACK-2775): when the frontend that recorded its graph owner is gone, that
+ * owner stops the run with data retained by itself and then exits. Wait,
+ * bounded, for that exit, so the recovery that follows finds a dead owner
+ * instead of refusing a live one. Read-only; every selection is made again
+ * under the recovery's locks, and a record that cannot be read here (none
+ * saved, a recovery already in progress, a hook project) is left to them.
  */
-async function awaitLostFrontendOwner(
-  store: Store,
-  opts: RecoveryOptions,
-  remaining: () => number
-): Promise<void> {
-  let original: NativeAuthoredLiveStopRecovery["original"];
-  try {
-    if ((await absent(store.ready)) || (await absent(store.liveStop))) {
-      return;
+async function awaitLostFrontendOwner(opts: RecoveryOptions): Promise<void> {
+  const original = await withNativeAuthoredProjectRecoveryStorage(
+    opts.scope,
+    async (store) => {
+      try {
+        if (
+          (await readIntent(store)) ||
+          (await absent(store.ready)) ||
+          (await absent(store.liveStop))
+        ) {
+          return;
+        }
+        const ready = await store.readReady();
+        const run = ready.record.receipt.review.provenance.run;
+        return (
+          await readNativeAuthoredLiveStopRecovery({
+            scope: store.scope,
+            path: store.liveStop,
+            ready: store.ready,
+            start: store.start,
+            source: store.sourcePath(run),
+            run,
+          })
+        ).original;
+      } catch {
+        return;
+      }
     }
-    const ready = await store.readReady();
-    const run = ready.record.receipt.review.provenance.run;
-    ({ original } = await readNativeAuthoredLiveStopRecovery({
-      scope: store.scope,
-      path: store.liveStop,
-      ready: store.ready,
-      start: store.start,
-      source: store.sourcePath(run),
-      run,
-    }));
-  } catch {
+  );
+  if (!original) {
     return;
   }
   const found = await (
     opts.awaitLostFrontendOwner ?? waitForNativeAuthoredLostFrontendOwner
   )({
     original,
-    remaining,
     signal: opts.signal,
     onWaiting: opts.onOwnerStopping,
   });
-  if (found === "running" && !opts.signal?.aborted) {
+  if (found === "running") {
+    // An interrupted wait ends here too; the caller reports the interruption.
     throw new NativeAuthoredStopOwnerStillStoppingError();
   }
 }
@@ -911,6 +921,10 @@ async function selectInitialIntent(opts: {
 export async function recoverNativeAuthoredProject(
   opts: RecoveryOptions
 ): Promise<NativeAuthoredRecoveryResult> {
+  if (opts.signal?.aborted) {
+    return refused();
+  }
+  await awaitLostFrontendOwner(opts);
   return await recoverUsing(opts);
 }
 async function recoverUsing(
@@ -942,9 +956,6 @@ async function recoverUsing(
     opts.scope,
     async (store) => {
       let saved = await readIntent(store);
-      if (!(saved || held)) {
-        await awaitLostFrontendOwner(store, opts, remaining);
-      }
       if (
         !(saved || held) &&
         (await absent(store.ready)) &&

@@ -63,7 +63,9 @@ test("HACK-2715 review round 2: a stop requester sees its owner exit, and only t
 
 // HACK-2775 (seen on a real VM): once the foreground `hack up` is gone, its
 // graph owner stops the run by itself and exits. A recovery waits, bounded,
-// for that exit; with the frontend still present it does not wait at all.
+// for that exit; with the frontend still present it does not wait at all. The
+// owner here is this test's child: a recorded frontend other than this process
+// stands for one that is gone, since the owner's parent no longer matches it.
 function incarnation(pid: number, parent: number) {
   return {
     pid,
@@ -89,7 +91,6 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
   expect(
     await waitForNativeAuthoredLostFrontendOwner({
       original: incarnation(owner.pid, parent),
-      remaining: budget,
       onWaiting: () => announced++,
     })
   ).toBe("exited");
@@ -99,7 +100,6 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
   expect(
     await waitForNativeAuthoredLostFrontendOwner({
       original: incarnation(owner.pid, parent),
-      remaining: budget,
       onWaiting: () => announced++,
     })
   ).toBe("exited");
@@ -115,25 +115,24 @@ test("HACK-2775: an owner still running at the bound is named, and a present fro
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: incarnation(owner.pid, parent),
-        remaining: budget,
         waitMs: 300,
       })
     ).toBe("running");
-    // The command's own budget ending first reports the same.
+    // An interrupted wait ends at once and reports the same.
+    const controller = new AbortController();
+    controller.abort();
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: incarnation(owner.pid, parent),
-        remaining: () => {
-          throw new Error("expired");
-        },
+        signal: controller.signal,
       })
     ).toBe("running");
-    // This process stands for a frontend that is still present.
+    // The owner is still the child of its recorded frontend (this process):
+    // the frontend is present and nothing is awaited.
     let announced = 0;
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: incarnation(owner.pid, process.pid),
-        remaining: budget,
         onWaiting: () => announced++,
       })
     ).toBe("frontend-present");

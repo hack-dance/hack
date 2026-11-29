@@ -107,7 +107,7 @@ fn frontend_watch_probe() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        events.watch_started_frontend(started).unwrap();
+        events.watch_started_frontend(started);
         let state = if events.pending() {
             "pending"
         } else {
@@ -121,7 +121,7 @@ fn frontend_watch_probe() {
         mark(&root, "result", &format!("{state} {lost}"));
         return;
     }
-    events.watch_started_frontend(started).unwrap();
+    events.watch_started_frontend(started);
     // A present frontend is neither pending nor lost; the wait just times out.
     let idle = events.wait_until(Some(Instant::now() + Duration::from_millis(200)));
     let present = matches!(idle, Ok(signals::Wake::Timeout))

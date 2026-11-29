@@ -385,7 +385,8 @@ export async function waitForNativeAuthoredStopOwnerExit(
 /**
  * How long a recovery waits for a graph owner that is stopping its run on its
  * own because its frontend was lost (HACK-2775). An answered `hack down` waits
- * for the same cleanup; this bound stays inside the recovery's own budget.
+ * for the same cleanup. The wait has its own bound; the recovery's budget
+ * starts after it.
  */
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
 
@@ -400,10 +401,30 @@ function processPresent(pid: number): boolean {
 }
 
 /**
+ * The current parent of `pid`, or null when no such process exists. A lost
+ * frontend is told the way the owner tells it (`getppid`): the owner was
+ * reparented. That holds even while the dead frontend is an unreaped zombie,
+ * whose PID a liveness probe would still report present.
+ */
+function parentOf(pid: number): number | null {
+  const ps = Bun.spawnSync(["/bin/ps", "-o", "ppid=", "-p", String(pid)], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const text = ps.stdout.toString().trim();
+  if (ps.exitCode !== 0 || text === "") {
+    return null;
+  }
+  const parent = Number(text);
+  return Number.isSafeInteger(parent) ? parent : null;
+}
+
+/**
  * What a recovery found about the original graph owner of a ready run
- * (HACK-2775). `frontend-present`: the frontend that recorded it still runs,
- * so nothing is awaited and the recovery's own checks decide. `exited`: the
- * frontend is gone and so is the owner's process group. `running`: the
+ * (HACK-2775). `frontend-present`: the owner is still the child of the
+ * frontend that recorded it, so nothing is awaited and the recovery's own
+ * checks decide. `exited`: the owner's process group is gone. `running`: the
  * frontend is gone and the owner was still running when the wait ended.
  */
 export type NativeAuthoredLostFrontendOwner =
@@ -415,12 +436,11 @@ export type NativeAuthoredLostFrontendOwner =
  * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
  * HACK-2775 such an owner stops the run with data retained by itself and then
  * exits; the dead-owner recovery can act only after that. Observation only,
- * by PID and process group as the stop-owner wait above: the recovery proves
- * the exact incarnation absent again before any effect.
+ * by PID, parent and process group: the recovery proves the exact incarnation
+ * absent again before any effect.
  */
 export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   readonly original: NativeAuthoredProcessIncarnation;
-  readonly remaining: () => number;
   readonly signal?: AbortSignal;
   readonly waitMs?: number;
   /** Called once, when the wait starts. */
@@ -439,11 +459,12 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   ) {
     return "frontend-present";
   }
-  if (processPresent(parent)) {
-    return "frontend-present";
-  }
   const running = () =>
     processPresent(pid) || (group > 1 && processPresent(-group));
+  const current = parentOf(pid);
+  if (current === parent) {
+    return "frontend-present";
+  }
   if (!running()) {
     return "exited";
   }
@@ -452,12 +473,6 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
     performance.now() +
     (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
   while (!opts.signal?.aborted && performance.now() < deadline) {
-    try {
-      opts.remaining();
-    } catch {
-      // The command's own budget ended first: the owner is still running.
-      return "running";
-    }
     await Bun.sleep(250);
     if (!running()) {
       return "exited";

@@ -132,8 +132,8 @@ fn lock_lifecycle(
     }
 }
 
-/// Unlink a quarantined relay's lifecycle store: its settled journal, then its
-/// lock, then the directory. Each step checks the recorded identity, so a retry
+/// Unlink a quarantined relay's lifecycle store: after checking the held lock,
+/// its settled journal, then the lock, then the directory. Each step checks the recorded identity, so a retry
 /// resumes after whichever step an interruption ended.
 fn retire_lifecycle(
     target: &Path,
@@ -150,6 +150,17 @@ fn retire_lifecycle(
         return Err(refused());
     }
     only_entries(&path, LIFECYCLE_ENTRIES)?;
+    let lock_path = path.join("operation.lock");
+    let lock = if absent(&lock_path)? {
+        None
+    } else {
+        let lock = held.lifecycle.as_ref().ok_or_else(refused)?;
+        lock.verify_path(&path)?;
+        if lock.identity()? != selected.lock {
+            return Err(refused());
+        }
+        Some(lock)
+    };
     let journal = path.join("state.json");
     if !absent(&journal)? {
         let expected = selected.journal.ok_or_else(refused)?;
@@ -163,13 +174,7 @@ fn retire_lifecycle(
         fs::remove_file(&journal).map_err(state::io)?;
         fault("after-journal-unlink")?;
     }
-    let lock_path = path.join("operation.lock");
-    if !absent(&lock_path)? {
-        let lock = held.lifecycle.as_ref().ok_or_else(refused)?;
-        lock.verify_path(&path)?;
-        if lock.identity()? != selected.lock {
-            return Err(refused());
-        }
+    if lock.is_some() {
         fs::remove_file(lock_path).map_err(state::io)?;
         fault("after-lifecycle-lock-unlink")?;
     }

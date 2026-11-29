@@ -11,7 +11,7 @@ reaches `Quarantined` with that reference intact.
 | Prune | `retention::prune_with` commits the consumed marker and removes the archive. `verify_pruned` refuses until active and archived receipts are absent. |
 | Plan | `write_plan` publishes the selected directory, lock, and entry identities before any host move. |
 | Move | `move_exclusive` renames the selected root without replacing a quarantine entry. |
-| Remove | `retire` checks the quarantined inode and removes only its selected entries, with retries accepting entries already removed. A relay root's `relay-lifecycle` store is removed last: its journal only when `settled_journal` finds it confirmed and acknowledged, then its lock and directory. |
+| Remove | `retire` checks the quarantined inode and removes only its selected entries, with retries accepting entries already removed. A relay root's `relay-lifecycle` store is removed last: its journal, then its lock and directory. Selection, and the recheck before the move, admit the journal only when `settled_journal` finds it confirmed and acknowledged; after the move only its recorded inode is checked. The model abstracts the store as part of the root. |
 | Crash / Replace | Retry reacquires leases and checks original and quarantined identities. A replacement fails the identity check. |
 
 One original root, four initial reference states, one replacement, and

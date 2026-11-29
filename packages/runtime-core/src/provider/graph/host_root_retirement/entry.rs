@@ -121,6 +121,13 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
     directory(candidate, run)?;
     let gate = publication_gate::Guard::acquire(candidate)?;
     let target = retention::consumed(candidate, run)?;
+    if absent(&target)? {
+        // Before `graph prune` commits its marker, say so rather than "no such file".
+        return Err(error(
+            "graph_host_root_retirement",
+            "Graph prune is not fully committed.",
+        ));
+    }
     state::check_private_directory(&target)?;
     let foreground = foreground::transport::root(candidate, run)?;
     let journal = target.join("host-retirement.json");
@@ -129,6 +136,7 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
         let _engine = Engine::connect_cleanup(candidate)?;
         retention::verify_pruned(candidate, run)?;
         let count: usize = state::read(&completed)?;
+        forget_relay_records(candidate, run)?;
         return Ok(json!({"run":run,"retired_roots":count}));
     }
     let records = relay_records(candidate, run)?;
@@ -210,5 +218,29 @@ pub fn retire_pruned(candidate: &Candidate, run: &str) -> Result<Value, Candidat
         1024 * 1024,
     )?;
     state::write(&completed, &selected.len())?;
+    forget_relay_records(candidate, run)?;
     Ok(json!({"run":run,"retired_roots":selected.len()}))
+}
+
+/// Once retirement is complete, its relay inventory authorizes nothing further:
+/// every planned root is gone. Remove the records so finished runs leave no
+/// state behind. Retried from the completed path after an interruption.
+fn forget_relay_records(candidate: &Candidate, run: &str) -> Result<(), CandidateError> {
+    let records = inventory(candidate, run)?;
+    if absent(&records)? {
+        return Ok(());
+    }
+    state::check_private_directory(&records)?;
+    for entry in fs::read_dir(&records).map_err(state::io)?.take(BUDGET + 1) {
+        let path = entry.map_err(state::io)?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(state::io)?;
+        if !metadata.is_file() {
+            return Err(refused());
+        }
+        fs::remove_file(&path).map_err(state::io)?;
+    }
+    fs::remove_dir(&records).map_err(state::io)?;
+    fs::File::open(records.parent().ok_or_else(refused)?)
+        .and_then(|directory| directory.sync_all())
+        .map_err(state::io)
 }

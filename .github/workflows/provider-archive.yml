@@ -151,25 +151,36 @@ jobs:
             echo "::error::The built archive does not match provider-pins.json."
             exit 1
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            # Idempotent: an existing provider release must already serve exactly this archive.
+          {
+            echo "Hack's build of SmolVM $(jq -r .smolvm.upstream.version "$pins") for the native runtime (HACK-2766)."
+            echo
+            echo "The official upstream archive with lib/libkrun.dylib rebuilt from libkrun $(jq -r .libkrun.commit "$recipe") plus the patches in packages/runtime-core/provider-patches/ at $TARGET. Every other file is the upstream file."
+            echo
+            echo "This is not a Hack release. Hack's native setup downloads this asset by its pinned SHA-256:"
+            echo
+            echo "    $expected  $asset"
+          } > notes.md
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            # Idempotent: an existing provider release must serve exactly this archive. A
+            # draft left by an interrupted run gets the checked assets again and is published.
             mkdir existing
-            gh release download "$tag" --pattern "$asset" --dir existing
-            if [ "$(sha256sum "existing/$asset" | cut -d' ' -f1)" != "$expected" ]; then
-              echo "::error::$tag exists with a different $asset; publish a new -hack.N version instead."
-              exit 1
+            served=""
+            if gh release download "$tag" --pattern "$asset" --dir existing 2>/dev/null; then
+              served=$(sha256sum "existing/$asset" | cut -d' ' -f1)
             fi
-            echo "$tag already publishes this archive."
+            if [ "$draft" = true ]; then
+              if [ "$served" != "$expected" ]; then
+                gh release upload "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json --clobber
+              fi
+              gh release edit "$tag" --draft=false --prerelease --latest=false
+              echo "Published the existing draft $tag."
+            elif [ "$served" != "$expected" ]; then
+              echo "::error::$tag is published without this $asset; publish a new -hack.N version instead."
+              exit 1
+            else
+              echo "$tag already publishes this archive."
+            fi
           else
-            {
-              echo "Hack's build of SmolVM $(jq -r .smolvm.upstream.version "$pins") for the native runtime (HACK-2766)."
-              echo
-              echo "The official upstream archive with lib/libkrun.dylib rebuilt from libkrun $(jq -r .libkrun.commit "$recipe") plus the patches in packages/runtime-core/provider-patches/ at $TARGET. Every other file is the upstream file."
-              echo
-              echo "This is not a Hack release. Hack's native setup downloads this asset by its pinned SHA-256:"
-              echo
-              echo "    $expected  $asset"
-            } > notes.md
             # Drafts take their assets before publication, so the published release is complete.
             gh release create "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json \
               --draft --prerelease --latest=false --target "$TARGET" \

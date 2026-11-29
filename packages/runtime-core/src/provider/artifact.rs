@@ -695,8 +695,9 @@ pub struct TreeUpgrade {
     pub tree_sha256: String,
     /// `false` when the home already recorded this executor's pin; nothing changed.
     pub upgraded: bool,
-    /// The previous tree's name under `providers/` when it could not be removed. Only this
-    /// upgrade's own copy of a tree Hack prepared; safe to delete.
+    /// The previous tree's name under `providers/` when it was kept: its content was not
+    /// the tree Hack prepared (something outside Hack changed it), so it is retained for
+    /// inspection, or its removal failed. Never deleted by Hack afterwards.
     pub retained_previous_tree: Option<String>,
 }
 
@@ -776,8 +777,9 @@ fn remove_previous_tree(path: &Path) -> std::io::Result<()> {
 /// tree is renamed aside, the fresh tree renamed into place, the archive retained in the
 /// tree's staging directory (so `runtime repair-provider-tree` works under the new pin) and
 /// the record rewritten last. Runtime state, disks, volumes and the pool's own root
-/// filesystem copy under `run/` are untouched. The previous tree is then removed; a removal
-/// that fails is reported, never fatal.
+/// filesystem copy under `run/` are untouched. The previous tree is then removed only when
+/// it hashes to the tree Hack prepared; a changed tree, or one whose removal fails, is kept
+/// aside as `<tree>-previous-<id>` and reported, never fatal.
 ///
 /// Interruption is safe to retry: until the record is rewritten the home still names the
 /// predecessor, and a retry re-extracts and swaps whatever tree is in place. A failed check
@@ -859,6 +861,12 @@ pub(super) fn upgrade_tree(
         guest_inputs_match(&prepared, &extracted)?;
     }
     let tree_sha256 = tree_digest(&extracted)?;
+    // The previous tree is removed only when its content is proven to be one Hack prepared:
+    // the predecessor's recorded tree, or this pin's tree left by an interrupted upgrade.
+    // Anything else (a file added or a library changed outside Hack) is kept and reported.
+    let previous_is_prepared = present
+        && tree_digest(&prepared)
+            .is_ok_and(|digest| digest == recorded.tree_sha256 || digest == tree_sha256);
     let previous = if present {
         let name = format!("{}-previous-{nonce}", pin.directory);
         fs::rename(&prepared, providers.join(&name)).map_err(io)?;
@@ -882,7 +890,9 @@ pub(super) fn upgrade_tree(
     )?;
     // Only this upgrade's now-empty directory; never recursive.
     let _ = fs::remove_dir(&work);
-    let retained = previous.filter(|name| remove_previous_tree(&providers.join(name)).is_err());
+    let retained = previous.filter(|name| {
+        !previous_is_prepared || remove_previous_tree(&providers.join(name)).is_err()
+    });
     verify_tree(candidate, pin)?;
     Ok(report(true, tree_sha256, retained))
 }
@@ -1797,6 +1807,34 @@ mod tests {
         let again = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
         assert!(!again.upgraded);
         assert_eq!(fs::metadata(&prepared).unwrap().ino(), identity);
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_predecessor_tree_changed_outside_hack_is_kept_aside_not_deleted() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let (archive, pin) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(
+                tree.join("lib/libfixture.dylib"),
+                b"patched fixture library",
+            )
+            .unwrap();
+        });
+        let prepared = providers(&candidate).join(pin.directory);
+        fs::write(prepared.join("lib/local-notes.txt"), b"added outside Hack").unwrap();
+        let lease = lease(&candidate);
+        let upgraded = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
+        assert!(upgraded.upgraded);
+        let kept = providers(&candidate).join(upgraded.retained_previous_tree.unwrap());
+        assert_eq!(
+            fs::read(kept.join("lib/local-notes.txt")).unwrap(),
+            b"added outside Hack"
+        );
+        assert!(!prepared.join("lib/local-notes.txt").exists());
+        verify_tree(&candidate, &pin).unwrap();
         drop(lease);
         fs::remove_dir_all(root).unwrap();
     }

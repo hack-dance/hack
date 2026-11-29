@@ -96,7 +96,10 @@ test("the system tar reads the written archive with root ownership and the long 
   try {
     const archive = join(root, "fixture.tar.gz");
     writeFileSync(archive, deterministicGzip(writeTar(entries, 1_700_000_000)));
-    const listing = spawnSync("tar", ["-tvzf", archive], { encoding: "utf8" });
+    const listing = spawnSync("tar", ["-tvzf", archive], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
     expect(listing.status).toBe(0);
     expect(listing.stdout).toContain(`${"f".repeat(110)}.pub`);
     expect(listing.stdout).toContain("-> ld-musl-aarch64.so.1");

@@ -92,7 +92,7 @@ esac
         ),
         (
             CheckScope::Network,
-            &["cli", "docker", "daemon", "routing", "trust"][..],
+            &["cli", "daemon", "docker", "routing", "trust"][..],
             &["version --json", "daemon status --json", "doctor --json"][..],
         ),
     ] {

@@ -3,6 +3,7 @@ import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { nativeAuthoredExecOptions } from "../backends/native-authored-exec-options.ts";
 import type { NativeAuthoredReceipt } from "../backends/native-authored-graph-protocol.ts";
+import { nativeAuthoredStopTakeover } from "../backends/native-authored-hook-takeover.ts";
 import { nativeAuthoredProjectExec } from "../backends/native-authored-project-exec.ts";
 import {
   followNativeAuthoredProjectLogs,
@@ -14,7 +15,11 @@ import {
   nativeAuthoredProjectPs,
 } from "../backends/native-authored-project-observe.ts";
 import { nativeAuthoredProjectRun } from "../backends/native-authored-project-oneoff.ts";
-import { recoverNativeAuthoredProject } from "../backends/native-authored-project-recovery.ts";
+import {
+  type NativeAuthoredStopTakeover,
+  nativeAuthoredFrontendLost,
+  recoverNativeAuthoredProject,
+} from "../backends/native-authored-project-recovery.ts";
 import {
   NativeAuthoredProjectRestartError,
   restartNativeAuthoredProject,
@@ -31,10 +36,15 @@ import {
 } from "../backends/native-authored-project-start.ts";
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
+  NativeAuthoredDownBeforeFailedError,
+  NativeAuthoredHookChangedError,
+  NativeAuthoredHookInputsUnavailableError,
+  NativeAuthoredHookUnknownError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredStopUnavailableError,
+  NativeAuthoredTakeoverRequiredError,
 } from "../backends/native-authored-stop-errors.ts";
 import {
   isNativeAuthoredEndedBootRefusal,
@@ -456,6 +466,16 @@ const STATUS_NOTES: Readonly<
     "Native project changed during status observation; retry `hack ps` for a current snapshot.",
 };
 
+/** Shown by `ps` when the foreground `hack up` is gone (HACK-2780). */
+export const NATIVE_AUTHORED_FRONTEND_LOST_NOTE =
+  "The foreground hack up of this project is gone; run hack down to stop it.";
+
+function noteLostFrontend(result: NativeAuthoredProjectStatus): void {
+  if (result.frontend === "lost") {
+    logger.info({ message: NATIVE_AUTHORED_FRONTEND_LOST_NOTE });
+  }
+}
+
 async function showStatus(options: {
   readonly result: NativeAuthoredProjectStatus;
   readonly json?: boolean;
@@ -484,6 +504,7 @@ async function showStatus(options: {
         state: psServiceState(item),
       })),
     });
+    noteLostFrontend(result);
     return;
   }
   await display.table({
@@ -495,6 +516,7 @@ async function showStatus(options: {
       item.health ?? "",
     ]),
   });
+  noteLostFrontend(result);
   const policy = (await options.statusMetadata?.())?.autostart;
   if (policy?.enabled) {
     await display.kv({
@@ -515,6 +537,69 @@ function interruptedExit(signal: AbortSignal): number {
   return signal.reason === 143 || signal.reason === 129 ? signal.reason : 130;
 }
 
+/**
+ * The refusals of a stop whose foreground `hack up` was lost (HACK-2775,
+ * HACK-2780), each naming the command that then works where one exists.
+ */
+function lostFrontendRefusal(
+  error: unknown,
+  mode: "stop" | "recovery"
+): HackCliError | undefined {
+  if (error instanceof NativeAuthoredStopOwnerStillStoppingError) {
+    // HACK-2775: the foreground `hack up` is gone and its owner is still
+    // running its own retaining stop. The same command works once it exits.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        mode === "stop"
+          ? "Native project stop is not finished: its foreground hack up was lost, and its graph owner is still stopping the project with data retained. Nothing was changed. Wait for that owner to exit, then run hack down again."
+          : // HACK-2780: an owner that never stops by itself (one started by
+            // an earlier release) is stopped by plain `hack down`.
+            "Native project recovery is not finished: its foreground hack up was lost, and its graph owner still runs. Nothing was changed. Run hack down, which stops it with data retained.",
+    });
+  }
+  if (error instanceof NativeAuthoredTakeoverRequiredError) {
+    // HACK-2780: `down --recover` never takes over a live owner's stop.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project recovery refused: its foreground hack up was lost and its graph owner still runs the project. Nothing was changed. Run hack down (without --recover): it runs the project's down hooks and stops it with data retained.",
+    });
+  }
+  if (error instanceof NativeAuthoredHookChangedError) {
+    // HACK-2780: the edited hooks never stand in for the run's own.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down.before was not run, so nothing was stopped: the project's hooks or project file changed since it started, and the project is still running. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks.",
+    });
+  }
+  if (error instanceof NativeAuthoredHookInputsUnavailableError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down hook could not be prepared, so nothing was stopped: the project file or its environment selection cannot be read now, and the project is still running. Its foreground hack up was lost earlier. Fix the project file or environment, then run hack down again.",
+    });
+  }
+  if (error instanceof NativeAuthoredHookUnknownError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project stop is blocked: an earlier hack down was interrupted while a down hook of this project ran, so that hook's outcome is unknown. Nothing was replayed or changed, and its evidence is kept. Hack does not run a hook twice or guess its outcome; inspect what the hook does before you remove anything.",
+    });
+  }
+  if (error instanceof NativeAuthoredDownBeforeFailedError) {
+    // HACK-2780: as in the foreground's own stop, a failed `down.before`
+    // vetoes the stop; the journaled phase never runs again.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down.before failed, so nothing was stopped: the project is still running and its data is unchanged. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks; the failed down.before is not run again.",
+    });
+  }
+  return undefined;
+}
+
 function commandFailure(options: {
   readonly error: unknown;
   readonly mode: Mode;
@@ -532,15 +617,15 @@ function commandFailure(options: {
   }
   if (options.mode === "recovery" || options.mode === "stop") {
     if (options.signal.aborted) {
+      if (options.error instanceof NativeAuthoredDownBeforeFailedError) {
+        // HACK-2780: a Ctrl-C during the takeover's down.before cancels it.
+        logger.info({ message: NATIVE_AUTHORED_DOWN_BEFORE_INTERRUPTED });
+      }
       return interruptedExit(options.signal);
     }
-    if (options.error instanceof NativeAuthoredStopOwnerStillStoppingError) {
-      // HACK-2775: the foreground `hack up` is gone and its owner is still
-      // running its own retaining stop. The same command works once it exits.
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message: `Native project stop is not finished: its foreground hack up was lost, and its graph owner is still stopping the project with data retained. Nothing was changed. Wait for that owner to exit, then run ${options.mode === "stop" ? "hack down" : "hack down --recover"} again.`,
-      });
+    const lost = lostFrontendRefusal(options.error, options.mode);
+    if (lost) {
+      throw lost;
     }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
@@ -604,6 +689,8 @@ type Seams = {
   /** Starts the stopped pool once that check found a recoverable run. */
   readonly startPool?: typeof startNativeRuntimeForAuthoredRecovery;
   readonly observe?: typeof nativeAuthoredProjectPs;
+  /** Read-only lost-frontend probe of `ps` (HACK-2780). */
+  readonly frontendLost?: typeof nativeAuthoredFrontendLost;
   readonly logs?: typeof nativeAuthoredProjectLogs;
   readonly stop?: typeof stopNativeAuthoredProject;
   readonly exec?: typeof nativeAuthoredProjectExec;
@@ -629,7 +716,7 @@ type LifecycleInput = RunnerInput & {
 };
 
 async function runStatus(input: LifecycleInput): Promise<number> {
-  const result = await (input.seams.observe ?? nativeAuthoredProjectPs)({
+  const observed = await (input.seams.observe ?? nativeAuthoredProjectPs)({
     runtime: input.runtime,
     scope: input.scope,
     signal: input.signal,
@@ -637,6 +724,14 @@ async function runStatus(input: LifecycleInput): Promise<number> {
   if (input.signal.aborted) {
     return 130;
   }
+  // HACK-2780: services still observed with their foreground `hack up` gone.
+  const result =
+    observed.status === "observed" &&
+    (await (input.seams.frontendLost ?? nativeAuthoredFrontendLost)(
+      input.scope
+    ))
+      ? { ...observed, frontend: "lost" as const }
+      : observed;
   await showStatus({
     result,
     json: input.options.json,
@@ -727,13 +822,27 @@ async function noteStartedPoolOnFailure<T>(
   }
 }
 
+/** Shown when a Ctrl-C canceled a takeover's `down.before` (HACK-2780). */
+export const NATIVE_AUTHORED_DOWN_BEFORE_INTERRUPTED =
+  "down.before was interrupted, so nothing was stopped and the project is still running. The next hack down stops it without its down hooks.";
+
+/** What plain `hack down` says when it takes over a lost frontend's stop (HACK-2780). */
+export const NATIVE_AUTHORED_TAKEOVER_NOTES = {
+  hooks:
+    "The foreground hack up of this project is gone; running its down.before hook, then stopping the project with data retained.",
+  stop: "The foreground hack up of this project is gone and its graph owner still runs; stopping the project with data retained.",
+  forced:
+    "The foreground hack up of this project is gone and its down.before failed earlier; stopping the project without its down hooks, data retained.",
+} as const;
+
 /** Shown while a recovery waits for an owner stopping on its own (HACK-2775). */
 export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
   "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
 
 async function runRecovery(
   input: LifecycleInput,
-  checked?: PoolChecked
+  checked?: PoolChecked,
+  takeover?: NativeAuthoredStopTakeover
 ): Promise<number> {
   if (
     await (
@@ -794,6 +903,7 @@ async function runRecovery(
       signal: input.signal,
       onOwnerStopping: () =>
         logger.info({ message: NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT }),
+      ...(takeover ? { takeover } : {}),
     })
   );
   logger.info({
@@ -840,7 +950,31 @@ async function runStop(input: LifecycleInput): Promise<number> {
       error instanceof NativeAuthoredStopUnavailableError ||
       error instanceof NativeAuthoredStopOwnerExitedError
     ) {
-      return await runRecovery(input, { found });
+      // HACK-2780: with its frontend lost and its owner still running, plain
+      // `hack down` takes over the stop in the frontend's order.
+      let downAfterFailed = false;
+      const code = await runRecovery(
+        input,
+        { found },
+        nativeAuthoredStopTakeover({
+          scope: input.scope,
+          httpsPort: nativeHttpsPort(input.env),
+          hookSignal: input.forceSignal,
+          onTakeover: (kind) =>
+            logger.info({ message: NATIVE_AUTHORED_TAKEOVER_NOTES[kind] }),
+          onDownAfterFailed: () => {
+            downAfterFailed = true;
+          },
+        })
+      );
+      if (downAfterFailed) {
+        throw new HackCliError({
+          code: "E_LIFECYCLE_FAILED",
+          message:
+            "Native project stopped with data retained, but its down.after hook failed. The stopped generation was retired; nothing else is pending.",
+        });
+      }
+      return code;
     }
     if (found === "none") {
       // A running pool sent the stop as well: name a boot-bound run there too.
@@ -963,9 +1097,12 @@ function startupSelection(
 async function runStart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
-    return await (input.seams.serve ?? serveNativeAuthoredProject)(
+    const code = await (input.seams.serve ?? serveNativeAuthoredProject)(
       startupSelection(input, envFingerprints)
     );
+    // A hook project's stop after a closed terminal completes normally; it
+    // exits 129 as Compose `hack up` and the no-hook path do (HACK-2780).
+    return input.signal.aborted && input.signal.reason === 129 ? 129 : code;
   } finally {
     await envFingerprints.release();
   }

@@ -88,11 +88,15 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
   const parent = await goneFrontend();
   const { child, original } = await owner();
   let announced = 0;
-  setTimeout(() => child.kill("SIGTERM"), 300);
+  // The owner exits only once the wait has started: a slow census on a
+  // loaded host must not see it gone before it is announced.
   expect(
     await waitForNativeAuthoredLostFrontendOwner({
       original: { ...original, parent },
-      onWaiting: () => announced++,
+      onWaiting: () => {
+        announced++;
+        setTimeout(() => child.kill("SIGTERM"), 300);
+      },
     })
   ).toBe("exited");
   expect(announced).toBe(1);

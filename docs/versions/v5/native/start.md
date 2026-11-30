@@ -222,7 +222,8 @@ keeps its HTTPS routes and loopback ports served after recovery.
 
 During a detached start, stderr reports when the pool and each image are ready,
 which builds finished or reused an image, and which services started. These
-lines also appear with `--json`. Stdout carries the final result. A build
+lines also appear with `--json`. A one-shot service gets one started line;
+its completion appears in the final result on stdout. A build
 failure names its service and stage. The failure message gives the path to
 the last 64 KiB of owner stderr in the instance’s private run state. This file
 can contain environment values. Hack removes the previous diagnostic after a

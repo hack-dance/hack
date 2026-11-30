@@ -1345,6 +1345,8 @@ export async function resolveEffectiveBranchIdentityForCommand(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly branchOption: string | undefined;
   readonly lockedCopy?: ComposeCheckoutCopy;
+  /** A diagnostic lookup must not repeat the command’s worktree notice. */
+  readonly quiet?: boolean;
   readonly noticeToStderr?: boolean;
   readonly warnOnRetarget?: boolean;
 }): Promise<{ readonly branch: string | null; readonly name: string | null }> {
@@ -1376,7 +1378,7 @@ export async function resolveEffectiveBranchIdentityForCommand(opts: {
       "Detached linked worktree cannot auto-select an isolated instance. Pass --branch <name>, or set worktree.auto_branch=false to target the base instance explicitly."
     );
   }
-  if (resolved.source === "worktree" && resolved.branch) {
+  if (resolved.source === "worktree" && resolved.branch && !opts.quiet) {
     const message = `Linked worktree detected → using branch instance "${resolved.branch}" (override with --branch <name>, disable with worktree.auto_branch=false)`;
     if (opts.noticeToStderr === true) {
       process.stderr.write(`${message}\n`);
@@ -8322,6 +8324,7 @@ async function launchNativeDetachedUp(opts: {
 /** The Compose-file project and instance this detached command selects. */
 async function resolveNativeDetachedLaunchScope(opts: {
   readonly ctx: CliContext;
+  readonly quiet?: boolean;
   readonly args: RestartArgs | UpArgs;
   readonly native: NonNullable<
     ReturnType<typeof resolveNativeRuntimeSelection>
@@ -8337,6 +8340,7 @@ async function resolveNativeDetachedLaunchScope(opts: {
     project,
     branchOption: opts.args.options.branch,
     noticeToStderr: true,
+    quiet: opts.quiet,
   });
   return {
     projectRoot: project.projectRoot,
@@ -8429,7 +8433,8 @@ async function handleUpUnlocked({
           ctx,
           args,
           native,
-        }),
+          quiet: true,
+        }).catch(() => undefined),
         scope: null,
       });
     }

@@ -1779,12 +1779,11 @@ export async function startNativeDetachedUp(opts: {
     if (forceSent) {
       await settleWithin(Promise.race([forceSent, exited]), 1000);
     }
+    // Keep the launcher as the sole stderr reader through failure cleanup.
+    // Disconnect transfers the FIFO to the owner even before acceptance.
+    const savingStderr = Boolean(failure && stderr && scope);
     // A cancelling append already sent its stop request. Other uncommitted
     // launches request graceful shutdown before disconnecting.
-    if (failure && stderr && !timedOut) {
-      // An admitted refusal normally exits itself after printing its last diagnostic.
-      await settleWithin(exited, 250);
-    }
     if (child.connected) {
       if (committed || pendingAppendCancel !== undefined) {
         child.disconnect();
@@ -1799,7 +1798,7 @@ export async function startNativeDetachedUp(opts: {
         const sent = new Promise<void>((resolve) => {
           child.once("disconnect", resolve);
           child.send("cancel", () => {
-            if (child.connected) {
+            if (child.connected && !savingStderr) {
               child.disconnect();
             }
             resolve();
@@ -1824,6 +1823,9 @@ export async function startNativeDetachedUp(opts: {
       }
     }
     await stderr?.close();
+    if (savingStderr && child.connected) {
+      child.disconnect();
+    }
     child.unref();
   }
 }

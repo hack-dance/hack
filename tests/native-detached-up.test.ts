@@ -819,6 +819,7 @@ for (const json of [false, true]) {
       ]);
       expect(stdout + stderr).not.toContain("private-build-line");
       expect(stdout + stderr).not.toContain("private-fixture-tail");
+      expect(stdout + stderr).not.toContain("private-post-cancel-tail");
       expect(stdout + stderr).not.toContain("synthetic hook output");
       return { code, stdout, stderr };
     };
@@ -845,7 +846,9 @@ for (const json of [false, true]) {
           expect(info.mode & 0o777).toBe(0o600);
           expect(info.size).toBe(64 * 1024);
           const tail = await readFile(diagnostic, "utf8");
-          expect(tail).toEndWith("private-fixture-tail\n");
+          expect(tail).toEndWith(
+            "private-fixture-tail\nprivate-post-cancel-tail\n"
+          );
           expect(tail).not.toContain("discard-prefix");
           const fullMessage = `${message}\nOwner stderr: ${diagnostic}`;
           if (json) {

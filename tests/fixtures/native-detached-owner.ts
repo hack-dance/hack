@@ -1017,6 +1017,15 @@ if (role === "channel-holder") {
             nativeCode: "native_build_failed",
           })
         );
+        // The failure has crossed IPC. Wait for the launcher's unwind request,
+        // then exercise the last write before the owner releases its channel.
+        await done.promise;
+        await Bun.write(
+          Bun.stderr,
+          process.connected
+            ? "private-post-cancel-tail\n"
+            : "early-disconnect\n"
+        );
         server.stop(true);
         process.off("SIGTERM", terminate);
         return 1;

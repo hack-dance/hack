@@ -985,6 +985,56 @@ describe("compose down leftover-cleanup retry outcome (HACK-2547)", () => {
     expect(textOutput).toContain("hack down");
   }, 60_000);
 
+  test.each(["running", "exited"])(
+    "down reports a profiled worker that survives successful Compose cleanup (state %s)",
+    async (state) => {
+      const fixture = await createComposeFixture({
+        composeYaml:
+          "services:\n  worker:\n    image: alpine:3.20\n    profiles: [workers]\n",
+      });
+      await writeFile(
+        join(fixture.projectDir, "hack.env.default.yaml"),
+        "version: 1\nsecretsprovider: project_key\nvalues:\n  global:\n    COMPOSE_PROFILES: workers\n"
+      );
+      const row = JSON.stringify({
+        ID: "worker-id",
+        Service: "worker",
+        State: state,
+        Labels: {
+          "com.docker.compose.project.working_dir": await realpath(
+            fixture.projectDir
+          ),
+        },
+      });
+      await fixture.setDockerConfig({ psJson: row, psJsonAfterRm: row });
+      const result = await runCli({
+        args: ["down", "--path", fixture.root, "--json"],
+        cwd: fixture.root,
+        homeDir: fixture.homeDir,
+        binDir: fixture.binDir,
+      });
+      expect(result.exitCode).toBe(1);
+      const payload = JSON.parse(result.stdout);
+      expect(payload.ok).toBe(false);
+      expect(payload.error.code).toBe("E_DOWN_INCOMPLETE");
+      expect(payload.error.detail).toEqual({
+        running: state === "running" ? ["worker"] : [],
+        foreign: [],
+        ...(state === "exited" ? { unremoved: ["worker"] } : {}),
+      });
+      const downs = (await readDockerCalls(fixture.dockerLogPath)).filter(
+        (call) => call[0] === "compose" && call.includes("down")
+      );
+      expect(downs).toHaveLength(2);
+      for (const down of downs) {
+        expect(
+          down.slice(down.indexOf("--profile"), down.indexOf("--profile") + 2)
+        ).toEqual(["--profile", "workers"]);
+      }
+    },
+    CLI_TIMEOUT_MS
+  );
+
   test("non-timeout second compose down failure fails with E_COMPOSE_FAILED naming remaining containers and networks", async () => {
     const fixture = await createComposeFixture({ name: "retry-fail" });
     const canonicalProjectDir = await realpath(fixture.projectDir);

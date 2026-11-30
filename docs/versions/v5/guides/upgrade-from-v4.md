@@ -54,10 +54,10 @@ a key already removed by an older cleanup.
 
 Try v5 on a project whose application data you can restore and whose important
 workflows you can exercise. Wait if you need a stable-only release, depend on a
-retired integration, or cannot qualify recovery. Stable `hack` uses Compose.
+retired integration, or cannot qualify recovery. Stable v5 defaults to Compose.
 
-Native is the planned default for stable v5. Today `hack-next` defaults to
-native on Apple Silicon macOS and uses Compose on supported Linux. On macOS,
+On Apple Silicon macOS, choosing `hack-next` opts into native. The
+prerelease uses Compose on supported Linux. On macOS,
 set `HACK_RUNTIME_BACKEND=compose` for the first Compose trial. Keep
 stable `hack` installed. See [Install](../install.md) and
 [native limits](../native/limits.md).
@@ -808,7 +808,7 @@ curated reference deliberately omits unsupported surfaces.
 | Linux daemon | `install`/`uninstall` now manage a systemd user unit. Status JSON adds `managed_by` and `service`; Doctor adds a `daemon service` check. An incompatible service using another existing executable needs `daemon install`, not repeated restarts. |
 | Secret deletion | `secrets delete --yes` supplies deletion consent without a TTY or with `HACK_NO_INTERACTIVE`; review scripts that previously expected an implicit confirmation. |
 | Native commands | Native `down`/`restart` recovery flags, data deletion and followed-log selection are backend-specific; do not copy them into a Compose rollback. |
-| Agent setup | Candidate MCP setup adds explicit `--bundle`, `--cli` and `--runtime-directory` selection. `setup sync`, automatic client hooks/instruction injection and `agent prime` refuse; use explicit setup/onboarding. |
+| Agent setup | Candidate MCP setup adds explicit `--bundle`, `--cli` and `--runtime-directory` selection. `hack setup sync` refuses with `E_USAGE` and exits 1. `hack agent prime` prints a retirement notice and exits 0. Use explicit setup or onboarding. |
 | Retired product scope | Hosted accounts/dashboard, Hack Tickets and built-in GitHub/Linear integrations are retired. Remote/gateway/node/dispatch remain unsupported and hidden from normal help; retained names are not support guarantees. |
 | Exit codes and JSON | Do not infer a universal schema from `--json`. Usage-error `E_USAGE`/exit 1 already exists on main; v5 human handler errors now use a short usage hint. Doctor repairs reject `--json`; prune JSON can mutate; native preflight can emit `ok: true` with blockers and exit 1. |
 

@@ -20,6 +20,7 @@ import {
 import { CLI_SPEC } from "../src/cli/spec.ts";
 import { INVALID_EXECUTION_TARGET_MESSAGE } from "../src/lib/project-execution.ts";
 import { isolatedDockerClientEnv } from "./helpers/docker-client.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /**
  * `--project` and lifecycle `--target` refusals must never echo a value.
@@ -40,6 +41,7 @@ import { isolatedDockerClientEnv } from "./helpers/docker-client.ts";
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const transpilerCache = sourceCliTranspilerCache();
 const ENTRYPOINT = resolve(REPO_ROOT, "index.ts");
 const RECORDER = resolve(import.meta.dir, "fixtures/spawn-argv-recorder.ts");
 /** Lowercase canary: canonical in form, so it reaches project resolution. */
@@ -104,6 +106,7 @@ async function runHack(input: {
         HACK_HOME: input.hackHome ?? join(home, ".hack"),
         TMPDIR: home,
         // The project registry lives next to the global config.
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
         HACK_GLOBAL_CONFIG_PATH: join(home, ".hack", "hack.config.json"),
         HACK_LOGGER: "console",
         HACK_EXPERIMENTAL_ACK: "1",

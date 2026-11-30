@@ -2,9 +2,10 @@
 
 The initial Rust interface is private to the lifecycle controller in
 `packages/runtime-core/src/provider/lifecycle/backend/mod.rs`. It separates admitted
-VM effects from the controller's durable records and recovery decisions. The released
-provider CLI is the first implementation; this slice does not yet make other launchers
-interchangeable.
+VM effects from the controller's durable records and recovery decisions. The native runtime uses Hack's published build of SmolVM
+`1.35.4-hack.1`. Its patched socket proxy drains queued guest output before
+closing the stream, fixing truncated `docker exec` output on the native engine
+(HACK-2766). See the [patch and provider measurements](../../packages/runtime-core/provider-patches/README.md).
 
 | Operation | Required input | Meaning of success |
 | --- | --- | --- |

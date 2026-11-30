@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -190,6 +192,9 @@ test("the released compiled managers are reviewed predecessors", () => {
     "cb5fe2ca7ce491bdd3ade6708ad39dfeea395cd182fb232d9e9d1955b24463e0", // next.29
     "9f1579c35c2f20a6a0e741ebac39e326e0c22f4f38167fa950351b7473c72220", // next.29 linux-x86_64
     "772d719cdcb048f5eb67a6a36151970962cbc2595a357f064a57991fb12099ab", // next.29 linux-arm64
+    "cc4d000ef2e4402a2bff0f69161fcd420fe073a5f0a576d9b4f8536af274d548", // next.30
+    "06c15d82541b983be868e89e942408c4a0ebb3110d21c4e53bbdea1d902802d0", // next.30 linux-x86_64
+    "9a1c16e597fcd80730cee364b6ce07da26ed0a90607583fa9ccdfb5eb2bf4192", // next.30 linux-arm64
   ]);
 });
 
@@ -329,6 +334,12 @@ test("the gate runs a previous release only from its own reviewed pins", () => {
       archive:
         "ea85a932a229a3a9d5e735c9edbb6ed22c506b6bee0d81ac01178f704e26f766",
     },
+    "5.0.0-next.30": {
+      manager:
+        "cc4d000ef2e4402a2bff0f69161fcd420fe073a5f0a576d9b4f8536af274d548",
+      archive:
+        "f45b9f3d78d18a39811f31f3cc8b66f755ef396eacd6b93572aaed0502f1fb34",
+    },
   });
   for (const { manager } of Object.values(PUBLISHED_RELEASES)) {
     expect(REVIEWED_PREDECESSORS).toContain(manager);
@@ -406,3 +417,78 @@ test("select needs an installed --version; rollback without one returns to the p
     })
   ).toThrow("No retained rollback version.");
 });
+
+fixtureTest(
+  "a present retained folder or dangling symlink still requires its recorded receipt",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    const first = "5.0.0-next.16";
+    const second = "5.0.0-next.17";
+    const a = archive(root, first);
+    const b = archive(root, second);
+    await channel.install(first, a.archive, a.checksum);
+    await channel.install(second, b.archive, b.checksum, true);
+    const directory = join(channel.root, "versions", first);
+    const receipt = join(directory, ".receipt.json");
+    appendFileSync(receipt, "\n");
+    expect(() => channel.lock(true)).toThrow("installation receipt changed");
+    rmSync(receipt);
+    expect(() => channel.lock(true)).toThrow("Incomplete or foreign version");
+    rmSync(directory, { recursive: true });
+    symlinkSync(join(root, "absent"), directory);
+    expect(() => channel.lock(true)).toThrow("Foreign or aliased path");
+  }
+);
+
+fixtureTest(
+  "an interrupted reinstall always leaves the selected version recoverable",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const version = "5.0.0-next.17";
+    const bundle = archive(root, version);
+    const channelRoot = join(root, "channel");
+    const channel = new Channel(channelRoot, source, hooks);
+    channel.initialize();
+    await channel.install(version, bundle.archive, bundle.checksum);
+    rmSync(join(channelRoot, "versions", version), { recursive: true });
+    for (const stop of ["sync:.selection.json", "version-published"]) {
+      const repair = new Channel(
+        channelRoot,
+        source,
+        {
+          ...hooks,
+          checkpoint: (point) => {
+            if (point === stop) {
+              throw new Error("interrupted");
+            }
+          },
+        },
+        "darwin-arm64",
+        { command: "install", version }
+      );
+      const unlock = repair.lock();
+      try {
+        await expect(
+          repair.install(version, bundle.archive, bundle.checksum)
+        ).rejects.toThrow(
+          stop === "version-published"
+            ? "interrupted"
+            : "Publication durability is uncertain"
+        );
+      } finally {
+        unlock();
+      }
+    }
+    channel.validate();
+    expect(channel.state.selected).toBe(version);
+    expect(channel.state.installed[version]).toBe(
+      digest(join(channelRoot, "versions", version, ".receipt.json"))
+    );
+  }
+);

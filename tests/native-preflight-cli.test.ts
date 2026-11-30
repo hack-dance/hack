@@ -18,6 +18,7 @@ import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
 import { nativeSourceSizeReceipt } from "./helpers/native-source-size.ts";
 import { writeOwnedFixture } from "./helpers/owned-fixture.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /**
  * `hack doctor --native-preflight` through the source CLI.
@@ -29,6 +30,7 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
  * Docker engine or real runtime is involved.
  */
 
+const transpilerCache = sourceCliTranspilerCache();
 const roots: string[] = [];
 const entrypoint = resolve("index.ts");
 const SPAWN_TIMEOUT_MS = 60_000;
@@ -184,6 +186,7 @@ async function cli(
       env: privateCliEnv({
         root: f.root,
         env: {
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
           HACK_NO_INTERACTIVE: "1",
           HACK_LOGGER: "console",
           XDG_CONFIG_HOME: join(f.root, "user-home", ".config"),

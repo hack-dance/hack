@@ -3796,20 +3796,35 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
-    // HACK-2775: a native authored foreground `hack up` whose frontend is
-    // killed (or whose terminal closes) while its detached graph owner runs a
-    // ready graph, then `hack down`. `negative` is the code before: the owner
-    // ran on, and the down refused it without naming a step that works.
-    // `finished-publication` lets the owner retire its publication after its
-    // own stop, which leaves the dead-owner recovery nothing to select.
-    // `no-wait` refuses an owner still stopping without the bounded wait, and
-    // `ready-only` refuses the removed receipt of a ready run.
+    // HACK-2775, HACK-2780: a native authored foreground `hack up` whose
+    // frontend is killed (or whose terminal closes) while its detached graph
+    // owner runs a ready graph, then `hack down`. `positive` is a project with
+    // down hooks and host processes (plain `hack down` takes over the lost
+    // frontend's stop in its order); `positive-no-hooks` the self-stopping
+    // owner of #1298; `old-owner` an owner that never stops itself, taken
+    // over after the wait. `negative` is the code before #1298;
+    // `finished-publication`, `no-wait` and `ready-only` its rejected
+    // variants; `no-takeover` the hook path before HACK-2780. The hook
+    // controls break one rule each: `self-stop-hooks` (the owner stops
+    // without down.before), `replay-before` (a rerun runs it again),
+    // `retire-before-hosts`, `after-without-before` and `unmarked-resume`
+    // (a takeover resume without the cleanup mark).
     name: "native-authored-lost-frontend",
     module: "AuthoredLostFrontend",
-    states: 40,
+    states: 112,
     invariant: "NoDeadEnd",
     fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
     additionalControls: [
+      { name: "positive-no-hooks", negative: false, states: 115 },
+      { name: "old-owner", negative: false, states: 61 },
+      {
+        // HACK-2780 review: a resume that ignored the takeover mark retired
+        // the records of an owner that kept its publication.
+        name: "unmarked-resume",
+        negative: true,
+        invariant: "DoneIsStopped",
+        fields: ['pc = "done"', "pub = TRUE", "marked = FALSE"],
+      },
       {
         name: "finished-publication",
         negative: true,
@@ -3840,6 +3855,41 @@ const contracts: readonly ModelContract[] = [
           'graph = "removed"',
           "pub = TRUE",
         ],
+      },
+      {
+        name: "no-takeover",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'owner = "running"',
+          'hosts = "running"',
+        ],
+      },
+      {
+        name: "self-stop-hooks",
+        negative: true,
+        invariant: "BeforeGatesStop",
+        fields: ['stoppedBy = "owner-self"', 'before = "none"'],
+      },
+      {
+        name: "replay-before",
+        negative: true,
+        invariant: "HooksAtMostOnce",
+        fields: ["beforeRuns = 2"],
+      },
+      {
+        name: "retire-before-hosts",
+        negative: true,
+        invariant: "HostsBeforeRetire",
+        fields: ["records = FALSE", 'hosts = "running"'],
+      },
+      {
+        name: "after-without-before",
+        negative: true,
+        invariant: "AfterOnlyAfterRemoved",
+        fields: ['after = "done"', 'before = "failed"'],
       },
     ],
   },

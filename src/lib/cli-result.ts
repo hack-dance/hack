@@ -55,6 +55,8 @@ export const HACK_ERROR_CODES = [
   "E_NATIVE_STILL_STARTING",
   "E_NATIVE_START_OUTCOME_UNKNOWN",
   "E_DOWN_INCOMPLETE",
+  // A command that needs the project stopped found its containers running.
+  "E_PROJECT_RUNNING",
   "E_RECOVERY_REQUIRED",
   "E_PLAN_REFUSED",
   "E_PLAN_INCOMPLETE",
@@ -69,6 +71,7 @@ export const HACK_ERROR_CODES = [
   "E_PERMISSION",
   "E_NO_SPACE",
   "E_PATH_CONFLICT",
+  "E_DATA_CLEANUP_RECORD",
   "E_PROJECT_EXISTS",
   "E_LOCKED",
   "E_INTERACTIVE_REQUIRED",

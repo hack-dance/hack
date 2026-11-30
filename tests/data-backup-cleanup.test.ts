@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   dataCleanupCommand,
   renderDataCleanupText,
@@ -7,6 +10,11 @@ import {
   cleanupDataHelpers,
   resolveDataCleanup,
 } from "../src/lib/data-backup-cleanup.ts";
+import {
+  parentsOfCreatedDirectories,
+  readDataCleanupRecord,
+  writeDataCleanupRecord,
+} from "../src/lib/data-cleanup-record.ts";
 import { FakeEngine } from "./helpers/data-backup-fake-engine.ts";
 
 const NONCE = "0123456789abcdef0123456789abcdef";
@@ -179,5 +187,55 @@ describe("cleanup resolves a recorded create only by finding and removing it", (
       settled: false,
     });
     expect(fake.leftovers()).toEqual([foreign]);
+  });
+});
+
+describe("a newly created records directory is made durable", () => {
+  test("the parent of every directory mkdir created is flushed, deepest first, and always the records directory's parent", () => {
+    expect(
+      parentsOfCreatedDirectories({
+        dir: "/srv/hk/state/data-cleanup",
+        firstCreated: "/srv/hk/state",
+      })
+    ).toEqual(["/srv/hk/state", "/srv/hk"]);
+    expect(
+      parentsOfCreatedDirectories({
+        dir: "/srv/hk/state/data-cleanup",
+        firstCreated: "/srv/hk/state/data-cleanup",
+      })
+    ).toEqual(["/srv/hk/state"]);
+    expect(
+      parentsOfCreatedDirectories({
+        dir: "/srv/hk/state/data-cleanup",
+        firstCreated: undefined,
+      })
+    ).toEqual(["/srv/hk/state"]);
+  });
+
+  test("the first record write creates a missing Hack home", async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-data-cleanup-dir-"));
+    try {
+      const hackHome = join(root, "missing", "home");
+      await writeDataCleanupRecord({
+        hackHome,
+        record: {
+          version: 1,
+          nonce: NONCE,
+          command: "export",
+          project: "shop",
+          branch: null,
+          envName: null,
+          envDefault: true,
+          engine: { kind: "caller" },
+          endpointSha256: "0".repeat(64),
+          daemonId: "ABCD:0001",
+          createdAt: new Date(0).toISOString(),
+        },
+      });
+      const record = await readDataCleanupRecord({ hackHome, nonce: NONCE });
+      expect(record.nonce).toBe(NONCE);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

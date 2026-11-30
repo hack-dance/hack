@@ -1,0 +1,24 @@
+{
+  "schema": "hack.provider-build/v1",
+  "version": "1.35.4-hack.1",
+  "platform": "darwin-arm64",
+  "directory": "smolvm-1.35.4-darwin-arm64",
+  "asset": "smolvm-1.35.4-hack.1-darwin-arm64.tar.gz",
+  "release_tag": "provider-smolvm-1.35.4-hack.1",
+  "replaced_files": ["lib/libkrun.dylib", "checksums.txt"],
+  "libkrun": {
+    "repository": "https://github.com/smol-machines/libkrun.git",
+    "commit": "477593c9e2cc4aaac3effa228244aaf4ab6f6970",
+    "patches": [
+      "libkrun/0001-vsock-unix-drain-queued-guest-output-before-shutdown.patch"
+    ],
+    "cargo_features": ["blk", "net", "input"],
+    "install_name": "@rpath/libkrun.dylib",
+    "macos_deployment_target": "11.0"
+  },
+  "toolchain": {
+    "rust": "1.97.1",
+    "musl_target": "aarch64-unknown-linux-musl",
+    "xcode": "16.4"
+  }
+}

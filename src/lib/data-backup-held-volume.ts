@@ -122,6 +122,15 @@ export class DataHelperContainers {
   private unknownOutcome = false;
   /** Names of this run's creates whose outcome stayed unknown. */
   readonly unresolved = new Set<string>();
+  /**
+   * Names of creates sent (or about to be sent) to Docker whose outcome is
+   * not known yet. Each is in the cleanup record before Docker sees it, so a
+   * run killed mid-create leaves a record that names it.
+   */
+  readonly pending = new Set<string>();
+  private persistCreates: ((names: readonly string[]) => Promise<void>) | null =
+    null;
+  private persisting: Promise<void> = Promise.resolve();
   /** Containers with this run's nonce whose create event arrived, by name. */
   private readonly landed = new Map<string, string>();
 
@@ -137,6 +146,64 @@ export class DataHelperContainers {
     }
   }
 
+  /**
+   * Every create name the cleanup record must list: unknown outcomes and
+   * creates still in flight, sorted.
+   */
+  get outstanding(): readonly string[] {
+    return [...new Set([...this.unresolved, ...this.pending])].sort();
+  }
+
+  /**
+   * Durably record {@link outstanding} through `persist` whenever it grows
+   * or shrinks (the run's cleanup record sets this before its first create).
+   */
+  recordCreatesWith(
+    persist: (names: readonly string[]) => Promise<void>
+  ): void {
+    this.persistCreates = persist;
+  }
+
+  /**
+   * Before a create is sent to Docker: its name is durably recorded first.
+   * When that write fails the create must not be sent, and the name is not
+   * kept.
+   */
+  async beginCreate(name: string): Promise<void> {
+    this.pending.add(name);
+    try {
+      await this.flushCreates();
+    } catch (error: unknown) {
+      this.pending.delete(name);
+      throw error;
+    }
+  }
+
+  /**
+   * The create's outcome is known: its container is tracked by ID, Docker
+   * refused it, or it was marked unknown (and stays recorded as such). A
+   * failed write is not thrown: the caller must still get the container's
+   * ID to remove it, and a record that still names the create is only more
+   * cautious. The next write, or the run's final one, records the true set.
+   */
+  async endCreate(name: string): Promise<void> {
+    this.pending.delete(name);
+    if (!this.unresolved.has(name)) {
+      await this.flushCreates().catch(() => undefined);
+    }
+  }
+
+  /** Serialized: each write sees the latest {@link outstanding}. */
+  private flushCreates(): Promise<void> {
+    const persist = this.persistCreates;
+    if (persist === null) {
+      return Promise.resolve();
+    }
+    const next = this.persisting.then(() => persist(this.outstanding));
+    this.persisting = next.catch(() => undefined);
+    return next;
+  }
+
   /** A container `create` event carried this run's nonce. */
   noteLanded(name: string, id: string): void {
     this.landed.set(name, id);
@@ -149,10 +216,12 @@ export class DataHelperContainers {
 
   /**
    * Every container this run created is confirmed removed and no create is
-   * unknown: nothing of this run can be left behind.
+   * unknown or in flight: nothing of this run can be left behind.
    */
   get settled(): boolean {
-    return this.live.size === 0 && !this.unknownOutcome;
+    return (
+      this.live.size === 0 && !this.unknownOutcome && this.pending.size === 0
+    );
   }
 
   add(id: string): void {
@@ -646,6 +715,31 @@ async function createTracked(opts: {
   readonly unknownNonce: string | null;
 }> {
   const nonce = opts.helpers.nonce;
+  // In the cleanup record before Docker sees it, so a run killed while the
+  // create is in flight still names it; cleared once the outcome is known.
+  await opts.helpers.beginCreate(opts.name);
+  let outcome: Awaited<ReturnType<typeof reconcileCreate>>;
+  try {
+    outcome = await reconcileCreate({ ...opts, nonce });
+  } catch (error: unknown) {
+    // The create may have reached Docker (a spawn or output failure after
+    // sending it): unknown, and the error says how to clean up.
+    opts.helpers.markUnknown(opts.name);
+    await opts.helpers.endCreate(opts.name);
+    throw withUnknownCleanup(error, { nonce, docker: opts.docker });
+  }
+  if (outcome.unknownNonce !== null) {
+    opts.helpers.markUnknown(opts.name);
+  }
+  await opts.helpers.endCreate(opts.name);
+  return outcome;
+}
+
+/** {@link createTracked} once its name is recorded as in flight. */
+async function reconcileCreate(
+  opts: Parameters<typeof createTracked>[0] & { readonly nonce: string }
+): ReturnType<typeof createTracked> {
+  const nonce = opts.nonce;
   const created = await opts.docker.capture(
     [
       "docker",

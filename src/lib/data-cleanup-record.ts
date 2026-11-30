@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { HackCliError } from "./cli-result.ts";
 import { HELPER_NONCE_PATTERN } from "./data-backup-cleanup-instruction.ts";
 import type { DataBackupDocker } from "./data-backup-docker.ts";
@@ -53,9 +53,11 @@ export type DataCleanupRecord = {
    */
   readonly daemonId: string;
   /**
-   * Names of this run's creates whose outcome stayed unknown (a timed-out
-   * create that never settled). While any are listed, an empty listing
-   * proves nothing: cleanup runs the settle check first.
+   * Names of this run's creates whose outcome is not known: a timed-out
+   * create that never settled, or a create in flight when the run was
+   * killed (each is listed before Docker sees it). While any are listed, an
+   * empty listing proves nothing: cleanup resolves a name only by removing
+   * a container of that name with the run's nonce.
    */
   readonly unresolvedCreates?: readonly string[];
   readonly createdAt: string;
@@ -125,12 +127,20 @@ export async function writeDataCleanupRecord(opts: {
   readonly record: DataCleanupRecord;
 }): Promise<void> {
   const dir = join(opts.hackHome, DATA_CLEANUP_RECORDS_DIR);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const firstCreated = await mkdir(dir, { recursive: true, mode: 0o700 });
+  // A directory created here is durable only once its entry in its parent
+  // is: otherwise a power loss after the first container create could lose
+  // the whole records directory, and with it the way to clean up.
+  for (const parent of parentsOfCreatedDirectories({ dir, firstCreated })) {
+    await syncDirectory(parent);
+  }
   const path = dataCleanupRecordPath({
     hackHome: opts.hackHome,
     nonce: opts.record.nonce,
   });
-  const temp = `${path}.tmp`;
+  // A unique name: a run killed between open and rename leaves its temp
+  // file behind, which must not block later writes of the same record.
+  const temp = `${path}.${randomUUID()}.tmp`;
   const handle = await open(temp, "wx", 0o600);
   try {
     await handle.writeFile(`${JSON.stringify(opts.record, null, 2)}\n`);
@@ -139,11 +149,42 @@ export async function writeDataCleanupRecord(opts: {
     await handle.close();
   }
   await rename(temp, path);
-  const dirHandle = await open(dir, "r");
+  await syncDirectory(dir);
+}
+
+/**
+ * The directories to fsync so `dir`'s entry is durable: when `mkdir -p dir`
+ * created `firstCreated` (the shallowest new directory, as `mkdir` returns
+ * it) and everything below it, the parent of each new directory, deepest
+ * first; when it created nothing, still `dir`'s parent, because the run
+ * that created `dir` may not have flushed that entry (or died first).
+ */
+export function parentsOfCreatedDirectories(opts: {
+  readonly dir: string;
+  readonly firstCreated: string | undefined;
+}): readonly string[] {
+  if (opts.firstCreated === undefined) {
+    // Another run may have created it and not flushed its entry yet.
+    return [dirname(opts.dir)];
+  }
+  const parents: string[] = [];
+  let current = opts.dir;
+  while (true) {
+    const parent = dirname(current);
+    parents.push(parent);
+    if (current === opts.firstCreated || parent === current) {
+      return parents;
+    }
+    current = parent;
+  }
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  const handle = await open(path, "r");
   try {
-    await dirHandle.sync();
+    await handle.sync();
   } finally {
-    await dirHandle.close();
+    await handle.close();
   }
 }
 
@@ -287,7 +328,11 @@ export async function withDataCleanupRecord<T>(
     readonly helpers: {
       readonly nonce: string;
       readonly settled: boolean;
-      readonly unresolved: ReadonlySet<string>;
+      /** Creates the record must name: unknown or still in flight. */
+      readonly outstanding: readonly string[];
+      readonly recordCreatesWith: (
+        persist: (names: readonly string[]) => Promise<void>
+      ) => void;
     };
     readonly now: Date;
     /** Bound for reading the daemon's ID. */
@@ -325,24 +370,45 @@ export async function withDataCleanupRecord<T>(
     createdAt: opts.now.toISOString(),
   };
   await writeDataCleanupRecord({ hackHome: opts.hackHome, record });
+  // Each create is named in the record before Docker sees it and dropped
+  // once its outcome is known, so a run killed mid-create leaves a record
+  // that cleanup cannot settle on an empty listing.
+  const withCreates = (names: readonly string[]): DataCleanupRecord =>
+    names.length === 0 ? record : { ...record, unresolvedCreates: [...names] };
+  opts.helpers.recordCreatesWith((names) =>
+    writeDataCleanupRecord({
+      hackHome: opts.hackHome,
+      record: withCreates(names),
+    })
+  );
+  let failed = false;
   try {
     return await work();
+  } catch (error: unknown) {
+    failed = true;
+    throw error;
   } finally {
-    if (opts.helpers.settled) {
-      await removeDataCleanupRecord({
-        hackHome: opts.hackHome,
-        nonce: opts.helpers.nonce,
-      });
-    } else if (opts.helpers.unresolved.size > 0) {
-      // Cleanup must not trust an empty listing for these creates. The
-      // rename replaces the record atomically: it is never absent.
-      await writeDataCleanupRecord({
-        hackHome: opts.hackHome,
-        record: {
-          ...record,
-          unresolvedCreates: [...opts.helpers.unresolved].sort(),
-        },
-      });
+    try {
+      if (opts.helpers.settled) {
+        await removeDataCleanupRecord({
+          hackHome: opts.hackHome,
+          nonce: opts.helpers.nonce,
+        });
+      } else if (opts.helpers.outstanding.length > 0) {
+        // Cleanup must not trust an empty listing for these creates. The
+        // rename replaces the record atomically: it is never absent.
+        await writeDataCleanupRecord({
+          hackHome: opts.hackHome,
+          record: withCreates(opts.helpers.outstanding),
+        });
+      }
+    } catch (recordError: unknown) {
+      // The run's own failure is the one to report; a record that could not
+      // be settled after it stays as it was, which is only more cautious.
+      if (!failed) {
+        // biome-ignore lint/correctness/noUnsafeFinally: a successful run whose record cannot be settled must fail.
+        throw recordError;
+      }
     }
   }
 }

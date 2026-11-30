@@ -135,6 +135,12 @@ test("a candidate picks the newest same-major next release and its manager upgra
       { tag_name: "v6.0.0-next.1", draft: false, prerelease: true },
       { tag_name: "v4.4.0", draft: false, prerelease: false },
       { tag_name: "nightly", draft: false },
+      // Hack's provider builds share the release list and are never updates.
+      {
+        tag_name: "provider-smolvm-1.35.4-hack.1",
+        draft: false,
+        prerelease: true,
+      },
       "not a release",
     ],
   });

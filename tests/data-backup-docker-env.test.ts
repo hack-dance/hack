@@ -1,4 +1,10 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  expect,
+  setDefaultTimeout,
+  test,
+} from "bun:test";
 import {
   chmod,
   mkdir,
@@ -20,6 +26,16 @@ import {
   writeDataCleanupRecord,
 } from "../src/lib/data-cleanup-record.ts";
 import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
+
+/**
+ * Most tests here start the real CLI several times (about 0.5 s each); some
+ * start it four or more times (up to about 3.5 s on CI). Bun's 5 s default
+ * is shorter than the longest of them (CI shard 8/8 at c835b1e0d), so the
+ * file gets a wider budget.
+ */
+setDefaultTimeout(30_000);
+/** Twenty-eight CLI runs: two engine lines, seven failure points, text and JSON. */
+const ENGINE_ERROR_MATRIX_TIMEOUT_MS = 90_000;
 
 /**
  * The project's managed Compose env (here a managed DOCKER_HOST) reaches
@@ -1013,78 +1029,82 @@ test("hack data cleanup: a matching daemon ID proceeds; another, an unreadable o
   expect(await readFile(log, "utf8")).toBe("");
 });
 
-test("engine connection errors in export, import and cleanup are fixed text with a stable code, never the engine's line", async () => {
-  const { bin, log } = await stubBin();
-  const backup = await shopBackup();
-  const managedHost = `unix://${root}/managed-engine.sock`;
-  const projectRoot = await shopProject({
-    envFiles: { default: [`DOCKER_HOST: "${managedHost}"`] },
-  });
-  const nonce = "b123456789abcdef0123456789abcdef";
-  await recordRun({
-    nonce,
-    managed: { DOCKER_HOST: managedHost },
-    bin,
-    log,
-  });
-  for (const line of PRIVATE_ENGINE_LINES) {
-    for (const [args, failAt] of [
-      [["data", "export"], "compose"],
-      [["data", "export"], "info"],
-      [["data", "export"], "volume inspect"],
-      [["data", "import", "@BACKUP@"], "compose"],
-      [["data", "import", "@BACKUP@"], "volume inspect"],
-      [["data", "cleanup", "--nonce", nonce], "info"],
-      [["data", "cleanup", "--nonce", nonce], "ps --all"],
-    ] as const) {
-      for (const json of [false, true]) {
-        const result = await runDataCli({
-          cwd: projectRoot,
-          args: [
-            ...args.map((arg) => (arg === "@BACKUP@" ? backup : arg)),
-            ...(json ? ["--json"] : []),
-          ],
-          bin,
-          env: {
-            DATA_STUB_LOG: log,
-            DATA_STUB_FAIL: failAt,
-            DATA_STUB_FAIL_TEXT: line,
-            DATA_STUB_NONCE: nonce,
-          },
-        });
-        const label = { command: args[1], failAt, json };
-        expect({ ...label, ok: result.exitCode === 0 }).toEqual({
-          ...label,
-          ok: false,
-        });
-        expect({
-          ...label,
-          fixed: result.output.includes(
-            "cannot reach the selected Docker engine"
-          ),
-          code: result.output.includes("E_DOCKER_UNAVAILABLE"),
-        }).toEqual({ ...label, fixed: true, code: true });
-        if (json) {
-          const envelope = JSON.parse(result.stdout) as {
-            error: { detail?: unknown };
-          };
-          expect({ ...label, detail: envelope.error.detail }).toEqual({
-            ...label,
-            detail: { reason: "engine_unreachable" },
+test(
+  "engine connection errors in export, import and cleanup are fixed text with a stable code, never the engine's line",
+  async () => {
+    const { bin, log } = await stubBin();
+    const backup = await shopBackup();
+    const managedHost = `unix://${root}/managed-engine.sock`;
+    const projectRoot = await shopProject({
+      envFiles: { default: [`DOCKER_HOST: "${managedHost}"`] },
+    });
+    const nonce = "b123456789abcdef0123456789abcdef";
+    await recordRun({
+      nonce,
+      managed: { DOCKER_HOST: managedHost },
+      bin,
+      log,
+    });
+    for (const line of PRIVATE_ENGINE_LINES) {
+      for (const [args, failAt] of [
+        [["data", "export"], "compose"],
+        [["data", "export"], "info"],
+        [["data", "export"], "volume inspect"],
+        [["data", "import", "@BACKUP@"], "compose"],
+        [["data", "import", "@BACKUP@"], "volume inspect"],
+        [["data", "cleanup", "--nonce", nonce], "info"],
+        [["data", "cleanup", "--nonce", nonce], "ps --all"],
+      ] as const) {
+        for (const json of [false, true]) {
+          const result = await runDataCli({
+            cwd: projectRoot,
+            args: [
+              ...args.map((arg) => (arg === "@BACKUP@" ? backup : arg)),
+              ...(json ? ["--json"] : []),
+            ],
+            bin,
+            env: {
+              DATA_STUB_LOG: log,
+              DATA_STUB_FAIL: failAt,
+              DATA_STUB_FAIL_TEXT: line,
+              DATA_STUB_NONCE: nonce,
+            },
           });
-        }
-        for (const fragment of PRIVATE_FRAGMENTS) {
+          const label = { command: args[1], failAt, json };
+          expect({ ...label, ok: result.exitCode === 0 }).toEqual({
+            ...label,
+            ok: false,
+          });
           expect({
             ...label,
-            fragment,
-            leaked: result.output.includes(fragment),
-          }).toEqual({
-            ...label,
-            fragment,
-            leaked: false,
-          });
+            fixed: result.output.includes(
+              "cannot reach the selected Docker engine"
+            ),
+            code: result.output.includes("E_DOCKER_UNAVAILABLE"),
+          }).toEqual({ ...label, fixed: true, code: true });
+          if (json) {
+            const envelope = JSON.parse(result.stdout) as {
+              error: { detail?: unknown };
+            };
+            expect({ ...label, detail: envelope.error.detail }).toEqual({
+              ...label,
+              detail: { reason: "engine_unreachable" },
+            });
+          }
+          for (const fragment of PRIVATE_FRAGMENTS) {
+            expect({
+              ...label,
+              fragment,
+              leaked: result.output.includes(fragment),
+            }).toEqual({
+              ...label,
+              fragment,
+              leaked: false,
+            });
+          }
         }
       }
     }
-  }
-});
+  },
+  ENGINE_ERROR_MATRIX_TIMEOUT_MS
+);

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-graph-protocol.ts";
 import {
+  NATIVE_AUTHORED_EXEC_REQUEST_TIMEOUT_MS,
   nativeAuthoredProjectExec,
   parseNativeAuthoredExec,
 } from "../src/backends/native-authored-project-exec.ts";
@@ -23,12 +24,23 @@ import {
   withNativeAuthoredProjectStatus,
 } from "../src/backends/native-authored-project-run.ts";
 import { NativeAuthoredProjectNotStartedError } from "../src/backends/native-authored-runtime-binary.ts";
+import {
+  isNativeCommandNotRun,
+  NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY,
+  nativeCommandLeaseWaitReporter,
+} from "../src/backends/native-command-lease.ts";
 import { NATIVE_EXEC_SELECTION_REFUSAL } from "../src/backends/native-project-one-off.ts";
 import {
   invokeNativeRuntime,
   NATIVE_EXIT_DRAIN_BOUND_MS,
+  NativeRuntimeRequestError,
 } from "../src/backends/native-runtime-client.ts";
-import { tryNativeAuthoredCommand } from "../src/lib/native-authored-command.ts";
+import { NATIVE_EXIT_CONFIRMED_ENV } from "../src/lib/background-command/native-exit.ts";
+import {
+  nativeAuthoredCommandFailure,
+  tryNativeAuthoredCommand,
+} from "../src/lib/native-authored-command.ts";
+import { nativeCommandTruncatedMessage } from "../src/lib/native-command-output.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { captureCompletedJobFixtureCommand } from "./e2e/scenarios/native-compose-adoption-job-worktrees.ts";
 import { restoreEnv } from "./helpers/env.ts";
@@ -321,7 +333,11 @@ test("finite authored exec preserves literal argv, binary streams and nonzero ex
         expect(input.args).toEqual(f.args);
         expect(input.privateInput).toBeUndefined();
         expect(input.boundNativeAuthoredExecDrain).toBe(true);
-        expect(input.timeoutMs).toBe(45_000);
+        // HACK-2739: the requester's 35 s lease wait, 5 s send, 40 s read, margin.
+        expect(input.timeoutMs).toBe(NATIVE_AUTHORED_EXEC_REQUEST_TIMEOUT_MS);
+        expect(input.timeoutMs).toBe(85_000);
+        // The requesting process reports a lease wait for the progress line.
+        expect(input.onLeaseWait).toBeFunction();
         return f.reply;
       },
     });
@@ -340,6 +356,178 @@ test("finite authored exec preserves literal argv, binary streams and nonzero ex
       })
     ).toEqual(result);
   }));
+
+const PROJECT_STOP =
+  "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.";
+
+test("HACK-2739: an authored exec that waits for the lock prints exactly one progress line", async () =>
+  owned("authored exec lease wait line", async () => {
+    const f = await fixture();
+    const lines: string[] = [];
+    const result = await nativeAuthoredProjectExec({
+      ...f,
+      service: "web",
+      command,
+      workdir: "/app",
+      onLeaseWait: nativeCommandLeaseWaitReporter({
+        write: (line) => lines.push(line),
+      }),
+      invoke: async (input) => {
+        // The runtime reports its wait on stderr; the client calls this per line.
+        input.onLeaseWait?.("project-stop");
+        input.onLeaseWait?.("project-stop");
+        return f.reply;
+      },
+    });
+    expect(result.exitCode).toBe(17);
+    expect(lines).toEqual([
+      "Waiting for the native runtime lock, held by a project stop. This command continues once it is released (up to 35 s).",
+    ]);
+  }));
+
+test("HACK-2742: an owner check that ended the exec's wait (a pending signal or hack down) says nothing ran", async () =>
+  owned("authored exec owner not started", async () => {
+    const f = await fixture();
+    const refused = await nativeAuthoredProjectExec({
+      ...f,
+      service: "web",
+      command,
+      invoke: async () => {
+        throw new NativeRuntimeRequestError({
+          message: "refused",
+          nativeCode: "native_graph_foreground",
+          nativeCauseCode: "graph_authored_command_not_started",
+        });
+      },
+    }).catch((value: unknown) => value);
+    expect(isNativeCommandNotRun(refused)).toBe(true);
+    const failure = nativeAuthoredCommandFailure({
+      error: refused,
+      operation: "exec",
+    });
+    expect(failure.message.split("\n")).toEqual([
+      "hack exec did not start: the project's owner stopped or changed before the command was sent or started (graph_authored_command_not_started); nothing ran.",
+      "Check hack ps, then retry hack exec once the project is up.",
+    ]);
+    expect(failure.detail).toEqual({
+      status: "not_run",
+      nativeCode: "native_graph_foreground",
+      nativeCauseCode: "graph_authored_command_not_started",
+    });
+  }));
+
+test.each([
+  {
+    name: "the requester's own expired wait",
+    error: () =>
+      new NativeRuntimeRequestError({
+        message: "busy",
+        nativeCode: "provider_busy",
+        nativeMessage: PROJECT_STOP,
+      }),
+    holder: [
+      "Holder: project stop.",
+      "Retry hack exec once that project stop finishes.",
+    ],
+    detail: { status: "not_run", nativeCode: "provider_busy" },
+  },
+  {
+    name: "the owner's own expired wait",
+    error: () =>
+      new NativeRuntimeRequestError({
+        message: "refused",
+        nativeCode: "native_graph_foreground",
+        nativeCauseCode: NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY,
+      }),
+    holder: [
+      "Holder: unavailable.",
+      "Retry hack exec once the holder finishes.",
+    ],
+    // The wire code and cause as they arrived, not a synthesized provider_busy.
+    detail: {
+      status: "not_run",
+      nativeCode: "native_graph_foreground",
+      nativeCauseCode: NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY,
+    },
+  },
+])("HACK-2739: $name is an honest refusal that nothing ran, not unconfirmed, and releases the slot", async ({
+  name,
+  error,
+  holder,
+  detail,
+}) =>
+  owned(`authored exec lease refusal ${name}`, async () => {
+    const f = await fixture();
+    const confirmed = join(f.scope.projectRoot, "exit-confirmed");
+    const previous = process.env[NATIVE_EXIT_CONFIRMED_ENV];
+    process.env[NATIVE_EXIT_CONFIRMED_ENV] = confirmed;
+    try {
+      const refused = await nativeAuthoredProjectExec({
+        ...f,
+        service: "web",
+        command,
+        invoke: async () => {
+          throw error();
+        },
+      }).catch((value: unknown) => value);
+      expect(isNativeCommandNotRun(refused)).toBe(true);
+      const failure = nativeAuthoredCommandFailure({
+        error: refused,
+        operation: "exec",
+      });
+      expect(failure.code).toBe("E_LIFECYCLE_FAILED");
+      expect(failure.message.split("\n")).toEqual([
+        "hack exec could not acquire the native runtime lock (provider_busy); nothing ran.",
+        ...holder,
+      ]);
+      expect(failure.message).not.toContain("unconfirmed");
+      expect(failure.message).not.toContain("may have occurred");
+      expect(failure.detail).toEqual(detail);
+      // No guest process exists, so a background command's slot is released.
+      expect(await Bun.file(confirmed).exists()).toBe(true);
+    } finally {
+      restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
+    }
+  }));
+
+test.each([
+  ["native_graph_foreground", "provider_busy"],
+  ["native_graph_foreground", undefined],
+  ["provider_busy", "provider_state"],
+  ["engine_protocol", undefined],
+] as const)("HACK-2739: any other failure (%s caused by %s) stays unconfirmed and holds the slot", async (nativeCode, nativeCauseCode) =>
+  owned(
+    `authored exec other failure ${nativeCode} ${nativeCauseCode}`,
+    async () => {
+      const f = await fixture();
+      const confirmed = join(f.scope.projectRoot, "exit-confirmed");
+      const previous = process.env[NATIVE_EXIT_CONFIRMED_ENV];
+      process.env[NATIVE_EXIT_CONFIRMED_ENV] = confirmed;
+      try {
+        const refused = await nativeAuthoredProjectExec({
+          ...f,
+          service: "web",
+          command,
+          invoke: async () => {
+            throw new NativeRuntimeRequestError({
+              message: "x",
+              nativeCode,
+              nativeCauseCode,
+              nativeMessage: PROJECT_STOP,
+            });
+          },
+        }).catch((value: unknown) => value);
+        expect(isNativeCommandNotRun(refused)).toBe(false);
+        expect(
+          nativeAuthoredCommandFailure({ error: refused, operation: "exec" })
+            .message
+        ).toContain("completion is unconfirmed");
+        expect(await Bun.file(confirmed).exists()).toBe(false);
+      } finally {
+        restoreEnv(NATIVE_EXIT_CONFIRMED_ENV, previous);
+      }
+    }
+  ));
 
 test.each([
   false,
@@ -492,6 +680,10 @@ test.each([
   "overflow",
   "exit",
   "phase",
+  "dropped-untruncated",
+  "dropped-fraction",
+  "dropped-zero",
+  "dropped-unknown",
 ])("exec reply %s cannot replace authority or completion", async (kind) =>
   owned(`exec reply ${kind}`, async () => {
     const f = await fixture(),
@@ -531,6 +723,22 @@ test.each([
         phase: "removed",
       };
     }
+    // HACK-2759: dropped counts imply truncation, are whole and nonzero, and
+    // are the only optional keys.
+    const exec: Record<string, unknown> = value.result.exec;
+    if (kind === "dropped-untruncated") {
+      exec.truncated = false;
+      exec.stdout_dropped = 5;
+    }
+    if (kind === "dropped-fraction") {
+      exec.stdout_dropped = 1.5;
+    }
+    if (kind === "dropped-zero") {
+      exec.stderr_dropped = 0;
+    }
+    if (kind === "dropped-unknown") {
+      exec.stdin_dropped = 1;
+    }
     expect(() =>
       parseNativeAuthoredExec(
         kind === "extra" ? { ...value, private: "must-not-render" } : value,
@@ -538,6 +746,25 @@ test.each([
         "web"
       )
     ).toThrow();
+  }));
+
+test("HACK-2759: exec reply carries the owner's dropped counts, absent from an older owner", async () =>
+  owned("exec reply dropped counts", async () => {
+    const f = await fixture();
+    const value = structuredClone(f.reply);
+    Object.assign(value.result.exec, {
+      stdout_dropped: 302_304,
+      stderr_dropped: 17,
+    });
+    expect(parseNativeAuthoredExec(value, f.receipt, "web").dropped).toEqual({
+      stdout: 302_304,
+      stderr: 17,
+    });
+    // An owner that predates the counts sends `truncated` alone.
+    expect(parseNativeAuthoredExec(f.reply, f.receipt, "web").dropped).toEqual({
+      stdout: 0,
+      stderr: 0,
+    });
   }));
 
 test("exec drain refuses unrelated action, private input and malformed selection before spawn", async () => {
@@ -761,6 +988,95 @@ macTest.each([
   20_000
 );
 
+/**
+ * HACK-2759, through the real CLI and a runtime that prints its reply: an
+ * output past the 1 MiB cap writes the kept beginning, names the dropped bytes
+ * on stderr and keeps the command's exit status 0; and a failure is
+ * reported on stderr, never on the stdout that carries the command's output.
+ * `HACK_LOGGER` is left unset, so the default logger is in play.
+ */
+macTest.each([
+  { case: "truncated", code: 0 },
+  { case: "unconfirmed", code: 1 },
+])(
+  "source CLI exec $case keeps stdout for the command's output",
+  async ({ case: outcome, code }) =>
+    owned(
+      `source CLI exec ${outcome}`,
+      async () => {
+        const f = await fixture();
+        await Bun.write(
+          join(f.scope.projectDir, "hack.project.json"),
+          JSON.stringify({
+            version: 1,
+            services: { web: { image: "synthetic:test" } },
+          })
+        );
+        f.reply.result.exec.exit_code = 0;
+        f.reply.result.exec.stdout_base64 =
+          Buffer.from("kept beginning\n").toString("base64");
+        f.reply.result.exec.stderr_base64 = "";
+        f.reply.result.exec.truncated = true;
+        Object.assign(f.reply.result.exec, {
+          stdout_dropped: 302_304,
+          stderr_dropped: 17,
+        });
+        const reply =
+          outcome === "truncated"
+            ? `console.log(${JSON.stringify(JSON.stringify(f.reply))});`
+            : "process.exit(3);";
+        await Bun.write(f.runtime.binary, `#!${process.execPath}\n${reply}\n`);
+        caseAdmission();
+        const result = await captureCompletedJobFixtureCommand({
+          argv: [
+            process.execPath,
+            "--no-env-file",
+            resolve(import.meta.dir, "../index.ts"),
+            "--path",
+            f.scope.projectRoot,
+            "exec",
+            "--workdir",
+            "/app",
+            "web",
+            "--",
+            ...command,
+          ],
+          cwd: f.scope.projectRoot,
+          env: {
+            PATH: "/usr/bin:/bin",
+            HOME: f.scope.projectRoot,
+            HACK_HOME: join(f.scope.projectRoot, "home"),
+            HACK_RUNTIME_BACKEND: "native",
+            HACK_NATIVE_BINARY: f.runtime.binary,
+            HACK_NATIVE_HOME: f.runtime.home,
+            HACK_CONFIG_COMPILER_BINARY:
+              process.env.HACK_CONFIG_COMPILER_BINARY ??
+              resolve(import.meta.dir, "../dist/hack-config-compiler"),
+            HACK_EXECUTION_MODE: "non_interactive",
+            CI: "1",
+          },
+          captures: join(f.scope.projectRoot, "captures"),
+          timeoutMs: 15_000,
+          onUnconfirmed: () =>
+            poisonCurrent("source CLI capture lifetime unconfirmed"),
+        });
+        expect(result.exitCode).toBe(code);
+        if (outcome === "truncated") {
+          expect(result.stdout).toBe("kept beginning\n");
+          expect(result.stderr).toBe(
+            "hack exec output is incomplete: only the first 1 MiB of each stream was written and 302304 bytes of stdout and 17 bytes of stderr were dropped.\n"
+          );
+        } else {
+          expect(result.stdout).toBe("");
+          expect(result.stderr).toContain("E_LIFECYCLE_FAILED");
+          expect(result.stderr).toContain("unconfirmed");
+        }
+      },
+      19_000
+    ),
+  20_000
+);
+
 macTest(
   "public cancellation after exec completion returns130 without rendering or replay",
   async () =>
@@ -852,3 +1168,22 @@ macTest.each([1, 2])(
       }
     })
 );
+
+/**
+ * HACK-2759: without counts the notice says only what the runtime observed.
+ * A large output whose end the engine connection lost past the kept range is
+ * reported without counts, so the notice says "at most".
+ */
+test("the notice without counts claims at most the kept beginning", () => {
+  expect(nativeCommandTruncatedMessage({ operation: "exec" })).toBe(
+    "hack exec output is incomplete: at most the first 1 MiB of each stream was written and the rest was dropped.\n"
+  );
+  expect(
+    nativeCommandTruncatedMessage({
+      operation: "run",
+      dropped: { stdout: 0, stderr: 0 },
+    })
+  ).toBe(
+    "hack run output is incomplete: at most the first 1 MiB of each stream was written and the rest was dropped.\n"
+  );
+});

@@ -47,6 +47,12 @@ import {
   refuseRemoteStart,
 } from "../lib/project-remote-selection.ts";
 import { projectRemoteStatuses } from "../lib/project-remote-status.ts";
+import {
+  type CheckoutWitness,
+  readComposeContainerIds,
+  recordComposeResourceReceipts,
+  recordResourceCheckout,
+} from "../lib/resource-receipts.ts";
 import { printUpTimings } from "../lib/up-timings-output.ts";
 import {
   selectLifecycleAddress,
@@ -116,7 +122,6 @@ import {
 } from "../backends/native-profile-selection.ts";
 import { nativeBuildsEnabled } from "../backends/native-project-builds.ts";
 import {
-  NATIVE_RECOVERY_RUNTIME_STARTED_NOTE,
   nativeDownEnvironment,
   nativeProjectDown,
 } from "../backends/native-project-down.ts";
@@ -154,6 +159,7 @@ import {
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
 } from "../backends/native-project-run.ts";
+import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
 import {
   nativeAdaptationCandidates,
   resolveNativeAdaptationSelection,
@@ -164,6 +170,9 @@ import { preflightNativeProjectSource } from "../backends/native-project-source-
 import {
   NativeStartupCanceledError,
   type NativeStartupProgress,
+  nativeLostStartRetirable,
+  restartPreflightLossStage,
+  routeNativeLostVm,
   startNativeProject,
 } from "../backends/native-project-start.ts";
 import {
@@ -172,6 +181,7 @@ import {
 } from "../backends/native-runtime-client.ts";
 import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
 import type { NativeServiceExit } from "../backends/native-service-exit-monitor.ts";
+import { NativeUnknownServiceError } from "../backends/native-service-selection.ts";
 import {
   buildComposeArgs,
   composeRuntimeBackend,
@@ -276,6 +286,13 @@ import {
   HackCliError,
   okResult,
 } from "../lib/cli-result.ts";
+import {
+  type ComposeClientCapture,
+  openComposeClientCapture,
+  writeComposeClientFailure,
+  writeComposeClientQuestions,
+  writeComposeClientWarnings,
+} from "../lib/compose-client-output.ts";
 import { runningComposeDirectAccess } from "../lib/compose-direct-access.ts";
 import {
   buildComposeDownFailure,
@@ -342,8 +359,10 @@ import {
   shouldResolveComposeProjectName,
 } from "../lib/compose-project-name.ts";
 import {
+  composeEnvPlainValues,
   composeEnvValuesToRedact,
   composePsTextFallbackAllowed,
+  composeQuoteRedactValues,
   parseComposePsJson,
   readComposePs,
   readComposePsResult,
@@ -462,6 +481,9 @@ import {
   runLokiSnapshotWithFallback,
 } from "../lib/logs.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
+import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
+import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
 import {
   readNativeComposeDocument,
   refuseNativeComposeBackendFeatures,
@@ -636,6 +658,8 @@ import { displayNativePs } from "./native-ps-display.ts";
 import {
   answerNativeAlreadyRunning,
   explainUnconfirmedNativeDetachedStart,
+  refuseAuthoredTargetedUp,
+  selectNativeAuthoredUp,
 } from "./native-up-already-running.ts";
 import {
   type AutostartDownTarget,
@@ -875,6 +899,20 @@ const upOptions = [
     description: "Mark this project for machine-local autostart and start it",
   } as const),
 ] as const;
+const optCommandTimings = defineOption({
+  name: "timings",
+  type: "boolean",
+  long: "--timings",
+  description: "Native backend: print the command timeline to stderr",
+} as const);
+const optCommandTimingsFile = defineOption({
+  name: "timingsFile",
+  type: "string",
+  long: "--timings-file",
+  valueHint: "<file>",
+  description:
+    "Native backend: write command timing records to a new JSONL file",
+} as const);
 const downOptions = [
   optPath,
   optProject,
@@ -905,7 +943,7 @@ const downOptions = [
     type: "boolean",
     long: "--remove-data",
     description:
-      "Native backend: delete a stopped project's owned data volumes so the next up starts fresh (asks first)",
+      "Native backend: delete owned data volumes after confirmed stop (can cancel a service append, asks first)",
   } as const),
   optYes,
   optJson,
@@ -917,6 +955,8 @@ const downOptions = [
     description:
       "Explicitly reconcile an interrupted native stop, or stop the services of a native run whose foreground owner exited, while retaining data",
   } as const),
+  optCommandTimings,
+  optCommandTimingsFile,
 ] as const;
 const restartOptions = [
   optPath,
@@ -952,6 +992,8 @@ const psOptions = [
   optBranch,
   optProfile,
   optJson,
+  optCommandTimings,
+  optCommandTimingsFile,
 ] as const;
 const optWorkdir = defineOption({
   name: "workdir",
@@ -1087,7 +1129,7 @@ export const initCommand = withHandler(initSpec, handleInit);
 
 const upSpec = defineCommand({
   name: "up",
-  summary: "Start project services (docker compose up)",
+  summary: "Start the project or selected services",
   group: "Project",
   options: upOptions,
   positionals: serviceLifecyclePositionals,
@@ -2195,6 +2237,8 @@ export async function resolveModernComposeEnvOverrides(opts: {
     Record<string, Readonly<Record<string, string>>>
   >;
   readonly effectiveEnvName: string | null;
+  /** See composeEnvPlainValues; absent means every added value is redacted. */
+  readonly plainValues?: readonly string[];
 } | null> {
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
@@ -2252,6 +2296,17 @@ export async function resolveModernComposeEnvOverrides(opts: {
     : modern.globalEnv;
   // Fail closed before any write or spawn when Compose could not start.
   assertComposeSpawnEnvFits({ env: composeEnv });
+  const plainValues = composeEnvPlainValues({
+    scopes: [
+      { env: modern.globalEnv, metadata: modern.effectiveMetadata.global },
+      ...Object.entries(modern.serviceEnv).map(([service, env]) => ({
+        env,
+        metadata: Object.hasOwn(modern.effectiveMetadata, service)
+          ? modern.effectiveMetadata[service]
+          : undefined,
+      })),
+    ],
+  });
   if (override === null) {
     if (opts.persist !== false) {
       await clearComposeEnvOverride({
@@ -2264,6 +2319,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
       lifecycleEnv,
       preflightEnvByService,
       effectiveEnvName: modern.selection.effectiveEnv,
+      plainValues,
     };
   }
 
@@ -2279,6 +2335,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
     lifecycleEnv,
     preflightEnvByService,
     effectiveEnvName: modern.selection.effectiveEnv,
+    plainValues,
   };
 }
 
@@ -2399,6 +2456,8 @@ async function resolveComposeEnvOverrides(opts: {
     Record<string, Readonly<Record<string, string>>>
   >;
   readonly effectiveEnvName: string | null;
+  /** See composeEnvPlainValues; absent means every added value is redacted. */
+  readonly plainValues?: readonly string[];
 }> {
   await maybePromptLegacyProjectEnvMigration({
     project: opts.project,
@@ -7198,6 +7257,18 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
         message: `All services ready · ${formatDuration(event.elapsedMs)}`,
       });
       return;
+    case "service-ready":
+      logger.success({
+        message: `${event.service} ready · ${formatDuration(event.elapsedMs)}`,
+      });
+      return;
+    case "service-failed":
+      logger.error({
+        message: event.service
+          ? `${event.label} ${event.reason} · hack logs ${event.service}`
+          : `the project ${event.reason} · hack ps --json`,
+      });
+      return;
     case "routes-not-answering":
       logger.warn({ message: event.detail });
       return;
@@ -7211,7 +7282,9 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
       return;
     case "stopping":
       logger.step({
-        message: "Stopping the native project; waiting for owned cleanup…",
+        message: event.appendRollback
+          ? nativeAppendRollbackMessage(event.appendRollback.services)
+          : "Stopping the native project; waiting for owned cleanup…",
       });
       return;
     case "stopped":
@@ -7322,6 +7395,9 @@ async function handleNativeUp({
     ReturnType<typeof resolveNativeRuntimeSelection>
   >;
 }): Promise<number> {
+  const targets = args.positionals.services?.length
+    ? [...new Set(args.positionals.services)]
+    : undefined;
   refuseUnsupportedNativeUpOptions({
     restart,
     detach: args.options.detach,
@@ -7339,6 +7415,13 @@ async function handleNativeUp({
     projectOpt: args.options.project,
     touchRegistration: false,
   });
+  if (targets) {
+    const available = await readComposeServiceNames(project.composeFile);
+    const unknown = targets.find((target) => !available.includes(target));
+    if (available.length > 0 && unknown !== undefined) {
+      throw new NativeUnknownServiceError(unknown);
+    }
+  }
   // HACK-2358: refuse an invalid setting before anything starts or stops,
   // and say what is kept local. A detached owner's output is not shown; its
   // launcher printed these already.
@@ -7372,6 +7455,8 @@ async function handleNativeUp({
       requestedEnvName,
     }),
     restart,
+    targets,
+    profiles: parseCsvList(args.options.profile),
     buildsEnabled: nativeBuildsEnabled(),
     // The printed Compose fallback selects the same project and branch.
     projectRoot: project.projectRoot,
@@ -7436,6 +7521,7 @@ async function handleNativeUp({
       branch,
     },
     composeFile: project.composeFile,
+    targets,
     imageTagMode: nativeImageTagMode(args.options),
     envName: requestedEnvName,
     // An explicit --profile only; otherwise native start resolves Compose's
@@ -7500,17 +7586,24 @@ async function handleNativeUp({
         ...services,
       };
       resultTiming?.();
+      if (!isNativeDetachedOwnerProcess()) {
+        for (const warning of services.warnings ?? []) {
+          logger.warn({ message: warning });
+        }
+      }
       nativeDetachedUpReady(data);
     },
     startTimeoutSeconds: resolveNativeStartTimeoutSeconds({
       env: process.env,
       project: cfg.native?.startTimeoutSeconds,
     }),
-    waitForReady: nativeUpWaitsForReady({
-      wait: args.options.wait,
-      json: args.options.json,
-      interactive: canPrompt(),
-    }),
+    waitForReady:
+      targets !== undefined ||
+      nativeUpWaitsForReady({
+        wait: args.options.wait,
+        json: args.options.json,
+        interactive: canPrompt(),
+      }),
     // HACK-2456: the pool stopped under this run; `hack down --recover`
     // starts it and stops the run with data retained before this start.
     // Restart keeps its own refusals.
@@ -7545,7 +7638,10 @@ async function handleNativeUp({
       if (event.phase === "build-settled") {
         nativeDetachedUpBuildProgress(event);
       } else {
-        nativeDetachedUpProgress(event.phase);
+        nativeDetachedUpProgress(
+          event.phase,
+          event.phase === "services" ? event.appendRollback : undefined
+        );
       }
       if (event.phase === "ready" || event.phase === "started") {
         ready = true;
@@ -7776,32 +7872,56 @@ async function restartNativeImageProject({
             }),
         }
       : undefined,
+    // A VM lost during the preflight (its image pulls, before the restart saves
+    // its intent or stops anything) gets the stage message (HACK-2096 real-VM
+    // row 6). The old run is still the live run, so a loss is retired like a
+    // ready one; a retry of a cleaned restart has its old run stopped; a
+    // prepared one has an unconfirmed stop, which no command retires yet. A
+    // live old run with no published port and an unsettled relay startup
+    // cannot be retired either, as the runtime's selection then shows
+    // (HACK-2731).
     preflight: async (run, { cleanedRetry, preparedRetry, signal }) => {
-      await preflightNativeProjectSource({
-        runtime: native,
-        projectRoot: startup.scope.projectRoot,
-      });
-      // The replacement start pins exactly the build images checked here,
-      // so nothing is built after the old graph stopped (HACK-2533).
-      verifiedBuildImages = await preflightNativeRestart({
+      const loss = restartPreflightLossStage({ cleanedRetry, preparedRetry });
+      return await routeNativeLostVm({
+        home: startup.runtime.home,
         signal,
-        runtime: native,
-        scope: startup.scope,
-        composeFile: startup.composeFile,
-        adaptationFile: startup.adaptationFile,
-        adaptationFileByEnv: startup.adaptationFileByEnv,
-        dependencyFile: startup.dependencyFile,
-        dependencyFileByEnv: startup.dependencyFileByEnv,
-        internalExtraHosts: startup.internalExtraHosts,
-        dependencyOwners: startup.dependencyOwners,
-        internalExtraHostSources: startup.internalExtraHostSources,
-        allowedHosts: startup.allowedHosts,
-        runtimeMetadata: startup.runtimeMetadata,
-        httpsPort: startup.https?.httpsPort ?? null,
-        run,
-        cleanedRetry,
-        preparedRetry,
-        recoverStopped: recovery !== undefined,
+        loss,
+        resolveLoss: () =>
+          nativeLostStartRetirable({
+            loss,
+            runtime: native,
+            projectRoot: startup.scope.projectRoot,
+            run,
+            invoke: invokeNativeRuntime,
+          }),
+        run: async () => {
+          await preflightNativeProjectSource({
+            runtime: native,
+            projectRoot: startup.scope.projectRoot,
+          });
+          // The replacement start pins exactly the build images checked here,
+          // so nothing is built after the old graph stopped (HACK-2533).
+          verifiedBuildImages = await preflightNativeRestart({
+            signal,
+            runtime: native,
+            scope: startup.scope,
+            composeFile: startup.composeFile,
+            adaptationFile: startup.adaptationFile,
+            adaptationFileByEnv: startup.adaptationFileByEnv,
+            dependencyFile: startup.dependencyFile,
+            dependencyFileByEnv: startup.dependencyFileByEnv,
+            internalExtraHosts: startup.internalExtraHosts,
+            dependencyOwners: startup.dependencyOwners,
+            internalExtraHostSources: startup.internalExtraHostSources,
+            allowedHosts: startup.allowedHosts,
+            runtimeMetadata: startup.runtimeMetadata,
+            httpsPort: startup.https?.httpsPort ?? null,
+            run,
+            cleanedRetry,
+            preparedRetry,
+            recoverStopped: recovery !== undefined,
+          });
+        },
       });
     },
     down: async () => {
@@ -7831,6 +7951,8 @@ async function restartNativeImageProject({
             yes: false,
             recoverNativeCompose: false,
             progress: false,
+            timings: false,
+            timingsFile: undefined,
           },
           positionals: {},
           raw: args.raw,
@@ -7845,12 +7967,22 @@ async function restartNativeImageProject({
       }
     },
     progress,
-    start: ({ run, onReady, signal, onStopSignals, onStopRequested }) =>
+    start: ({
+      run,
+      onReady,
+      signal,
+      onStopSignals,
+      onStopRequested,
+      releaseLock,
+    }) =>
       startNativeProject({
         ...startup,
         ...nativeRestartSelection({ run }),
         restore: run,
         verifiedBuildImages,
+        // A replacement that ends the process on a lost VM must not leave the
+        // restart's operation lock held (HACK-2096).
+        beforeLostExit: releaseLock,
         // The restart's own bookkeeping first, then the startup's ready
         // report: a detached owner (`restart --json`) tells its launcher here.
         onReady: async (services, addresses) => {
@@ -8159,6 +8291,7 @@ async function launchNativeDetachedUp(opts: {
   readonly cwd: string;
   readonly args: readonly string[];
   readonly json: boolean;
+  readonly targeted?: boolean;
   readonly action?: "up" | "restart";
   readonly scope: Parameters<
     typeof explainUnconfirmedNativeDetachedStart
@@ -8169,6 +8302,7 @@ async function launchNativeDetachedUp(opts: {
       cwd: opts.cwd,
       args: opts.args,
       json: opts.json,
+      targeted: opts.targeted,
       action: opts.action,
     });
   } catch (error) {
@@ -8268,6 +8402,26 @@ async function handleUpUnlocked({
       action: "up",
       options: args.options,
     });
+    if (args.positionals.services?.length) {
+      await refuseAuthoredTargetedUp({
+        cwd: ctx.cwd,
+        path: args.options.path,
+        project: args.options.project,
+      });
+      await reportNativeLocalDirectoriesBeforeLaunch({
+        ctx,
+        path: args.options.path,
+        project: args.options.project,
+        json: args.options.json === true,
+      });
+      return await launchNativeDetachedUp({
+        cwd: ctx.cwd,
+        args: [...childArgs, "--", ...args.positionals.services],
+        json: args.options.json === true,
+        targeted: true,
+        scope: null,
+      });
+    }
     // The instance the child will start, for explaining an unconfirmed start.
     let launchScope: Parameters<
       typeof explainUnconfirmedNativeDetachedStart
@@ -8276,6 +8430,17 @@ async function handleUpUnlocked({
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
+      resolveAuthored: () =>
+        selectNativeAuthoredUp({
+          cwd: ctx.cwd,
+          path: args.options.path,
+          project: args.options.project,
+          branch: args.options.branch,
+          profiles:
+            args.options.profile === undefined
+              ? undefined
+              : parseCsvList(args.options.profile),
+        }),
       selection: {
         path: args.options.path,
         project: args.options.project,
@@ -8420,6 +8585,21 @@ async function handleUpUnlocked({
       exitCode: 1,
     });
   }
+}
+
+function abortableReceiptDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
 }
 
 const UP_RETRY_VALUE_OPTIONS = new Set([
@@ -9268,6 +9448,58 @@ async function runResolvedComposeUp({
   // Set right before Compose may start containers. A signal from then on
   // keeps the shared helpers: a start still in flight can start services
   // after any snapshot, so no probe could prove them absent.
+  let priorResourceContainers:
+    | { daemon: string; ids: readonly string[] }
+    | undefined;
+  let cleanupCheckouts: readonly CheckoutWitness[] | undefined;
+  let foregroundReceipts: Promise<void> | undefined;
+  const foregroundReceiptStop = new AbortController();
+  const recordLaunchCheckout = async () => {
+    if (cleanupCheckouts) {
+      return;
+    }
+    try {
+      cleanupCheckouts = await recordResourceCheckout(
+        lifecycleComposeProject,
+        project.projectRoot
+      );
+      const captured = await engine.capture();
+      if (captured.daemon.kind === "verified") {
+        const ids = await readComposeContainerIds({
+          projectDir: project.projectDir,
+          composeProject: lifecycleComposeProject,
+          env: envOverrides.env,
+        });
+        if (ids) {
+          priorResourceContainers = { daemon: captured.daemon.id, ids };
+        }
+      }
+    } catch {
+      // Receipt capture is optional and must not block Compose startup.
+    }
+  };
+  const recordResourceReceipts = async () => {
+    try {
+      const captured = await engine.capture();
+      if (cleanupCheckouts && captured.daemon.kind === "verified") {
+        await recordComposeResourceReceipts({
+          projectDir: project.projectDir,
+          composeFile: project.composeFile,
+          checkout: project.projectRoot,
+          project: projectName,
+          composeProject: lifecycleComposeProject,
+          branch,
+          launch: captured.launchId,
+          daemon: captured.daemon.id,
+          checkouts: cleanupCheckouts,
+          priorContainers: priorResourceContainers,
+          env: envOverrides.env,
+        });
+      }
+    } catch {
+      // Receipts are optional evidence. Startup success does not depend on them.
+    }
+  };
   let containerStartBegun = false;
   const foregroundTermination: {
     guard: ReturnType<typeof installForegroundTerminationGuard> | null;
@@ -9300,6 +9532,7 @@ async function runResolvedComposeUp({
     });
   lifecycleSignalCleanup?.dispose();
   let signalCleanup = installOperationSignalCleanup();
+  let clientOutput: ComposeClientCapture | undefined;
   try {
     // After `up.before` hooks, which may start the engine, open the tunnel
     // DOCKER_HOST needs or create a shared network, and before any pull: name
@@ -9368,6 +9601,13 @@ async function runResolvedComposeUp({
     if (!progress) {
       reportComposeStartupBudget({ budgets, detach });
     }
+    // Human detached starts print Hack's rows instead of the client's lines.
+    clientOutput = progress ? openComposeClientCapture() : undefined;
+    // The quoted lines keep values the env layers mark non-secret.
+    const quoteRedactValues = composeQuoteRedactValues({
+      redactValues: preflightRedactValues,
+      plainValues: envOverrides.plainValues,
+    });
     const upPhase = trackComposeStartupPhase();
     const launch = async (localFiles: readonly string[]) => {
       const composeFilesWithEnv = remoteStartup
@@ -9432,10 +9672,15 @@ async function runResolvedComposeUp({
                 ? resolveAutostartTrustedTlsBinds
                 : undefined,
             beforeCreate: async () => {
-              await verifyOwnership();
-              await scopedMutation?.stage();
-              await publishRuntimeSelection();
-              await engine.verify();
+              const prepare = async () => {
+                await verifyOwnership();
+                await scopedMutation?.stage();
+                await publishRuntimeSelection();
+                await recordLaunchCheckout();
+                await engine.verify();
+              };
+              // Its warnings must not land on the transient `images` wait.
+              await (progress ? progress.quiet(prepare) : prepare());
             },
             onCreateDispatched: () => {
               composeDispatched = true;
@@ -9449,6 +9694,18 @@ async function runResolvedComposeUp({
                 // Compose still owns the terminal. Observe release errors
                 // after it exits, without an unhandled promise in the interim.
                 foregroundRelease?.catch(() => undefined);
+                foregroundReceipts = (async () => {
+                  for (const delay of [250, 750, 2000, 5000, 10_000]) {
+                    await abortableReceiptDelay(
+                      delay,
+                      foregroundReceiptStop.signal
+                    );
+                    if (foregroundReceiptStop.signal.aborted) {
+                      return;
+                    }
+                    await recordResourceReceipts();
+                  }
+                })();
               }
             },
             beforeStart: async () => {
@@ -9460,6 +9717,7 @@ async function runResolvedComposeUp({
               } else {
                 await scopedMutation?.stage();
                 await publishRuntimeSelection();
+                await recordLaunchCheckout();
                 await engine.verify();
               }
             },
@@ -9471,13 +9729,18 @@ async function runResolvedComposeUp({
             startupTimeoutMs,
             imageTimeoutMs: budgets.imageTimeoutMs,
             startupCeilingMs: budgets.startupCeilingMs,
-            onStartupPhase: upPhase.onStartupPhase,
+            onStartupPhase: (phase) => {
+              upPhase.onStartupPhase(phase);
+              progress?.phase(phase);
+            },
             onStartupProgress: upPhase.onStartupProgress,
             onStartupStalled: upPhase.onStartupStalled,
+            onStartupNotice: progress?.notice,
             composeFiles: composeFilesWithEnv,
             composeProject: composeProjectName,
             profiles,
             detach,
+            clientOutput,
             cwd: dirname(project.composeFile),
             env: envOverrides.env,
             routeStdoutToStderr: json,
@@ -9512,7 +9775,18 @@ async function runResolvedComposeUp({
         run: (path) => launch([...composeFilesWithMetadata, path]),
       });
     };
-    const guarded = await launchWithEnv().finally(settlePublication);
+    const guarded = await launchWithEnv().finally(async () => {
+      progress?.settle();
+      foregroundReceiptStop.abort();
+      try {
+        await settlePublication();
+      } finally {
+        await foregroundReceipts;
+      }
+      if (!detach && composeDispatched) {
+        await recordResourceReceipts();
+      }
+    });
     cancellation.signal.throwIfAborted();
     if ("bootstrapCode" in guarded) {
       const { bootstrapCode } = guarded;
@@ -9591,8 +9865,25 @@ async function runResolvedComposeUp({
           exitCode: upCode,
         });
       }
+      if (clientOutput && upCode !== 130 && upCode !== 143) {
+        // Enough of the client's own words to diagnose the failure.
+        writeComposeClientFailure({
+          capture: clientOutput,
+          phase: upPhase.phase(),
+          redactValues: quoteRedactValues,
+        });
+      }
       logger.error({ message: failure.message });
       return upCode;
+    }
+    if (clientOutput) {
+      writeComposeClientWarnings(
+        clientOutput.warnings({ redactValues: quoteRedactValues })
+      );
+      // Compose went on with its default answer to each of these.
+      writeComposeClientQuestions(
+        clientOutput.questions({ redactValues: quoteRedactValues })
+      );
     }
 
     const containersStartedAt = performance.now();
@@ -9600,6 +9891,7 @@ async function runResolvedComposeUp({
       detachedComposeSucceeded = true;
       // The containers now run: a later failure keeps their helpers.
       keepSharedHelpers?.();
+      await recordResourceReceipts();
     }
     const observationBudgetMs = detach
       ? Math.max(
@@ -9815,6 +10107,8 @@ async function runResolvedComposeUp({
     } finally {
       foregroundTermination.guard?.dispose();
       signalCleanup.dispose();
+      // Every Compose phase that fed the capture has settled by now.
+      clientOutput?.close();
     }
   }
 }
@@ -10016,6 +10310,17 @@ async function nativeDownRequest(opts: {
 }
 
 async function handleDown(
+  input: Parameters<typeof handleDownUnlocked>[0]
+): Promise<number> {
+  return await withNativeCommandTimings({
+    command: "down",
+    timings: input.args.options.timings,
+    timingsFile: input.args.options.timingsFile,
+    run: () => handleDownSelected(input),
+  });
+}
+
+async function handleDownSelected(
   input: Parameters<typeof handleDownUnlocked>[0]
 ): Promise<number> {
   validateComposeExpectation(input.args.options);
@@ -14300,7 +14605,19 @@ async function maybeManageProjectLogsAfterDown(opts: {
   });
 }
 
-async function handlePs({
+async function handlePs(input: {
+  readonly ctx: CliContext;
+  readonly args: PsArgs;
+}): Promise<number> {
+  return await withNativeCommandTimings({
+    command: "ps",
+    timings: input.args.options.timings,
+    timingsFile: input.args.options.timingsFile,
+    run: () => handlePsSelected(input),
+  });
+}
+
+async function handlePsSelected({
   ctx,
   args,
 }: {
@@ -14661,7 +14978,11 @@ async function handleRun({
     process.stdout.write(result.stdout);
     process.stderr.write(result.stderr);
     if (result.truncated) {
-      process.stderr.write("Native run output was truncated.\n");
+      process.stderr.write(
+        nativeCommandTruncatedMessage({
+          operation: "run",
+        })
+      );
     }
     return result.exitCode;
   }

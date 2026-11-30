@@ -21,6 +21,16 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "The selected native home needs runtime setup before project startup.",
     readFirst: "`hack doctor --native-preflight --json`",
   },
+  E_NATIVE_STILL_STARTING: {
+    meaning:
+      "The native owner is still starting the project or selected services.",
+    readFirst: "`hack ps --json`",
+  },
+  E_NATIVE_START_OUTCOME_UNKNOWN: {
+    meaning:
+      "The selected service start was interrupted before its result arrived.",
+    readFirst: "`hack ps --json`",
+  },
   E_UNSUPPORTED_PLATFORM: {
     meaning:
       "The command needs a platform this host is not, such as the native runtime outside Apple Silicon macOS.",
@@ -28,7 +38,8 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "The error's first line names the supported platform; use the Compose backend instead.",
   },
   E_DOCKER_UNAVAILABLE: {
-    meaning: "The container runtime CLI or engine cannot be reached.",
+    meaning:
+      "The container runtime CLI or engine cannot be reached, or the Docker Compose v2 plugin is missing.",
     readFirst: "`hack doctor --json`",
   },
   E_GLOBAL_INFRA_DOWN: {
@@ -178,6 +189,12 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     meaning:
       "A volume `hack data import` would restore into already holds data, its labels name another project or key, it is not a plain local volume, or it was replaced while the import created it; Hack never overwrites or touches it, and nothing was written to it. `error.detail.conflicts` names each volume and why.",
     readFirst: "`docker volume inspect <volume from the message>`",
+  },
+  E_SERVICE_EXITED: {
+    meaning:
+      "A native start failed because a service's own process exited before it was ready; the failed start was stopped. `error.detail.services` names each service and its exit code.",
+    readFirst:
+      "Read `error.detail.services`; a foreground `hack up` (without `-d`) failure also prints each service's last output lines.",
   },
   E_RECOVERY_REQUIRED: {
     meaning:

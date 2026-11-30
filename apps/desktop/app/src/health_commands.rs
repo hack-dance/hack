@@ -635,6 +635,7 @@ mod tests {
                     self.home.to_string_lossy().into_owned(),
                 )])
                 .ok(),
+                routing_targets: None,
                 force_cli_gate: false,
                 cards: vec![
                     Card {

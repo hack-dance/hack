@@ -57,12 +57,40 @@ pub struct Card {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
+    /// Projects behind the routing cards. This identity is local to the desktop.
+    #[serde(skip)]
+    pub routing_targets: Option<Vec<crate::doctor::TargetKey>>,
     pub cards: Vec<Card>,
     pub cli_program: Option<String>,
     pub context: Option<crate::execution::ExecutionContext>,
     pub force_cli_gate: bool,
 }
+// Compose checks also depend on the project host suffix.
+fn routing_targets(projects: &ProjectsPayload) -> Vec<crate::doctor::TargetKey> {
+    let mut targets: Vec<_> = projects
+        .projects
+        .iter()
+        .map(|project| {
+            (
+                project.name.clone(),
+                project.repo_root.clone().unwrap_or_default().into(),
+                project.is_native(),
+                project.status == "missing" || project.repo_root.is_none(),
+                project.dev_host.clone(),
+            )
+        })
+        .collect();
+    targets.sort();
+    targets
+}
 impl Report {
+    #[must_use]
+    pub fn routing_matches(&self, projects: &ProjectsPayload) -> bool {
+        self.routing_targets
+            .as_ref()
+            .is_some_and(|checked| *checked == routing_targets(projects))
+    }
+
     pub fn needed(&self) -> bool {
         self.cards.is_empty() || self.cards.iter().any(|c| c.status != Status::Passed)
     }
@@ -123,6 +151,9 @@ pub struct Pane {
     pub dns_details_open: bool,
     pub skipped: std::collections::BTreeSet<String>,
     generation: u64,
+    started_at: Option<std::time::Instant>,
+    /// Start time of the accepted report, used to order it against Doctor.
+    pub observed_at: Option<std::time::Instant>,
     pub checked_at: Option<std::time::Instant>,
     /// Bumped when the app switches CLI: an action started under the
     /// previous one compares it on completion and is dropped.
@@ -131,6 +162,7 @@ pub struct Pane {
 impl Pane {
     pub fn begin(&mut self) -> u64 {
         self.generation += 1;
+        self.started_at = Some(std::time::Instant::now());
         self.loading = true;
         if !self.pending_fix {
             self.result = None;
@@ -141,6 +173,7 @@ impl Pane {
         if generation == self.generation {
             self.report = report;
             self.loading = false;
+            self.observed_at = self.started_at;
             self.checked_at = Some(std::time::Instant::now());
         }
     }
@@ -474,6 +507,7 @@ pub fn derive(
     }
     cards.push(crate::setup_login::login_card(daemon, None));
     Report {
+        routing_targets: projects.map(routing_targets),
         cards,
         cli_program: cli
             .ok()
@@ -667,6 +701,35 @@ pub(crate) fn daemon_running(d: &serde_json::Value) -> Option<bool> {
 mod routing_tests {
     use super::*;
     use crate::models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload};
+
+    #[test]
+    fn cached_routing_requires_the_same_registered_projects() {
+        let row = |name: &str| ProjectRow {
+            name: name.into(),
+            repo_root: Some(format!("/work/{name}")),
+            dev_host: Some(format!("{name}.example.test")),
+            backend: Some("native".into()),
+            ..Default::default()
+        };
+        let mut projects = ProjectsPayload {
+            projects: vec![row("shop"), row("api")],
+            ..Default::default()
+        };
+        let checked = derive(Ok("5.0.0"), Some(&projects), None, None, &[], Platform::Mac);
+        projects.projects.reverse();
+        assert!(checked.routing_matches(&projects));
+        projects.projects.push(row("worker"));
+        assert!(!checked.routing_matches(&projects));
+        projects.projects.pop();
+        projects.projects[0].repo_root = Some("/work/moved".into());
+        assert!(!checked.routing_matches(&projects));
+        projects.projects[0] = row("api");
+        projects.projects[0].dev_host = Some("api.changed.test".into());
+        assert!(!checked.routing_matches(&projects));
+        projects.projects.remove(0);
+        assert!(!checked.routing_matches(&projects));
+        assert!(!Report::default().routing_matches(&ProjectsPayload::default()));
+    }
 
     #[test]
     fn a_project_suffix_doctor_does_not_check_is_unknown_and_says_why() {

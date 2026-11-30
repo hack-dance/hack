@@ -159,7 +159,7 @@ See [env migration](upgrade-to-v5.md#preview-resume-and-undo-env-migration).
 for a single plaintext value. `hack env hydrate` accepts a file or piped stdin,
 and `hack env protect` encrypts selected plaintext entries. Managed dollar
 signs now reach the service literally. Review values that relied on a second
-round of Compose interpolation or used `$` to escape a dollar sign. The
+round of Compose interpolation or used `$$` to escape a dollar sign. The
 next `hack up` recreates containers whose delivered values change.
 See [env and secrets](../env.md).
 

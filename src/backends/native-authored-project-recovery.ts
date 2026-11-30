@@ -541,8 +541,26 @@ async function selectLiveStop(opts: {
     return refused();
   }
   await assertNativeAuthoredProcessRuntime(selected.original, runtime.binary);
-  await assertNativeAuthoredProcessQuiescent(selected.original, remaining);
+  await quiescent(selected.original, remaining);
   return selected;
+}
+
+/**
+ * HACK-2797: the recovery's budget bounds a stall, not the whole recovery.
+ * Every completed step (a native request, a process census, a down hook)
+ * starts the budget again, so a slow but progressing recovery on a loaded
+ * host completes. On a host with about 2,300 processes at load 110 each of
+ * its forty or so censuses took one to seven seconds, and a fixed 90 s
+ * refused a healthy stop. A step that makes no progress within the budget
+ * still refuses, and every wait loop is bounded without resetting it.
+ */
+const progressOf = new WeakMap<() => number, () => void>();
+async function quiescent(
+  original: NativeAuthoredProcessIncarnation,
+  remaining: () => number
+): Promise<void> {
+  await assertNativeAuthoredProcessQuiescent(original, remaining);
+  progressOf.get(remaining)?.();
 }
 
 async function stopBindings(
@@ -551,10 +569,7 @@ async function stopBindings(
   remaining: () => number
 ): Promise<void> {
   if (record.version === 2) {
-    await assertNativeAuthoredProcessQuiescent(
-      record.live_stop.original,
-      remaining
-    );
+    await quiescent(record.live_stop.original, remaining);
     if (record.live_stop_retired) {
       if (
         !(
@@ -1590,7 +1605,7 @@ async function recoverUsing(
   const runtime = { ...opts.runtime };
   const timeoutMs = opts.timeoutMs;
   const signal = opts.signal;
-  const request = opts.request ?? invokeNativeRuntime;
+  const invoke = opts.request ?? invokeNativeRuntime;
   if (
     !Number.isSafeInteger(timeoutMs) ||
     timeoutMs < 1 ||
@@ -1609,9 +1624,16 @@ async function recoverUsing(
     return value;
   };
   // A takeover's down hooks have no duration ceiling (HACK-2780); the rest of
-  // the recovery gets its whole budget after each hook.
+  // the recovery gets its whole budget after each hook, and (HACK-2797) after
+  // each completed native request and census: see `progressOf`.
   const restartBudget = () => {
     deadline = performance.now() + timeoutMs;
+  };
+  progressOf.set(remaining, restartBudget);
+  const request: typeof invokeNativeRuntime = async (input) => {
+    const value = await invoke(input);
+    restartBudget();
+    return value;
   };
   return await withNativeAuthoredProjectRecoveryStorage(
     opts.scope,
@@ -1704,10 +1726,7 @@ async function recoverUsing(
                 saved.record.live_stop.original,
                 runtime.binary
               );
-              await assertNativeAuthoredProcessQuiescent(
-                saved.record.live_stop.original,
-                remaining
-              );
+              await quiescent(saved.record.live_stop.original, remaining);
               remaining();
               await check();
               await mutationLease.assertHeld();

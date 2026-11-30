@@ -781,6 +781,56 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
   ).toBe(1);
 });
 
+// HACK-2797 (seen on a real VM at load 110 to 370): every step of a recovery
+// completed, yet together they outran its fixed budget and a healthy
+// `hack down` refused. The budget now bounds a stall: each completed native
+// request starts it again. A step that stalls past it still refuses.
+test("HACK-2797: a slow but progressing recovery completes; a stalled step still refuses and retains its state", async () => {
+  const slow = await fixture();
+  await slow.kill();
+  let requests = 0;
+  const result = await recoverNativeAuthoredProject({
+    ...slow.options,
+    timeoutMs: 2000,
+    request: async (opts) => {
+      requests++;
+      await Bun.sleep(900);
+      expect(opts.timeoutMs).toBeGreaterThan(900);
+      return await slow.request(opts);
+    },
+  });
+  expect(result.receipt.phase).toBe("removed");
+  // Each step fit the budget; together they took longer than it.
+  expect(requests).toBeGreaterThanOrEqual(3);
+  expect(slow.cleanupCalls()).toBe(1);
+
+  const stalled = await fixture();
+  await stalled.kill();
+  const before = (await readdir(stalled.paths.dir)).sort();
+  await expect(
+    recoverNativeAuthoredProject({
+      ...stalled.options,
+      timeoutMs: 2000,
+      // A request outlasting its timeout fails, as the runtime client's does.
+      request: async (opts) => {
+        const timeoutMs = opts.timeoutMs ?? 0;
+        await Bun.sleep(Math.min(2500, timeoutMs));
+        if (timeoutMs < 2500) {
+          throw new Error("Native request timed out; values omitted.");
+        }
+        return await stalled.request(opts);
+      },
+    })
+  ).rejects.toThrow();
+  // Nothing was removed; the next run of the same command recovers it.
+  expect(stalled.cleanupCalls()).toBe(0);
+  expect((await readdir(stalled.paths.dir)).length).toBeGreaterThanOrEqual(
+    before.length
+  );
+  const again = await recoverNativeAuthoredProject(stalled.options);
+  expect(again.receipt.phase).toBe("removed");
+}, 60_000);
+
 test("frontend recovery preserves UUID selection through complete retry without changing Ready or control versions", async () => {
   const current = await fixture(true);
   await current.kill();

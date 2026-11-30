@@ -104,11 +104,10 @@ async function withOwner(
   ) => Promise<void>
 ) {
   const child = spawnOwner(true);
-  const restore = installFixtureProcessCensus(() => [
-    process.pid,
-    frontend,
-    child.pid,
-  ]);
+  const restore = installFixtureProcessCensus(
+    () => [process.pid, frontend, child.pid],
+    { queryEachPid: true }
+  );
   try {
     const original = await captureNativeAuthoredProcessIncarnation({
       pid: child.pid,

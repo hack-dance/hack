@@ -10,6 +10,9 @@ use std::{
     process::Command,
 };
 
+#[path = "project_contract/watch_probe.rs"]
+mod watch_probe;
+
 struct Fixture {
     root: PathBuf,
     project: PathBuf,
@@ -2073,55 +2076,34 @@ fn incremental_archive_contains_only_changed_content_and_orders_removals() {
     assert!(first.delta_archive(&delta).is_err());
 }
 
-/// Only the watcher under test can prove delivery. An independent control, armed first,
-/// starts the shorter missed-change deadline if it sees the change first. FSEvents
-/// schedules each stream separately, so the control can still be silent after success.
+/// Only the subject can prove delivery. The independent control supplies diagnostics:
+/// arming another watch can itself generate events, and FSEvents schedules each
+/// stream separately. A control callback cannot start a deadline for the subject.
 struct NativeWatchers {
-    control: project::watcher::SourceWatcher,
-    watcher: project::watcher::SourceWatcher,
+    control: watch_probe::WatchProbe,
+    watcher: watch_probe::WatchProbe,
 }
 
-/// Bound on the watcher once the native service has delivered the change to the control.
-const WATCHER_AFTER_DELIVERY: std::time::Duration = std::time::Duration::from_secs(8);
 /// Hang guard for the host's own delivery. Production waits without a latency bound.
 const NATIVE_DELIVERY_LIVENESS: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl NativeWatchers {
     fn arm(source: &Path) -> Self {
-        let control = project::watcher::SourceWatcher::new(source).unwrap();
-        let watcher = project::watcher::SourceWatcher::new(source).unwrap();
+        let control = watch_probe::WatchProbe::arm("control", source);
+        let watcher = watch_probe::WatchProbe::arm("subject", source);
         Self { control, watcher }
     }
 
     fn wait_for_observed_change(&self) {
         let started = std::time::Instant::now();
-        loop {
-            if self
-                .control
-                .wait(std::time::Duration::ZERO)
-                .unwrap()
-                .is_some()
-            {
-                let delivered = started.elapsed();
-                assert!(
-                    self.watcher.wait(WATCHER_AFTER_DELIVERY).unwrap().is_some(),
-                    "the watcher missed a change the control observed after {delivered:?}"
-                );
-                return;
-            }
-
-            // Block on real notifications. Recheck the control between waits without
-            // reading the source tree or generating another change to wake either stream.
-            let remaining = NATIVE_DELIVERY_LIVENESS.saturating_sub(started.elapsed());
-            let slice = remaining.min(std::time::Duration::from_millis(50));
-            if self.watcher.wait(slice).unwrap().is_some() {
-                return;
-            }
-            assert!(
-                started.elapsed() < NATIVE_DELIVERY_LIVENESS,
-                "neither native watcher reported the change within {NATIVE_DELIVERY_LIVENESS:?}"
-            );
-        }
+        assert!(
+            self.watcher.wait(NATIVE_DELIVERY_LIVENESS).is_some(),
+            "subject watcher timed out after {:?}; control={:?}, subject={:?}, {}",
+            started.elapsed(),
+            self.control,
+            self.watcher,
+            watch_probe::backend_summary()
+        );
     }
 }
 

@@ -1,5 +1,7 @@
 //! One setup step per screen with persistent progress in the sidebar.
 
+#[cfg(all(test, feature = "screenshots", hack_terminal))]
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, Context, Div, ElementId, IntoElement, ParentElement,
     SharedString, Stateful, Styled, Window, div, prelude::*, px,
@@ -89,6 +91,22 @@ impl StepState {
         icon(glyph, px(16.), color).into_any_element()
     }
 
+    fn accessible_status(self) -> &'static str {
+        match self {
+            Self::Todo => "To do",
+            Self::Checking => "Checking",
+            Self::Running => "Running",
+            Self::Password => "Waiting for password",
+            Self::Passed => "Passed",
+            Self::NeedsAction => "Needs attention",
+            Self::Skipped => "Skipped",
+            Self::Blocked => "Blocked",
+            Self::Failed => "Failed",
+            Self::Unchecked => "Couldn’t check",
+            Self::VersionMismatch => "Needs Hack 5",
+        }
+    }
+
     fn meta(self, step: Step) -> &'static str {
         match self {
             Self::Skipped => "Skipped",
@@ -121,6 +139,12 @@ fn sidebar(app: &HackApp, ui: &Ui, cx: &mut Context<HackApp>) -> Div {
         rows = rows.child(
             div()
                 .id(("setup-progress", step.index()))
+                .aria_label(format!("{}: {}", step.name(), state.accessible_status()))
+                .map(|row| {
+                    #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                    let row = row.test_support();
+                    row
+                })
                 .h(px(32.))
                 .px(space::S4)
                 .flex()
@@ -472,7 +496,20 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                         .flex()
                         .flex_col()
                         .gap(space::S2)
-                        .child(div().text_size(px(14.)).line_height(px(20.)).child(summary))
+                        .child(
+                            div()
+                                .id("setup-step-summary")
+                                .role(gpui_kit::Role::Label)
+                                .aria_label(summary.clone())
+                                .map(|label| {
+                                    #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                                    let label = label.test_support();
+                                    label
+                                })
+                                .text_size(px(14.))
+                                .line_height(px(20.))
+                                .child(summary),
+                        )
                         .children(note.map(|text| {
                             div()
                                 .type_step(text::BODY)

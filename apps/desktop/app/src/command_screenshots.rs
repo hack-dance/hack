@@ -73,6 +73,7 @@ pub(crate) fn capture(dir: &Path, cx: &mut HeadlessAppContext) {
 
 fn fixture(index: usize, window: &mut Window, cx: &mut Context<HackApp>) -> HackApp {
     let mut app = HackApp::new(crate::source_for(Some(Fixture::Empty)), false, window, cx);
+    app.use_default_terminal_look();
     let daemon = index == 0;
     let step = if daemon { Step::Daemon } else { Step::Domains };
     let id = step.id();
@@ -149,8 +150,11 @@ fn fixture(index: usize, window: &mut Window, cx: &mut Context<HackApp>) -> Hack
                     .expect("fixture card");
                 card.status = Status::Passed;
                 card.detail = "All 8 DNS pieces are set up.".into();
-                app.show_setup_now(checked);
-                app.command_checked(completion.run, Ok(()), cx);
+                // Deliver a synthetic fresh check through the actual Setup
+                // completion path used by the command control.
+                let generation = app.setup.begin();
+                app.setup_command_check = Some((completion.run, step));
+                app.setup_checked(generation, checked, cx);
             }
         },
         window,
@@ -214,13 +218,13 @@ fn wait_for_command(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::setup_flow::StepState;
     use gpui_kit::AnyWindowHandle;
     use std::sync::Arc;
 
-    fn open(index: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
+    pub(crate) fn open(index: usize) -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
         let (mut cx, window, app) = open_with(|window, cx| fixture(index, window, cx));
         wait_for_frame(index, &app, &mut cx);
         (cx, window, app)
@@ -234,7 +238,7 @@ mod tests {
             Arc::new(hack_desktop_ui::icons::Assets),
             || Ok(None),
         );
-        cx.update(gpui_kit::init);
+        cx.update(hack_desktop_ui::tokens::init);
         let (window, app) = cx
             .update(|cx| {
                 gpui_kit::open_window(
@@ -249,6 +253,45 @@ mod tests {
             })
             .unwrap();
         (cx, window, app)
+    }
+
+    pub(crate) fn assert_rendered_status(
+        cx: &mut HeadlessAppContext,
+        window: AnyWindowHandle,
+        id: impl Into<gpui_kit::ElementId>,
+        label: &str,
+        summary: Option<&str>,
+    ) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(id).label(), Some(label));
+            if let Some(summary) = summary {
+                assert_eq!(window.find("setup-step-summary").label(), Some(summary));
+            }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_wizard_shows_hackd_starting_until_the_off_card_is_rechecked() {
+        let (mut cx, window, app) = open(0);
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert_eq!(
+                app.hackd_tone_from_snapshot(),
+                Some(hack_desktop_core::machine::Tone::Ok)
+            );
+            let card = Step::Daemon.card(&app.setup.report).unwrap();
+            assert_eq!(card.status, Status::NeedsAttention);
+            assert!(card.detail.contains("hackd off"));
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            ("setup-progress", Step::Daemon.index()),
+            "Hack service: Running",
+            Some("Starting hackd…"),
+        );
     }
 
     #[test]

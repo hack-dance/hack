@@ -3,10 +3,34 @@
 use gpui_kit::Context;
 use hack_desktop_core::machine_gate::Holder;
 use hack_desktop_core::setup::{CheckScope, Remedy, Report, SafeAction, Status};
+use hack_desktop_ui::status::Status as DotStatus;
 
 use crate::doctor_view::Pane;
 use crate::setup_flow::{ADVANCE_DELAY, Screen, Step, StepState};
 use crate::view::HackApp;
+
+pub(crate) fn evidence_status(status: Status) -> (DotStatus, &'static str) {
+    match status {
+        Status::Passed => (DotStatus::Running, "Passed"),
+        Status::NeedsAttention => (DotStatus::Degraded, "Needs attention"),
+        Status::Unknown => (DotStatus::Unknown, "Unknown"),
+        Status::VersionMismatch => (DotStatus::Degraded, "Version mismatch"),
+        Status::Blocked => (DotStatus::Unknown, "Blocked"),
+    }
+}
+
+pub(crate) fn routing_evidence(report: &hack_desktop_core::setup::Report) -> Option<Status> {
+    report
+        .cards
+        .iter()
+        .filter(|card| card.id == "routing" || card.id.starts_with("dns:"))
+        .map(|card| card.status)
+        .max_by_key(|status| match status {
+            Status::Passed => 0,
+            Status::Unknown | Status::Blocked => 1,
+            Status::NeedsAttention | Status::VersionMismatch => 2,
+        })
+}
 
 impl HackApp {
     #[cfg(hack_terminal)]
@@ -139,9 +163,8 @@ impl HackApp {
             return;
         }
         let scope = self.setup_flow.checking_scope.take().unwrap_or_default();
-        let report = report.with_prior(&self.setup.report, scope);
-        let needed = report.needed();
-        self.setup.finish(generation, report);
+        self.setup.finish_scoped(generation, report, scope);
+        let needed = self.setup.report.needed();
         if std::mem::take(&mut self.setup_on_launch) && needed {
             self.pane = Pane::Setup;
         }

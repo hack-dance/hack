@@ -44,6 +44,7 @@ import {
 import { resolveEnvMeta } from "../src/lib/project-meta.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /**
  * HACK-1370: `hack env set`/`unset` in a legacy `.hack/.env` project refuse a
@@ -62,6 +63,7 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const transpilerCache = sourceCliTranspilerCache();
 const ENTRYPOINT = resolve(REPO_ROOT, "index.ts");
 const NEW_VALUE = ["synthetic", "legacy", "scope", "7e41"].join("-");
 const KEPT_VALUE = ["synthetic", "kept", "c0d2"].join("-");
@@ -330,6 +332,7 @@ async function runCli(opts: {
     env: privateCliEnv({
       root: opts.repo.root,
       env: {
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
         HACK_GLOBAL_CONFIG_PATH: join(opts.repo.root, "hack-config.json"),
         HACK_HOME: join(opts.repo.root, "hack-home"),
         HACK_LOGGER: opts.logger ?? "console",
@@ -3915,6 +3918,7 @@ async function runStubbedDoctor(opts: {
       env: privateCliEnv({
         root: opts.root,
         env: {
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
           HACK_GLOBAL_CONFIG_PATH: join(opts.root, "hack-config.json"),
           HACK_HOME: join(opts.root, "hack-home"),
           HACK_LOGGER: "console",

@@ -1,9 +1,11 @@
 # Data backup (`hack data export`, `hack data import`)
 
 `hack data export` writes a verified, file-level backup of a project's Compose
-named volumes, and `hack data import` restores one into Compose volumes. They
-are the first steps of moving data between the Compose and native backends;
-both work on Compose only for now.
+named volumes as tar files and a manifest with sizes and digests.
+`hack data import` restores that backup into a stopped Compose project and
+verifies the restored volumes. Both commands require Compose. When using
+`hack-next` on Apple Silicon macOS, set `HACK_RUNTIME_BACKEND=compose` for
+the stop, export and import commands.
 
 ```sh
 hack down                      # the project must be stopped
@@ -289,15 +291,16 @@ raw bytes) is sorted bytewise. For each entry, seven fields are hashed, each
 followed by one NUL byte: path, type (`f` `d` `l` `c` `b` `p`), permission
 bits in octal, uid, gid, size (regular files, otherwise 0) and content (a
 regular file's sha256, a symlink's target, a device's rdev, otherwise
-empty). The digest is the sha256 of that stream. A restore runs the same
-script on the restored volume and compares.
+empty). The digest is the sha256 of that stream. Export compares the source digest
+with the digest computed from the tar headers and content. Import compares the
+restored tree digest and entry count with the manifest.
 
 ## Deadlines
 
 Every Docker call is bounded. Metadata calls (the Compose model, inspect,
 `ps`, `create`, `start`, `rm`) default to two minutes,
-`HACK_DATA_COMMAND_TIMEOUT_MS`. Each whole-volume step (a digest, the tar, the
-archive check, an extract) defaults to four hours, about 1 TiB at 75 MiB/s,
+`HACK_DATA_COMMAND_TIMEOUT_MS`. Each whole-volume step (a digest, tar creation,
+archive verification or extraction) defaults to four hours, about 1 TiB at 75 MiB/s,
 `HACK_DATA_STEP_TIMEOUT_MS`; raise it for larger or slower volumes. Both take
 milliseconds; a value outside the accepted range refuses before anything
 runs. A step past its bound is stopped and refuses with
@@ -360,7 +363,7 @@ unless it changes the tree between the two source digests.
 | Symlinks | Path, mode, uid, gid and target |
 | FIFOs | Path, mode, uid, gid |
 | Character and block devices | Path, mode, uid, gid and device number |
-| Hard links | Restored as tar stores them (a link to the first path); each path is verified as a regular file with the shared content, but link identity is not verified |
+| Hard links | Tar stores a link to the first path. Export and import verify each path's content and metadata. The digest does not cover link identity. |
 | Unix sockets | Not copied; counted as `excludedSockets` |
 
 Timestamps, extended attributes and ACLs are not promised: tar keeps
@@ -406,8 +409,8 @@ A restore compares these hashes instead of the values.
 hack data cleanup --nonce <nonce> [--path <dir>] [--project <name>] [--branch <name>] [--json]
 ```
 
-Every export (and import) run has one random nonce: the
-`io.hack.data-backup.nonce` label of every container it creates. Before its
+Each export or import generates a random nonce and sets it as the
+`io.hack.data-backup.nonce` label on every container it creates. Before its
 first container create the run writes a cleanup record,
 `$HACK_HOME/data-cleanup/<nonce>.json` (0600, in a 0700 directory, written
 to a new file, fsynced, renamed into place, the directory and its parent

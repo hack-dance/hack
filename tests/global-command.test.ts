@@ -23,7 +23,9 @@ import { dirname, join } from "node:path";
 import {
   DEFAULT_CADDY_IP,
   DEFAULT_COREDNS_IP,
+  DEFAULT_INGRESS_GATEWAY,
   DEFAULT_INGRESS_NETWORK,
+  DEFAULT_INGRESS_SUBNET,
   DEFAULT_LOGGING_NETWORK,
   GLOBAL_CADDY_COMPOSE_FILENAME,
   GLOBAL_CADDY_DIR_NAME,
@@ -1306,6 +1308,66 @@ function composeUpRuns(): string[][] {
     (cmd) => cmd.includes("compose") && cmd.includes("up")
   );
 }
+
+test(
+  "global install starts the proxy after another process creates the ingress network first (HACK-2798)",
+  async () => {
+    await writeInstallStubs({ logging: false });
+    let inspectCount = 0;
+    execMockResponder = (cmd) => {
+      if (
+        cmd[0] !== "docker" ||
+        cmd[1] !== "network" ||
+        cmd[3] !== DEFAULT_INGRESS_NETWORK
+      ) {
+        return null;
+      }
+      if (cmd[2] === "create") {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: "Pool overlaps with other one on this address space",
+        };
+      }
+      if (cmd[2] === "inspect" && cmd.length === 4) {
+        inspectCount++;
+        return inspectCount === 1
+          ? { exitCode: 1, stdout: "", stderr: "network not found" }
+          : {
+              exitCode: 0,
+              stdout: JSON.stringify([
+                { IPAM: { Config: [{ Subnet: DEFAULT_INGRESS_SUBNET }] } },
+              ]),
+              stderr: "",
+            };
+      }
+      return null;
+    };
+    expect((await runNonInteractiveInstall()).code).toBe(0);
+    const inspect = ["docker", "network", "inspect", DEFAULT_INGRESS_NETWORK];
+    expect(execCalls.filter((cmd) => cmd[1] === "network").slice(0, 3)).toEqual(
+      [
+        inspect,
+        [
+          "docker",
+          "network",
+          "create",
+          DEFAULT_INGRESS_NETWORK,
+          "--subnet",
+          DEFAULT_INGRESS_SUBNET,
+          "--gateway",
+          DEFAULT_INGRESS_GATEWAY,
+        ],
+        inspect,
+      ]
+    );
+    expect(await Bun.file(globalCaddyComposePath()).text()).toContain(
+      `ipv4_address: ${DEFAULT_CADDY_IP}`
+    );
+    expect(composeUpRuns()).toHaveLength(1);
+  },
+  { timeout: 20_000 }
+);
 
 test(
   "global install without the Compose plugin names it with a stable code, not ports 80/443 (HACK-2673)",

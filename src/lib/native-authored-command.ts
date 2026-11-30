@@ -536,6 +536,62 @@ function interruptedExit(signal: AbortSignal): number {
   return signal.reason === 143 || signal.reason === 129 ? signal.reason : 130;
 }
 
+/**
+ * The refusals of a stop whose foreground `hack up` was lost (HACK-2775,
+ * HACK-2780), each naming the command that then works where one exists.
+ */
+function lostFrontendRefusal(
+  error: unknown,
+  mode: "stop" | "recovery"
+): HackCliError | undefined {
+  if (error instanceof NativeAuthoredStopOwnerStillStoppingError) {
+    // HACK-2775: the foreground `hack up` is gone and its owner is still
+    // running its own retaining stop. The same command works once it exits.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        mode === "stop"
+          ? "Native project stop is not finished: its foreground hack up was lost, and its graph owner is still stopping the project with data retained. Nothing was changed. Wait for that owner to exit, then run hack down again."
+          : // HACK-2780: an owner that never stops by itself (one started by
+            // an earlier release) is stopped by plain `hack down`.
+            "Native project recovery is not finished: its foreground hack up was lost, and its graph owner still runs. Nothing was changed. Run hack down, which stops it with data retained.",
+    });
+  }
+  if (error instanceof NativeAuthoredTakeoverRequiredError) {
+    // HACK-2780: `down --recover` never takes over a live owner's stop.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project recovery refused: its foreground hack up was lost and its graph owner still runs the project. Nothing was changed. Run hack down (without --recover): it runs the project's down hooks and stops it with data retained.",
+    });
+  }
+  if (error instanceof NativeAuthoredHookChangedError) {
+    // HACK-2780: the edited hooks never stand in for the run's own.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down.before was not run, so nothing was stopped: the project's hooks or project file changed since it started, and the project is still running. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks.",
+    });
+  }
+  if (error instanceof NativeAuthoredHookUnknownError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project stop is blocked: an earlier hack down was interrupted while a down hook of this project ran, so that hook's outcome is unknown. Nothing was replayed or changed, and its evidence is kept. Hack does not run a hook twice or guess its outcome; inspect what the hook does before you remove anything.",
+    });
+  }
+  if (error instanceof NativeAuthoredDownBeforeFailedError) {
+    // HACK-2780: as in the foreground's own stop, a failed `down.before`
+    // vetoes the stop; the journaled phase never runs again.
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down.before failed, so nothing was stopped: the project is still running and its data is unchanged. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks; the failed down.before is not run again.",
+    });
+  }
+  return undefined;
+}
+
 function commandFailure(options: {
   readonly error: unknown;
   readonly mode: Mode;
@@ -555,50 +611,9 @@ function commandFailure(options: {
     if (options.signal.aborted) {
       return interruptedExit(options.signal);
     }
-    if (options.error instanceof NativeAuthoredStopOwnerStillStoppingError) {
-      // HACK-2775: the foreground `hack up` is gone and its owner is still
-      // running its own retaining stop. The same command works once it exits.
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message:
-          options.mode === "stop"
-            ? "Native project stop is not finished: its foreground hack up was lost, and its graph owner is still stopping the project with data retained. Nothing was changed. Wait for that owner to exit, then run hack down again."
-            : // HACK-2780: an owner that never stops by itself (one started by
-              // an earlier release) is stopped by plain `hack down`.
-              "Native project recovery is not finished: its foreground hack up was lost, and its graph owner still runs. Nothing was changed. Run hack down, which stops it with data retained.",
-      });
-    }
-    if (options.error instanceof NativeAuthoredTakeoverRequiredError) {
-      // HACK-2780: `down --recover` never takes over a live owner's stop.
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message:
-          "Native project recovery refused: its foreground hack up was lost and its graph owner still runs the project. Nothing was changed. Run hack down (without --recover): it runs the project's down hooks and stops it with data retained.",
-      });
-    }
-    if (options.error instanceof NativeAuthoredHookChangedError) {
-      // HACK-2780: the edited hooks never stand in for the run's own.
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message:
-          "Native project down.before was not run, so nothing was stopped: the project's hooks or project file changed since it started, and the project is still running. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks.",
-      });
-    }
-    if (options.error instanceof NativeAuthoredHookUnknownError) {
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message:
-          "Native project stop is blocked: an earlier hack down was interrupted while a down hook of this project ran, so that hook's outcome is unknown. Nothing was replayed or changed, and its evidence is kept. Hack does not run a hook twice or guess its outcome; inspect what the hook does before you remove anything.",
-      });
-    }
-    if (options.error instanceof NativeAuthoredDownBeforeFailedError) {
-      // HACK-2780: as in the foreground's own stop, a failed `down.before`
-      // vetoes the stop; the journaled phase never runs again.
-      throw new HackCliError({
-        code: "E_LIFECYCLE_FAILED",
-        message:
-          "Native project down.before failed, so nothing was stopped: the project is still running and its data is unchanged. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks; the failed down.before is not run again.",
-      });
+    const lost = lostFrontendRefusal(options.error, options.mode);
+    if (lost) {
+      throw lost;
     }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running

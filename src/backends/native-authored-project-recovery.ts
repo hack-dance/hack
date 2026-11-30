@@ -21,6 +21,7 @@ import {
   parseNativeAuthoredControl,
   parseNativeAuthoredSnapshot,
 } from "./native-authored-graph-protocol.ts";
+import type { NativeAuthoredSuccessorHooks } from "./native-authored-hook-journal.ts";
 import {
   type NativeAuthoredLiveStopRecovery,
   nativeAuthoredOwnerFrontendState,
@@ -977,17 +978,7 @@ async function waitForOwnerGone(owner: LostOwner): Promise<boolean> {
   }
 }
 
-/**
- * Plain `hack down` takes over the stop of a lost frontend (HACK-2780), under
- * the recovery and mutation locks, in the frontend's own order: `down.before`
- * (a failure vetoes the stop), the owner's own authenticated cleanup (only
- * the exact live owner answers it), the host processes, `down.after`. It
- * returns the intent that retires the frontend's records from native removal
- * on, or null when the run is not a lost frontend's. With `cleaned`, a
- * takeover that already got its cleanup answered (a crash before this intent
- * was saved) resumes from there without asking again.
- */
-async function selectTakeoverIntent(opts: {
+type TakeoverOptions = {
   readonly store: Store;
   readonly runtime: NativeRuntimeSelection;
   readonly remaining: () => number;
@@ -999,12 +990,13 @@ async function selectTakeoverIntent(opts: {
   readonly takeover?: NativeAuthoredStopTakeover;
   readonly owner: LostOwner;
   readonly resume: boolean;
-}): Promise<Intent> {
-  const { store, owner, takeover, signal } = opts;
-  const { run, ready } = owner;
-  if (!takeover) {
-    return refused();
-  }
+};
+
+/** The lost frontend's admission lock, proven held by the frontend that died. */
+async function takeoverAdmission(
+  store: Store,
+  owner: LostOwner
+): Promise<NativeComposeInterruptedLockSelection> {
   const admission = await lock(
     store,
     store.admission,
@@ -1019,21 +1011,28 @@ async function selectTakeoverIntent(opts: {
   ) {
     return refused();
   }
-  const start = await store.readStart();
-  const source = await store.readSource(run);
-  const hooks = owner.journal ? await store.successorHooks(run) : null;
-  const check = async () => {
-    await store.check();
-    await opts.lease.assertHeld();
-    await opts.mutationLease.assertHeld();
-  };
+  return admission;
+}
+
+/**
+ * The down hooks of a takeover, through the lost frontend's own journal. A
+ * phase whose hooks changed since the run started is journaled as not run
+ * (canceled before any spawn): the edited hooks never stand in for the ones
+ * the run started with, and the stop can still go on without them.
+ */
+function takeoverHooks(input: {
+  readonly opts: TakeoverOptions;
+  readonly takeover: NativeAuthoredStopTakeover;
+  readonly hooks: NativeAuthoredSuccessorHooks;
+  readonly check: () => Promise<void>;
+}) {
+  const { opts, takeover, hooks, check } = input;
+  const { store, owner, signal } = opts;
+  const { run, ready } = owner;
   let changed = false;
-  const runHook = async (phase: "down.before" | "down.after") => {
-    if (!(hooks && owner.journal)) {
-      return refused();
-    }
+  const runPhase = async (phase: "down.before" | "down.after") => {
     const selection = await store.readSourceSelection(run);
-    return await hooks.phase({
+    const result = await hooks.phase({
       phase,
       assertFresh: check,
       prepare: async (child) => {
@@ -1054,114 +1053,188 @@ async function selectTakeoverIntent(opts: {
           if (!(error instanceof NativeAuthoredHookChangedError)) {
             throw error;
           }
-          // Journaled as not run (canceled before any spawn): the edited
-          // hooks never stand in for the ones the run started with, and the
-          // stop can still go on without them.
           changed = true;
-          return () =>
-            Promise.resolve({
-              outcome: "complete" as const,
-              exitCode: 0,
-              timedOut: false,
-              canceled: true,
-            });
+          return () => Promise.resolve(CANCELED_HOOK);
         }
       },
     });
+    // Hooks have no duration ceiling; the recovery's budget starts after.
+    opts.restartBudget();
+    return { result, changed };
   };
-  /** An earlier interrupted hook's outcome is never inferred. */
-  const requireKnown = () => {
-    const phases = hooks?.state().phases;
-    if (
-      phases &&
-      (phases["down.before"] === "unknown" ||
-        phases["down.after"] === "unknown")
-    ) {
-      throw new NativeAuthoredHookUnknownError();
+  return {
+    phases: () => hooks.state().phases,
+    /** An earlier interrupted hook's outcome is never inferred. */
+    requireKnown: () => {
+      const phases = hooks.state().phases;
+      if (
+        phases["down.before"] === "unknown" ||
+        phases["down.after"] === "unknown"
+      ) {
+        throw new NativeAuthoredHookUnknownError();
+      }
+    },
+    run: runPhase,
+    graphRemoved: () => hooks.graphRemoved(),
+  };
+}
+const CANCELED_HOOK = {
+  outcome: "complete",
+  exitCode: 0,
+  timedOut: false,
+  canceled: true,
+} as const;
+
+/**
+ * `down.before`, when the frontend's journal still owes it: a failure, or a
+ * phase not run because its hooks changed, vetoes the stop. Says which stop
+ * this is: with hooks, without (none, or forced after an earlier veto).
+ */
+async function takeoverBefore(
+  takeover: NativeAuthoredStopTakeover,
+  hooks: ReturnType<typeof takeoverHooks> | null
+): Promise<void> {
+  if (!hooks) {
+    takeover.onTakeover?.("stop");
+    return;
+  }
+  hooks.requireKnown();
+  const phases = hooks.phases();
+  if (phases["up.after"] !== "ok") {
+    return refused();
+  }
+  if (phases["down.before"] !== "none") {
+    takeover.onTakeover?.(
+      phases["down.before"] === "failed" ? "forced" : "stop"
+    );
+    return;
+  }
+  takeover.onTakeover?.("hooks");
+  const { result, changed } = await hooks.run("down.before");
+  if (changed) {
+    throw new NativeAuthoredHookChangedError();
+  }
+  if (!hookSucceeded(result)) {
+    throw new NativeAuthoredDownBeforeFailedError();
+  }
+}
+
+/**
+ * The owner's own authenticated cleanup: only the exact live owner answers,
+ * with its removed receipt, then retires its publication and exits.
+ */
+async function requestOwnerCleanup(
+  opts: TakeoverOptions
+): Promise<NativeAuthoredReceipt> {
+  const { store, owner, signal } = opts;
+  let receipt: NativeAuthoredReceipt;
+  try {
+    receipt = parseNativeAuthoredControl(
+      await opts.request({
+        runtime: opts.runtime,
+        cwd: store.projectRoot,
+        args: [
+          "graph",
+          "native",
+          "control",
+          "--run-id",
+          owner.run,
+          "--action",
+          "cleanup",
+          "--json",
+        ],
+        timeoutMs: opts.remaining(),
+        signal,
+        boundNativeStatusDrain: true,
+      }),
+      owner.ready.record.receipt,
+      "cleanup"
+    ).receipt;
+  } catch (error) {
+    if (signal?.aborted) {
+      return refused();
     }
+    // An owner that answered with a refusal still runs: the stop is
+    // unconfirmed and the same command asks it again. One still stopping
+    // or gone: the rerun waits for it or recovers it as a dead owner.
+    if (
+      error instanceof NativeRuntimeRequestError &&
+      owner.original &&
+      (await nativeAuthoredOwnerFrontendState(owner.original)) === "lost"
+    ) {
+      throw error;
+    }
+    throw new NativeAuthoredStopOwnerStillStoppingError();
+  }
+  if (!(await waitForOwnerGone(owner))) {
+    throw new NativeAuthoredStopOwnerStillStoppingError();
+  }
+  return receipt;
+}
+
+/** After native removal: host processes, then `down.after` if it is owed. */
+async function takeoverAfter(
+  store: Store,
+  run: string,
+  takeover: NativeAuthoredStopTakeover,
+  hooks: ReturnType<typeof takeoverHooks> | null
+): Promise<void> {
+  if (!hooks) {
+    return;
+  }
+  hooks.requireKnown();
+  await store.retireHostProcesses(run);
+  await hooks.graphRemoved();
+  const phases = hooks.phases();
+  if (phases["down.before"] === "ok" && phases["down.after"] === "none") {
+    const { result, changed } = await hooks.run("down.after");
+    if (changed || !hookSucceeded(result)) {
+      takeover.onDownAfterFailed?.();
+    }
+  }
+}
+
+/**
+ * Plain `hack down` takes over the stop of a lost frontend (HACK-2780), under
+ * the recovery and mutation locks, in the frontend's own order: `down.before`
+ * (a failure vetoes the stop), the owner's own authenticated cleanup (only
+ * the exact live owner answers it), the host processes, `down.after`. It
+ * returns the intent that retires the frontend's records from native removal
+ * on. With `resume`, a takeover that got its cleanup answered before a crash
+ * (its mark is present) continues from the removed run without asking again.
+ */
+async function selectTakeoverIntent(opts: TakeoverOptions): Promise<Intent> {
+  const { store, owner, takeover } = opts;
+  const { run, ready } = owner;
+  if (!takeover) {
+    return refused();
+  }
+  const admission = await takeoverAdmission(store, owner);
+  const start = await store.readStart();
+  const source = await store.readSource(run);
+  const check = async () => {
+    await store.check();
+    await opts.lease.assertHeld();
+    await opts.mutationLease.assertHeld();
   };
+  const hooks = owner.journal
+    ? takeoverHooks({
+        opts,
+        takeover,
+        hooks: await store.successorHooks(run),
+        check,
+      })
+    : null;
   let receipt: NativeAuthoredReceipt;
   if (opts.resume) {
     receipt = await inspectRemoved(opts, ready.record.receipt, run, store);
   } else {
-    requireKnown();
-    const phases = hooks?.state().phases;
-    if (phases && phases["up.after"] !== "ok") {
-      return refused();
-    }
-    if (phases?.["down.before"] === "none") {
-      takeover.onTakeover?.("hooks");
-      // Hooks have no duration ceiling; the recovery's budget starts after.
-      const before = await runHook("down.before");
-      opts.restartBudget();
-      if (changed) {
-        throw new NativeAuthoredHookChangedError();
-      }
-      if (!hookSucceeded(before)) {
-        throw new NativeAuthoredDownBeforeFailedError();
-      }
-    } else {
-      takeover.onTakeover?.(
-        phases?.["down.before"] === "failed" ? "forced" : "stop"
-      );
-    }
+    await takeoverBefore(takeover, hooks);
     // The mark comes first: a run without it never resumes a takeover.
     await store.takeoverMark.write(run);
-    try {
-      receipt = parseNativeAuthoredControl(
-        await opts.request({
-          runtime: opts.runtime,
-          cwd: store.projectRoot,
-          args: [
-            "graph",
-            "native",
-            "control",
-            "--run-id",
-            run,
-            "--action",
-            "cleanup",
-            "--json",
-          ],
-          timeoutMs: opts.remaining(),
-          signal,
-          boundNativeStatusDrain: true,
-        }),
-        ready.record.receipt,
-        "cleanup"
-      ).receipt;
-    } catch (error) {
-      if (signal?.aborted) {
-        return refused();
-      }
-      // An owner that answered with a refusal still runs: the stop is
-      // unconfirmed and the same command asks it again. One still stopping
-      // or gone: the rerun waits for it or recovers it as a dead owner.
-      if (
-        owner.original &&
-        (await nativeAuthoredOwnerFrontendState(owner.original)) === "lost" &&
-        error instanceof NativeRuntimeRequestError
-      ) {
-        throw error;
-      }
-      throw new NativeAuthoredStopOwnerStillStoppingError();
-    }
-    if (!(await waitForOwnerGone(owner))) {
-      throw new NativeAuthoredStopOwnerStillStoppingError();
-    }
+    receipt = await requestOwnerCleanup(opts);
   }
-  if (hooks) {
-    requireKnown();
-    await store.retireHostProcesses(run);
-    await hooks.graphRemoved();
-    const phases = hooks.state().phases;
-    if (phases["down.before"] === "ok" && phases["down.after"] === "none") {
-      const after = await runHook("down.after");
-      opts.restartBudget();
-      if (changed || !hookSucceeded(after)) {
-        takeover.onDownAfterFailed?.();
-      }
-    }
-  }
+  await takeoverAfter(store, run, takeover, hooks);
   await check();
   return {
     ...selectedIntentKind({ ready, liveStop: owner.liveStop }),

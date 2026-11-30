@@ -20,8 +20,8 @@ original operation's successful return or runtime effect authority.
 
 The positive exploration exhausts 38 distinct states. Four guard-removal
 controls must fail `NoExistingAdoption`, `OriginalBirthAtCommit`, `NoPendingMatch`
-and `RetirementPreservesData` at their corresponding named action with the exact
-same-state witness. Registry/checker contracts reject incomplete exploration and
+and `RetirementPreservesData` with the exact final-state witness.
+Registry/checker contracts reject incomplete exploration and
 unrelated failures. This model does not prove fsync/crash durability, real guest or
 volume observations, atomic ownership against unsynchronized external writers,
 transport cancellation, SQL contents/retention or NC05 application acceptance.
@@ -313,14 +313,20 @@ failure of `down` restores the claimed record so an explicit retry may run it, a
 Compose. Either process may crash at any step; a crash keeps the durable record, so a
 started phase becomes unknown. A later `up` (`NewUp`) supersedes any record except a
 started one. The journal is one record replaced by compare-and-swap; the model treats
-each replacement as atomic.
+each replacement as atomic. The pool boot can also end under the ready run
+(`BootEnds`: `runtime down --force`, a crash, or a boot another project replaced): its
+services go with the boot and the frontend ends as a crash would, keeping its owed
+record. A later `down` then retires that record instead of running it (`DForfeit`,
+the `bootEnded` session; HACK-2715, seen on a real VM at efcec5d3), and still runs a
+`down.after` an earlier down left owed.
 
-The positive configuration explores **1,246 distinct states**. `Safe` requires that
+The positive configuration explores **1,288 distinct states**. `Safe` requires that
 `down.before` never starts while another start is running or unknown, or after a known
 success; that `down.after` starts once, only after the graph stopped and a known
-successful `down.before`; that a started-unknown phase blocks a new generation; and
-that an interrupt during `up.after` never runs, or leaves owed, the frontend's down
-hooks. No fairness or eventual cleanup is asserted.
+successful `down.before`; that a started-unknown phase blocks a new generation; that
+an interrupt during `up.after` never runs, or leaves owed, the frontend's down hooks;
+and that no `down.before` starts after the run's pool boot ended. No fairness or
+eventual cleanup is asserted.
 
 The main negative control removes the journal guard (claims ignore the record) and
 must fail `Safe` when `DStart` or `FInterrupt` starts a second concurrent
@@ -330,7 +336,11 @@ must fail at `FInterruptAtPublish` with the frontend's owed record left behind.
 `complete-reachable` and `recovery-reachable` assert `NeverComplete` and
 `NeverRecovered` and must fail at a safe `FAfterDone`/`DAfterDone`, and at `DAfterDone`
 after a frontend crash: the positive model does not pass by disabling the stop or the
-crash-recovery path.
+crash-recovery path. `owed-after-boot-end` turns the forfeit off (`ForfeitOnBootEnd =
+FALSE`) and must fail `Safe` at `DStart` with `unsafeBoot = TRUE`: the efcec5d3 run,
+where `hack down` ran the ready run's owed `down.before` after the boot ended.
+`after-owed-post-boot-reachable` asserts `NeverAfterPostBoot` and must fail at a safe
+`DAfterDone` after the boot ended: an owed `down.after` still runs.
 
 | Model action | Implementation boundary under `src/backends/` |
 | --- | --- |
@@ -341,6 +351,7 @@ crash-recovery path.
 | `DStart` / `DBeforeFinish` / `DCleanup` / `DAfter` / `DAfterDone` | `openNativeDownHookSession` in `native-project-down-hooks.ts`, used by `native-project-down.ts`; the stopped path reads the journal only after `waitNativeProjectFinalization`. |
 | `NewUp` | `admitNativeDownHookGeneration`, called before `up.before`. |
 | `FCrash` / `DCrash` / `OrphanStops` | Process death leaves the record; a detached graph owner may finish stopping or be stopped by recovery. |
+| `BootEnds` / `DForfeit` | The start's pool watch (`native-start-pool-watch.ts`) ends the frontend with its boot; `native-project-down.ts` knows the boot ended when it started the pool, recovered an exited provider, or recovered the run by the dead-owner recovery hint, and opens the session with `bootEnded`. |
 
 The model does not cover real fsync or power-loss durability, a journal lock left by a
 crash inside the lock (it refuses closed and needs inspection), multiple generations,
@@ -517,7 +528,12 @@ quiescent. Atomic renames and durable intent/completion writes are abstractions,
 not fsync proofs. The native implementation is in
 `packages/runtime-core/src/provider/shared_https_recovery.rs`; explicit v3
 frontend selection is in `src/backends/native-project-recovery.ts` and
-`src/backends/native-https-owner.ts`. This model covers the present-socket path
+`src/backends/native-https-owner.ts`. The v1 endpoint has no PID. The macOS
+invocation scan in `provider/identity.rs` excludes foreign users, zombies and
+different executables before reading arguments. Missing identity evidence and
+unreadable arguments of a possible owner both block recovery. The injected
+identity tests cover that boundary, which the eligibility flag abstracts.
+This model covers the present-socket path
 with two moves. The both-absent socket/parent variant has one owner move and
 requires separate concrete absence, process and port regression controls.
 The implementation also refuses completed replay while a newer shared owner is
@@ -671,8 +687,9 @@ notice (traffic drift or a watched listener exit) arms one attempt; attempts are
 single-flight; a refusal before the rebind journal re-arms after a bounded
 backoff; a completed rebind clears it; and a failure after the journal closes
 the schedule. The negative control removes the close guard (`EnforceClose =
-FALSE`) and must fail `NoReplayAfterUnconfirmed` at `Start` with a second attempt
-after an unconfirmed rebind.
+FALSE`) and must fail `NoReplayAfterUnconfirmed` when it starts another attempt
+after an unconfirmed rebind. Earlier attempts may have completed or refused
+before writing a journal.
 
 | Model operation | Source boundary |
 | --- | --- |
@@ -699,9 +716,197 @@ refused the recovery for ever.
 | `positive` | the oldest proven finished record makes room (`DropOldest`) and files that cannot be proven finished are not counted, over twelve pool stops with a bound of eight | passes: `AlwaysRecoverable`, `Bounded`, `Recovers` |
 | `negative` | today: the archive step refuses at the bound and counts every file with the prefix | `AlwaysRecoverable` fails: the stopped run can no longer be recovered |
 
+## Detached native start after a provider exit
+
+[`DetachedPoolWatch.tla`](detached-pool-watch/DetachedPoolWatch.tla) checks
+whether a detached frontend's expiry can cause cleanup of a running graph in
+a different VM boot. It starts with an exited provider whose record still
+looks running, models one recovering start, and permits two subsequent boots
+and a provider loss after either. The timer may expire before or after the
+graph starts. Frontend exit and Rust owner cleanup are distinct steps.
+
+![Detached pool watch state chart](../../../docs/diagrams/detached-pool-watch.png)
+[SVG](../../../docs/diagrams/detached-pool-watch.svg) ·
+[Source](../../../docs/diagrams/detached-pool-watch.mmd)
+
+| Control | Result |
+| --- | --- |
+| `positive` | `NoStaleCleanup` holds across 53 reachable states and three boot IDs. |
+| `negative` | A premature record read binds the watch to boot 1. Boot 2 serves, then the timer for boot 1 retires its frontend. Cleanup of boot 2 violates `NoStaleCleanup`. |
+| `unfenced-serve` | The watch binds to boot 2, then the pool reboots before graph admission. With the boot comparison removed, the graph serves in boot 3 and the timer for boot 2 stops it. |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `BootPool`, `Bind` | `startNativeProjectAttempt` recovers the retained run, then binds the detached pool watch to the successful `runtime up` reply. |
+| `Serve`, `Refuse` | The foreground graph receives `--expect-boot`. `HostRelayRuntime::new_scoped` compares the verified boot under the provider lease before creating the relay owner. The relay context also binds subsequent graph admission to that boot. |
+| `ObserveEnded`, `ExpireGrace` | `watchNativeStartPool` reads the pool record and observes a matching provider PID or a replaced boot. The callback exits only its own detached frontend. |
+| `OwnerCleanup` | `Events::watch_frontend` and `OwnerLoop::step` consume the actual parent exit. The owner cleans up its own enrolled graph. |
+| `Finish` | The start's finalizer cancels the watch. User-initiated stop follows the existing owned cleanup path. |
+
+The model assumes unique boot IDs, correct boot observations, and exclusive
+native graph ownership. It models indeterminate observations as stuttering and
+checks safety without fairness. Shared HTTPS archival, OS timing and VM effects
+are outside the model. The TypeScript lifecycle regression exercises both
+routed and unrouted recovery and a second provider exit. The macOS-only Rust
+regression exercises the stale boot refusal with an owned development VM.
+
+## Foreground native start after a lost VM
+
+[`ForegroundPoolWatch.tla`](foreground-pool-watch/ForegroundPoolWatch.tla)
+checks whether a foreground start whose provider VM is lost (SIGKILL, a crash
+or a pool stop) exits within a bound, and that it never ends as a lost VM once
+its graph is confirmed stopped (HACK-2096). Time is discrete ticks that pass
+only while the VM is lost under an unsettled start; the pool check and the
+exit are urgent, so a tick cannot pass a due one. The grace is chosen when the
+loss is seen: 0 once ready, `Grace` while starting or stopping. `Finishing` is
+the window after the graph stopped, while lifecycle cleanup, `down.after` and
+the finalization acknowledgement run: the pool then counts as idle, and another
+project's `hack up` (HACK-2535) or a `runtime down` may stop it legitimately.
+
+![Foreground pool watch state chart](../../../docs/diagrams/foreground-pool-watch.png)
+[SVG](../../../docs/diagrams/foreground-pool-watch.svg) ·
+[Source](../../../docs/diagrams/foreground-pool-watch.mmd)
+
+| Control | Result |
+| --- | --- |
+| `positive` | `BoundedExit`, `NoExitAfterGraphStopped` and `ExitReported` hold across 117 reachable states with `Check = 1`, `Grace = 2`. |
+| `negative` | The old code: only a detached owner watched its pool. The foreground start outlives its lost VM past `Check + Grace` and violates `BoundedExit`. |
+| `armed-finishing` | The first HACK-2096 change: the watch stays armed after the graph stopped. A pool stop under the finishing start exits it as a lost VM and violates `NoExitAfterGraphStopped`. |
+
+`ExitReported` is a sanity invariant that holds by construction (`ExitOnLoss`
+sets the report and the code together); the evidence is `BoundedExit` and
+`NoExitAfterGraphStopped` with their negative controls.
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `Admit` | `startNativeProjectAttempt` binds the watch to the successful `runtime up` reply's boot, for a foreground start as for a detached one. |
+| `Ready` | A `ready` or `started` progress event sets `serving`, so the grace becomes 0. |
+| `UserStop`, `SettleFailed` | A `stopping` progress event (the user's stop) clears `serving`; a startup failure never set it. The graph owner is still unwinding. |
+| `GraphStopped` | `startNativeProjectAttempt` sets `graphCleanupConfirmed` and calls `onGraphStopped`, which cancels the watch (`stopPoolWatch`) and makes a pending `onEnded` a no-op. |
+| `Finish` | Lifecycle cleanup, `down.after` and `acknowledgeFinalization` settle; the finalizer cancels any watch. |
+| `Observe` | `watchNativeStartPool` polls the pool record every second and sees the gone provider pid or the ended boot; the grace comes from `serving`. |
+| `ExitOnLoss` | The `onEnded` callback in `startNativeProject` prints `nativeForegroundPoolEndMessage` (lost VM, exit 1, and what to run next; see [the recovery model](#advice-after-a-lost-foreground-vm)), finishes the startup observation, runs `beforeLostExit` and exits 1. |
+
+The bound in code is about 1 s once ready and about 11 s while starting or
+stopping; the test bound of 15 s is asserted to exceed
+`NATIVE_START_POOL_CHECK_MS + NATIVE_START_POOL_GRACE_MS`. The model does not
+cover the Rust graph owner's parent-exit cleanup (see the detached model) or the
+later `hack down --recover`, which runs `runtime recover` first for an exited
+provider (HACK-2579).
+
+## Advice after a lost foreground VM
+
+[`ForegroundLossRecovery.tla`](foreground-loss-recovery/ForegroundLossRecovery.tla)
+checks that the commands a foreground `hack up` or `hack restart` names after
+its VM is lost are all accepted when the user runs them in order, and that it
+withholds a command only where none works (HACK-2096). The pool watch starts
+right after `runtime up`, so the VM dies (`Die`) while `Preparing` (no service
+requested yet: resolve, review, image builds and pulls, restore selection),
+once services are `Requested` and before the graph is ready and mapped, at
+`GraphReady` (ready and mapped; for a restart, its cleaned intent and operation
+lock are still held), or once serving. Two steps then race to end the start:
+the pool watch (`Watch`), or the start's own error path (`StartFails`: a
+request, image preparation or the foreground unwind fails first, as it did on
+a real VM within 0.13 to 1.6 s of the provider's death). `recorded` says
+whether a run record exists while preparing: a resumed retained run or a
+restart's old run has one, a fresh `up` has none. `leftover` is a recorded
+run whose containers a lost VM brought back, stopped, because the guest
+engine's removal by the previous `hack down` had not reached its disk
+(real-VM row 8); with `StorageBarrier` (HACK-2719: a cleanup flushes the guest
+disk before it records the removal) a lost VM brings nothing back. `ports` says
+whether the project publishes a port, so its ready run holds bridge routes.
+Command acceptance follows the code and depends on the stage, not on the
+message: `hack down --recover` accepts a run lost while preparing (the stopped
+retained run, or `not_started` for a fresh `up`); otherwise it starts the pool
+and the runtime retires the run across the boot with data kept, once ready
+always and lost in between only for a recorded run whose lost start the
+runtime retires (`CrossBootStart`, HACK-2714). That start's receipt (`left`) is
+`failed-retained` when the owner's own unwind ran, and stays `restoring` when the
+owner died without it (killed, crashed, or taken down with the CLI); the runtime
+admits both, since a restore's failure path changes only that phase. Both need the dead owner's relay
+proved: by the run's routes, or without a published port by the relay's clean
+exit (`RouteProof = "exit"`, HACK-2711), which needs a settled relay startup
+(`settled`, HACK-2731; a start lost before ready needs it whatever its ports).
+`Unsettled` lets a relay startup be left unsettled when the VM dies after
+services were requested, and `LiveRelayAdvice` makes the message once ready
+check it, as `graph foreground-owner`'s `cross_boot_relay` lets the CLI do.
+`Stopping` (HACK-2746) is a Ctrl-C while serving: the owner's own stop runs
+inside its enrolled relay cleanup and the receipt reads `cleanup-intent`. With
+`StopRecovery = "cross-boot"` the runtime finishes that stop across the boot
+when its persisted routes or a settled relay startup prove the dead relay owner
+(`cross_boot_stop`), and `hack down --recover` starts the stopped pool for it;
+with `StopAdvice` the message names the down only then. Out of scope: a stop
+whose owner finished it (`stopped-data-retained`) ends with exit 130 and no
+loss advice, and is not modelled.
+It refuses brought-back containers it
+does not remove. `hack up` refuses a pending restart and an unconfirmed
+cleanup; `hack restart` refuses while its lock is held and a stopped run with
+nothing pending.
+
+![Foreground loss recovery state chart](../../../docs/diagrams/foreground-loss-recovery.png)
+[SVG](../../../docs/diagrams/foreground-loss-recovery.svg) ·
+[Source](../../../docs/diagrams/foreground-loss-recovery.mmd)
+
+| Control | Result |
+| --- | --- |
+| `positive` | `NoRefusedAdvice`, `NoNeedlessWithholding`, `NoFalseLoss` and `NoMissedLoss` hold across 752 reachable states, with and without a published port, through a Ctrl-C stop lost at `cleanup-intent`, with a relay startup settled or not when the VM dies, whether a lost start's owner unwound or not, whichever of the watch and the start error ends the start, whether the record still says `running` or is stuck mid-stop when the VM dies, and when an ordinary failure on a live VM ends it. A recorded run lost after its services were requested is told `hack down --recover`, then `hack up`, when its relay startup settled; a run lost once ready is told the same unless it publishes no port and its relay startup had not settled (HACK-2731), where it is told no command. |
+| `negative` | PR #1253 at `cd0ebff10`: the message names `hack restart` while an intent is pending and `hack down --recover` otherwise, at every stage; the lost start leaves the restart lock held; `hack down --recover` keeps the intent and the brought-back containers; a start error keeps its own text. `NoRefusedAdvice` fails. |
+| `keep-intent` | Only `hack down --recover` keeps the cleaned intent: a lost restart is sent to `hack up`, which refuses the pending restart. |
+| `leak-lock` | Only the lock stays held after the watch's exit: `hack down --recover` cannot retire the intent under it, and `hack up` refuses. |
+| `intent-message` | Only the old intent rule, where it differs (once ready): a restart lost at `GraphReady` is told `hack down --recover`, then `hack restart`, which refuses once the down retired its intent. |
+| `withhold-preparing` | PR #1253 at `a6c4cba`: no command before the graph was ready. A start lost while preparing is told nothing, though `hack down --recover` and `hack up` (or `hack up` alone) work: `NoNeedlessWithholding` fails. |
+| `generic-error` | PR #1253 at `a8705a39` on a real VM: the start's error wins the race with its own text. Image preparation's "retry `hack up`" is refused by a pending restart or an unconfirmed cleanup. |
+| `keep-leftover` | Real-VM row 8 before HACK-2719: no storage barrier, and `hack down --recover` does not remove the brought-back containers, so it cannot confirm the cleanup, and the named sequence stops there. |
+| `pinned-relay` | HACK-2711 (the runtime before this fix): a run with no published port proves its dead owner's relay only by a published endpoint, which the owner's unwind removed. `hack down --recover` refuses (`relay_owner_refused`) once the run was requested: `NoRefusedAdvice` fails. |
+| `live-relay` | #1273's message (HACK-2731): it checks relay settlement only for a start lost before ready. A run lost once ready with no published port and an unsettled relay startup is told `hack down --recover`, which the runtime refuses (`relay_owner_refused`: its no-route proof needs a settled relay): `NoRefusedAdvice` fails. |
+| `no-cross-boot-stop` | HACK-2746 (real VM, 3 of 3): before the cross-boot recovery finished a stop interrupted at `cleanup-intent` (Ctrl-C, then the VM lost), the message once ready named `hack down --recover`, which kept `runtime_not_running`, and `hack up` refused. `NoRefusedAdvice` fails at `Stopping`. |
+| `old-stop-advice` | HACK-2757 (review of #1290): the runtime that finishes the interrupted stop, with the message that names `hack down --recover` for every stop lost at `cleanup-intent`. A stop with no persisted route and an unsettled relay startup is told the down, which the recovery refuses: `NoRefusedAdvice` fails at `Stopping`. |
+| `no-cross-boot` | HACK-2714 (the runtime before this fix): no cross-boot retirement of a start lost before ready, so a recorded run lost at `Requested` and told down, then up, is refused (`runtime_not_running`): `NoRefusedAdvice` fails. |
+| `failed-only` | `01ab67fa` (review of #1273): the runtime admits only a `failed-retained` lost start. An owner that died mid-restore without its unwind leaves `restoring`, and the `hack down --recover` the message names is refused: `NoRefusedAdvice` fails. |
+| `withhold-requested` | PR #1253's message on the fixed runtime: a recorded run lost at `Requested` is told no command, though `hack down --recover` and `hack up` now work: `NoNeedlessWithholding` fails. |
+| `code-without-veto` | `38347515`: a lost-provider code alone counts as a lost VM. An ordinary failure on a healthy VM (the runtime also reports `process_identity_unavailable` there) gets lost-VM advice: `NoFalseLoss` fails. |
+| `transitional-veto` | `c624229e`: only a `running` record's pid is read, and any record naming the boot vetoes the code. A provider that died with the record stuck in `quiescing` or `stopping` (a `runtime down` from another terminal, another project's idle stop) gets the start error's own text: `NoMissedLoss` fails. |
+| `restart-recovers` | Reachability witness: `NoRestartRecovery` fails, so a lost restart is recovered by following its message. |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `Init` (`recorded`) | `graph.onSelected(restore !== undefined)` in `startNativeProjectAttempt`, before `runtime up`. |
+| `Request` | `graph.onRequested` where `servicesRequested` is set, just before the serve request. |
+| `GraphReady` | `graph.onReady` in the serve `onReady` handler, after `ensureMapping` saved the run mapping (the runtime's `graph_foreground_ready` frame, or the started line of a started return). |
+| `Serve` | The restart's `onReady` (`removeNativeRestartIntent`, lock release) runs inside the start's readiness work, before `ready` progress sets `serving`. |
+| `Stop` | Ctrl-C to the foreground owner: its enrolled cleanup (`host_relay` `cleanup`) writes the pending relay cleanup marker and `relay-cleanup-bridges.json`, releases the run's slots, then the receipt's `cleanup-intent`. `graph foreground-owner` reports `cross_boot_stop` from those files (`dead_owner_cleanup::interrupted_stop`); `nativeCrossBootRecoverable` and `nativeReadyLossRetirable` read it. |
+| `Die` | The provider VM dies; `leftover` only for a recorded run lost while preparing, and never once `cleanup_owned_fenced` runs `storage_barrier` before the receipt records the removal; `stale` when the record is stuck in a transitional phase that still names the boot. |
+| `OrdinaryFail` | A start error on a healthy VM: the watched boot is still recorded with a live provider, so `classifyNativeLostProvider` returns nothing and the error keeps its own message, whatever code it carries. |
+| `Watch` | `onEnded` in `startNativeProject`: `nativeForegroundPoolEndMessage(end, loss)`, then `beforeLostExit` (the restart passes `releaseLock`), then exit 1. |
+| `StartFails` | The `catch` in `startNativeProject`: `lostVmFailure` asks `classifyNativeLostProvider` (the same pool reading as the watch, `nativePoolBootEnd`: a gone provider pid in any phase, or an ended boot; only a `running` record with a live pid vetoes a lost-provider code) and throws `NativeForegroundVmLostError` with the same stage message and a `(cause: …)` line; the restart's `finally` releases its lock. |
+| `Step` (`down`) | `nativeProjectDown` with `recover`: on a stopped pool, `deadOwnerOfLiveRun` starts it for a ready run or a lost start (`CROSS_BOOT_START_PHASES`); the runtime's `recover-cleanup` admits a lost start (`unconfirmed_start`) and, with no route, the clean exit of the dead owner's relay (`select_predecessor`, `exited_predecessor`, `routeless_successor`). Brought-back containers (`lostContainerRemovals`) are removed by `graph cleanup` (`repair_lost_removals` under the retired owner's lock) before the stopped run is confirmed; after a stopped result, `retireCleanedNativeRestart` re-reads the intent and re-inspects the run (`stopped-data-retained`) under `withNativeRestartLock`, removes a `cleaned` intent of the same run, and prints `NATIVE_RECOVERED_RESTART_NOTE` (or one line for whatever it kept). |
+| `Step` (`up`, `restart`) | `refusePendingFreshStart` and the unsafe-mapping refusal in native start; `withNativeRestartLock` and `activeReceipt` (`needs an active graph`) in restart. |
+
+Bounds: one start, one loss, at most two user commands. Not modeled: the Rust
+runtime's own recovery proofs (the model takes `RouteProof` and
+`CrossBootStart` as given; the Rust unit tests check them), including that no
+proof can be forged (the exit proof's binding to the dead process and boot, the
+repair's exact ids), why a guest engine's
+removal can be lost (the model only allows it), a fresh `up` lost at
+`Requested` (no record, so no command is named), `up.after` commands that outlive the exit, a `hack restart` lost in its
+preflight (before it saves its intent; the old run is still the live run, so
+the code gives it the ready-stage message), and real VM timing. The
+real-VM check is the gate for the runtime half.
+
+Known runtime gap (real VM at `c624229e`, row 8): `RepairLeftover = TRUE`
+holds only where the runtime can remove brought-back containers without the
+run's foreground owner. A relay-enrolled receipt's cleanup goes through that
+owner, and with it gone the runtime refuses (`graph_owner_recovery`); there is
+no owner-less removal that keeps data yet. For such a run the model's
+`keep-leftover` control is what happens: the named `hack down --recover`
+refuses. The code says so (`NATIVE_LOST_REMOVAL_UNREPAIRABLE`) instead of
+passing the raw refusal on; closing the gap needs runtime work (an owner-less
+container removal under the dead-owner guard, or a removal made durable before
+the receipt records it).
+
 ## Native pool stop under a live run
 
-`native-pool-stop/PoolStop.tla` checks HACK-2456: a VM pool that stops (`runtime down`)
+`native-pool-stop/PoolStop.tla` checks HACK-2456: a VM pool that stops (`runtime down --force`)
 or dies (VM or provider crash, host reboot) while a project's graph is ready. It
 models:
 
@@ -711,10 +916,111 @@ models:
 
 The user commands are the ones the CLI names: `hack up`, `hack down` /
 `hack down --recover` and `hack native recover`. Faults are bounded to three:
-`runtime down`, a crash, an owner crash, and a boot by something else (another
-project's `hack up`, or `runtime up` by hand). A live owner notices when its guest
-is gone (the pool stopped, or a later boot replaced it) and exits without retiring its
-publication.
+`runtime down` (plain or `--force`), a crash, an owner crash, and a boot by something
+else (another project's `hack up`, or `runtime up` by hand). A live owner notices when
+its guest is gone (the pool stopped, or a later boot replaced it) and exits without
+retiring its publication.
+
+Since HACK-2477 a plain `runtime down` refuses while the run is live (a ready receipt,
+whatever its owner or boot) and changes nothing (`RuntimeDownRefused`). Only
+`runtime down --force` (`RuntimeDownForce`) stops the pool under a live run, exactly as
+every `runtime down` did before. The refusal is checked under the provider lease, which
+graph starts take before they write a live receipt, so the check and the stop are one
+step. `NoDownOverLiveRun` says a plain down never stopped the pool under a live run.
+
+What this part of the model does and does not prove:
+
+- `NoDownOverLiveRun` restates the `RuntimeDown` guard (`DownRefuses => ~LiveRun`).
+  The `down-no-refusal` control shows that the guard is what keeps it, nothing more.
+- Its freedom from races rests on the lease assumption above, which is stated here,
+  not modeled: check and stop are one atomic step. In the code, a graph start holds
+  the provider lease (`OwnedGuest`'s mutation lease) through receipt creation, and
+  `down_observed` holds the provider lock from the check through the stop. The idle
+  restart is modeled as two steps (`RestartCheck`, then `RestartStop`) because its second
+  check exists to guard that gap.
+- Every `runtime down` action is guarded by `pool = "running"`. A `crashed` pool
+  (provider dead, record still `running`) and a stop stalled in `quiescing` have no
+  down action here. The code matches that guard: it refuses only when the owner
+  record says `running` and the recorded provider is alive, observed under the lease
+  (`lifecycle.rs::refuses_live_runs`). A dead provider still gets
+  `process_identity_unavailable` and a stalled quiesce resumes. The unit test
+  `only_a_plain_down_of_a_really_running_pool_checks_the_live_runs` and the macOS
+  fixture test `runtime_down_does_not_refuse_a_dead_provider_or_a_stalled_stop` pin
+  this, not the model.
+
+A second project in the same pool, native-authored (`TwoProjects`, HACK-2715, seen
+on a real VM), has its own run (`nrun`: none, ready or removed), boot and owner. A
+forced stop stops both. Before HACK-2715 neither came back: the Compose project's
+recovery worked, but its next start was refused because graph admission refused the
+native run's receipt of the boot that ended (`native_graph_receipt`), and the native
+project's recovery accepted only its own boot and needed a running pool. The fix has
+three parts, each a switch: admission counts an ended boot's native run by the
+stopped containers it still has (`AdmitEndedBoot`), the native recovery accepts a run
+of an ended boot of the pool (`NativeCrossBoot`), and the native `hack down
+--recover` starts a stopped pool first (`NativeStartsPool`).
+
+`CanComeUp` says this project can come up again by its own commands alone, whatever
+the other project left in the pool: it is up, a step of its way up is enabled, or an
+owner is still noticing its guest is gone. `NoDeadEnd` alone did not catch the real-VM
+failure, because a retained run whose start is refused for good still counts as
+settled down. `NativeCanComeUp` and `NativeRecovers` (`[]<>NativeSettled`) say the same
+for the native project.
+
+The review of HACK-2715 adds three things to the native run, each seen in the code or
+on a real VM. A start writes its receipt `preparing` first, and a forced stop can
+catch it there: its owner's start fails and exits (`NativeStartFails`). A
+native-authored owner is a host process that keeps running after the pool stops
+once its run is ready, so it never "notices" the stop on its own; `hack down` asks it
+to stop. And a run may keep boot-bound state (`nbound`: persistent data, a live
+source, a custom network or a managed environment), which no cleanup from an ended
+boot admits: it is refused by name with its data kept (`NativeStranded`, an accepted
+outcome of `NativeCanComeUp` and `NativeSettled`), and it must block no other project.
+The fixes are switches: admission and recovery accept a start caught mid-way by the
+end of its boot (`NativeMidStart`); the live owner's stop clears a run of an ended
+boot (`OwnerStopsEndedBoot`); and `hack down` starts a stopped pool only when the
+run's receipt shows its cleanup can proceed (`NativeChecksFirst`, invariant
+`NoWastedPoolStart`). A native run of an ended boot is not live (`NativeLive`), so it
+keeps no plain `runtime down` refused and no idle check failing. `NativeRuntimeUp`
+fires only where the code names `runtime up`: a start refused on a stopped pool.
+
+The second review round adds two switches, from the review and from a real-VM run at
+`c1dfac73` where a native owner outlived `runtime down --force`.
+
+- `OwnerStopFirst`. `NativeStranded` now needs an owner that is not live: a boot-bound
+  run of an ended boot whose owner still runs with its publication is not an accepted
+  outcome. `NativeStopEnded` is `hack down` with a live owner whose stop cannot clear
+  the run: on a stopped pool for every run, elsewhere for a boot-bound one. The stop
+  needs no pool; the owner's cleanup refuses without an effect and the owner exits
+  keeping its publication as evidence. The same command then runs the dead-owner
+  recovery (starting the pool only for a recoverable run) or names the refusal.
+  `OwnerStopFirst = FALSE` is the order before: `hack down` refused a bound run before
+  any stop on a pool it proved stopped, and for any other run started the pool and
+  then sent the stop. On the VM that stop did not confirm and the run was left, so
+  `up -d` was refused. Its cause there is not known, so the model lets that stop fail
+  (`NativeStopAfterStartFails`, invariant `DownConfirms`).
+- `OwnerWatchesPool`. A ready run's owner notices from the pool record that its boot
+  ended and exits without a cleanup effect (`NativeOwnerNotices`; a crashed pool still
+  records running, so it notices once `hack native recover` records it stopped), and
+  `runtime down --force` waits for the owners of the runs it interrupted. The model
+  takes that bounded wait as succeeding; an owner still running when it ends is named
+  in the report and stopped by `hack down`, as after a crash. Invariant
+  `NoOwnerLeftByForce` restates the forced stop's effect, as `NoDownOverLiveRun`
+  restates the plain one's guard.
+- `CrashSeen` (the Codex P2 on #1257). A provider that died under the pool leaves its
+  record `running`. The native `hack down` now runs the existing `runtime recover`
+  first (`NativeDownRecoversCrash`, HACK-2579), and an owner counts a recorded
+  provider proven gone as the end of its boot. Invariant `NativeDownActs`: from every
+  state the native project is not settled in, its own `hack down` acts (or its start
+  or owner settles on its own), without `hack native recover` first.
+- `ExitsAsCrash` (the real-VM regression at 3c88966f). A ready run's owner whose pool
+  boot ended (it noticed, its stop found no engine, or `--force` waited for it) now
+  ends as a crash would: its admission lock, live-stop record and settlement proof
+  stay for the dead-owner recovery. At 3c88966f it returned normally and released the
+  lock (`nowner = "gone"`), which no recovery selects, so `hack down`, `up -d` and
+  `exec` refused for good. `HookExitsAsCrash` (review round 4) is the same for a
+  project with lifecycle hooks (`nhooks`), whose owner ends through the hook path; it
+  runs no down hook on the ended pool, and the recovery after Removed retires its host
+  processes and hook journal as after any crash.
 
 `NoDeadEnd` says that from every reachable state some named command can act, or
 the owner is still noticing its guest is gone. `Recovers` (`[]<>Settled` under weak
@@ -724,7 +1030,20 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 
 | Control | Switches | Result |
 | --- | --- | --- |
-| `positive` | stopped-pool recovery and recovery from any earlier boot; something else may boot the pool; a fault may strike between a recovery's boot and its graph recovery | 210 states; `NoDeadEnd`, `BootBoundUnreached` and `Recovers` hold |
+| `positive` | stopped-pool recovery and recovery from any earlier boot; something else may boot the pool; a fault may strike between a recovery's boot and its graph recovery | 210 states; `NoDeadEnd`, `CanComeUp`, `BootBoundUnreached`, `NoDownOverLiveRun` and `Recovers` hold |
+| `two-projects` | `positive` plus the native-authored project, with every HACK-2715 part and its review fixes; the native run may start, be caught mid-start, and keep boot-bound state | 12290 states; `NoDeadEnd`, `CanComeUp`, `NativeCanComeUp`, `NoWastedPoolStart`, `DownConfirms`, `NoOwnerLeftByForce`, `NativeDownActs`, `BootBoundUnreached`, `NoDownOverLiveRun`, `Recovers` and `NativeRecovers` hold |
+| `admission-ended-boot` | `two-projects`, but admission refuses the native run of an ended boot (`AdmitEndedBoot = FALSE`, `next` before HACK-2715) | `CanComeUp` fails: the native run (ready or mid-start) of an earlier boot, and the Compose start is refused |
+| `native-same-boot` | `two-projects`, but the native recovery accepts only its own boot (`NativeCrossBoot = FALSE`) | `NativeCanComeUp` fails: pool running in a later boot, the native run left, `nowner = "dead"` |
+| `native-stopped-pool` | `two-projects`, but the native `hack down` does not start a stopped pool (`NativeStartsPool = FALSE`) | `NativeCanComeUp` fails: pool stopped, the native run left |
+| `native-mid-start` | `two-projects`, but admission and recovery refuse a start caught mid-way by the end of its boot (`NativeMidStart = FALSE`, the code before the review fix) | `CanComeUp` fails: `nrun = "preparing"` of an ended boot, dead owner, and every start is refused for good |
+| `native-live-owner` | `two-projects`, but the live owner's stop is same-boot only (`OwnerStopsEndedBoot = FALSE` and `OwnerWatchesPool = FALSE`; seen on a real VM at the first HACK-2715 head) | `NativeCanComeUp` fails: pool running in a later boot, `nrun = "ready"`, `nowner = "live"`, and neither the stop nor the dead-owner recovery acts |
+| `native-start-unchecked` | `two-projects`, but `hack down` starts a stopped pool without checking the receipt (`NativeChecksFirst = FALSE`) | `NoWastedPoolStart` fails: a boot-bound run, the pool started and then refused |
+| `native-bound-owner` | `two-projects`, but `hack down` refuses a boot-bound run of an ended boot before its owner's stop on a stopped pool, and owners do not watch the pool (`OwnerStopFirst = FALSE`, `OwnerWatchesPool = FALSE`, the code at the first review-fix head) | `NativeCanComeUp` fails: pool stopped, `nrun = "ready"`, `nbound = TRUE`, `nowner = "live"`: the owner and its publication stay up |
+| `native-stop-after-start` | the same switches; invariant `DownConfirms` | fails: `hack down` started the pool for the live owner's stop, the stop did not confirm, and the run is left (`nunconfirmed = TRUE`, `nowner = "dead"`, `nrun = "ready"`) |
+| `force-leaves-owner` | `two-projects`, but owners do not watch the pool (`OwnerWatchesPool = FALSE`) | `NoOwnerLeftByForce` fails: pool stopped by `--force`, `nowner = "live"` |
+| `hook-owner-exits-released` | `two-projects`, but a project with lifecycle hooks (`nhooks`) still returns through its hook path and releases its admission lock (`HookExitsAsCrash = FALSE`, c0e29741) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, `nhooks = TRUE` |
+| `owner-exits-released` | `two-projects`, but an owner whose pool boot ended returns normally and releases its admission lock (`ExitsAsCrash = FALSE`, 3c88966f) | `NativeCanComeUp` fails: `nowner = "gone"`, `nrun = "ready"`, and nothing recovers the run |
+| `native-down-on-crash` | `two-projects`, but `hack down` does not recover a pool whose provider died, and owners do not see a dead provider (`CrashSeen = FALSE`) | `NativeDownActs` fails: `pool = "crashed"` with the native run left, and only `hack native recover` acts |
 | `negative` | `next` before HACK-2456 | `NoDeadEnd` fails in an `OwnerCrash` or `OwnerNotices` state: stopped pool, ready run, dead owner, publication left |
 | `by-hand` | `next`, counting an unnamed `runtime up` | fails in a `RuntimeUp` state with `boot = 3`, `runBoot = 1` |
 | `strict` | stopped-pool recovery with the old predecessor-only rule, while something else boots the pool | fails in `RecoverStopped` (or `RuntimeUp`) with `boot = 3`, `runBoot = 1` |
@@ -732,10 +1051,11 @@ publication left. `BootBoundUnreached` shows the boot bound (8) never limits a c
 | `https` | recovery from any earlier boot with every fault, for a project with HTTPS routes (`Https`) | 608 states; all hold, including `NoArchiveOverListener` |
 | `https-no-retire` | `https` controls: the shared HTTPS owner keeps running after its boot ended | fails in `RecoverRunning` (or `RecoverStopped`): pool running, `https = "live"` bound to the old boot, `fin = TRUE` |
 | `https-archive` | the previous-boot archive cannot prove the owner quiescent | fails with `https = "records"`, `fin = TRUE`, pool running |
-| `https-stopped` | `hack down --recover` does not start a stopped pool for a pending finalization | fails with the pool stopped, `run = "retained"`, `fin = TRUE` |
+| `https-stopped` | `hack down --recover` does not start a stopped pool for a pending finalization | `NoDeadEnd` fails with a stopped pool, a retained run, pending finalization, retired HTTPS records, a free port and no publication. The final step is `TimeWaitEnds`, `ListenerExits`, `RuntimeDown`, `RuntimeDownForce` or `PoolRecover`. |
 | `https-finish-bound` | `https`, but a completed recovery's archive may run only in the boot the recovery ran in (`FinishAnyBoot = FALSE`) | fails once that boot ends with the archive still owed: `https = "records"`, `fin = TRUE`, pool running |
 | `reuse-no-check` | `https`, with the archive's port claim binding with address reuse but of the wildcard alone, without the exact claim of every local address (`ListenerCheck = FALSE`) | `NoArchiveOverListener` fails: the archive runs while another process listens on the port |
 | `idle-restart` | `positive`, plus another project's `up` that stops the running pool to add its share when the pool is idle (`IdleRestart`, HACK-2535) | passes: `NoDeadEnd`, `Recovers` and `NoRestartOverLiveRun` (a run that became live before the stop is never stopped by it) |
+| `down-no-refusal` | `positive`, but a plain `runtime down` stops the pool under a live run (`DownRefuses = FALSE`, `next` before HACK-2477) | `NoDownOverLiveRun` fails in a `RuntimeDown` state: pool stopped, run ready, `downOverLive = TRUE` |
 | `idle-restart-one-check` | `idle-restart` without the second idle check right before the guest stops (`SecondCheck = FALSE`) | `NoRestartOverLiveRun` fails: a start that took no lease and turned live between the first check and the stop is stopped. In the code every start takes the lease the stop holds, so this shows what the second check guards on its own, not a race the code has |
 
 `Recovers` also fails on `next` (TLC exit 13: the behavior stutters in the dead end).
@@ -756,9 +1076,18 @@ and absent-publication cleanup after a host reboot.
 
 | Model action | Implementation boundary |
 | --- | --- |
-| `RuntimeDown` | `provider/lifecycle.rs::down`, which reports `interrupted_runs` (`lifecycle/pool_users.rs::live_graph_runs`) |
+| `RuntimeDown`, `RuntimeDownRefused` | `runtime down`: `provider/lifecycle.rs::down` with `LiveRuns::Refuse`, which calls `lifecycle/pool_users.rs::refuse_live_runs` (over `live_graph_runs`) under the provider lease, before the stop sample, any release or the guest stop, unless the pool is already stopped |
+| `RuntimeDownForce` | `runtime down --force`: `provider/lifecycle.rs::down` with `LiveRuns::Interrupt`, which reports `interrupted_runs` (`lifecycle/pool_users.rs::live_graph_runs`) |
 | `RecoverStopped` | `inspectOrStartStoppedPool` / `StoppedPoolStarted` in `native-project-down.ts`; `selectNativeStartupRecoveringStoppedPool` in `native-project-start.ts` |
 | `RecoverRunning` | `resumeSelectedOwner` → `recover-cleanup` → `retire-recovered-publisher`; `CanRecover` without `Strict` is `graph/dead_owner_cleanup.rs` `recovery_selection` / `execute` with `graph/boot_match.rs` over `provider/boot_history.rs` |
+| `Admits` (in `Start`) | `graph/admission.rs` `check_using` → `graph/native/runtime.rs` `reservations_using_except`; with `AdmitEndedBoot`, `ended_boot_reservations` counts each present stopped container of an ended boot's run (`journal::load_any_boot`) |
+| `NativeRecover` | `native-authored-project-recovery.ts` `recover-live-owner` → `graph/native/foreground/recovery/cleanup.rs` `recover` → `runtime.rs` `cleanup_recovery`; with `NativeCrossBoot`, `journal::load_for_recovery` accepts an ended boot's graph2 run (`ended_boot_recoverable`), and `archive.rs` `load_inspection` inspects its removed receipt |
+| `NativeRecoverStopped` | `native-authored-command.ts` `runRecovery` → `native-authored-stopped-pool.ts` `startStoppedPoolForAuthoredRecovery` |
+| `NativeStopEnded` | `native-authored-command.ts` `runStop`: `nativeAuthoredStoppedPoolRun` checks the pool read-only, `stopNativeAuthoredProject` asks the live owner to stop with the pool left as it is, `native-authored-live-stop.ts` waits for the owner to exit (`NativeAuthoredStopOwnerExitedError`), then `runRecovery` starts the pool for a recoverable run (`startNativeRuntimeForAuthoredRecovery`) and recovers it, or the bound run is named; on a running pool a failed stop is named by `nativeAuthoredEndedBootRefusal` |
+| `NativeDownRecoversCrash` | `native-authored-stopped-pool.ts` `nativeAuthoredStoppedPoolRun`: on `process-exited` it runs `recoverExitedNativeRuntime` (`runtime recover`) before the boot check, for plain `hack down` and `--recover` |
+| `NativeOwnerNotices` | `graph/native/foreground.rs` `serve`: the ready owner reads the pool record about once a second (`journal::boot_of`, which also counts a recorded provider proven gone) and exits with `native_graph_pool_ended` after two readings of an ended boot; a start fails at its next check (`journal::running_boot`) |
+| `RuntimeDownForce` (owners) | `provider/lifecycle.rs` `down`: after the stop and outside the lease, `settle_interrupted_owners` waits up to 10 s for each interrupted native owner (`foreground::owner_running`, the owner lock probe) and reports `interrupted_owners`; `main.rs` `interrupted_owners_note` names each run |
+| `NativeStart`, `NativeStop`, `NativeRuntimeUp` | `serveNativeAuthoredProject` (refuses a stopped pool, `refuseStoppedNativeRuntime`), `stopNativeAuthoredProject`, `runtime up` |
 | `Start` / `Stop` | ordinary `hack up` (fresh or retained) and `hack down` |
 | `PoolRecover` | `hack native recover` (`lifecycle::recover`) |
 | `OwnerRetire` | `native-https-owner-server.ts` pool-boot check (`native-https-pool-boot.ts`), which retires through `failOwner` and keeps the configuration and lease |
@@ -805,7 +1134,7 @@ stopped pool as it was recorded.
 | Control | Switches | Result |
 | --- | --- | --- |
 | `positive` | the gone-home release: the path no longer holds the home and the process scan finds no process naming it | 21 states; both invariants hold |
-| `negative` | today: only the clean-stop release from the home's own records | `NoStrandedMapping` fails right after `Delete` (or `Move`) |
+| `negative` | today: only the clean-stop release from the home's own records | `NoStrandedMapping` fails with a held mapping, a deleted, moved or replaced home, and no remaining processes |
 | `path-only` | the gone-home release without the process scan | `NeverReleaseLive` fails: released while a process of the home lives |
 
 | Model action | Implementation boundary |
@@ -833,7 +1162,7 @@ with `amd64 = TRUE`, `intent = TRUE`, `config = FALSE`, `registered = FALSE` and
 `engine = TRUE`. Allowing a running pool to gain intent must fail
 `EngineMatchesIntent` in one `RequestRunning` state with `phase = "running"`,
 `intent = TRUE`, `config = FALSE` and `engine = TRUE`. Both controls require TLC
-exit 12, the named action and same-state witness.
+exit 12, the named invariant and final-state witness.
 
 | Model action | Implementation boundary |
 | --- | --- |
@@ -906,35 +1235,66 @@ engine scheduling delays.
 ## Stopped retained-pool startup
 
 `native-startup-owner/Owner.tla` checks project ownership after a foreground
-Compose startup fails (HACK-1917). The positive control explores 136 states.
-Readiness publishes the run mapping. A failure before readiness lets the graph
-owner's retaining cleanup either complete or be refused; the frontend then makes
-one read-only inspection that authenticates the exact receipt or is refused.
-`NoUnownedResources` requires resources that outlive the frontend under an
-authenticated receipt to have a published mapping; the `negative` control (no
-recording on failure) violates it with an unowned started graph. `NoUnprovenOwner`
-allows only readiness or an authenticated receipt to publish. The
-`refused-inspection` control violates `NoUnrecordedRefusal` to keep the remaining
-gap explicit: when inspection itself is refused, nothing can be authenticated and
-only the runtime journal retains the graph. The model does not cover crashes
-between finalization registration and mapping publication, concurrent starts, or
-the later dead-owner recovery, which other models and runtime tests own.
+Compose startup fails (HACK-1917) and when native `hack up` returns. The positive
+control explores 1720 states; `wait` (`WaitForReady = TRUE`, `hack up --wait`)
+explores 806. The graph reaches `started` (every container started, goals possibly
+unmet) before `ready`. In both modes the run mapping is published at started,
+after the authoritative inspection; only the return moves to ready under `--wait`. A failure before
+that lets the graph owner's retaining cleanup either complete or be refused; the
+frontend then makes one read-only inspection that authenticates the exact receipt
+or is refused. `NoUnownedResources` requires resources that outlive the frontend
+under an authenticated receipt to have a published mapping; the `negative` control
+(no recording on failure) violates it with an unowned started graph.
+`NoUnprovenOwner` allows only the started inspection or an authenticated receipt
+to publish. The `refused-inspection` control violates `NoUnrecordedRefusal` to
+keep the remaining gap explicit: when inspection itself is refused, nothing can be
+authenticated and only the runtime journal retains the graph. The model does not
+cover crashes between finalization registration and mapping publication,
+concurrent starts, or the later dead-owner recovery, which other models and
+runtime tests own.
 
 HACK-1940 extends this same owner model with launcher notification, acceptance,
 owner acknowledgement, return and channel loss. `NoPrematureReturn` requires
-readiness, committed down-hook bookkeeping and acceptance before detached success; `NoLostHandoff` prevents a
-lost pre-acceptance launcher from being handed off later. The
-`detached-before-ready` negative control bypasses both notification gates and returns
-before Ready.
-`Bookkeep` separates graph readiness from successful journal completion and its
-cancellation fence. The `detached-before-bookkeeping` control keeps Ready but
-removes the journal guard, allowing false success while `bookkept = FALSE`.
+started (ready under `--wait`), the saved mapping, committed down-hook bookkeeping
+and acceptance before detached success; `NoReturnWithoutMapping` refuses any
+launcher release before the mapping is saved; `NoLostHandoff` prevents a lost
+pre-acceptance launcher from being handed off later. The `detached-before-started`
+control bypasses the release gates and returns before every container started;
+`detached-before-ready-wait` does the same under `--wait`. The `mapping-after-line`
+control lets `Notify` precede `PublishMapping` (a start killed after its closing
+line would leave no mapping for `down`) and violates `NoReturnWithoutMapping`;
+`mapping-after-line-wait` does the same under `--wait`.
+`Bookkeep` separates the started point from successful journal completion and its
+cancellation fence. The `detached-before-bookkeeping` control keeps the started
+gate but removes the journal guard, allowing false success while `bookkept = FALSE`.
 The delayed, failed and canceled journal regressions in `native-project-start.test.ts`
-map that boundary to `stop.owe` before `onReady`. Source: `native-detached-up.ts`, image onReady after hooks,
-and authored `startupSelection.onReady` after durable publication. The synthetic
+map that boundary to `stop.owe` before the launcher release. The synthetic
 `native-detached-up.test.ts` process fixtures cover post-launcher control,
 pre-acceptance launcher death, timeout and child failure. They do not execute
 real hooks or a VM.
+A `down` between started and ready only queues a stop (`DownRequest`), even
+during a publication; the owner accepts it at its next cancellation check,
+between passes of its start loop (`AcceptStop`), which aborts its wait. The
+frontend cancels separately (`FrontendCancel`, its own `controller.abort()` when
+the stop reaches it or the user interrupts), and only that ends its
+`PublishMapping`, `Bookkeep` and `Notify`. `DownStop` needs both.
+`DownCancelsWait` requires no owner left waiting and no `Ready` after acceptance,
+`StoppedOwnerNotWaiting` requires every stop to go through acceptance,
+`StoppedFrontendCancelled` requires no live frontend after a stop, and
+`DownHooksOnce` requires `down.before` to run once for committed debt. The
+`down-leaves-owner-waiting` control drops the cancel at `AcceptStop`;
+`stop-without-accept` lets a queued stop take effect without the owner's check;
+`stop-before-frontend-cancel` lets the stop finish while the frontend is still
+live and violates `StoppedFrontendCancelled`. One service's publication under the
+lease is a two-step commit (`BeginPublish`, then `CommitPublish` or
+`WithdrawPublish`), and `AcceptStop` waits for it to settle:
+`NoHalfPublicationAfterStop` requires that after a stop no service is published
+but unrecorded or recorded but unpublished. The `stop-mid-publication` control
+lets the owner accept half-way and violates it with a staged, unrecorded route. These are safety invariants,
+not liveness: the runner checks invariants only, and the property is the state
+right after acceptance. See `native-startup-owner/COVERAGE.md` for the source
+mapping (`onStarted`, `onReady`, the detached handshake and `down`) and the
+state chart.
 
 The existing `native-frontend-recovery` model also distinguishes launcher loss
 from retained owner death. `TryLauncherRecovery` abstracts recovery admission:
@@ -984,7 +1344,7 @@ with `attempts = 1`, `bootSelectionMatched = FALSE`, both selected generations
 equal to 1, and `locked = TRUE`. Removing the no-replay guard must fail
 `NoUncertainReplay` in one `Retry` state with `attempts = 2`, `uncertain = TRUE`,
 `bootSelectionMatched = TRUE`, `authority = FALSE` and `locked = TRUE`. Both
-controls require TLC exit 12, the named action and same-state witness; parser
+controls require TLC exit 12, the named invariant and final-state witness. Parser
 errors or other nonzero exits do not qualify.
 
 | Model action | Implementation boundary |
@@ -1307,9 +1667,10 @@ qualification. A passing abstract model does not close those runtime gates.
 
 Runtime contracts in `scripts/lib/tla-runtime-models.ts` require completed positive
 exploration at the stated bound. Negative runs must exit with TLC code 12, name the
-intended invariant, and contain the expected action and violating fields together
-in one state. Parser failures, wrong invariants, split-state evidence and timeouts
-are rejected.
+intended invariant, and contain all required witness fields together in the final
+state of the counterexample. TLC workers can discover the same bad state through
+different transitions, so action labels and source locations are diagnostic.
+Parser failures, wrong invariants, split-state evidence and timeouts are rejected.
 
 ## MCP startup watchdog design
 
@@ -1599,8 +1960,8 @@ its own reviewed source, and a share stays while any graph of that project is li
 or retained.
 
 The positive configuration (three roots, a two-share bound) exhausts **55 distinct
-states**. Four guard-removal controls must fail at the named action with the exact
-same-state witness: `negative` (a graph may select any mounted share) fails
+states**. Four guard-removal controls must fail with the exact final-state
+witness: `negative` (a graph may select any mounted share) fails
 `OwnShareOnly` at `StartGraph`; `unfenced-boot` fails `RunningMountsAudited` at
 `Boot`; `owner-first` fails `OwnerNeverAhead` at `CommitOwner`; and
 `referenced-removal` fails `ReferencedSharesKept` at `CommitRecord`. The controls
@@ -1639,7 +2000,7 @@ storage incarnations. The positive configuration exhausts **6,181 distinct state
 | `StartGraph` / `RemoveContainers` / `Restore` | Graphs use only a verified image of this incarnation and keep a reference to it; data-retaining cleanup removes containers but not the reference; restore never builds. |
 | `Reclaim` / `PruneCache` | Owned, non-current, unreferenced, unused images only, with no build admitted; cache pruning never touches images. |
 
-Three controls each remove one guard and must fail at the named action:
+Three controls each remove one guard and produce a violating state:
 `negative` (reclaim ignores retained references) fails `NoReclaimReferenced` at
 `Reclaim`; `foreign-adoption` (adoption without the label/incarnation check) fails
 `NoForeignAdoption` at `CompleteBuild`; `down-under-build` (down ignores the fence)
@@ -1653,6 +2014,75 @@ and recreated services. Its 43-state positive bound separates stopped history,
 evidence reset, receipt publication and crash/retry. The two negative controls
 remove reset and fresh old-ID absence respectively. Source mapping, regression
 coverage and native proof limits are in `docs/reference/v5-model-coverage.md`.
+
+`shutdown-receipt/ShutdownReceipt.tla` checks the durable ID handoff from
+cleanup to restore after an unacknowledged create. The 16-state positive
+configuration separates the receipt and shutdown commits from deletion and
+allows cleanup to retry after each commit. The missing-receipt control fails
+`CleanupAdmitsRestore` at `Refuse` after cleanup finished and compute is absent.
+The reachability control reaches
+`Restore` after both IDs match and compute is absent. See the
+[source mapping and state chart](../../../docs/reference/v5-model-coverage.md#cleanup-identity-after-an-unacknowledged-create-hack-2628).
+
+## Down after a lost foreground
+
+`native-down-lost-frontend/DownLostFrontend.tla` (HACK-2097) starts after a
+foreground `up` was lost while its graph owner runs a ready graph, and after the
+down's first selection saw that owner running. The owner may stop on its own in
+two steps (`BeginStop` writes `cleanup-intent`, `FinishStop` the retained
+receipt), then retire its publication in two (`BeginRetire`, read as
+`uncertain`; `FinishRetire`, absent). It may die at any point of its run or its
+stop (`Die`), or lose its publication without a stop (`Vanish`, a torn
+retirement). The down asks the owner to stop (`Stop`, `graph cleanup`, answered
+only before the owner began its own stop), selects again when that stop went
+unanswered (`ReselectOwner`), polling at most `MaxPolls` times while the owner is
+running or `uncertain`, and then refuses with the rerun step (`exiting`) or
+dispatches: an absent owner to `ConfirmStop` (`verify(inspect, stopped)` and
+frontend finalization recovery), an exited one with a ready receipt to
+`Recover` (`graph recover-live-owner`), with a retained receipt to `Retire`
+(`graph retire-unadmitted-owner`), and at `cleanup-intent` to the named refusal
+(`midstop`, the explicit dead-owner cleanup). `Rerun` is the user following the
+`exiting` refusal once the owner has exited. The positive configuration
+explores 57 states and checks `TypeOK`, `DoneIsStopped`, `NoDeadEnd`,
+`NoLiveRecovery` and `Recovers` under weak fairness of the down's steps, the
+rerun and the owner finishing a stop it began; `Die` and `Vanish` are never
+forced. `negative` (`Reselect = FALSE`, the code before) and `no-settle`
+(`Settle = FALSE`, the reselect without the wait) must violate `NoDeadEnd` with
+an unnamed refusal, before and after the reselect. `unconfirmed-absent`
+(`Confirm = FALSE`) must violate `DoneIsStopped` with a ready graph. The first
+selection's own dispatch, owner internals, the runtime's proofs and the real VM
+are outside the model; see `native-publisher-stop` and
+`native-frontend-recovery`.
+
+## Down after a lost authored foreground
+
+`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775) starts
+with a native authored project's foreground `hack up` Ready and its graph owner
+running in its own process group. The frontend may be killed (`Kill`, SIGKILL to
+its group) or its terminal closed (`Hangup`, SIGHUP). With `Hup`, SIGHUP asks for
+the same retaining stop as Ctrl-C: the owner stops, finishes its publication for
+the present frontend, and the frontend retires its own records (`Retire`) and
+exits 129. Without a frontend, the owner, which watches its frontend once Ready
+(`Watch`), stops the run itself (`BeginStop`, `FinishStop`) and exits keeping its
+publication (`Exit`, `Keep`). It may also be killed while running (`Die`). The
+user's `hack down` (`Down`) finds the frontend's stop endpoint gone and runs the
+dead-owner recovery, which first waits while the owner still runs (`WaitOwner`,
+`Wait`, at most `MaxPolls` polls, then the "still stopping" refusal that
+`Rerun` follows), then recovers (`Recover`): a ready receipt through
+`recover-live-owner`, a removed one only with `AdmitRemoved`, and never without
+the owner's publication. The positive configuration explores 40 states and checks
+`TypeOK`, `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery` and `Recovers`
+(`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
+frontend's retirement, the down's steps and the rerun; `Kill`, `Hangup` and
+`Die` are never forced. `negative` (every constant `FALSE`, the code before),
+`finished-publication` (`Keep = FALSE`), `no-wait` (`Wait = FALSE`) and
+`ready-only` (`AdmitRemoved = FALSE`) must each violate `NoDeadEnd` with an
+unnamed refusal. With `Watch = FALSE` alone (an owner started by an earlier
+release) the refusal stays named but `Recovers` fails: the owner never exits, so
+the rerun never succeeds; the runner checks invariant controls only, so this
+case is a documented manual check. An owner killed during its own stop, a
+frontend killed during the stop it requested, hook projects and the runtime's
+proofs are outside the model.
 
 ## Foreground port publisher shutdown
 
@@ -1907,3 +2337,53 @@ Not covered:
 - readiness (healthchecks, their bounds and the end-to-end route probe are in `tests/global-stack-state.test.ts` and `tests/global-readiness.test.ts`);
 - the login path, which only reads the setting and starts routing;
 - a home whose whole logging directory is removed before its first manual start, which then counts as new.
+
+## Native build base aliases
+
+`native-build-alias/BuildAlias.tla` models one loaded base, one attempt and a
+possible restart in a different runtime incarnation. The positive run visits 23
+states. The `old-order` control reaches `blocked`, where every retry sees the
+same missing keeper and refuses. The other controls allow deleting the last tag,
+registry fallback, or sweeping while the child holds the key lock.
+
+| Model action | Code or external step |
+| --- | --- |
+| `Record` | `Aliases::prepare` verifies the keeper and writes the alias journal |
+| `Tag` | `Aliases::prepare` installs the attempt alias after journal publication |
+| `Solve` | `run_with_bases` starts the client with the key lock |
+| `ResolveMissing` | Negative control for a registry request forbidden by the builder source policy |
+| `Finish` | The supervised client exits and the build can publish a verified receipt |
+| `Crash` | The coordinator exits before alias cleanup |
+| `ChildExits` | The surviving client exits and releases its inherited lock |
+| `LoseKeeper` | An external deletion removes the keeper tag and leaves the alias |
+| `RestoreKeeper` | `aliases::sweep` verifies the alias ID and restores its keeper |
+| `Cleanup` | `Aliases::drop` or `aliases::sweep_stranded` untags and removes the journal after the worker releases the key |
+| `Reuse` | `run_with_bases` decides verified reuse before a best-effort alias sweep |
+| `Refuse`, `Retry` | Old sweep runs before reuse and leaves the same journal on every refusal |
+| `ChangeIncarnation` | The guest is replaced after the attempt ends |
+| `DiscardJournal` | `aliases::sweep` discards the journal without using its tags in the replacement guest |
+
+The verified flag abstracts a receipt already available to a retry. The model
+leaves out Docker transport, filesystem durability, and tag identity races
+outside the provider lease. The Rust regressions exercise journal and tag
+recovery, and the classic worker wire count exercises registry isolation.
+
+[Build alias state chart](native-build-alias/build-alias.svg)
+
+## Keeper reclamation
+
+`native-keeper-reclaim/KeeperReclaim.tla` models a superseded base whose keeper
+is its last engine tag. `BeginPin` takes the shared image fence in
+`image_ensure`; `PublishPin` publishes a tag resolution or immutable service ID
+before the shared fence drops. `Reclaim` represents exclusive fence acquisition before taking the provider lease, followed by the
+protected-ID scan and keeper removal. The negative
+control removes the fence guard and can remove the base while pinning. The model
+abstracts failed requests, multiple IDs, graph and build receipts, and Docker's
+last-tag deletion behavior.
+
+## Targeted native Compose start
+
+[TargetedStart](targeted-start/COVERAGE.md) checks appending services and their
+dependencies under the existing owner. TLC checks 1,229 distinct states and
+three negative controls. They drop create ownership, replace a running service,
+and report confirmed cancellation without an owner reply.

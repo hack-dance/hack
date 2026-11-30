@@ -94,6 +94,19 @@ These limits still apply to a packaged candidate:
 - Downgrading onto newer state: an older candidate that refuses state written by
   a newer one is not a rollback. See [manual candidate upgrade and rollback](native-candidate.md#manual-candidate-upgrade-and-rollback).
 
+### Known issues
+
+- **Native command output can lose its end (HACK-2766); fixed.** 5.0.0-next.29 and
+  earlier pin a provider whose output streams can close before the output ends: exec
+  streams (native `hack exec`, and a `docker exec` sent to the native engine) from a few
+  hundred KB upward in about 1 in 4 runs, attach streams (`hack run`, Compose-backed
+  `hack run` and `docker run`) when the Mac reads slowly. The first prerelease after
+  5.0.0-next.29 pins Hack's provider build SmolVM 1.35.4-hack.1 with the fix. An existing
+  native home moves to it on its first `hack up` or `hack native setup`, after download
+  consent; an idle native pool is stopped for it, one with a running project is not. On earlier releases, redirect large output to
+  a file in the container and copy the file out with `docker cp`. See
+  [known issues](native-candidate.md#known-issues).
+
 ## Versions and artifacts
 
 Candidate versions have the form `BASE-next.N`, where `BASE` is the next

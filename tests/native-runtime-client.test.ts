@@ -5,11 +5,13 @@ import { join } from "node:path";
 import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
+  NATIVE_BUILD_RETENTION_TIMEOUT_MS,
   NATIVE_EXIT_DRAIN_BOUND_MS,
   NativeRuntimeRequestError,
   nativeCodesReportRuntimeNotRunning,
   nativeFailureDetail,
   resolveNativeRuntimeSelection,
+  takeLeaseWaitLines,
 } from "../src/backends/native-runtime-client.ts";
 import { ClosedCliError } from "../src/lib/cli-result.ts";
 import {
@@ -154,6 +156,22 @@ if (process.argv.includes("image-wait-fixture")) {
   console.error(JSON.stringify({code:"image_tag_download_busy"}));
   process.exit(2);
 }
+if (process.argv.includes("lease-wait-fixture")) {
+  if (process.env.HACK_INTERNAL_REPORT_LEASE_WAIT !== "1") {
+    console.error(JSON.stringify({code:"lease_wait_unrequested"}));
+    process.exit(2);
+  }
+  process.stderr.write("hack.lease-wa");
+  await Bun.sleep(10);
+  process.stderr.write("it:begin project-stop\\nhack.lease-wait:end\\n");
+  console.error(JSON.stringify({code:"provider_busy",message:"Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.",message_fixed:true}));
+  process.exit(2);
+}
+if (process.argv.includes("lease-image-fixture")) {
+  process.stderr.write("hack.lease-wait:begin start\\nhack.image-wait:begin\\nhack.lease-wait:end\\nhack.image-wait:end\\n");
+  console.error(JSON.stringify({code:"provider_busy"}));
+  process.exit(2);
+}
 if (process.argv.includes("hang")) await Bun.sleep(60_000);
 if (process.argv.includes("configuration-batch")) { console.error(JSON.stringify({code:"invalid_dependency_cache",message:"synthetic-secret-diagnostic",configuration_refusals:Array.from({length:128},(_,i)=>({text_fixed:true,service:"s"+i,field:"labels.hack.dependencies.lockfiles",message:"The file list is invalid.",fix:"Use relative paths without variables."})),startup_logs:[{service:"web",lines:["synthetic-secret-diagnostic"]}]})); process.exit(2); }
 if (process.argv.includes("old-provider")) { console.error(JSON.stringify({code:"provider_pin_changed",message:"synthetic-secret-diagnostic"})); process.exit(2); }
@@ -179,6 +197,10 @@ if (process.argv.includes("plan-change-unsafe")) { console.error(JSON.stringify(
 if (process.argv.includes("structured")) { console.error(JSON.stringify({code:"source_conflict",message:"synthetic-secret-diagnostic"})); process.exit(23); }
 if (process.argv.includes("foreground-stopped")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"runtime_not_running",message:"synthetic-secret-diagnostic"})); process.exit(23); }
 if (process.argv.includes("foreground-other")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"engine_protocol",message:"synthetic-secret-diagnostic"})); process.exit(23); }
+if (process.argv.includes("foreground-run-lease")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"graph_authored_run_lease_busy",message:"synthetic-secret-diagnostic"})); process.exit(23); }
+if (process.argv.includes("foreground-run-mounts")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"graph_authored_run_mounts_unsupported",message:"synthetic-secret-diagnostic"})); process.exit(23); }
+if (process.argv.includes("foreground-not-started")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"graph_authored_command_not_started",message:"synthetic-secret-diagnostic"})); process.exit(23); }
+if (process.argv.includes("foreground-exec-lease")) { console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"graph_authored_exec_lease_busy",message:"synthetic-secret-diagnostic"})); process.exit(23); }
 if (process.argv.includes("one-off-fail")) { console.error(JSON.stringify({code:"graph_one_off_failed",cause_code:"graph_one_off_cancelled",message:"synthetic-secret-diagnostic"})); process.exit(23); }
 if (process.argv.includes("one-off-unsafe")) { console.error(JSON.stringify({code:"graph_one_off_failed",cause_code:"synthetic-secret-diagnostic",message:"synthetic-secret-diagnostic"})); process.exit(23); }
 if (process.argv.includes("owner-fail")) { const {appendFileSync}=await import("node:fs"); appendFileSync("attempts","attempt"); console.error(JSON.stringify({code:"graph_owner_recovery",cause_code:"graph_relay_identity",message:"synthetic-secret-diagnostic"})); process.exit(23); }
@@ -1032,6 +1054,25 @@ await Bun.sleep(60_000);
   CASE_TIMEOUT_MS
 );
 
+test("build retention admits its full budget through the native client", async () => {
+  const runtime = await fixture();
+  const args = ["runtime", "retain-build-bases", "--json"];
+  const request = { runtime, cwd: runtime.home, args };
+  const result = await invokeNativeRuntime({
+    ...request,
+    timeoutMs: NATIVE_BUILD_RETENTION_TIMEOUT_MS,
+  });
+  expect(result).toHaveProperty("args", expect.arrayContaining(args));
+  await expectCodedRefusal(
+    invokeNativeRuntime({
+      ...request,
+      timeoutMs: NATIVE_BUILD_RETENTION_TIMEOUT_MS + 1,
+    }),
+    "E_CONFIG_INVALID",
+    "input or time budget"
+  );
+});
+
 test("private-input and response bounds reject instead of truncating", async () => {
   const runtime = await fixture();
   // A managed environment or a selected timeout can exceed the bounds: a
@@ -1223,8 +1264,31 @@ bunTest.each([
     cause: "runtime_not_running",
   },
   { argument: "foreground-other", stopped: false, cause: undefined },
+  // HACK-2739: the authored owner's pre-effect exec lease refusal.
+  {
+    argument: "foreground-exec-lease",
+    stopped: false,
+    cause: "graph_authored_exec_lease_busy",
+  },
+  // HACK-2742: the owner's run lease and refused-check codes.
+  {
+    argument: "foreground-run-lease",
+    stopped: false,
+    cause: "graph_authored_run_lease_busy",
+  },
+  {
+    argument: "foreground-not-started",
+    stopped: false,
+    cause: "graph_authored_command_not_started",
+  },
+  // HACK-2752: a one-off of a storage-backed service.
+  {
+    argument: "foreground-run-mounts",
+    stopped: false,
+    cause: "graph_authored_run_mounts_unsupported",
+  },
 ])(
-  "authored control failure preserves only the stopped-runtime cause: $argument",
+  "authored control failure preserves only its closed causes: $argument",
   async ({ argument, stopped, cause }) => {
     const runtime = await fixture();
     const error: unknown = await invokeNativeRuntime({
@@ -2002,6 +2066,76 @@ test("HACK-2418: a failed provider command shows the provider's own last line, v
     );
   }
 });
+
+bunTest(
+  "HACK-2724: a start's lease wait report survives split stderr, and the refusal keeps the holder",
+  async () => {
+    const runtime = await fixture();
+    const holders: string[] = [];
+    const error = await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["lease-wait-fixture"],
+      onLeaseWait: (holder) => holders.push(holder),
+    }).catch((failure: unknown) => failure);
+    // One begin per wait; the end line is consumed without a report.
+    expect(holders).toEqual(["project-stop"]);
+    expect(error).toBeInstanceOf(NativeRuntimeRequestError);
+    expect((error as NativeRuntimeRequestError).nativeCode).toBe(
+      "provider_busy"
+    );
+    expect((error as NativeRuntimeRequestError).nativeMessage).toBe(
+      "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted."
+    );
+    // Without a reporter the runtime is not asked to report at all.
+    const unrequested = await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["lease-wait-fixture"],
+    }).catch((failure: unknown) => failure);
+    expect((unrequested as NativeRuntimeRequestError).nativeCode).toBe(
+      "lease_wait_unrequested"
+    );
+    // Image and lease lines interleave without losing the refusal.
+    const wait: boolean[] = [];
+    const interleaved = await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["lease-image-fixture"],
+      onImageWait: (waiting) => wait.push(waiting),
+      onLeaseWait: (holder) => holders.push(holder),
+    }).catch((failure: unknown) => failure);
+    expect(wait).toEqual([true, false]);
+    expect(holders).toEqual(["project-stop", "start"]);
+    expect((interleaved as NativeRuntimeRequestError).nativeCode).toBe(
+      "provider_busy"
+    );
+  }
+);
+
+bunTest(
+  "HACK-2724: only well-formed leading lease-wait lines are consumed",
+  () => {
+    const holders: string[] = [];
+    const report = (holder: string) => holders.push(holder);
+    expect(
+      takeLeaseWaitLines(
+        'hack.lease-wait:begin cleanup\nhack.lease-wait:end\n{"code":"x"}',
+        report
+      )
+    ).toBe('{"code":"x"}');
+    // A partial line waits for the rest of its bytes.
+    expect(takeLeaseWaitLines("hack.lease-wait:beg", report)).toBe(
+      "hack.lease-wait:beg"
+    );
+    // A malformed token or other leading text stops the scan untouched.
+    expect(
+      takeLeaseWaitLines("hack.lease-wait:begin Project Stop\n{}", report)
+    ).toBe("hack.lease-wait:begin Project Stop\n{}");
+    expect(takeLeaseWaitLines('{"code":"x"}', report)).toBe('{"code":"x"}');
+    expect(holders).toEqual(["cleanup"]);
+  }
+);
 
 bunTest(
   "image wait markers survive split stderr and preserve the final refusal",

@@ -1,8 +1,12 @@
 import { noteNativeExitConfirmed } from "../lib/background-command/native-exit.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import { waitForNativeProjectReady } from "../lib/native-start-wait.ts";
+import { isNativeCommandNotRun } from "./native-command-lease.ts";
 import { prepareNativeExecEnvironment } from "./native-exec-environment.ts";
+import { resolveNativeStartTimeoutSeconds } from "./native-graph-start-budget.ts";
 import { refreshNativeProjectDependencies } from "./native-project-dependency-refresh.ts";
+import { nativeProjectPs } from "./native-project-observe.ts";
 import {
   loadNativeProjectRun,
   type NativeProjectRun,
@@ -114,8 +118,26 @@ export function requireNativeRunSelection(opts: {
   }
 }
 
-/** A separate service container; completion requires confirmed job cleanup. */
-export async function nativeProjectOneOff(opts: {
+/**
+ * A separate service container; completion requires confirmed job cleanup. A
+ * refusal whose command was never sent (its dependency refresh could not take
+ * the lease, HACK-2729) releases a native background command's admission slot:
+ * no job exists for it.
+ */
+export async function nativeProjectOneOff(
+  opts: Parameters<typeof nativeProjectOneOffAttempt>[0]
+): Promise<Awaited<ReturnType<typeof nativeProjectOneOffAttempt>>> {
+  try {
+    return await nativeProjectOneOffAttempt(opts);
+  } catch (error) {
+    if (isNativeCommandNotRun(error)) {
+      await noteNativeExitConfirmed();
+    }
+    throw error;
+  }
+}
+
+async function nativeProjectOneOffAttempt(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeProjectRunScope;
   readonly service: string;
@@ -151,7 +173,23 @@ export async function nativeProjectOneOff(opts: {
     );
   }
   requireNativeRunSelection({ run: mapping, selection: opts.selection });
-  const refreshed = await refreshNativeProjectDependencies(opts);
+  // `up` may have returned at started: wait for ready first, as scripts
+  // written for `up -d && hack exec` expect (bounded by the start budget).
+  await waitForNativeProjectReady({
+    ps: () => nativeProjectPs({ ...opts, includeReadiness: true }),
+    budgetMs:
+      resolveNativeStartTimeoutSeconds({
+        env: process.env,
+        project: undefined,
+      }) * 1000,
+    onWaiting: (line) => {
+      process.stderr.write(`${line}\n`);
+    },
+  });
+  const refreshed = await refreshNativeProjectDependencies({
+    ...opts,
+    command: "hack run",
+  });
   if (JSON.stringify(refreshed.mapping) !== JSON.stringify(mapping)) {
     throw refused();
   }
@@ -213,7 +251,10 @@ export async function nativeProjectOneOff(opts: {
     value = await invoke({
       runtime: opts.runtime,
       cwd: opts.scope.projectRoot,
-      timeoutMs: 330_000,
+      // The owner may first wait up to 15 s for a briefly held provider lease
+      // (HACK-2669), then runs the job for up to 300 s and reads its output
+      // for up to 20 s; do not kill the request first.
+      timeoutMs: 345_000,
       serviceExecResponse: true,
       privateInput: payload,
       args: [

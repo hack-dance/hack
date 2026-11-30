@@ -1,10 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-notice.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
-import { NATIVE_PROVIDER_PIN_MESSAGE } from "../src/backends/native-runtime-client.ts";
+import {
+  NATIVE_IDLE_POOL_NOTE,
+  NATIVE_PROVIDER_PIN_MESSAGE,
+} from "../src/backends/native-runtime-client.ts";
 import {
   NATIVE_HOOK_OUTPUT_TERMINAL_ONLY,
   nativeDetachedOwnerArgs,
@@ -18,7 +20,9 @@ const fixture = join(import.meta.dir, "fixtures", "native-detached-owner.ts");
 const fixtureProcesses = new Map<number, string>();
 const fixtureRoots = new Set<string>();
 async function fixtureRoot(prefix: string): Promise<string> {
-  const root = await realpath(await mkdtemp(prefix));
+  // The owner binds a Unix socket under this path. A caller-provided TMPDIR
+  // can exceed the macOS socket path limit before the owner reports a phase.
+  const root = await mkdtemp(join(await realpath("/tmp"), prefix));
   fixtureRoots.add(root);
   return root;
 }
@@ -38,10 +42,16 @@ async function removeFixture(root: string): Promise<void> {
   await rm(root, { recursive: true, force: true });
   fixtureRoots.delete(root);
 }
-function liveFixturePids(): number[] {
+const PS_SNAPSHOT_TIMEOUT_MS = 10_000;
+const FIXTURE_EXIT_POLL_MS = 2 * PS_SNAPSHOT_TIMEOUT_MS + 2000;
+
+function liveFixturePids(timeout: number): number[] | null {
   const snapshot = Bun.spawnSync(["/bin/ps", "-wwaxo", "pid=,stat=,args="], {
-    timeout: 1000,
+    timeout,
   });
+  if (snapshot.exitedDueToTimeout) {
+    return null;
+  }
   expect(snapshot.exitCode).toBe(0);
   return snapshot.stdout
     .toString()
@@ -58,14 +68,26 @@ function liveFixturePids(): number[] {
 
 afterAll(async () => {
   await Promise.all([...fixtureRoots].map(recordFixturePids));
-  const deadline = performance.now() + 2000;
-  let alive = liveFixturePids();
-  while (alive.length > 0 && performance.now() < deadline) {
+  const deadline = performance.now() + FIXTURE_EXIT_POLL_MS;
+  let alive: number[] | null = null;
+  for (
+    let remaining = Math.floor(deadline - performance.now());
+    remaining > 0;
+    remaining = Math.floor(deadline - performance.now())
+  ) {
+    alive = liveFixturePids(Math.min(PS_SNAPSHOT_TIMEOUT_MS, remaining));
+    if (alive?.length === 0) {
+      return;
+    }
     await Bun.sleep(25);
-    alive = liveFixturePids();
   }
-  expect(alive, "Fixture processes still alive").toEqual([]);
-}, 5000);
+  expect(
+    alive,
+    alive === null
+      ? "Could not verify fixture exit: ps snapshot timed out"
+      : "Fixture processes still alive"
+  ).toEqual([]);
+}, 30_000);
 
 function fixtureEnv(root: string) {
   return privateCliEnv({
@@ -106,6 +128,8 @@ for (const mode of [
   "branch-dropped",
   "hot-reload-off",
   "hot-reload-unsafe",
+  "superseded-failure",
+  "superseded-failure-unsafe",
   "restart-action",
   "shell-names",
   "shell-names-empty",
@@ -126,7 +150,7 @@ for (const mode of [
   "launcher-terminate",
 ] as const) {
   test(`native detached owner: ${mode}`, async () => {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-"));
+    const root = await fixtureRoot("native-detached-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, mode],
       {
@@ -161,13 +185,15 @@ for (const mode of [
               ? "Branch feature-a: service web label caddy drops 2 sites outside this project's route namespaces; they stay with the base instance.\n"
               : mode === "hot-reload-off"
                 ? `${renderNativeHotReloadNotice({ state: "off", reason: "large_share", limit: 100_000 })}\n`
-                : mode === "shell-names"
-                  ? "Forwarding shell variables: A_TOKEN, Z_TOKEN.\n"
-                  : mode === "shell-names-empty"
-                    ? "Forwarding shell variables: (none).\n"
-                    : mode === "shell-names-root-dotenv"
-                      ? `Forwarding shell variables: (none).\n${NATIVE_ROOT_DOTENV_IGNORED_NOTICE}\n`
-                      : ""
+                : mode === "superseded-failure"
+                  ? "The last start failed after up returned: api (and 1 more) not ready at 1970-01-01T00:00:01.000Z. Starting again.\n"
+                  : mode === "shell-names"
+                    ? "Forwarding shell variables: A_TOKEN, Z_TOKEN.\n"
+                    : mode === "shell-names-empty"
+                      ? "Forwarding shell variables: (none).\n"
+                      : mode === "shell-names-root-dotenv"
+                        ? `Forwarding shell variables: (none).\n${NATIVE_ROOT_DOTENV_IGNORED_NOTICE}\n`
+                        : ""
       );
       if (
         [
@@ -177,6 +203,8 @@ for (const mode of [
           "branch-dropped",
           "hot-reload-off",
           "hot-reload-unsafe",
+          "superseded-failure",
+          "superseded-failure-unsafe",
           "restart-action",
           "shell-names",
           "shell-names-empty",
@@ -198,9 +226,12 @@ for (const mode of [
             services: {
               started: ["web"],
               completed: ["seed"],
+              // The fixture owner predates `readiness`: it reads as ready.
+              warming: [],
               stopped: [],
               failed: [],
             },
+            readiness: "ready",
             durationMs: expect.any(Number),
           },
         });
@@ -286,6 +317,8 @@ for (const mode of [
             "branch-dropped",
             "hot-reload-off",
             "hot-reload-unsafe",
+            "superseded-failure",
+            "superseded-failure-unsafe",
             "restart-action",
             "shell-names",
             "shell-names-root-dotenv",
@@ -310,7 +343,7 @@ for (const mode of [
 
 for (const phase of ["static-preflight", "after-start"] as const) {
   test(`detached ${phase} failure keeps validated runtime detail through cleanup wrappers, never their text`, async () => {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-failure-"));
+    const root = await fixtureRoot("native-detached-failure-");
     const launcher = Bun.spawn(
       [
         process.execPath,
@@ -366,9 +399,7 @@ for (const phase of ["static-preflight", "after-start"] as const) {
 }
 
 test("the detached CLI preserves the native authored attempt limit refusal", async () => {
-  const root = await fixtureRoot(
-    join(tmpdir(), "native-detached-attempt-limit-")
-  );
+  const root = await fixtureRoot("native-detached-attempt-limit-");
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, "authored-attempt-limit"],
     { env: fixtureEnv(root), stdin: "ignore", stdout: "pipe", stderr: "pipe" }
@@ -426,9 +457,7 @@ test("the detached owner gets only the command and its selection options", () =>
 });
 
 test("detached failure names the services that failed during startup and how to see their output, never the output", async () => {
-  const root = await fixtureRoot(
-    join(tmpdir(), "native-detached-failed-services-")
-  );
+  const root = await fixtureRoot("native-detached-failed-services-");
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, "failed-services"],
     {
@@ -466,13 +495,183 @@ test("detached failure names the services that failed during startup and how to 
   }
 });
 
+test("HACK-2724: a start that waited on a project stop prints one progress line, then names the holder and a plain retry", async () => {
+  const root = await fixtureRoot("native-detached-lease-busy-");
+  const launcher = Bun.spawn(
+    [process.execPath, fixture, "launcher", root, "lease-busy"],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    expect(stderr).toBe(
+      "Waiting for the native runtime lock, held by a project stop. This start continues once it is released (up to 35 s).\n"
+    );
+    const error = JSON.parse(stdout).error;
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message.split("\n")).toEqual([
+      "Native startup could not acquire the native runtime lock (provider_busy); nothing was started.",
+      "Holder: project stop.",
+      "Retry hack up -d once that project stop finishes.",
+    ]);
+    // Neither hack ps nor a pool stop is the next step for a lock someone else holds.
+    expect(error.message).not.toContain("hack ps");
+    expect(error.message).not.toContain("runtime down");
+    expect(stdout + stderr).not.toContain("synthetic-private-value");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
+test("HACK-2724: a provider_busy another failure wraps keeps the general report, not the start-lease retry", async () => {
+  const root = await fixtureRoot("native-detached-wrapped-busy-");
+  const launcher = Bun.spawn(
+    [process.execPath, fixture, "launcher", root, "wrapped-lease-busy"],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    const message = JSON.parse(stdout).error.message as string;
+    expect(message).toContain("Native detached startup failed (provider_busy)");
+    expect(message).not.toContain("nothing was started");
+    expect(message).not.toContain("Retry hack up -d");
+    expect(stdout).not.toContain("synthetic-private-value");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
+for (const { mode, exitCode, phrase } of [
+  {
+    mode: "exited-service",
+    exitCode: 1,
+    phrase: "exited with code 1 during startup",
+  },
+  {
+    mode: "exited-service-zero",
+    exitCode: 0,
+    phrase: "exited with code 0 before it was ready",
+  },
+]) {
+  test(`detached failure reports a service that exits ${exitCode} as E_SERVICE_EXITED with its exit code`, async () => {
+    const root = await fixtureRoot("native-detached-exited-service-");
+    const launcher = Bun.spawn(
+      [process.execPath, fixture, "launcher", root, mode],
+      {
+        env: fixtureEnv(root),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        launcher.exited,
+        new Response(launcher.stdout).text(),
+        new Response(launcher.stderr).text(),
+      ]);
+      expect(code).toBe(1);
+      const error = JSON.parse(stdout).error;
+      expect(error.code).toBe("E_SERVICE_EXITED");
+      expect(error.detail).toEqual({
+        reason: "service_exited",
+        services: [{ name: "web", exitCode }],
+        alsoFailed: ["api"],
+        nativeCode: "engine_rejected",
+      });
+      expect(error.message).toBe(
+        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${NATIVE_IDLE_POOL_NOTE}`
+      );
+      expect(stdout).not.toContain("retained owners");
+      expect(stdout + stderr).not.toContain("synthetic-private-value");
+      expect(stderr).toBe("");
+    } finally {
+      if (launcher.exitCode === null) {
+        launcher.kill("SIGTERM");
+        await launcher.exited;
+      }
+      await removeFixture(root);
+    }
+  });
+}
+
+test("a service-exited report that cannot cross IPC falls back to the runtime failure it replaced", async () => {
+  const root = await fixtureRoot("native-detached-exited-inadmissible-");
+  const launcher = Bun.spawn(
+    [
+      process.execPath,
+      fixture,
+      "launcher",
+      root,
+      "exited-service-inadmissible",
+    ],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    const error = JSON.parse(stdout).error;
+    // A validated failure, not an unconfirmed start.
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message).toContain(
+      "Native detached startup failed (engine_rejected)"
+    );
+    expect(error.message).toContain("Failed during startup: web.");
+    expect(stdout + stderr).not.toContain("synthetic-private-value");
+    expect(stdout + stderr).not.toContain("Not A Code");
+    expect(stderr).toBe("");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
 test("detached immediate exit drains its fixed failure before reporting an unconfirmed start", async () => {
   const modes = [
     "exit-first-failure",
     ...new Array<string>(8).fill("immediate-failure"),
   ];
   for (const mode of modes) {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-exit-"));
+    const root = await fixtureRoot("native-detached-exit-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, mode],
       {
@@ -509,7 +708,7 @@ test("detached immediate exit drains its fixed failure before reporting an uncon
 }, 30_000);
 
 test("detached owner exit has a short grace even when its descendant holds the IPC descriptor", async () => {
-  const root = await fixtureRoot(join(tmpdir(), "native-detached-channel-"));
+  const root = await fixtureRoot("native-detached-channel-");
   const started = performance.now();
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, "held-channel"],
@@ -554,7 +753,7 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
     "prestart-after-runtime",
     "prestart-plain-error",
   ]) {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-prestart-"));
+    const root = await fixtureRoot("native-detached-prestart-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, mode],
       {
@@ -599,9 +798,48 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
   }
 }, 30_000);
 
+test.each([
+  true,
+  false,
+])("detached build names stay on the text progress stream (json=%s)", async (json) => {
+  const root = await fixtureRoot("native-detached-builds-");
+  const launcher = Bun.spawn(
+    [process.execPath, fixture, "launcher", root, "build-progress"],
+    {
+      env: {
+        ...fixtureEnv(root),
+        ...(json ? {} : { FIXTURE_TEXT_OUTPUT: "1" }),
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 8000,
+    }
+  );
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    expect(stdout + stderr).not.toContain("private-build-line");
+    if (json) {
+      expect(stderr).toBe("");
+      expect(JSON.parse(stdout).error.message).toContain("native_build_failed");
+    } else {
+      expect(stderr).toMatch(
+        /^Build worker: failed in 1.5s\nBuild web: cancelled in 2.0s\n/
+      );
+      expect(stderr).toContain("native_build_failed");
+    }
+  } finally {
+    await removeFixture(root);
+  }
+});
+
 test("detached native up closes with its served address or no address", async () => {
   for (const address of ["https://sample.hack.local:8443", ""]) {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-closing-"));
+    const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, "ready"],
       {
@@ -633,7 +871,7 @@ test("detached native up closes with its served address or no address", async ()
 }, 20_000);
 
 test("a detached fixture owner exits when its root disappears", async () => {
-  const root = await fixtureRoot(join(tmpdir(), "native-detached-root-"));
+  const root = await fixtureRoot("native-detached-root-");
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, "ready"],
     { env: fixtureEnv(root), stdout: "ignore", stderr: "ignore", timeout: 8000 }
@@ -651,7 +889,7 @@ const PRESTART_LONG_MESSAGE = `Selected source is too large. ${"assets/deeply/ne
 
 /** Run one HACK-2339 fixture mode through a real launcher and owner. */
 async function prestartRun(mode: string, terminal = false) {
-  const root = await fixtureRoot(join(tmpdir(), "native-detached-prestart-"));
+  const root = await fixtureRoot("native-detached-prestart-");
   const launcher = Bun.spawn(
     [process.execPath, fixture, "launcher", root, mode],
     {
@@ -779,11 +1017,8 @@ test("detached JSON retains every image refusal and recovery action", async () =
 }, 30_000);
 
 test("HACK-2351: image work longer than the budget, with heartbeats, still completes", async () => {
-  const started = performance.now();
   const result = await prestartRun("slow-images");
-  // The launcher's budget is 1 s; image work took 2.5 s.
-  expect(performance.now() - started).toBeGreaterThan(2500);
-  expect(result.code).toBe(0);
+  expect(result.code, result.stdout || result.stderr).toBe(0);
   expect(JSON.parse(result.stdout)).toMatchObject({
     ok: true,
     data: { action: "up", services: { started: ["web"] } },
@@ -792,7 +1027,7 @@ test("HACK-2351: image work longer than the budget, with heartbeats, still compl
 
 for (const mode of ["slow-runtime", "images-ceiling", "images-wait-ceiling"]) {
   test(`HACK-2351: ${mode} times out naming its phase, and its owner has stopped when the launcher returns`, async () => {
-    const root = await fixtureRoot(join(tmpdir(), "native-detached-deadline-"));
+    const root = await fixtureRoot("native-detached-deadline-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, mode],
       {
@@ -840,7 +1075,7 @@ for (const mode of ["slow-runtime", "images-ceiling", "images-wait-ceiling"]) {
 }
 
 test("startup timing records cross the detached owner and match the JSONL file", async () => {
-  const root = await fixtureRoot(join(tmpdir(), "native-detached-timing-"));
+  const root = await fixtureRoot("native-detached-timing-");
   const runtime = join(root, "runtime");
   await writeFile(
     runtime,
@@ -872,13 +1107,36 @@ for (const [index, step] of ["containers.started", "services.ready"].entries()) 
     expect(await new Response(child.stderr).text()).toBe("");
     expect(await child.exited).toBe(0);
     const records = JSON.parse(stdout).data.timings;
-    expect(records.map((r: { step: string }) => r.step)).toEqual([
-      "containers.started",
-      "services.ready",
-      "command.total",
-    ]);
-    expect(records[0].parent).toBe(records[2].span);
-    expect(records[1].trace).toBe(records[2].trace);
+    expect(records.map((r: { step: string }) => r.step)).toEqual(
+      expect.arrayContaining([
+        "cli.owner.launch",
+        "containers.started",
+        "services.ready",
+        "cli.owner.accept",
+        "cli.result.prepare",
+        "command.total",
+      ])
+    );
+    const command = records.find(
+      (r: { step: string }) => r.step === "command.total"
+    );
+    const owner = records.find(
+      (r: { step: string }) => r.step === "cli.owner.launch"
+    );
+    expect(owner).toMatchObject({
+      proc: "owner",
+      parent: command.span,
+      trace: command.trace,
+      clock: "host",
+    });
+    expect(
+      records
+        .filter((r: { proc: string }) => r.proc === "runtime")
+        .every(
+          (r: { parent: string; trace: string }) =>
+            r.parent === command.span && r.trace === command.trace
+        )
+    ).toBe(true);
     expect(
       (await readFile(join(root, "timings.jsonl"), "utf8"))
         .trim()

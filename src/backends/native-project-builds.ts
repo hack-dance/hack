@@ -1,5 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { realpath, rm, writeFile } from "node:fs/promises";
 import {
   dirname,
   isAbsolute,
@@ -19,7 +18,11 @@ import {
   type NativeBuilderCommandOptions,
   nativeBuilderRemedy,
 } from "../lib/native-image-builder.ts";
-import { nativeImageRegistryReason } from "./native-image-policy.ts";
+import { nativeRuntimeTempDirectory } from "../lib/native-runtime-temp.ts";
+import {
+  nativeImagePolicyArgs,
+  nativeImageRegistryReason,
+} from "./native-image-policy.ts";
 import {
   type invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -27,7 +30,8 @@ import {
 } from "./native-runtime-client.ts";
 
 /**
- * Native Compose `build:` services (feature-gated by `HACK_NATIVE_BUILDS=1`).
+ * Native Compose `build:` services. On by default (HACK-2532); `HACK_NATIVE_BUILDS=0`
+ * is the only off switch.
  *
  * Admission is pure and runs before any hook or VM effect: it accepts the Compose
  * forms the native runtime builds (`build: <context>` or a mapping of `context`,
@@ -117,11 +121,15 @@ const CANCEL_GRACE_MS = 20_000;
 const MAX_STDOUT = 64 * 1024;
 const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 
-/** Whether native `up` may build Compose `build:` services. */
+/**
+ * Whether native `up` may build Compose `build:` services. Builds are on by
+ * default; only `HACK_NATIVE_BUILDS=0` turns them off, so an unset, empty or
+ * other value (including the earlier opt-in `1`) keeps them on.
+ */
 export function nativeBuildsEnabled(
   env: Readonly<Record<string, string | undefined>> = process.env
 ): boolean {
-  return env.HACK_NATIVE_BUILDS === "1";
+  return env.HACK_NATIVE_BUILDS !== "0";
 }
 
 /** Whether `HACK_NATIVE_REBUILD=1` asks every build to run again. */
@@ -140,9 +148,9 @@ export interface NativeBuildRequest {
   readonly args: Readonly<Record<string, string>>;
 }
 
-/** The refusal for the first `build:` service while native builds are not enabled. */
+/** The refusal for the first `build:` service while `HACK_NATIVE_BUILDS=0` turns builds off. */
 export function nativeBuildsDisabledRefusal(service: string): string {
-  return `Native foreground up cannot build service ${service}: it builds Compose build services only with HACK_NATIVE_BUILDS=1; set it to build them in the native runtime. No hook, VM or build was started.`;
+  return `Native foreground up cannot build service ${service}: HACK_NATIVE_BUILDS=0 turns native builds off; unset HACK_NATIVE_BUILDS to build it in the native runtime. No hook, VM or build was started.`;
 }
 
 /** "service a", or "services a and b", for build refusals. */
@@ -306,7 +314,7 @@ export function admitNativeProjectBuild(opts: {
 
 /**
  * Admit every build service of a normalized Compose document. Throws the closed
- * refusal for any unsupported form, and when builds are not enabled.
+ * refusal for any unsupported form, and when `HACK_NATIVE_BUILDS=0` turns builds off.
  */
 export function admitNativeProjectBuilds(opts: {
   readonly services: Readonly<
@@ -338,6 +346,8 @@ export interface NativeBuiltImage {
   readonly imageId: string;
   readonly buildKey: string;
   readonly reused: boolean;
+  readonly baseFallbacks?: readonly string[];
+  readonly baseSelections?: Readonly<Record<string, string>>;
 }
 
 function parseBuilt(value: unknown): NativeBuiltImage {
@@ -355,10 +365,51 @@ function parseBuilt(value: unknown): NativeBuiltImage {
       "Native runtime returned an invalid image build result; values omitted."
     );
   }
+  const fallbacks = Array.isArray(value.base_fallbacks)
+    ? value.base_fallbacks.flatMap((entry: unknown) => {
+        if (
+          !(
+            isRecord(entry) &&
+            typeof entry.reference === "string" &&
+            BUILD_BASE_REFERENCE.test(entry.reference) &&
+            typeof entry.resolved_at_unix_seconds === "number"
+          )
+        ) {
+          return [];
+        }
+        const time = new Date(entry.resolved_at_unix_seconds * 1000);
+        const reason =
+          nativeImageRegistryReason(entry.fallback_reason) ??
+          "registry refresh failed";
+        return Number.isFinite(time.getTime())
+          ? [
+              `${reason}, using the loaded build base ${entry.reference} resolved ${time.toISOString()}`,
+            ]
+          : [];
+      })
+    : [];
+  if (value.reused_legacy_key === true && value.reused) {
+    fallbacks.push(
+      "Using the verified pre-upgrade build image for the unchanged context and Dockerfile."
+    );
+  }
+  const selections = isRecord(value.base_selections)
+    ? (Object.fromEntries(
+        Object.entries(value.base_selections).filter(
+          ([reference, pin]) =>
+            BUILD_BASE_REFERENCE.test(reference) &&
+            typeof pin === "string" &&
+            BUILD_BASE_REFERENCE.test(pin) &&
+            BUILD_BASE_PIN.test(pin)
+        )
+      ) as Record<string, string>)
+    : undefined;
   return {
     imageId: value.image_id,
     buildKey: value.build_key,
     reused: value.reused,
+    ...(fallbacks.length ? { baseFallbacks: fallbacks } : {}),
+    ...(selections ? { baseSelections: selections } : {}),
   };
 }
 
@@ -368,12 +419,28 @@ function parseBuilt(value: unknown): NativeBuiltImage {
  */
 async function forwardBuildOutput(
   stream: ReadableStream<Uint8Array>,
-  write: (text: string) => void
+  write: (text: string) => void,
+  onImageWait?: (reference: string | null) => void
 ): Promise<string | undefined> {
   const decoder = new TextDecoder();
   let pending = "";
   let held: string | undefined;
   const emit = (line: string) => {
+    if (onImageWait && line.startsWith("hack.image-wait:")) {
+      const [state, reference] = line.split(" ", 2);
+      if (
+        state === "hack.image-wait:begin" &&
+        reference &&
+        BUILD_BASE_REFERENCE.test(reference)
+      ) {
+        onImageWait(reference);
+        return;
+      }
+      if (state === "hack.image-wait:end") {
+        onImageWait(null);
+        return;
+      }
+    }
     if (held !== undefined) {
       write(`${held}\n`);
       held = undefined;
@@ -405,6 +472,7 @@ async function forwardBuildOutput(
   return held;
 }
 
+const BUILD_BASE_PIN = /@sha256:[a-f0-9]{64}$/;
 const BUILD_BASE_REFERENCE = /^[A-Za-z0-9._:/@-]{1,512}$/;
 
 export class NativeBuildRegistryError extends NativeRuntimeRequestError {
@@ -435,7 +503,7 @@ function buildFailure(line: string | undefined): NativeRuntimeRequestError {
       ? detail.code
       : undefined;
   if (
-    code?.startsWith("registry_") &&
+    (code?.startsWith("registry_") || code === "image_tag_offline_missing") &&
     typeof detail.cause_code === "string" &&
     nativeImageRegistryReason(detail.cause_code) &&
     typeof detail.build_base_reference === "string" &&
@@ -467,6 +535,7 @@ export async function invokeNativeBuild(opts: {
   readonly cwd: string;
   readonly requestFile: string;
   readonly signal?: AbortSignal;
+  readonly onImageWait?: (reference: string | null) => void;
   readonly write?: (text: string) => void;
 }): Promise<NativeBuiltImage> {
   if (opts.signal?.aborted) {
@@ -487,7 +556,12 @@ export async function invokeNativeBuild(opts: {
     ],
     {
       cwd: opts.cwd,
-      env: childEnvironment(systemEnvironment()),
+      env: childEnvironment({
+        ...systemEnvironment(),
+        ...(opts.onImageWait
+          ? { HACK_INTERNAL_REPORT_IMAGE_WAIT: "batch" }
+          : {}),
+      }),
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
@@ -507,7 +581,8 @@ export async function invokeNativeBuild(opts: {
       new Response(child.stdout).arrayBuffer(),
       forwardBuildOutput(
         child.stderr,
-        opts.write ?? ((text) => process.stderr.write(text))
+        opts.write ?? ((text) => process.stderr.write(text)),
+        opts.onImageWait
       ),
       child.exited,
     ]);
@@ -526,6 +601,7 @@ export async function invokeNativeBuild(opts: {
     }
     return parseBuilt(JSON.parse(new TextDecoder().decode(stdout)));
   } finally {
+    opts.onImageWait?.(null);
     opts.signal?.removeEventListener("abort", cancel);
     clearTimeout(outer);
     clearTimeout(killTimer);
@@ -638,6 +714,7 @@ export async function buildNativeProjectImages(opts: {
   readonly profiles: readonly string[];
   readonly builds: ReadonlyMap<string, NativeBuildRequest>;
   readonly specs: Record<string, Record<string, unknown>>;
+  readonly imageTagMode?: "refresh" | "offline";
   readonly rebuild: boolean;
   readonly signal: AbortSignal;
   readonly guestCpus?: number;
@@ -645,6 +722,9 @@ export async function buildNativeProjectImages(opts: {
   readonly invoke?: typeof invokeNativeBuild;
   /** Called once for each build the runtime actually ran (not a reused image). */
   readonly onBuilt?: () => void;
+  /** One line per distinct base-image fallback; stderr when the caller gives none. */
+  readonly onImageWait?: (reference: string | null) => void;
+  readonly onNotice?: (line: string) => void;
 }): Promise<ReadonlySet<string>> {
   const pending = pendingBuilds(opts);
   if (pending.size > 0) {
@@ -673,6 +753,8 @@ export async function resolveNativeRestartBuilds(opts: {
   /** `HACK_NATIVE_REBUILD=1`: every build runs again, as on `up`. */
   readonly rebuild: boolean;
   readonly signal: AbortSignal;
+  readonly onNotice?: (line: string) => void;
+  readonly onImageWait?: (reference: string | null) => void;
   readonly invoke?: typeof invokeNativeBuild;
 }): Promise<ReadonlyMap<string, NativeVerifiedBuild>> {
   refuseManagedSecretBuildArguments({
@@ -835,24 +917,27 @@ async function runPendingBuilds(opts: {
   readonly branch: string | null | undefined;
   readonly pending: ReadonlyMap<string, PendingBuild>;
   readonly specs: Record<string, Record<string, unknown>>;
+  readonly imageTagMode?: "refresh" | "offline";
   readonly rebuild: boolean;
   readonly signal: AbortSignal;
   readonly guestCpus?: number;
   readonly onBuildSettled?: (settlement: NativeBuildSettlement) => void;
   readonly invoke?: typeof invokeNativeBuild;
   readonly onBuilt?: () => void;
+  readonly onImageWait?: (reference: string | null) => void;
+  readonly onNotice?: (line: string) => void;
 }): Promise<void> {
   const invoke = opts.invoke ?? invokeNativeBuild;
+  const imagePolicyArgs = nativeImagePolicyArgs();
   // The runtime requires the exact canonical root; it also derives the namespace.
   const projectRoot = await realpath(opts.projectRoot);
-  const directory = await mkdtemp(join(tmpdir(), "hack-native-build-"));
+  const directory = await nativeRuntimeTempDirectory("hack-native-build-");
   const cpus = opts.guestCpus ?? 1;
   const cap =
     Number.isSafeInteger(cpus) && cpus > 0
       ? Math.min(MAX_CONCURRENT_PROJECT_BUILDS, cpus)
       : 1;
   const parallel = cap > 1 && opts.pending.size > 1;
-  const onBuildSettled = parallel ? opts.onBuildSettled : undefined;
   const controller = new AbortController();
   const running = new Set<Promise<void>>();
   const interrupt = () =>
@@ -864,6 +949,18 @@ async function runPendingBuilds(opts: {
     interrupt();
   }
 
+  const notices = new Set<string>();
+  const selections = new Map<string, string>();
+  const waits = new Map<string, string>();
+  const reportWait = (file: string, reference: string | null) => {
+    if (reference === null) {
+      waits.delete(file);
+    } else {
+      waits.set(file, reference);
+    }
+    opts.onImageWait?.(waits.values().next().value ?? null);
+  };
+
   const runBuild = async (requestFile: string, services: readonly string[]) => {
     const started = performance.now();
     let outcome: NativeBuildSettlement["outcome"] = "failed";
@@ -873,6 +970,9 @@ async function runPendingBuilds(opts: {
         cwd: opts.projectRoot,
         requestFile,
         signal: controller.signal,
+        onImageWait: opts.onImageWait
+          ? (reference) => reportWait(requestFile, reference)
+          : undefined,
         ...(parallel
           ? {
               write: (line: string) =>
@@ -883,6 +983,22 @@ async function runPendingBuilds(opts: {
       if (controller.signal.aborted) {
         outcome = "cancelled";
         return;
+      }
+      for (const [reference, pin] of Object.entries(
+        built.baseSelections ?? {}
+      )) {
+        selections.set(reference, pin);
+      }
+      for (const notice of built.baseFallbacks ?? []) {
+        if (notices.has(notice)) {
+          continue;
+        }
+        notices.add(notice);
+        if (opts.onNotice) {
+          opts.onNotice(notice);
+        } else {
+          process.stderr.write(`${notice}\n`);
+        }
       }
       outcome = built.reused ? "reused" : "built";
       if (!built.reused) {
@@ -901,7 +1017,7 @@ async function runPendingBuilds(opts: {
         controller.abort(nameBuildFailure(services, error, parallel));
       }
     } finally {
-      onBuildSettled?.({
+      opts.onBuildSettled?.({
         services,
         outcome,
         durationMs: performance.now() - started,
@@ -932,6 +1048,12 @@ async function runPendingBuilds(opts: {
           args: request.args,
           policy: opts.rebuild ? "rebuild" : "missing",
           timeout_seconds: BUILD_TIMEOUT_SECONDS,
+          image_policy_args: imagePolicyArgs,
+          image_tag_mode: opts.imageTagMode,
+          ...(parallel ? { share_command_base_pins: true } : {}),
+          ...(selections.size
+            ? { command_base_pins: Object.fromEntries(selections) }
+            : {}),
         }),
         { mode: 0o600, flag: "wx" }
       );
@@ -978,6 +1100,70 @@ const BUILD_SOURCE_POLICY: Readonly<Record<string, string>> = {
   native_build_image_volumes:
     "Remove VOLUME from the Dockerfile and its base images; declare volumes in Compose instead.",
 };
+
+/** Scan the admitted Dockerfiles and return distinct canonical base references. */
+export async function nativeBuildBases(opts: {
+  readonly projectRoot: string;
+  readonly runtime: NativeRuntimeSelection;
+  readonly builds: ReadonlyMap<string, NativeBuildRequest>;
+  readonly invoke: typeof import("./native-runtime-client.ts").invokeNativeRuntime;
+}): Promise<readonly string[]> {
+  if (opts.builds.size === 0) {
+    return [];
+  }
+  const projectRoot = await realpath(opts.projectRoot);
+  const directory = await nativeRuntimeTempDirectory("hack-native-build-scan-");
+  const file = join(directory, "request.json");
+  const bases = new Set<string>();
+  try {
+    for (const build of opts.builds.values()) {
+      await writeFile(
+        file,
+        JSON.stringify({
+          version: 1,
+          project_root: projectRoot,
+          context: build.context,
+          dockerfile: build.dockerfile,
+          target: build.target,
+          args: build.args,
+          policy: "missing",
+        }),
+        { mode: 0o600 }
+      );
+      const result = await opts.invoke({
+        runtime: opts.runtime,
+        cwd: opts.projectRoot,
+        args: [
+          "runtime",
+          "build-image",
+          "--request",
+          file,
+          "--bases",
+          "--json",
+        ],
+      });
+      if (
+        !(
+          Array.isArray(result) &&
+          result.every(
+            (item: unknown) =>
+              typeof item === "string" && BUILD_BASE_REFERENCE.test(item)
+          )
+        )
+      ) {
+        throw new ClosedCliError(
+          "Native runtime returned an invalid build base list."
+        );
+      }
+      for (const reference of result) {
+        bases.add(reference);
+      }
+    }
+    return [...bases];
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
 
 /**
  * Name the services of a failed `runtime build-image`. A refusal from the build

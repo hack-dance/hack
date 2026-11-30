@@ -89,8 +89,17 @@ export type NativeProjectPsResult = {
   readonly status: NativeProjectPsStatus;
   readonly run: string | null;
   readonly phase: string | null;
+  /**
+   * A live run in one field: `warming` (every container started, the owner has
+   * not reported every goal met yet) or `ready`. Absent when there is no live run.
+   */
+  readonly readiness?: "warming" | "ready";
   readonly items: Item[];
   readonly ports?: NativePublishedPort[];
+  /** The last start failed after `up` returned; see {@link NativeFailureAfterStarted}. */
+  readonly failure?: NativeFailureAfterStarted;
+  /** The services that failed after `up` returned, so a script checks one field. */
+  readonly failed?: readonly string[];
 };
 function inspected(
   value: unknown,
@@ -101,6 +110,7 @@ function inspected(
   phase: string;
   foreground: boolean;
   ports: NativePublishedPort[];
+  failure?: NativeFailureAfterStarted;
 } {
   if (
     !(
@@ -164,6 +174,129 @@ function inspected(
     phase: receipt.phase,
     foreground:
       receipt.relay_startup !== null && receipt.relay_startup !== undefined,
+    // Its own file next to the receipt, reported beside it by `graph status`.
+    ...failureAfterStarted(value.failed_after_started),
+  };
+}
+
+/**
+ * A run that failed after `up` returned at started (value-free: a closed code,
+ * the service when known, and when). Kept in its own file next to the receipt,
+ * outside the strict receipt, until `hack down` or the next start.
+ */
+export type NativeFailureAfterStarted = {
+  readonly code: string;
+  /** The first failed service (the first of `services`). */
+  readonly service?: string;
+  /** Every service still below its goal at a deadline, in order; else the failed one. */
+  readonly services?: readonly string[];
+  /** Unix seconds. */
+  readonly at: number;
+  /** Closed; absent when the failure names no observation. */
+  readonly reason?: "not_ready" | "unhealthy" | "exited" | "dead";
+  /** With `reason: "exited"` only. */
+  readonly exitCode?: number;
+};
+const FAILURE_REASONS = new Set(["not_ready", "unhealthy", "exited", "dead"]);
+/** The failed services: `services`, else the one `service`, else none. */
+export function nativeFailedServices(
+  failure: NativeFailureAfterStarted
+): readonly string[] {
+  if (failure.services?.length) {
+    return failure.services;
+  }
+  return failure.service ? [failure.service] : [];
+}
+/** `api`, or `api (and 2 more)`, or `a service`. */
+export function nativeFailedServicesLabel(
+  failure: NativeFailureAfterStarted
+): string {
+  const [first, ...rest] = nativeFailedServices(failure);
+  if (!first) {
+    return "a service";
+  }
+  return rest.length ? `${first} (and ${rest.length} more)` : first;
+}
+/** The one line a start prints when it takes over a run that failed after `up` returned. */
+export function nativeFailureRetryNotice(
+  failure: NativeFailureAfterStarted
+): string {
+  const what = failure.reason
+    ? describeNativeFailureAfterStarted(failure)
+    : `(${failure.code})`;
+  return `The last start failed after up returned: ${nativeFailedServicesLabel(failure)} ${what} at ${new Date(failure.at * 1000).toISOString()}. Starting again.`;
+}
+/** `exited (1)`, `unhealthy`, `dead`, `not ready`, else the code. */
+export function describeNativeFailureAfterStarted(
+  failure: NativeFailureAfterStarted
+): string {
+  switch (failure.reason) {
+    case "exited":
+      return `exited (${failure.exitCode})`;
+    case "not_ready":
+      return "not ready";
+    case "unhealthy":
+    case "dead":
+      return failure.reason;
+    default:
+      return failure.code;
+  }
+}
+const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+/** The failure after started a graph snapshot carries (`failed_after_started`), if valid. */
+export function nativeFailureAfterStarted(
+  snapshot: unknown
+): NativeFailureAfterStarted | undefined {
+  return isRecord(snapshot)
+    ? failureAfterStarted(snapshot.failed_after_started).failure
+    : undefined;
+}
+function failureAfterStarted(
+  value: unknown
+): { failure: NativeFailureAfterStarted } | Record<string, never> {
+  if (
+    !(
+      isRecord(value) &&
+      typeof value.code === "string" &&
+      FAILURE_CODE.test(value.code) &&
+      Number.isSafeInteger(value.at) &&
+      (value.service === undefined ||
+        value.service === null ||
+        (typeof value.service === "string" && SERVICE.test(value.service)))
+    )
+  ) {
+    return {};
+  }
+  const reason =
+    typeof value.reason === "string" && FAILURE_REASONS.has(value.reason)
+      ? (value.reason as NonNullable<NativeFailureAfterStarted["reason"]>)
+      : undefined;
+  const exitCode = Number.isSafeInteger(value.exit_code)
+    ? (value.exit_code as number)
+    : undefined;
+  const services = Array.isArray(value.services)
+    ? value.services.filter(
+        (service): service is string =>
+          typeof service === "string" && SERVICE.test(service)
+      )
+    : [];
+  return {
+    failure: {
+      code: value.code,
+      ...(typeof value.service === "string" ? { service: value.service } : {}),
+      // Only a complete, bounded list of valid names is kept.
+      ...(Array.isArray(value.services) &&
+      value.services.length <= 64 &&
+      services.length === value.services.length &&
+      services.length > 0
+        ? { services }
+        : {}),
+      at: value.at as number,
+      // An exit code belongs to `exited` only; anything else is dropped.
+      ...(reason && (reason === "exited") === (exitCode !== undefined)
+        ? { reason, ...(exitCode === undefined ? {} : { exitCode }) }
+        : {}),
+    },
   };
 }
 function containerItem(
@@ -336,6 +469,8 @@ export async function nativeProjectPs(
   let status: "observed" | "owner_unconfirmed" | "runtime_degraded" =
     "observed";
   let ports = snapshot.ports;
+  // Only a ready run is cross-checked with its owner. A warming run
+  // (`started-observed`) is never asked: its owner is still in its start loop.
   if (snapshot.foreground && snapshot.phase === "ready-observed") {
     try {
       const owner = await (opts.invoke ?? invokeNativeRuntime)({
@@ -375,14 +510,29 @@ export async function nativeProjectPs(
       status = "owner_unconfirmed";
     }
   }
+  const readiness = liveReadiness(snapshot.phase);
   return {
     backend: "native",
     status,
     run: run.run,
     items: snapshot.items,
     phase: snapshot.phase,
+    ...(readiness ? { readiness } : {}),
+    ...(snapshot.failure
+      ? {
+          failure: snapshot.failure,
+          failed: nativeFailedServices(snapshot.failure),
+        }
+      : {}),
     ...(ports.length ? { ports } : {}),
   };
+}
+
+function liveReadiness(phase: string): "warming" | "ready" | undefined {
+  if (phase === "started-observed") {
+    return "warming";
+  }
+  return phase === "ready-observed" ? "ready" : undefined;
 }
 
 export async function nativeStartupProjectPs(
@@ -495,7 +645,7 @@ export async function nativeProjectLogs(
     opts.service,
     service.container
   );
-  const after = await inspect(opts, run);
+  const after = await inspect(opts, run, true);
   if (
     after.items.find((item) => item.service === opts.service)?.container !==
     service.container
@@ -540,7 +690,7 @@ export async function nativeProjectAllLogs(
       ...(await readServiceLogs(opts, run, item.service, item.container)),
     });
   }
-  const after = await inspect(opts, run);
+  const after = await inspect(opts, run, true);
   for (const entry of services) {
     if (
       after.items.find((item) => item.service === entry.service)?.container !==
@@ -600,7 +750,8 @@ async function requireLogRun(opts: Options): Promise<NativeProjectRun> {
 
 async function inspectForLogs(opts: Options, run: NativeProjectRun) {
   try {
-    return await inspect(opts, run);
+    // Lease-free: a warming run's owner holds the lease until ready.
+    return await inspect(opts, run, true);
   } catch (error: unknown) {
     throw isNativeRuntimeNotRunning(error) ? runtimeNotRunning() : error;
   }

@@ -56,11 +56,20 @@ impl Status {
             }
             return (Self::Running, "running".into());
         }
+        if s.intentionally_stopped {
+            return (Self::Stopped, "stopped".into());
+        }
         if lower.starts_with("restarting") {
             return (Self::Failed, "restarting".into());
         }
         if lower.starts_with("dead") {
             return (Self::Failed, "dead".into());
+        }
+        // A native failure after `up` returned names its reason (see the
+        // core's `NativeFailure::describe`); the container was stopped with
+        // the run, so its own state is not the failure.
+        if lower == "not ready" || lower == "unhealthy" {
+            return (Self::Failed, lower);
         }
         if let Some(code) = s.exit_code {
             let status = if code == 0 {
@@ -194,6 +203,8 @@ mod tests {
             completed: !running && exit == Some(0),
             created,
             route: None,
+            compose_container: created,
+            intentionally_stopped: false,
         }
     }
 
@@ -232,6 +243,58 @@ mod tests {
         );
         let ok = svc(false, "Exited (0) 20 seconds ago", Some(0), true);
         assert_eq!(Status::of_service(&ok), Status::Stopped);
+    }
+
+    #[test]
+    fn a_native_failure_after_started_shows_its_reason_and_siblings_stopped() {
+        use hack_desktop_core::models::{NativeFailure, NativePs, NativePsItem, ProjectRow};
+        use hack_desktop_core::state::services;
+        let item = |service: &str, exit: i32| NativePsItem {
+            service: service.into(),
+            state: "exited".into(),
+            exit_code: Some(exit),
+            ..NativePsItem::default()
+        };
+        let shown = |reason: &str, exit_code: Option<i32>, container_exit: i32| {
+            let row = ProjectRow {
+                name: "n".into(),
+                backend: Some("native".into()),
+                native: Some(NativePs {
+                    status: "observed".into(),
+                    items: vec![item("web", 137), item("api", container_exit)],
+                    failure: Some(NativeFailure {
+                        code: "graph_service_failed".into(),
+                        service: Some("api".into()),
+                        reason: Some(reason.into()),
+                        exit_code,
+                        at: Some(1),
+                        ..NativeFailure::default()
+                    }),
+                    failed: vec!["api".into()],
+                }),
+                ..ProjectRow::default()
+            };
+            let svcs = services(&row);
+            let of = |name: &str| {
+                let s = svcs.iter().find(|s| s.name == name).unwrap();
+                (Status::of_service(s), service_label(s))
+            };
+            (of("api"), of("web"))
+        };
+        let stopped = (Status::Stopped, "stopped".to_owned());
+        // The run's stop (137) is never the failed service's label.
+        assert_eq!(
+            shown("not_ready", None, 137),
+            ((Status::Failed, "not ready".into()), stopped.clone())
+        );
+        assert_eq!(
+            shown("unhealthy", None, 137),
+            ((Status::Failed, "unhealthy".into()), stopped.clone())
+        );
+        assert_eq!(
+            shown("exited", Some(1), 1),
+            ((Status::Failed, "exited 1".into()), stopped)
+        );
     }
 
     #[test]

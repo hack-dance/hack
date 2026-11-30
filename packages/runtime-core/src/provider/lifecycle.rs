@@ -101,9 +101,9 @@ pub struct RuntimeStatus {
     /// provider (`socket_repairs`); absent when there were none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repaired_sockets: Option<socket_repairs::RepairedSockets>,
-    /// Only from `runtime down` of a running pool: graph runs, Compose and
-    /// native-authored, whose receipts were live when it stopped the pool under them
-    /// (HACK-2456). Their containers
+    /// Only from `runtime down --force` of a running pool (a plain `runtime down`
+    /// refuses instead, HACK-2477): graph runs, Compose and native-authored, whose
+    /// receipts were live when it stopped the pool under them (HACK-2456). Their containers
     /// stopped with the guest; `hack up` in each project starts the pool and recovers
     /// the run with its data kept. An empty list when there were none, absent otherwise
     /// or when the inventory could not be read (`interrupted_runs_unknown`).
@@ -111,6 +111,14 @@ pub struct RuntimeStatus {
     pub interrupted_runs: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub interrupted_runs_unknown: bool,
+    /// Only from `runtime down --force` (HACK-2715 review round 2): the interrupted
+    /// native-authored runs whose foreground owner was running when the pool stopped,
+    /// by what it did within the wait. Each owner notices that its pool boot ended and
+    /// exits without a cleanup effect (`exited`); one still running after the wait is
+    /// listed in `running`, and `hack down` in its project stops it. Absent when no
+    /// such owner was running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_owners: Option<InterruptedOwners>,
     /// Graph runs whose receipt is live (`pool_users::live_graph_runs`), sorted, so the
     /// CLI can name the projects that keep a running pool in use (HACK-2535). Absent
     /// for an uninitialized pool or when the receipts cannot be read.
@@ -118,6 +126,59 @@ pub struct RuntimeStatus {
     pub live_runs: Option<Vec<String>>,
     /// Whether this process hashes SHA-256 with the CPU's instructions (`sha256_backend`).
     pub hashing: crate::sha256_backend::Report,
+}
+
+/// What `runtime down --force` saw the interrupted native owners do (HACK-2715 review
+/// round 2). Run ids, sorted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct InterruptedOwners {
+    pub exited: Vec<String>,
+    pub running: Vec<String>,
+}
+
+/// How long `runtime down --force` waits for interrupted native owners to exit. An
+/// owner reads its pool record about once a second and exits after two readings.
+#[cfg(all(target_os = "macos", feature = "native-config-plan"))]
+const INTERRUPTED_OWNER_WAIT: Duration = Duration::from_secs(10);
+
+/// Wait, bounded, for the foreground owners of the interrupted native runs to exit, and
+/// sort them by what they did (HACK-2715 review round 2, seen on a real VM: an owner
+/// outlived `runtime down --force` and kept its publication). It runs after the pool
+/// stopped and the provider lease was released; it only observes. `running(run)` is
+/// whether that run's owner still runs (`None` when it cannot be told: not listed).
+#[cfg(any(test, all(target_os = "macos", feature = "native-config-plan")))]
+fn settle_interrupted_owners(
+    runs: &[String],
+    running: impl Fn(&str) -> Option<bool>,
+    wait: Duration,
+) -> Option<InterruptedOwners> {
+    let mut waiting: Vec<String> = runs
+        .iter()
+        .filter(|run| running(run) == Some(true))
+        .cloned()
+        .collect();
+    if waiting.is_empty() {
+        return None;
+    }
+    let mut owners = InterruptedOwners::default();
+    let deadline = Instant::now() + wait;
+    loop {
+        waiting.retain(|run| {
+            if running(run) == Some(true) {
+                return true;
+            }
+            owners.exited.push(run.clone());
+            false
+        });
+        if waiting.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    owners.running = waiting;
+    owners.exited.sort();
+    owners.running.sort();
+    Some(owners)
 }
 
 fn boot_reclamation_policy() -> state::ReclamationPolicy {
@@ -308,6 +369,146 @@ const NOT_RUNNING: &str = "The native runtime is not in its running state, so th
 /// a finite `graph inspect` (presentation `ps` takes no provider lease).
 pub(super) const STARTUP_LEASE_WAIT: Duration = Duration::from_secs(5);
 
+/// How long a start's lease waits that admit nothing wait for a provider lease another
+/// operation holds (HACK-2724): the retained-start preflight, the resume of a running
+/// pool (`runtime up`), the pool boot's admission lease, and the startup reads behind
+/// `connect_cleanup_for_start` (`graph restore-selection`, `graph inspect
+/// --startup-wait`). Another project's `hack down` holds the lease for its whole graph
+/// stop, which is bounded by the per-service stop grace limit (30 s, see
+/// `graph::config` and `graph::shutdown`) plus the stop's own removals. A start that
+/// gave up after [`STARTUP_LEASE_WAIT`] refused `provider_busy` while that stop was
+/// still running, so these waits cover that limit with a 5 s margin. A brief holder
+/// (`hack ps`, a ready owner's tick) still costs only its own hold: acquisition
+/// returns as soon as the lease is free. Waiting admits nothing; every check runs
+/// under the acquired lease. On expiry the refusal still names the holder, which is
+/// what a holder that keeps the lease longer (a stop with dependent services stopped
+/// in turn, another project's cold start) gets. `hack exec`'s requesting process
+/// waits as long ([`COMMAND_REQUEST_LEASE_WAIT`]); its owner-side waits keep
+/// `COMMAND_LEASE_WAIT`, and `ps` and `logs` take no wait.
+pub(super) const START_LEASE_WAIT: Duration = Duration::from_secs(30 + 5);
+
+/// How long a one-shot service command (`hack exec`, and the dependency refresh that
+/// `hack exec` and `hack run` send first) waits for a provider lease another operation
+/// holds. A ready foreground owner takes the lease briefly and often, for example
+/// once a second to supervise restarts of a routed service, so a nonblocking
+/// acquisition refused such a command at random with `provider_busy` (HACK-2669).
+/// Acquisition admits nothing; on expiry the refusal still names the holder. The
+/// authored owner-side commands (`exec`, interactive `exec`, one-off `run`) also
+/// wait, inside their fixed 30 s budget. Every waiter passes its caller's check
+/// (owner signals, client disconnect, frontend liveness), which runs before each
+/// attempt, so an owner loop that waits still sees a shutdown signal.
+///
+/// This bound stays for the waits on an owner's only loop thread (the owner's
+/// answer to a refresh, `hack run`'s job, the authored `exec` inside its 30 s
+/// budget), where a longer wait would hold up that owner's `hack down` and
+/// restart ticks. The requesting process of `hack exec` waits
+/// [`COMMAND_REQUEST_LEASE_WAIT`] instead. Every user runs on macOS only.
+#[cfg(target_os = "macos")]
+pub(super) const COMMAND_LEASE_WAIT: Duration = Duration::from_secs(15);
+
+/// How long the requesting process of a one-shot service command waits for a
+/// provider lease another operation holds (HACK-2729): the dependency refresh that
+/// `hack exec` and `hack run` send first (`graph refresh-dependencies`, client
+/// side), and the exec itself (`graph exec`). Another project's `hack down` holds
+/// the lease for its whole graph stop, up to the 30 s per-service stop grace, so
+/// an exec in a ready project that gave up after `COMMAND_LEASE_WAIT` (15 s) refused
+/// `provider_busy` while that stop still ran, with nothing sent to its owner.
+///
+/// It is [`START_LEASE_WAIT`] by definition, not a second number of the same
+/// size: both cover the same holder (a project stop: the grace limit plus 5 s),
+/// so a change to that limit moves both, and the CLI names one bound in the
+/// progress line. It is its own name because its callers differ: these waits run
+/// in a short-lived requesting process that holds nothing and blocks no other
+/// loop, so waiting longer costs only the command that waits. A brief holder
+/// still costs only its own hold, and an uncontended acquisition returns at once.
+pub(super) const COMMAND_REQUEST_LEASE_WAIT: Duration = START_LEASE_WAIT;
+
+/// The requesting process of an authored `hack exec` (HACK-2739), one-off
+/// `hack run` and interactive `hack exec` (HACK-2742) waits here, before it sends
+/// anything to its owner, until the provider lease is free. The owner
+/// answers on its only loop thread, where its own wait keeps `COMMAND_LEASE_WAIT`
+/// inside a fixed 30 s budget that the requester reads for a fixed 40 s, so the
+/// wait for another project's stop belongs on this side, as the Compose
+/// refresh's does (HACK-2729). It waits until `deadline`, and for at most
+/// [`COMMAND_REQUEST_LEASE_WAIT`], through the same loop, holder report and
+/// refusal as every other lease wait.
+///
+/// This only waits: it takes the lease for one nonblocking attempt at a time and
+/// releases it at once. It opens no engine connection and checks nothing else,
+/// so an uncontended call costs one lock attempt and the normal path keeps its
+/// latency. Every pool, owner and identity check stays with the owner, after its
+/// own acquisition. Only a `provider_busy` on expiry (the last refusal, so the
+/// holder is named) is returned; nothing was sent and no command ran. Any other
+/// failure to take the lock (no provider state directory, no lock file, a lock
+/// that cannot be opened) returns `Ok` at once, and the request goes on to the
+/// owner, whose answer is the same as before this wait existed.
+///
+/// It does not read the pool record, so it does not tell a running pool from a
+/// stopped one. While anything holds the lock it waits, whatever the pool's
+/// phase: during a `runtime down` or a cold start (the pool not running, the
+/// lock held) the requester waits up to 35 s and may refuse `provider_busy`
+/// naming that holder, instead of reaching the owner's quick
+/// `runtime_not_running`. That refusal is still pre-effect and bounded. Once the
+/// lock is free, the owner reports the pool's phase as before.
+///
+/// The lease can be taken again between this wait and the owner's acquisition.
+/// The owner then waits its own 15 s, and on expiry answers with a pre-effect
+/// code of its own (`graph_authored_exec_lease_busy` or
+/// `graph_authored_run_lease_busy`); if its own check ends that wait (a pending
+/// signal, its `hack down`), it answers `graph_authored_command_not_started`.
+#[cfg(all(target_os = "macos", any(test, feature = "native-config-plan")))]
+pub(in crate::provider) fn await_free_command_lease(
+    candidate: &Candidate,
+    deadline: Instant,
+) -> Result<(), CandidateError> {
+    await_free_command_lease_checked(candidate, deadline, &|| Ok(()))
+}
+
+/// [`await_free_command_lease`] with the caller's `check`, which runs before every
+/// lock attempt (HACK-2742): an interactive exec passes its frontend leash, so a
+/// frontend that is gone ends the wait within one backoff step. A refusal from
+/// `check` is returned as is; nothing was sent.
+#[cfg(all(target_os = "macos", any(test, feature = "native-config-plan")))]
+pub(in crate::provider) fn await_free_command_lease_checked(
+    candidate: &Candidate,
+    deadline: Instant,
+    check: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    let lease =
+        super::engine::command_lease_deadline(Instant::now(), deadline, COMMAND_REQUEST_LEASE_WAIT);
+    let root = root(candidate);
+    let check_refused = std::cell::Cell::new(false);
+    match state::wait_for_acquisition(
+        lease,
+        || check().inspect_err(|_| check_refused.set(true)),
+        || state::Lock::acquire_existing(&root),
+        state::acquisition_expired,
+    ) {
+        Ok(lock) => {
+            drop(lock);
+            Ok(())
+        }
+        Err(error) if error.code == "provider_busy" || check_refused.get() => Err(error),
+        Err(_) => Ok(()),
+    }
+}
+
+/// How long the shared HTTPS owner's hostname authority waits for the provider lease
+/// at startup. The authority starts at a run's ready line after `hack up -d` returned,
+/// which is exactly when that run's first commands and a `hack down` arrive. A
+/// `hack down` holds the lease for the whole graph stop (about 12 s for a routed
+/// project), longer than [`STARTUP_LEASE_WAIT`], and an authority that gave up left
+/// the shared owner's startup failure retained: plain `down` then exited 1 and the
+/// next `up` refused `E_RECOVERY_REQUIRED` (HACK-2707). The authority therefore
+/// waits as long as owned cleanup does. Waiting admits nothing: the pool identity is
+/// reloaded after acquisition, and the wait ends early once the authority's owner is
+/// gone (a non-blocking read of its stdin FIFO sees end of file). On expiry the
+/// refusal still names the holder. A stop can hold the lease longer than this (its
+/// stop budget reaches 540 s); that expiry admitted nothing, and the lease's
+/// recovery retires the failed owner generation (`retireUnadmittedNativeHttpsOwner`
+/// in `native-https-owner.ts`), so the outcome does not depend on the stop's length.
+pub(super) const AUTHORITY_STARTUP_LEASE_WAIT: Duration = Duration::from_secs(30);
+
 /// Startup's provider lease. Everything `start_pool` does before taking it is read-only
 /// validation, admission sampling and RAII guards, so waiting for a briefly held lease admits
 /// nothing early, and on expiry it refuses `provider_busy` with nothing admitted.
@@ -326,18 +527,40 @@ pub(super) fn graph_inventory_lease(candidate: &Candidate) -> Result<state::Lock
 /// earlier recorded sample of this home that `earlier` finds usable (`admission::opening`).
 /// The record is read under the lease. On failure RAII drops the lease, without granting
 /// owner/allocation authority.
-fn startup_admission_lease(
+///
+/// First under the lease, before any recheck: `running` reports a pool that a concurrent
+/// start booted while this one waited for the lease (HACK-2724). This start then returns
+/// the lease with it ([`LeasedBoot::Running`]) and resumes that pool, instead of failing
+/// the admission rechecks against the stopped pool it selected
+/// (`admission_owner_changed`, `foreign_state`). Nothing was sampled, recorded or
+/// forgotten under the lease in that case.
+#[allow(clippy::too_many_arguments)]
+fn startup_admission_lease<T>(
     root: &Path,
     wait: Duration,
     profile: super::Profile,
     opened: Option<admission::Opened>,
     clock: &impl process::Clock,
     earlier: &impl admission::Earlier,
+    running: impl FnOnce() -> Option<T>,
     observe: impl FnMut() -> Result<admission::Admission, CandidateError>,
-) -> Result<(state::Lock, admission::Leased), CandidateError> {
-    let lock = startup_lease(root, wait)?;
+) -> Result<LeasedBoot<T>, CandidateError> {
+    let lock = crate::timings::measure(crate::timings::Step::VmStartupLease, None, |_| {
+        startup_lease(root, wait)
+    })?;
+    if let Some(running) = running() {
+        return Ok(LeasedBoot::Running(lock, running));
+    }
     let leased = admission::recheck_after_lease(profile, opened, clock, earlier, observe)?;
-    Ok((lock, leased))
+    Ok(LeasedBoot::Boot(lock, leased))
+}
+
+/// What a boot found once it held the startup lease.
+enum LeasedBoot<T> {
+    /// The pool is still not running: boot it, with the samples taken under the lease.
+    Boot(state::Lock, admission::Leased),
+    /// A concurrent start booted the pool while this one waited: resume it.
+    Running(state::Lock, T),
 }
 
 /// Read-only observation takes no mutation lease and detects lifecycle changes around each read.
@@ -392,6 +615,7 @@ impl<'a> ObservedGuest<'a> {
             || current.guest_boot_id.is_none()
             || current.token != self.owner.token
             || current.guest_boot_id != self.owner.guest_boot_id
+            || current.socket_layout != self.owner.socket_layout
             || current.network != self.owner.network
             || current.project_share != self.owner.project_share
             || current.additional_project_shares != self.owner.additional_project_shares
@@ -441,6 +665,25 @@ fn operating_observation(
 }
 
 impl<'a> OwnedGuest<'a> {
+    /// A receipt-only test guest. Any attempt to inspect or mutate the engine
+    /// fails verification because the fixture carries no provider process.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn receipt_only_fixture(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        let root = root(candidate);
+        let lock = state::Lock::acquire_existing(&root)?;
+        let mut owner = Owner::load(candidate)?;
+        owner.process = None;
+        let directory = fs::symlink_metadata(&root).map_err(io)?;
+        Ok(Self {
+            candidate,
+            owner,
+            _lock: lock,
+            lease_root: (directory.dev(), directory.ino()),
+            allocation_allowed: false,
+            guard: None,
+        })
+    }
+
     pub(super) fn candidate(&self) -> &'a Candidate {
         self.candidate
     }
@@ -470,7 +713,20 @@ impl<'a> OwnedGuest<'a> {
                 "Provider mutation root changed.",
             ));
         }
+        #[cfg(all(test, target_os = "macos"))]
+        if self.allocation_allowed
+            && self.owner.process.is_none()
+            && super::engine::fixture::active(self.candidate)
+        {
+            return Ok(());
+        }
         verify_live(self.candidate, &self.owner)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn enable_fixture_allocation(&mut self) {
+        assert!(self.owner.process.is_none());
+        self.allocation_allowed = true;
     }
 
     #[cfg(feature = "native-config-plan")]
@@ -532,7 +788,7 @@ impl<'a> OwnedGuest<'a> {
     pub(super) fn connect_cleanup_for_start(
         candidate: &'a Candidate,
     ) -> Result<Self, CandidateError> {
-        Self::connect_mode(candidate, false, Some(Instant::now() + STARTUP_LEASE_WAIT))
+        Self::connect_mode(candidate, false, Some(Instant::now() + START_LEASE_WAIT))
     }
 
     #[cfg(target_os = "macos")]
@@ -603,6 +859,10 @@ impl<'a> OwnedGuest<'a> {
 
     pub(super) fn profile(&self) -> super::Profile {
         self.owner.profile
+    }
+
+    pub(super) fn socket_layout(&self) -> super::PoolLayout {
+        self.owner.socket_layout
     }
 
     pub(super) fn bridge_intent(&self) -> Option<super::BridgeIntent> {
@@ -686,6 +946,31 @@ impl<'a> OwnedGuest<'a> {
         self.execute_mode(script, arguments, None, false)
     }
 
+    /// [`Self::execute_cleanup`] (no allocation admission, so a budgeted engine
+    /// cannot refuse it for memory pressure) under one absolute deadline for the
+    /// connect, the guest process and the reply. A timed-out exec is uncertain.
+    pub(super) fn execute_cleanup_until(
+        &self,
+        script: &str,
+        arguments: &[&str],
+        deadline: Instant,
+    ) -> Result<String, CandidateError> {
+        self.verify()?;
+        #[cfg(all(test, target_os = "macos"))]
+        if super::engine::fixture::active(self.candidate) {
+            return Ok(super::engine::fixture::execute(script, arguments, None));
+        }
+        let script = format!(
+            "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
+        );
+        let mut args = vec![self.boot_id(), self.incarnation()];
+        args.extend_from_slice(arguments);
+        let path = socket(self.candidate, &self.owner, "agent.sock")?;
+        let result = agent::exec_until(&path, &script, &args, deadline)?;
+        self.verify()?;
+        Ok(result)
+    }
+
     fn execute_mode(
         &self,
         script: &str,
@@ -696,6 +981,10 @@ impl<'a> OwnedGuest<'a> {
         self.verify()?;
         if allocation {
             self.before_effect()?;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if super::engine::fixture::active(self.candidate) {
+            return Ok(super::engine::fixture::execute(script, arguments, input));
         }
         let script = format!(
             "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{script}"
@@ -870,9 +1159,9 @@ fn audit_with(
     if let Some(bridge) = owner.application_bridge {
         let directory = owner.real_data_dir(candidate)?;
         if repair == Repair::Allowed {
-            super::bridge::verify_sockets(&directory, bridge, repaired)?;
+            super::bridge::verify_sockets(owner.socket_layout, &directory, bridge, repaired)?;
         } else {
-            super::bridge::observe_sockets(&directory, bridge)?;
+            super::bridge::observe_sockets(owner.socket_layout, &directory, bridge)?;
         }
     }
     // The pinned SmolVM consumes and removes boot-config.json. Its retained running config plus
@@ -966,7 +1255,11 @@ pub fn check_project_share(
         .map_err(io)?;
     if initialized {
         let owner = Owner::load(candidate)?;
-        super::project_share::check_request(&owner.project_shares(), Some(requested))?;
+        super::project_share::check_request(
+            owner.socket_layout,
+            &owner.project_shares(),
+            Some(requested),
+        )?;
     } else {
         require_fresh_source_pool(candidate)?;
     }
@@ -1008,6 +1301,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
             repaired_sockets: None,
             interrupted_runs: None,
             interrupted_runs_unknown: false,
+            interrupted_owners: None,
             live_runs: None,
             hashing: crate::sha256_backend::report(),
         });
@@ -1085,6 +1379,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
         repaired_sockets: socket_repairs::report(&root(candidate), owner.process.as_ref()),
         interrupted_runs: None,
         interrupted_runs_unknown: false,
+        interrupted_owners: None,
         live_runs: pool_users::live_graph_runs(&candidate.state_root),
         hashing: crate::sha256_backend::report(),
         guest_boot_id: owner.guest_boot_id,
@@ -1368,6 +1663,30 @@ fn start_pool_observed(
     // A mistyped setting is refused before any effect.
     let hot_reload = super::hot_reload::Setting::from_environment()?;
     let admission_reuse = admission::opening::Reuse::from_environment()?;
+    let requested = bridge_request.initial();
+    let dependencies = dependency_request.initial();
+    super::dependency_socket::check_capacity(requested, dependencies)?;
+    // Reject an oversized selection before restoring aliases or retaining a start.
+    let pool = root(candidate);
+    if pool.join("owner.json").try_exists().map_err(io)? {
+        let owner = Owner::load_for_alias_restore(candidate)?;
+        if owner.phase != "running" {
+            super::boot_budget::check_owner(&owner)?;
+            super::boot_budget::check(
+                owner.socket_layout,
+                owner.project_shares().len(),
+                requested,
+                dependencies,
+            )?;
+        }
+    } else {
+        super::boot_budget::check(
+            super::PoolLayout::CompactV1,
+            usize::from(project_share.is_some()),
+            requested,
+            dependencies,
+        )?;
+    }
     // A clean stop whose alias path another entry holds is moved to a fresh alias before
     // any strict owner read below refuses it.
     restore_released_short_home_before_use(candidate)?;
@@ -1375,10 +1694,12 @@ fn start_pool_observed(
     if start.amd64_emulation {
         require_host_translation()?;
     }
+    // The guard retires the run's publication now and checks eligibility under a brief
+    // startup lease; each later check below runs under this start's own lease (HACK-2732).
     #[cfg(target_os = "macos")]
     let retained_guard = retained
         .map(|(run, selection)| {
-            super::graph::retained_startup::Guard::acquire(candidate, run, Some(selection))
+            super::graph::retained_startup::Guard::acquire(candidate, run, selection)
         })
         .transpose()?;
     #[cfg(not(target_os = "macos"))]
@@ -1388,8 +1709,6 @@ fn start_pool_observed(
             "Retained foreground startup requires macOS.",
         ));
     }
-    let requested = bridge_request.initial();
-    let dependencies = dependency_request.initial();
     let request = running_start::StartRequest {
         bridges: bridge_request,
         network: network.as_ref(),
@@ -1405,20 +1724,13 @@ fn start_pool_observed(
     if let Some(intent) = &network {
         intent.validate()?;
     }
-    if let Some(intent) = dependencies {
-        super::DependencySocketIntent::new(intent.slots)?;
-    }
-    super::dependency_socket::check_capacity(requested, dependencies)?;
-    if let Some(intent) = requested {
-        super::BridgeIntent::new(intent.slots)?;
-    }
     reject_aliased_state(&root(candidate))?;
+    let owner_present = root(candidate)
+        .join("owner.json")
+        .try_exists()
+        .map_err(io)?;
     let (existing, existing_network, existing_dependencies, existing_share, existing_additional) =
-        if root(candidate)
-            .join("owner.json")
-            .try_exists()
-            .map_err(io)?
-        {
+        if owner_present {
             let owner = Owner::load(candidate)?;
             request.check(
                 &owner,
@@ -1432,8 +1744,15 @@ fn start_pool_observed(
                 owner.additional_project_shares.clone(),
             )
         } else {
+            let (bridges, dependencies) = if profile == super::Profile::Development
+                && project_share.is_some()
+            {
+                super::socket_requests::fresh_project_capacity(bridge_request, dependency_request)?
+            } else {
+                (requested, dependencies)
+            };
             (
-                requested,
+                bridges,
                 network.clone().unwrap_or_default(),
                 dependencies,
                 project_share.clone(),
@@ -1463,10 +1782,10 @@ fn start_pool_observed(
     // the named fast path instead of the admission windows below (`running_start`).
     if let Some(running) = running_start::select(candidate, profile)? {
         return crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
-            running_start::resume(candidate, running, &request, || {
+            running_start::resume(candidate, running, &request, |_lease| {
                 #[cfg(target_os = "macos")]
                 if let Some(guard) = &retained_guard {
-                    guard.verify(candidate)?;
+                    guard.verify(candidate, _lease)?;
                 }
                 Ok(())
             })
@@ -1529,15 +1848,30 @@ fn start_pool_observed(
     let pool_root = root(candidate);
     let opening_host = admission::opening::System;
     let opening = admission::opening::Opening::new(&pool_root, &opening_host, admission_reuse);
-    let (lock, leased) = startup_admission_lease(
+    let (lock, leased) = match startup_admission_lease(
         &pool_root,
-        STARTUP_LEASE_WAIT,
+        START_LEASE_WAIT,
         profile,
         opened,
         &admission_clock,
         &opening,
+        // A select that fails is not a running pool: the rechecks below refuse as before.
+        || running_start::select(candidate, profile).ok().flatten(),
         || admission_pool::probe(candidate, profile, &admission_owner),
-    )?;
+    )? {
+        LeasedBoot::Boot(lock, leased) => (lock, leased),
+        LeasedBoot::Running(lock, running) => {
+            return crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
+                running_start::resume_leased(candidate, running, &request, &lock, |_lease| {
+                    #[cfg(target_os = "macos")]
+                    if let Some(guard) = &retained_guard {
+                        guard.verify(candidate, _lease)?;
+                    }
+                    Ok(())
+                })
+            });
+        }
+    };
     let admission::Leased {
         samples: fresh_samples,
         reused,
@@ -1555,6 +1889,23 @@ fn start_pool_observed(
     // not on a qualified filesystem, nothing is proven here and `prepare_rootfs` decides.
     // The recheck writes nothing; an alias repaired before admission stays repaired.
     let leased_rootfs = rootfs_proof::recheck(candidate, &lock, early_rootfs)?;
+    if root(candidate)
+        .join("owner.json")
+        .try_exists()
+        .map_err(io)?
+    {
+        let owner = Owner::load_for_alias_restore(candidate)?;
+        if owner.phase != "running" {
+            super::boot_budget::check_owner(&owner)?;
+        }
+    } else {
+        super::boot_budget::check(
+            super::PoolLayout::CompactV1,
+            usize::from(existing_share.is_some()),
+            existing,
+            existing_dependencies,
+        )?;
+    }
     // Recheck a clean stop's alias under the lease before the release checks probe its
     // sockets or the provider runs with it as HOME.
     restore_released_short_home(candidate)?;
@@ -1573,7 +1924,7 @@ fn start_pool_observed(
     let settled = admission_pool::settle(candidate, &mut admission_owner, &lock, &mut samples)?;
     #[cfg(target_os = "macos")]
     if let Some(guard) = &retained_guard {
-        guard.verify(candidate)?;
+        guard.verify(candidate, &lock)?;
     }
     super::network_update::require_complete(candidate)?;
     super::share_update::require_complete(candidate)?;
@@ -1584,13 +1935,19 @@ fn start_pool_observed(
     };
     // Hooks and admission can outlive the read-only frontend check. Never adopt
     // unrelated state that appeared before this operation acquired its lock.
-    if fresh_owner && project_share.is_some() {
+    if owner_present && fresh_owner {
+        return Err(CandidateError::new(
+            "project_share",
+            "Pool ownership changed before the operation lock.",
+        ));
+    }
+    if !owner_present && project_share.is_some() {
         require_fresh_source_pool(candidate)?;
     }
     let mut owner = Owner::create_with_project_share(
         candidate,
         profile,
-        requested,
+        existing,
         existing_network.clone(),
         existing_dependencies,
         existing_share.clone(),
@@ -1605,9 +1962,16 @@ fn start_pool_observed(
     }
     // These leased checks must stay a superset of `running_start::StartRequest::check`, which
     // the fast path runs under its lease; network is bound to the pre-lease receipt here.
-    super::project_share::check_request(&owner.project_shares(), project_share.as_ref())?;
-    if owner.project_share != existing_share
-        || owner.additional_project_shares != existing_additional
+    super::project_share::check_request(
+        owner.socket_layout,
+        &owner.project_shares(),
+        project_share.as_ref(),
+    )?;
+    // Fresh creation converts the approved path once, in Owner::create_with_project_share.
+    // check_request above compares the fresh share with the exact recorded identity.
+    if !fresh_owner
+        && (owner.project_share != existing_share
+            || owner.additional_project_shares != existing_additional)
     {
         return Err(CandidateError::new(
             "project_share",
@@ -1654,7 +2018,7 @@ fn start_pool_observed(
             }
             #[cfg(target_os = "macos")]
             if let Some(guard) = &retained_guard {
-                guard.verify(candidate)?;
+                guard.verify(candidate, &lock)?;
             }
             verify_live(candidate, &owner)?;
             audit_boot(candidate, &owner)?;
@@ -1768,7 +2132,7 @@ fn start_pool_observed(
     }
     #[cfg(target_os = "macos")]
     if let Some(guard) = &retained_guard {
-        guard.verify(candidate)?;
+        guard.verify(candidate, &lock)?;
     }
     // The last check before `machine start` releases the VM lock to the provider.
     let permit = boot.release(candidate, &lock)?;
@@ -1839,13 +2203,13 @@ fn pool_spec(candidate: &Candidate, owner: &Owner, profile: super::Profile) -> M
         network: owner.network.clone(),
         exposed_sockets: owner
             .application_bridge
-            .map(|bridge| bridge.guest_paths())
+            .map(|bridge| bridge.guest_paths(owner.socket_layout))
             .unwrap_or_default(),
         mounted_sockets: owner
             .dependency_sockets
             .map(|intent| {
                 intent
-                    .paths(&owner.short_home)
+                    .paths(owner.socket_layout, &owner.short_home)
                     .into_iter()
                     .map(|path| (path.host_path, path.guest_path))
                     .collect()
@@ -1994,6 +2358,7 @@ fn finish_boot(
     lock: &state::Lock,
 ) -> Result<RuntimeStatus, CandidateError> {
     finish_boot_with(
+        owner.socket_layout,
         owner,
         |owner| {
             verify_templates(
@@ -2021,6 +2386,7 @@ fn finish_boot(
 /// Fresh boot's ordering boundary. Only effectful host/guest operations are
 /// injected: the real complete-set socket wait always precedes audit/adoption.
 fn finish_boot_with<S, T>(
+    layout: super::PoolLayout,
     owner: &mut S,
     prepare: impl FnOnce(
         &S,
@@ -2040,8 +2406,13 @@ fn finish_boot_with<S, T>(
     // running-pool commands. Failure keeps the existing verified-stop path.
     let mut repaired = Vec::new();
     if let Some((directory, bridge)) = bridge {
-        repaired =
-            super::bridge::wait_for_sockets(&directory, bridge, || verify_provider(owner), clock)?;
+        repaired = super::bridge::wait_for_sockets(
+            layout,
+            &directory,
+            bridge,
+            || verify_provider(owner),
+            clock,
+        )?;
     }
     audit(owner, repaired)?;
     adopt(owner)
@@ -2092,6 +2463,11 @@ fn adopt_boot(
             &artifact::digest(
                 &artifact::root(candidate).join("agent-rootfs/usr/local/bin/smolvm-agent"),
             )?,
+            if owner.socket_layout.is_legacy() {
+                "legacy"
+            } else {
+                "compact"
+            },
         ],
         false,
     )?;
@@ -2123,7 +2499,7 @@ fn adopt_boot(
         ));
     }
     if let Some(intent) = owner.dependency_sockets {
-        let paths = intent.paths(&owner.short_home);
+        let paths = intent.paths(owner.socket_layout, &owner.short_home);
         let mut args = vec![owner.token.as_str(), boot];
         args.extend(paths.iter().map(|path| path.guest_path.as_str()));
         let observed = guest(
@@ -2654,7 +3030,7 @@ fn engine_ping_once(path: &Path, limit: Duration) -> Result<(), CandidateError> 
 }
 
 /// Pool phases written only before a start or after proven provider absence.
-const STOPPED_PHASES: [&str; 4] = [
+pub(super) const STOPPED_PHASES: [&str; 4] = [
     "stopped",
     "stopped-before-engine",
     "stopped-after-engine-failure",
@@ -2680,10 +3056,72 @@ fn provider_stopped(phase: &str, process_alive: Option<bool>) -> bool {
     STOPPED_PHASES.contains(&phase) && process_alive != Some(true)
 }
 
-pub fn down(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
-    crate::timings::measure(crate::timings::Step::VmStop, None, |_| {
-        down_observed(candidate, None)
-    })
+/// What `runtime down` does when graph runs are live in the running pool (HACK-2477).
+/// Every caller names it: there is no default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveRuns {
+    /// Stop nothing and refuse, naming the live runs (`runtime down`): stopping the pool
+    /// under a project was the easy way into the stuck state of HACK-2456.
+    Refuse,
+    /// Stop the pool anyway and report the runs in `interrupted_runs` (`runtime down
+    /// --force`, and callers that stop the pool under a run on purpose, such as tests).
+    Interrupt,
+}
+
+/// Whether `runtime down` checks the live runs before it acts (HACK-2477): only a plain
+/// down of a pool that is really running, its owner record `running` and its recorded
+/// provider alive. Nothing of the pool runs otherwise, so there is nothing to stop under
+/// a run: a provider that died under a running pool (`process-exited` in `runtime
+/// status`) gets the same down as before (`process_identity_unavailable`), and a down
+/// that stalled in `quiescing` or `stopping` resumes on the next plain down.
+/// `provider_running` is asked only for a plain down of a `running` pool.
+fn refuses_live_runs(
+    on_live: LiveRuns,
+    phase: &str,
+    provider_running: impl FnOnce() -> Result<bool, CandidateError>,
+) -> Result<bool, CandidateError> {
+    Ok(on_live == LiveRuns::Refuse && phase == "running" && provider_running()?)
+}
+
+/// Whether the owner's recorded provider process is still running, by its identity
+/// (a reaped, zombie or reused pid is gone, HACK-2579). No recorded provider is not
+/// running.
+fn provider_running(owner: &Owner) -> Result<bool, CandidateError> {
+    match &owner.process {
+        Some(process) => Ok(!identity::provider_gone(process)?),
+        None => Ok(false),
+    }
+}
+
+pub use pool_users::AfterForcedStop;
+
+/// What brings `run` back after `runtime down --force` (or a crash) stopped the pool
+/// under it, so a refusal or the forced stop's report names only a command that works
+/// for that run (HACK-2715). Read-only and lock-free, from the run's receipt.
+pub fn after_forced_stop(candidate: &Candidate, run: &str) -> AfterForcedStop {
+    pool_users::after_forced_stop(&candidate.state_root, run)
+}
+
+pub fn down(candidate: &Candidate, on_live: LiveRuns) -> Result<RuntimeStatus, CandidateError> {
+    #[allow(unused_mut)]
+    let mut result = crate::timings::measure(crate::timings::Step::VmStop, None, |_| {
+        down_observed(candidate, None, on_live)
+    });
+    // HACK-2715 review round 2: `--force` waits, after the stop and outside the lease,
+    // for each interrupted native run's owner to notice that its boot ended and exit,
+    // and reports per run what it did.
+    #[cfg(all(target_os = "macos", feature = "native-config-plan"))]
+    if on_live == LiveRuns::Interrupt
+        && let Ok(status) = &mut result
+        && let Some(runs) = &status.interrupted_runs
+    {
+        status.interrupted_owners = settle_interrupted_owners(
+            runs,
+            |run| super::graph::native::foreground::owner_running(candidate, run),
+            INTERRUPTED_OWNER_WAIT,
+        );
+    }
+    result
 }
 
 /// Stop a running pool that nothing uses, so a stopped-pool share update can follow
@@ -2695,11 +3133,28 @@ pub fn down(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
 /// without the lease; it costs one read of the receipts.
 pub(super) fn stop_idle_pool(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
     crate::timings::measure(crate::timings::Step::VmStop, None, |_| {
+        // `require_idle` refuses any live run itself, at both of its checks.
         down_observed(
             candidate,
             Some(&|| pool_users::require_idle(&candidate.state_root)),
+            LiveRuns::Interrupt,
         )
     })
+}
+
+/// How long `runtime down` waits for a provider lease that another operation holds,
+/// such as a graph start writing its receipt (HACK-2715 review round 2, seen on a real
+/// VM: `--force` during a start was refused `provider_busy` and worked 0.5 s later).
+const DOWN_LEASE_WAIT: Duration = STARTUP_LEASE_WAIT;
+
+/// The provider lease of `runtime down`. It waits up to `wait` for a briefly held lease;
+/// acquisition admits nothing, and every check still runs under the held lease. On
+/// expiry it tries once more, so the refusal names the holder when the lock records one.
+fn down_lease(root: &Path, wait: Duration) -> Result<state::Lock, CandidateError> {
+    match state::Lock::acquire_until(root, Instant::now() + wait) {
+        Err(error) if error.code == "provider_busy" => state::Lock::acquire(root),
+        acquired => acquired,
+    }
 }
 
 /// `runtime down`. With `idle` (HACK-2535) the check runs under the lease before any
@@ -2707,23 +3162,35 @@ pub(super) fn stop_idle_pool(candidate: &Candidate) -> Result<RuntimeStatus, Can
 /// hostname authority and every publisher) then follow that second check, so a refusal
 /// at either check has changed nothing. Plain `down` releases them before it verifies
 /// the live guest, as before.
+///
+/// With [`LiveRuns::Refuse`] a running pool with a live graph run (or receipts that
+/// cannot be read) is refused under the lease, after the build check and before any
+/// effect: no sample, no release, no stop (HACK-2477). Only a pool that really runs is
+/// refused ([`refuses_live_runs`]): a stopped pool's down only releases the host side,
+/// and a dead provider or a stalled stop is handled as before.
 fn down_observed(
     candidate: &Candidate,
     idle: Option<&dyn Fn() -> Result<(), CandidateError>>,
+    on_live: LiveRuns,
 ) -> Result<RuntimeStatus, CandidateError> {
     // Status is read-only and idempotent down on an uninitialized pool creates nothing.
     let initial = status(candidate)?;
     if initial.phase == "uninitialized" {
         return Ok(initial);
     }
-    let lock = state::Lock::acquire(&root(candidate))?;
-    // Builds take their shared fence only under this lease, so none can start after this.
+    let lock = down_lease(&root(candidate), DOWN_LEASE_WAIT)?;
+    // The provider lease prevents a build from being admitted after this check.
     super::image_build::require_no_active_build(candidate)?;
     if let Some(idle) = idle {
         idle()?;
     }
     let mut owner = Owner::load(candidate)?;
     let stopped = provider_stopped(&owner.phase, initial.process_alive);
+    // Liveness is observed again under the lease: a start that booted the pool after
+    // the lease-free `status` above has finished by now and may have left a live run.
+    if refuses_live_runs(on_live, &owner.phase, || provider_running(&owner))? {
+        pool_users::refuse_live_runs(&candidate.state_root)?;
+    }
     // When there is a pool to stop, one host sample is taken beside the stop, on its own
     // thread, so a start that follows soon need not wait out its admission window
     // (`admission::opening`). It is taken on the unowned basis, which claims nothing about
@@ -2743,7 +3210,7 @@ fn down_observed(
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
-        artifact::verify(candidate)?;
+        artifact::verify_for_stop(candidate)?;
     }
     let release = |owner: &Owner| -> Result<(), CandidateError> {
         super::hostname_authority::managed::stop(candidate, owner)?;
@@ -2757,9 +3224,13 @@ fn down_observed(
         release(&owner)?;
     }
     verify_live(candidate, &owner)?;
-    // Stopping a running pool stops every graph's containers with the guest. This is
-    // reported, not refused: a crash or host reboot ends the same way, and `hack up`
-    // recovers each run (HACK-2456).
+    // Stopping a running pool stops every graph's containers with the guest. Only a
+    // forced down gets here with live runs (HACK-2477); it reports them, as a crash or
+    // host reboot ends the same way. Each run's project recovers it from the ended
+    // boot: `hack up` for Compose (HACK-2456), `hack down --recover` then `hack up` for
+    // a native-authored graph2 run (HACK-2715); nothing records per run here, since the
+    // receipt's own boot and the engine's persisted stopped containers are the evidence
+    // that recovery re-proves. `after_forced_stop` names what applies to each run.
     let live = pool_users::live_graph_runs(&candidate.state_root);
     let peak = read_memory_peak(&candidate.state_root, &owner, |script, args, deadline| {
         agent::exec_until(
@@ -2899,6 +3370,61 @@ fn repair_trees(
     })
 }
 
+/// The outcome of the in-place provider upgrade that native setup applies.
+#[derive(Serialize)]
+pub struct ProviderUpgrade {
+    pub tree: artifact::TreeUpgrade,
+    /// The pool ran idle on the previous build and was stopped for the upgrade.
+    pub stopped_idle_pool: bool,
+    pub runtime: RuntimeStatus,
+}
+
+/// Upgrade a home prepared with a predecessor of this executor's SmolVM pin (see
+/// `artifact::Predecessor`) from the pinned `archive`, in place.
+///
+/// A pool that still runs the previous build is stopped first when nothing uses it
+/// ([`stop_idle_pool`], checked twice under the provider lease, as a stopped-pool share
+/// update does); a pool with a live project run, a pending recovery or an open session is
+/// left running and the upgrade refuses. The upgrade itself then runs under the provider
+/// lock with the pool stopped or uninitialized and no active image build, like
+/// [`repair_provider_trees`], so no provider runs from the tree while it is replaced and
+/// no start can begin meanwhile; a start that boots the pool between the stop and the lock
+/// makes it refuse. Runtime state, disks and volumes are kept.
+pub fn upgrade_provider_tree(
+    candidate: &Candidate,
+    archive: &Path,
+) -> Result<ProviderUpgrade, CandidateError> {
+    const RUNNING: &str = "This home's native pool still runs the previous provider build and is in use, so it was not upgraded. Stop its projects (hack down in each native project, then runtime down --json) and run setup again; volumes and project state are kept.";
+    let before = status(candidate)?;
+    let stopped_idle_pool =
+        before.phase != "uninitialized" && !provider_stopped(&before.phase, before.process_alive);
+    if stopped_idle_pool {
+        stop_idle_pool(candidate).map_err(|error| {
+            CandidateError::new(
+                "provider_upgrade_requires_stopped_runtime",
+                format!("{RUNNING} ({}: {})", error.code, error.message),
+            )
+        })?;
+    }
+    let lock = state::Lock::acquire(&root(candidate))?;
+    super::image_build::require_no_active_build(candidate)?;
+    let current = status(candidate)?;
+    if current.phase != "uninitialized" && !provider_stopped(&current.phase, current.process_alive)
+    {
+        return Err(CandidateError::new(
+            "provider_upgrade_requires_stopped_runtime",
+            RUNNING,
+        ));
+    }
+    lock.verify_path(&root(candidate))?;
+    let tree = artifact::upgrade_tree(candidate, &artifact::SMOLVM, archive, &lock)?;
+    Ok(ProviderUpgrade {
+        tree,
+        stopped_idle_pool,
+        runtime: status(candidate)?,
+    })
+}
+
 /// How many pings, a few seconds apart, a guest agent must leave unanswered before
 /// `down` or `recover` treats it as stopped responding.
 const SILENT_PINGS: u32 = 3;
@@ -2959,7 +3485,7 @@ fn stop_silent_guest(candidate: &Candidate, owner: &mut Owner) -> Result<(), Can
 /// (`run/image-builds/active.lock`), so the lease alone does not prove the engine is idle.
 /// The fence is a `flock`: it is released when the build's processes exit, including on
 /// SIGKILL, so a refusal lasts only while a build process is alive. Callers hold the
-/// operation lease, under which no new build can take the fence.
+/// operation lease, which prevents new build admission.
 fn require_no_build_for_silent_stop(candidate: &Candidate) -> Result<(), CandidateError> {
     super::image_build::require_no_active_build(candidate).map_err(|error| {
         if error.code == "provider_busy" {
@@ -3129,13 +3655,18 @@ fn restore_released_short_home_before_use(candidate: &Candidate) -> Result<(), C
 fn owned_socket_names(owner: &Owner) -> Vec<String> {
     let mut sockets = vec!["agent.sock".to_owned(), "docker.sock".to_owned()];
     if let Some(bridge) = owner.application_bridge {
-        sockets.extend(bridge.guest_paths().into_iter().map(|path| {
-            Path::new(&path)
-                .file_name()
-                .expect("fixed socket name")
-                .to_string_lossy()
-                .into_owned()
-        }));
+        sockets.extend(
+            bridge
+                .guest_paths(owner.socket_layout)
+                .into_iter()
+                .map(|path| {
+                    Path::new(&path)
+                        .file_name()
+                        .expect("fixed socket name")
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+        );
     }
     sockets
 }
@@ -3465,6 +3996,95 @@ mod log_follow_tests;
 mod tests {
     use super::*;
 
+    /// HACK-2715 review round 2 (seen on a real VM): after `runtime down --force`, each
+    /// interrupted native owner that was running is waited for, bounded, and reported as
+    /// exited or still running. Owners that were not running, or cannot be told, are
+    /// not listed, and nothing is reported when none was running.
+    #[test]
+    fn a_forced_stop_waits_for_interrupted_owners_and_names_each() {
+        use std::cell::Cell;
+        let (exits, stays, gone, unknown) = (
+            "b".repeat(32),
+            "a".repeat(32),
+            "c".repeat(32),
+            "d".repeat(32),
+        );
+        let runs = vec![exits.clone(), stays.clone(), gone.clone(), unknown.clone()];
+        let polls = Cell::new(0);
+        let running = |run: &str| {
+            if run == exits {
+                polls.set(polls.get() + 1);
+                return Some(polls.get() < 3);
+            }
+            if run == stays {
+                return Some(true);
+            }
+            if run == gone { Some(false) } else { None }
+        };
+        let started = Instant::now();
+        let owners = settle_interrupted_owners(&runs, running, Duration::from_millis(400)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert_eq!(
+            owners,
+            InterruptedOwners {
+                exited: vec![exits.clone()],
+                running: vec![stays.clone()],
+            }
+        );
+        assert_eq!(
+            settle_interrupted_owners(&runs, |_| Some(false), Duration::from_secs(5)),
+            None
+        );
+        // All owners gone ends the wait early.
+        let started = Instant::now();
+        let polls = Cell::new(0);
+        let owners = settle_interrupted_owners(
+            std::slice::from_ref(&exits),
+            |_| {
+                polls.set(polls.get() + 1);
+                Some(polls.get() < 2)
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(owners.exited, vec![exits]);
+        assert!(owners.running.is_empty());
+    }
+
+    /// HACK-2715 review round 2 (seen on a real VM): `runtime down` waits briefly for a
+    /// lease another operation holds, and refuses `provider_busy` only once the wait ends.
+    #[test]
+    fn runtime_down_waits_briefly_for_a_held_lease() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-down-lease-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let held = state::Lock::acquire(&root).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(held);
+        });
+        let started = Instant::now();
+        let acquired = down_lease(&root, Duration::from_secs(5)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        release.join().unwrap();
+        drop(acquired);
+        let held = state::Lock::acquire(&root).unwrap();
+        let started = Instant::now();
+        let Err(refused) = down_lease(&root, Duration::from_millis(100)) else {
+            panic!("a held lease is refused once the wait ends");
+        };
+        assert_eq!(refused.code, "provider_busy");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        drop(held);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A failed boot's record names the failure by code and by message, so a code shared by
     /// many causes (`provider_state` is any I/O error) can be told apart afterwards.
     #[test]
@@ -3616,9 +4236,15 @@ mod tests {
                 None,
                 super::super::NetworkIntent::Internet,
                 None,
-                Some(share.clone()),
+                Some(
+                    share
+                        .clone()
+                        .with_layout(super::super::PoolLayout::CompactV1)
+                        .unwrap(),
+                ),
             )
             .unwrap();
+            super::super::project_share::check_boot(&owner.project_shares()).unwrap();
             let before = fs::read(root(&candidate).join("owner.json")).unwrap();
             assert_eq!(
                 check_project_share(&candidate, &share).unwrap(),
@@ -3693,7 +4319,9 @@ mod tests {
             }
         }
         let _unlink = Unlink(owner.short_home.clone());
-        owner.additional_project_shares.push(second.clone());
+        let stored_primary = owner.project_share.clone();
+        let stored_second = second.clone().with_layout(owner.socket_layout).unwrap();
+        owner.additional_project_shares.push(stored_second.clone());
         owner.phase = "running".into();
         owner.save(&candidate).unwrap();
         let before = fs::read(root(&candidate).join("owner.json")).unwrap();
@@ -3701,8 +4329,8 @@ mod tests {
         // The primary root disappears while the pool runs.
         fs::remove_dir_all(&primary.project).unwrap();
         let reused = create(&candidate, &primary).unwrap();
-        assert_eq!(reused.project_share.as_ref(), Some(&primary));
-        assert_eq!(reused.additional_project_shares, vec![second.clone()]);
+        assert_eq!(reused.project_share, stored_primary);
+        assert_eq!(reused.additional_project_shares, vec![stored_second]);
         assert_eq!(reused.phase, "running");
         assert_eq!(
             fs::read(root(&candidate).join("owner.json")).unwrap(),
@@ -3711,8 +4339,12 @@ mod tests {
         // The second root is still admitted against the reused owner; its own project is
         // not blocked by the stale neighbor.
         assert!(
-            super::super::project_share::check_request(&reused.project_shares(), Some(&second))
-                .is_ok()
+            super::super::project_share::check_request(
+                reused.socket_layout,
+                &reused.project_shares(),
+                Some(&second)
+            )
+            .is_ok()
         );
         // Booting with the whole set still checks every root live.
         assert_eq!(
@@ -4485,7 +5117,10 @@ printf 'status=%s%s\n' "$status" "$left"
         assert_eq!(owner.token, after.token);
         assert_eq!(owner.storage, after.storage);
         assert_eq!(owner.overlay, after.overlay);
-        assert_eq!(down(&candidate).unwrap().phase, "stopped");
+        assert_eq!(
+            down(&candidate, LiveRuns::Interrupt).unwrap().phase,
+            "stopped"
+        );
         println!(
             "{}",
             json!({"provider_exit_recovered": true, "live_recovery_rejected": true,

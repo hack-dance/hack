@@ -1,5 +1,5 @@
 import { ChildProcess, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -8,21 +8,20 @@ import {
   NativeImageBlocker,
 } from "../../src/backends/native-image-policy.ts";
 import {
-  NATIVE_PROJECT_SHARE_EXTENSION_REQUIRED,
-  preflightNativeProjectSource,
-} from "../../src/backends/native-project-source-preflight.ts";
-import {
   NativeRuntimeRequestError,
   retainNativeRuntimeFailure,
 } from "../../src/backends/native-runtime-client.ts";
+import { markNativeStartLeaseRefusal } from "../../src/backends/native-start-lease.ts";
 import { handleRunCliError } from "../../src/cli/run.ts";
 import { ClosedCliError, HackCliError } from "../../src/lib/cli-result.ts";
 import {
   startupTimingSpawn,
   withCommandTimings,
 } from "../../src/lib/command-timings.ts";
+import type { NativeDetachedStartPhase } from "../../src/lib/native-detached-start-deadline.ts";
 import {
   nativeDetachedUpBranchDropped,
+  nativeDetachedUpBuildProgress,
   nativeDetachedUpFailedServices,
   nativeDetachedUpFailure,
   nativeDetachedUpHookFailed,
@@ -32,12 +31,16 @@ import {
   nativeDetachedUpProgress,
   nativeDetachedUpReady,
   nativeDetachedUpShellVariables,
+  nativeDetachedUpSupersededFailure,
   reportNativeImageDownloadWait,
+  reportNativeImageWork,
+  reportNativeStartLeaseWait,
   runNativeDetachedOwner,
   setNativeDetachedHeartbeatIntervalForTests,
   startNativeDetachedUp,
 } from "../../src/lib/native-detached-up.ts";
 
+import { NativeServiceExitedError } from "../../src/lib/native-service-exited.ts";
 import { NativeAuthoredAttemptLimitError } from "../../src/lib/native-up-refusals.ts";
 
 /**
@@ -81,6 +84,12 @@ async function publishFixturePoolRestart(fixtureMode: string): Promise<void> {
   if (fixtureMode !== "pool-restart-notice") {
     return;
   }
+  // This preflight is specific to the idle-pool fixture. Loading it eagerly
+  // makes every owner, including the deadline probes, pay for its imports.
+  const {
+    NATIVE_PROJECT_SHARE_EXTENSION_REQUIRED,
+    preflightNativeProjectSource,
+  } = await import("../../src/backends/native-project-source-preflight.ts");
   let shared = false;
   await preflightNativeProjectSource({
     runtime: { binary: "/fixture/hack-native", home: "/fixture/home" },
@@ -116,6 +125,25 @@ async function publishFixturePoolRestart(fixtureMode: string): Promise<void> {
   });
 }
 
+/** A start that took over a run which failed after `up` returned hands its record to the launcher. */
+function publishFixtureSupersededFailure(fixtureMode: string): void {
+  if (fixtureMode === "superseded-failure") {
+    nativeDetachedUpSupersededFailure({
+      code: "graph_timeout",
+      service: "api",
+      services: ["api", "worker"],
+      at: 1,
+      reason: "not_ready",
+      generation: "0".repeat(64),
+    });
+  } else if (fixtureMode === "superseded-failure-unsafe") {
+    // Not a valid record (no code): the launcher prints nothing.
+    nativeDetachedUpSupersededFailure({
+      service: "synthetic-private-value",
+      at: 1,
+    });
+  }
+}
 /** HACK-2409: a detached owner hands the pool's hot-reload notice to the launcher. */
 function publishFixtureHotReload(fixtureMode: string): void {
   if (fixtureMode === "hot-reload-off") {
@@ -143,6 +171,40 @@ const DEADLINE_MODES = [
   "images-wait-ceiling",
 ];
 
+const IMAGE_WORK_FINISHED = "image-work-finished";
+const IMAGE_WORK_MS = 2500;
+
+/** Advance synthetic time on IPC progress, independent of host scheduling. */
+function fixtureDeadlineClock(fixtureMode: string, fixtureRoot: string) {
+  if (!DEADLINE_MODES.includes(fixtureMode)) {
+    return;
+  }
+  const { budgetMs, ceilingMs } = fixtureLimits(fixtureMode);
+  const imageLimit = fixtureMode === "slow-images" ? IMAGE_WORK_MS : ceilingMs;
+  let elapsed = 0;
+  let lastPhase: NativeDetachedStartPhase | undefined;
+  let released = false;
+  return (phase?: NativeDetachedStartPhase): number => {
+    if (phase) {
+      if (phase === "images" && lastPhase === "images") {
+        elapsed = Math.min(imageLimit, elapsed + 100);
+      }
+      lastPhase = phase;
+    } else if (fixtureMode === "slow-runtime" && lastPhase === "runtime") {
+      elapsed = budgetMs;
+    } else if (
+      fixtureMode === "slow-images" &&
+      elapsed >= IMAGE_WORK_MS &&
+      !released
+    ) {
+      // The launcher's timer now checks the budget before it can handle ready.
+      writeFileSync(join(fixtureRoot, IMAGE_WORK_FINISHED), "");
+      released = true;
+    }
+    return elapsed;
+  };
+}
+
 /** The launcher's limits for a fixture mode. */
 function fixtureLimits(fixtureMode: string) {
   if (
@@ -168,22 +230,38 @@ function fixtureLimits(fixtureMode: string) {
  * for longer than the launcher's budget with heartbeats, then continues;
  * `slow-runtime` stalls before image work; `images-ceiling` builds forever.
  */
-async function reportFixturePhases(fixtureMode: string): Promise<void> {
+async function reportFixturePhases(
+  fixtureMode: string,
+  fixtureRoot: string,
+  hasStopped: () => boolean
+): Promise<void> {
   if (!DEADLINE_MODES.includes(fixtureMode)) {
     return;
   }
-  setNativeDetachedHeartbeatIntervalForTests(100);
+  if (fixtureMode === "slow-runtime") {
+    // Model the loaded Mac: the first phase arrives after the full runtime
+    // budget would have expired if the fixture clock still counted startup.
+    await Bun.sleep(fixtureLimits(fixtureMode).budgetMs + 250);
+  }
+  setNativeDetachedHeartbeatIntervalForTests(10);
   nativeDetachedUpProgress("input");
   nativeDetachedUpProgress("runtime");
   if (fixtureMode === "slow-runtime") {
     return;
+  }
+  if (fixtureMode !== "images-wait-ceiling") {
+    reportNativeImageWork(["docker.io/fixture/image:stable"]);
   }
   nativeDetachedUpProgress("images");
   if (fixtureMode === "images-wait-ceiling") {
     reportNativeImageDownloadWait("docker.io/fixture/image:stable");
   }
   if (fixtureMode === "slow-images") {
-    await Bun.sleep(2500);
+    const finished = join(fixtureRoot, IMAGE_WORK_FINISHED);
+    while (!(hasStopped() || existsSync(finished))) {
+      await Bun.sleep(10);
+    }
+    reportNativeImageWork([]);
     nativeDetachedUpProgress("services");
   }
 }
@@ -462,6 +540,7 @@ if (role === "channel-holder") {
         ],
         limits: fixtureLimits(mode),
         heartbeatStaleMs: 400,
+        deadlineNow: fixtureDeadlineClock(mode, root),
         unwindMs: 3000,
       });
     process.exitCode =
@@ -469,7 +548,13 @@ if (role === "channel-holder") {
         ? await withCommandTimings(join(root, "timings.jsonl"), launch)
         : await launch();
   } catch (error) {
+    if (mode === "build-progress" && process.env.FIXTURE_TEXT_OUTPUT) {
+      process.stderr.write(`${String(error)}\n`);
+    }
     process.exitCode = [
+      ...(mode === "build-progress" && !process.env.FIXTURE_TEXT_OUTPUT
+        ? ["build-progress"]
+        : []),
       "authored-attempt-limit",
       "wrapped-failure",
       "wrapped-static-failure",
@@ -481,6 +566,11 @@ if (role === "channel-holder") {
       "immediate-failure",
       "exit-first-failure",
       "failed-services",
+      "lease-busy",
+      "wrapped-lease-busy",
+      "exited-service",
+      "exited-service-zero",
+      "exited-service-inadmissible",
       "image-batch-errors",
       "prestart-refusal",
       "prestart-after-runtime",
@@ -502,7 +592,11 @@ if (role === "channel-holder") {
     args: Bun.argv.slice(5),
     run: async () => {
       const done = Promise.withResolvers<number>();
-      const stop = () => done.resolve(0);
+      let stopped = false;
+      const stop = () => {
+        stopped = true;
+        done.resolve(0);
+      };
       let stopSignals = 0;
       const terminate = () => {
         stopSignals += 1;
@@ -688,6 +782,70 @@ if (role === "channel-holder") {
         process.off("SIGTERM", terminate);
         return 1;
       }
+      if (mode === "lease-busy" || mode === "wrapped-lease-busy") {
+        // HACK-2724: the start waited on another project's stop and said so
+        // once, though two of its requests waited, then gave up with nothing
+        // admitted. A wrapped refusal is an unconfirmed exit cleanup instead.
+        reportNativeStartLeaseWait("project-stop");
+        reportNativeStartLeaseWait("start");
+        const busy = new NativeRuntimeRequestError({
+          message: "synthetic-private-value",
+          nativeCode: "provider_busy",
+          nativeMessage:
+            "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.",
+        });
+        if (mode === "lease-busy") {
+          markNativeStartLeaseRefusal(busy);
+        }
+        await nativeDetachedUpFailure(
+          mode === "lease-busy"
+            ? busy
+            : retainNativeRuntimeFailure({
+                error: new ClosedCliError("synthetic-private-value"),
+                original: busy,
+              })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
+      if (mode === "exited-service" || mode === "exited-service-zero") {
+        // HACK-2194: the service's own process exited. Its name and exit code
+        // cross IPC; its output, kept in the owner's message, never does.
+        nativeDetachedUpFailedServices(["api", "web"]);
+        const exited = new NativeServiceExitedError({
+          exited: [
+            { service: "web", exitCode: mode === "exited-service" ? 1 : 0 },
+          ],
+          alsoFailed: ["api", "web"],
+          nativeCode: "engine_rejected",
+          detached: false,
+        });
+        exited.message += "\nsynthetic-private-value";
+        await nativeDetachedUpFailure(exited);
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
+      if (mode === "exited-service-inadmissible") {
+        // A service-exited report that cannot cross IPC (its runtime code
+        // fails the code rule) falls back to the runtime failure it replaced.
+        nativeDetachedUpFailedServices(["web"]);
+        await nativeDetachedUpFailure(
+          new NativeServiceExitedError({
+            exited: [{ service: "web", exitCode: 1 }],
+            nativeCode: "Not A Code",
+            detached: false,
+            original: new NativeRuntimeRequestError({
+              message: "synthetic-private-value",
+              nativeCode: "engine_rejected",
+            }),
+          })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
       if (mode === "unsafe-failure") {
         for (const value of [
           {
@@ -728,6 +886,44 @@ if (role === "channel-holder") {
               startupPhase: "unknown-phase",
             },
           },
+          // Exited services only with their own reason, and only names and
+          // integer exit codes.
+          {
+            kind: "failure",
+            data: {
+              code: "engine_rejected",
+              exitedServices: [{ service: "web", exitCode: 1 }],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [{ service: "web", exitCode: "1" }],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [
+                {
+                  service: "web",
+                  exitCode: 1,
+                  stderr: "synthetic-private-value",
+                },
+              ],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [
+                { service: "synthetic private value", exitCode: 1 },
+              ],
+            },
+          },
         ]) {
           process.send?.(value);
         }
@@ -764,10 +960,39 @@ if (role === "channel-holder") {
         // handoff, with the real owner handler still processing that accept.
         process.prependListener("message", cancelAtAccept);
       }
-      await reportFixturePhases(mode);
+      if (mode === "build-progress") {
+        process.send?.({
+          kind: "build-settled",
+          outcome: "failed",
+          durationMs: 500,
+          services: ["private-build-line"],
+          extra: "this field is forbidden",
+        });
+        nativeDetachedUpBuildProgress({
+          services: ["worker"],
+          outcome: "failed",
+          durationMs: 1500,
+        });
+        nativeDetachedUpBuildProgress({
+          services: ["web"],
+          outcome: "cancelled",
+          durationMs: 2000,
+        });
+        await nativeDetachedUpFailure(
+          new NativeRuntimeRequestError({
+            message: "fixture failure",
+            nativeCode: "native_build_failed",
+          })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
+      await reportFixturePhases(mode, root, () => stopped);
       publishFixtureProfileNotice(mode);
       publishFixtureBranchDropped(mode);
       publishFixtureHotReload(mode);
+      publishFixtureSupersededFailure(mode);
       await publishFixturePoolRestart(mode);
       sendUnsafePrestartRefusals(mode);
       if (
@@ -778,6 +1003,8 @@ if (role === "channel-holder") {
           "branch-dropped",
           "hot-reload-off",
           "hot-reload-unsafe",
+          "superseded-failure",
+          "superseded-failure-unsafe",
           "restart-action",
           "cancel-at-accept",
           "shell-names",

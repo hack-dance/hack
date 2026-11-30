@@ -34,6 +34,11 @@ export async function preflightNativeProjectSource(opts: {
   readonly projectRoot: string;
   readonly signal?: AbortSignal;
   readonly invoke?: typeof invokeNativeRuntime;
+  /** Active publications in the selected services, including any held by this run. */
+  readonly bridgeDemand?: {
+    readonly services: Readonly<Record<string, number>>;
+    readonly run?: string;
+  };
   /**
    * Where the idle-pool restart line goes. By default a detached start's owner hands
    * it to the launching CLI over the validated owner notice channel, which prints it
@@ -42,7 +47,7 @@ export async function preflightNativeProjectSource(opts: {
   readonly notice?: (line: string) => void;
   /** Names the projects of live runs in a refusal; see `describeLivePoolRuns`. */
   readonly describe?: (runs: readonly string[]) => Promise<string>;
-}): Promise<void> {
+}): Promise<boolean> {
   const invoke = opts.invoke ?? invokeNativeRuntime;
   const check = () =>
     invoke({
@@ -54,6 +59,9 @@ export async function preflightNativeProjectSource(opts: {
         "--project-share",
         opts.projectRoot,
         "--unfiltered-source",
+        ...(opts.bridgeDemand
+          ? ["--bridge-demand", JSON.stringify(opts.bridgeDemand)]
+          : []),
         "--json",
       ],
       timeoutMs: 5000,
@@ -86,6 +94,7 @@ export async function preflightNativeProjectSource(opts: {
       "Native source admission returned an invalid receipt; startup hooks were not run."
     );
   }
+  return result.pool_initialized;
 }
 
 async function addNativeProjectShare(opts: {

@@ -639,7 +639,15 @@ bridge to the container's target port, after the graph is ready. The rules:
   `graph_port_publication` before VM boot, including detached `up`; keep those
   projects on the Compose backend.
 - One graph publishes at most 16 ports. Routes and published ports share the
-  pool's 32 application bridge sockets.
+  pool's application bridge sockets across every project. A fresh development
+  project pool normally has 16 application and eight dependency sockets, with
+  a combined maximum of 32. If spare sockets would exceed the boot command-line
+  budget, the pool uses the requested counts. A running pool keeps its count.
+  A selection above the pool's application capacity gets `bridge_conflict`.
+  When other assignments leave too few free, `hack up` returns
+  `bridge_capacity_exhausted` before startup hooks, image acquisition or graph
+  start. A targeted append can reuse its selected services' slots. Running
+  projects keep serving. Stop a project using the sockets or select fewer services.
 - Two active services, two graphs in the same pool, or a graph and any other
   host process cannot hold the same host port. Before graph admission, and again
   under the provider lease just before binding, native refuses a host port that

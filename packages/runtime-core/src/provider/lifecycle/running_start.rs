@@ -55,6 +55,8 @@ pub(super) struct StartRequest<'a> {
     pub(super) dependencies: super::super::dependency_socket::Request,
     pub(super) project_share: Option<&'a super::super::ProjectShareIntent>,
     pub(super) amd64_emulation: bool,
+    /// The retained run this start restores, whose own bridge slots stay available to it.
+    pub(super) own_run: Option<&'a str>,
 }
 
 impl StartRequest<'_> {
@@ -71,6 +73,21 @@ impl StartRequest<'_> {
         self.bridges.check(owner.application_bridge)?;
         super::super::network_intent::check_request(&owner.network, self.network)?;
         self.dependencies.check(owner.dependency_sockets)
+    }
+
+    /// A minimum bridge request also needs that many slots free of other runs in the
+    /// running pool. Read the registry once under the lease for either request kind.
+    pub(super) fn check_bridge_registry(
+        &self,
+        candidate: &Candidate,
+        owner: &Owner,
+    ) -> Result<(), CandidateError> {
+        match self.bridges.required_free() {
+            Some(required) => {
+                super::super::graph::require_free_slots(candidate, owner, required, self.own_run)
+            }
+            None => super::super::graph::verify_owner_registry(candidate, owner),
+        }
     }
 }
 
@@ -157,7 +174,7 @@ pub(super) fn resume_leased(
     // `select` verified this provider; `verify_running` below checks it again.
     request.check(&owner, true)?;
     verify_running(candidate, &owner)?;
-    super::super::graph::verify_owner_registry(candidate, &owner)?;
+    request.check_bridge_registry(candidate, &owner)?;
     super::super::dependency_socket::verify(candidate, &owner)?;
     verify_trees(candidate, &owner, lock)?;
     super::super::network_tools::verify(candidate)?;

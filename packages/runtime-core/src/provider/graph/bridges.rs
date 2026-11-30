@@ -162,6 +162,107 @@ pub(in crate::provider) fn verify_owner_registry(
     Ok(())
 }
 
+/// Active routes and published ports by selected service. An append can reuse only
+/// the assignments for those services on its own run, never a sibling's slots.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeDemand {
+    run: Option<String>,
+    services: BTreeMap<String, u8>,
+}
+
+impl BridgeDemand {
+    pub(in crate::provider) fn total(&self) -> Result<super::super::BridgeIntent, CandidateError> {
+        let invalid = || error("invalid_arguments", "Invalid project bridge demand.");
+        if self.run.as_ref().is_some_and(|run| !hex(run, 32))
+            || self
+                .services
+                .iter()
+                .any(|(name, n)| name.is_empty() || name.len() > 128 || *n == 0)
+        {
+            return Err(invalid());
+        }
+        let total = self
+            .services
+            .values()
+            .try_fold(0u8, |sum, n| sum.checked_add(*n))
+            .ok_or_else(invalid)?;
+        super::super::BridgeIntent::new(total)
+    }
+
+    pub(in crate::provider) fn check(
+        &self,
+        candidate: &Candidate,
+        owner: &state::Owner,
+        total: super::super::BridgeIntent,
+    ) -> Result<(), CandidateError> {
+        super::super::bridge::Request::Minimum(total).check(owner.application_bridge)?;
+        let capacity = owner.application_bridge.map_or(0, |bridge| bridge.slots);
+        let store = read_owner_registry(candidate, &owner.token, capacity, false)?;
+        let needed = self.additional_slots(&store);
+        require_available(capacity, store.slots.len(), needed)
+    }
+
+    fn additional_slots(&self, store: &Store) -> usize {
+        let mut needs = self.services.clone();
+        for held in store
+            .slots
+            .values()
+            .filter(|held| Some(&held.run) == self.run.as_ref())
+        {
+            if let Some(remaining) = needs.get_mut(&held.service) {
+                *remaining = remaining.saturating_sub(1);
+            }
+        }
+        needs.values().map(|n| usize::from(*n)).sum()
+    }
+}
+
+/// Refuse a start that needs `required` application bridge sockets when other runs
+/// already hold more of the running pool's slots than that leaves free (U13). `own_run`
+/// is the run this start restores, whose own slots stay available to it.
+///
+/// Early and advisory: it reads the validated registry and reserves nothing. Slot
+/// reservation at graph start, under the provider mutation lock, stays the authority,
+/// so a run that takes slots after this check still meets `bridge_capacity_exhausted`
+/// there. A pool without bridges, or a start needing none, passes.
+pub(in crate::provider) fn require_free_slots(
+    candidate: &Candidate,
+    owner: &state::Owner,
+    required: u8,
+    own_run: Option<&str>,
+) -> Result<(), CandidateError> {
+    let Some(intent) = owner.application_bridge else {
+        return Ok(());
+    };
+    let store = read_owner_registry(candidate, &owner.token, intent.slots, false)?;
+    check_free_slots(&store, intent.slots, required, own_run)
+}
+
+fn check_free_slots(
+    store: &Store,
+    capacity: u8,
+    required: u8,
+    own_run: Option<&str>,
+) -> Result<(), CandidateError> {
+    let held = store
+        .slots
+        .values()
+        .filter(|a| Some(a.run.as_str()) != own_run)
+        .count();
+    require_available(capacity, held, usize::from(required))
+}
+
+fn require_available(capacity: u8, held: usize, required: usize) -> Result<(), CandidateError> {
+    if required <= usize::from(capacity).saturating_sub(held) {
+        return Ok(());
+    }
+    Err(error(
+        "bridge_capacity_exhausted",
+        "The running native pool has too few free application bridge sockets for the selected routes and published ports. Stop a project using those sockets or select fewer services, then retry.",
+    ))
+}
+
 fn read_owner_registry(
     candidate: &Candidate,
     owner: &str,
@@ -1766,6 +1867,62 @@ mod tests {
             )]),
         }
     }
+    #[test]
+    fn a_start_counts_only_the_slots_other_runs_hold() {
+        // Project A's run holds slots 0..3 (fixture slot 0 plus two more).
+        let mut store = fixture();
+        let a = "b".repeat(32);
+        for slot in [1, 2] {
+            let mut held = store.slots[&0].clone();
+            held.reservation = format!("{slot:032x}");
+            held.service = format!("web-{slot}");
+            store.slots.insert(slot, held);
+        }
+        validate(&store, "owner", 32).unwrap();
+        let before = serde_json::to_value(&store).unwrap();
+        // B's 6 routes and 3 ports fit beside A in a 32-slot pool, exactly up to the edge.
+        check_free_slots(&store, 32, 9, None).unwrap();
+        check_free_slots(&store, 32, 29, None).unwrap();
+        // One more is refused early, and the check changes nothing A holds.
+        assert_eq!(
+            check_free_slots(&store, 32, 30, None).unwrap_err().code,
+            "bridge_capacity_exhausted"
+        );
+        assert_eq!(
+            check_free_slots(&store, 12, 10, None).unwrap_err().code,
+            "bridge_capacity_exhausted"
+        );
+        assert_eq!(serde_json::to_value(&store).unwrap(), before);
+        // A restore of A itself keeps its own slots available.
+        check_free_slots(&store, 12, 12, Some(&a)).unwrap();
+        // Released slots return to the pool.
+        store.slots.retain(|_, held| held.run != a);
+        check_free_slots(&store, 12, 12, None).unwrap();
+    }
+    #[test]
+    fn append_credits_only_selected_publications_on_the_same_run() {
+        let mut store = fixture();
+        let run = store.slots[&0].run.clone();
+        let mut sibling = store.slots[&0].clone();
+        sibling.service = "sibling".into();
+        store.slots.insert(1, sibling);
+        let mut demand = BridgeDemand {
+            run: Some(run),
+            services: BTreeMap::from([("web".into(), 1), ("new".into(), 2)]),
+        };
+        assert_eq!(demand.total().unwrap().slots, 3);
+        assert_eq!(demand.additional_slots(&store), 2);
+        assert_eq!(
+            require_available(3, store.slots.len(), demand.additional_slots(&store))
+                .unwrap_err()
+                .code,
+            "bridge_capacity_exhausted"
+        );
+        require_available(4, store.slots.len(), demand.additional_slots(&store)).unwrap();
+        demand.run = Some("f".repeat(32));
+        assert_eq!(demand.additional_slots(&store), 3);
+    }
+
     #[test]
     fn loopback_bridges_coexist_with_routes_but_own_one_host_port_each() {
         let mut store = fixture();

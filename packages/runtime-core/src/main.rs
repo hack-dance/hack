@@ -105,7 +105,7 @@ Usage:
   hack-local runtime probe|up --profile research|development [--json]
   hack-local runtime up --profile research|development [--bridge-sockets <1..32> | --minimum-bridge-sockets <1..32>] [--dependency-sockets <1..32> | --minimum-dependency-sockets <1..32>] [--json]
   hack-local runtime up --profile development --project-share <exact-project-root> --unfiltered-source [--json]
-  hack-local runtime check-project-share --project-share <exact-project-root> --unfiltered-source --json
+  hack-local runtime check-project-share --project-share <exact-project-root> --unfiltered-source [--bridge-demand <json>] --json
   hack-local runtime project-share add --project-share <exact-project-root> --unfiltered-source --json
   hack-local runtime project-share remove --project-share <absolute-recorded-root> --json
   hack-local graph serve|run ... --shared-source
@@ -699,14 +699,27 @@ fn run() -> Result<(), CandidateError> {
             "--project-share",
             project,
             "--unfiltered-source",
+            options @ ..,
             "--json",
         ] => {
+            let bridges = match options {
+                [] => None,
+                ["--bridge-demand", demand] if demand.len() <= 16 * 1024 => {
+                    Some(serde_json::from_str(demand).map_err(|_| {
+                        CandidateError::new("invalid_arguments", "Invalid project bridge demand.")
+                    })?)
+                }
+                _ => return Err(CandidateError::new("invalid_arguments", HELP)),
+            };
             let share =
                 hack_runtime_core::provider::ProjectShareIntent::approve(Path::new(project), true)?;
-            print_json(&hack_runtime_core::provider::check_project_share(
-                &discover_candidate(&requested)?,
-                &share,
-            )?)?;
+            print_json(
+                &hack_runtime_core::provider::check_project_share_with_bridges(
+                    &discover_candidate(&requested)?,
+                    &share,
+                    bridges.as_ref(),
+                )?,
+            )?;
         }
         [
             "runtime",

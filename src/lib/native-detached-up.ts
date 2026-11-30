@@ -82,6 +82,7 @@ import {
 } from "./native-detached-stderr.ts";
 import { NATIVE_ROOT_DOTENV_IGNORED_NOTICE } from "./native-environment-notices.ts";
 import {
+  NATIVE_BUILD_COPY_PRIVATE_RECOVERY,
   NATIVE_BUILDER_NOT_PREPARED,
   nativeBuilderMissingDetachedRefusal,
 } from "./native-image-builder.ts";
@@ -728,6 +729,10 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     ? ` Failed during startup: ${failure.failedServices.join(", ")}. A detached start does not keep service output; run hack up without -d in a terminal to see each failed service's last lines (managed values redacted, not saved).`
     : "";
   const code = failure.causeCode ?? failure.code;
+  const recovery =
+    code === "native_build_copy_private"
+      ? `\n${NATIVE_BUILD_COPY_PRIVATE_RECOVERY}\n`
+      : " ";
   return new HackCliError({
     ...(failure.causeCode
       ? {
@@ -742,7 +747,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
       code === "graph_starting"
         ? "E_NATIVE_STILL_STARTING"
         : "E_STARTUP_INCOMPLETE",
-    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed} ${NATIVE_IDLE_POOL_NOTE}`,
+    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${NATIVE_IDLE_POOL_NOTE}`,
   });
 }
 

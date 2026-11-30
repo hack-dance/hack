@@ -47,3 +47,75 @@ export class NativeAuthoredReservedStartError extends Error {
     this.name = "NativeAuthoredReservedStartError";
   }
 }
+
+/**
+ * A `hack down` that took over a lost frontend's stop ran the project's
+ * `down.before`, and it failed (HACK-2780). As for the frontend's own stop, a
+ * failed `down.before` vetoes the stop: nothing was stopped and the project
+ * still runs. The phase is journaled and never runs again; the next `hack
+ * down` stops the project without its down hooks, as a second Ctrl-C does.
+ */
+export class NativeAuthoredDownBeforeFailedError extends Error {
+  constructor() {
+    super("Native down.before failed; nothing was stopped. Values omitted.");
+    this.name = "NativeAuthoredDownBeforeFailedError";
+  }
+}
+
+/**
+ * A lost frontend's graph owner still runs the project, and this command
+ * may not take over its stop (`hack down --recover`, HACK-2780): plain `hack
+ * down` does. Nothing was changed.
+ */
+export class NativeAuthoredTakeoverRequiredError extends Error {
+  constructor() {
+    super(
+      "Native graph owner still runs after its foreground was lost; plain down stops it. Values omitted."
+    );
+    this.name = "NativeAuthoredTakeoverRequiredError";
+  }
+}
+
+/**
+ * The run's hook selection or authored identity changed since it started
+ * (HACK-2780): a takeover never runs the edited hooks in place of the ones the
+ * run started with. The phase is journaled as not run, so, as after a failed
+ * `down.before`, the next `hack down` stops without down hooks.
+ */
+export class NativeAuthoredHookChangedError extends Error {
+  constructor() {
+    super(
+      "Native hook selection changed since the run started; values omitted. No hook was run."
+    );
+    this.name = "NativeAuthoredHookChangedError";
+  }
+}
+
+/**
+ * A down hook of a lost frontend's stop has an intent and no known
+ * completion: an earlier `hack down` was interrupted while it ran (HACK-2780).
+ * No hook is replayed and no completion is inferred; the project keeps
+ * running and its evidence is retained.
+ */
+export class NativeAuthoredHookUnknownError extends Error {
+  constructor() {
+    super(
+      "Native down hook completion is unknown; nothing was replayed. Values omitted."
+    );
+    this.name = "NativeAuthoredHookUnknownError";
+  }
+}
+
+/**
+ * The run's inputs cannot be acquired for a takeover's down hook (HACK-2780):
+ * its project file or environment selection cannot be read now. Nothing was
+ * journaled or stopped; the same command works once they can be read again.
+ */
+export class NativeAuthoredHookInputsUnavailableError extends Error {
+  constructor() {
+    super(
+      "Native hook inputs are unavailable; nothing was run. Values omitted."
+    );
+    this.name = "NativeAuthoredHookInputsUnavailableError";
+  }
+}

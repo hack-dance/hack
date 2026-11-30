@@ -17,6 +17,11 @@ import {
   type NativeHookResult,
 } from "../lib/native-host-hook-runner.ts";
 import { nativeHostProcessProofIssued } from "./native-authored-host-processes.ts";
+import {
+  isCapturedNativeAuthoredProcess,
+  type NativeAuthoredProcessIncarnation,
+  parseNativeAuthoredProcessIncarnation,
+} from "./native-authored-process-incarnation.ts";
 
 const LIMIT = 8192;
 const issuedPermits = new WeakSet<object>();
@@ -180,7 +185,15 @@ export type NativeAuthoredHookOwner = {
   }) => Promise<void>;
   readonly graphEntered: () => Promise<void>;
   readonly graphRemoved: () => Promise<void>;
-  readonly graphChild: (group: number) => Promise<void>;
+  /**
+   * Record the graph owner's process group. With its captured incarnation
+   * (HACK-2780) the record is version 2, so a later `hack down` can tell the
+   * exact owner from a reused PID once this frontend is gone.
+   */
+  readonly graphChild: (
+    group: number,
+    original?: NativeAuthoredProcessIncarnation
+  ) => Promise<void>;
   readonly graphSettled: () => void;
   /** Only a known nonpending journal and separately proven graph absence may retire. */
   readonly retire: () => Promise<void>;
@@ -389,21 +402,39 @@ export async function createNativeAuthoredHookOwner(
       });
       entered = true;
     },
-    async graphChild(group) {
+    async graphChild(group, original) {
       if (
         !entered ||
         graphGroup !== undefined ||
         !Number.isSafeInteger(group) ||
-        group < 1
+        group < 1 ||
+        (original !== undefined &&
+          !(
+            isCapturedNativeAuthoredProcess(original) &&
+            original.pid === group &&
+            original.group === group &&
+            original.parent === record.pid
+          ))
       ) {
         return refuse();
       }
-      await append("graph-child", {
-        version: 1,
-        kind: "native-authored-hook-graph-child",
-        run,
-        group,
-      });
+      await append(
+        "graph-child",
+        original === undefined
+          ? {
+              version: 1,
+              kind: "native-authored-hook-graph-child",
+              run,
+              group,
+            }
+          : {
+              version: 2,
+              kind: "native-authored-hook-graph-child",
+              run,
+              group,
+              original,
+            }
+      );
       graphGroup = group;
     },
     graphSettled() {
@@ -547,21 +578,47 @@ async function recoverGraphChild(
     return refuse();
   }
   const child = await capture(path);
-  const record: unknown = JSON.parse(child.text);
+  const { group } = parseGraphChild(JSON.parse(child.text), run);
+  requireAbsentGroup(group);
+  groups.push(group);
+  return [entered.pin, child.pin];
+}
+
+/** Version 1 names the group; version 2 (HACK-2780) also the exact owner. */
+function parseGraphChild(
+  value: unknown,
+  run: string
+): {
+  readonly group: number;
+  readonly original: NativeAuthoredProcessIncarnation | null;
+} {
   if (
-    !(isRecord(record) && keys(record, "group,kind,run,version")) ||
-    record.version !== 1 ||
-    record.kind !== "native-authored-hook-graph-child" ||
-    record.run !== run ||
-    typeof record.group !== "number" ||
-    !Number.isSafeInteger(record.group) ||
-    record.group < 1
+    !(
+      isRecord(value) &&
+      keys(
+        value,
+        value.version === 2
+          ? "group,kind,original,run,version"
+          : "group,kind,run,version"
+      )
+    ) ||
+    (value.version !== 1 && value.version !== 2) ||
+    value.kind !== "native-authored-hook-graph-child" ||
+    value.run !== run ||
+    typeof value.group !== "number" ||
+    !Number.isSafeInteger(value.group) ||
+    value.group < 1
   ) {
     return refuse();
   }
-  requireAbsentGroup(record.group);
-  groups.push(record.group);
-  return [entered.pin, child.pin];
+  if (value.version === 1) {
+    return { group: value.group, original: null };
+  }
+  const original = parseNativeAuthoredProcessIncarnation(value.original);
+  if (original.pid !== value.group || original.group !== value.group) {
+    return refuse();
+  }
+  return { group: value.group, original };
 }
 
 async function optionalCapture(
@@ -676,4 +733,257 @@ export async function retireNativeAuthoredRecoveredHooks(
   }
   await unlink(ownerPath(store));
   await synchronizeDirectories(store.held);
+}
+
+/** What a phase of a lost frontend's hook journal shows (HACK-2780). */
+export type NativeAuthoredHookPhaseState = "none" | "unknown" | "ok" | "failed";
+export type NativeAuthoredLostHookJournal = {
+  /** The frontend that owned the hooks: its PID and UID, and hook selection. */
+  readonly owner: {
+    readonly pid: number;
+    readonly uid: number;
+    readonly selection: string;
+  };
+  /** The graph owner's group, and its exact incarnation from a version 2 record. */
+  readonly graph: {
+    readonly group: number;
+    readonly original: NativeAuthoredProcessIncarnation | null;
+  } | null;
+  readonly graphRemoved: boolean;
+  readonly phases: Readonly<
+    Record<NativeHookPhase, NativeAuthoredHookPhaseState>
+  >;
+};
+
+async function phaseState(
+  store: Store,
+  owner: Owner,
+  phase: NativeHookPhase
+): Promise<NativeAuthoredHookPhaseState> {
+  const intent = await optionalCapture(
+    join(store.root.path, `${owner.run}.hook-${phase}-intent.json`)
+  );
+  const complete = await optionalCapture(
+    join(store.root.path, `${owner.run}.hook-${phase}-complete.json`)
+  );
+  if (!intent) {
+    if (complete) {
+      return refuse();
+    }
+    return "none";
+  }
+  const value: unknown = JSON.parse(intent.text);
+  if (
+    !(isRecord(value) && keys(value, "kind,phase,run,selection,version")) ||
+    value.version !== 1 ||
+    value.kind !== "native-authored-hook-intent" ||
+    value.phase !== phase ||
+    value.run !== owner.run ||
+    value.selection !== owner.selection
+  ) {
+    return refuse();
+  }
+  if (!complete) {
+    return "unknown";
+  }
+  const done: unknown = JSON.parse(complete.text);
+  knownCompletion(done, intent.pin, owner.run, phase);
+  const result = (done as { readonly result: NativeHookResult }).result;
+  return result.exitCode === 0 && !result.timedOut && !result.canceled
+    ? "ok"
+    : "failed";
+}
+
+/**
+ * Read-only view of a hook journal whose frontend may be gone (HACK-2780).
+ * It grants nothing: a `hack down` that takes over the stop still proves the
+ * frontend lost and holds the recovery locks before it writes anything.
+ */
+export async function readNativeAuthoredLostHookJournal(
+  store: Store,
+  run: string
+): Promise<NativeAuthoredLostHookJournal | null> {
+  const saved = await optionalCapture(ownerPath(store));
+  if (!saved) {
+    return null;
+  }
+  const owner = parseOwner(JSON.parse(saved.text));
+  if (
+    owner.run !== run ||
+    owner.project !== store.projectRoot ||
+    owner.branch !== store.branch
+  ) {
+    return refuse();
+  }
+  const entered = await optionalCapture(
+    join(store.root.path, `${run}.hook-graph-entered.json`)
+  );
+  const child = entered
+    ? await optionalCapture(
+        join(store.root.path, `${run}.hook-graph-child.json`)
+      )
+    : undefined;
+  const phases = {} as Record<NativeHookPhase, NativeAuthoredHookPhaseState>;
+  for (const phase of NATIVE_HOOK_PHASES) {
+    phases[phase] = await phaseState(store, owner, phase);
+  }
+  await unchanged(saved.pin);
+  return {
+    owner: { pid: owner.pid, uid: owner.uid, selection: owner.selection },
+    graph: child ? parseGraphChild(JSON.parse(child.text), run) : null,
+    graphRemoved:
+      (await optionalCapture(
+        join(store.root.path, `${run}.hook-graph-removed.json`)
+      )) !== undefined,
+    phases,
+  };
+}
+
+export type NativeAuthoredSuccessorHooks = {
+  readonly state: () => NativeAuthoredLostHookJournal;
+  /** Run one down phase in the journal's own formats, at most once. */
+  readonly phase: (opts: {
+    readonly phase: "down.before" | "down.after";
+    readonly prepare: (
+      child: (group: number) => Promise<void>
+    ) => Promise<() => Promise<NativeHookResult>>;
+    readonly assertFresh: () => Promise<void>;
+  }) => Promise<NativeHookResult>;
+  readonly graphRemoved: () => Promise<void>;
+};
+
+/**
+ * The writer a `hack down` uses after it took over the stop of a lost
+ * frontend (HACK-2780). Called only under the recovery and mutation locks,
+ * after the frontend's admission was proven interrupted. It appends to the
+ * same journal with the same records the frontend writes (intent, captured
+ * child groups, known completion), bound to the frontend's owner record and
+ * hook selection, so recovery retires them like the frontend's own. A phase
+ * runs at most once: `down.before` only after a successful `up.after` and
+ * before native removal, `down.after` only after a successful `down.before`
+ * and native removal. An uncertain outcome stays unknown, as in the frontend.
+ */
+export async function openNativeAuthoredSuccessorHooks(
+  store: Store,
+  run: string
+): Promise<NativeAuthoredSuccessorHooks> {
+  const saved = await optionalCapture(ownerPath(store));
+  if (!saved) {
+    return refuse();
+  }
+  const owner = parseOwner(JSON.parse(saved.text));
+  let current = await readNativeAuthoredLostHookJournal(store, run);
+  if (!current || current.owner.selection !== owner.selection) {
+    return refuse();
+  }
+  const pins: NativeHookFilePin[] = [saved.pin];
+  const check = async () => {
+    await store.check();
+    for (const pin of pins) {
+      await unchanged(pin);
+    }
+    await store.check();
+  };
+  const append = async (suffix: string, value: unknown) => {
+    const target = join(store.root.path, `${run}.hook-${suffix}.json`);
+    const text = JSON.stringify(value);
+    if (Buffer.byteLength(text) > LIMIT) {
+      return refuse();
+    }
+    await check();
+    await absent(target);
+    const info = await writeExclusive(target, text);
+    const read = await capture(target);
+    const observed = pinMetadata.get(read.pin);
+    if (!(observed && sameFile(info, observed)) || read.text !== text) {
+      return refuse();
+    }
+    pins.push(read.pin);
+    await synchronizeDirectories(store.held);
+    await check();
+    return read.pin;
+  };
+  const refresh = async () => {
+    const fresh = await readNativeAuthoredLostHookJournal(store, run);
+    if (!fresh || fresh.owner.selection !== owner.selection) {
+      return refuse();
+    }
+    current = fresh;
+    return fresh;
+  };
+  const writer: NativeAuthoredSuccessorHooks = {
+    state: () => current ?? refuse(),
+    async phase(opts) {
+      const state = await refresh();
+      const phase = opts.phase;
+      if (
+        phase === "down.before"
+          ? !(
+              state.phases["up.after"] === "ok" &&
+              state.phases["down.before"] === "none" &&
+              !state.graphRemoved
+            )
+          : !(
+              state.phases["down.before"] === "ok" &&
+              state.phases["down.after"] === "none" &&
+              state.graphRemoved
+            )
+      ) {
+        return refuse();
+      }
+      let children = 0;
+      let intent: NativeHookFilePin | undefined;
+      const execute = await opts.prepare(async (group: number) => {
+        if (!(intent && Number.isSafeInteger(group)) || group < 1) {
+          return refuse();
+        }
+        const ordinal = children++;
+        await append(`${phase}-child-${ordinal}`, {
+          version: 1,
+          kind: "native-authored-hook-child",
+          run,
+          phase,
+          group,
+        });
+      });
+      await opts.assertFresh();
+      intent = await append(`${phase}-intent`, {
+        version: 1,
+        kind: "native-authored-hook-intent",
+        run,
+        phase,
+        selection: owner.selection,
+      });
+      await opts.assertFresh();
+      const result = await execute();
+      await check();
+      if (result.outcome === "complete") {
+        await append(`${phase}-complete`, {
+          version: 1,
+          kind: "native-authored-hook-complete",
+          run,
+          phase,
+          intent,
+          result,
+          children,
+        });
+      }
+      await refresh();
+      return result;
+    },
+    async graphRemoved() {
+      const state = await refresh();
+      if (state.graphRemoved) {
+        return;
+      }
+      await append("graph-removed", {
+        version: 1,
+        kind: "native-authored-hook-graph",
+        run,
+        state: "removed",
+      });
+      await refresh();
+    },
+  };
+  return Object.freeze(writer);
 }

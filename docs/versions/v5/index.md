@@ -73,9 +73,9 @@ each page distinguishes the compatibility audit from its original execution note
 
 A second backend for the same project on an Apple Silicon Mac. It runs the same
 Compose file in a lightweight Linux VM that Hack manages, without a Docker app.
-Native is the planned default for stable v5. Today, stable `hack` uses Compose.
-The current `hack-next` prerelease defaults to native on Apple Silicon macOS and
-uses Compose on supported Linux. To use Compose with the macOS prerelease, set
+Compose is the default for stable v5. Choosing the `hack-next` prerelease on
+Apple Silicon macOS opts into native. On supported Linux the prerelease uses
+Compose. To use Compose with the macOS prerelease, set
 `HACK_RUNTIME_BACKEND=compose`. We make no speed, memory or battery claim for native.
 
 - [Overview](native/overview.md): what it is, what it is not, and why to try it.

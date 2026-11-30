@@ -131,7 +131,10 @@ export async function main(inputArgv: string[]) {
       "--archive and --sha256 must be supplied together."
     );
   }
-  const channel = new Channel(root, process.execPath, {}, platform);
+  const channel = new Channel(root, process.execPath, {}, platform, {
+    command,
+    version,
+  });
   if (command === "install" || command === "upgrade") {
     channel.initialize();
   }

@@ -3,7 +3,10 @@ import { join, resolve } from "node:path";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
 import { captureCompletedJobFixtureCommand } from "./e2e/scenarios/native-compose-adoption-job-worktrees.ts";
 import { fixture, invoke } from "./helpers/native-compose-command.ts";
+import { createStorageEngineFixture } from "./helpers/native-compose-storage-engine.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+const storageEngine = createStorageEngineFixture();
 
 const STORAGE_PROOF_TIMEOUT_MS = 30_000;
 const COMMAND_CAPTURE_TIMEOUT_MS = 4 * STORAGE_PROOF_TIMEOUT_MS;
@@ -22,43 +25,10 @@ function command(root: string, args = ["up", "--detach", "--json"]) {
 // timeout or unconfirmed child retains its fixture and refuses further calls.
 let coldLifetimeUnknown = false;
 let activeColdCases = 0;
-const engines = new Map<
-  string,
-  { readonly server: Bun.Server<undefined>; readonly reads: () => number }
->();
-/** Keep each engine fence fresh through the production Unix transport. The
- * CLI-only command() cases retain fallback coverage without paying for an
- * extra stand-in process at every fence in the long carrier sequences. */
-function engine(root: string) {
-  let selected = engines.get(root);
-  if (!selected) {
-    let reads = 0;
-    const server = Bun.serve({
-      unix: join(root, "engine.sock"),
-      fetch(request) {
-        if (
-          request.method !== "GET" ||
-          new URL(request.url).pathname !== "/info"
-        ) {
-          return new Response(null, { status: 404 });
-        }
-        reads++;
-        return Response.json({ ID: "fixture-engine" });
-      },
-    });
-    selected = { server, reads: () => reads };
-    engines.set(root, selected);
-  }
-  return selected;
-}
 afterEach(() => {
   if (activeColdCases > 0) {
     coldLifetimeUnknown = true;
   }
-  for (const { server } of engines.values()) {
-    server.stop(true);
-  }
-  engines.clear();
 });
 async function ownedColdCase(
   body: (owner: {
@@ -102,7 +72,7 @@ async function ownedColdCase(
           ReturnType<typeof captureCompletedJobFixtureCommand>
         >;
         try {
-          engine(root);
+          const engine = storageEngine(root);
           result = await captureCompletedJobFixtureCommand({
             argv: [
               process.execPath,
@@ -130,7 +100,7 @@ async function ownedColdCase(
                 ),
                 CI: "1",
                 HACK_EXECUTION_MODE: "non_interactive",
-                DOCKER_HOST: `unix://${join(root, "engine.sock")}`,
+                DOCKER_HOST: engine.host,
               },
             }),
             captures: join(root, `storage-capture-${capture++}`),
@@ -457,13 +427,13 @@ test(
         opts: { readonly cliIdentityCalls?: number } = {}
       ) => {
         const before = (await events()).length;
-        const direct = engine(root).reads();
+        const direct = storageEngine(root).reads();
         const calls = (await Bun.file(join(root, "requests")).exists())
           ? (await requests(root)).length
           : 0;
         const result = await owner.invoke(root, args);
         expect(result.code, await disposition(root, result.code)).toBe(0);
-        expect(engine(root).reads()).toBeGreaterThan(direct);
+        expect(storageEngine(root).reads()).toBeGreaterThan(direct);
         // Warm commands keep two file-engine reads and one CLI admission.
         // Cold provisioning also keeps its eight CLI identity observations.
         expect(

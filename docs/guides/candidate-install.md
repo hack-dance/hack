@@ -47,13 +47,13 @@ Run the candidate explicitly:
 "$HOME/.hack-next/bin/hack-next" --manager status
 ```
 
-On Apple Silicon macOS, `hack-next` defaults to native with the selected version's private
+Compose is the default for stable v5. On Apple Silicon macOS, opting into
+`hack-next` selects native with the selected version's private
 native and CLI homes, overriding inherited selectors such as `HACK_NATIVE_BINARY`,
 `HACK_NATIVE_HOME`, `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH`. To run the same
-verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`; any other
-non-empty value refuses before the candidate starts. On supported Linux,
-`hack-next` uses Compose and refuses explicit native selection. Native is the
-planned default for stable v5. Explicit native project
+verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`. The macOS
+launcher also accepts `HACK_RUNTIME_BACKEND=native`. On supported Linux,
+`hack-next` uses Compose and refuses explicit native selection. Explicit native project
 adaptation, dependency, routing and source-sharing settings still reach the CLI, as
 do the committed `.hack/native/adaptation.json` and the per-machine
 `~/.config/hack/native/<project>/settings.json`
@@ -361,6 +361,16 @@ own homes, so switching software does not migrate application data, and an older
 candidate that refuses state written by a newer one is not a successful rollback.
 `stable` deselects the candidate: `hack-next` then reports that no candidate is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
+
+If a recorded version folder is missing, the manager names it on stderr. When the
+selected folder is intact, the launcher, status and upgrade still work. Status
+omits the missing version, and the next selection write drops its record.
+If the selected folder is missing, run the printed `--manager install --version`
+command to reinstall that version, or `--manager rollback` if the previous version
+is available. Reinstalling creates fresh version-owned homes on macOS.
+An incomplete or altered folder still fails verification. If an older manager
+stops at `ENOENT`, use the standalone manager replacement procedure below with
+a release that includes this fix.
 
 A bundle whose layout the installed manager does not understand needs a newer
 manager first. Such an `upgrade` refuses and changes nothing. Managers from

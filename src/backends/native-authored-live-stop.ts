@@ -470,10 +470,13 @@ export async function nativeAuthoredOwnerFrontendState(
  *
  * HACK-2797: the wait is bounded by `waitMs`, the caller's own budget, not a
  * fixed time, and each census takes as long as the host needs within it. A
- * census that cannot be read is no answer: the wait reads again instead of
- * deciding from it, as a loaded host's first census often expires. Only at
- * the bound does an owner never seen decide nothing (`frontend-present`).
+ * census that cannot be read is no answer: before the owner is seen, the wait
+ * reads again, at most {@link UNREAD_OWNER_READS} times in all, then decides
+ * nothing (`frontend-present`), so a census that keeps refusing never stalls
+ * the command.
  */
+/** How many unreadable censuses a wait accepts before it has seen the owner. */
+const UNREAD_OWNER_READS = 3;
 export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   readonly original: NativeAuthoredProcessIncarnation;
   readonly signal?: AbortSignal;
@@ -481,9 +484,13 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   /** Called once, when the wait starts. */
   readonly onWaiting?: () => void;
 }): Promise<NativeAuthoredLostFrontendOwner> {
+  if (!Number.isSafeInteger(opts.waitMs) || opts.waitMs < 1) {
+    return "frontend-present";
+  }
   const deadline = performance.now() + opts.waitMs;
   const left = () => Math.ceil(deadline - performance.now());
   let waiting = false;
+  let unread = 0;
   while (true) {
     const state =
       left() < 1
@@ -492,7 +499,11 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
     if (state === "exited") {
       return "exited";
     }
-    if (!waiting && state === "frontend-present") {
+    if (
+      !waiting &&
+      (state === "frontend-present" ||
+        (state === "unknown" && ++unread >= UNREAD_OWNER_READS))
+    ) {
       return "frontend-present";
     }
     if (!waiting && state === "lost") {

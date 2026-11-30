@@ -788,19 +788,22 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
 test("HACK-2797: a slow but progressing recovery completes; a stalled step still refuses and retains its state", async () => {
   const slow = await fixture();
   await slow.kill();
+  // The first three native requests take 2.5 s each: 7.5 s in all, beyond
+  // the 6 s budget, while each one fits it.
   let requests = 0;
   const result = await recoverNativeAuthoredProject({
     ...slow.options,
-    timeoutMs: 2000,
+    timeoutMs: 6000,
     request: async (opts) => {
       requests++;
-      await Bun.sleep(900);
-      expect(opts.timeoutMs).toBeGreaterThan(900);
+      if (requests <= 3) {
+        expect(opts.timeoutMs).toBeGreaterThan(2500);
+        await Bun.sleep(2500);
+      }
       return await slow.request(opts);
     },
   });
   expect(result.receipt.phase).toBe("removed");
-  // Each step fit the budget; together they took longer than it.
   expect(requests).toBeGreaterThanOrEqual(3);
   expect(slow.cleanupCalls()).toBe(1);
 

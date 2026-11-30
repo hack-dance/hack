@@ -197,6 +197,48 @@ test("HACK-2797: a census that cannot be read does not end the wait for a lost f
       })
     ).toBe("exited");
     expect(failed).toBe(1);
+    expect(announced).toBe(1);
+  } finally {
+    census.mockRestore();
+    child.kill("SIGKILL");
+    await child.exited;
+  }
+}, 30_000);
+test("HACK-2797 review: a census that keeps refusing decides nothing after a few reads instead of stalling the command", async () => {
+  const parent = await goneFrontend();
+  const { child, original } = await owner();
+  const spawn = Bun.spawn;
+  let reads = 0;
+  const census = spyOn(Bun, "spawn").mockImplementation(((
+    command: string[],
+    options: Parameters<typeof Bun.spawn>[1]
+  ) => {
+    if (command[0] === "/bin/ps") {
+      reads++;
+      return spawn(["/usr/bin/false"], options);
+    }
+    return spawn(command, options);
+  }) as typeof Bun.spawn);
+  let announced = 0;
+  const started = performance.now();
+  try {
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: { ...original, parent },
+        waitMs: 60_000,
+        onWaiting: () => announced++,
+      })
+    ).toBe("frontend-present");
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(announced).toBe(0);
+    expect(reads).toBeGreaterThanOrEqual(3);
+    // An invalid bound decides nothing at once.
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: { ...original, parent },
+        waitMs: Number.NaN,
+      })
+    ).toBe("frontend-present");
   } finally {
     census.mockRestore();
     child.kill("SIGKILL");

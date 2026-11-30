@@ -547,12 +547,13 @@ async function selectLiveStop(opts: {
 
 /**
  * HACK-2797: the recovery's budget bounds a stall, not the whole recovery.
- * Every completed step (a native request, a process census, a down hook)
- * starts the budget again, so a slow but progressing recovery on a loaded
+ * Every completed step (a native request, a quiescence census through
+ * `quiescent`, a down hook, a nested recovery phase) starts the budget again, so a slow but progressing recovery on a loaded
  * host completes. On a host with about 2,300 processes at load 110 each of
  * its forty or so censuses took one to seven seconds, and a fixed 90 s
  * refused a healthy stop. A step that makes no progress within the budget
- * still refuses, and every wait loop is bounded without resetting it.
+ * still refuses. Owner-state reads (the takeover's selection and its wait for
+ * the owner to exit) never restart it, so every wait loop stays bounded.
  */
 const progressOf = new WeakMap<() => number, () => void>();
 async function quiescent(
@@ -1188,14 +1189,20 @@ async function requestOwnerCleanup(
     }
     // An owner that answered with a refusal still runs: the stop is
     // unconfirmed and the same command asks it again. One still stopping
-    // or gone: the rerun waits for it or recovers it as a dead owner.
+    // or gone: the rerun waits for it or recovers it as a dead owner. A
+    // request that outlasted the budget (HACK-2797 review) is one still
+    // stopping, as far as this command can tell.
+    let left: number | undefined;
+    try {
+      left = opts.remaining();
+    } catch {
+      left = undefined;
+    }
     if (
       error instanceof NativeRuntimeRequestError &&
       owner.original &&
-      (await nativeAuthoredOwnerFrontendState(
-        owner.original,
-        opts.remaining()
-      )) === "lost"
+      left !== undefined &&
+      (await nativeAuthoredOwnerFrontendState(owner.original, left)) === "lost"
     ) {
       throw error;
     }
@@ -1668,12 +1675,14 @@ async function recoverUsing(
               }
             },
           },
-          async (lease) =>
-            await recoverUsing({ ...opts, timeoutMs: remaining() }, lease)
+          // HACK-2797: each phase gets the whole stall budget; a completed
+          // phase is progress for this one.
+          async (lease) => await recoverUsing({ ...opts, timeoutMs }, lease)
         );
+        restartBudget();
         // The release marker permits absence only after the actual held lease
         // has gone. Resume the same intent to commit completion under its locks.
-        return await recoverUsing({ ...opts, timeoutMs: remaining() });
+        return await recoverUsing({ ...opts, timeoutMs });
       }
       if (saved?.record.version === 1 && !(await absent(store.liveStop))) {
         return refused();

@@ -1146,7 +1146,9 @@ async function requestOwnerCleanup(
         ],
         timeoutMs: opts.remaining(),
         signal,
-        boundNativeStatusDrain: true,
+        // No status drain: the client admits that bound only for status and
+        // observe, and refuses a cleanup under it before anything is sent
+        // (seen on a real VM). The stop budget bounds the request.
       }),
       owner.ready.record.receipt,
       "cleanup"

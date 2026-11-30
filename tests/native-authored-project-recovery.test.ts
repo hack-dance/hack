@@ -1526,6 +1526,7 @@ originalCase(
         awaitLostFrontendOwner: short,
         request: async (opts) => {
           if (opts.args[2] === "control") {
+            expect(opts.boundNativeStatusDrain).toBeUndefined();
             current.calls.push([...opts.args]);
             expect(opts.args).toEqual([
               "graph",
@@ -1668,6 +1669,7 @@ originalCase(
     const request: typeof invokeNativeRuntime = async (opts) => {
       calls.push([...opts.args]);
       if (opts.args[2] === "control" && opts.args[6] === "cleanup") {
+        expect(opts.boundNativeStatusDrain).toBeUndefined();
         order.push("cleanup");
         process.kill(current.native, "SIGKILL");
         return {
@@ -1757,6 +1759,7 @@ originalCase(
     const order: string[] = [];
     const request: typeof invokeNativeRuntime = async (opts) => {
       if (opts.args[2] === "control" && opts.args[6] === "cleanup") {
+        expect(opts.boundNativeStatusDrain).toBeUndefined();
         order.push("cleanup");
         process.kill(current.native, "SIGKILL");
         return {
@@ -1815,6 +1818,9 @@ function takeoverRuntime(
 ): typeof invokeNativeRuntime {
   return async (request) => {
     if (request.args[2] === "control" && request.args[6] === "cleanup") {
+      // The real client refuses a cleanup under the status drain before
+      // anything is sent (HACK-2780, seen on a real VM).
+      expect(request.boundNativeStatusDrain).toBeUndefined();
       order.push("cleanup");
       if (opts.refuseCleanup) {
         throw new NativeRuntimeRequestError({

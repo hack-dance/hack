@@ -826,7 +826,6 @@ impl HackApp {
                 }
                 if native
                     && action == Action::Start
-                    && !scoped
                     && let Ok(ActionOutcome::Lifecycle(result)) = &result
                     && let Some(timeline) = result.startup_timeline()
                 {

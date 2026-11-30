@@ -661,7 +661,9 @@ the event fence, as export does; only then are the journals marked
 The journal is `$HACK_HOME/data-imports/<hack project>[--<branch>]/<key>.json`
 (`hack.data-import-journal.v1`: backup id, backup path, key, the sha256 of
 the target's Docker name, state `started`, `complete` or `failed`), written
-atomically. On a rerun, a non-empty target is treated as this import's own
+atomically. Before it writes to a target, import flushes the parent directories
+that link the journal directory into the CLI host’s filesystem. If a flush fails,
+import stops before the restore begins. On a rerun, a non-empty target is treated as this import's own
 partial copy only when all of these hold: its `io.hack.data-backup.source`
 label is the same backup id, the journal names the same backup and target,
 and the journal is not `complete`. That copy is cleared inside the helper and

@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { HackCliError } from "./cli-result.ts";
 import { fsStep, parseJsonText, syncPath } from "./data-backup-helper.ts";
+import { parentsOfCreatedDirectories } from "./data-cleanup-record.ts";
+import { pathExists } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 import {
   ProjectsRegistryLockTimeoutError,
@@ -115,16 +117,29 @@ export async function withDataImportLock<T>(opts: {
   readonly composeProject: string;
   readonly run: () => Promise<T>;
   readonly timeoutMs?: number;
+  readonly syncDirectory?: (path: string) => Promise<void>;
 }): Promise<T> {
-  const directory = join(
-    opts.hackHome,
-    DATA_IMPORTS_DIR_NAME,
-    opts.composeProject
-  );
+  const home = resolve(opts.hackHome);
+  const importsDir = join(home, DATA_IMPORTS_DIR_NAME);
+  const directory = join(importsDir, opts.composeProject);
   const lockPath = join(directory, ".lock");
-  await fsStep({ path: directory, operation: "create_directory" }, () =>
-    mkdir(directory, { recursive: true, mode: 0o700 })
-  );
+  const syncDirectory = opts.syncDirectory ?? syncPath;
+  await fsStep({ path: directory, operation: "create_directory" }, async () => {
+    // Publish ancestors first. If a flush fails, a retry sees at most one
+    // new, unflushed directory; it flushes that entry before adding a child.
+    const chain = [directory, importsDir, home];
+    let ancestor = home;
+    while (dirname(ancestor) !== ancestor && !(await pathExists(ancestor))) {
+      ancestor = dirname(ancestor);
+      chain.push(ancestor);
+    }
+    for (const dir of chain.reverse()) {
+      const firstCreated = await mkdir(dir, { recursive: true, mode: 0o700 });
+      for (const parent of parentsOfCreatedDirectories({ dir, firstCreated })) {
+        await syncDirectory(parent);
+      }
+    }
+  });
   try {
     return await withProjectsRegistryLock({
       lockPath,

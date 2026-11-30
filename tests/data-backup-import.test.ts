@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { renderDataImportText } from "../src/commands/data.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import { cleanupRecordedRun } from "../src/lib/data-backup-cleanup.ts";
@@ -1076,6 +1076,42 @@ describe("drivers and the import lock", () => {
       conflicts: [{ key: "db", reason: "unsupported_driver" }],
     });
     expect(writes(fake)).toEqual([]);
+  });
+
+  test("the journal directory chain must be durable before target writes, including on retry", async () => {
+    const outer = join(root, "new-parent");
+    const hackHome = join(outer, "home");
+    const imports = join(hackHome, "data-imports");
+    const flushed: string[] = [];
+    let entered = false;
+    const opts = {
+      hackHome,
+      composeProject: PROJECT,
+      run: async () => {
+        entered = true;
+      },
+    };
+    const attempt = (failAt?: string) =>
+      withDataImportLock({
+        ...opts,
+        syncDirectory: async (path) => {
+          flushed.push(path);
+          if (path === failAt) {
+            throw new Error("directory flush failed");
+          }
+        },
+      });
+    await expect(attempt(root)).rejects.toThrow("directory flush failed");
+    expect(flushed).toEqual([dirname(root), root]);
+    expect(entered).toBe(false);
+    flushed.length = 0;
+    await expect(attempt(hackHome)).rejects.toThrow("directory flush failed");
+    expect(flushed).toEqual([root, outer, hackHome]);
+    expect(entered).toBe(false);
+    flushed.length = 0;
+    await attempt();
+    expect(flushed).toEqual([outer, hackHome, imports]);
+    expect(entered).toBe(true);
   });
 
   test("a second import of the same project refuses while the first holds the lock", async () => {

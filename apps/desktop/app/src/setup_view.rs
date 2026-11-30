@@ -8,6 +8,8 @@
 //! global trust`) run in the embedded terminal where available. Skips last for
 //! this session only and never satisfy a check.
 
+#[cfg(all(test, feature = "screenshots", hack_terminal))]
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, IntoElement, ParentElement, SharedString, Styled, div,
     prelude::*, px,
@@ -18,10 +20,33 @@ use hack_desktop_ui::components::{
     StyledExt as _, Ui, action_button, empty_pane, pill, primary_button,
 };
 use hack_desktop_ui::icons::Glyph;
+use hack_desktop_ui::status::Status as DotStatus;
 use hack_desktop_ui::tokens::{radius, space, text};
 
 use crate::doctor_view::Pane;
 use crate::view::HackApp;
+
+pub(crate) fn evidence_status(status: Status) -> (DotStatus, &'static str) {
+    match status {
+        Status::Passed => (DotStatus::Running, "Passed"),
+        Status::NeedsAttention => (DotStatus::Degraded, "Needs attention"),
+        Status::Unknown => (DotStatus::Unknown, "Unknown"),
+        Status::Blocked => (DotStatus::Unknown, "Blocked"),
+    }
+}
+
+pub(crate) fn routing_evidence(report: &hack_desktop_core::setup::Report) -> Option<Status> {
+    report
+        .cards
+        .iter()
+        .filter(|card| card.id == "routing" || card.id.starts_with("dns:"))
+        .map(|card| card.status)
+        .max_by_key(|status| match status {
+            Status::Passed => 0,
+            Status::Unknown | Status::Blocked => 1,
+            Status::NeedsAttention => 2,
+        })
+}
 
 impl HackApp {
     /// Fixtures and screenshots: show setup with a canned report.
@@ -446,13 +471,13 @@ fn card(
 ) -> AnyElement {
     let pane = &app.setup;
     let p = ui.p;
-    let skipped = pane.skipped.contains(&c.id);
-    let (label, colors) = match (c.status, skipped) {
-        (_, true) => ("Skipped for now", p.states.unknown),
-        (Status::Passed, false) => ("Passed", p.states.running),
-        (Status::NeedsAttention, false) => ("Needs attention", p.states.degraded),
-        (Status::Unknown, false) => ("Unknown", p.states.unknown),
+    let skipped = c.status != Status::Blocked && pane.skipped.contains(&c.id);
+    let (status, label) = if skipped {
+        (DotStatus::Unknown, "Skipped for now")
+    } else {
+        evidence_status(c.status)
     };
+    let colors = status.colors(&p);
     let cli = pane.report.cli_ready();
     let mut actions = div().flex().items_center().gap(space::S3);
     let mut command_line: Option<String> = None;
@@ -465,8 +490,9 @@ fn card(
             cx,
         ));
     }
-    if c.status != Status::Passed {
+    if !matches!(c.status, Status::Passed | Status::Blocked) {
         match &c.remedy {
+            Remedy::None => {}
             Remedy::Copy(cmd) => {
                 command_line = Some(short_command(cmd));
                 let cmd = cmd.clone();
@@ -569,7 +595,7 @@ fn card(
             }
         }
         // The CLI cannot be skipped: everything else needs it.
-        if c.id != "cli" && !skipped {
+        if c.id != "cli" && !skipped && c.remedy != Remedy::None {
             let id = c.id.clone();
             let enabled = !busy;
             actions = actions.child(
@@ -579,6 +605,26 @@ fn card(
                     }),
             );
         }
+    }
+    if !c.checks.is_empty() {
+        let label = if pane.dns_details_open {
+            "Hide DNS details"
+        } else {
+            "DNS details"
+        };
+        actions = actions.child(
+            action_button(
+                ("setup-dns-details", i),
+                Glyph::ChevronDown,
+                label,
+                true,
+                ui,
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.setup.dns_details_open = !this.setup.dns_details_open;
+                cx.notify();
+            })),
+        );
     }
     div()
         .id(SharedString::from(format!("setup-card-{}", c.id)))
@@ -607,7 +653,17 @@ fn card(
                         .child(c.title.clone()),
                 )
                 .child(div().flex_1())
-                .child(pill(label, colors.bg, colors.fg)),
+                .child(
+                    pill(label, colors.bg, colors.fg)
+                        .id(("setup-status", i))
+                        .role(gpui_kit::Role::Label)
+                        .aria_label(label)
+                        .map(|pill| {
+                            #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                            let pill = pill.test_support();
+                            pill
+                        }),
+                ),
         )
         .when(!c.detail.is_empty(), |d| {
             d.child(
@@ -629,7 +685,66 @@ fn card(
                 .child(cmd)
         }))
         .child(actions)
+        .when(pane.dns_details_open && !c.checks.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S3)
+                    .children(c.checks.iter().map(|check| {
+                        let state = match check.status {
+                            Status::Passed => "Passed",
+                            Status::NeedsAttention => "Needs attention",
+                            Status::Unknown => "Couldn't check",
+                            Status::Blocked => "Blocked",
+                        };
+                        div()
+                            .type_step(text::SMALL)
+                            .text_color(p.text_secondary)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(space::S4)
+                                    .child(
+                                        div()
+                                            .type_step(text::SMALL_STRONG)
+                                            .text_color(p.text_primary)
+                                            .child(format!(
+                                                "{} · {state}",
+                                                dns_piece_name(&check.id)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(ui.mono.clone())
+                                            .text_color(p.text_muted)
+                                            .child(check.id.clone()),
+                                    ),
+                            )
+                            .child(check.detail.clone())
+                    })),
+            )
+        })
         .into_any_element()
+}
+
+fn dns_piece_name(id: &str) -> String {
+    match id {
+        "dnsmasq:53" => "Local DNS server answers".into(),
+        "coredns forwarding" => "Containers can resolve project names".into(),
+        "linux dns route" => "Linux sends project domains to Hack".into(),
+        _ => {
+            if let Some(domain) = id.strip_prefix("resolver:") {
+                format!("Mac sends *.{domain} to Hack")
+            } else if let Some(domain) = id.strip_prefix("dnsmasq.conf:") {
+                format!("Hack answers for *.{domain}")
+            } else {
+                id.into()
+            }
+        }
+    }
 }
 
 #[cfg(test)]

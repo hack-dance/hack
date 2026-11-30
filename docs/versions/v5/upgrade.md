@@ -93,9 +93,8 @@ running. Review the flagged directory, then retry the replacement.
    hooks and a restart. Keep the backup until rollback and data recovery have
    been checked. See [known problems](guides/upgrade-from-v4.md#known-problems-and-the-dogfood-record).
 
-Stable `hack` uses Compose. Native is the planned default for stable v5. The current
-`hack-next` defaults to native on Apple Silicon macOS and uses Compose on supported
-Linux. Retired features include the hosted
+Stable v5 defaults to Compose. On Apple Silicon macOS, choosing `hack-next`
+opts into native. On supported Linux, `hack-next` uses Compose. Retired features include the hosted
 account/team flows, dashboard and Hack Tickets; [Breaking changes from v4](guides/breaking-changes.md) lists every breaking
 change in one table, with the reason for each. The
 [release summary](../guides/v5-release-notes.md) has the detail. An older installed prerelease keeps its original behavior;

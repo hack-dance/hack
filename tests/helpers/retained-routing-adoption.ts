@@ -214,23 +214,44 @@ export async function retainedRoutingFixture(
     open: { prefer: "alias" },
     worktree: { auto_branch: false, inherit_local: false },
   };
+  const implementation = join(outer, "compiler-implementation");
   await writeFile(
-    compiler,
+    implementation,
     `#!${process.execPath}
 const operation=process.argv[2];
-if(operation==='--protocol') console.log(JSON.stringify({transport_version:1,authored_version:1,plan_version:1,resolve_version:1,local_version:1,env_plan_version:1,routing_plan_version:1}));
-else {
+
  const raw=JSON.parse(await Bun.stdin.text()), request=operation==='compile'?{}:raw, project=operation==='compile'?raw:JSON.parse(request.project);
  if(JSON.stringify(project)!==${JSON.stringify(JSON.stringify(candidate))})process.exit(97);
  const result={transport_version:1,ok:true,semantic_hash:'a'.repeat(64),declared_workloads:{db:'service',web:'service'},plan:${JSON.stringify(plan)}};
  if(operation!=='compile') {result.local_resolution={overlay:null,origin:'project',auto_branch:false,inherit_local:false,resolution_hash:'b'.repeat(64)};if(request.routing_probe===true)result.routing_inputs_required=true;else result.routing_resolution=${JSON.stringify(resolution)};}
  if(operation==='plan')result.environment_plan={plan_version:1,overlay:null,overlay_exists:false,complete:true,workloads:{db:{},web:{}},warnings:[],diagnostics:[]};
  console.log(JSON.stringify(result));
-}
 `,
     { mode: 0o700 }
   );
-  await installStaticFixtureNode({ binary: compiler, node });
+  await installStaticFixtureNode({ binary: implementation, node });
+  // Every admission starts a real compiler. Its fixed protocol needs only
+  // the shell builtin; project and planning requests still parse stdin.
+  const protocol = {
+    transport_version: 1,
+    authored_version: 1,
+    plan_version: 1,
+    resolve_version: 1,
+    local_version: 1,
+    env_plan_version: 1,
+    routing_plan_version: 1,
+  };
+  await writeFile(
+    compiler,
+    `#!/bin/sh
+if [ "$1" = --protocol ]; then
+  printf '%s\\n' '${JSON.stringify(protocol)}'
+  exit $?
+fi
+exec "\${0%/*}/compiler-implementation" "$@"
+`,
+    { mode: 0o700 }
+  );
   const previousHome = process.env.HACK_HOME;
   process.env.HACK_HOME = home;
   const model = {

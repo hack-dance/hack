@@ -741,14 +741,16 @@ async function runPreparedLifecycle(ctx: {
         processSettled = true;
         return undefined;
       },
-      onGroup:
-        ctx.hookOwner?.graphChild ??
-        (async (pid) => {
-          original = await captureNativeAuthoredProcessIncarnation({
-            pid,
-            selected: ctx.options.runtime.binary,
-          });
-        }),
+      onGroup: async (pid) => {
+        original = await captureNativeAuthoredProcessIncarnation({
+          pid,
+          selected: ctx.options.runtime.binary,
+        });
+        // HACK-2780: a hook owner's graph child record names the exact owner,
+        // so a later `hack down` can tell it from a reused PID once this
+        // frontend is gone and take over its stop.
+        await ctx.hookOwner?.graphChild(pid, original);
+      },
       beforeStop: ctx.hookOwner
         ? async () => {
             const result = await ctx.phase("down.before");

@@ -3,6 +3,9 @@ import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../src/lib/native-compose-generation.ts";
 import { fixture, invoke, state } from "./helpers/native-compose-command.ts";
+import { createStorageEngineFixture } from "./helpers/native-compose-storage-engine.ts";
+
+const storageEngine = createStorageEngineFixture();
 
 // The source CLI now performs finite witness proofs as well as the workload
 // transaction. Keep the same proof/wrapper budgets as its activation controls.
@@ -12,7 +15,9 @@ const FIXTURE_SETTLE_MS = 30_000;
 // cover all three bounded commands and their fixture teardown.
 const RETAINED_WORKFLOW_BUDGET_MS = 3 * COMMAND_BUDGET_MS + FIXTURE_SETTLE_MS;
 function command(root: string, args = ["up", "--detach", "--json"]) {
-  return invoke(root, args, 30_000, COMMAND_BUDGET_MS);
+  return invoke(root, args, 30_000, COMMAND_BUDGET_MS, {
+    DOCKER_HOST: storageEngine(root).host,
+  });
 }
 
 type Volume = {
@@ -120,8 +125,10 @@ test(
   async () => {
     const root = await storageFixture();
     expect(await Bun.file(join(root, "volumes")).exists()).toBe(false);
+    const observed = storageEngine(root).reads();
     const result = await command(root);
     expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(storageEngine(root).reads()).toBeGreaterThan(observed);
     expect(JSON.parse(result.stdout)).toMatchObject({
       ok: true,
       data: { status: "ready" },

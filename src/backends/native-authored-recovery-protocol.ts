@@ -303,3 +303,45 @@ export function parseNativeAuthoredRecoveryResult(opts: {
     receipt,
   };
 }
+
+/**
+ * A recovery intent's native origin when a `hack down` took over the stop of
+ * a lost frontend (HACK-2780): the live owner itself answered its
+ * authenticated cleanup with this exact removed receipt and retired its
+ * publication, so no recovery selection exists. Bound to the frontend's
+ * Ready like a selection; it grants no native effect.
+ */
+export type NativeAuthoredTakeoverRemoval = {
+  readonly version: 1;
+  readonly kind: "native-authored-takeover-removal";
+  readonly run: string;
+  readonly receipt: NativeAuthoredReceipt;
+};
+export function parseNativeAuthoredTakeoverRemoval(opts: {
+  readonly value: unknown;
+  readonly admitted: NativeAuthoredReceipt;
+}): NativeAuthoredTakeoverRemoval {
+  const admitted = ready(opts.admitted);
+  const value = opts.value;
+  if (
+    !fields(value, ["version", "kind", "run", "receipt"]) ||
+    value.version !== 1 ||
+    value.kind !== "native-authored-takeover-removal" ||
+    value.run !== admitted.review.provenance.run
+  ) {
+    return refused();
+  }
+  const receipt = removedAfterReady(value.receipt);
+  if (
+    nativeAuthoredReceiptBinding(receipt) !==
+    nativeAuthoredReceiptBinding(admitted)
+  ) {
+    return refused();
+  }
+  return {
+    version: 1,
+    kind: "native-authored-takeover-removal",
+    run: value.run,
+    receipt,
+  };
+}

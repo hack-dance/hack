@@ -664,6 +664,12 @@ impl HackApp {
             .clone()
     }
 
+    /// Keep the native evidence independent of machine-local Ghostty settings.
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn use_default_terminal_look(&mut self) {
+        self.panels.look = Some(GhosttyLook::default());
+    }
+
     fn panel_logs_follow(&self, detail: &DetailView) -> bool {
         logs_should_follow(
             detail,
@@ -1359,7 +1365,7 @@ impl HackApp {
         ui: &Ui,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut t = TermPalette::fallback();
+        let mut t = TermPalette::for_mode(ui.p.mode);
         if docked {
             t.strip = ui.p.chrome;
             t.bg = ui.p.surface;
@@ -1371,6 +1377,23 @@ impl HackApp {
         let active = sessions.active_index();
         let kinds: Vec<TabKind> = sessions.kinds(cx).iter().map(tab_kind).collect();
         let left_running = sessions.left_running();
+        let t = if panel.state == PanelState::Collapsed {
+            let p = ui.p;
+            TermPalette {
+                strip: p.surface_1,
+                strip_border: p.border_strong,
+                bg: p.selection,
+                fg: p.text_primary,
+                tab_fg: p.text_secondary,
+                badge_warn_bg: p.states.degraded.bg,
+                badge_warn_fg: p.states.degraded.fg,
+                badge_bg: p.surface_2,
+                badge_fg: p.text_secondary,
+                ..t
+            }
+        } else {
+            t
+        };
         let mut tabs = div().flex().items_stretch().min_w_0().overflow_hidden();
         for (i, kind) in kinds.iter().enumerate() {
             let sel = active == Some(i);
@@ -1770,7 +1793,7 @@ impl HackApp {
         let surface = div()
             .flex_1()
             .min_h_0()
-            .bg(TermPalette::fallback().bg)
+            .bg(TermPalette::for_mode(ui.p.mode).bg)
             .child(sessions)
             .into_any_element();
         let base = div().flex().flex_col().min_h_0().relative();

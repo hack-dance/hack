@@ -1,7 +1,14 @@
 # Upgrading a v4 installation
 
-Keep your existing home, registry, project checkout and Git worktrees. Install the
-new CLI, then run the diagnostic and explicit env migration for each checkout:
+Stable v5 uses Compose. Keep your existing home, registry, project checkout,
+Git worktrees and Docker volumes. If you used zellij for lifecycle processes,
+stop them with v4 before switching. Back up the stopped state, env keys and
+application data. See the [v4 stop procedure](../versions/v5/guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed).
+
+Once 5.0.0 is published, upgrade the stable CLI using the same installation
+method. For an earlier trial, follow the [side-by-side Compose procedure](upgrade-to-v5.md#upgrade-path)
+and substitute `hack-next` for `hack`. Start with the v5 CLI's
+`hack upgrade check`, then review each checkout before applying env changes.
 
 ```sh
 hack doctor
@@ -11,7 +18,8 @@ hack env migrate --apply
 
 Migration refuses to change tracked env files without explicit consent. Review
 those files and rerun with `--accept-tracked-env-changes` when you want to proceed.
-Machine-local values move into local YAML; secrets remain encrypted. Keep project
+Machine-local values move into local YAML. Already encrypted values remain
+encrypted. Migrated plaintext stays plaintext until you protect it. Keep project
 keys: the migrated values still need them. In particular, a legacy encrypted
 store may reuse `.hack.secret.key`; that key remains a live input after migration.
 See [env migration](../env.md#legacy-repos-and-migration) for scope and recovery details.
@@ -24,7 +32,8 @@ If Doctor reports a global encrypted store whose key is lost, recover the key
 from your own backup if any project still needs its values. `hack secrets
 retire-store` refuses healthy or still-needed stores. It previews the decision
 and requires explicit confirmation to move an unused unreadable store aside.
-An unchecked registry entry needs the additional `--allow-unchecked` consent.
+Retirement requires `--allow-unchecked` because another shell may hold a
+usable key. It also acknowledges any registered project Hack could not check.
 Retirement retains ciphertext; it does not recover missing values. See the
 [encrypted store guidance](../env.md) before confirming.
 
@@ -44,7 +53,8 @@ identity continues to depend on the official GitHub HTTPS origin; an inner
 checksum is not a cryptographic publisher signature.
 
 The updater stages the complete asset tree, preserving existing extra assets,
-and publishes the matching compiler before replacing the CLI last. A caught
+and publishes the matching compiler and lifecycle supervisor before replacing
+the CLI last. A caught
 publication failure restores previous files. A successful update prints a private
 backup manifest with paths and hashes, alongside the previous CLI, compiler and
 assets. Keep that backup until you have verified the new installation. A hard

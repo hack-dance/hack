@@ -107,6 +107,10 @@ export const REVIEWED_PREDECESSORS: readonly string[] = [
   "cb5fe2ca7ce491bdd3ade6708ad39dfeea395cd182fb232d9e9d1955b24463e0",
   "9f1579c35c2f20a6a0e741ebac39e326e0c22f4f38167fa950351b7473c72220",
   "772d719cdcb048f5eb67a6a36151970962cbc2595a357f064a57991fb12099ab",
+  // 5.0.0-next.30: darwin-arm64, then linux-x86_64 and linux-arm64
+  "cc4d000ef2e4402a2bff0f69161fcd420fe073a5f0a576d9b4f8536af274d548",
+  "06c15d82541b983be868e89e942408c4a0ebb3110d21c4e53bbdea1d902802d0",
+  "9a1c16e597fcd80730cee364b6ce07da26ed0a90607583fa9ccdfb5eb2bf4192",
 ];
 export const launcherBytes = () =>
   Buffer.from(
@@ -175,6 +179,10 @@ interface State {
   selected: string | null;
   previous: string | null;
 }
+interface ManagerRequest {
+  command: string;
+  version?: string;
+}
 interface Hooks {
   signatures?: (bundle: string) => void;
   quiescence?: (directory: string, environment: NodeJS.ProcessEnv) => void;
@@ -221,15 +229,19 @@ export class Channel {
     previous: null,
   };
   private readonly hooks: Hooks;
+  private readonly request?: ManagerRequest;
+  private missing = new Set<string>();
   constructor(
     root: string,
     source: string,
     hooks: Hooks = {},
-    platform: BundlePlatform = DEFAULT_BUNDLE_PLATFORM
+    platform: BundlePlatform = DEFAULT_BUNDLE_PLATFORM,
+    request?: ManagerRequest
   ) {
     this.root = canonical(root);
     this.source = canonical(source);
     this.hooks = hooks;
+    this.request = request;
     this.platform = platform;
   }
   private path(name: string) {
@@ -442,6 +454,14 @@ export class Channel {
         "Manager lock changed."
       );
       this.lockVerified = this.validate(managerUpgrade, receiptRoot);
+      const retained = [...this.missing].filter(
+        (v) => v !== this.state.selected
+      );
+      if (retained.length) {
+        console.error(
+          `hack-next: Missing retained version folders: ${retained.join(", ")}. Dropping them on the next selection write.`
+        );
+      }
     } catch (error) {
       closeSync(fd);
       library.close();
@@ -516,12 +536,18 @@ export class Channel {
       string,
       { readonly directory: string; readonly checksum: string }
     >();
+    const present = new Set(readdirSync(this.path("versions")));
+    const missing = new Set<string>();
     for (const [version, checksum] of Object.entries(installed)) {
       candidateVersion(version);
       requireThat(
         typeof checksum === "string" && SHA256.test(checksum),
         "Malformed receipt hash."
       );
+      if (!present.has(version)) {
+        missing.add(version);
+        continue;
+      }
       verified.set(version, {
         directory: this.verifyVersion(version, checksum),
         checksum,
@@ -532,7 +558,7 @@ export class Channel {
       requireThat(
         state[key] === null ||
           (typeof state[key] === "string" &&
-            Object.hasOwn(validated, state[key])),
+            Object.hasOwn(installed, state[key])),
         "Unknown selected or previous candidate."
       );
     }
@@ -540,7 +566,7 @@ export class Channel {
       state.selected === null || state.selected !== state.previous,
       "Malformed candidate history."
     );
-    for (const version of readdirSync(this.path("versions"))) {
+    for (const version of present) {
       if (Object.hasOwn(validated, version)) {
         continue;
       }
@@ -579,13 +605,41 @@ export class Channel {
       }
       throw new Error(`Foreign installation entry: ${name}`);
     }
+    const selected = state.selected as string | null;
+    const previous = state.previous as string | null;
+    const retainedPrevious =
+      previous !== null && verified.has(previous) ? previous : null;
+    if (selected !== null && missing.has(selected)) {
+      this.requireSelectionRepair(selected, retainedPrevious);
+    }
+    this.missing = missing;
     this.state = {
       schema: state.schema,
       installed: validated,
-      selected: state.selected as string | null,
-      previous: state.previous as string | null,
+      selected,
+      previous: retainedPrevious,
     };
     return verified;
+  }
+  private requireSelectionRepair(
+    selected: string,
+    retainedPrevious: string | null
+  ) {
+    const request = this.request;
+    const launcher = quoteShellWord(this.path("bin/hack-next"));
+    requireThat(
+      (request?.command === "install" && request.version === selected) ||
+        (request?.command === "rollback" &&
+          retainedPrevious !== null &&
+          (request.version === undefined ||
+            request.version === retainedPrevious)) ||
+        request?.command === "upgrade-manager",
+      `Selected version ${selected} is missing. Reinstall it with ${launcher} --manager install --version ${selected}` +
+        (retainedPrevious
+          ? ` or return to ${retainedPrevious} with ${launcher} --manager rollback`
+          : "") +
+        "."
+    );
   }
   verifyVersion(version: string, checksum: string) {
     const directory = this.path(`versions/${version}`);
@@ -758,15 +812,28 @@ export class Channel {
       "Uninitialized home contains runtime or unknown state; inspect it through its owning CLI."
     );
   }
+  private presentSelection() {
+    const { selected } = this.state;
+    return selected !== null && this.missing.has(selected) ? null : selected;
+  }
   select(version: string | null) {
-    this.requireQuiescent(this.state.selected);
+    const current = this.presentSelection();
+    this.requireQuiescent(current);
     if (version !== null) {
       this.requireQuiescent(version);
     }
     this.validate();
+    requireThat(
+      current === this.presentSelection(),
+      "Selected version changed during quiescence checks."
+    );
+    requireThat(
+      version === null || Object.hasOwn(this.state.installed, version),
+      "Unknown candidate version."
+    );
     const state = { ...this.state };
     if (version !== state.selected) {
-      state.previous = state.selected;
+      state.previous = current;
       state.selected = version;
     }
     atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
@@ -830,7 +897,7 @@ export class Channel {
         "Expected archive SHA-256 is required."
       );
     }
-    const current = this.state.selected;
+    const current = this.presentSelection();
     if (Object.hasOwn(this.state.installed, version)) {
       requireThat(
         version === current,
@@ -914,6 +981,26 @@ export class Channel {
         !lexists(destination),
         "Refusing to overwrite a retained candidate version."
       );
+      const state = {
+        ...this.state,
+        installed: {
+          ...this.state.installed,
+          [version]: digest(join(installation, ".receipt.json")),
+        },
+        selected: version,
+        previous:
+          version === this.state.selected ? this.state.previous : current,
+      };
+      // A missing version still has its old receipt hash on disk. Pin the
+      // verified replacement before its directory appears, so interruption
+      // cannot leave a present directory bound to the obsolete hash.
+      if (this.missing.has(version)) {
+        atomicJson(
+          this.path(".selection.json"),
+          { ...this.state, installed: state.installed },
+          this.hooks.checkpoint
+        );
+      }
       publishAndSync(
         destination,
         () => renameSync(installation, destination),
@@ -923,17 +1010,11 @@ export class Channel {
         }
       );
       this.hooks.checkpoint?.("version-published");
-      const state = {
-        ...this.state,
-        installed: {
-          ...this.state.installed,
-          [version]: digest(join(destination, ".receipt.json")),
-        },
-        selected: version,
-        previous: current,
-      };
-      atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
+      if (version !== this.state.selected) {
+        atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
+      }
       this.state = state;
+      this.missing.clear();
     } finally {
       // Only this invocation's stage, with the identity recorded at creation, is ours.
       try {

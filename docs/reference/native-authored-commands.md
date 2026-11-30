@@ -8,8 +8,9 @@ owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
 `HACK_NATIVE_HOME`. It requires
 the caller's separately prepared native provider pool and matching runtime binary.
-It does not install or select a runtime automatically. An omitted backend continues
-to use the [Compose command owner](native-compose-commands.md).
+It does not install or select a runtime automatically. The standalone stable CLI defaults to the
+[Compose command owner](native-compose-commands.md). The `hack-next` launcher
+selects native by default on Apple Silicon macOS.
 
 This bounded native consumer requires each service's `image` to be an immutable
 `sha256:` image **content ID**, such as the `image_id` returned by a successful
@@ -761,6 +762,26 @@ socket path; managed values are not placed in argv, mux environment or journals.
 Compiler-verified HTTP(S) host-binding references resolve to loopback only for host
 context, or to an explicit external hostname. Workload/guest, routed and TCP
 references remain unsupported until their delivery owners are integrated.
+
+After the foreground frontend is lost while its graph owner still serves a
+hook or host-process project, plain `hack down` takes over that frontend's stop
+(HACK-2780). It proves the frontend gone, from the exact owner incarnation in
+the graph-child record (version 2) or, for a version 1 record, from the
+frontend's interrupted admission lock and the owner's authenticated status for
+this run and native home. It holds the recovery and mutation locks, reacquires
+the run's inputs with the same hook selection and semantic identity, and runs
+`down.before` through the same journal records (intent, child groups, known
+completion); a Ctrl-C during a hook cancels it, as during the frontend's own
+stop. A failed
+phase, or one not run because the hook selection or authored identity changed,
+vetoes the stop and never runs again; the next `down` then stops without down
+hooks. Unknown completion still blocks, as for the frontend. A takeover writes a
+private mark before the owner's cleanup; only a marked run resumes from the
+removed receipt after an interruption. The mark is written once the owner
+answered its cleanup, which it does only after retiring its publication. The owner's own authenticated cleanup,
+the token-bound host-process stop and `down.after` follow, and the recovery
+retires the frontend's records from the owner's removed reply. `down
+--recover` performs no hooks and refuses a live owner, naming plain `down`.
 
 Dead-owner recovery first proves the exact native Removed result, then uses the
 saved complete process metadata and current controller token to stop only the

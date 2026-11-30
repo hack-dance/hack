@@ -1343,6 +1343,76 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "1636630b2a378c8d3aeb97f8015cd3c8d61c3db4d8a6e49637085d020ad7fbf6",
       },
     },
+    "5.0.0-next.25": {
+      "linux-x86_64": {
+        manager:
+          "6219e16a7b2d3eb83eaa440315829c4d77fb20af0f74664d04d8491899ea6404",
+        archive:
+          "30a79d0df88a947df76f229eee658dd40c7b2ab0faf42345c5ee3a71ba683912",
+      },
+      "linux-arm64": {
+        manager:
+          "a07bd7d5cd8cf6c0788c1ab2d9cd29d481850e73065709683d3c2c372182fbc4",
+        archive:
+          "9cd6943ccab29d18c7facd29051a1910b6a8e7e12f1ce5ed921a55e1e352bf44",
+      },
+    },
+    "5.0.0-next.26": {
+      "linux-x86_64": {
+        manager:
+          "03a03c78db05cfe0e60504e6cdbc27816398fdd310a984fa09058f037c966179",
+        archive:
+          "264a1143728f2616844a5b1c7502d54f76accfb12f1f7f401ce240ae1fffac66",
+      },
+      "linux-arm64": {
+        manager:
+          "3a4c3eca6e3c6df615342a3e4b39ac2dae2dd74d6b74e001595d87f7d244e4d9",
+        archive:
+          "b25ed73e6ef0e6a045b2d426bab31e613a2e78742298bbf88e3388809f6048f7",
+      },
+    },
+    "5.0.0-next.27": {
+      "linux-x86_64": {
+        manager:
+          "22d201e99bb4d31aead14b0685c8853f38fce6167a2f5ea8940da5d44fbbe946",
+        archive:
+          "acf6dc97a8cdbcaabfa031208d4888e81d6010547c9807294bcb2639176c687b",
+      },
+      "linux-arm64": {
+        manager:
+          "61ec352c6dd8c09830f29bbf53e8acec262e0e0d001d2664fa64ca14cfdcc849",
+        archive:
+          "346826a5884d4365bea730dd6d004bb378e60f38d13bef3709f581c6aa8151c0",
+      },
+    },
+    "5.0.0-next.28": {
+      "linux-x86_64": {
+        manager:
+          "44769f55357ca18dad0374a83fc506f9f72723c42ce5424d2fe30d39ba766901",
+        archive:
+          "143cc4a7194c6f308114b569ca45e6c57ad7bf88c9c0dcfdd4e91a4c00206d6c",
+      },
+      "linux-arm64": {
+        manager:
+          "6f9c44bd3fb8c251aa8dad45105ac97609c37a6ac8ad9e1dadea58713c42c8bc",
+        archive:
+          "7c85dc734b4a3178ec3cb33d13908c71925160f4fa3074451289eed5c77d58f0",
+      },
+    },
+    "5.0.0-next.29": {
+      "linux-x86_64": {
+        manager:
+          "9f1579c35c2f20a6a0e741ebac39e326e0c22f4f38167fa950351b7473c72220",
+        archive:
+          "14a753aae962c12678580f93dce86aa53077f6c18bf4267a8b8c68d64ed1e24e",
+      },
+      "linux-arm64": {
+        manager:
+          "772d719cdcb048f5eb67a6a36151970962cbc2595a357f064a57991fb12099ab",
+        archive:
+          "848752215a51317462d7432f5b8bc7184d14eb29238a22faae4507d2b215a5d1",
+      },
+    },
   });
   for (const [version, pins] of Object.entries(PUBLISHED_RELEASES)) {
     expect(Object.keys(pins).sort()).toEqual(["archive", "manager"]);

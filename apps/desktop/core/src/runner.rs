@@ -1578,10 +1578,6 @@ mod tests {
 
     const T: Duration = Duration::from_secs(5);
 
-    /// A slow start (here an ETXTBSY retry while another descriptor still
-    /// has the program open for writing) counts against the timeout, and
-    /// the SIGTERM grace is cut so the call ends by `timeout + grace`.
-    #[cfg(target_os = "linux")]
     #[test]
     fn lifecycle_stream_preserves_the_final_refusal() {
         let stdout = concat!(
@@ -1617,6 +1613,10 @@ mod tests {
         );
     }
 
+    /// A slow start (here an ETXTBSY retry while another descriptor still
+    /// has the program open for writing) counts against the timeout, and
+    /// the SIGTERM grace is cut so the call ends by `timeout + grace`.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_timeout_includes_the_time_spent_starting_the_program() {
         let fake = FakeHack::new("trap '' TERM\nwhile :; do sleep 0.05; done");

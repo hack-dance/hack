@@ -6,6 +6,7 @@ import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { startupTimingSpawn } from "../lib/command-timings.ts";
 import { isRecord } from "../lib/guards.ts";
 import { normalizeHomeDir, readAbsolutePathOverride } from "../lib/home-dir.ts";
+import { NATIVE_APPEND_DEFAULT_WAIT_MS } from "../lib/native-append-cancellation.ts";
 import {
   type NativeProcessRefusal,
   readNativeProcessRefusals,
@@ -47,7 +48,7 @@ const NATIVE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
-interface NativeFailure {
+export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
   readonly code: string;
   readonly logPhase?: NativeLogFailurePhase;
@@ -518,6 +519,7 @@ export function nativeFailureDetail(value: Record<string, unknown>): {
 
 type SafeNativeFailure = Readonly<{
   code: string;
+  causeCode?: string;
   message?: string;
   service?: string;
   /** Set only by the frontend's effect-free static review, never runtime output. */
@@ -605,6 +607,9 @@ export class NativeRuntimeRequestError extends ClosedCliError {
         this,
         Object.freeze({
           code: opts.nativeCode,
+          ...(opts.nativeCauseCode && ERROR_CODE.test(opts.nativeCauseCode)
+            ? { causeCode: opts.nativeCauseCode }
+            : {}),
           ...(opts.nativeStartupPhase === "static-preflight"
             ? { startupPhase: "static-preflight" as const }
             : {}),
@@ -785,11 +790,22 @@ export async function invokeNativeRuntime(opts: {
   readonly cwd: string;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  /** Graph append rollback wait and the second-interrupt cutoff. */
+  readonly appendCancellation?: {
+    readonly waitMs: number;
+    readonly forceSignal: AbortSignal;
+  };
   readonly onImageWait?: (
     waiting: boolean,
     reference?: string,
     working?: boolean
   ) => void;
+  /**
+   * A start's lease wait that lasted about 3 s (HACK-2724): called once per
+   * wait with the runtime's closed holder token (`hack.lease-wait:begin`).
+   * Only a request that sets this asks the runtime to report.
+   */
+  readonly onLeaseWait?: (holder: string) => void;
   readonly privateInput?: Uint8Array;
   /** Graph exec and run-service return command exit status alongside JSON. */
   readonly serviceExecResponse?: boolean;
@@ -847,11 +863,16 @@ export async function invokeNativeRuntime(opts: {
   }
   const runtimeCommand = opts.args[0] === "runtime" ? opts.args[1] : undefined;
   const imageBatch = runtimeCommand === "ensure-images";
+  const append = opts.args[0] === "graph" && opts.args[1] === "extend";
+  const appendWaitMs =
+    opts.appendCancellation?.waitMs ?? NATIVE_APPEND_DEFAULT_WAIT_MS;
   let maxTimeoutMs = 600_000;
   if (imageBatch) {
     maxTimeoutMs = 3_600_000;
   } else if (runtimeCommand === "retain-build-bases") {
     maxTimeoutMs = NATIVE_BUILD_RETENTION_TIMEOUT_MS;
+  } else if (append) {
+    maxTimeoutMs = 615_000;
   }
   if (
     !Number.isSafeInteger(timeoutMs) ||
@@ -880,6 +901,9 @@ export async function invokeNativeRuntime(opts: {
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }
+  if (opts.onLeaseWait) {
+    env.HACK_INTERNAL_REPORT_LEASE_WAIT = "1";
+  }
   const child = startupTimingSpawn(
     [
       opts.runtime.binary,
@@ -888,6 +912,7 @@ export async function invokeNativeRuntime(opts: {
       // HACK-2461: the per-user step store, only with HACK_STEP_STORE=on.
       ...stepStoreRuntimeArgs(),
       ...opts.args,
+      ...(append ? ["--cancel-wait-ms", String(appendWaitMs)] : []),
     ],
     {
       cwd: opts.cwd,
@@ -895,14 +920,17 @@ export async function invokeNativeRuntime(opts: {
       stdin: opts.privateInput ? "pipe" : "ignore",
       stdout: "pipe",
       stderr: "pipe",
-      detached: opts.processGroup === "own",
+      // The frontend forwards Ctrl-C after isolating the append client from
+      // terminal signals, so the client can keep draining the owner's reply.
+      detached: append || opts.processGroup === "own",
     }
   );
   // A descendant may inherit a pipe after the owned child exits. The child's
   // exit, not that writer's EOF, bounds draining (see
   // NATIVE_EXIT_DRAIN_BOUND_MS); its own closed code and response are already
   // in the pipes at exit, so EOF normally ends the drain long before the bound.
-  const drain = bound === undefined ? undefined : new AbortController();
+  const drain =
+    bound === undefined && !append ? undefined : new AbortController();
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   if (drain) {
     void child.exited.then(() => {
@@ -914,24 +942,44 @@ export async function invokeNativeRuntime(opts: {
     drain?.signal,
     undefined,
     false,
-    opts.onImageWait
+    opts.onImageWait,
+    opts.onLeaseWait
   );
   let timedOut = false;
   let canceled = false;
-  const cancel = () => {
-    canceled = true;
+  let appendForced = false;
+  let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+  const kill = () => {
     drain?.abort();
     child.kill("SIGKILL");
   };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    kill();
+  }, timeoutMs);
+  const forceAppend = () => {
+    appendForced = true;
+    kill();
+  };
+  const cancel = () => {
+    canceled = true;
+    if (append) {
+      clearTimeout(timer);
+      child.kill("SIGTERM");
+      cancelTimer = setTimeout(forceAppend, appendWaitMs);
+    } else {
+      kill();
+    }
+  };
+  const forceSignal = append ? opts.appendCancellation?.forceSignal : undefined;
   opts.signal?.addEventListener("abort", cancel, { once: true });
+  forceSignal?.addEventListener("abort", forceAppend, { once: true });
   if (opts.signal?.aborted) {
     cancel();
   }
-  const timer = setTimeout(() => {
-    timedOut = true;
-    drain?.abort();
-    child.kill("SIGKILL");
-  }, timeoutMs);
+  if (forceSignal?.aborted) {
+    forceAppend();
+  }
   try {
     const inputFailure = await writeNativePrivateInput(
       child.stdin,
@@ -940,7 +988,7 @@ export async function invokeNativeRuntime(opts: {
     const bytes = await readBoundedOutput(child.stdout, drain?.signal);
     const code = await child.exited;
     const failure = await failureDetails;
-    if (canceled) {
+    if (appendForced || (canceled && !append)) {
       throw new NativeRuntimeRequestError({
         message:
           "Native runtime request was canceled; its outcome may be uncertain. No request was replayed.",
@@ -967,7 +1015,9 @@ export async function invokeNativeRuntime(opts: {
     );
   } finally {
     opts.signal?.removeEventListener("abort", cancel);
+    forceSignal?.removeEventListener("abort", forceAppend);
     clearTimeout(timer);
+    clearTimeout(cancelTimer);
     if (child.exitCode === null) {
       child.kill("SIGKILL");
       await child.exited;
@@ -1162,11 +1212,26 @@ function validNativeAuthoredRecoveryDrainSelection(
 }
 
 export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. Use the native executor from the release that started its pool to run runtime down --json on this home. Preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, stop its native pool (runtime down --json) and run hack native setup to upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
 
-function nativeFailureMessage(failure: NativeFailure | undefined): string {
+/**
+ * The whole line for an exec that brought fresh values to a service container
+ * that started without them (HACK-2740). Nothing ran and nothing is uncertain,
+ * so it carries no generic "inspect owned state" advice. Finite and interactive
+ * exec print the same line.
+ */
+export const NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE =
+  "Native exec refused (graph_service_exec_environment_changed): the service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.";
+
+/** The line a failed runtime request prints; exported for its tests. */
+export function nativeFailureMessage(
+  failure: NativeFailure | undefined
+): string {
   if (failure?.code === "provider_pin_changed") {
     return `Native runtime request failed (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`;
+  }
+  if (failure?.code === "graph_service_exec_environment_changed") {
+    return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
   }
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
@@ -1311,7 +1376,14 @@ function nativeFailureCause(input: {
   ) ||
     (input.code === "native_graph_foreground" &&
       (input.cause === NATIVE_RUNTIME_NOT_RUNNING ||
-        input.cause === "graph_status_changed"))
+        input.cause === "graph_status_changed" ||
+        // The authored owner's pre-effect wait refusals (HACK-2739, HACK-2742),
+        // `NATIVE_OWNER_AUTHORED_*` in native-command-lease.ts.
+        input.cause === "graph_authored_exec_lease_busy" ||
+        input.cause === "graph_authored_run_lease_busy" ||
+        input.cause === "graph_authored_command_not_started" ||
+        // HACK-2752: a one-off of a storage-backed or live-source service.
+        input.cause === "graph_authored_run_mounts_unsupported"))
     ? input.cause
     : undefined;
 }
@@ -1377,7 +1449,8 @@ async function readNativeFailure(
     waiting: boolean,
     reference?: string,
     working?: boolean
-  ) => void
+  ) => void,
+  onLeaseWait?: (holder: string) => void
 ): Promise<NativeFailure | undefined> {
   const reader = stream.getReader();
   const cancel = () => {
@@ -1400,7 +1473,16 @@ async function readNativeFailure(
       bytes += result.value.byteLength;
       if (bytes <= limit) {
         text += decoder.decode(result.value, { stream: true });
-        if (onImageWait) {
+        // Image and lease lines may interleave; consume both until neither leads.
+        let scanned: string | undefined;
+        while (scanned !== text) {
+          scanned = text;
+          if (onLeaseWait) {
+            text = takeLeaseWaitLines(text, onLeaseWait);
+          }
+          if (!onImageWait) {
+            continue;
+          }
           while (text.startsWith("hack.image-wait:")) {
             const newline = text.indexOf("\n");
             if (newline === -1) {
@@ -1450,6 +1532,36 @@ async function readNativeFailure(
     signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
+}
+
+const LEASE_WAIT_LINE = /^hack\.lease-wait:(?:begin ([a-z-]{1,32})|end)$/;
+
+/**
+ * Consume the runtime's leading lease-wait lines (`hack.lease-wait:begin
+ * <holder>`, `hack.lease-wait:end`) and report each begin. A partial line waits
+ * for more output; any other leading text ends the scan, so the JSON failure
+ * after them still parses.
+ */
+export function takeLeaseWaitLines(
+  text: string,
+  onLeaseWait: (holder: string) => void
+): string {
+  let rest = text;
+  while (rest.startsWith("hack.lease-wait:")) {
+    const newline = rest.indexOf("\n");
+    if (newline === -1) {
+      break;
+    }
+    const line = LEASE_WAIT_LINE.exec(rest.slice(0, newline));
+    if (!line) {
+      break;
+    }
+    if (line[1] !== undefined) {
+      onLeaseWait(line[1]);
+    }
+    rest = rest.slice(newline + 1);
+  }
+  return rest;
 }
 
 export async function readNativeFailureCode(

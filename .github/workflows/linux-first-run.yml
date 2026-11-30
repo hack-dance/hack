@@ -8,6 +8,9 @@ on:
       - '.github/workflows/linux-first-run.yml'
       - 'src/commands/global*.ts'
       - 'src/lib/global-*.ts'
+      - 'src/lib/compose-engine-preflight.ts'
+      - 'src/lib/managed-proxy-compose.ts'
+      - 'src/lib/proxy-*.ts'
       - 'src/ui/**'
       - 'scripts/linux-first-run-check.ts'
       - 'scripts/build-release.ts'
@@ -80,3 +83,4 @@ jobs:
           name: linux-first-run-report
           path: ${{ runner.temp }}/first-run/report.md
           if-no-files-found: ignore
+          retention-days: 7

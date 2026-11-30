@@ -12,11 +12,26 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const ARCHIVE_SHA256: &str = "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e";
+/// SHA-256 of Hack's SmolVM provider archive: the official [`UPSTREAM_VERSION`] archive with
+/// `lib/libkrun.dylib` rebuilt from the libkrun commit that release ships plus the patches in
+/// `provider-patches/` (HACK-2766), and `checksums.txt` updated for it. Every other file,
+/// `smolvm-bin` included, is the upstream file. `scripts/build-provider-archive.ts` produces
+/// it reproducibly; the `provider-archive` workflow publishes it.
+pub const ARCHIVE_SHA256: &str = "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542";
+/// Hack's build of the provider: the upstream release plus a `-hack.N` build suffix.
+pub const VERSION: &str = "1.35.4-hack.1";
 // Bridge freshness relies on the pinned launcher's unlink-before-guest-ready
 // ordering for expose paths (src/agent/launcher.rs:2070-2086 at v1.35.4).
 // A pin upgrade must re-check that contract as well as the archive digest.
-pub const VERSION: &str = "1.35.4";
+/// The upstream SmolVM release Hack's build is made from. Every launcher, agent, guest and
+/// on-disk contract the runtime relies on is this release's: the build changes only the
+/// host's libkrun library.
+pub const UPSTREAM_VERSION: &str = "1.35.4";
+/// SHA-256 of the official upstream archive (the value upstream publishes in the release's
+/// `checksums.sha256`). Its guest inputs (agent rootfs and disk templates) are byte-for-byte
+/// those of [`ARCHIVE_SHA256`].
+pub const UPSTREAM_ARCHIVE_SHA256: &str =
+    "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e";
 const DIRECTORY: &str = "smolvm-1.35.4-darwin-arm64";
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -182,6 +197,27 @@ pub fn verify(candidate: &Candidate) -> Result<Artifact, CandidateError> {
     verify_tree(candidate, &SMOLVM)
 }
 
+/// [`verify`] before stopping a provider that is already running. A home that still records
+/// a [`Predecessor`] runs the predecessor's tree until it is upgraded, so that tree is
+/// verified against its own record and this executor can stop it; everything that starts a
+/// provider still requires this executor's pin.
+pub(super) fn verify_for_stop(candidate: &Candidate) -> Result<Artifact, CandidateError> {
+    let providers = candidate.state_root.join("providers");
+    let prepared = providers.join(SMOLVM.directory);
+    reject_aliased_state(&prepared)?;
+    let artifact: Artifact = state::read(&providers.join(SMOLVM.record))?;
+    if !SMOLVM.upgrades(&artifact) {
+        return verify(candidate);
+    }
+    if artifact.tree_sha256 != tree_digest(&prepared)? {
+        return Err(CandidateError::new(
+            "artifact_digest_mismatch",
+            SMOLVM.changed,
+        ));
+    }
+    Ok(artifact)
+}
+
 /// Diagnostic only. A different executable path is a pin mismatch only when
 /// the home's prepared record also selects that exact versioned executable.
 /// This never admits an old binary or replaces native process identity checks.
@@ -278,6 +314,15 @@ pub(super) fn verify_witnessed(
 /// by the recorded release and are qualified only with it. Nothing is changed or removed;
 /// the home stays usable by a build that pins the recorded release.
 fn pin_changed(pin: &TreePin, recorded: &Artifact) -> CandidateError {
+    if pin.upgrades(recorded) {
+        return CandidateError::new(
+            "provider_pin_changed",
+            format!(
+                "This candidate home was prepared with {} {}; this executor pins {} {}, a rebuild of the same release that native setup applies in place. With the runtime stopped (runtime down --json), run runtime setup --accept-downloads (hack native setup); it keeps this home's volumes and project state.",
+                pin.label, recorded.version, pin.label, pin.version
+            ),
+        );
+    }
     CandidateError::new(
         "provider_pin_changed",
         format!(
@@ -374,13 +419,40 @@ pub(super) struct TreePin {
     signed: Option<&'static str>,
     /// The fixed refusal for a changed tree; it names the repair.
     changed: &'static str,
+    /// Earlier pins of this tree that [`upgrade_tree`] replaces in place. See [`Predecessor`].
+    upgrades_from: &'static [Predecessor],
+}
+
+/// An earlier pin a home may have been prepared with that this executor upgrades in place.
+///
+/// Only a build of the same upstream release whose changes are confined to host-side files
+/// qualifies: the guest root filesystem, the disk templates, the agent protocol and every
+/// format of the state a home keeps under `run/` must be byte-for-byte the predecessor's,
+/// so nothing a home derived from the predecessor's tree is invalidated by the upgrade.
+/// [`upgrade_tree`] re-checks the guest inputs against the prepared tree before it swaps.
+/// Any other pin change still needs a fresh home ([`pin_changed`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Predecessor {
+    pub version: &'static str,
+    pub archive_sha256: &'static str,
 }
 
 impl TreePin {
     pub(super) fn record_name(&self) -> &'static str {
         self.record
     }
+
+    fn upgrades(&self, recorded: &Artifact) -> bool {
+        self.upgrades_from.iter().any(|from| {
+            recorded.version == from.version && recorded.archive_sha256 == from.archive_sha256
+        })
+    }
 }
+
+/// The guest inputs of a SmolVM tree that a home derives state from: the agent root
+/// filesystem it copies into each pool and the disk templates SmolVM expands. An in-place
+/// upgrade must leave all of them unchanged.
+const GUEST_TEMPLATES: [&str; 2] = ["storage-template.ext4.zst", "overlay-template.ext4.zst"];
 
 pub(super) const SMOLVM: TreePin = TreePin {
     label: "SmolVM",
@@ -393,6 +465,12 @@ pub(super) const SMOLVM: TreePin = TreePin {
     archive: "release.tar.gz",
     signed: Some("smolvm-bin"),
     changed: "Prepared SmolVM tree changed; refusing execution. With the runtime stopped, run runtime repair-provider-tree to re-prepare it from the verified retained archive; runtime state and volumes are kept.",
+    // The official 1.35.4 archive. Hack's 1.35.4-hack.1 differs from it only in the host's
+    // lib/libkrun.dylib (and its checksums.txt line), so a home prepared with it upgrades.
+    upgrades_from: &[Predecessor {
+        version: UPSTREAM_VERSION,
+        archive_sha256: UPSTREAM_ARCHIVE_SHA256,
+    }],
 };
 
 pub(super) const ENGINE: TreePin = TreePin {
@@ -406,6 +484,7 @@ pub(super) const ENGINE: TreePin = TreePin {
     archive: "release.tgz",
     signed: None,
     changed: "Prepared Docker engine changed; refusing execution. With the runtime stopped, run runtime repair-provider-tree to re-prepare it from the verified retained archive; runtime state and volumes are kept.",
+    upgrades_from: &[],
 };
 
 /// The outcome of re-preparing one prepared provider tree.
@@ -604,6 +683,218 @@ pub(super) fn repair_tree(
     let _ = fs::remove_dir(&work);
     verify_tree(candidate, pin)?;
     Ok(Some(report(true, retained)))
+}
+
+/// The outcome of upgrading one prepared provider tree in place.
+#[derive(Debug, Serialize)]
+pub struct TreeUpgrade {
+    pub provider: &'static str,
+    /// The version the home recorded before this call.
+    pub from_version: String,
+    pub version: &'static str,
+    pub tree_sha256: String,
+    /// `false` when the home already recorded this executor's pin; nothing changed.
+    pub upgraded: bool,
+    /// The previous tree's name under `providers/` when it was kept: its content was not
+    /// the tree Hack prepared (something outside Hack changed it), so it is retained for
+    /// inspection, or its removal failed. Never deleted by Hack afterwards.
+    pub retained_previous_tree: Option<String>,
+}
+
+/// Whether this home's preparation record names a [`Predecessor`] of `pin`, so that
+/// [`upgrade_tree`] applies. Record-level: hashes nothing, takes no lock, creates nothing.
+/// A missing, aliased or unreadable record is `false`; the caller's ordinary checks
+/// classify it.
+pub(super) fn upgrade_pending(
+    candidate: &Candidate,
+    pin: &TreePin,
+) -> Result<bool, CandidateError> {
+    let providers = candidate.state_root.join("providers");
+    let record = providers.join(pin.record);
+    match fs::symlink_metadata(&record) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io(error)),
+    }
+    if reject_aliased_state(&providers).is_err() {
+        return Ok(false);
+    }
+    Ok(state::read::<Artifact>(&record).is_ok_and(|recorded| pin.upgrades(&recorded)))
+}
+
+/// Refuse unless `fresh` carries exactly the guest inputs of `prepared` (see
+/// [`GUEST_TEMPLATES`]): the agent root filesystem every pool copies and the disk templates.
+fn guest_inputs_match(prepared: &Path, fresh: &Path) -> Result<(), CandidateError> {
+    let refused = |what: &str| {
+        CandidateError::new(
+            "provider_upgrade_incompatible",
+            format!(
+                "The pinned provider archive's {what} differs from this home's prepared tree, so an in-place upgrade could invalidate state the home derived from it. Nothing was changed; prepare a fresh native home."
+            ),
+        )
+    };
+    if rootfs_digest(&prepared.join("agent-rootfs"), None).ok()
+        != Some(rootfs_digest(&fresh.join("agent-rootfs"), None)?)
+    {
+        return Err(refused("agent root filesystem"));
+    }
+    for name in GUEST_TEMPLATES {
+        if digest(&prepared.join(name)).ok() != digest(&fresh.join(name)).ok() {
+            return Err(refused(name));
+        }
+    }
+    Ok(())
+}
+
+/// Remove a provider tree this upgrade moved aside. Extracted guest directories may be
+/// read-only, so owner write permission is added first; symlinks are never followed.
+fn remove_previous_tree(path: &Path) -> std::io::Result<()> {
+    fn writable(path: &Path) -> std::io::Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.is_dir() {
+            fs::set_permissions(
+                path,
+                fs::Permissions::from_mode(metadata.permissions().mode() | 0o700),
+            )?;
+            for entry in fs::read_dir(path)? {
+                writable(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+    writable(path)?;
+    fs::remove_dir_all(path)
+}
+
+/// Upgrade a home prepared with a [`Predecessor`] of `pin` to `pin`, in place, from the
+/// pinned `archive`.
+///
+/// The caller holds the provider lock with the runtime stopped, so nothing executes from the
+/// tree. The archive must hash to the pin; its owned copy is hashed again before extraction,
+/// and the fresh tree's signature is checked as preparation does. The fresh tree must carry
+/// the prepared tree's guest inputs unchanged ([`guest_inputs_match`]). Then the prepared
+/// tree is renamed aside, the fresh tree renamed into place, the archive retained in the
+/// tree's staging directory (so `runtime repair-provider-tree` works under the new pin) and
+/// the record rewritten last. Runtime state, disks, volumes and the pool's own root
+/// filesystem copy under `run/` are untouched. The previous tree is then removed only when
+/// it hashes to the tree Hack prepared; a changed tree, or one whose removal fails, is kept
+/// aside as `<tree>-previous-<id>` and reported, never fatal.
+///
+/// Interruption is safe to retry: until the record is rewritten the home still names the
+/// predecessor, and a retry re-extracts and swaps whatever tree is in place. A failed check
+/// changes nothing and keeps its private `-upgrading-` staging directory.
+pub(super) fn upgrade_tree(
+    candidate: &Candidate,
+    pin: &TreePin,
+    archive: &Path,
+    _stopped: &state::Lock,
+) -> Result<TreeUpgrade, CandidateError> {
+    let providers = candidate.state_root.join("providers");
+    state::check_private_directory(&providers)?;
+    let recorded: Artifact = state::read(&providers.join(pin.record))?;
+    let report = |upgraded, tree_sha256, retained_previous_tree| TreeUpgrade {
+        provider: pin.label,
+        from_version: recorded.version.clone(),
+        version: pin.version,
+        tree_sha256,
+        upgraded,
+        retained_previous_tree,
+    };
+    if recorded.version == pin.version && recorded.archive_sha256 == pin.archive_sha256 {
+        return Ok(report(false, recorded.tree_sha256.clone(), None));
+    }
+    if !pin.upgrades(&recorded) {
+        return Err(pin_changed(pin, &recorded));
+    }
+    if digest(archive)? != pin.archive_sha256 {
+        return Err(CandidateError::new(
+            "artifact_digest_mismatch",
+            "Provider archive does not match the pinned SHA-256; nothing was changed.",
+        ));
+    }
+    let nonce = nonce()?;
+    let work = providers.join(format!("{}-upgrading-{nonce}", pin.directory));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&work)
+        .map_err(io)?;
+    let owned = work.join(pin.archive);
+    copy_retained_archive(archive, &owned)?;
+    if digest(&owned)? != pin.archive_sha256 {
+        return Err(CandidateError::new(
+            "artifact_digest_mismatch",
+            "Provider archive changed during the upgrade; upgrade staging retained.",
+        ));
+    }
+    run(
+        clean_command(Path::new("/usr/bin/tar"))
+            .arg("-xzf")
+            .arg(&owned)
+            .arg("-C")
+            .arg(&work),
+        Duration::from_secs(60),
+    )?;
+    let extracted = work.join(pin.extracted);
+    if let Some(executable) = pin.signed {
+        run(
+            clean_command(Path::new("/usr/bin/codesign"))
+                .args(["--verify", "--strict"])
+                .arg(extracted.join(executable)),
+            Duration::from_secs(10),
+        )?;
+    }
+    let prepared = providers.join(pin.directory);
+    let present = match fs::symlink_metadata(&prepared) {
+        Ok(metadata) if metadata.is_dir() => true,
+        Ok(_) => {
+            return Err(CandidateError::new(
+                "foreign_state",
+                "Prepared provider tree is not a directory; upgrade refused.",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(io(error)),
+    };
+    if present {
+        reject_aliased_state(&prepared)?;
+        guest_inputs_match(&prepared, &extracted)?;
+    }
+    let tree_sha256 = tree_digest(&extracted)?;
+    // The previous tree is removed only when its content is proven to be one Hack prepared:
+    // the predecessor's recorded tree, or this pin's tree left by an interrupted upgrade.
+    // Anything else (a file added or a library changed outside Hack) is kept and reported.
+    let previous_is_prepared = present
+        && tree_digest(&prepared)
+            .is_ok_and(|digest| digest == recorded.tree_sha256 || digest == tree_sha256);
+    let previous = if present {
+        let name = format!("{}-previous-{nonce}", pin.directory);
+        fs::rename(&prepared, providers.join(&name)).map_err(io)?;
+        Some(name)
+    } else {
+        None
+    };
+    fs::rename(&extracted, &prepared).map_err(io)?;
+    let staging = providers.join(pin.staging);
+    state::private_directory(&staging)?;
+    fs::rename(&owned, staging.join(pin.archive)).map_err(io)?;
+    sync_directory(&staging)?;
+    sync_directory(&providers)?;
+    state::write(
+        &providers.join(pin.record),
+        &Artifact {
+            version: pin.version.into(),
+            archive_sha256: pin.archive_sha256.into(),
+            tree_sha256: tree_sha256.clone(),
+        },
+    )?;
+    // Only this upgrade's now-empty directory; never recursive.
+    let _ = fs::remove_dir(&work);
+    let retained = previous.filter(|name| {
+        !previous_is_prepared || remove_previous_tree(&providers.join(name)).is_err()
+    });
+    verify_tree(candidate, pin)?;
+    Ok(report(true, tree_sha256, retained))
 }
 
 /// Pinned standalone BuildKit client for native image builds.
@@ -1088,6 +1379,7 @@ pub(super) mod tree_fixture {
             archive: "release.tar.gz",
             signed: None,
             changed: "Prepared test tree changed; refusing execution.",
+            upgrades_from: &[],
         };
         let providers = candidate.state_root.join("providers");
         state::private_directory(&providers).unwrap();
@@ -1386,6 +1678,277 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// The fixture archive extracted, changed by `change` and packed again, with a pin for it
+    /// that upgrades `from` in place.
+    fn upgrade_fixture(
+        root: &Path,
+        from: &TreePin,
+        name: &str,
+        change: impl FnOnce(&Path),
+    ) -> (PathBuf, TreePin) {
+        let source = root.join(format!("{name}-source"));
+        fs::create_dir(&source).unwrap();
+        let tar = |arguments: &[&std::ffi::OsStr]| {
+            run(
+                clean_command(Path::new("/usr/bin/tar")).args(arguments),
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        };
+        tar(&[
+            "-xzf".as_ref(),
+            root.join("fixture-release.tar.gz").as_os_str(),
+            "-C".as_ref(),
+            source.as_os_str(),
+        ]);
+        change(&source.join(from.extracted));
+        let archive = root.join(format!("{name}.tar.gz"));
+        tar(&[
+            "-czf".as_ref(),
+            archive.as_os_str(),
+            "-C".as_ref(),
+            source.as_os_str(),
+            from.extracted.as_ref(),
+        ]);
+        let sha256: &'static str = Box::leak(digest(&archive).unwrap().into_boxed_str());
+        let upgrades_from: &'static [Predecessor] = Box::leak(Box::new([Predecessor {
+            version: from.version,
+            archive_sha256: from.archive_sha256,
+        }]));
+        let pin = TreePin {
+            version: "1.0.0-hack.1",
+            archive_sha256: sha256,
+            upgrades_from,
+            ..*from
+        };
+        (archive, pin)
+    }
+
+    fn upgrade_staging(candidate: &Candidate) -> Vec<String> {
+        fs::read_dir(providers(candidate))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("-upgrading-") || name.contains("-previous-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_home_on_a_predecessor_build_is_upgraded_in_place_from_the_pinned_archive() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let (archive, pin) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(
+                tree.join("lib/libfixture.dylib"),
+                b"patched fixture library",
+            )
+            .unwrap();
+        });
+        let prepared = providers(&candidate).join(pin.directory);
+        // Untouched outside the provider tree: runtime state lives under run/.
+        let run_state = candidate.state_root.join("run/smolvm/pool.json");
+        state::private_directory(run_state.parent().unwrap()).unwrap();
+        fs::write(&run_state, b"pool state").unwrap();
+
+        assert!(upgrade_pending(&candidate, &pin).unwrap());
+        assert!(!upgrade_pending(&candidate, &old).unwrap());
+        // Until it is upgraded, everything that verifies the new pin names the setup remedy.
+        let refusal = verify_tree(&candidate, &pin).unwrap_err();
+        assert_eq!(refusal.code, "provider_pin_changed");
+        assert!(
+            refusal.message.contains("applies in place")
+                && refusal.message.contains("runtime setup --accept-downloads")
+                && !refusal.message.contains("fresh candidate home"),
+            "{}",
+            refusal.message
+        );
+
+        let lease = lease(&candidate);
+        let upgraded = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
+        assert!(upgraded.upgraded);
+        assert_eq!(upgraded.from_version, "1.0.0");
+        assert_eq!(upgraded.version, "1.0.0-hack.1");
+        assert!(upgraded.retained_previous_tree.is_none());
+        assert_eq!(
+            fs::read(prepared.join("lib/libfixture.dylib")).unwrap(),
+            b"patched fixture library"
+        );
+        let record: Artifact = state::read(&providers(&candidate).join(pin.record)).unwrap();
+        assert_eq!(record.version, pin.version);
+        assert_eq!(record.archive_sha256, pin.archive_sha256);
+        assert_eq!(record.tree_sha256, tree_digest(&prepared).unwrap());
+        assert_eq!(upgraded.tree_sha256, record.tree_sha256);
+        verify_tree(&candidate, &pin).unwrap();
+        assert!(!upgrade_pending(&candidate, &pin).unwrap());
+        // The previous tree and this upgrade's staging are gone; run/ is untouched.
+        assert!(upgrade_staging(&candidate).is_empty());
+        assert_eq!(fs::read(&run_state).unwrap(), b"pool state");
+        // The retained archive is the new one, so repair works under the new pin.
+        assert_eq!(
+            fs::read(providers(&candidate).join(pin.staging).join(pin.archive)).unwrap(),
+            fs::read(&archive).unwrap()
+        );
+        assert!(prepared.join("agent-rootfs/etc/periodic/daily").is_dir());
+        assert!(
+            !repair_tree(&candidate, &pin, &lease)
+                .unwrap()
+                .unwrap()
+                .repaired
+        );
+        tree_fixture::prune_empty_directories(&prepared);
+        assert!(
+            repair_tree(&candidate, &pin, &lease)
+                .unwrap()
+                .unwrap()
+                .repaired
+        );
+        // A second run changes nothing.
+        let identity = fs::metadata(&prepared).unwrap().ino();
+        let again = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
+        assert!(!again.upgraded);
+        assert_eq!(fs::metadata(&prepared).unwrap().ino(), identity);
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_predecessor_tree_changed_outside_hack_is_kept_aside_not_deleted() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let (archive, pin) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(
+                tree.join("lib/libfixture.dylib"),
+                b"patched fixture library",
+            )
+            .unwrap();
+        });
+        let prepared = providers(&candidate).join(pin.directory);
+        fs::write(prepared.join("lib/local-notes.txt"), b"added outside Hack").unwrap();
+        let lease = lease(&candidate);
+        let upgraded = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap();
+        assert!(upgraded.upgraded);
+        let kept = providers(&candidate).join(upgraded.retained_previous_tree.unwrap());
+        assert_eq!(
+            fs::read(kept.join("lib/local-notes.txt")).unwrap(),
+            b"added outside Hack"
+        );
+        assert!(!prepared.join("lib/local-notes.txt").exists());
+        verify_tree(&candidate, &pin).unwrap();
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupted_upgrade_is_finished_by_the_next_run() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let (archive, pin) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(
+                tree.join("lib/libfixture.dylib"),
+                b"patched fixture library",
+            )
+            .unwrap();
+        });
+        let prepared = providers(&candidate).join(pin.directory);
+        // Interrupted after the prepared tree was renamed aside: no tree, old record.
+        fs::rename(&prepared, root.join("moved-aside")).unwrap();
+        let lease = lease(&candidate);
+        assert!(
+            upgrade_tree(&candidate, &pin, &archive, &lease)
+                .unwrap()
+                .upgraded
+        );
+        verify_tree(&candidate, &pin).unwrap();
+        // Interrupted after the fresh tree was in place but before the record: retried.
+        let record_path = providers(&candidate).join(pin.record);
+        let mut record: Artifact = state::read(&record_path).unwrap();
+        record.version = old.version.into();
+        record.archive_sha256 = old.archive_sha256.into();
+        state::write(&record_path, &record).unwrap();
+        assert!(upgrade_pending(&candidate, &pin).unwrap());
+        assert!(
+            upgrade_tree(&candidate, &pin, &archive, &lease)
+                .unwrap()
+                .upgraded
+        );
+        verify_tree(&candidate, &pin).unwrap();
+        assert!(upgrade_staging(&candidate).is_empty());
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_upgrade_refuses_changed_guest_inputs_other_pins_and_wrong_archives() {
+        let root = fixture();
+        let candidate = Candidate::discover(&root).unwrap();
+        let old = tree_fixture::prepare(&candidate, &root);
+        let prepared = providers(&candidate).join(old.directory);
+        let record_path = providers(&candidate).join(old.record);
+        let before = (
+            fs::read(&record_path).unwrap(),
+            tree_digest(&prepared).unwrap(),
+        );
+        let unchanged = |candidate: &Candidate| {
+            assert_eq!(
+                (
+                    fs::read(&record_path).unwrap(),
+                    tree_digest(&prepared).unwrap()
+                ),
+                before
+            );
+            assert!(
+                upgrade_staging(candidate)
+                    .iter()
+                    .all(|name| name.contains("-upgrading-"))
+            );
+        };
+        let lease = lease(&candidate);
+        // A guest root filesystem change is not a host-library rebuild.
+        let (archive, pin) = upgrade_fixture(&root, &old, "rootfs", |tree| {
+            fs::write(tree.join("agent-rootfs/etc/hostname"), b"changed").unwrap();
+        });
+        let error = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap_err();
+        assert_eq!(error.code, "provider_upgrade_incompatible");
+        assert!(error.message.contains("agent root filesystem"));
+        unchanged(&candidate);
+        // Nor is a disk template change.
+        let (archive, pin) = upgrade_fixture(&root, &old, "template", |tree| {
+            fs::write(tree.join("storage-template.ext4.zst"), b"template").unwrap();
+        });
+        let error = upgrade_tree(&candidate, &pin, &archive, &lease).unwrap_err();
+        assert_eq!(error.code, "provider_upgrade_incompatible");
+        assert!(error.message.contains("storage-template.ext4.zst"));
+        unchanged(&candidate);
+        // The archive must be the pinned one.
+        let (_, pin) = upgrade_fixture(&root, &old, "rebuilt", |tree| {
+            fs::write(tree.join("lib/libfixture.dylib"), b"patched").unwrap();
+        });
+        let error = upgrade_tree(
+            &candidate,
+            &pin,
+            &root.join("fixture-release.tar.gz"),
+            &lease,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "artifact_digest_mismatch");
+        unchanged(&candidate);
+        // A home on any other pin keeps the fresh-home refusal.
+        let other = TreePin {
+            upgrades_from: &[],
+            ..pin
+        };
+        assert!(!upgrade_pending(&candidate, &other).unwrap());
+        let error =
+            upgrade_tree(&candidate, &other, &root.join("rebuilt.tar.gz"), &lease).unwrap_err();
+        assert_eq!(error.code, "provider_pin_changed");
+        assert!(error.message.contains("fresh candidate home"));
+        unchanged(&candidate);
+        drop(lease);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn published_pin_manifest_matches_the_executor() {
         let pins: serde_json::Value =
@@ -1393,14 +1956,42 @@ mod tests {
         assert_eq!(pins["smolvm"]["version"], VERSION);
         assert_eq!(pins["smolvm"]["archive_sha256"], ARCHIVE_SHA256);
         assert_eq!(pins["smolvm"]["platform"], "darwin-arm64");
+        assert_eq!(pins["smolvm"]["directory"], DIRECTORY);
+        // Hack's build is a GitHub release asset of this repository under a tag namespace
+        // no update feed reads (see provider-patches/README.md).
         assert_eq!(
             pins["smolvm"]["url"],
             format!(
-                "https://github.com/smol-machines/smolvm/releases/download/v{VERSION}/{DIRECTORY}.tar.gz"
+                "https://github.com/hack-dance/hack/releases/download/provider-smolvm-{VERSION}/smolvm-{VERSION}-darwin-arm64.tar.gz"
             )
         );
-        assert_eq!(DIRECTORY, format!("smolvm-{VERSION}-darwin-arm64"));
+        assert_eq!(
+            VERSION,
+            format!("{UPSTREAM_VERSION}-hack.1"),
+            "Hack's build carries a -hack.N suffix on the upstream release"
+        );
+        let upstream = &pins["smolvm"]["upstream"];
+        assert_eq!(upstream["version"], UPSTREAM_VERSION);
+        assert_eq!(upstream["archive_sha256"], UPSTREAM_ARCHIVE_SHA256);
+        assert_eq!(
+            upstream["url"],
+            format!(
+                "https://github.com/smol-machines/smolvm/releases/download/v{UPSTREAM_VERSION}/{DIRECTORY}.tar.gz"
+            )
+        );
+        assert_eq!(DIRECTORY, format!("smolvm-{UPSTREAM_VERSION}-darwin-arm64"));
         assert_eq!(SMOLVM.directory, DIRECTORY);
+        // The official archive is the one predecessor this build upgrades in place.
+        assert_eq!(SMOLVM.upgrades_from.len(), 1);
+        assert_eq!(SMOLVM.upgrades_from[0].version, UPSTREAM_VERSION);
+        assert_eq!(
+            SMOLVM.upgrades_from[0].archive_sha256,
+            UPSTREAM_ARCHIVE_SHA256
+        );
+        let recipe: serde_json::Value =
+            serde_json::from_str(include_str!("../../provider-patches/smolvm.json")).unwrap();
+        assert_eq!(recipe["version"], VERSION);
+        assert_eq!(recipe["directory"], DIRECTORY);
         assert_eq!(
             pins["smolvm"]["agent_protocol_version"],
             super::super::agent::PROTOCOL_VERSION

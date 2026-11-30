@@ -277,7 +277,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(hack_desktop_ui::icons::Assets)
         .run(move |cx| {
-            hack_desktop_ui::tokens::init(cx);
+            theme::init(cx);
             #[cfg(all(feature = "screenshots", target_os = "linux"))]
             if args.fixture.is_some() || args.logs_fixture.is_some() {
                 theme::capture_fonts(cx);

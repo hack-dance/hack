@@ -22,7 +22,7 @@ fn fixture_context() -> HeadlessAppContext {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(|cx| {
-        hack_desktop_ui::tokens::init(cx);
+        crate::theme::init(cx);
         #[cfg(target_os = "linux")]
         crate::theme::capture_fonts(cx);
     });

@@ -15,18 +15,22 @@ import {
   synchronizeDirectories,
   writeExclusive,
 } from "../lib/native-compose-private-state.ts";
+import type { NativeHookResult } from "../lib/native-host-hook-runner.ts";
 import {
   type NativeAuthoredReceipt,
+  parseNativeAuthoredControl,
   parseNativeAuthoredSnapshot,
 } from "./native-authored-graph-protocol.ts";
 import {
   type NativeAuthoredLiveStopRecovery,
+  nativeAuthoredOwnerFrontendState,
   readNativeAuthoredLiveStopRecovery,
   waitForNativeAuthoredLostFrontendOwner,
 } from "./native-authored-live-stop.ts";
 import {
   assertNativeAuthoredProcessQuiescent,
   assertNativeAuthoredProcessRuntime,
+  type NativeAuthoredProcessIncarnation,
   parseNativeAuthoredProcessIncarnation,
 } from "./native-authored-process-incarnation.ts";
 import {
@@ -40,10 +44,16 @@ import {
 import {
   type NativeAuthoredRecoveryResult,
   type NativeAuthoredRecoverySelection,
+  type NativeAuthoredTakeoverRemoval,
   parseNativeAuthoredRecoveryResult,
   parseNativeAuthoredRecoverySelection,
+  parseNativeAuthoredTakeoverRemoval,
 } from "./native-authored-recovery-protocol.ts";
-import { NativeAuthoredStopOwnerStillStoppingError } from "./native-authored-stop-errors.ts";
+import {
+  NativeAuthoredDownBeforeFailedError,
+  NativeAuthoredStopOwnerStillStoppingError,
+  NativeAuthoredTakeoverRequiredError,
+} from "./native-authored-stop-errors.ts";
 import {
   invokeNativeRuntime,
   type NativeRuntimeSelection,
@@ -72,7 +82,13 @@ type IntentFields = {
   readonly start: NativeAuthoredProjectStartSelection;
   readonly source: Identity;
   readonly admission: NativeComposeInterruptedLockSelection;
-  readonly native: NativeAuthoredRecoverySelection;
+  /**
+   * The runtime's recovery selection, or (HACK-2780) the removed receipt the
+   * live owner answered a takeover's authenticated cleanup with.
+   */
+  readonly native:
+    | NativeAuthoredRecoverySelection
+    | NativeAuthoredTakeoverRemoval;
   readonly lease: NativeComposeInterruptedLockSelection;
   readonly mutation: NativeComposeInterruptedLockSelection;
   readonly lease_releasing: boolean;
@@ -217,6 +233,34 @@ function parseIntentKind(
   }
   return { version: 1 };
 }
+/**
+ * An intent's native origin: the runtime's recovery selection, or a
+ * takeover's removed receipt (HACK-2780), which starts after native removal.
+ */
+function parseIntentNative(
+  value: Record<string, unknown>,
+  ready: NativeAuthoredProjectRunSelection | null,
+  start: NativeAuthoredProjectStartSelection
+): Intent["native"] {
+  if (
+    isRecord(value.native) &&
+    value.native.kind === "native-authored-takeover-removal"
+  ) {
+    if (!ready || PHASES.indexOf(value.phase as Phase) < 1) {
+      return refused();
+    }
+    return parseNativeAuthoredTakeoverRemoval({
+      value: value.native,
+      admitted: ready.record.receipt,
+    });
+  }
+  return parseNativeAuthoredRecoverySelection({
+    value: value.native,
+    ...(ready
+      ? { admitted: ready.record.receipt }
+      : { start: start.record.review }),
+  });
+}
 function parseIntent(value: unknown): Intent {
   if (
     !(isRecord(value) && keys(value, intentKeys(value.version))) ||
@@ -267,12 +311,7 @@ function parseIntent(value: unknown): Intent {
     start,
     source: copyIdentity(value.source),
     admission,
-    native: parseNativeAuthoredRecoverySelection({
-      value: value.native,
-      ...(ready
-        ? { admitted: ready.record.receipt }
-        : { start: start.record.review }),
-    }),
+    native: parseIntentNative(value, ready, start),
     lease,
     mutation,
     lease_releasing: value.lease_releasing,
@@ -770,7 +809,369 @@ type RecoveryOptions = {
   readonly onOwnerStopping?: () => void;
   /** Test seam for that wait; the CLI always uses the real one. */
   readonly awaitLostFrontendOwner?: typeof waitForNativeAuthoredLostFrontendOwner;
+  /**
+   * Plain `hack down` only (HACK-2780): take over the stop of a lost
+   * frontend whose graph owner still runs. Without it, such a run is refused
+   * with `NativeAuthoredTakeoverRequiredError`.
+   */
+  readonly takeover?: NativeAuthoredStopTakeover;
 };
+
+/**
+ * What plain `hack down` supplies to take over a lost frontend's stop
+ * (HACK-2780). The recovery holds the locks, proves the frontend lost and
+ * the owner exact, journals each hook and asks the owner itself to stop;
+ * the caller only prepares a down hook (acquiring its inputs the way the
+ * frontend does) and hears what is happening.
+ */
+export type NativeAuthoredStopTakeover = {
+  readonly prepareHook: (opts: {
+    readonly phase: "down.before" | "down.after";
+    readonly run: string;
+    /** The frontend's hook selection hash; the inputs must match it. */
+    readonly selection: string;
+    /** The run's authored semantic hash; the inputs must match it. */
+    readonly semanticHash: string;
+    readonly profiles: readonly string[] | undefined;
+    readonly overlay: string | null | undefined;
+    readonly child: (group: number) => Promise<void>;
+    readonly assertFresh: () => Promise<void>;
+    readonly signal?: AbortSignal;
+  }) => Promise<() => Promise<NativeHookResult>>;
+  /** `hooks`: `down.before` runs first; `stop`: no hooks run (none, or forced). */
+  readonly onTakeover?: (kind: "hooks" | "stop" | "forced") => void;
+  /** A known nonzero `down.after`, reported after the stop completes. */
+  readonly onDownAfterFailed?: () => void;
+};
+
+/** How long a takeover waits for the owner to exit after it answered its cleanup. */
+const TAKEOVER_OWNER_EXIT_MS = 15_000;
+
+function hookSucceeded(result: NativeHookResult): boolean {
+  return (
+    result.outcome === "complete" &&
+    result.exitCode === 0 &&
+    !result.timedOut &&
+    !result.canceled
+  );
+}
+function groupPresent(group: number): boolean {
+  try {
+    process.kill(-group, 0);
+    return true;
+  } catch (error) {
+    return !hasCode(error, "ESRCH");
+  }
+}
+/** The owner of a lost frontend, as a takeover tells it (HACK-2780). */
+type LostOwner = {
+  readonly run: string;
+  readonly ready: NativeAuthoredProjectRunSelection;
+  readonly liveStop: NativeAuthoredLiveStopRecovery | null;
+  readonly journal: Awaited<ReturnType<Store["lostHookJournal"]>>;
+  readonly original: NativeAuthoredProcessIncarnation | null;
+  readonly group: number | null;
+  /** `lost`: alive, its frontend gone; `exited`: gone; `other`: not a takeover. */
+  readonly state: "lost" | "exited" | "other";
+};
+async function selectLostOwner(opts: {
+  readonly store: Store;
+  readonly runtime: NativeRuntimeSelection;
+  readonly request: typeof invokeNativeRuntime;
+  readonly remaining: () => number;
+  readonly signal?: AbortSignal;
+}): Promise<LostOwner | null> {
+  const { store } = opts;
+  if (await absent(store.ready)) {
+    return null;
+  }
+  const ready = await store.readReady();
+  const run = ready.record.receipt.review.provenance.run;
+  const liveStop = (await absent(store.liveStop))
+    ? null
+    : await readNativeAuthoredLiveStopRecovery({
+        scope: store.scope,
+        path: store.liveStop,
+        ready: store.ready,
+        start: store.start,
+        source: store.sourcePath(run),
+        run,
+      });
+  const journal = liveStop ? null : await store.lostHookJournal(run);
+  const original = liveStop?.original ?? journal?.graph?.original ?? null;
+  const group = original?.group ?? journal?.graph?.group ?? null;
+  if (group === null) {
+    return null;
+  }
+  const lost = (state: LostOwner["state"]): LostOwner => ({
+    run,
+    ready,
+    liveStop,
+    journal,
+    original,
+    group,
+    state,
+  });
+  if (original) {
+    const state = await nativeAuthoredOwnerFrontendState(original);
+    if (state === "lost" || state === "exited") {
+      return lost(state);
+    }
+    return lost("other");
+  }
+  // A version 1 graph-child record (an owner started before HACK-2780) names
+  // only a group: the frontend is lost when its admission lock's holder is
+  // proven dead, and the owner is this run's exact live owner only when it
+  // answers its authenticated status for this run in this native home.
+  if (!groupPresent(group)) {
+    return lost("exited");
+  }
+  try {
+    await lock(
+      store,
+      store.admission,
+      `${store.admission}.verification`
+    ).selectInterruptedLock();
+    parseNativeAuthoredControl(
+      await opts.request({
+        runtime: opts.runtime,
+        cwd: store.projectRoot,
+        args: [
+          "graph",
+          "native",
+          "control",
+          "--run-id",
+          run,
+          "--action",
+          "status",
+          "--json",
+        ],
+        timeoutMs: Math.min(30_000, opts.remaining()),
+        signal: opts.signal,
+        boundNativeStatusDrain: true,
+      }),
+      ready.record.receipt,
+      "status"
+    );
+  } catch {
+    return lost("other");
+  }
+  return lost("lost");
+}
+async function waitForOwnerGone(owner: LostOwner): Promise<boolean> {
+  const deadline = performance.now() + TAKEOVER_OWNER_EXIT_MS;
+  for (;;) {
+    const gone = owner.original
+      ? (await nativeAuthoredOwnerFrontendState(owner.original)) === "exited"
+      : !groupPresent(owner.group ?? refused());
+    if (gone && !(owner.group !== null && groupPresent(owner.group))) {
+      return true;
+    }
+    if (performance.now() >= deadline) {
+      return false;
+    }
+    await Bun.sleep(250);
+  }
+}
+
+/**
+ * Plain `hack down` takes over the stop of a lost frontend (HACK-2780), under
+ * the recovery and mutation locks, in the frontend's own order: `down.before`
+ * (a failure vetoes the stop), the owner's own authenticated cleanup (only
+ * the exact live owner answers it), the host processes, `down.after`. It
+ * returns the intent that retires the frontend's records from native removal
+ * on, or null when the run is not a lost frontend's. With `cleaned`, a
+ * takeover that already got its cleanup answered (a crash before this intent
+ * was saved) resumes from there without asking again.
+ */
+async function selectTakeoverIntent(opts: {
+  readonly store: Store;
+  readonly runtime: NativeRuntimeSelection;
+  readonly remaining: () => number;
+  readonly restartBudget: () => void;
+  readonly request: typeof invokeNativeRuntime;
+  readonly signal?: AbortSignal;
+  readonly lease: NativeComposeMutationLease;
+  readonly mutationLease: NativeComposeMutationLease;
+  readonly takeover?: NativeAuthoredStopTakeover;
+  readonly owner: LostOwner;
+  readonly resume: boolean;
+}): Promise<Intent> {
+  const { store, owner, takeover, signal } = opts;
+  const { run, ready } = owner;
+  if (!takeover) {
+    return refused();
+  }
+  const admission = await lock(
+    store,
+    store.admission,
+    `${store.admission}.verification`
+  ).selectInterruptedLock();
+  if (
+    (owner.original &&
+      (owner.original.parent !== admission.owner.pid ||
+        owner.original.boot !== admission.owner.bootId ||
+        owner.original.uid !== admission.owner.uid)) ||
+    (owner.journal && owner.journal.owner.pid !== admission.owner.pid)
+  ) {
+    return refused();
+  }
+  const start = await store.readStart();
+  const source = await store.readSource(run);
+  const hooks = owner.journal ? await store.successorHooks(run) : null;
+  const check = async () => {
+    await store.check();
+    await opts.lease.assertHeld();
+    await opts.mutationLease.assertHeld();
+  };
+  const runHook = async (phase: "down.before" | "down.after") => {
+    if (!(hooks && owner.journal)) {
+      return refused();
+    }
+    const selection = await store.readSourceSelection(run);
+    return await hooks.phase({
+      phase,
+      assertFresh: check,
+      prepare: (child) =>
+        takeover.prepareHook({
+          phase,
+          run,
+          selection: owner.journal?.owner.selection ?? refused(),
+          semanticHash:
+            ready.record.receipt.review.provenance.input.semantic_hash,
+          profiles: selection.profiles,
+          overlay: selection.overlay,
+          child,
+          assertFresh: check,
+          signal,
+        }),
+    });
+  };
+  let receipt: NativeAuthoredReceipt;
+  if (opts.resume) {
+    receipt = await inspectRemoved(opts, ready.record.receipt, run, store);
+  } else {
+    const phases = hooks?.state().phases;
+    if (
+      phases &&
+      (phases["down.before"] === "unknown" ||
+        phases["down.after"] === "unknown")
+    ) {
+      return refused();
+    }
+    if (phases?.["down.before"] === "none" && phases["up.after"] === "ok") {
+      takeover.onTakeover?.("hooks");
+      // Hooks have no duration ceiling; the recovery's budget starts after.
+      const before = await runHook("down.before");
+      opts.restartBudget();
+      if (!hookSucceeded(before)) {
+        throw new NativeAuthoredDownBeforeFailedError();
+      }
+    } else {
+      takeover.onTakeover?.(
+        phases?.["down.before"] === "failed" ? "forced" : "stop"
+      );
+    }
+    try {
+      receipt = parseNativeAuthoredControl(
+        await opts.request({
+          runtime: opts.runtime,
+          cwd: store.projectRoot,
+          args: [
+            "graph",
+            "native",
+            "control",
+            "--run-id",
+            run,
+            "--action",
+            "cleanup",
+            "--json",
+          ],
+          timeoutMs: opts.remaining(),
+          signal,
+          boundNativeStatusDrain: true,
+        }),
+        ready.record.receipt,
+        "cleanup"
+      ).receipt;
+    } catch {
+      if (signal?.aborted) {
+        return refused();
+      }
+      // An owner still running its own stop does not answer; rerun after it.
+      throw new NativeAuthoredStopOwnerStillStoppingError();
+    }
+    if (!(await waitForOwnerGone(owner))) {
+      throw new NativeAuthoredStopOwnerStillStoppingError();
+    }
+  }
+  if (hooks) {
+    await store.retireHostProcesses(run);
+    await hooks.graphRemoved();
+    const phases = hooks.state().phases;
+    if (phases["down.before"] === "ok" && phases["down.after"] === "none") {
+      const after = await runHook("down.after");
+      opts.restartBudget();
+      if (!hookSucceeded(after)) {
+        takeover.onDownAfterFailed?.();
+      }
+    }
+  }
+  await check();
+  return {
+    ...selectedIntentKind({ ready, liveStop: owner.liveStop }),
+    kind: "native-authored-project-recovery",
+    phase: "native-removed",
+    ready,
+    start,
+    source,
+    admission,
+    native: {
+      version: 1,
+      kind: "native-authored-takeover-removal",
+      run,
+      receipt,
+    },
+    lease: opts.lease.selection,
+    mutation: opts.mutationLease.selection,
+    lease_releasing: false,
+    mutation_releasing: false,
+    next_lease: null,
+    next_mutation: null,
+  };
+}
+/** The run as the runtime reports it: removed, with no member observed. */
+async function inspectRemoved(
+  opts: {
+    readonly runtime: NativeRuntimeSelection;
+    readonly remaining: () => number;
+    readonly request: typeof invokeNativeRuntime;
+    readonly signal?: AbortSignal;
+  },
+  admitted: NativeAuthoredReceipt,
+  run: string,
+  store: Store
+): Promise<NativeAuthoredReceipt> {
+  const snapshot = parseNativeAuthoredSnapshot({
+    value: await opts.request({
+      runtime: opts.runtime,
+      cwd: store.projectRoot,
+      args: ["graph", "native", "inspect", "--run-id", run, "--json"],
+      timeoutMs: opts.remaining(),
+      signal: opts.signal,
+      boundNativeAuthoredReadDrain: true,
+    }),
+    expectedReview: admitted.review,
+    admitted,
+  });
+  if (
+    snapshot.receipt.phase !== "removed" ||
+    Object.values(snapshot.observations).some((item) => item !== null)
+  ) {
+    return refused();
+  }
+  return snapshot.receipt;
+}
 
 /**
  * Before a recovery of a ready run takes any lock or starts its own budget
@@ -820,9 +1221,49 @@ async function awaitLostFrontendOwner(opts: RecoveryOptions): Promise<void> {
     signal: opts.signal,
     onWaiting: opts.onOwnerStopping,
   });
-  if (found === "running") {
+  if (found === "running" && !(opts.takeover && !opts.signal?.aborted)) {
     // An interrupted wait ends here too; the caller reports the interruption.
+    // Plain `hack down` takes over the stop instead (HACK-2780).
     throw new NativeAuthoredStopOwnerStillStoppingError();
+  }
+}
+/**
+ * A first recovery's intent. A ready run whose frontend is lost while its
+ * graph owner still runs is a takeover (HACK-2780): plain `hack down`
+ * performs it, `hack down --recover` refuses with the command that does. A
+ * takeover that got its cleanup answered before a crash leaves no recovery
+ * selection; it resumes when the runtime reports the run removed.
+ */
+async function selectFirstIntent(opts: {
+  readonly store: Store;
+  readonly held?: NativeComposeMutationLease;
+  readonly runtime: NativeRuntimeSelection;
+  readonly remaining: () => number;
+  readonly restartBudget: () => void;
+  readonly request: typeof invokeNativeRuntime;
+  readonly signal?: AbortSignal;
+  readonly lease: NativeComposeMutationLease;
+  readonly mutationLease: NativeComposeMutationLease;
+  readonly takeover?: NativeAuthoredStopTakeover;
+}): Promise<Intent> {
+  // Detection only: a record it cannot read (an older live-stop record, a
+  // changed journal) leaves the run to the recovery's own checks below.
+  const owner = opts.held
+    ? null
+    : await selectLostOwner(opts).catch(() => null);
+  if (owner?.state === "lost") {
+    if (!opts.takeover) {
+      throw new NativeAuthoredTakeoverRequiredError();
+    }
+    return await selectTakeoverIntent({ ...opts, owner, resume: false });
+  }
+  try {
+    return await selectInitialIntent(opts);
+  } catch (error) {
+    if (owner?.state !== "exited" || !opts.takeover || opts.signal?.aborted) {
+      throw error;
+    }
+    return await selectTakeoverIntent({ ...opts, owner, resume: true });
   }
 }
 async function selectInitialIntent(opts: {
@@ -918,6 +1359,56 @@ async function selectInitialIntent(opts: {
   };
 }
 
+/**
+ * Whether a ready run's foreground frontend is gone while its graph owner
+ * still runs (HACK-2780), for `ps`: read-only, and false whenever it cannot
+ * tell. The owner is matched exactly where its record names it (a live-stop
+ * record or a version 2 graph-child record); for a version 1 record the
+ * frontend PID is gone and the owner's process group is present.
+ */
+export async function nativeAuthoredFrontendLost(
+  scope: NativeAuthoredProjectRunScope
+): Promise<boolean> {
+  try {
+    return await withNativeAuthoredProjectRecoveryStorage(
+      scope,
+      async (store) => {
+        if ((await readIntent(store)) || (await absent(store.ready))) {
+          return false;
+        }
+        const ready = await store.readReady();
+        const run = ready.record.receipt.review.provenance.run;
+        const liveStop = (await absent(store.liveStop))
+          ? null
+          : await readNativeAuthoredLiveStopRecovery({
+              scope: store.scope,
+              path: store.liveStop,
+              ready: store.ready,
+              start: store.start,
+              source: store.sourcePath(run),
+              run,
+            });
+        const journal = liveStop ? null : await store.lostHookJournal(run);
+        const original = liveStop?.original ?? journal?.graph?.original ?? null;
+        if (original) {
+          return (await nativeAuthoredOwnerFrontendState(original)) === "lost";
+        }
+        if (!(journal?.graph && groupPresent(journal.graph.group))) {
+          return false;
+        }
+        try {
+          process.kill(journal.owner.pid, 0);
+          return false;
+        } catch (error) {
+          return hasCode(error, "ESRCH");
+        }
+      }
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function recoverNativeAuthoredProject(
   opts: RecoveryOptions
 ): Promise<NativeAuthoredRecoveryResult> {
@@ -944,13 +1435,18 @@ async function recoverUsing(
   ) {
     return refused();
   }
-  const deadline = performance.now() + timeoutMs;
+  let deadline = performance.now() + timeoutMs;
   const remaining = () => {
     const value = Math.floor(deadline - performance.now());
     if (value < 1 || signal?.aborted) {
       return refused();
     }
     return value;
+  };
+  // A takeover's down hooks have no duration ceiling (HACK-2780); the rest of
+  // the recovery gets its whole budget after each hook.
+  const restartBudget = () => {
+    deadline = performance.now() + timeoutMs;
   };
   return await withNativeAuthoredProjectRecoveryStorage(
     opts.scope,
@@ -1068,15 +1564,17 @@ async function recoverUsing(
               );
             } else {
               await commit(
-                await selectInitialIntent({
+                await selectFirstIntent({
                   store,
                   held,
                   runtime,
                   remaining,
+                  restartBudget,
                   request,
                   signal,
                   lease,
                   mutationLease,
+                  takeover: opts.takeover,
                 }),
                 mutationLease
               );
@@ -1091,6 +1589,9 @@ async function recoverUsing(
             // Known only when this attempt ran the runtime cleanup (HACK-2715).
             let sameBoot: boolean | null = null;
             if (saved.record.phase === "prepared") {
+              if (selected.kind !== "native-graph-recovery-selection") {
+                return refused();
+              }
               ({ same_boot: sameBoot } = parseNativeAuthoredRecoveryResult({
                 expected: selected,
                 value: await request({

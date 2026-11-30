@@ -47,3 +47,31 @@ export class NativeAuthoredReservedStartError extends Error {
     this.name = "NativeAuthoredReservedStartError";
   }
 }
+
+/**
+ * A `hack down` that took over a lost frontend's stop ran the project's
+ * `down.before`, and it failed (HACK-2780). As for the frontend's own stop, a
+ * failed `down.before` vetoes the stop: nothing was stopped and the project
+ * still runs. The phase is journaled and never runs again; the next `hack
+ * down` stops the project without its down hooks, as a second Ctrl-C does.
+ */
+export class NativeAuthoredDownBeforeFailedError extends Error {
+  constructor() {
+    super("Native down.before failed; nothing was stopped. Values omitted.");
+    this.name = "NativeAuthoredDownBeforeFailedError";
+  }
+}
+
+/**
+ * A lost frontend's graph owner still runs the project, and this command
+ * may not take over its stop (`hack down --recover`, HACK-2780): plain `hack
+ * down` does. Nothing was changed.
+ */
+export class NativeAuthoredTakeoverRequiredError extends Error {
+  constructor() {
+    super(
+      "Native graph owner still runs after its foreground was lost; plain down stops it. Values omitted."
+    );
+    this.name = "NativeAuthoredTakeoverRequiredError";
+  }
+}

@@ -1485,3 +1485,98 @@ originalCase(
     }
   }
 );
+
+// HACK-2780 (HACK-2781 case 2): an owner that never stops itself after its
+// frontend was lost (one started by an earlier release) is taken over by
+// plain `hack down` once the wait ends: the owner answers its own
+// authenticated cleanup, retires its publication and exits, and the recovery
+// retires the lost frontend's records from that removed receipt without a
+// runtime recovery selection. `hack down --recover` never takes over.
+originalCase(
+  "HACK-2780: plain down takes over an owner that never stops itself; down --recover refuses with the command that does",
+  async () => {
+    const current = await fixture(true, true, undefined, false, true);
+    const native = Number(
+      await Bun.file(join(current.root, "native-pid")).text()
+    );
+    const { NativeAuthoredStopOwnerStillStoppingError } = await import(
+      "../src/backends/native-authored-stop-errors.ts"
+    );
+    const { waitForNativeAuthoredLostFrontendOwner } = await import(
+      "../src/backends/native-authored-live-stop.ts"
+    );
+    const short = (
+      opts: Parameters<typeof waitForNativeAuthoredLostFrontendOwner>[0]
+    ) => waitForNativeAuthoredLostFrontendOwner({ ...opts, waitMs: 300 });
+    try {
+      await current.kill();
+      const before = (await readdir(current.paths.dir)).sort();
+      // Without a takeover the wait ends with the owner still running.
+      await expect(
+        recoverNativeAuthoredProject({
+          ...current.options,
+          awaitLostFrontendOwner: short,
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredStopOwnerStillStoppingError);
+      expect(current.calls).toEqual([]);
+      expect((await readdir(current.paths.dir)).sort()).toEqual(before);
+      const notes: string[] = [];
+      const result = await recoverNativeAuthoredProject({
+        ...current.options,
+        awaitLostFrontendOwner: short,
+        request: async (opts) => {
+          if (opts.args[2] === "control") {
+            current.calls.push([...opts.args]);
+            expect(opts.args).toEqual([
+              "graph",
+              "native",
+              "control",
+              "--run-id",
+              "a".repeat(32),
+              "--action",
+              "cleanup",
+              "--json",
+            ]);
+            // The live owner stops the run, retires its publication, exits.
+            process.kill(native, "SIGKILL");
+            return {
+              version: 2,
+              kind: "native-graph-control-reply",
+              run: "a".repeat(32),
+              review: receipt().review.review_id,
+              result: { outcome: "cleaned", receipt: removed() },
+            };
+          }
+          return await current.request(opts);
+        },
+        takeover: {
+          prepareHook: () => {
+            throw new Error("A project without hooks runs no hook.");
+          },
+          onTakeover: (kind) => notes.push(kind),
+        },
+      });
+      expect(notes).toEqual(["stop"]);
+      expect(result.receipt.phase).toBe("removed");
+      // No runtime recovery selection or live-owner recovery was needed.
+      expect(current.cleanupCalls()).toBe(0);
+      expect(
+        current.calls.filter((args) => args[2] === "recovery-selection")
+      ).toEqual([]);
+      expect((await readdir(current.paths.dir)).sort()).toEqual(
+        [".gitignore", basename(current.paths.intent)].sort()
+      );
+      const saved = JSON.parse(await Bun.file(current.paths.intent).text());
+      expect(saved.record.native.kind).toBe("native-authored-takeover-removal");
+      expect(saved.record.version).toBe(2);
+      expect(saved.record.live_stop_retired).toBe(true);
+      expect(saved.record.phase).toBe("complete");
+    } finally {
+      try {
+        process.kill(native, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+);

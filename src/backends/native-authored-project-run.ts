@@ -37,9 +37,13 @@ import {
   createNativeAuthoredHookOwner,
   loadNativeAuthoredHookOwner,
   type NativeAuthoredHookOwner,
+  type NativeAuthoredLostHookJournal,
+  type NativeAuthoredSuccessorHooks,
   type NativeHookFilePin,
   nativeHookPermitIssued,
   nativeHookPermitVersion,
+  openNativeAuthoredSuccessorHooks,
+  readNativeAuthoredLostHookJournal,
   retireNativeAuthoredRecoveredHooks,
 } from "./native-authored-hook-journal.ts";
 import { requestNativeHookStop } from "./native-authored-hook-stop.ts";
@@ -51,10 +55,12 @@ import {
 } from "./native-authored-live-stop.ts";
 import type { NativeAuthoredProcessIncarnation } from "./native-authored-process-incarnation.ts";
 import {
+  NativeAuthoredDownBeforeFailedError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredStopUnavailableError,
+  NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
 import {
   NATIVE_GRAPH_UNRESERVED,
@@ -257,6 +263,18 @@ function validBranch(branch: string | null): boolean {
       !CONTROL.test(branch))
   );
 }
+/** The `--env` selection a retained source was acquired with, as given. */
+function selectedOverlay(
+  overlay: "inherit" | "base" | { readonly named: string }
+): string | null | undefined {
+  if (overlay === "inherit") {
+    return undefined;
+  }
+  if (overlay === "base") {
+    return null;
+  }
+  return overlay.named;
+}
 function sourceOverlay(overlay: string | null | undefined) {
   if (overlay === undefined) {
     return "inherit";
@@ -452,6 +470,8 @@ async function storage<T>(
       error instanceof NativeAuthoredStopUnavailableError ||
       error instanceof NativeAuthoredStopOwnerExitedError ||
       error instanceof NativeAuthoredStopOwnerStillStoppingError ||
+      error instanceof NativeAuthoredDownBeforeFailedError ||
+      error instanceof NativeAuthoredTakeoverRequiredError ||
       error instanceof NativeAuthoredReservedStartError ||
       isNativeEnvironmentNameError(error)
     ) {
@@ -542,6 +562,21 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
       readonly ino: number;
       readonly sha256: string;
     }>;
+    /** The run's retained selection: how its inputs were acquired (HACK-2780). */
+    readonly readSourceSelection: (run: string) => Promise<{
+      readonly profiles: readonly string[] | undefined;
+      readonly overlay: string | null | undefined;
+    }>;
+    /** Read-only view of a lost frontend's hook journal (HACK-2780). */
+    readonly lostHookJournal: (
+      run: string
+    ) => Promise<NativeAuthoredLostHookJournal | null>;
+    /** The journal writer of a `hack down` that took over a lost stop. */
+    readonly successorHooks: (
+      run: string
+    ) => Promise<NativeAuthoredSuccessorHooks>;
+    /** Stop and retire the run's host processes, after native Removed. */
+    readonly retireHostProcesses: (run: string) => Promise<void>;
   }) => Promise<T>
 ): Promise<T> {
   return await storage(opts, false, async (store) => {
@@ -554,6 +589,14 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
       }
       return join(store.root.path, `${run}.source.json`);
     };
+    const hookStore = () => ({
+      root: store.root,
+      held: store.held,
+      key: digest(JSON.stringify(opts.branch)),
+      projectRoot: store.identity.projectRoot,
+      branch: store.identity.branch,
+      check: store.check,
+    });
     return await action({
       scope: JSON.stringify(store.identity),
       projectRoot: store.identity.projectRoot,
@@ -590,6 +633,28 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
           true
         );
       },
+      readSourceSelection: async (run) => {
+        const current = await readRetainedSource(store, sourcePath(run), run);
+        await store.check();
+        const value = JSON.parse(current.text) as {
+          readonly profiles: readonly string[];
+          readonly overlay: "inherit" | "base" | { readonly named: string };
+        };
+        return {
+          profiles: value.profiles.length === 0 ? undefined : value.profiles,
+          overlay: selectedOverlay(value.overlay),
+        };
+      },
+      lostHookJournal: (run) =>
+        readNativeAuthoredLostHookJournal(hookStore(), run),
+      successorHooks: (run) =>
+        openNativeAuthoredSuccessorHooks(hookStore(), run),
+      retireHostProcesses: (run) =>
+        retireNativeAuthoredHostProcesses({
+          scope: opts,
+          run,
+          assertFresh: store.check,
+        }),
       retireHooks: async (run) => {
         await retireNativeAuthoredHostProcesses({
           scope: opts,

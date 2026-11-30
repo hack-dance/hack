@@ -5207,15 +5207,35 @@ exit, then run the same command again. Closing the terminal (SIGHUP to the
 foreground group) is not a lost frontend: like Compose `hack up`, the frontend
 asks for the same retaining stop as Ctrl-C, waits for it and exits 129, and the
 project is stopped, not left running detached. An owner started by an earlier
-release does not watch its frontend; after its frontend is lost it keeps
-running, and `hack down` reports it as still stopping until it exits. A project
-with lifecycle hooks or host processes is not covered yet: its frontend runs the
-down hooks and owns the host processes, so its owner keeps serving after a lost
-frontend as before. The
-sequence is checked as the TLA+ model
+release does not watch its frontend and keeps running after its frontend is
+lost; when the wait ends, plain `hack down` takes over its stop as below
+(HACK-2780), and `hack down --recover` names plain `hack down`.
+
+A project with lifecycle hooks (`host.down.before`, `host.down.after`) or host
+processes keeps running after its foreground `hack up` is lost: `down.before`
+must succeed before native shutdown starts, and only a frontend may run it, so
+the owner never stops by itself (HACK-2780). `hack ps` shows its services as
+they are, with one line, "The foreground hack up of this project is gone; run
+hack down to stop it.", and `--json` adds `frontend: "lost"`. Plain `hack down`
+then takes over the lost frontend's stop, in the frontend's order. It proves the
+frontend gone (the owner was reparented away from it, or, for an owner started
+before this change, the frontend's admission lock is held by a dead process and
+the owner answers its authenticated status for this run) and holds the
+recovery locks. It runs `down.before` with the run's own inputs and hook
+selection, through the frontend's hook journal. A failed `down.before` vetoes
+the stop: nothing is stopped, and the refusal says the next `hack down` stops
+the project without its down hooks, as a second Ctrl-C would. Otherwise it asks
+the owner to stop with its own authenticated cleanup, stops the host processes
+through the same token-bound tmux adoption as the frontend, runs `down.after`
+and retires the frontend's records, so plain `hack up` starts again. Each hook
+runs at most once; a `hack down` that is interrupted resumes without running a
+hook again. `hack down --recover` never takes over a live owner: its refusal
+names plain `hack down`. The sequence is checked as the TLA+ model
 `tests/models/tla/native-authored-lost-frontend`.
 
 ![down after a lost authored foreground](../reference/native-authored-lost-frontend.svg)
+
+![hack down takes over a lost hook project's stop](../reference/native-authored-hook-takeover.svg)
 
 If the runtime still cannot prove a same-boot recovery
 (`graph_live_owner_recovery`), the refusal keeps data and evidence and names the

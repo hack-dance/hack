@@ -762,6 +762,20 @@ Compiler-verified HTTP(S) host-binding references resolve to loopback only for h
 context, or to an explicit external hostname. Workload/guest, routed and TCP
 references remain unsupported until their delivery owners are integrated.
 
+After the foreground frontend is lost while its graph owner still serves a
+hook or host-process project, plain `hack down` takes over that frontend's stop
+(HACK-2780). It proves the frontend gone, from the exact owner incarnation in
+the graph-child record (version 2) or, for a version 1 record, from the
+frontend's interrupted admission lock and the owner's authenticated status for
+this run and native home. It holds the recovery and mutation locks, reacquires
+the run's inputs with the same hook selection and semantic identity, and runs
+`down.before` through the same journal records (intent, child groups, known
+completion). A failed phase vetoes the stop and never runs again; the next
+`down` then stops without down hooks. The owner's own authenticated cleanup,
+the token-bound host-process stop and `down.after` follow, and the recovery
+retires the frontend's records from the owner's removed reply. `down
+--recover` performs no hooks and refuses a live owner, naming plain `down`.
+
 Dead-owner recovery first proves the exact native Removed result, then uses the
 saved complete process metadata and current controller token to stop only the
 captured groups. A missing session requires those groups already absent; a PID

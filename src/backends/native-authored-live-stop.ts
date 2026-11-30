@@ -433,6 +433,32 @@ export type NativeAuthoredLostFrontendOwner =
   | "running";
 
 /**
+ * The recorded graph owner's view of its frontend now (HACK-2775, HACK-2780):
+ * `frontend-present` (still the child of the recorded CLI), `lost` (alive and
+ * reparented: the CLI is gone), `exited` (the exact owner is gone, or belongs
+ * to an earlier host boot), or `unknown` (nothing could be told). Read-only.
+ */
+export async function nativeAuthoredOwnerFrontendState(
+  original: NativeAuthoredProcessIncarnation
+): Promise<"frontend-present" | "lost" | "exited" | "unknown"> {
+  try {
+    if (original.boot !== (await readNativeComposeHostBootId())) {
+      return "exited";
+    }
+  } catch {
+    return "unknown";
+  }
+  const row = await ownerRow(original);
+  if (row === "unknown") {
+    return "unknown";
+  }
+  if (row === null) {
+    return "exited";
+  }
+  return row.parent === original.parent ? "frontend-present" : "lost";
+}
+
+/**
  * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
  * HACK-2775 such an owner stops the run with data retained by itself and then
  * exits; the dead-owner recovery can act only after that. A lost frontend is
@@ -449,23 +475,12 @@ export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   readonly onWaiting?: () => void;
 }): Promise<NativeAuthoredLostFrontendOwner> {
   const original = opts.original;
-  try {
-    if (original.boot !== (await readNativeComposeHostBootId())) {
-      // An owner of an earlier host boot is gone; its PID may be reused.
-      return "exited";
-    }
-  } catch {
+  const first = await nativeAuthoredOwnerFrontendState(original);
+  if (first === "unknown" || first === "frontend-present") {
     return "frontend-present";
   }
-  const first = await ownerRow(original);
-  if (first === "unknown") {
-    return "frontend-present";
-  }
-  if (first === null) {
+  if (first === "exited") {
     return "exited";
-  }
-  if (first.parent === original.parent) {
-    return "frontend-present";
   }
   opts.onWaiting?.();
   const deadline =

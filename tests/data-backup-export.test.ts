@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   renderDataExportText,
-  requireComposeBackendForDataExport,
+  requireComposeBackendForData,
 } from "../src/commands/data.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import { cleanupRecordedRun } from "../src/lib/data-backup-cleanup.ts";
@@ -121,6 +121,13 @@ function input(fake: FakeEngine, extra: Partial<DataExportInput> = {}) {
   } satisfies DataExportInput;
 }
 
+async function recordedCleanupCommand(): Promise<string> {
+  const [file] = await readdir(join(root, "home", "data-cleanup"));
+  const nonce = file?.split(".")[0];
+  expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+  return `hack data cleanup --nonce=${nonce}`;
+}
+
 async function caught(promise: Promise<unknown>): Promise<HackCliError> {
   try {
     await promise;
@@ -133,8 +140,8 @@ async function caught(promise: Promise<unknown>): Promise<HackCliError> {
   throw new Error("expected a HackCliError");
 }
 
-const partialDir = (): string =>
-  join(root, "home", "data-backups", PROJECT, "20261123T140501Z.partial");
+const partialDir = (project = PROJECT): string =>
+  join(root, "home", "data-backups", project, "20261123T140501Z.partial");
 
 /** Every bind-hold helper `docker create` a run issued. */
 const creates = (fake: FakeEngine): string[][] =>
@@ -168,15 +175,72 @@ describe("planDeclaredVolumes", () => {
       model({
         web: {},
         db: { name: "custom" },
+        nfs: { driver: "local", driver_opts: { type: "nfs" } },
         shared: { external: true, name: "shared-net-data" },
       })
     );
     expect(plan.composeProject).toBe(PROJECT);
     expect(plan.declared).toEqual([
-      { key: "db", name: "custom" },
-      { key: "web", name: "shop_web" },
+      { key: "db", name: "custom", driver: "local", driverOpts: false },
+      { key: "nfs", name: "shop_nfs", driver: "local", driverOpts: true },
+      { key: "web", name: "shop_web", driver: "local", driverOpts: false },
     ]);
     expect(plan.external).toEqual([{ key: "shared", reason: "external" }]);
+  });
+
+  test("exports an underscore-prefixed key and skips a dot-prefixed external key", async () => {
+    const fake = new FakeEngine();
+    fake.model = model({ _data: {}, ".shared": { external: true } });
+    fake.volume("shop__data", owned("_data", "rows"));
+    const { manifest, backup } = await exportProjectData(input(fake));
+    expect(manifest.volumes.map((volume) => volume.file)).toEqual([
+      "_data.tar",
+    ]);
+    expect(await readdir(backup)).toContain("_data.tar");
+    expect(manifest.skipped).toEqual([{ key: ".shared", reason: "external" }]);
+  });
+
+  test("exports a dot-prefixed key and an underscore key with an explicit Docker name", async () => {
+    const fake = new FakeEngine();
+    fake.model = model({ ".cache": {}, _rows: { name: "custom-db" } });
+    fake.volume("shop_.cache", owned(".cache", "cached"));
+    fake.volume("custom-db", owned("_rows", "rows"));
+    const { manifest, backup } = await exportProjectData(input(fake));
+    expect(
+      manifest.volumes.map(({ file, nameSha256 }) => [file, nameSha256])
+    ).toEqual([
+      [".cache.tar", sha("shop_.cache")],
+      ["_rows.tar", sha("custom-db")],
+    ]);
+    expect((await readdir(backup)).sort()).toEqual([
+      ".cache.tar",
+      "_rows.tar",
+      "manifest.json",
+    ]);
+  });
+
+  test("a 251-byte key fits the archive filename with its .tar suffix", async () => {
+    const key = "v".repeat(251);
+    const fake = new FakeEngine();
+    fake.model = model({ [key]: { name: "short" } });
+    fake.volume("short", owned(key, "rows"));
+    const { backup } = await exportProjectData(input(fake));
+    expect(await readdir(backup)).toContain(`${key}.tar`);
+  });
+
+  test("oversized archive filenames refuse during planning before creating a partial backup", async () => {
+    for (const [key, name] of [
+      ["v".repeat(252), "short"],
+      ["v".repeat(253), undefined],
+    ] as const) {
+      const fake = new FakeEngine();
+      fake.model = { name: "p", volumes: { [key]: { name } } };
+      fake.volume(name ?? `p_${key}`, owned(key, "rows", "p"));
+      const error = await caught(exportProjectData(input(fake)));
+      expect(error.code).toBe("E_COMPOSE_OUTPUT_INVALID");
+      expect(fake.calls).toEqual([[...COMPOSE, "config", "--format", "json"]]);
+      expect(await readdir(root)).toEqual([]);
+    }
   });
 
   test("a model without volumes declares none", () => {
@@ -190,6 +254,7 @@ describe("planDeclaredVolumes", () => {
       { name: "../x", volumes: {} },
       { name: PROJECT, volumes: { "../etc": {} } },
       { name: PROJECT, volumes: { db: { name: "a/b" } } },
+      { name: PROJECT, volumes: { _data: { name: "_invalid" } } },
       null,
     ]) {
       expect(() => planDeclaredVolumes(bad)).toThrow(HackCliError);
@@ -468,14 +533,29 @@ describe("binding to the validated volume", () => {
         }
       }
     };
-    const error = await caught(exportProjectData(input(fake)));
+    const error = await caught(
+      exportProjectData(
+        input(fake, {
+          branch: "feature",
+          docker: {
+            ...fake.docker(),
+            engine: { context: "managed-context", host: null },
+            hackCleanupCommand: (nonce) =>
+              `hack data cleanup --nonce=${nonce} --branch=feature`,
+          },
+        })
+      )
+    );
     const [left] = fake.leftovers();
     expect(left).toMatch(/^[a-f0-9]{64}$/);
-    expect(error.message).toContain(`docker rm -f ${left}`);
+    const hackCommand = `${await recordedCleanupCommand()} --branch=feature`;
+    expect(error.message).toContain(hackCommand);
+    expect(error.message).not.toContain("docker rm");
+    expect(error.message).not.toContain("managed-context");
     expect(error.detail).toEqual({
-      cleanup: { container: left, removed: false },
+      cleanup: { container: left, removed: false, hackCommand },
     });
-    expect(await readdir(partialDir())).toEqual(["db.tar"]);
+    expect(await readdir(partialDir("shop--feature"))).toEqual(["db.tar"]);
   });
 
   /**
@@ -790,8 +870,11 @@ describe("deadlines and cleanup", () => {
     const [container] = fake.leftovers();
     expect(container).toMatch(/^[a-f0-9]{64}$/);
     expect(error.message).toContain("input/output error");
-    expect(error.message).toContain(`docker rm -f ${container}`);
-    expect(error.detail).toEqual({ cleanup: { container, removed: false } });
+    const hackCommand = await recordedCleanupCommand();
+    expect(error.message).toContain(hackCommand);
+    expect(error.detail).toEqual({
+      cleanup: { container, removed: false, hackCommand },
+    });
   });
 
   test("a full disk while writing the tar removes the helper container", async () => {
@@ -812,25 +895,64 @@ describe("deadlines and cleanup", () => {
     const error = await caught(exportProjectData(input(fake)));
     const [container] = fake.leftovers();
     expect(container).toMatch(/^[a-f0-9]{64}$/);
-    expect(error.message).toContain(`docker rm -f ${container}`);
-    expect(error.detail).toEqual({ cleanup: { container, removed: false } });
+    const hackCommand = await recordedCleanupCommand();
+    expect(error.message).toContain(hackCommand);
+    expect(error.detail).toEqual({
+      cleanup: { container, removed: false, hackCommand },
+    });
     // Nothing was published.
     expect(await readdir(join(root, "home", "data-backups", PROJECT))).toEqual([
       "20261123T140501Z.partial",
     ]);
+  });
 
-    // On a failure path the refusal keeps its code and gains the cleanup note.
-    const failing = engine({ only: "db" });
-    failing.tarExit.shop_db = FAKE_TIMEOUT_EXIT;
-    failing.onExec = (name) => failing.rmFails.add(name);
-    const timeout = await caught(
-      exportProjectData(input(failing, { outDir: join(root, "t") }))
-    );
-    expect(timeout.code).toBe("E_DOCKER_UNAVAILABLE");
-    expect(timeout.detail).toMatchObject({
-      reason: "step_timeout",
-      cleanup: { removed: false },
+  test("a timed-out export prints the managed host's cleanup command and its record removes the retained helper", async () => {
+    const fake = engine({ only: "db" });
+    fake.tarExit.shop_db = FAKE_TIMEOUT_EXIT;
+    fake.onExec = (container) => fake.rmFails.add(container);
+    const host = "unix:///managed-engine.sock";
+    const docker: DataBackupDocker = {
+      ...fake.docker(),
+      engine: { host, context: null },
+      hackCleanupCommand: (nonce) =>
+        `hack data cleanup --nonce=${nonce} --branch=feature`,
+    };
+    const run = input(fake, { docker, branch: "feature" });
+    const timeout = await caught(exportProjectData(run));
+    const retained = fake.leftovers();
+    expect(retained).toHaveLength(1);
+    const [container] = retained;
+    expect(container).toMatch(/^[a-f0-9]{64}$/);
+    const recordsDir = join(run.hackHome, "data-cleanup");
+    const files = await readdir(recordsDir);
+    expect(files).toHaveLength(1);
+    const nonce = files[0]?.split(".")[0] ?? "";
+    const record = await readDataCleanupRecord({
+      hackHome: run.hackHome,
+      nonce,
     });
+    expect(record.engine.kind).toBe("managed-host");
+    expect(record.endpointSha256).toBe(sha(`host\n${host}`));
+    const hackCommand = `hack data cleanup --nonce=${record.nonce} --branch=feature`;
+    expect(timeout.code).toBe("E_DOCKER_UNAVAILABLE");
+    expect(timeout.message).toContain(hackCommand);
+    expect(timeout.message).not.toContain(host);
+    expect(timeout.detail).toEqual({
+      reason: "step_timeout",
+      timeoutMs: DEADLINES.stepMs,
+      cleanup: { container, removed: false, hackCommand },
+    });
+
+    fake.rmFails.clear();
+    const result = await cleanupRecordedRun({
+      docker,
+      hackHome: run.hackHome,
+      record,
+      deadlines: DEADLINES,
+    });
+    expect(result.removed).toEqual(retained);
+    expect(fake.leftovers()).toEqual([]);
+    expect(await readdir(recordsDir)).toEqual([]);
   });
 });
 
@@ -1148,11 +1270,19 @@ test("backup timestamps are UTC, second resolution and file-name safe", () => {
 });
 
 test("the native backend is refused; compose and unset are accepted", () => {
-  expect(() => requireComposeBackendForDataExport("native")).toThrow(
-    expect.objectContaining({ code: "E_NATIVE_PROJECT_UNSUPPORTED" })
-  );
-  expect(() => requireComposeBackendForDataExport("compose")).not.toThrow();
-  expect(() => requireComposeBackendForDataExport(undefined)).not.toThrow();
+  for (const command of ["export", "import"] as const) {
+    expect(() =>
+      requireComposeBackendForData({ command, backend: "native" })
+    ).toThrow(
+      expect.objectContaining({ code: "E_NATIVE_PROJECT_UNSUPPORTED" })
+    );
+    expect(() =>
+      requireComposeBackendForData({ command, backend: "compose" })
+    ).not.toThrow();
+    expect(() =>
+      requireComposeBackendForData({ command, backend: undefined })
+    ).not.toThrow();
+  }
 });
 
 /**

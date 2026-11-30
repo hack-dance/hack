@@ -26,10 +26,12 @@ import { agentSurfaceFreezeScenario } from "./scenarios/agent-surface-freeze.ts"
 import { automationCheckScenario } from "./scenarios/automation-check.ts";
 import { backgroundCommandComposeScenario } from "./scenarios/background-command-compose.ts";
 import { cachePruneScenario } from "./scenarios/cache-prune.ts";
+import { composeBranchScaleScenario } from "./scenarios/compose-branch-scale.ts";
 import { composeConfigHashDriftScenario } from "./scenarios/compose-config-hash-drift.ts";
 import { composeForegroundSignalScenario } from "./scenarios/compose-foreground-signal.ts";
 import { composeLongOneshotScenario } from "./scenarios/compose-long-oneshot.ts";
 import { composeShortOneshotScenario } from "./scenarios/compose-short-oneshot.ts";
+import { dataExportScenario } from "./scenarios/data-export.ts";
 import { dependencyCacheScenario } from "./scenarios/dependency-cache.ts";
 import { dependencyCacheBootstrapScenario } from "./scenarios/dependency-cache-bootstrap.ts";
 import { dependencyCachePackageScenario } from "./scenarios/dependency-cache-package.ts";
@@ -120,6 +122,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   lifecycleSessionRecoveryScenario,
   sharedHostHelpersScenario,
   cachePruneScenario,
+  dataExportScenario,
   dependencyCacheScenario,
   dependencyCacheBootstrapScenario,
   dependencyCacheProtocolScenario,
@@ -166,6 +169,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   nativeComposeAdoptionSourceBindWorktreesScenario,
   lifecycleHostProcessScenario,
   worktreeParallelUpScenario,
+  composeBranchScaleScenario,
 ];
 
 type CliArgs = {

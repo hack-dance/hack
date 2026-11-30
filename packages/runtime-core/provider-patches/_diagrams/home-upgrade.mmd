@@ -1,0 +1,14 @@
+stateDiagram-v2
+  state "On official 1.35.4" as Official
+  state "Upgrade offered" as Offered
+  state "Refused, home unchanged" as Refused
+  state "Swapping the tree" as Swapping
+  state "On 1.35.4-hack.1" as Hack1
+  [*] --> Official: prepared with 1.35.4
+  Official --> Offered: inspect upgrade_available
+  Offered --> Refused: pool in use
+  Refused --> Offered: hack down, runtime down
+  Offered --> Swapping: consent, idle pool stops
+  Swapping --> Offered: interrupted, retry
+  Swapping --> Hack1: record written last
+  Hack1 --> [*]: inspect ready

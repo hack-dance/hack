@@ -18,12 +18,24 @@ import {
   parseNativeProfileNotice,
   renderNativeProfileNotice,
 } from "../backends/native-profile-selection.ts";
+import type { NativeBuildSettlement } from "../backends/native-project-builds.ts";
+import {
+  nativeFailureAfterStarted,
+  nativeFailureRetryNotice,
+} from "../backends/native-project-observe.ts";
 import {
   NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
 } from "../backends/native-runtime-client.ts";
+import {
+  isNativeStartLeaseRefusal,
+  NATIVE_START_LEASE_BUSY,
+  nativeStartLeaseRefusal,
+  nativeStartLeaseWaitLine,
+} from "../backends/native-start-lease.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { writeLifecycleStarted } from "../ui/lifecycle-closing.ts";
+import { formatDuration } from "../ui/text-output.ts";
 import {
   noteActivityFailedServices,
   suppressActivityRecording,
@@ -41,11 +53,17 @@ import {
 } from "./cli-result.ts";
 import {
   acceptUpTimingOwnerRelay,
+  beginUpTiming,
   closeUpTimingOwnerRelay,
   completeUpTimings,
   upTimingOwnerRelay,
 } from "./command-timings.ts";
 import { isRecord } from "./guards.ts";
+import {
+  type NativeAppendRollback,
+  nativeAppendRollbackMessage,
+  readNativeAppendRollback,
+} from "./native-append-cancellation.ts";
 import {
   isNativeDetachedStartPhase,
   NATIVE_DETACHED_HEARTBEAT_MS,
@@ -61,8 +79,15 @@ import {
   nativeBuilderMissingDetachedRefusal,
 } from "./native-image-builder.ts";
 import {
+  isNativeExitedServices,
+  NATIVE_SERVICE_EXITED,
+  type NativeExitedService,
+  NativeServiceExitedError,
+} from "./native-service-exited.ts";
+import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
+  nativeStartOutcomeUnknown,
 } from "./native-up-refusals.ts";
 
 export const NATIVE_DETACHED_OWNER_ARGUMENT =
@@ -75,7 +100,11 @@ type Ready = {
   readonly composeProject: string;
   readonly address?: string;
   readonly started: readonly string[];
+  readonly warnings?: readonly string[];
   readonly completed?: readonly string[];
+  /** Absent from an older owner: `ready`. */
+  readonly readiness?: "warming" | "ready";
+  readonly warming?: readonly string[];
 };
 let publishReady: ((ready: Ready) => void) | undefined;
 let publishImageBlocker:
@@ -88,21 +117,33 @@ let publishImageNotice: ((notice: string) => void) | undefined;
 let publishProfileNotice: ((notice: NativeProfileNotice) => void) | undefined;
 let publishBranchDropped: ((details: BranchDroppedSites) => void) | undefined;
 let publishHotReload: ((notice: NativeHotReloadNotice) => void) | undefined;
+let publishSupersededFailure: ((record: unknown) => void) | undefined;
 let publishShellVariables:
   | ((names: readonly string[], ignoredRootDotenv?: boolean) => void)
   | undefined;
 type StartupFailure = {
   readonly code: string;
+  readonly causeCode?: string;
   readonly message?: string;
   readonly service?: string;
   /** Names only: services whose process failed during startup. Never their output. */
   readonly failedServices?: readonly string[];
+  /** Only with `code: "service_exited"`: names and exit codes, never output. */
+  readonly exitedServices?: readonly NativeExitedService[];
   readonly startupPhase?: "static-preflight";
 };
 let publishFailure: ((failure: StartupFailure) => Promise<void>) | undefined;
+let publishAppendCancelled: (() => Promise<void>) | undefined;
 let publishProgress:
-  | ((phase: Exclude<NativeDetachedStartPhase, "launching">) => void)
+  | ((
+      phase: Exclude<NativeDetachedStartPhase, "launching">,
+      appendRollback?: NativeAppendRollback
+    ) => void)
   | undefined;
+type BuildProgress = NativeBuildSettlement & {
+  readonly kind: "build-settled";
+};
+let publishBuildProgress: ((event: BuildProgress) => void) | undefined;
 let workingImages: readonly string[] = [];
 export function reportNativeImageWork(images: readonly string[]): void {
   workingImages = images;
@@ -126,12 +167,15 @@ function stopProgressHeartbeat(): void {
  * report as a heartbeat, so the launcher does not count image work against its
  * budget. A foreground start has no launcher and reports nothing.
  */
-export function nativeDetachedUpProgress(phase: string): void {
+export function nativeDetachedUpProgress(
+  phase: string,
+  appendRollback?: NativeAppendRollback
+): void {
   if (!(publishProgress && isNativeDetachedStartPhase(phase))) {
     return;
   }
   stopProgressHeartbeat();
-  publishProgress(phase);
+  publishProgress(phase, appendRollback);
   if (phase === "images") {
     const report = publishProgress;
     progressHeartbeat = setInterval(
@@ -141,10 +185,58 @@ export function nativeDetachedUpProgress(phase: string): void {
     progressHeartbeat.unref?.();
   }
 }
+
+/** The exact append owner confirmed no effect or completed scoped rollback. */
+export async function nativeDetachedUpAppendCancelled(): Promise<void> {
+  await publishAppendCancelled?.();
+}
 const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const FAILURE_MESSAGE = /^[\x20-\x7e]{1,400}$/;
 const FAILURE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const FAILED_SERVICES_LIMIT = 32;
+const MAX_BUILD_DURATION_MS = 24 * 60 * 60 * 1000;
+
+function isBuildProgress(value: unknown): value is BuildProgress {
+  return (
+    isRecord(value) &&
+    value.kind === "build-settled" &&
+    Object.keys(value).length === 4 &&
+    Array.isArray(value.services) &&
+    value.services.length > 0 &&
+    value.services.length <= FAILED_SERVICES_LIMIT &&
+    value.services.every(
+      (name: unknown) => typeof name === "string" && FAILURE_SERVICE.test(name)
+    ) &&
+    typeof value.durationMs === "number" &&
+    Number.isFinite(value.durationMs) &&
+    value.durationMs >= 0 &&
+    value.durationMs <= MAX_BUILD_DURATION_MS &&
+    (value.outcome === "built" ||
+      value.outcome === "reused" ||
+      value.outcome === "failed" ||
+      value.outcome === "cancelled")
+  );
+}
+
+export function nativeBuildProgressLine(event: NativeBuildSettlement): string {
+  return `Build ${event.services.join(", ")}: ${event.outcome} in ${formatDuration(event.durationMs)}`;
+}
+
+/** A completion event carries names and timing only, without advancing the phase clock. */
+export function nativeDetachedUpBuildProgress(
+  event: NativeBuildSettlement
+): void {
+  const packet: BuildProgress = {
+    kind: "build-settled",
+    services: event.services.slice(0, FAILED_SERVICES_LIMIT),
+    durationMs: event.durationMs,
+    outcome: event.outcome,
+  };
+  if (publishBuildProgress && isBuildProgress(packet)) {
+    publishBuildProgress(packet);
+  }
+}
+
 let failedStartupServices: readonly string[] = [];
 
 /**
@@ -385,10 +477,33 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     await publishFailure({ code: NATIVE_AUTHORED_ATTEMPT_LIMIT });
     return;
   }
+  let runtimeError = error;
+  if (error instanceof NativeServiceExitedError) {
+    const failure: StartupFailure = {
+      code: NATIVE_SERVICE_EXITED,
+      exitedServices: error.exited,
+      ...(error.alsoFailed.length > 0
+        ? { failedServices: error.alsoFailed }
+        : {}),
+      ...(error.nativeCode ? { causeCode: error.nativeCode } : {}),
+    };
+    if (isStartupFailure(failure)) {
+      await publishFailure(failure);
+      return;
+    }
+    // Not admissible over IPC: report the runtime failure it replaced, as
+    // before the service-exited reason existed.
+    runtimeError = error.original;
+  }
   const { nativeRuntimeFailure } = await import(
     "../backends/native-runtime-client.ts"
   );
-  const failure = nativeRuntimeFailure(error);
+  const failure = nativeRuntimeFailure(runtimeError);
+  const leaseFailure = startLeaseFailure(runtimeError, failure?.message);
+  if (leaseFailure) {
+    await publishFailure(leaseFailure);
+    return;
+  }
   if (isStartupFailure(failure)) {
     await publishFailure(
       failedStartupServices.length > 0 && failure.service === undefined
@@ -399,22 +514,54 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
   }
   // Before any VM work, a closed refusal is exactly what the foreground would
   // print (HACK-2339); anything else, and anything later, stays unconfirmed.
-  const refusal = prestart ? prestartRefusal(error) : undefined;
+  const refusal = prestart ? prestartRefusal(runtimeError) : undefined;
   if (refusal && isPrestartRefusal(refusal)) {
     await publishPrestartRefusal?.(refusal);
   }
+}
+
+/**
+ * Only the start's own lease refusal crosses IPC as {@link NATIVE_START_LEASE_BUSY},
+ * with the runtime's closed holder sentence (HACK-2724).
+ */
+function startLeaseFailure(
+  error: unknown,
+  message: string | undefined
+): StartupFailure | undefined {
+  if (!isNativeStartLeaseRefusal(error)) {
+    return;
+  }
+  const failure = {
+    code: NATIVE_START_LEASE_BUSY,
+    ...(message ? { message } : {}),
+  };
+  return isStartupFailure(failure) ? failure : undefined;
 }
 
 function isStartupFailure(value: unknown): value is StartupFailure {
   return (
     isRecord(value) &&
     Object.keys(value).every((key) =>
-      ["code", "message", "service", "failedServices", "startupPhase"].includes(
-        key
-      )
+      [
+        "code",
+        "causeCode",
+        "message",
+        "service",
+        "failedServices",
+        "exitedServices",
+        "startupPhase",
+      ].includes(key)
     ) &&
+    // Exited services belong to exactly the service-exited reason.
+    (value.exitedServices === undefined
+      ? value.code !== NATIVE_SERVICE_EXITED
+      : value.code === NATIVE_SERVICE_EXITED &&
+        isNativeExitedServices(value.exitedServices)) &&
     typeof value.code === "string" &&
     FAILURE_CODE.test(value.code) &&
+    (value.causeCode === undefined ||
+      (typeof value.causeCode === "string" &&
+        FAILURE_CODE.test(value.causeCode))) &&
     (value.message === undefined ||
       (typeof value.message === "string" &&
         FAILURE_MESSAGE.test(value.message))) &&
@@ -461,11 +608,34 @@ function startupFailureMessage(value: unknown): StartupFailure | undefined {
     : undefined;
 }
 
+/** The launcher's error for an owner's service-exited report (HACK-2194). */
+function serviceExitedError(
+  failure: StartupFailure
+): NativeServiceExitedError | undefined {
+  if (failure.code !== NATIVE_SERVICE_EXITED || !failure.exitedServices) {
+    return;
+  }
+  // The owner confirmed the failed start's cleanup before reporting it.
+  return new NativeServiceExitedError({
+    exited: failure.exitedServices,
+    ...(failure.failedServices ? { alsoFailed: failure.failedServices } : {}),
+    ...(failure.causeCode ? { nativeCode: failure.causeCode } : {}),
+    detached: true,
+    // As every other detached startup failure says: the pool outlives it.
+    note: NATIVE_IDLE_POOL_NOTE,
+  });
+}
+
 function startupFailureError(failure: StartupFailure): HackCliError {
   noteActivityFailedServices([
+    ...(failure.exitedServices?.map((exited) => exited.service) ?? []),
     ...(failure.failedServices ?? []),
     failure.service,
   ]);
+  const exited = serviceExitedError(failure);
+  if (exited) {
+    return exited;
+  }
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();
   }
@@ -481,6 +651,18 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
       message: `${nativeBuilderMissingDetachedRefusal()} ${NATIVE_IDLE_POOL_NOTE}`,
+    });
+  }
+  if (failure.code === NATIVE_START_LEASE_BUSY) {
+    // The start's own lease wait expired: nothing was admitted, and the pool
+    // belongs to whoever holds the lock. Name the holder and a plain retry, not
+    // hack ps or a pool stop (HACK-2724).
+    return new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message: nativeStartLeaseRefusal({
+        nativeMessage: failure.message,
+        command: "hack up -d",
+      }),
     });
   }
   let detail = "";
@@ -500,13 +682,26 @@ function startupFailureError(failure: StartupFailure): HackCliError {
   const failed = failure.failedServices?.length
     ? ` Failed during startup: ${failure.failedServices.join(", ")}. A detached start does not keep service output; run hack up without -d in a terminal to see each failed service's last lines (managed values redacted, not saved).`
     : "";
+  const code = failure.causeCode ?? failure.code;
   const recovery =
-    failure.code === "native_build_copy_private"
+    code === "native_build_copy_private"
       ? `\n${NATIVE_BUILD_COPY_PRIVATE_RECOVERY}\n`
       : " ";
   return new HackCliError({
-    code: "E_STARTUP_INCOMPLETE",
-    message: `Native detached startup failed (${failure.code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${NATIVE_IDLE_POOL_NOTE}`,
+    ...(failure.causeCode
+      ? {
+          detail: {
+            nativeCode: failure.code,
+            causeCode: failure.causeCode,
+            ...(failure.message ? { message: failure.message } : {}),
+          },
+        }
+      : {}),
+    code:
+      code === "graph_starting"
+        ? "E_NATIVE_STILL_STARTING"
+        : "E_STARTUP_INCOMPLETE",
+    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${NATIVE_IDLE_POOL_NOTE}`,
   });
 }
 
@@ -596,6 +791,32 @@ function writeBranchDropped(value: unknown): boolean {
  * Hands the pool's hot-reload notice to the launcher of a detached owner, as
  * two names and a number; false otherwise, so the caller prints it.
  */
+/**
+ * The start that took over a run which failed after `up` returned hands that
+ * run's value-free failure record to the launcher, which prints the one retry
+ * notice (the owner's own stderr is discarded). False without a launcher.
+ */
+export function nativeDetachedUpSupersededFailure(record: unknown): boolean {
+  if (!publishSupersededFailure) {
+    return false;
+  }
+  publishSupersededFailure(record);
+  return true;
+}
+function writeSupersededFailure(value: unknown): boolean {
+  if (!(isRecord(value) && value.kind === "superseded-failure")) {
+    return false;
+  }
+  // Validated by the same parser as `hack ps`; anything else is dropped whole.
+  const failure = nativeFailureAfterStarted({
+    failed_after_started: value.record,
+  });
+  if (failure) {
+    process.stderr.write(`${nativeFailureRetryNotice(failure)}\n`);
+  }
+  return true;
+}
+
 export function nativeDetachedUpHotReload(
   notice: NativeHotReloadNotice
 ): boolean {
@@ -620,6 +841,35 @@ function writeHotReload(value: unknown): boolean {
 
 export function reportNativeImageDownloadWait(reference: string | null): void {
   publishImageDownloadWait?.(reference);
+  if (reference) {
+    const lock = reference === "image-cache" || reference === "image-reclaim";
+    const line = lock
+      ? `Waiting for the native ${reference === "image-cache" ? "image cache lock" : "image reclamation lock"}.`
+      : `Waiting for another start to resolve or download ${reference}.`;
+    if (!reportNativeImageNotice(line)) {
+      process.stderr.write(`${line}\n`);
+    }
+  }
+}
+
+let startLeaseWaitReported = false;
+
+/**
+ * The one progress line of a start waiting on the native runtime lock
+ * (HACK-2724), with the runtime's closed holder token. A detached owner hands
+ * it to its launcher, which prints it; a foreground start prints it itself.
+ */
+export function reportNativeStartLeaseWait(holder: string): void {
+  // One `hack up` makes several start requests that may each wait: say it once
+  // per command (each command runs in its own process).
+  if (startLeaseWaitReported) {
+    return;
+  }
+  startLeaseWaitReported = true;
+  const line = nativeStartLeaseWaitLine(holder);
+  if (!reportNativeImageNotice(line)) {
+    process.stderr.write(`${line}\n`);
+  }
 }
 
 export function reportNativeImageNotice(notice: string): boolean {
@@ -655,7 +905,8 @@ function writeOwnerNotice(value: unknown): boolean {
     writeImageNotice(value) ||
     writeProfileNotice(value) ||
     writeBranchDropped(value) ||
-    writeHotReload(value)
+    writeHotReload(value) ||
+    writeSupersededFailure(value)
   );
 }
 
@@ -728,6 +979,7 @@ export async function runNativeDetachedOwner(opts: {
   let ready = false;
   let accepted = false;
   let stopping = false;
+  const handoff = Promise.withResolvers<void>();
   const requestStop = () => {
     if (!stopping) {
       stopping = true;
@@ -735,6 +987,7 @@ export async function runNativeDetachedOwner(opts: {
     }
   };
   const disconnected = () => {
+    handoff.resolve();
     if (!accepted) {
       requestStop();
     }
@@ -766,14 +1019,20 @@ export async function runNativeDetachedOwner(opts: {
           readonly detail: NativeImageBlockerDetail | readonly ImageFailure[];
         }
       | {
+          readonly kind: "superseded-failure";
+          readonly record: unknown;
+        }
+      | {
           readonly kind: "image-download-wait";
           readonly reference: string | null;
         }
       | { readonly kind: "image-notice"; readonly notice: string }
       | { readonly kind: "prestart-refusal"; readonly data: PrestartRefusal }
+      | BuildProgress
       | {
           readonly kind: "progress";
           readonly images?: readonly string[];
+          readonly appendRollback?: NativeAppendRollback;
           readonly phase: Exclude<NativeDetachedStartPhase, "launching">;
         }
   ): Promise<void> =>
@@ -797,14 +1056,19 @@ export async function runNativeDetachedOwner(opts: {
     });
   const message = (value: unknown) => {
     if (value === "cancel") {
+      handoff.resolve();
       requestStop();
+      return;
+    }
+    if (value === "force-append-cancel" && stopping) {
+      process.kill(process.pid, "SIGINT");
       return;
     }
     if (value !== "accept" || !ready || accepted || stopping) {
       return;
     }
     accepted = true;
-    send("accepted");
+    void send("accepted").then(handoff.resolve);
   };
   process.on("disconnect", disconnected);
   process.on("message", message);
@@ -815,6 +1079,7 @@ export async function runNativeDetachedOwner(opts: {
     ready = true;
     send({ kind: "ready", data });
   };
+  publishAppendCancelled = () => send("append-cancelled");
   publishShellVariables = (names, ignoredRootDotenv) => {
     if (!stopping) {
       send({
@@ -837,6 +1102,11 @@ export async function runNativeDetachedOwner(opts: {
   publishImageNotice = (notice) => {
     if (!stopping) {
       send({ kind: "image-notice", notice });
+    }
+  };
+  publishSupersededFailure = (record) => {
+    if (!stopping) {
+      send({ kind: "superseded-failure", record });
     }
   };
   publishProfileNotice = (notice) => {
@@ -868,7 +1138,12 @@ export async function runNativeDetachedOwner(opts: {
       await send({ kind: "prestart-refusal", data });
     }
   };
-  publishProgress = (phase) => {
+  publishBuildProgress = (event) => {
+    if (!(ready || stopping)) {
+      send(event);
+    }
+  };
+  publishProgress = (phase, appendRollback) => {
     if (ready || stopping) {
       stopProgressHeartbeat();
       return;
@@ -876,18 +1151,26 @@ export async function runNativeDetachedOwner(opts: {
     send({
       kind: "progress",
       phase,
+      ...(appendRollback ? { appendRollback } : {}),
       ...(phase === "images" && workingImages.length
         ? { images: workingImages }
         : {}),
     });
   };
   try {
-    return await opts.run(await acceptUpTimingOwnerRelay(opts.args));
+    const code = await opts.run(await acceptUpTimingOwnerRelay(opts.args));
+    // A targeted append returns while the original graph owner stays alive.
+    // Keep this IPC channel until the launcher acknowledges its ready frame.
+    if (ready) {
+      await handoff.promise;
+    }
+    return code;
   } finally {
     stopping = true;
     closeUpTimingOwnerRelay();
     workingImages = [];
     publishReady = undefined;
+    publishAppendCancelled = undefined;
     publishShellVariables = undefined;
     publishProfileNotice = undefined;
     publishImageNotice = undefined;
@@ -895,12 +1178,14 @@ export async function runNativeDetachedOwner(opts: {
     publishImageBlocker = undefined;
     publishBranchDropped = undefined;
     publishHotReload = undefined;
+    publishSupersededFailure = undefined;
     publishFailure = undefined;
     failedStartupServices = [];
     publishPrestartRefusal = undefined;
     prestart = false;
     failedHookLines = [];
     publishProgress = undefined;
+    publishBuildProgress = undefined;
     stopProgressHeartbeat();
     process.off("disconnect", disconnected);
     process.off("message", message);
@@ -922,7 +1207,21 @@ function isReady(value: unknown): value is Ready {
     (value.completed === undefined ||
       (Array.isArray(value.completed) &&
         value.completed.length <= 256 &&
-        value.completed.every((name: unknown) => typeof name === "string")))
+        value.completed.every((name: unknown) => typeof name === "string"))) &&
+    (value.warnings === undefined ||
+      (Array.isArray(value.warnings) &&
+        value.warnings.length <= 256 &&
+        value.warnings.every(
+          (line: unknown) =>
+            typeof line === "string" && FAILURE_MESSAGE.test(line)
+        ))) &&
+    (value.readiness === undefined ||
+      value.readiness === "warming" ||
+      value.readiness === "ready") &&
+    (value.warming === undefined ||
+      (Array.isArray(value.warming) &&
+        value.warming.length <= 256 &&
+        value.warming.every((name: unknown) => typeof name === "string")))
   );
 }
 
@@ -941,6 +1240,7 @@ export function nativeDetachedOwnerArgs(opts: {
     readonly profile?: string;
     readonly refreshImages?: boolean;
     readonly offline?: boolean;
+    readonly wait?: boolean;
   };
 }): string[] {
   const args: string[] = [opts.action];
@@ -955,6 +1255,9 @@ export function nativeDetachedOwnerArgs(opts: {
   }
   if (opts.options.offline) {
     args.push("--offline");
+  }
+  if (opts.options.wait) {
+    args.push("--wait");
   }
   return args;
 }
@@ -974,12 +1277,13 @@ function watchStartDeadline(opts: {
   readonly child: ReturnType<typeof spawn>;
   readonly limits: NativeDetachedStartLimits;
   readonly heartbeatStaleMs: number | undefined;
+  readonly now: (phase?: NativeDetachedStartPhase) => number;
   readonly expire: (error: HackCliError | NativeImageBlocker) => void;
 }): ReturnType<typeof setInterval> {
   // One monotonic clock: a wall clock change must not move either limit.
   const deadline = new NativeDetachedStartDeadline({
     limits: opts.limits,
-    now: performance.now(),
+    now: opts.now(),
     heartbeatStaleMs: opts.heartbeatStaleMs,
   });
   let waiting: NativeImageBlockerDetail | undefined;
@@ -995,16 +1299,18 @@ function watchStartDeadline(opts: {
     if (
       isRecord(value) &&
       (Object.keys(value).length === 2 ||
+        (value.phase === "services" &&
+          readNativeAppendRollback(value.appendRollback)) ||
         (value.phase === "images" && Array.isArray(value.images))) &&
       value.kind === "progress" &&
       isNativeDetachedStartPhase(value.phase)
     ) {
-      deadline.observe(value.phase, performance.now());
+      deadline.observe(value.phase, opts.now(value.phase));
     }
   });
   return setInterval(
     () => {
-      const now = performance.now();
+      const now = opts.now();
       const expiry = deadline.check(now);
       if (expiry) {
         opts.expire(
@@ -1044,7 +1350,7 @@ async function settleWithin(
 }
 
 /**
- * Launch only parsed, whole-project native `up` or `restart` arguments; no
+ * Launch only parsed native `up` or `restart` arguments; no
  * shell or secret argv. The child becomes the detached owner; this launcher
  * returns once the child reports durable readiness. With `json`, it prints
  * one result envelope with the same fields as Compose (`data.action`,
@@ -1054,6 +1360,7 @@ export async function startNativeDetachedUp(opts: {
   readonly cwd: string;
   readonly args: readonly string[];
   readonly json: boolean;
+  readonly targeted?: boolean;
   /** The command the child runs, reported as `data.action`. Defaults to `up`. */
   readonly action?: "up" | "restart";
   /** Synthetic process fixtures may replace the CLI invocation. */
@@ -1062,6 +1369,8 @@ export async function startNativeDetachedUp(opts: {
   readonly limits?: NativeDetachedStartLimits;
   /** How long image work may go without a heartbeat (tests shorten it). */
   readonly heartbeatStaleMs?: number;
+  /** Synthetic process fixtures can drive the clock from owner phase reports. */
+  readonly deadlineNow?: (phase?: NativeDetachedStartPhase) => number;
   /** How long a timed-out launch waits for its owner to exit (tests shorten it). */
   readonly unwindMs?: number;
 }): Promise<number> {
@@ -1095,18 +1404,32 @@ export async function startNativeDetachedUp(opts: {
     env: hackReexecEnvironment(process.env),
   });
   let ready: Ready | undefined;
+  let acceptedTiming: (() => void) | undefined;
   let committed = false;
   const result = Promise.withResolvers<Ready>();
   let failed = false;
   let cancellationCode: number | undefined;
+  let pendingAppendCancel: number | undefined;
+  let appendCancelDeadline: ReturnType<typeof setTimeout> | undefined;
+  let appendRollback: NativeAppendRollback | undefined;
+  let forceSent: Promise<void> | undefined;
   let shellVariablesReported = false;
   let exitGrace: ReturnType<typeof setTimeout> | undefined;
   const exited = new Promise<void>((resolve) => {
     child.once("exit", () => resolve());
   });
   let timedOut = false;
+  const rejectCancellation = (code: number, error: HackCliError) => {
+    failed = true;
+    cancellationCode = code;
+    result.reject(error);
+  };
   const fail = () => {
     if (committed || failed) {
+      return;
+    }
+    if (pendingAppendCancel !== undefined) {
+      rejectCancellation(1, nativeStartOutcomeUnknown());
       return;
     }
     failed = true;
@@ -1114,7 +1437,7 @@ export async function startNativeDetachedUp(opts: {
       new HackCliError({
         code: "E_STARTUP_INCOMPLETE",
         message:
-          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved.",
+          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved. If an earlier run of this project is retained (for example after the native runtime stopped under it), run hack down first.",
       })
     );
   };
@@ -1122,9 +1445,29 @@ export async function startNativeDetachedUp(opts: {
     if (committed || failed) {
       return;
     }
-    failed = true;
-    cancellationCode = code;
-    result.reject(
+    if (pendingAppendCancel !== undefined) {
+      forceSent = new Promise((resolve) => {
+        child.send("force-append-cancel", () => resolve());
+      });
+      fail();
+      return;
+    }
+    if (appendRollback) {
+      pendingAppendCancel = code;
+      process.stderr.write(
+        `${nativeAppendRollbackMessage(appendRollback.services)}\n`
+      );
+      // Leave IPC open for the frontend's bounded wait on the native owner.
+      appendCancelDeadline = setTimeout(fail, appendRollback.waitMs + 1000);
+      child.send("cancel", (error) => {
+        if (error) {
+          fail();
+        }
+      });
+      return;
+    }
+    rejectCancellation(
+      code,
       new HackCliError({
         code: "E_CANCELLED",
         message:
@@ -1152,6 +1495,27 @@ export async function startNativeDetachedUp(opts: {
     if (failed) {
       return;
     }
+    if (pendingAppendCancel !== undefined) {
+      if (value === "append-cancelled") {
+        rejectCancellation(
+          pendingAppendCancel,
+          new HackCliError({
+            code: "E_CANCELLED",
+            message: "Native project startup interrupted.",
+          })
+        );
+      } else if (value === "accepted" && ready) {
+        fail();
+      }
+      return;
+    }
+    if (
+      isRecord(value) &&
+      value.kind === "progress" &&
+      value.phase === "services"
+    ) {
+      appendRollback = readNativeAppendRollback(value.appendRollback);
+    }
     let imageBlocked: NativeImageBatchError | NativeImageBlocker | undefined;
     if (!ready && isRecord(value) && value.kind === "image-blocker") {
       if (imageBatchFailures(value.detail)) {
@@ -1164,6 +1528,12 @@ export async function startNativeDetachedUp(opts: {
     if (refused) {
       failed = true;
       result.reject(refused);
+      return;
+    }
+    if (isBuildProgress(value)) {
+      if (!(ready || opts.json)) {
+        process.stderr.write(`${nativeBuildProgressLine(value)}\n`);
+      }
       return;
     }
     if (writeOwnerNotice(value)) {
@@ -1194,6 +1564,7 @@ export async function startNativeDetachedUp(opts: {
       isReady(value.data)
     ) {
       ready = value.data;
+      acceptedTiming = beginUpTiming("cli.owner.accept");
       child.send("accept", (error) => {
         if (error) {
           fail();
@@ -1201,6 +1572,7 @@ export async function startNativeDetachedUp(opts: {
       });
     } else if (value === "accepted" && ready) {
       committed = true;
+      acceptedTiming?.();
       result.resolve(ready);
     }
   });
@@ -1210,8 +1582,9 @@ export async function startNativeDetachedUp(opts: {
     child,
     limits,
     heartbeatStaleMs: opts.heartbeatStaleMs,
+    now: opts.deadlineNow ?? (() => performance.now()),
     expire: (error) => {
-      if (!(committed || failed)) {
+      if (!(committed || failed) && pendingAppendCancel === undefined) {
         failed = true;
         timedOut = true;
         result.reject(error);
@@ -1220,8 +1593,18 @@ export async function startNativeDetachedUp(opts: {
   });
   try {
     const data = await result.promise;
-    const timings = completeUpTimings();
+    const resultTiming = beginUpTiming("cli.result.prepare");
+    const durationMs = Date.now() - startedAt;
     if (opts.json) {
+      const services = {
+        started: [...data.started].sort(),
+        completed: [...(data.completed ?? [])].sort(),
+        ...(opts.targeted ? {} : { warming: [...(data.warming ?? [])].sort() }),
+        stopped: [],
+        failed: [],
+      };
+      resultTiming?.();
+      const timings = completeUpTimings();
       emitCliResult({
         result: okResult({
           data: {
@@ -1229,26 +1612,33 @@ export async function startNativeDetachedUp(opts: {
             project: data.project,
             branch: data.branch,
             composeProject: data.composeProject,
-            services: {
-              started: [...data.started].sort(),
-              completed: [...(data.completed ?? [])].sort(),
-              stopped: [],
-              failed: [],
-            },
-            durationMs: Date.now() - startedAt,
-            timings,
+            services,
+            ...(data.warnings?.length ? { warnings: data.warnings } : {}),
+            ...(opts.targeted ? {} : { readiness: data.readiness ?? "ready" }),
+            durationMs,
+            ...(opts.targeted ? {} : { timings }),
           },
         }),
       });
     } else if (action === "up") {
+      for (const warning of data.warnings ?? []) {
+        process.stderr.write(`${warning}
+`);
+      }
+      const url = nativeReadyAddress(data.address);
+      resultTiming?.();
+      completeUpTimings();
       writeLifecycleStarted({
-        url: nativeReadyAddress(data.address),
+        url,
         backend: "native",
-        durationMs: Date.now() - startedAt,
+        durationMs,
+        warming: data.warming?.length ?? 0,
       });
     } else {
       process.stdout.write(
-        "Project restarted and is ready. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
+        data.readiness === "warming"
+          ? "Project restarted; services and routes warm up now. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
+          : "Project restarted and is ready. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
       );
     }
     return 0;
@@ -1267,12 +1657,16 @@ export async function startNativeDetachedUp(opts: {
   } finally {
     clearInterval(timer);
     clearTimeout(exitGrace);
+    clearTimeout(appendCancelDeadline);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
-    // Before commit this disconnect triggers graceful shutdown in the exact
-    // child. Never kill a retained owner, infer cleanup, or replay startup.
+    if (forceSent) {
+      await settleWithin(Promise.race([forceSent, exited]), 1000);
+    }
+    // A cancelling append already sent its stop request. Other uncommitted
+    // launches request graceful shutdown before disconnecting.
     if (child.connected) {
-      if (committed) {
+      if (committed || pendingAppendCancel !== undefined) {
         child.disconnect();
       } else {
         // Acceptance may already be queued when the caller cancels. Explicit

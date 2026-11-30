@@ -71,8 +71,9 @@ mount line: native reads the file after lifecycle hooks and delivers it to each
 such service as a private read-only file. An empty `HACK_NATIVE_GCLOUD_ADC=`
 withholds the consent for one command.
 
-**Image builds.** Services with `build:` need `HACK_NATIVE_BUILDS=1` on the `up`
-command, and the image builder, which `native setup` installs with the rest of
+**Image builds.** Services with `build:` build on native by default
+(`HACK_NATIVE_BUILDS=0` turns builds off). They need the image builder, which
+`native setup` installs with the rest of
 the runtime. A home that an earlier build set up does not have it yet: `up` and
 `hack doctor` say so, and `native setup --accept-downloads` adds it
 ([the image builder](setup.md#the-image-builder)). Each distinct build runs once
@@ -95,11 +96,24 @@ Dockerfile fails. Change any included input and the next `up` builds again, also
 `hack down`; the run's containers are then recreated from the new image and named
 volumes are kept. `hack restart` checks the same inputs before it stops anything: a
 build that fails leaves the current project running, and a rebuilt image is what the
-restarted project runs. A download in a `RUN` step, a cache mount and a moved base
-image tag do not count; `HACK_NATIVE_REBUILD=1` on `up` or `hack restart` builds every
-image again and looks the tags up now. After an `up` that built, native removes the
-older images of each build, keeping the current one, the one before it and any image
-a run still uses.
+restarted project runs. A changed download in a `RUN` step or changed cache mount
+contents do not trigger a rebuild. A changed base digest does. An unchanged build
+verifies its receipt from local state before acquiring any base. Ordinary tag expiry
+is checked in the background after readiness. Use `hack up --refresh-images` to
+check base tags during startup. `HACK_NATIVE_REBUILD=1` forces a build with the
+recorded selection.
+
+For a cold build, BuildKit fetches any missing base by digest during the solve. After
+readiness, native tries to retain the exact bases from current and previous builds,
+one at a time. It tags a matching local engine image when available and otherwise
+downloads and imports the base. It defers when startup, stop, build, or reclamation
+already holds the required locks. Downloads stage outside the provider lease and
+stop when they observe a foreground operation. An admitted import keeps the provider
+lease until verification settles. Retention has a 30-minute budget and logs failures
+without changing the startup result. `hack up --offline` can reuse an unchanged
+build. An edited build also needs its verified base loaded in the guest. After an
+`up` that built, native removes superseded build images while keeping the current
+and previous image and any image a run still uses.
 
 **Host aliases** (`extra_hosts` with `host-gateway`, or `internal.extra_hosts`).
 Native's VM has no route to your machine except through a binding to one host
@@ -190,7 +204,7 @@ Finish steps 2 to 4 first: the routes and hostnames are read at `up`.
 "$CANDIDATE" ps --path /absolute/project
 ```
 
-Use `HACK_NATIVE_BUILDS=1` on `up` if the project builds images. With HTTPS selected,
+A project that builds images builds them on this `up`. With HTTPS selected,
 this first `up` creates the native CA. While the project runs, let Doctor install it
 and check one route:
 

@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { DEFAULT_CADDY_IP } from "../constants.ts";
 import { HackCliError } from "../lib/cli-result.ts";
@@ -11,6 +10,7 @@ import {
   RESERVED_OWNERSHIP_LABEL_PREFIXES,
 } from "../lib/native-compose-backend-features.ts";
 import { NATIVE_ROOT_DOTENV_IGNORED_NOTICE } from "../lib/native-environment-notices.ts";
+import { nativeRuntimeTempDirectory } from "../lib/native-runtime-temp.ts";
 import {
   probeProxyLoopback,
   resolveProxyLoopbackAddresses,
@@ -749,11 +749,13 @@ function buildFindings(opts: {
       admitted: false,
       found: [
         finding(
+          // The code predates the default flip (HACK-2532) and is kept because
+          // preflight codes are a stable contract; the message names the switch.
           { ...base, code: "build_requires_opt_in", field: "build" },
           {
             message:
-              "The service is built from a Dockerfile, and native builds are off by default.",
-            fix: "Set HACK_NATIVE_BUILDS=1 and prepare the native builder, or give the service a prebuilt image.",
+              "The service is built from a Dockerfile, and HACK_NATIVE_BUILDS=0 turns native builds off.",
+            fix: "Unset HACK_NATIVE_BUILDS to build it in the native runtime, or give the service a prebuilt image.",
           }
         ),
       ],
@@ -1526,7 +1528,7 @@ async function collectNativeRuntimeFindings(opts: {
   let directory: string | undefined;
   let reply: unknown;
   try {
-    directory = await mkdtemp(join(tmpdir(), "hack-native-preflight-"));
+    directory = await nativeRuntimeTempDirectory("hack-native-preflight-");
     const original = await invoke({
       runtime: opts.runtime,
       cwd: opts.projectRoot,
@@ -1887,6 +1889,7 @@ function deliveryFindings(
 const PRE_SETUP_REVIEW_STATES: ReadonlySet<NativeSetupState> = new Set([
   "not_set_up",
   "partial_resumable",
+  "upgrade_available",
 ]);
 
 /**

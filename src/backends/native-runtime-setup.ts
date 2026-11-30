@@ -27,6 +27,7 @@ import {
 const STATES = [
   "not_set_up",
   "partial_resumable",
+  "upgrade_available",
   "ready",
   "invalid_preserved",
   "pin_mismatch",
@@ -86,6 +87,7 @@ const HASH = /^[a-f0-9]{64}$/;
 const CODES: Readonly<Record<NativeSetupState, string>> = {
   not_set_up: "E_NATIVE_SETUP_REQUIRED",
   partial_resumable: "E_NATIVE_SETUP_REQUIRED",
+  upgrade_available: "E_NATIVE_SETUP_REQUIRED",
   ready: "native_setup_ready",
   invalid_preserved: "native_setup_invalid",
   pin_mismatch: "native_setup_pin_mismatch",
@@ -108,6 +110,8 @@ function guidance(
       return `Native runtime is not set up; run ${setup}.`;
     case "partial_resumable":
       return `Native runtime setup is incomplete; run ${setup} to resume.`;
+    case "upgrade_available":
+      return `This release's native provider is a rebuild of the one this home was set up with; run ${setup} to upgrade the home in place (it keeps volumes and project state, and stops the native pool first when no project uses it).`;
     case "ready":
       return "Native runtime is set up.";
     case "invalid_preserved":
@@ -278,8 +282,26 @@ export function nativeSetupCanResume(
 ): boolean {
   return (
     inspection.state === "not_set_up" ||
-    inspection.state === "partial_resumable"
+    inspection.state === "partial_resumable" ||
+    inspection.state === "upgrade_available"
   );
+}
+
+/**
+ * What a setup run downloads for `inspection`: every pin, or for an in-place
+ * provider upgrade only the SmolVM archive (the first pin), plus the image
+ * builder when the home lacks it.
+ */
+export function nativeSetupDownloadPins(
+  inspection: Pick<NativeSetupInspection, "state" | "pins" | "builder">
+): readonly NativeSetupPin[] {
+  if (inspection.state !== "upgrade_available") {
+    return inspection.pins;
+  }
+  const provider = inspection.pins.slice(0, 1);
+  return inspection.builder?.state === "not_prepared"
+    ? [...provider, inspection.builder.pin]
+    : provider;
 }
 
 function refuse(inspection: Pick<NativeSetupInspection, "state">): never {
@@ -291,7 +313,10 @@ function refuse(inspection: Pick<NativeSetupInspection, "state">): never {
     startBlocker: nativeSetupCanResume(inspection)
       ? {
           thing: "native runtime",
-          problem: "setup required",
+          problem:
+            inspection.state === "upgrade_available"
+              ? "provider upgrade required"
+              : "setup required",
           needs: "this start needs the native runtime",
           command: printedShellCommand([
             currentCandidateLauncher().command,
@@ -321,7 +346,12 @@ export function previewNativeSetup(opts: {
   process.stderr.write(
     `Native runtime home: ${opts.runtime.home}\nPinned downloads (verified before preparation):\n`
   );
-  for (const pin of opts.pins ?? opts.inspection.pins) {
+  if (opts.inspection.state === "upgrade_available") {
+    process.stderr.write(
+      "Provider upgrade: this home is upgraded in place; its volumes and project state are kept.\n"
+    );
+  }
+  for (const pin of opts.pins ?? nativeSetupDownloadPins(opts.inspection)) {
     const url = new URL(pin.url);
     process.stderr.write(
       `  ${basename(url.pathname)}: ${pin.size_bytes} bytes; source ${url.hostname}; SHA-256 ${pin.archive_sha256}\n`

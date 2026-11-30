@@ -174,6 +174,43 @@ finalization checks still apply. Fresh and already branch-scoped graphs keep
 their normal branch namespace. This compatibility path does not authorize
 adopting an unrelated branch or project.
 
+## Known issues
+
+### Command output can lose its end (HACK-2766)
+
+Fixed from the first prerelease after 5.0.0-next.29, which pins Hack's provider build
+SmolVM 1.35.4-hack.1. An existing native home moves to it on its first `hack up` or
+`hack native setup`, after the usual download consent (see "In-place provider
+upgrades" under the provider pins below). The rest of this entry describes
+5.0.0-next.29 and earlier.
+
+On the native VM's earlier pinned provider, the stream that carries a command's output can
+close before the output ends, and the provider gives no error. The cause is in the
+provider's socket proxy: it closes the stream's Mac side while output from the
+virtual machine is still queued. It affects:
+
+- **Exec streams:** native `hack exec` and a `docker exec` you send to the native
+  engine yourself. From a few hundred KB of output upward, about 1 in 4 runs lose
+  their end.
+- **Attach streams, when the Mac reads slowly:** `hack run`, Compose-backed
+  `hack run` and `docker run`. At normal read speed they were not cut; a slow
+  reader lost the end every time.
+
+`docker cp` is not affected. The fix ships in the provider build 1.35.4-hack.1.
+
+From the first prerelease after 5.0.0-next.28 (HACK-2759), Hack reports the loss
+instead of returning shortened output as complete. If the cut comes after a
+stream's first 1 MiB, `hack exec` and `hack run` write that 1 MiB, keep the
+command's exit status and say on stderr that the output is incomplete. Either
+stream may then be missing its end, stderr included. If the cut comes inside the
+first 1 MiB, the outcome is unconfirmed. 5.0.0-next.28 and earlier can return
+shortened output without saying so.
+
+On those releases, for large output, do not read it through the command's output stream. Redirect it
+to a file inside the container, then copy the file out with `docker cp`. For
+example, run `hack exec web -- sh -c 'npm test > /tmp/test.log 2>&1'`, then copy
+`/tmp/test.log`. The `sh -c` command still exits with the command's own status.
+
 ## Check a project before you start it
 
 `hack up` on the native backend checks a Compose project in two places and stops
@@ -328,7 +365,9 @@ preflight. Raw runtime stderr and startup output are not configuration findings.
   `environment_delivery`, `native_runtime_setup`, `shared_source_grant_required`,
   `route_probe_required`, `too_many_bridges`, `gcloud_adc_grant_required` (consent),
   `gcloud_adc_mount_refused`, `native_source_over_limit` and
-  `native_source_unmeasured`. Runtime findings use the
+  `native_source_unmeasured`. `build_requires_opt_in` keeps its name from when
+  native builds were opt-in: it now means `HACK_NATIVE_BUILDS=0` turned builds off
+  for a service that builds an image. Runtime findings use the
   review's own diagnostic codes, for example `privileged_service` or
   `invalid_mount`, and `review_incompatible` when the review does not admit the
   project and gives no finding this version can show. A code this version has
@@ -397,7 +436,7 @@ Compose backend. Native support for them is planned after v5.
 | Foreign external network | Exact external names `hack-dev` and `hack-logging` map to fresh native-owned project bridges, including logical aliases; they do not attach to Docker networks or share cross-project container DNS. Native publishes routes independently of Docker’s global Caddy. Other external networks stay refused by name. A top-level network sets `external: true` or `external: {name: ...}`. A reviewed `x-hack-isolated: true` replacement is not external: it creates an owned internal bridge. A network that the selected adaptation (`HACK_NATIVE_ADAPTATION` or the committed `.hack/native/adaptation.json`; see [Native settings files](#native-settings-files)) lists in `isolatedNetworks` gets the same replacement, so it is not external either. |
 | Duplicate Hack network aliases | Two logical declarations name the same `hack-dev` or `hack-logging` identity. Keep one declaration and attach its services to that declaration; native refuses instead of silently splitting connectivity. |
 | External volume | A top-level volume sets `external: true` or `external: {name: ...}`. The native runtime only creates volumes it owns, and there is no native replacement for an external volume. |
-| Build outside the basic form | A service `build` is not the basic form that [`hack config import --dry-run`](../reference/native-config-import.md#pure-basic-build-preview) accepts (a relative context and optional relative `dockerfile` and `target`), or the service also sets `image`. Build arguments, secrets, SSH, cache options, platforms and other build options are outside the basic form. With `HACK_NATIVE_BUILDS=1` (see below), only a build field other than `context`, `dockerfile`, `target` and `args`, or `image` together with `build`, counts; native build admission reviews the values of those four fields itself. |
+| Build outside the basic form | With native builds on (the default; see below), a service `build` field other than `context`, `dockerfile`, `target` and `args`, or `image` together with `build`. Native build admission reviews the values of those four fields itself. With `HACK_NATIVE_BUILDS=0`, any `build` outside the basic form that [`hack config import --dry-run`](../reference/native-config-import.md#pure-basic-build-preview) accepts (a relative context and optional relative `dockerfile` and `target`) counts, and so does `image` together with `build`; build arguments, secrets, SSH, cache options, platforms and other build options are outside the basic form. |
 | Non-native platform | A service sets a `platform` other than `linux/arm64` or `linux/arm64/v8`, for example `linux/amd64`. The native VM runs Linux arm64. A missing or `null` `platform` is unset and passes. `linux/amd64` passes only for a service that the `HACK_NATIVE_ADAPTATION` selection opts in to [amd64 emulation](#amd64-emulation-with-rosetta-2); every other platform value stays on the Compose backend. |
 
 Native `hack up` and `hack restart` check for these features after selecting the
@@ -463,10 +502,14 @@ volumes. On the native backend it refuses before reading anything and names the
 rerun: `HACK_RUNTIME_BACKEND=compose hack config adopt --dry-run`. See
 [Legacy Compose adoption](../reference/native-compose-adoption.md).
 
-Native image-project `up` builds Compose `build:` services only when you opt in
-with `HACK_NATIVE_BUILDS=1` (and the usual `HACK_NATIVE_SHARED_SOURCE=1`). Without
-it, a `build:` service refuses before any hook or VM effect and names the variable.
-With it:
+Native image-project `up` builds Compose `build:` services by default (with the
+usual `HACK_NATIVE_SHARED_SOURCE=1`). `HACK_NATIVE_BUILDS=0` is the only off switch:
+with it, a `build:` service refuses before any hook or VM effect and names the
+variable. Only the exact value `0` turns builds off. Any other value keeps them on,
+including the earlier opt-in `HACK_NATIVE_BUILDS=1` and words such as `false`, `off`
+or `no`. Launches that do not read your shell profile, such as login autostart and
+the daemon's lifecycle restarts, do not see a `HACK_NATIVE_BUILDS=0` set only there,
+so they build. With builds on:
 
 - Accepted forms are `build: <context>` and a mapping of `context`, `dockerfile`,
   `target` and `args`. Paths follow Compose (the context is relative to the Compose
@@ -475,7 +518,7 @@ With it:
   interpolation, a list item without `=` (host variable inheritance), `null`, other
   build keys (`secrets`, `ssh`, `cache_from`, `platforms`, `network` and the rest),
   remote contexts and `image` together with `build` refuse. Values are never shown.
-  With `HACK_NATIVE_BUILDS=1`, `up` names the first such service and the field in the
+  With builds on, `up` names the first such service and the field in the
   three-line form, for example `! build  web uses build.ssh (SSH agent forwarding into
   a native build is not supported)`, then the Compose-backend command. Only Compose's
   own build field names are printed; any other key is not.
@@ -509,11 +552,14 @@ With it:
   an unchanged context is not read again. The cache misses only a change that keeps the
   size, inode, modification time and change time identical, which needs a deliberate
   clock or timestamp manipulation; set `HACK_NATIVE_REBUILD=1` after one.
-- Only those inputs count. A changed network response (a download in a `RUN` step),
-  the contents of a cache mount (`RUN --mount=type=cache`), anything outside the build
-  context and a base-image tag that moved do not trigger a rebuild: a reused image keeps
-  the base-image digests it was built from. Set `HACK_NATIVE_REBUILD=1` on `up` or
-  `hack restart` to build every image again; base-image tags then resolve again too.
+- A changed network response in a `RUN` step or changed cache mount contents do
+  not trigger a rebuild. Native checks base-image tags according to the image tag
+  policy and rebuilds when the selected base digest changes. `hack up --offline`
+  uses locally recorded selections even after they expire. `hack up --refresh-images`
+  checks the registry for current tags. Ordinary expiry is checked after readiness.
+  `HACK_NATIVE_REBUILD=1` forces BuildKit to run with the recorded selection.
+  Cold solves let BuildKit fetch missing bases by digest. Background retention
+  tags a verified local base or downloads and loads it after readiness.
 - When an image is actually built, BuildKit reads a private copy of the included
   context, made and checked against the build key right before it runs, so edits during
   a build never reach the image. The copy keeps hard links as links and gives every
@@ -643,14 +689,14 @@ the same adaptation selection as native `up` without `--env` before it reports. 
 finds an external network, the message also names the `isolatedNetworks` selection
 above, which keeps that network's project on native.
 
-A basic build is not one of these features, but without `HACK_NATIVE_BUILDS=1`
-native image-project `up` refuses it, so doctor does not report it as ok then. On the
-native backend the check warns, names the variable and the next steps (set
-`HACK_NATIVE_BUILDS=1`, preview the authored native conversion with
-`hack config import --dry-run`, or select the Compose backend), and its JSON adds
-`composeBackend.nativeUpRefusals: ["basic_build"]`. On the Compose backend the same
-note is informational. With `HACK_NATIVE_BUILDS=1` set, doctor classifies builds the
-way native builds admit them and reports no basic-build refusal.
+A basic build is not one of these features. By default doctor classifies builds the
+way native builds admit them and reports no basic-build refusal. With
+`HACK_NATIVE_BUILDS=0`, native image-project `up` refuses a basic build, so doctor
+does not report it as ok then. On the native backend the check warns, names the
+variable and the next steps (unset `HACK_NATIVE_BUILDS`, preview the authored native
+conversion with `hack config import --dry-run`, or select the Compose backend), and
+its JSON adds `composeBackend.nativeUpRefusals: ["basic_build"]`. On the Compose
+backend the same note is informational.
 
 Publication control tokens are delivered to the relay through a one-shot inherited
 pipe (`--control-fd 0`), never through process arguments. The relay reads exactly
@@ -670,9 +716,70 @@ commands and pipelines. The command keeps the pane's terminal stdin. Failed send
 remove their staged payload; if the pane never executes a successfully sent command,
 the private payload remains until it is consumed or explicitly cleaned up.
 
+### Started and ready
+
+Native `hack up` and `hack restart` return once every container has started,
+by Compose's rule: running, or exited `0` for a job another service waits on, in
+dependency order; `service_healthy` and `service_completed_successfully` edges
+still hold their dependents back. Health checks and route probes keep running
+after that: the run is **warming** until every goal is met and every route
+answers, then **ready**. `--wait` returns at ready, exactly as before, with the
+same lines, exit codes and timeout text.
+
+- **At started:** the run mapping is saved first, then `up.after`, the exit
+  watcher and the down-hook debt; then `up` returns. The HTTPS routes and the
+  removal of superseded build images wait for ready, because the runtime is
+  still busy with the start until then. The closing line
+  counts the routes still warming: `https://web.app.hack  up in 4.6s · native ·
+  2 routes warming`. With `--json`, the result has `readiness: "warming"` (or
+  `"ready"`) and `services.warming`.
+- **`up.after` runs at started,** as with Compose `up -d`. A hook that calls one of
+  the project's URLs needs `hack up --wait`.
+- **While warming:**
+  - `hack ps` shows a service still waiting on its health check as `warming`;
+    `ps --json` has `readiness: "warming"`;
+  - `hack open` opens the route at once, as before; it may not answer until the
+    run is ready;
+  - `hack exec` and one-off `hack run` wait for the whole project to be ready
+    (one line on stderr), then run, so `hack up -d && hack exec api ...` keeps
+    working;
+  - `hack logs SERVICE` without `-f` prints what exists so far, in the same
+    format as for a ready run;
+  - `hack down` stops the run with data retained; the owner accepts the stop
+    between start passes, after any publication in progress has committed or
+    been withdrawn. `hack down --remove-data` waits for ready: stop first, then
+    remove;
+  - `hack restart` stops and starts again; a second `hack up` says the project is
+    already running and names the services still warming.
+- **A service that fails after `up` returned** (it never meets its goal before
+  the start budget, or it exits, dies or turns unhealthy) stops the run with
+  its data retained, as a failed `--wait` start does:
+  - a foreground `hack up` prints one line per service as it becomes ready
+    (`slow ready · 46.2s`), then the failure (`api exited (1) · hack logs api`)
+    with the failed services' last output, and exits 1;
+  - after `hack up -d`, `hack ps` shows `! api  exited (1) after up returned`
+    with `hack logs api`; `ps --json` has `failure` (`code`, `service`,
+    `services`, `at`, and `reason`: `not_ready`, `unhealthy`, `exited` with
+    `exitCode`, or `dead`) and `failed: ["api"]`. When the start budget runs
+    out, every service still below its goal is named, in start order
+    (`api (and 1 more)`);
+  - the next `hack up` (detached or foreground) that takes the run over prints
+    `The last start failed after up returned: … Starting again.` once; of two
+    racing `up` commands only the one that takes it over says so. `hack down`
+    clears the record.
+- **With `--wait`,** `up` has not returned until ready, so a failure before
+  ready is an ordinary failed start (exit 1, as before) and leaves no
+  "after up returned" record.
+- **Scripts:** whether `--json` and `--no-interactive` imply `--wait` is one
+  setting, currently off. Pass `--wait` when a script needs live endpoints.
+- **On the Compose backend,** `hack up -d --wait` passes `--wait` to
+  `docker compose up -d`, which waits for running and healthy services.
+  `--wait` needs `-d` (or `--json`) there, and `hack restart --wait` is native-only.
+
 Native `hack up -d` (also `--detach`, `--json`, or both) starts the existing
-frontend and Rust foreground owners in a background session, returning after
-readiness and up-after hooks. The frontend keeps host lifecycle processes and
+frontend and Rust foreground owners in a background session, returning once
+every container has started and up-after hooks ran (see "Started and ready"
+below); `--wait` returns once every service is ready instead. The frontend keeps host lifecycle processes and
 down hooks alive. From any terminal, use `hack ps`, `hack logs`, `hack exec`,
 `hack restart` or `hack down` through the existing authenticated controls.
 When the project is already up, `hack up -d` starts nothing and succeeds: it
@@ -722,8 +829,10 @@ same incarnation checks and retained-uncertainty limits. No daemon adoption,
 automatic replay, or separate graph supervision tick is introduced.
 
 Foreground image-project `up` prints each startup step (input, runtime, images,
-services) and one ready line, `Project is ready (SERVICES; run RUN)`, after the
-graph is ready and its run mapping is published. Under it, `up` lists each routed
+services) and one started line, `Project started (SERVICES; run RUN)`, once every
+container has started and its run mapping is published, then `All services ready`
+once every goal is met and every route answers. With `--wait` it prints one ready
+line, `Project is ready (SERVICES; run RUN)`, at that point instead. Under it, `up` lists each routed
 service's reviewed hostnames as HTTPS URLs (with the `HACK_NATIVE_HTTPS_PORT`
 port unless it is 443) and the published loopback ports. Without the native
 HTTPS frontend it says that routes are not served on this host. Ctrl-C prints the
@@ -919,12 +1028,176 @@ data, and requires inspection before retry. No guest is started by alias recover
 Interrupted starts without a recorded process or both identified disks remain
 outside this repair path.
 
-`runtime down` stops the pool even while projects run in it, because a crash or a
-host reboot ends the same way. Their containers stop with the guest and their data is
-kept. Its JSON then lists the graph runs (Compose and native-authored) whose receipts were live, including a failed start that kept its started services, in
-`interrupted_runs`, or sets `interrupted_runs_unknown` when they could not be read,
-and it writes one line on stderr saying how many it stopped. `hack up` in each of those
-projects starts the pool again and recovers its run.
+`runtime down` refuses to stop a running pool while projects run in it. A graph run
+(Compose or native-authored) is running when its receipt is live: running, starting,
+restoring, stopping, or a failed start that kept its started services. The refusal
+stops and releases nothing, exits non-zero with code `runtime_down_live_runs`, lists the
+run ids in `live_runs`, and writes one line on stderr naming them. The ids are the same
+as `live_runs` in `runtime status`; a project records the runs it owns in its Hack
+directory (usually `.hack/`), under `.internal/native-runs/` (Compose) or
+`.internal/native-authored-runs/` (native-authored). Run `hack down` in each project first, or `hack down --recover` for
+a run whose `hack up` has exited. When the receipts cannot be read it refuses with
+`runtime_down_runs_unreadable` instead. Usually a run directory under `run/graphs/` or
+`run/native-graphs/` of the home has no readable `state.json`, for example after a start
+crashed before its first save; `runtime status` then counts it in `graph_runs` and omits
+`live_runs`. `runtime down --force` stops the pool in that case too.
+
+Only a pool that really runs is refused: its record says `running` and its recorded
+provider is alive. A stopped pool is never refused, and nor are retained runs, which
+hold no containers. A pool whose provider died under it (`process-exited`, below) and
+a down that stalled in `quiescing` get the same `runtime down` as before, whatever
+their receipts say.
+
+`runtime down` (plain or `--force`) waits up to 5 seconds for a provider lease that
+another operation holds, such as a project start writing its receipt, and then refuses
+`provider_busy`, naming the holder when the lock records one.
+
+A `hack up` or `hack up -d` waits up to 35 seconds for the provider lease when another
+operation holds it. The usual holder is another project's `hack down`, which holds
+the lease for its whole graph stop: a service with the 30-second stop grace limit
+keeps it for about 31 seconds. This applies to the waits that admit nothing: the
+retained-start check, resuming the running pool, the pool boot's admission, and the
+startup reads before a restore. A short holder such as `hack ps` costs only its own
+hold, because the start takes the lease as soon as it is free. When the wait lasts
+about 3 seconds, the start prints one line that names the holder, for example
+`Waiting for the native runtime lock, held by a project stop.` The line appears at
+most once per command, however many of the start's requests wait. A foreground owner
+that stops its own run records itself as `project stop` in the lock, whether after
+`hack down` or while it rolls back a failed start. The record is advisory and never
+names the project. If the holder keeps the lease past 35 seconds, the start refuses
+`provider_busy` with nothing started, names the holder, and tells you to retry the
+same command once that holder finishes. You do not need `hack down` or a pool stop
+first. `hack exec` waits up to the same 35 seconds for each of its two lease steps,
+and in an authored project for its one request before it is sent
+(see [Normal native exec](#normal-native-exec)). `hack ps` and `hack logs` keep their
+short observer behavior, and the inspection a foreground start makes after it ends
+(after Ctrl-C, for example) keeps its 5-second bound.
+
+When two projects start on a stopped pool at the same time, the first boots it. The
+second waits for the lease and, once it holds it, finds the pool running and joins
+it, as it would have if it had started later. This holds for retained runs too (a
+project stopped with `hack down` and started again, HACK-2732). The retained-start
+check reads the pool only under the lease, so it waits out the first project's boot
+instead of refusing it. A start whose check saw the pool stopped, before the other
+project booted it, gets `graph_retained_pool_changed` from `runtime up`: the run, its
+data and its pool's identity (owner token, machine, HOME alias, disks, root files,
+profile, layout and this project's own share) are unchanged, and only the pool's boot
+changed. Another project's change to the pool counts the same way: adding its own
+project share (which stops an idle pool), or changing the network intent, socket
+capacity or translation setting. `hack up` then checks the run once more and repeats
+`runtime up` once, which joins the running pool; it prints no extra line. If the pool
+changed again in between, the start stops with that code, nothing started and data
+kept, and says to retry `hack up` (or `hack up -d`). A replaced owner, token or disk,
+or a change to this project's own share, still refuses with `graph_retained_startup`.
+
+While a start waits, it keeps its project's run lock. A `hack down` of the same
+project during that wait is refused `provider_busy` for up to 35 seconds. Run it
+again once the start has returned.
+
+`runtime down --force` stops the pool anyway, as a crash or a host reboot would. The
+projects' containers stop with the guest and their data is kept. Its JSON lists the
+runs that were live in `interrupted_runs`, or sets `interrupted_runs_unknown` when they
+could not be read. After the stop it waits, up to 10 seconds, for the owner of each
+interrupted native-authored run to exit, and lists in `interrupted_owners` which
+owners `exited` and which were still `running`. It also writes one line on stderr
+saying how many it stopped, what each such owner did and, for each run, the command
+that brings it back in its project:
+
+The command depends on the kind of run and on the phase its receipt was in:
+
+- A Compose run that was ready (or had every service started): `hack up` starts the
+  pool again and recovers the run, data kept. If another project's command already
+  started the pool again, `hack up` recovers the run in that running pool the same
+  way, so the order in which the projects come back does not matter. On a running
+  pool this also covers a run whose owner exited in the same boot: `hack up` stops
+  its services that are still running, with data kept, and starts them again, where
+  it used to refuse and name `hack down --recover`; it says so on one line. The
+  `hack down` that recovers a run after its pool boot ended runs no live `down.before`
+  or `down.after` hook, because its services stopped with that boot. It knows the boot
+  ended when it started the stopped pool or recovered an exited provider itself, or
+  when the runtime's owner selection carries a dead-owner recovery hint (boot evidence
+  places the run in an earlier boot), however the pool came back. Without such
+  evidence (no hint while the pool is not running, or a receipt with no boot
+  evidence) the hooks run as before. A `down.after` that an earlier down left owed in
+  the journal still runs once.
+- A Compose run caught in a start that failed or never finished (`failed-retained`,
+  `preparing`) or in its owner's own stop (`cleanup-intent`): `hack up` does not
+  recover it. Once its owner has exited, the explicit `graph recover-cleanup` described
+  under [Explicit cleanup after a dead foreground
+  owner](#explicit-cleanup-after-a-dead-foreground-owner) clears it while the pool is
+  stopped, data kept.
+- A Compose run caught restoring or restarting (`restoring`, `restarting`): nothing
+  recovers it, as before. Stop it with `hack down` before the pool stops.
+- A native-authored run (`hack.project.json`) in any phase, including a start caught
+  mid-way: `hack down`, then `hack up`. A native-authored `hack up -d` owner is a host
+  process. It notices from the pool record, within about two seconds, that its boot
+  ended, and exits without a cleanup effect as a crash would, keeping its records and
+  its admission lock for the dead-owner recovery;
+  `runtime down --force` waits up to 10 seconds for these owners and its line says,
+  per run, whether each one exited or was still running. A pool whose provider
+  crashed still records running (`runtime status` says `process-exited`); its owners
+  also count a recorded provider proven gone as the end of their boot, and the native
+  `hack down` (and `--recover`) first runs `runtime recover`, which records the pool
+  stopped, as `hack up` and the Compose `hack down` already do. If an
+  owner still runs when the pool is stopped, `hack down` first asks it to stop with
+  the pool left stopped: the stop needs no pool, the owner's cleanup refuses without
+  an effect, and `hack down` waits for the owner to exit. Then `hack down` (or `hack
+  down --recover` once the owner is gone) runs the dead-owner recovery in the same
+  command. On a running pool in a later boot, the owner's own stop clears the run. The
+  recovery first starts a stopped pool exactly as recorded (`runtime up`, no project
+  share asked for), saying so on one line, but only after the
+  read-only `graph native boot --run-id RUN --json` shows that the run's receipt
+  belongs to an ended boot and that its cleanup can proceed. If the recovery still
+  fails after this command started the pool, it says that the pool is still running;
+  it does not stop it again, because other projects may already use it. The cleanup
+  removes the run's stopped containers, which the engine keeps on the pool's disk
+  after the boot ends. A member whose create the start never recorded is looked up by
+  its exact name: absent, it is recorded removed; present, it cannot be attributed
+  (labels never authorize adoption), so the cleanup refuses before any effect and
+  keeps it, and no command clears it yet. For a start caught mid-way with such a
+  member, the forced-stop line says this instead of promising `hack down`, then
+  `hack up`.
+- A native-authored run with persistent data, a live source, a custom network or a
+  managed environment: nothing recovers it from an ended boot yet, because that state
+  is bound to the boot that made it. `hack down` never starts a pool for it. If its
+  owner still runs, `hack down` first asks that owner to stop, because the stop needs
+  no pool: the owner's cleanup refuses without any effect, and the owner exits and
+  leaves its record as evidence. `hack down` then refuses the run by name
+  (`native_graph_ended_boot_unsupported`), on a stopped pool and on a running one
+  alike. The recovery refuses it before it writes any recovery state. Its containers,
+  data and evidence are kept. Stop such a run with `hack down` before the pool stops.
+
+A plain `runtime down` refusal names the same command for each live run before you
+pass `--force`. A native-authored run of an ended boot does not block other projects,
+except in the cases listed after these points:
+
+- It is not live any more: its guest stopped, so it does not keep a plain `runtime
+  down` refused in the new boot, and a stopped pool's `runtime status` lists no run in
+  `live_runs`.
+- Until it is recovered, the containers it still has count toward the pool's capacity
+  for other projects' starts, as an exited Compose container does. A start caught
+  mid-way counts each member it may have created, found by its recorded id or, without
+  one, by its exact name.
+- A start with persistent storage reads such a run's saved state without waiting for
+  it. A pending helper call still refuses, and the run keeps its own volumes from any
+  new consumer until its own recovery; volumes it does not name are not blocked.
+
+These runs still block other projects until they are cleared:
+
+- A Compose run caught restoring or restarting stays live, so a plain `runtime down`
+  and the idle stop of another project's `hack up` refuse until it is stopped.
+- A Compose run caught starting or stopping (`failed-retained`, `preparing`,
+  `cleanup-intent`) stays live the same way until the explicit dead-owner cleanup
+  clears it.
+- A native run that a crash left with a `state.pending` beside its receipt cannot be
+  read, so graph admission refuses every project's start until it is inspected.
+- A native start caught mid-way whose unrecorded member is found by its exact name
+  but fails the ownership check also makes graph admission refuse every start.
+
+In its own boot, a start that is still in progress keeps refusing other starts, as
+before, because its effects may still land. Hack's own scripts pass `--force` only
+where they stop a pool on purpose, such as test disposal, the host watchdog and the
+qualification run's emergency stop.
 
 How a run moves across a pool stop. It is checked as the TLA+ model
 `tests/models/tla/native-pool-stop`. A run left from a boot older than the previous
@@ -953,20 +1226,45 @@ stateDiagram-v2
     none --> ready : hack up
     retained --> ready : hack up
     ready --> retained : hack down
-    ready --> orphaned : runtime down, owner dies
+    ready --> ready : runtime down refused
+    ready --> orphaned : forced down, owner dies
     ready --> crashed : VM or provider dies
     crashed --> orphaned : hack native recover
-    orphaned --> recover : hack up, down --recover
+    orphaned --> recover : hack up, hack down
     state recover <<choice>>
     recover --> retained : [boot known, no HTTPS lease]
     recover --> finalizing : [boot known, HTTPS lease]
     recover --> stranded : [boot not known]
     finalizing --> retained : lease released or archived
 
+    state "native starting" as nstarting
+    state "native ready" as nready
+    state "native orphaned" as norphaned
+    state "native removed" as nremoved
+    state "native refused" as nrefused
+    [*] --> nstarting : native-authored hack up
+    nstarting --> nready : start completes
+    nstarting --> norphaned : forced down, starting
+    nready --> norphaned : forced down, owner exits
+    norphaned --> nrecover : hack down
+    state nrecover <<choice>>
+    nrecover --> nremoved : [graph2, no env]
+    nrecover --> nrefused : [data, source or env]
+    nremoved --> nstarting : hack up
+
+    note right of ready
+        runtime down refuses a live
+        run and names it; only
+        runtime down --force stops
+        the pool under it.
+        INV NoDownOverLiveRun.
+    end note
     note left of orphaned
         Receipt still ready-observed,
         owner dead, publication left.
         Pool stopped or in a new boot.
+        hack down needs --recover while
+        the owner's frontend is left.
     end note
     note right of recover
         runtime up first, then the
@@ -987,14 +1285,49 @@ stateDiagram-v2
     note left of retained
         INV NoDeadEnd: some named
         command always acts.
+        INV CanComeUp: hack up starts
+        it even when another
+        project's native run of an
+        ended boot is left, mid-start
+        too: its present containers
+        reserve their limits.
         PROP Recovers.
+    end note
+    note right of norphaned
+        Receipt names the ended boot,
+        ready or mid-start. Its owner
+        notices and exits; --force
+        waits for it. hack down asks a
+        live owner to stop first (no
+        pool needed), checks the
+        receipt, starts a stopped pool
+        and the dead-owner recovery
+        removes the stopped
+        containers, data kept. Not
+        live in the new boot.
+        INV NativeCanComeUp,
+        NoWastedPoolStart,
+        DownConfirms,
+        NoOwnerLeftByForce.
+    end note
+    note right of nrefused
+        Data, source, custom network
+        or managed env: no pool start.
+        A live owner is asked to stop
+        first (that needs no pool),
+        then the run is refused by
+        name, data kept. It blocks
+        only its own volumes.
     end note
 
     class ready ok
+    class nready ok
     class orphaned wait
+    class norphaned wait
     class crashed wait
     class finalizing wait
     class stranded fail
+    class nrefused fail
 ```
 
 `runtime down` first quiesces the guest engine, which leaves the pool in phase
@@ -1373,12 +1706,37 @@ profile unless you pass `--profile development`; the research profile can report
 hashes are listed in `provider-pins.json` and under
 [network tool packages](#network-tool-packages).
 
-The current SmolVM pin is 1.35.4 (`smolvm-1.35.4-darwin-arm64.tar.gz`, SHA-256
-`4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e`, the value
-upstream publishes in the release's `checksums.sha256`). `provider-pins.json` is the
-source of truth; the executor refuses any other archive.
+The current SmolVM pin is Hack's build 1.35.4-hack.1
+(`smolvm-1.35.4-hack.1-darwin-arm64.tar.gz`, a prerelease asset of this repository under
+the `provider-smolvm-1.35.4-hack.1` tag). It is the official SmolVM 1.35.4 archive
+(SHA-256 `4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e`, the value
+upstream publishes in the release's `checksums.sha256`) with `lib/libkrun.dylib` rebuilt
+from the libkrun commit 1.35.4 ships plus Hack's patches; every other file is the upstream
+file, and the archive still extracts to `smolvm-1.35.4-darwin-arm64`. How it is built,
+reproduced and published is in
+[`packages/runtime-core/provider-patches`](../../packages/runtime-core/provider-patches/README.md).
+`provider-pins.json` is the source of truth; the executor refuses any other archive.
 
-**Provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
+**In-place provider upgrades.** A build of the same upstream release that changes only
+host-side files (as 1.35.4-hack.1 changes only `lib/libkrun.dylib`) upgrades an existing
+home in place. A home prepared with the official 1.35.4 archive is reported as
+`upgrade_available` by `runtime setup inspect`, and `hack up` and `hack native setup` ask
+for download consent as for a first setup. `runtime setup` then downloads only the SmolVM
+archive, stops the native pool if it still runs the official build and nothing uses it, and
+replaces the prepared SmolVM tree after checking that the new tree's guest inputs (agent root
+filesystem and disk templates) equal the prepared tree's. The result's `status` is
+`upgraded` and its `upgrade` field names the versions and whether an idle pool was stopped.
+The engine, guest packages, image builder, runtime state, disks and volumes are kept, and
+the previous tree is removed. A pool with a live project run, a pending recovery or an open
+session is left running and the upgrade refuses with
+`provider_upgrade_requires_stopped_runtime`; run `hack down` in each native project, then
+`runtime down --json` (this executor can stop a pool the official build started), and run
+setup again.
+Until the upgrade, starts in that home refuse with `provider_pin_changed` and name the setup
+command. Prepared bases (`runtime prepared-base`) record the upstream release, so bases built
+before the upgrade stay usable.
+
+**Other provider pin changes need a fresh candidate home.** A home's guest rootfs copy,
 disks and provider database are made by the SmolVM release it was prepared with. When
 an executor pins a different release, every start and `runtime prepare` in that home
 refuses with `provider_pin_changed` and names both versions. Nothing in the home is
@@ -1444,7 +1802,7 @@ no tree and keeps its private `-repairing-` staging directory. Without a kept ar
 refuses (`provider_repair_unavailable`); prepare a fresh candidate home instead.
 
 The pins also name a BuildKit client (`buildx`, `darwin-arm64`), the image builder
-for native image builds (`HACK_NATIVE_BUILDS=1`). `runtime setup` installs it, as
+for native image builds (on by default). `runtime setup` installs it, as
 described above. The manual command stays for offline and manual homes:
 
 ```sh
@@ -1492,7 +1850,9 @@ record without hashing the builder, so bytes changed under an intact record stil
 read as `prepared` there; setup and builds verify the bytes. `hack doctor` on
 the native backend adds a `native image builder` check: a warning with the same
 remedy when the project has a `build:` service and the home has no image builder,
-or one whose record does not match the pinned release.
+or one whose record does not match the pinned release. With `HACK_NATIVE_BUILDS=0`
+the check is ok without asking the runtime: builds are off, so the project does not
+need the builder (`nativeBuilder.builder` is `not_checked`).
 Doctor never installs or downloads it, with `--fix` either.
 
 Every message about the image builder names one setup command: the `hack up`
@@ -1506,8 +1866,8 @@ path. Other printed commands are unchanged and name a candidate launcher by its
 full path ([printed commands](candidate-install.md#printed-commands-name-your-launcher)).
 
 `runtime build-image --request <file> --json` builds one image in the running
-runtime's engine with that client. Native `up` calls it for `build:` services when
-`HACK_NATIVE_BUILDS=1` is set; you can also run it directly. The request is a private
+runtime's engine with that client. Native `up` calls it for `build:` services unless
+`HACK_NATIVE_BUILDS=0` turns builds off; you can also run it directly. The request is a private
 JSON file (a singly linked, mode-`0600` file owned by you):
 
 ```json
@@ -1527,11 +1887,14 @@ JSON file (a singly linked, mode-`0600` file owned by you):
   the resolved base references that the receipt and the result report. Never pass a
   secret as a build argument. BuildKit build secrets are the right mechanism for
   secrets; native builds do not support them yet.
-- Every build runs under a BuildKit source policy: only the pinned base images
-  resolve as images, and network sources (`ADD` of an `http`, `https` or git URL, and
-  image blob sources) are denied. The engine would otherwise fetch those from outside
-  the isolated build network. The policy also covers sources that a base image's
-  stored `ONBUILD` triggers add; such bases refuse before the build anyway.
+- A fresh recorded base resolution whose verified image is in the guest makes
+  no registry request. An expired resolution checks the registry and can use the
+  proven loaded base if the registry is unavailable. `hack pull` refreshes build
+  bases as well as service images. The build key includes each base digest.
+- BuildKit receives only attempt-owned local references to the verified bases.
+  The source policy denies other image sources and remote `ADD`, git and image
+  blob sources. A private cache tag keeps the base while attempt aliases are
+  removed, including on recovery after an interrupted build.
 - Argument values reach the client only through a private definition file (mode
   `0600`, removed after the build), never its command line or its environment; the
   client's environment is a fixed list of its own settings. Names must be plain
@@ -1545,7 +1908,7 @@ JSON file (a singly linked, mode-`0600` file owned by you):
   `rebuild` always builds. The key (version 2) covers the Dockerfile and
   `.dockerignore` bytes, target, arguments and versions, and every context entry the
   ignore file lets the build read: its path, kind, permission bits, contents, symlink
-  target and hard-link group, as described with `HACK_NATIVE_BUILDS` above. It does
+  target and hard-link group, as described with native builds above. It does
   not cover network responses, cache mounts or a moved base-image tag.
 - The runtime must have network egress and the isolated build network that a runtime
   started by this version sets up. An older runtime refuses with
@@ -1687,7 +2050,20 @@ must check `plan.enrollment_compatible` and `plan.diagnostics` before proceeding
 parse, input and transport failures still exit non-zero in JSON mode.
 Exec requires a running service and returns Base64 stdout/stderr to preserve arbitrary
 bytes, an exit code, and a truncation flag. The CLI also exits with the command's exit
-code. Retained exec output is limited to 1 MiB per stream.
+code. Retained exec output is limited to 1 MiB per stream: the beginning of each
+stream is kept, and the rest is read to its end and dropped, so output size alone
+never makes the outcome unconfirmed. When anything was dropped, `hack exec` and
+`hack run` write the kept output and say on stderr that the output is incomplete and,
+when known, how many bytes of each stream were dropped. The exit status stays the command's own, so a
+passing command with a large output still passes. The engine connection can lose the last
+frames of a large output. When the cut comes after a stream's kept 1 MiB, the kept bytes
+are still that stream's exact beginning, and the exit status comes from the engine's own
+record. The command then reports the output as incomplete without byte counts, saying at
+most the first 1 MiB of each stream was written. After such a cut, either stream may be
+missing its end, stderr included: anything written to stderr after the cut is lost even
+when it would have fit in its own 1 MiB. A cut inside the kept range leaves the outcome
+unconfirmed. Errors of `hack exec` and `hack run` go to stderr, so stdout carries only
+the command's output.
 
 Exec is noninteractive: stdin is closed, no TTY is allocated, and arguments are passed
 literally without an implicit shell. The default wait is 30 seconds, configurable up
@@ -1711,7 +2087,16 @@ into engine metadata, and exec never renews credentials. With the current launch
 managed exec resolves a command name such as `bun` against PATH inside the selected
 container after applying its environment; an explicit path still runs literally.
 Older launcher mounts require a restart before using command names. Changing
-overlays is unsupported. Neither command persists application output in runtime
+overlays is unsupported. A running service never takes new values: when the service
+has env values that the run did not start with (for example after
+`hack env set --service`), exec refuses with `graph_service_exec_environment_changed`
+and starts no command; run `hack down`, then `hack up`, to start with them. A one-off
+`hack run <service> <cmd...>` replaces the service's command and keeps its entrypoint,
+as Compose `run` does, with or without `--` and whether or not the run started with
+private env values. A run started with private env values by 5.0.0-next.28 or
+earlier keeps appending the command to the service's own command after an upgrade,
+because its running owner still serves `hack run`; one `hack down`, then `hack up`,
+fixes it. Neither command persists application output in runtime
 receipts; output can contain sensitive application values and should be handled
 accordingly.
 
@@ -2589,6 +2974,148 @@ notices that its provider's process is gone and ends as for an ended boot, and
 with the recorded provider proven gone by its identity), say so in one line, and
 continue as after any pool stop (HACK-2579).
 
+This also covers a run that `hack down` had already stopped with its data kept
+while the pool kept running, when the provider dies afterwards: killed, crashed, or
+the Mac restarted before the pool went idle (HACK-2730). `runtime recover` records
+that pool `recovered-unclean` with the boot it was running, and the retained-start
+check accepts it, as it accepts a boot whose engine failed after the boot was
+recorded (`stopped-after-engine-failure`). It does so only when the recorded provider
+is proven gone, the run's receipt is still that acknowledged stop (the engine
+acknowledged removing every container and network, volumes kept) and no owner,
+share, network or graph update is pending. The disk, root file, owner token and
+registry checks are the same as for a clean stop, and the restore after the next boot
+checks the volumes and the absence of the containers live. So the next `hack up`
+starts the pool and the run again, with no `runtime up` by hand. Nothing needs
+recovering in the run itself, so `hack down --recover` on that stopped pool changes
+nothing and says the runtime is not running; `hack up` is the command to run.
+
+The receipt records that the engine removed the containers, not that the removal
+reached the guest disk. A `hack down` now flushes the disk before it records the
+removal, but a receipt written by an older build carries no such proof. If the
+provider died before the removal reached the disk, the boot that `hack up` starts can
+list the run's containers again, stopped. `hack up` then refuses with nothing
+started and data kept, and says to run `hack down --recover`, which removes them
+again on the running pool, then `hack up`. An earlier `hack down --recover` of that
+kind that ended before it confirmed the removal is durable makes `hack up` refuse at
+once (`graph_lost_removal_pending`) and name the same two commands. The pool that
+`hack up` booted may go idle and stop before you run that down. `hack down
+--recover` then starts the pool again for the repair (HACK-2731): the refused
+`hack up` leaves a marker for that run beside its run mapping, and the runtime
+reports an unconfirmed repair from its own marker. Earlier versions answered that
+the runtime was not running, and the next `hack up` printed the same refusal
+again. The marker grants nothing: the runtime still checks the receipt and every
+container, and a verified stop removes it. A plain `hack down` does not start the
+pool for it.
+
+A cleanup that removed containers or networks reports a storage flush that did not
+confirm, by its deadline or with a failed guest command, as `graph_cleanup_uncertain`
+("Run hack down again"). Any other failure keeps its own code: a VM that was
+replaced meanwhile is `guest_identity_mismatch` and a changed runtime is
+`runtime_changed` (HACK-2731), not a slow flush.
+
+A foreground `hack up` (or `hack restart`) watches its pool the same way
+(HACK-2096). When its provider VM dies or the pool stops under it, it prints which
+VM was lost (the provider's pid, or the boot that ended), that it ends with exit
+code 1, and what to run next, which depends on how far the start got:
+
+- Ready (the runtime reported the run's graph ready and the run mapping is
+  saved): `hack down --recover`, which retires the run with its data kept
+  (running `runtime recover` first when the provider exited, and starting the
+  pool), then `hack up`, which starts it again. This holds with or without a
+  published port: a run with no port has no bridge routes, and the runtime
+  then proves its dead owner's relay by that relay's clean exit (HACK-2711).
+  That proof needs a settled relay startup: a run with no published port whose
+  host dependency services never released their startup is refused
+  (`relay_owner_refused`). The start asks the runtime once the VM is gone, and
+  for such a run it names no command and says to keep the native home for
+  inspection (HACK-2731); `hack down --recover` does not start the pool for it.
+- During its own stop (you pressed Ctrl-C and the VM was lost before the stop
+  was confirmed, with the receipt at `cleanup-intent`): `hack down --recover`,
+  then `hack up` (HACK-2746). The stop runs inside the owner's enrolled relay
+  cleanup, and the runtime finishes it across the boot with data kept, once the
+  down has started the pool. `graph foreground-owner` reports it as
+  `cross_boot_stop`; a `hack up` run first names the same down
+  (`graph_foreground_owner_exited`) and runs it for you as for a ready run.
+  Earlier versions named the down, which answered `runtime_not_running`, and
+  `hack up` refused the run. A stop the runtime cannot finish this way names no
+  command and says why: the relay cleanup marker names no ended boot of the
+  pool, the bridge selection the stop saved is missing or does not match, or
+  the runtime is too old to report it (HACK-2757). An owner that dies during
+  its stop while its VM keeps running (the provider still alive) is not this
+  case: that boot has not ended, and no command retires it yet (HACK-2763). A
+  provider killed with the VM counts as ended even before `runtime recover`.
+- Before any service was requested (while it resolved, reviewed, built or
+  pulled images, or selected the restore): for a run with a record (a resumed
+  stopped run, or a restart's old run), the same `hack down --recover`, then
+  `hack up`. A fresh `hack up` has no record yet, so the message names only
+  `hack up`.
+- After its services were requested and before it was ready and mapped: for a
+  run with a record, the same `hack down --recover`, then `hack up`
+  (HACK-2714). The start's owner leaves the run `failed-retained` when its own
+  unwind runs, or `preparing` or `restoring` when it dies without one (killed,
+  or taken down with the CLI), and the down starts the pool and retires that
+  start across the boot with its data kept. The runtime admits it only with a
+  settled relay and host dependency startup and no cleanup marker, and the down
+  starts the pool only then. The lost start asks the runtime for that once the VM
+  is gone, and names `hack down --recover` only when it holds; otherwise, as for
+  a restart in progress (`restarting`), which has no such retirement yet, it
+  names no command. A fresh `hack up` has no record yet for the down to
+  find, so the message names no command and says to keep the native home for
+  inspection. A plain `hack up` that returned at "Project started" is in this
+  stage until its services report ready: the runtime has not confirmed that
+  start yet. A `hack up` run against such a run names `hack down --recover`
+  too (`graph_foreground_owner_exited_unadmitted`).
+
+A `hack restart` lost while it checks and pulls the new images, before it
+stops anything, gets the ready-stage message: its old run is still the live
+run. The same sequence follows a lost `hack restart`: if its replacement was lost
+before the restart finished, its old run was already stopped, so `hack down
+--recover` also retires the pending restart (it says so in one line) and `hack
+up` resumes the retained data; a `hack restart` then would refuse, because
+nothing is running to restart. The replacement releases the restart's operation
+lock before it exits, so a later `hack restart` is never refused as "already
+owned". If that lock is still held when `hack down --recover` runs (by another
+restart, recovery or data removal), the down keeps the pending restart and names
+the lock in one line; if the pending restart cannot be read, the down still
+stops the run and says the restart was not retired. An `up.after` command still
+running when the VM is lost is not waited for: it can outlive the exit until it
+finishes.
+
+The start's own error often comes first: a runtime request, image preparation
+or the start's unwind fails within about a second of the provider's death
+(`process_identity_unavailable`). That error ends the start with the same
+message, chosen by how far the start got, not by which error fired, followed
+by the start's own error on one `(cause: …)` line. The pool record decides: a
+provider pid it names that is gone proves the loss in any phase, including a
+stop that died part way (`quiescing` or `stopping`); an error on a pool still
+recorded `running` with a live provider keeps its own message, even when it
+carries that code, because the runtime also reports it for failures on a
+healthy VM. A VM lost
+seconds after a `hack down` can also bring that down's removed containers back,
+stopped, on the next boot (the guest engine's removal had not reached its
+disk). A cleanup now flushes the guest disk before it records any removal, so
+a down made by this version does not leave that state behind (HACK-2719). For
+one an earlier version left, `hack down --recover` removes them again, says so
+in one line, and then confirms the run stopped with its data kept: the
+runtime removes exactly the recorded, stopped containers (and networks) by
+their recorded ids, under the retired foreground owner's lock, without the
+owner. It keeps the named volumes and the run's data; a container's anonymous
+volumes go with it, as in the original down. A plain `hack down` still refuses that state, and nothing is removed
+while any of them runs. If the runtime cannot prove the owner retired or a
+container's identity, `hack down --recover` says so, names no command, and
+leaves the data and the home as they are for inspection; `hack up` refuses that
+run until the containers are gone.
+
+The start exits within about a
+second once it is ready, or about 11 seconds later while it is still starting or
+stopping; earlier versions waited on the lost VM and never exited. Once the
+run's graph has stopped, the pool counts as idle and may stop under the start
+while it still runs `down.after` and its cleanup; that is not a lost VM, and the
+start finishes on its own. A lost-VM exit ends the process as a crash would: the
+run's receipt, finalization and recovery evidence stay for `hack down
+--recover`, and so does the advisory env fingerprint record (which `hack exec`
+uses to report stale env; the next `hack up` writes a new one).
+
 Each such recovery moves the run's earlier completed recovery record aside as history
 (`dead-owner-cleanup-retired-<digest>.json`; failed-start recoveries keep
 `interrupted-start-cleanup-retired-<selection>.json` the same way). A run keeps the
@@ -2768,8 +3295,11 @@ It refuses an active, changed
 or uncertain mapping rather than allocating a new data volume. When a Compose edit changes
 the graph's images, volumes or other resources, the retained data cannot be adopted and
 `up` says so. Either revert the edit, or discard the data explicitly with
-`hack down --remove-data` (Compose parity: `docker compose down --volumes`). It works only
-on a stopped project: run `hack down` first. It asks for confirmation (`--yes` skips the
+`hack down --remove-data` (Compose parity: `docker compose down --volumes`). Run
+`hack down` first on a running project. During a service append, confirmed
+`hack down --remove-data` can ask the appending owner to cancel the start and stop
+the run before attempting removal. The owner refuses this stop if the append
+has already completed. The command asks for confirmation (`--yes` skips the
 question; `--json` requires `--yes`), runs no lifecycle hooks, and asks the graph owner to
 delete only the volumes that this run created. Shared dependency caches are released, not
 deleted. The request uses `graph cleanup --remove-data --retained-only`: the runtime
@@ -3483,10 +4013,19 @@ A component acknowledgement is not application readiness, and this recovery does
 not diagnose or fix an upstream engine panic. Changed or incomplete evidence
 remains available for inspection; do not remove journals or ownership pins to retry.
 
-Native `hack exec` and `hack run` make this request once with a 180-second frontend
-budget before selecting their command or reading managed environment values.
-If refresh refuses, the frontend preserves only reviewed native error identifiers
-such as `provider_busy` or `graph_owner_recovery: graph_dependency_rebind_incomplete`.
+Native `hack exec` and `hack run` make this request once with a 220-second frontend
+budget before selecting their command or reading managed environment values. The
+request first waits up to 35 seconds for the provider lease, which a ready owner
+holds briefly and another project's `hack down` holds for its whole stop. The
+owner's answer waits up to 15 seconds, because it waits on the owner's only loop.
+If the request's own wait expires, it has sent nothing to the owner, so the command
+says that nothing ran, names the holder, and tells you to retry once that holder
+finishes (see [Normal native exec](#normal-native-exec)). The same applies when the
+owner's own 15-second wait expires before its rebind (another waiter took the
+lease first): the owner answers `graph_dependency_refresh_lease_busy`, and the
+command says that nothing ran, with the holder unavailable.
+If refresh refuses after that, the frontend preserves only reviewed native error
+identifiers such as `graph_owner_recovery: graph_dependency_rebind_incomplete`.
 Subprocess text and unknown codes remain omitted. These diagnostics do not confirm
 whether refresh effects occurred or authorize replay; the command is not dispatched.
 `ps` and `logs` remain observations and do not request refresh. Authenticated relay
@@ -4628,6 +5167,67 @@ alone never proves that services stopped.
 is still running, including when its frontend was lost. It does not treat a live
 owner as dead or bypass its cleanup checks.
 
+After a lost foreground `up`, the owner's own stop races the `down --recover`
+that follows (HACK-2097). When the authenticated stop finds the owner it selected
+as running already gone (`graph_owner_recovery`), `down --recover` (and plain
+`down`) selects the owner again. While the owner is still running or its
+publication reads `uncertain` (a retirement in progress), it waits up to 15 s,
+says so on one line, and selects again every 250 ms; it never treats such an
+owner as dead. Then it acts on what it finds. An owner that retired its
+publication after its own stop leaves a stopped receipt, which the command
+confirms (receipt `stopped-data-retained`, containers absent) without replaying
+cleanup or hooks. An owner that died before its stop is recovered with the
+same-boot `graph recover-live-owner` for the newly selected receipt, and one that
+died after its stop wrote the retained receipt is retired with
+`graph retire-unadmitted-owner`. In each case the lost frontend's shutdown is
+then recovered as below, so `hack up` starts the run again with its data. An
+owner still running or retiring when the wait ends is refused with the next
+step: wait for it to exit, then run the same command again. An owner that died
+during its own stop (receipt `cleanup-intent`) is refused by name: the same-boot
+recovery does not resume that stop, and the refusal points to the explicit
+`graph recover-cleanup` across a pool stop described below, whose `prepare`
+admits `cleanup-intent`. Refusals name the command that ran, `down` or
+`down --recover`. The sequence is checked as the TLA+ model
+`tests/models/tla/native-down-lost-frontend`.
+
+![down --recover after a lost foreground](../reference/native-down-lost-frontend.svg)
+
+A native authored project (`.hack/hack.project.json`) follows the same rule
+(HACK-2775). Its graph owner runs in its own process group, so a killed
+foreground `hack up` used to leave the owner running the project with no frontend
+to stop it, and plain `hack down` and `hack down --recover` both refused. The
+owner now watches its frontend once the run is Ready. When the frontend goes, it
+stops the run with data retained by itself, keeps its publication as evidence
+and exits. `hack down` (or `hack down --recover`) then runs the dead-owner
+recovery: if the owner is still stopping, it says so on one line and waits for
+it, at most 60 s, before taking any lock; then it selects the removed run and
+retires the lost frontend's records, so plain `hack up` starts again. An owner
+still running when that wait ends is refused with the next step: wait for it to
+exit, then run the same command again. Closing the terminal (SIGHUP to the
+foreground group) is not a lost frontend: like Compose `hack up`, the frontend
+asks for the same retaining stop as Ctrl-C, waits for it and exits 129, and the
+project is stopped, not left running detached. An owner started by an earlier
+release does not watch its frontend; after its frontend is lost it keeps
+running, and `hack down` reports it as still stopping until it exits. A project
+with lifecycle hooks or host processes is not covered yet: its frontend runs the
+down hooks and owns the host processes, so its owner keeps serving after a lost
+frontend as before. The
+sequence is checked as the TLA+ model
+`tests/models/tla/native-authored-lost-frontend`.
+
+![down after a lost authored foreground](../reference/native-authored-lost-frontend.svg)
+
+If the runtime still cannot prove a same-boot recovery
+(`graph_live_owner_recovery`), the refusal keeps data and evidence and names the
+next step: wait for an owner that is still running or stopping, then run
+`hack down --recover` again. If it still refuses after the owner exited, the run
+cannot be recovered in this boot. A start that failed or never finished
+(`failed-retained`, `preparing`) or an owner that died during its own stop
+(`cleanup-intent`) uses the explicit `graph recover-cleanup` across a pool stop
+described below. That cleanup refuses a restore or restart in progress
+(`restoring`, `restarting`): an owner that died there has no supported
+retirement, and the refusal says so instead of naming it.
+
 `hack up` and `hack restart` refuse a run whose foreground publication is still
 present and name the next step: a running owner must be stopped with Ctrl-C or
 `hack down`; an owner that exited while its services were running is stopped by
@@ -4976,10 +5576,68 @@ are allowed.
 With the same explicit native binary/home selection used for `up`, run
 `hack exec --path /absolute/project SERVICE -- /bin/echo hello`. The command targets
 the current owned project/branch mapping, preserves binary stdout/stderr and the
-command exit code, and never falls back to Compose. With piped input/output or
+command exit code, and never falls back to Compose. Output redirected to a file
+(`> out.txt`, `>> log`, `2>&1`) is written like any other command's output, and a
+stream with no output leaves its file untouched. With piped input/output or
 `HACK_NO_INTERACTIVE=1`, it uses finite exec with a 30-second observation budget;
 a timeout may leave the command running and is not
-retried. When fresh values are delivered through private stdin, output that is still arriving
+retried. A ready foreground owner holds the provider lease briefly and often, and
+another project's `hack down` holds it for its whole graph stop (about 31 seconds
+when a service has the 30-second stop grace limit). So exec, and the dependency
+refresh it sends first, wait up to 35 seconds each for another holder to release
+that lease. When nothing holds it, they take it at once and exec is as fast as
+before. When a wait lasts about 3 seconds, exec prints one line that names the
+holder, for example `Waiting for the native runtime lock, held by a project stop.
+This command continues once it is released (up to 35 s).` The line appears at most
+once per command. If the holder keeps the lease past 35 seconds during the
+refresh, exec refuses `provider_busy` before it sends anything:
+
+```text
+hack exec could not acquire the native runtime lock (provider_busy); nothing ran.
+Holder: project stop.
+Retry hack exec once that project stop finishes.
+```
+
+If the refresh completed and the exec's own wait expires, the first line ends with
+`the command did not run.` instead, because the refresh has already run. `hack run`
+says the same with `hack run` when its dependency refresh cannot take the lease. A
+refusal whose command never ran also releases a background command's admission
+slot. Fresh per-command values sent with exec have a 65-second delivery lifetime,
+which covers the whole 35-second wait. "Unconfirmed" is kept for outcomes where the command may have run: a
+refresh or exec that was sent and whose answer did not arrive or did not match.
+For compose-backed exec the 30-second budget starts after that wait.
+
+An authored project's (`hack.project.json`) finite exec, interactive exec and one-off
+`hack run` each send one request to the project's owner. Before it sends anything,
+the requesting command waits up to the same 35 seconds for the provider lease to be
+free, prints the same single progress line, and refuses the same way on expiry, with
+`nothing ran`. When nothing holds the lease this is one lock attempt, so the command
+is as fast as before. The finite exec and `hack run` requests have an 85-second
+frontend bound: that wait, 5 seconds to send and the owner's fixed 40-second answer.
+The owner then takes the lease on its only loop and waits at most 15 seconds, inside
+the authored 30-second budget, so a long wait never holds up that owner's own
+`hack down` or restart ticks. If another holder took the lease between the two waits
+and the owner's wait expires, the owner answers `graph_authored_exec_lease_busy` (or
+`graph_authored_run_lease_busy`) before it reads its journal or touches a container,
+and the command says `nothing ran` with `Holder: unavailable.` and `Retry hack exec
+once the holder finishes.` A pending Ctrl-C of the owner, its `hack down`, or a
+changed owner publication ends the owner's wait at once; the owner then answers
+`graph_authored_command_not_started`, and the command says it did not start, that
+nothing ran, and to check `hack ps` and retry once the project is up. The command says the same when the owner exits while the command is still waiting for the lock, for example during the project's own `hack down`: nothing has been sent at that point. The owner accepts each command with one byte before it does anything for it, and it drops a command it cannot accept. So the command also says nothing ran when the owner closed the connection without even that byte: for example, the request reached the owner's queue but the owner ended through that `hack down` without taking it, or the owner refused the request. Once the owner has accepted a command, every failure keeps "unconfirmed". A command's answer carries the first 1 MiB of each output stream; a one-off's output is read from the start of the container, not from its logs. A project started by an earlier prerelease keeps working after you upgrade: its owner does not advertise acceptance, so commands are sent to it as before, without this proof, and a failure after sending stays unconfirmed. Any other
+authored failure keeps its report, "completion is unconfirmed" included. An authored
+one-off runs in a fresh container without the service's mounts, so `hack run` of a
+service that mounts persistent storage, or in a project with a live source, is
+refused with `graph_authored_run_mounts_unsupported` before anything is created: the
+command says nothing ran and to use `hack exec <service> -- <command>` in the
+service's own container instead. In a project with persistent storage, an authored
+finite exec or one-off run proves the storage identity once before its command and
+again after it, before any output is released, rather than around each of its engine
+requests. An interactive exec proves it once before its session starts, because its
+output is streamed as it arrives. A
+compose project's one-off `run` is answered by its owner, which waits at most 15 seconds on
+its only loop, within one 15-second bound for its selection and admission before its
+job is reserved; a pending Ctrl-C or `hack down` ends that wait at once without
+starting the command. When fresh values are delivered through private stdin, output that is still arriving
 or already queued when that budget ends is read to the end, so a command that finished on a
 busy host returns its exit code (see below). `--env` and `--profile` changes are refused. A command name such as `bun`
 uses the selected container's PATH; no host PATH or implicit shell is used. For
@@ -5079,11 +5737,77 @@ On the built current-branch runtime and CLI, exercise authored and adopted servi
 Linux PTY and fake-Engine tests do not qualify these real Engine/VM effects.
 
 
-Managed HTTPS authority startup uses the same five-second provider-lock admission
-budget as ordinary pool startup. This lets a brief concurrent graph inspection
-finish before admission. Pool identity, socket ownership and certificate admission
-are checked only after the lock is acquired; expiry refuses with `provider_busy`
-and no authority is published. Serving and cleanup are never replayed.
+Managed HTTPS authority startup waits up to 30 seconds for the provider lock, as
+owned cleanup does. A routed run started with `hack up -d` takes its shared HTTPS
+lease at the owner's ready line, which is exactly when that run's first `hack exec`
+or `hack run` and a `hack down` arrive; a `hack down` holds the lock for its whole
+graph stop. The wait ends early once the authority's owner is gone: before every
+attempt it reads its stdin FIFO without blocking and stops at end of file, on macOS
+as on Linux. Pool identity,
+socket ownership and certificate admission are checked only after the lock is
+acquired; expiry refuses with `provider_busy` and no authority is published.
+Serving and cleanup are never replayed.
+
+The shared owner's graph reads for a lease acquire or release, and its idle check
+before retiring, read under the provider lock too. Each waits out a holder for up
+to 15 seconds (one deadline per verification) instead of refusing at once, so a
+command or a stop during route warm-up no longer makes the acquire refuse (which
+stopped the whole run) or the release unconfirmed. Only `provider_busy` is
+retried; a holder that outlasts the wait is still refused. Every frontend that
+connects to a starting shared owner waits for its whole startup (about 55
+seconds; a recorded startup failure ends the wait at once), including a second
+project that found the owner already starting. A frontend's cleanup waits for an
+acquisition still in flight before it releases or recovers the lease, so a
+`hack down` during warm-up stops the run with confirmed cleanup.
+
+A graph stop can hold the provider lock longer than the authority's 30 seconds,
+for example for a service with a long `stop_grace_period`. The shared owner's
+startup then fails with `authority-ready: provider_busy`, having admitted no
+lease. When that run's lease is recovered (by its frontend after the graph
+stopped, or by `hack down`), the failed owner generation is retired: its
+owner directory, diagnostic included, moves beside a retired-owner record
+(`native-https/released-leases/<generation>/failed-owner`), the release is still verified
+against the stopped graph, and the next `up` starts a new shared owner. `down`
+does not fail and the next `up` needs no recovery because of it.
+
+A serving hostname authority also notices when its owner is gone. It reads its
+stdin FIFO without blocking after every wake-up and waits at most a second, also
+with no clients, so after the shared owner is killed (for example `kill -9`) the
+authority stops serving within about 2 seconds, on macOS as on Linux. Whenever it
+stops serving it asks its Caddy to stop through Caddy's own admin socket (a
+graceful stop with a 1 second grace period, never a signal), then removes its
+socket and receipt as a cooperative stop does. When its owner is gone it keeps
+trying for up to 2 seconds while Caddy's session directory exists, so a Caddy
+that was still starting when its owner was killed is stopped too. When the run's lease is then
+recovered (by its frontend or by `hack down`), the exited owner generation is
+retired: recovery proves, under the owner admission lock, that the owner had
+published its endpoint, that its control socket refuses connections, that no
+process runs its exact owner invocation, and that the pool still runs the
+owner's boot. It waits up to 5 seconds for the authority and Caddy to exit. An
+authority still serving after that (an older runtime, or a recovery faster than
+its check) is stopped only through the runtime's cooperative stop, and only when
+the dead owner's receipt names its exact socket, receipt hash and process;
+anything else, or an HTTPS port that stays in use, is refused with a next step
+(run `hack down` again shortly, or stop that process yourself) and every record
+is kept; the message says whether the authority was already stopped. Records
+that do not match (a malformed receipt, a non-empty owner lock) are refused
+the same way and kept as evidence. The owner process is checked once more
+before anything is removed. Retirement holds the owner admission lock, so
+another command that waits for it may be told to retry in a few seconds.
+The run's frontend does this itself once its owner connection has closed,
+instead of sending its release to the closed connection (which waited out a
+120 second timer while `hack down` waited for it, printing nothing). The
+retirement is bounded: up to 5 seconds for the admission lock, then at most
+about 30 seconds of process, pool and child checks; it usually takes a second
+or two. The release is then verified against the stopped graph, which waits up
+to 15 seconds for a busy provider lock. A release whose connection closes
+before the owner replies tries this recovery once too. A `hack down` still waiting for its run's frontend after 5 seconds
+says so in one line. Otherwise the receipt, the dead challenge socket and the empty owner
+lock are removed, the owner directory moves beside a retired-owner record
+(`native-https/released-leases/<generation>/exited-owner`), the release is still
+verified against the stopped graph, `hack down` exits 0 and the next `up -d`
+starts a new shared owner. The owner's temporary session directory is left for
+the system to clear.
 
 An authority child that exits before readiness can supply a bounded structured
 native error code without exposing its stderr. Malformed, oversized or missing
@@ -5098,7 +5822,9 @@ reviewed startup stage and an allowlisted native error code; child output, paths
 and application values are omitted. If lease cleanup also fails, the original
 acquisition diagnostic remains visible alongside the unconfirmed cleanup status.
 This record is diagnostic evidence only: it does not acknowledge retirement or
-permit a replacement owner. A missing record (including a helper crash before
+permit a replacement owner. The one exception is the expired authority lease wait
+described above (`authority-ready: provider_busy` with child cleanup confirmed and
+no endpoint published), which a lease recovery retires. A missing record (including a helper crash before
 publication) leaves the cause unknown. Preserve the retained owner and finalization
 records for inspection; do not delete them to force another startup.
 

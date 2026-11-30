@@ -1,5 +1,6 @@
 use super::transport::{Pin, Publication};
 use super::*;
+mod extend_commit;
 use crate::owned_tmp_root::OwnedTmpRoot;
 use std::{
     fs,
@@ -128,6 +129,51 @@ fn missing_owner_requires_explicit_recovery_without_creating_state() {
         "graph_owner_recovery"
     );
     assert!(!path.exists());
+}
+
+#[test]
+fn append_only_stop_is_held_during_append_and_refused_during_cold_start() {
+    for appending in [false, true] {
+        let (_fixture, candidate, run) = fixture();
+        let _publisher_root = owned_root(&candidate, &run);
+        let mut publication = Publication::bind(&candidate, &run).unwrap();
+        let (_append_client, append_server) = UnixStream::pair().unwrap();
+        let stop = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let mut server = StartupServer {
+            listener: publication.startup_listener().unwrap(),
+            root: super::super::directory(&candidate, &run).unwrap(),
+            run: run.clone(),
+            owner: "a".repeat(32),
+            stop: std::rc::Rc::clone(&stop),
+            client: appending.then(|| transport::AppendClientWatch::new(&append_server).unwrap()),
+            ports: Vec::new(),
+        };
+        let budget = Duration::from_secs(1);
+        let mut client = Pin::load(&candidate, &run).unwrap().connect().unwrap();
+        transport::write(
+            &mut client,
+            &json!({"version":1,"run":run,"remove_data":false,"cancel_append":true}),
+            budget,
+        )
+        .unwrap();
+        assert_eq!(startup::StartupRequests::serve(&mut server), appending);
+        if appending {
+            let held = stop.borrow_mut().take().expect("append cleanup request");
+            reply_stop(Some(held), Err("test_cleanup"), &run);
+        } else {
+            assert!(stop.borrow().is_none());
+        }
+        let reply: Value = transport::read(&mut client, budget, 1024).unwrap();
+        assert_eq!(
+            reply["code"],
+            if appending {
+                "test_cleanup"
+            } else {
+                "graph_starting"
+            }
+        );
+        publication.finish().unwrap();
+    }
 }
 #[test]
 fn owner_cleanup_refusal_exposes_only_bounded_code() {
@@ -303,7 +349,9 @@ fn cross_process_status_waits_for_request_after_accept() {
         transport::write(
             &mut stream,
             &transport::WireRequest {
+                cancel_append: false,
                 version: 1,
+                extend: None,
                 refresh_dependencies: None,
                 run: run.clone(),
                 remove_data: None,
@@ -606,4 +654,69 @@ fn inspect_names_only_an_absent_unpublished_attempt_as_unreserved() {
         fs::remove_dir(&path).unwrap();
     }
     assert_eq!(code(&candidate), "graph_unreserved");
+}
+
+/// The start loop's transport: status answered from the on-disk receipt, other
+/// requests refused as `graph_starting`, a data-retaining stop held until cleanup
+/// answers it.
+#[test]
+fn the_start_loop_answers_status_and_holds_a_stop() {
+    use startup::StartupRequests as _;
+    let (_fixture, candidate, run) = fixture();
+    let _root = owned_root(&candidate, &run);
+    let mut published = Publication::bind(&candidate, &run).unwrap();
+    let pin = Pin::load(&candidate, &run).unwrap();
+    let receipts = super::super::tests::Fixture::new();
+    let owner = "b".repeat(32);
+    // A receipt the start loop could have written: `load_at` refuses one with no
+    // resources (`graph_receipt`), and a real start always records its resources
+    // before the owner serves requests.
+    let receipt: Receipt = serde_json::from_value(json!({"version":1,"run":run,"owner":owner,
+        "namespace":"c".repeat(64),"plan_id":"d".repeat(64),"phase":"preparing",
+        "readiness":{"web":"started"},
+        "resources":{"container:web":{"key":"web","kind":"container",
+            "name":format!("hkg-{run}-container-0"),"id":"e".repeat(64),"phase":"started",
+            "image":format!("sha256:{}", "f".repeat(64))}}}))
+    .unwrap();
+    super::super::state::write(&receipts.0.join("state.json"), &receipt).unwrap();
+    let stop = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let mut server = StartupServer {
+        listener: published.startup_listener().unwrap(),
+        root: receipts.0.clone(),
+        run: run.clone(),
+        owner,
+        stop: std::rc::Rc::clone(&stop),
+        client: None,
+        ports: Vec::new(),
+    };
+    let request = |remove_data: Value| {
+        let mut stream = pin.connect().unwrap();
+        let value = json!({"version":1,"run":run,"remove_data":remove_data});
+        transport::write(&mut stream, &value, Duration::from_secs(1)).unwrap();
+        stream
+    };
+    let read = |stream: &mut UnixStream| -> Value {
+        transport::read(stream, Duration::from_secs(2), 64 * 1024).unwrap()
+    };
+    // Nothing pending: the check returns at once without a stop.
+    assert!(!server.serve());
+    let mut status = request(Value::Null);
+    assert!(!server.serve());
+    let status = read(&mut status);
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["phase"], "preparing");
+    assert_eq!(status["runtime_verified"], false);
+    assert_eq!(status["runtime_error"], "graph_starting");
+    let mut removal = request(json!(true));
+    assert!(!server.serve());
+    assert_eq!(read(&mut removal)["code"], "graph_starting");
+    let mut down = request(json!(false));
+    assert!(server.serve());
+    // Later checks keep reporting the held stop.
+    assert!(server.serve());
+    reply_stop(stop.borrow_mut().take(), Ok(&receipt), &run);
+    let reply = read(&mut down);
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["phase"], "preparing");
+    published.finish().unwrap();
 }

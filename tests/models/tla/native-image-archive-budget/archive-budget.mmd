@@ -1,0 +1,18 @@
+---
+title: ArchiveBudget · admission
+---
+stateDiagram-v2
+    direction TB
+    [*] --> Verified
+    Verified --> Admitting : Plan [can fit]
+    Verified --> Refused : Plan [protected]
+    Admitting --> Published : Publish [fits]
+    Admitting --> Retired : Retire [oldest eligible]
+    Retired --> Unlinked : Unlink
+    Unlinked --> Admitting : Clear
+    Unlinked --> Recovering : Crash
+    Recovering --> Verified : Recover
+    classDef live stroke-width:1.6px
+    class Admitting live
+    class Refused fail
+    class Published ok

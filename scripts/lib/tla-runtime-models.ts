@@ -4727,6 +4727,13 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-image-archive-budget",
+    module: "ArchiveBudget",
+    states: 168,
+    invariant: "Safe",
+    fields: ['phase = "Retired"', "retired = 1", "reading = TRUE"],
+  },
+  {
     name: "native-image-batch",
     module: "ImageBatch",
     states: 3233,

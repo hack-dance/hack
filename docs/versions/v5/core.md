@@ -57,11 +57,11 @@ guessing a port or hostname.
 
 ## Backends
 
-A **backend** runs the containers. Stable `hack` uses the Compose backend with
-shared local routing. The general project examples here also use Compose.
+A **backend** runs the containers. Stable v5 uses the Compose backend by
+default. The examples on this page use Compose with shared local routing.
 
-Native is the planned default for stable v5. The current `hack-next` prerelease
-defaults to native on Apple Silicon macOS and uses Compose on supported Linux.
+To try native on Apple Silicon macOS, opt into `hack-next`. On supported Linux,
+that launcher uses Compose.
 On macOS, set `HACK_RUNTIME_BACKEND=compose` for the Compose examples. Set
 `HACK_RUNTIME_BACKEND=native` to select the native backend explicitly on Apple
 Silicon. The beta runs prepared projects without Docker Desktop or OrbStack.

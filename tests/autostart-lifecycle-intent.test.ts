@@ -36,7 +36,9 @@ import {
   writeOwnedFixture,
 } from "./helpers/owned-fixture.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
+const transpilerCache = sourceCliTranspilerCache();
 let root = "";
 const cli = resolve("index.ts");
 // Fixture Docker selection inputs: the host's socket, plugins and ACLs never decide.
@@ -117,6 +119,7 @@ async function run(
         root,
         home: join(root, "home"),
         env: {
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
           PATH: join(root, "bin"),
           HACK_AUTOSTART_LOGIN: login ? "1" : "0",
           HACK_AUTOSTART_PROJECT_ID: login ? "sample" : undefined,

@@ -9,8 +9,8 @@
 > arrived in next.21; an installed next.20 or earlier does not have them.
 
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
-values, branch instances and lifecycle processes carry over. Stable v4 uses
-Compose. Native is the planned default for stable v5.
+values, branch instances and lifecycle processes carry over. Compose is the
+default for stable v5. Native is opt-in through `hack-next` on Apple Silicon macOS.
 
 In short:
 

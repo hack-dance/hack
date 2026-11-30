@@ -81,8 +81,11 @@ import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
-import { previousNativeOwnerStderr } from "./native-detached-stderr.ts";
-import { nativeDetachedUpReady } from "./native-detached-up.ts";
+import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
+import {
+  isNativeDetachedOwnerProcess,
+  nativeDetachedUpReady,
+} from "./native-detached-up.ts";
 import {
   createNativeEnvFingerprintEntry,
   createNativeEnvFingerprintSession,
@@ -1166,23 +1169,16 @@ async function runAuthoredLifecycle(
       nativeHome: input.runtime.home,
       branch: input.options.instance ?? null,
     };
-    const retire =
-      mode === "stop" || mode === "recovery"
-        ? await previousNativeOwnerStderr({ ...scope, authored: true }).catch(
-            () => undefined
-          )
-        : undefined;
-    const code = await action({
+    if (mode !== "status" && !isNativeDetachedOwnerProcess()) {
+      await retireNativeOwnerStderr({ ...scope, authored: true });
+    }
+    return await action({
       ...input,
       scope,
       startupTimeoutMs,
       signal: controller.signal,
       forceSignal: forceController.signal,
     });
-    if (code === 0) {
-      await retire?.().catch(() => undefined);
-    }
-    return code;
   } catch (error: unknown) {
     return commandFailure({ error, mode, signal: controller.signal });
   } finally {

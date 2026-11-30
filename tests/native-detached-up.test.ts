@@ -1,19 +1,26 @@
 import { afterAll, expect, test } from "bun:test";
 import {
+  mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { prepareNativeAuthoredProjectRunStorage } from "../src/backends/native-authored-project-run.ts";
 import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-notice.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
   NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
 } from "../src/backends/native-runtime-client.ts";
+import {
+  retireNativeOwnerStderr,
+  saveNativeOwnerStderr,
+} from "../src/lib/native-detached-stderr.ts";
 import {
   NATIVE_HOOK_OUTPUT_TERMINAL_ONLY,
   nativeDetachedOwnerArgs,
@@ -807,6 +814,58 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
     }
   }
 }, 30_000);
+
+test("overlapping failures keep the latest three run directories across the project", async () => {
+  const root = await fixtureRoot("native-stderr-cap-");
+  try {
+    const projectDir = join(root, ".hack");
+    await mkdir(projectDir, { mode: 0o700 });
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      nativeHome: root,
+      branch: null,
+    };
+    await prepareNativeAuthoredProjectRunStorage(scope);
+    const paths = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        saveNativeOwnerStderr(
+          { ...scope, branch: `branch-${i}`, authored: i % 2 === 0 },
+          Buffer.from(`attempt-${i}`)
+        )
+      )
+    );
+    const attempts = paths
+      .map((path, i) => {
+        if (!path) {
+          throw new Error("missing attempt path");
+        }
+        return { path, i, name: basename(dirname(path)) };
+      })
+      .sort((a, b) => b.name.localeCompare(a.name));
+    for (const [index, attempt] of attempts.entries()) {
+      if (index < 3) {
+        expect(await Bun.file(attempt.path).text()).toBe(
+          `attempt-${attempt.i}`
+        );
+      } else {
+        expect(await stat(dirname(attempt.path)).catch(() => null)).toBeNull();
+      }
+    }
+
+    const internal = join(projectDir, ".internal");
+    const legacy = `${"0".repeat(64)}.json.${"1".repeat(64)}.${crypto.randomUUID()}.owner-stderr`;
+    await writeFile(join(internal, "native-authored-runs", legacy), "old", {
+      mode: 0o600,
+    });
+    await retireNativeOwnerStderr(scope);
+    for (const store of ["native-runs", "native-authored-runs"]) {
+      expect(await readdir(join(internal, store))).toEqual([".gitignore"]);
+    }
+  } finally {
+    await removeFixture(root);
+  }
+});
 
 for (const json of [false, true]) {
   test(`first start, failed build and warm retry produce the detached output contract (json=${json})`, async () => {

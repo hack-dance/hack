@@ -42,7 +42,8 @@ build cancelled after the failure is excluded. For example:
 ```
 
 The failure message includes the private owner stderr file’s path when Hack
-can save it. Only the path appears in the envelope. Pool, build, image and
+can save it. Only the path appears in the envelope. The next native `up` or
+`down` for the project removes the diagnostic directory. Pool, build, image and
 service progress goes to stderr.
 
 Unknown/offline state in an observation is still a successful observation;

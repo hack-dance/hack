@@ -1,5 +1,13 @@
 import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeBetaNotice } from "../src/backends/native-beta.ts";
@@ -37,7 +45,7 @@ async function fixture() {
     await mkdtemp(join(tmpdir(), "native-authored-dispatch-"))
   );
   roots.push(root);
-  await mkdir(join(root, ".hack"));
+  await mkdir(join(root, ".hack"), { mode: 0o700 });
   await mkdir(join(root, "candidate"), { mode: 0o700 });
   await Bun.write(
     join(root, ".hack/hack.project.json"),
@@ -344,8 +352,28 @@ test.each([
     const internal = join(selected.root, ".hack/.internal");
     expect(await readdir(internal)).toEqual(["native-authored-runs"]);
     const store = join(internal, "native-authored-runs");
-    expect(await readdir(store)).toEqual([".gitignore"]);
+    const entries = (await readdir(store)).sort();
+    expect(entries).toEqual([
+      ".gitignore",
+      expect.stringMatching(/^failed-start-[a-f0-9-]{36}$/),
+    ]);
     expect(await Bun.file(join(store, ".gitignore")).text()).toBe("*\n");
+    const failedRun = join(store, entries[1]);
+    expect(await readdir(failedRun)).toEqual(["owner.stderr"]);
+    const diagnostic = join(failedRun, "owner.stderr");
+    const info = await lstat(diagnostic);
+    expect(info.isFile()).toBe(true);
+    expect(info.mode & 0o777).toBe(0o600);
+    expect(info.size).toBeLessThanOrEqual(64 * 1024);
+    const message = flags.includes("--json")
+      ? JSON.parse(value.stdout).error.message
+      : value.stdout + value.stderr;
+    expect(message).toContain(`Owner stderr: ${diagnostic}`);
+
+    // No live owner or published run remains. Down retires the failed attempt.
+    const down = await invoke({ selected, args: ["down"], backend: "native" });
+    expect(down.code).toBe(0);
+    expect(await readdir(store)).toEqual([".gitignore"]);
   }
 });
 

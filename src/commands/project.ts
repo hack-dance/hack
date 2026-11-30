@@ -492,7 +492,7 @@ import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
 import {
   type NativeOwnerDiagnosticScope,
-  previousNativeOwnerStderr,
+  retireNativeOwnerStderr,
 } from "../lib/native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
@@ -7421,6 +7421,14 @@ async function handleNativeUp({
     projectOpt: args.options.project,
     touchRegistration: false,
   });
+  if (!isNativeDetachedOwnerProcess()) {
+    await retireNativeOwnerStderr({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      nativeHome: native.home,
+      branch: null,
+    });
+  }
   if (targets) {
     const available = await readComposeServiceNames(project.composeFile);
     const unknown = targets.find((target) => !available.includes(target));
@@ -8544,6 +8552,10 @@ async function handleUpUnlocked({
       },
     });
     if (alreadyRunning !== null) {
+      const scope = authoredScope ?? launchScope;
+      if (scope) {
+        await retireNativeOwnerStderr(scope);
+      }
       return alreadyRunning;
     }
     const ownerTiming = beginUpTiming("cli.owner.prepare");
@@ -11573,21 +11585,15 @@ async function handleDownUnlocked({
       nativeHome: native.home,
       branch,
     };
-    const retireDiagnostics = await previousNativeOwnerStderr(scope).catch(
-      () => undefined
-    );
+    await retireNativeOwnerStderr(scope);
     if (args.options.removeData) {
       // Removal never stops compute or runs hooks; a running project refuses.
-      const code = await runNativeDownRemoveData({
+      return await runNativeDownRemoveData({
         runtime: native,
         scope,
         yes: args.options.yes === true,
         json: args.options.json === true,
       });
-      if (code === 0) {
-        await retireDiagnostics?.().catch(() => undefined);
-      }
-      return code;
     }
     const result = await nativeProjectDown({
       ...(await nativeDownRequest({
@@ -11601,7 +11607,6 @@ async function handleDownUnlocked({
       deferFinalization,
       invoke,
     });
-    await retireDiagnostics?.().catch(() => undefined);
     if (args.options.json) {
       process.stdout.write(`${JSON.stringify(result)}\n`);
     } else {

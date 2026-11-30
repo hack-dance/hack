@@ -77,7 +77,7 @@ import {
   discardNativeOwnerStderr,
   type NativeOwnerDiagnosticScope,
   OWNER_STDERR_ARGUMENT,
-  previousNativeOwnerStderr,
+  retireNativeOwnerStderr,
   saveNativeOwnerStderr,
 } from "./native-detached-stderr.ts";
 import { NATIVE_ROOT_DOTENV_IGNORED_NOTICE } from "./native-environment-notices.ts";
@@ -1470,9 +1470,9 @@ export async function startNativeDetachedUp(opts: {
     ...opts.args,
   ];
   const scope = opts.diagnosticScope;
-  const retirePrevious = scope
-    ? await previousNativeOwnerStderr(scope).catch(() => undefined)
-    : undefined;
+  if (scope) {
+    await retireNativeOwnerStderr(scope);
+  }
   const stderr = scope ? captureNativeOwnerStderr() : undefined;
   let child: ReturnType<typeof spawn>;
   try {
@@ -1745,7 +1745,6 @@ export async function startNativeDetachedUp(opts: {
           : "Project restarted and is ready. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
       );
     }
-    await retirePrevious?.().catch(() => undefined);
     return 0;
   } catch (error) {
     if (cancellationCode === undefined || !(error instanceof HackCliError)) {
@@ -1824,7 +1823,6 @@ export async function startNativeDetachedUp(opts: {
       );
       if (path) {
         failure.message += `\nOwner stderr: ${path}`;
-        await retirePrevious?.().catch(() => undefined);
       }
     }
     await stderr?.close();

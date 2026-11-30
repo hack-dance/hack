@@ -5,12 +5,21 @@ import {
   resolveProjectEnvConfig,
   selectProjectEnvValuesForExecutionTarget,
 } from "../lib/project-env-config.ts";
+import {
+  NATIVE_RECOVERABLE_LIVE_PHASES,
+  type NativeForegroundOwnerSelection,
+  nativeCrossBootRecoverable,
+  parseNativeForegroundOwner,
+} from "./native-cross-boot-recovery.ts";
 import { awaitNativeEndedBootOwner } from "./native-ended-boot-owner.ts";
 import {
   nativeFrontendGone,
   nativeFrontendGoneSettled,
 } from "./native-frontend-identity.ts";
-import { openNativeDownHookSession } from "./native-project-down-hooks.ts";
+import {
+  type NativeDownHookSession,
+  openNativeDownHookSession,
+} from "./native-project-down-hooks.ts";
 import {
   captureNativeProjectFinalization,
   inspectNativeProjectFinalizationLifetime,
@@ -21,6 +30,7 @@ import {
   waitNativeProjectFinalization,
 } from "./native-project-finalization.ts";
 import {
+  INSPECT_BUSY_WAIT_MS,
   inspectNativeProjectGraph,
   isNativeProviderBusy,
   observeStartingNativeProjectGraph,
@@ -31,20 +41,28 @@ import {
   verifyNativeFrontendRecovery,
 } from "./native-project-recovery.ts";
 import {
+  NATIVE_DEAD_OWNER_CLEANUP_GUIDANCE,
   nativeRecoveryGuidance,
   withNativeRecoveryGuidance,
 } from "./native-project-recovery-guidance.ts";
 import { withNativeRemovalLock } from "./native-project-removal-lock.ts";
-import { confirmedNativeRetainedGraph } from "./native-project-retained.ts";
 import {
+  confirmedNativeRetainedGraph,
+  lostContainerRemovals,
+  lostRemovalPending,
+} from "./native-project-retained.ts";
+import {
+  clearNativeLostRemoval,
   describeNativeRunEnvironmentChange,
   loadNativeProjectRun,
   loadNativeRestartIntent,
   type NativeProjectRun,
   type NativeProjectRunScope,
+  nativeLostRemovalRecorded,
   nativeProjectStartupPending,
   nativeRunEnvironmentChange,
   removeNativeProjectRun,
+  retireCleanedNativeRestart,
 } from "./native-project-run.ts";
 import { nativeProjectRuntimeUpArgs } from "./native-project-runtime-up.ts";
 import {
@@ -75,12 +93,26 @@ async function captureFinalization(opts: {
     throw finalizationRefused();
   }
 }
-function verify(value: unknown, run: NativeProjectRun, stopped: boolean): void {
+function verify(
+  value: unknown,
+  run: NativeProjectRun,
+  stopped: boolean,
+  recovering = false
+): void {
   if (
-    !isRecord(value) ||
-    value.journal_incomplete !== false ||
-    !isRecord(value.receipt) ||
-    !isRecord(value.observations)
+    !(
+      isRecord(value) &&
+      isRecord(value.receipt) &&
+      isRecord(value.observations)
+    ) ||
+    (value.journal_incomplete !== false &&
+      !(
+        recovering &&
+        !stopped &&
+        value.journal_incomplete === true &&
+        (value.receipt.phase === "ready-observed" ||
+          value.receipt.phase === "reconciled-cleanup-only")
+      ))
   ) {
     throw refused();
   }
@@ -112,39 +144,57 @@ function verify(value: unknown, run: NativeProjectRun, stopped: boolean): void {
     }
   }
 }
-const RECEIPT_SHA = /^[a-f0-9]{64}$/;
-const RECOVERY_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+type ForegroundOwnerSelection = NativeForegroundOwnerSelection;
 
-const FOREGROUND_STATES = new Set(["absent", "running", "exited", "uncertain"]);
 /**
- * Graph phases in which an exited foreground owner is recovered: ready, or every
- * service started with some goal still unmet (`started-observed`, written only
- * under `--report-started`). Only a run with a saved mapping gets here. A fresh
- * start saves its mapping only at ready today, so in the started phase this is a
- * restored run; PR B saves the mapping at started.
+ * The command a refusal names. Plain `hack down` reaches the same owner paths
+ * after a lost frontend or an owner that did not answer its stop (HACK-2097).
  */
-const RECOVERABLE_LIVE_PHASES: ReadonlySet<string> = new Set([
-  "ready-observed",
-  "started-observed",
-]);
+type DownVerb = "down" | "down --recover";
 
-/** What `graph foreground-owner` selected; it grants no recovery authority. */
-type ForegroundOwnerSelection = {
-  readonly phase: string;
-  readonly receiptSha256: string;
-  readonly foreground: "absent" | "running" | "exited" | "uncertain";
-  /** Original receipt digest of an interrupted same-boot dead-owner recovery. */
-  readonly liveOwnerRecovery: string | null;
-  readonly deadOwnerRecovery: string | null;
-  /** Guest completion commit. Retirement still finishes and verifies reservation release. */
-  readonly deadOwnerRecoveryComplete: boolean;
-  readonly deadOwnerRecoveryError: string | null;
-  readonly failedStartRecoverable: boolean;
-};
+function downVerb(recover: boolean | undefined): DownVerb {
+  return recover ? "down --recover" : "down";
+}
 
-function ownerRecoveryRefused(): Error {
+function ownerRecoveryRefused(verb: DownVerb = "down --recover"): Error {
   return new ClosedCliError(
-    "Native down --recover cannot confirm this run's foreground owner state; retained data was not changed. Run hack ps --json to inspect this run's retained state."
+    `Native ${verb} cannot confirm this run's foreground owner state; retained data was not changed. Run hack ps --json to inspect this run's retained state.`
+  );
+}
+
+/**
+ * An owner that left its stop unanswered and was still running, or retiring its
+ * publication, when the bounded wait ended (HACK-2097). Nothing was replayed;
+ * once it exits the same command selects it again.
+ */
+function ownerStillExiting(verb: DownVerb): Error {
+  return new ClosedCliError(
+    `Native ${verb} found this run's foreground owner still running or retiring its publication after it stopped answering; retained data was not changed and nothing was replayed. Run hack ps --json, wait for the owner to exit, then run hack ${verb} again.`
+  );
+}
+
+/**
+ * An exited owner whose receipt phase no same-boot recovery admits. The phase
+ * names what the owner was doing when it died, so the refusal names a remedy
+ * that fits it instead of calling every such run an unconfirmed start.
+ */
+function exitedOwnerRefused(phase: string, verb: DownVerb): Error {
+  if (phase === "cleanup-intent") {
+    // The owner's retaining cleanup writes `cleanup-intent` before it stops
+    // anything, so its start had settled. `recover-live-owner` does not resume
+    // that stop; the explicit cleanup's `prepare` admits it.
+    return new ClosedCliError(
+      `Native ${verb} found that this run's foreground owner exited during its own stop (receipt cleanup-intent); retained data and evidence were kept and nothing was replayed. The same-boot recovery does not resume an owner's stop. ${NATIVE_DEAD_OWNER_CLEANUP_GUIDANCE}`
+    );
+  }
+  if (phase === "restoring" || phase === "restarting") {
+    // The explicit cleanup's `prepare` refuses a restore or restart in progress.
+    return new ClosedCliError(
+      `Native ${verb} found that this run's foreground owner exited while restoring or restarting its retained run (receipt ${phase}); retained data and evidence were kept. An owner that died after its restore was admitted has no supported retirement. Run hack ps --json and keep this native home and its receipts.`
+    );
+  }
+  return new ClosedCliError(
+    `Native ${verb} found a foreground owner that exited before its start was confirmed. The runtime could not prove which resources to retire. ${nativeRecoveryGuidance("graph_live_owner_recovery")}`
   );
 }
 
@@ -153,6 +203,7 @@ async function selectForegroundOwner(opts: {
   readonly projectRoot: string;
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
+  readonly verb?: DownVerb;
 }): Promise<ForegroundOwnerSelection> {
   const value = await opts.invoke({
     runtime: opts.runtime,
@@ -160,73 +211,11 @@ async function selectForegroundOwner(opts: {
     args: ["graph", "foreground-owner", "--run-id", opts.run.run, "--json"],
     timeoutMs: 15_000,
   });
-  if (
-    !isRecord(value) ||
-    value.version !== 1 ||
-    !optionalBoolean(value.failed_start_recoverable) ||
-    value.run !== opts.run.run ||
-    value.owner !== opts.run.owner ||
-    typeof value.phase !== "string" ||
-    typeof value.receipt_sha256 !== "string" ||
-    !RECEIPT_SHA.test(value.receipt_sha256) ||
-    typeof value.foreground !== "string" ||
-    !FOREGROUND_STATES.has(value.foreground) ||
-    (value.foreground !== "running" &&
-      !(
-        value.live_owner_recovery === null ||
-        (typeof value.live_owner_recovery === "string" &&
-          RECEIPT_SHA.test(value.live_owner_recovery))
-      )) ||
-    (value.foreground !== "running" &&
-      !(
-        value.dead_owner_recovery === undefined ||
-        value.dead_owner_recovery === null ||
-        (typeof value.dead_owner_recovery === "string" &&
-          RECEIPT_SHA.test(value.dead_owner_recovery))
-      )) ||
-    (value.foreground !== "running" &&
-      !(
-        value.dead_owner_recovery_complete === undefined ||
-        typeof value.dead_owner_recovery_complete === "boolean"
-      )) ||
-    (value.foreground !== "running" &&
-      !(
-        value.dead_owner_recovery_error === undefined ||
-        value.dead_owner_recovery_error === null ||
-        (typeof value.dead_owner_recovery_error === "string" &&
-          RECOVERY_CODE.test(value.dead_owner_recovery_error))
-      ))
-  ) {
-    throw ownerRecoveryRefused();
+  const selection = parseNativeForegroundOwner(value, opts.run);
+  if (selection === undefined) {
+    throw ownerRecoveryRefused(opts.verb);
   }
-  return {
-    phase: value.phase,
-    failedStartRecoverable: value.failed_start_recoverable === true,
-    receiptSha256: value.receipt_sha256,
-    foreground: value.foreground as ForegroundOwnerSelection["foreground"],
-    liveOwnerRecovery:
-      value.foreground !== "running" &&
-      typeof value.live_owner_recovery === "string"
-        ? value.live_owner_recovery
-        : null,
-    deadOwnerRecovery:
-      value.foreground !== "running" &&
-      typeof value.dead_owner_recovery === "string"
-        ? value.dead_owner_recovery
-        : null,
-    deadOwnerRecoveryComplete:
-      value.foreground !== "running" &&
-      value.dead_owner_recovery_complete === true,
-    deadOwnerRecoveryError:
-      value.foreground !== "running" &&
-      typeof value.dead_owner_recovery_error === "string"
-        ? value.dead_owner_recovery_error
-        : null,
-  };
-}
-
-function optionalBoolean(value: unknown): boolean {
-  return value === undefined || typeof value === "boolean";
+  return selection;
 }
 
 /**
@@ -242,6 +231,9 @@ async function requestOwnedStop(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly selection: ForegroundOwnerSelection | undefined;
+  readonly verb: DownVerb;
+  readonly ownerExitWaitMs?: number;
+  readonly notice?: (line: string) => void;
 }): Promise<void> {
   const selection = opts.selection;
   if (
@@ -258,22 +250,16 @@ async function requestOwnedStop(opts: {
       });
     } catch (error) {
       if (
-        selection === undefined &&
+        // No selection yet (plain down), or a live owner that was gone by the
+        // time its stop arrived. A lost frontend's owner requests its own
+        // retaining cleanup and exits (HACK-2087), so `down --recover` right
+        // after the loss can select it running and then find it exited or
+        // retired (HACK-2097). Select again, once; the runtime rechecks.
+        (selection === undefined || selection.foreground === "running") &&
         error instanceof NativeRuntimeRequestError &&
         error.nativeCode === "graph_owner_recovery"
       ) {
-        const observed = await selectForegroundOwner(opts);
-        requireRecoverableOwner(observed);
-        if (await resumeSelectedOwner({ ...opts, selection: observed })) {
-          return;
-        }
-        if (observed.foreground !== "exited") {
-          throw ownerRecoveryRefused();
-        }
-        await recoverLiveOwner({
-          ...opts,
-          expectReceipt: observed.receiptSha256,
-        });
+        await stopAfterOwnerGone(opts);
         return;
       }
       throw error;
@@ -283,12 +269,105 @@ async function requestOwnedStop(opts: {
   await recoverLiveOwner({ ...opts, expectReceipt: selection.receiptSha256 });
 }
 
+/** About an owner's own retaining stop and its publication retirement, with margin. */
+export const NATIVE_OWNER_EXIT_WAIT_MS = 15_000;
+const OWNER_EXIT_POLL_MS = 250;
+export const NATIVE_OWNER_EXIT_NOTICE =
+  "This run's foreground owner is finishing its own stop; waiting up to 15 s for it to exit.";
+
+/**
+ * An owner still on its way out: alive, or a publication read mid-retirement
+ * (`uncertain`, HACK-2572) with no recovery selection of its own to resume.
+ */
+function ownerSettling(selection: ForegroundOwnerSelection): boolean {
+  return (
+    selection.foreground === "running" ||
+    (selection.foreground === "uncertain" &&
+      selection.liveOwnerRecovery === null &&
+      selection.deadOwnerRecovery === null)
+  );
+}
+
+/**
+ * Select the owner again until it is no longer settling, at most `waitMs`, and
+ * say so once. The wait grants nothing: the caller dispatches on the last
+ * selection and the runtime rechecks every proof.
+ */
+async function awaitOwnerExit(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly projectRoot: string;
+  readonly run: NativeProjectRun;
+  readonly invoke: typeof invokeNativeRuntime;
+  readonly verb: DownVerb;
+  readonly waitMs?: number;
+  readonly notice?: (line: string) => void;
+}): Promise<ForegroundOwnerSelection> {
+  const deadline =
+    performance.now() + (opts.waitMs ?? NATIVE_OWNER_EXIT_WAIT_MS);
+  let noticed = false;
+  for (;;) {
+    const selection = await selectForegroundOwner(opts);
+    if (!ownerSettling(selection) || performance.now() >= deadline) {
+      return selection;
+    }
+    if (!noticed) {
+      (opts.notice ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+        NATIVE_OWNER_EXIT_NOTICE
+      );
+      noticed = true;
+    }
+    await Bun.sleep(
+      Math.max(1, Math.min(OWNER_EXIT_POLL_MS, deadline - performance.now()))
+    );
+  }
+}
+
+/**
+ * The authenticated stop found no owner to answer it: wait, bounded, for an
+ * owner still finishing its own stop, select once more and act on what it left.
+ * Nothing here is a success by itself; the caller confirms the stopped receipt
+ * and absent containers, or refuses without replaying cleanup or hooks.
+ */
+async function stopAfterOwnerGone(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly projectRoot: string;
+  readonly scope: NativeProjectRunScope;
+  readonly run: NativeProjectRun;
+  readonly invoke: typeof invokeNativeRuntime;
+  readonly verb: DownVerb;
+  readonly ownerExitWaitMs?: number;
+  readonly notice?: (line: string) => void;
+}): Promise<void> {
+  const observed = await awaitOwnerExit({
+    ...opts,
+    waitMs: opts.ownerExitWaitMs,
+  });
+  if (ownerSettling(observed)) {
+    // Still alive or mid-retirement: never treated as dead. A rerun after it
+    // exits takes the first selection's paths, which the runtime proves.
+    throw ownerStillExiting(opts.verb);
+  }
+  requireRecoverableOwner(observed, opts.verb);
+  if (await resumeSelectedOwner({ ...opts, selection: observed })) {
+    return;
+  }
+  if (observed.foreground === "absent") {
+    // The owner retired its publication after its own retaining stop.
+    return;
+  }
+  if (observed.foreground !== "exited") {
+    throw ownerRecoveryRefused(opts.verb);
+  }
+  await recoverLiveOwner({ ...opts, expectReceipt: observed.receiptSha256 });
+}
+
 /** Recovery refusals must not suggest signaling an owner already proved dead. */
 async function invokeOwnerRecovery(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly projectRoot: string;
   readonly invoke: typeof invokeNativeRuntime;
   readonly args: readonly string[];
+  readonly verb?: DownVerb;
 }): Promise<unknown> {
   try {
     return await opts.invoke({
@@ -300,7 +379,7 @@ async function invokeOwnerRecovery(opts: {
   } catch (error) {
     if (error instanceof NativeRuntimeRequestError) {
       throw new ClosedCliError(
-        `Native down --recover could not confirm cleanup (${error.nativeCode ?? "native_request_failed"}). ${nativeRecoveryGuidance(error.nativeCode)}`
+        `Native ${opts.verb ?? "down --recover"} could not confirm cleanup (${error.nativeCode ?? "native_request_failed"}). ${nativeRecoveryGuidance(error.nativeCode)}`
       );
     }
     throw error;
@@ -314,11 +393,13 @@ async function recoverLiveOwner(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly expectReceipt: string;
+  readonly verb?: DownVerb;
 }): Promise<void> {
   const result = await invokeOwnerRecovery({
     runtime: opts.runtime,
     projectRoot: opts.projectRoot,
     invoke: opts.invoke,
+    verb: opts.verb,
     args: [
       "graph",
       "recover-live-owner",
@@ -336,7 +417,7 @@ async function recoverLiveOwner(opts: {
     result.data_retained !== true ||
     result.publisher_retired !== true
   ) {
-    throw ownerRecoveryRefused();
+    throw ownerRecoveryRefused(opts.verb);
   }
 }
 
@@ -406,7 +487,10 @@ async function retireUnadmittedOwner(opts: {
 }
 
 /** Refuse `--recover` states that have no supported owned stop, before any hook. */
-function requireRecoverableOwner(selection: ForegroundOwnerSelection): void {
+function requireRecoverableOwner(
+  selection: ForegroundOwnerSelection,
+  verb: DownVerb = "down --recover"
+): void {
   if (selection.foreground === "running") {
     // A lost frontend can leave its authenticated graph owner alive. Use the
     // ordinary owner-mediated stop; this grants no dead-owner recovery authority.
@@ -423,16 +507,14 @@ function requireRecoverableOwner(selection: ForegroundOwnerSelection): void {
     return;
   }
   if (selection.foreground === "uncertain") {
-    throw ownerRecoveryRefused();
+    throw ownerRecoveryRefused(verb);
   }
   if (
     selection.foreground === "exited" &&
-    !RECOVERABLE_LIVE_PHASES.has(selection.phase) &&
+    !NATIVE_RECOVERABLE_LIVE_PHASES.has(selection.phase) &&
     !selection.failedStartRecoverable
   ) {
-    throw new ClosedCliError(
-      `Native down --recover found a foreground owner that exited before its start was confirmed. The runtime could not prove which resources to retire. ${nativeRecoveryGuidance("graph_live_owner_recovery")}`
-    );
+    throw exitedOwnerRefused(selection.phase, verb);
   }
 }
 
@@ -444,6 +526,7 @@ async function resumeSelectedOwner(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly selection: ForegroundOwnerSelection;
+  readonly verb?: DownVerb;
 }): Promise<boolean> {
   const { run, invoke, selection } = opts;
   if (selection.deadOwnerRecoveryError) {
@@ -451,13 +534,14 @@ async function resumeSelectedOwner(opts: {
       `Native predecessor recovery selection failed (${selection.deadOwnerRecoveryError}). ${nativeRecoveryGuidance(selection.deadOwnerRecoveryError)}`
     );
   }
-  requireRecoverableOwner(selection);
+  requireRecoverableOwner(selection, opts.verb);
   if (selection.deadOwnerRecovery && selection.foreground !== "running") {
     if (!selection.deadOwnerRecoveryComplete) {
       const result = await invokeOwnerRecovery({
         runtime: opts.runtime,
         projectRoot: opts.scope.projectRoot,
         invoke,
+        verb: opts.verb,
         args: [
           "graph",
           "recover-cleanup",
@@ -474,7 +558,7 @@ async function resumeSelectedOwner(opts: {
         result.recovered !== true ||
         result.data_retained !== true
       ) {
-        throw ownerRecoveryRefused();
+        throw ownerRecoveryRefused(opts.verb);
       }
     }
     await retireNativeRecoveredPublisher({
@@ -494,6 +578,7 @@ async function resumeSelectedOwner(opts: {
       run,
       invoke,
       expectReceipt: selection.liveOwnerRecovery,
+      verb: opts.verb,
     });
     return true;
   }
@@ -517,6 +602,33 @@ async function resumeSelectedOwner(opts: {
  */
 /** How often a down that waits for an unpublished start checks it again. */
 const STARTUP_WAIT_POLL_MS = 500;
+
+/** After this long, a `down` that still waits for its run's frontend says so. */
+export const FINALIZATION_NOTICE_MS = 5000;
+
+/**
+ * Run `wait`, printing `line` once if it is still pending after `afterMs`
+ * (#1271: a `down` that waited for its frontend printed nothing at all).
+ */
+export async function withSlowNotice<T>(opts: {
+  readonly wait: () => Promise<T>;
+  readonly line: string;
+  readonly afterMs?: number;
+  readonly notice?: (line: string) => void;
+}): Promise<T> {
+  const timer = setTimeout(
+    () =>
+      (opts.notice ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+        opts.line
+      ),
+    opts.afterMs ?? FINALIZATION_NOTICE_MS
+  );
+  try {
+    return await opts.wait();
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Wait for a live start of this instance to end (HACK-2351): a detached start
@@ -583,23 +695,64 @@ class RetainedRunResumed extends Error {}
  */
 class StoppedPoolStarted extends Error {}
 
-/** Shown after a down started the pool to recover its run (HACK-2456). */
-export const NATIVE_RECOVERY_RUNTIME_STARTED_NOTE =
-  "The native runtime was started to recover this run and is still running; run `runtime down` to stop it.";
+/**
+ * Shown when `hack down --recover` also retired a pending `hack restart` whose
+ * replacement was lost (HACK-2096): the next `hack up` resumes the retained data.
+ */
+export const NATIVE_RECOVERED_RESTART_NOTE =
+  "The interrupted hack restart of this run was retired with its data kept; hack up starts the project again.";
+
+/**
+ * Shown when `hack down --recover` stopped the run but left its pending
+ * `hack restart` because the restart's operation lock is held (HACK-2096): by a
+ * live restart, recovery or data removal of this project, or one interrupted
+ * before the fix. Down does not wait for or remove the lock.
+ */
+export function nativeRestartLockHeldNote(lock: string): string {
+  return `The pending hack restart of this run was kept: its operation lock (${lock}) is held by another hack restart, recovery or data removal of this project. Once that finishes, run hack down --recover again to retire it; hack up refuses while it is pending.`;
+}
+
+/**
+ * Shown when `hack down --recover` stopped the run but kept its pending
+ * restart because, under the restart lock, it could not confirm the run still
+ * stopped: the runtime stayed busy past the wait, the inspect failed, or the
+ * run no longer read as stopped (HACK-2096 review). The stop itself stands.
+ * A run that is running again may have been resumed on purpose, so the next
+ * step is conditional.
+ */
+export const NATIVE_RESTART_KEPT_UNCONFIRMED_NOTE =
+  "The run was stopped with its data kept, but its pending hack restart was kept: the run could not be confirmed still stopped (the native runtime stayed busy, or the run is running again). If the run should not be running, run hack down --recover again to retire it; hack up refuses while it is pending.";
+
+/**
+ * Shown when `hack down --recover` stopped the run but could not read (or
+ * remove) its pending restart intent (HACK-2096). The stop itself stands.
+ */
+export const NATIVE_RESTART_INTENT_UNREADABLE_NOTE =
+  "The run was stopped with its data kept, but its pending hack restart could not be read, so it was not retired; hack up refuses while it is pending. Inspect native state before recovery.";
 
 /**
  * Whether the lock-free `graph foreground-owner` selection (host files only;
  * it needs no running pool) shows an exited owner whose run the recovery after a
  * boot can still recover. Starting the pool begins a new boot, so only the
- * cross-boot dead-owner recovery applies: a ready run, or an interrupted
- * dead-owner recovery resuming by its own selection. The same-boot recoveries
- * (`recover-live-owner`, which a recoverable failed start and an interrupted
- * live-owner recovery use) need the original boot's relay identity and cannot run
- * after it, so those cases, an exited owner of a start that was never confirmed
- * (`preparing`, `restoring`), a live, absent or uncertain owner, a retained stop
- * (whose unadmitted owner is retired without the pool) and an unreadable
+ * cross-boot dead-owner recovery applies: a ready run, a start lost before it
+ * was ready (`failed-retained` after the owner's own unwind, or `preparing` or
+ * `restoring` without one; HACK-2714), a stop its owner left at `cleanup-intent`
+ * inside its enrolled relay cleanup when the VM was lost (Ctrl-C, then the
+ * provider killed; `crossBootStop`, HACK-2746), or an interrupted dead-owner
+ * recovery resuming by its own selection. The runtime admits a lost start only with a settled relay startup
+ * and no cleanup marker (`crossBootStart`, read from the receipt before the pool
+ * is started), and revalidates the dead owner and the ended boot. The
+ * same-boot recoveries (`recover-live-owner`, which an interrupted live-owner
+ * recovery uses) need the original boot's relay identity and cannot run after
+ * it, so that case, an exited owner of a restart in progress (`restarting`) or
+ * of a lost start the runtime would refuse, a live, absent or uncertain owner, a
+ * retained
+ * stop (whose unadmitted owner is retired without the pool) and an unreadable
  * selection are all false: the caller keeps its refusal and never starts a pool
- * it could not then use.
+ * it could not then use. A ready run counts only when the runtime can prove its
+ * dead relay owner (`crossBootRelay`, HACK-2731). Two retained stops also need
+ * the pool: one with an interrupted frontend finalization (HACK-2456), and,
+ * for `hack down --recover`, one whose lost-removal repair is owed (HACK-2731).
  */
 async function deadOwnerOfLiveRun(opts: {
   readonly runtime: NativeRuntimeSelection;
@@ -607,6 +760,8 @@ async function deadOwnerOfLiveRun(opts: {
   readonly projectRoot: string;
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
+  /** `hack down --recover`: an owed lost-removal repair also starts the pool. */
+  readonly recover?: boolean;
 }): Promise<boolean> {
   try {
     const selection = await selectForegroundOwner(opts);
@@ -617,8 +772,26 @@ async function deadOwnerOfLiveRun(opts: {
     }
     if (
       selection.foreground === "exited" &&
-      (RECOVERABLE_LIVE_PHASES.has(selection.phase) ||
+      (nativeCrossBootRecoverable(selection) ||
         selection.deadOwnerRecovery !== null)
+    ) {
+      return true;
+    }
+    if (
+      selection.foreground !== "absent" ||
+      selection.phase !== "stopped-data-retained"
+    ) {
+      return false;
+    }
+    // A retained stop whose lost-removal repair is owed (HACK-2731): a retained
+    // start found containers a lost VM brought back (its marker), or a repair
+    // ended before its storage barrier confirmed (the runtime's marker). Only
+    // `hack down --recover` repairs it, on a running pool, and the pool that
+    // start booted may have gone idle and stopped since.
+    if (
+      opts.recover === true &&
+      (selection.lostRemovalPending ||
+        (await nativeLostRemovalRecorded({ ...opts.scope, run: opts.run })))
     ) {
       return true;
     }
@@ -627,8 +800,6 @@ async function deadOwnerOfLiveRun(opts: {
     // seen on a real VM), leaves a retained stop with no owner and an
     // interrupted frontend lifetime. Finishing it needs a running pool.
     return (
-      selection.foreground === "absent" &&
-      selection.phase === "stopped-data-retained" &&
       (
         await inspectNativeProjectFinalizationLifetime({
           scope: opts.scope,
@@ -656,6 +827,8 @@ async function inspectOrStartStoppedPool(opts: {
   readonly projectRoot: string;
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
+  /** `hack down --recover` (see {@link deadOwnerOfLiveRun}). */
+  readonly recover?: boolean;
   /** Where the one-line wait notice goes; stderr by default. */
   readonly notice?: (line: string) => void;
   readonly poolBootEnded?: (home: string) => Promise<boolean>;
@@ -723,6 +896,35 @@ class ExitedPoolRecovered extends Error {
   }
 }
 
+/**
+ * The refusal of a plain `hack down` while a lost-removal repair is unfinished:
+ * the containers are gone from the guest's list, but not yet durably.
+ */
+export const NATIVE_LOST_REMOVAL_PENDING =
+  "This run is stopped with its data kept, but an earlier hack down --recover removed containers a lost VM had brought back and ended before it confirmed that the removal reached the guest disk. Run hack down --recover to finish it; hack up refuses the run until then.";
+
+/**
+ * The refusal when the runtime does not remove the brought-back containers
+ * (real-VM row 8): its owner-less repair needs the owner's publication retired
+ * and each container exactly as recorded and stopped (`graph_lost_removal`), and
+ * without a retired publication the cleanup goes to an owner that is gone
+ * (`graph_owner_recovery`). Since HACK-2719 an ordinary row 8 is repaired, so
+ * this is shown only when one of those proofs fails. It names no command that
+ * would fail, and none that would discard the data.
+ */
+export const NATIVE_LOST_REMOVAL_UNREPAIRABLE =
+  "This run is stopped with its data kept and nothing of it is running, but stopped containers that an earlier hack down had removed are listed again, most likely because the VM was lost seconds after that down, before the removal reached its disk. The runtime could not prove that this run's foreground owner retired and that each container is the stopped one it recorded, so it did not remove them, and hack up refuses the run until they are gone. Keep this native home unchanged for inspection; hack ps --json shows the stopped containers.";
+
+/** Runtime codes for which the lost-removal repair proved nothing it could remove. */
+const LOST_REMOVAL_REFUSALS: ReadonlySet<string> = new Set([
+  "graph_owner_recovery",
+  "graph_lost_removal",
+]);
+
+/** Shown when `hack down --recover` removed containers a lost VM brought back. */
+export const NATIVE_LOST_REMOVAL_NOTE =
+  "Stopped containers of this run that a lost VM had brought back were removed again; the run's data is kept.";
+
 /** Whether an inspected graph is stopped with its data retained. */
 function stoppedRetained(snapshot: unknown): boolean {
   return (
@@ -758,6 +960,43 @@ async function downRun(opts: {
     (await loadNativeProjectRun(opts.scope)) ??
     (await orphanNativeProjectLifetime(opts.scope))
   );
+}
+
+/**
+ * The live path's down-hook session (HACK-2715). No live-path `down.before`
+ * runs once the run's pool boot has ended: `bootEnded` when this down already
+ * knows it, or else the owner selection's dead-owner recovery hint, which the
+ * runtime gives only for a run its boot evidence places in an earlier boot, so
+ * it holds however the pool came back, another project's restart included. A
+ * plain down selects the owner here, lock-free, only when hooks are configured,
+ * after the hook journal was read (an unknown completion still refuses first).
+ * Without boot evidence (no hint, the pool not running) the hooks run as
+ * before. A boot-ended session retires the ready run's `owed` record and runs
+ * only a `down.after` an earlier down left owed.
+ */
+async function openLiveDownHookSession(opts: {
+  readonly scope: NativeProjectRunScope;
+  readonly run: NativeProjectRun;
+  readonly configured: boolean;
+  readonly bootEnded: boolean;
+  readonly selection: ForegroundOwnerSelection | undefined;
+  readonly selectOwner: () => Promise<ForegroundOwnerSelection>;
+}): Promise<NativeDownHookSession> {
+  const open = (bootEnded: boolean) =>
+    openNativeDownHookSession({
+      scope: opts.scope,
+      run: opts.run,
+      graphStopped: false,
+      configured: opts.configured,
+      bootEnded,
+    });
+  const session = await open(opts.bootEnded);
+  if (opts.bootEnded || !opts.configured) {
+    return session;
+  }
+  const selection =
+    opts.selection ?? (await opts.selectOwner().catch(() => undefined));
+  return selection?.deadOwnerRecovery == null ? session : await open(true);
 }
 
 async function nativeProjectDownOnce(opts: {
@@ -806,10 +1045,29 @@ async function nativeProjectDownOnce(opts: {
    * under a dead owner's live run may be started once (HACK-2456).
    */
   readonly startStoppedPool?: boolean;
+  /**
+   * Set by {@link nativeProjectDown} once this down found the run's pool boot
+   * ended under it: it started the stopped pool, or recovered a pool whose
+   * provider exited (HACK-2715 review round 6, seen on a real VM at 2d0d6b08).
+   * The run's services stopped with that boot, so the live path runs no down
+   * hook: a `down.before` would act on services that are gone. Phases an
+   * earlier down left owed in the journal still run once.
+   */
+  readonly bootEnded?: boolean;
   /** Test seams of the HACK-2572 wait: the pool record proof and its bound. */
   readonly poolBootEnded?: (home: string) => Promise<boolean>;
   readonly endedBootOwnerWaitMs?: number;
+  /** Test seam of the HACK-2097 wait for an owner that left its stop unanswered. */
+  readonly ownerExitWaitMs?: number;
+  /**
+   * Test seam: how long the re-inspect before retiring a pending restart waits
+   * out `provider_busy`; {@link INSPECT_BUSY_WAIT_MS} by default.
+   */
+  readonly restartRetireBusyWaitMs?: number;
+  /** Where the one-line wait notices go; stderr by default. */
+  readonly notice?: (line: string) => void;
 }) {
+  const verb = downVerb(opts.recover);
   const run = await downRun(opts);
   if (!run) {
     return {
@@ -827,10 +1085,8 @@ async function nativeProjectDownOnce(opts: {
       invoke,
       busyWaitMs,
     });
-  // A start that returned at started holds the provider lease until its ready
-  // line. Seen lease-free as `started-observed`, the run is checked from that
-  // snapshot and stopped through its owner (`graph cleanup` reaches the owner's
-  // socket without the lease); any other busy lease is waited out as before.
+  // A warming start or append holds the lease while its owner can answer a
+  // stop. A lease-free snapshot pins the same run before we ask that owner.
   const inspect = async () => {
     try {
       return await leased(0);
@@ -851,12 +1107,23 @@ async function nativeProjectDownOnce(opts: {
       ) {
         return observed;
       }
+      if (
+        await appendingNativeGraph(observed, {
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          run,
+          invoke,
+        })
+      ) {
+        return observed;
+      }
       return await leased();
     }
   };
   let initial = await inspectOrStartStoppedPool({
     inspect,
     startStoppedPool: opts.startStoppedPool === true,
+    recover: opts.recover === true,
     scope: opts.scope,
     runtime: opts.runtime,
     projectRoot: opts.scope.projectRoot,
@@ -864,8 +1131,9 @@ async function nativeProjectDownOnce(opts: {
     invoke,
     poolBootEnded: opts.poolBootEnded,
     endedBootOwnerWaitMs: opts.endedBootOwnerWaitMs,
+    notice: opts.notice,
   });
-  verify(initial, run, false);
+  verify(initial, run, false, opts.recover === true);
   // A failure after started is kept beside the receipt until `down` clears it
   // (the restart coordinator's down leaves it to the next start).
   const failureRecorded =
@@ -903,8 +1171,17 @@ async function nativeProjectDownOnce(opts: {
           projectRoot: opts.scope.projectRoot,
           run,
           invoke,
+          verb,
         })
       : undefined;
+  // Whether the run's pool boot ended under it, so its services stopped with
+  // that boot: this down started the pool or recovered an exited provider, or
+  // it just recovered a dead owner by the selection's dead-owner recovery hint,
+  // which the runtime gives only for a run its boot evidence places in an
+  // earlier boot. Seen on a real VM at efcec5d3: with the frontend gone, both
+  // the forced-stop row and another project's restart reached the stopped path
+  // through that recovery, and ran the `owed` hooks of the ready run.
+  let bootEnded = opts.bootEnded === true;
   if (
     selection &&
     (await resumeSelectedOwner({
@@ -913,25 +1190,53 @@ async function nativeProjectDownOnce(opts: {
       run,
       invoke,
       selection,
+      verb,
     }))
   ) {
+    bootEnded ||= selection.deadOwnerRecovery !== null;
     initial = await inspect();
     verify(initial, run, false);
   }
   const wait = async () => {
     // The lifetime as last captured (it may have gained its HTTPS lease).
-    const token = finalization;
-    if (token === undefined) {
+    const captured = finalization;
+    if (captured === undefined) {
       return;
     }
+    let latest = captured;
     try {
-      await waitNativeProjectFinalization({
-        scope: opts.scope,
-        run,
-        token,
-        timeoutMs: frontendGone ? 1 : opts.finalizationTimeoutMs,
-      });
+      // A started return takes its HTTPS lease at the owner's ready line,
+      // beside this stop (HACK-2707): the same frontend may add the lease to
+      // its lifetime (version 2 to 3, same attempt) while we wait. Follow it
+      // once, then wait on the lifetime that now carries it.
+      for (;;) {
+        try {
+          const token = latest;
+          await withSlowNotice({
+            line: "Waiting for this run's frontend to finish its cleanup: its HTTPS lease release or recovery. Retiring an exited HTTPS owner usually finishes within about 35 s after the services stop; the release is then verified against the stopped graph.",
+            wait: () =>
+              waitNativeProjectFinalization({
+                scope: opts.scope,
+                run,
+                token,
+                timeoutMs: frontendGone ? 1 : opts.finalizationTimeoutMs,
+              }),
+          });
+          break;
+        } catch (error) {
+          const current = await captureFinalization({
+            scope: opts.scope,
+            run,
+          }).catch(() => undefined);
+          if (!(current && nativeFinalizationLeaseAdded(latest, current))) {
+            throw error;
+          }
+          latest = current;
+          finalization = current;
+        }
+      }
     } catch {
+      const token = latest;
       // The wait just saw the frontend gone without completion; one unreadable
       // `ps` row under load must not turn that into "still running" (HACK-2372).
       if (token.version === 1 || !(await nativeFrontendGoneSettled(token))) {
@@ -968,6 +1273,9 @@ async function nativeProjectDownOnce(opts: {
       return;
     }
   };
+  // Owed phases journaled for this run run once. After the pool boot ended, the
+  // ready run's own `owed` record is retired instead of run (its services went
+  // with the boot); a `down.after` an earlier down left owed still runs.
   const hooks = opts.hooks;
   const owedAfterStop = async () => {
     if (!hooks) {
@@ -979,12 +1287,57 @@ async function nativeProjectDownOnce(opts: {
       run,
       graphStopped: true,
       configured: hooks.configured,
+      bootEnded,
     });
     await session.before(() =>
       hooks.run({ phase: "before", run, graphStopped: true })
     );
     await session.after(() =>
       hooks.run({ phase: "after", run, graphStopped: true })
+    );
+  };
+  // `hack down --recover` only: see `lostContainerRemovals`.
+  // Verify a stopped run, first removing containers a lost VM brought back.
+  // The note prints only once the re-inspection verifies the stop.
+  // The retained start's lost-removal marker (HACK-2731), once the stop is
+  // verified with no container to remove again. Advisory: a marker a failed
+  // removal leaves costs one more pool start, never a wrong result.
+  const clearLostRemoval = () =>
+    clearNativeLostRemoval(opts.scope).catch(() => undefined);
+  const verifyStoppedRepairing = async (snapshot: unknown): Promise<void> => {
+    if (!(opts.recover === true && lostContainerRemovals(snapshot))) {
+      verify(snapshot, run, true);
+      if (stoppedRetained(snapshot) && lostRemovalPending(snapshot)) {
+        throw new ClosedCliError(NATIVE_LOST_REMOVAL_PENDING);
+      }
+      if (!lostContainerRemovals(snapshot)) {
+        await clearLostRemoval();
+      }
+      return;
+    }
+    try {
+      await invoke({
+        runtime: opts.runtime,
+        cwd: opts.scope.projectRoot,
+        args: ["graph", "cleanup", "--run-id", run.run, "--json"],
+        timeoutMs: 590_000,
+      });
+    } catch (error) {
+      // Real-VM row 8: the runtime removes them without the owner once the
+      // owner's publication is retired (HACK-2719). When it cannot prove that,
+      // or the containers' identities, say exactly that.
+      if (
+        error instanceof NativeRuntimeRequestError &&
+        LOST_REMOVAL_REFUSALS.has(error.nativeCode ?? "")
+      ) {
+        throw new ClosedCliError(NATIVE_LOST_REMOVAL_UNREPAIRABLE);
+      }
+      throw error;
+    }
+    verify(await inspect(), run, true);
+    await clearLostRemoval();
+    (opts.notice ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+      NATIVE_LOST_REMOVAL_NOTE
     );
   };
   const recovered = await recoverNativeInterruptedStartupCleanup({
@@ -995,7 +1348,7 @@ async function nativeProjectDownOnce(opts: {
     invoke,
   });
   if (recovered !== null) {
-    verify(recovered, run, true);
+    await verifyStoppedRepairing(recovered);
     await opts.retireHostProcesses?.(run);
     await wait();
     await owedAfterStop();
@@ -1026,7 +1379,9 @@ async function nativeProjectDownOnce(opts: {
   if (stoppedRetained(initial)) {
     // Recovery or a foreground stop already stopped compute. Guest cleanup and
     // completed hooks must not replay; only journaled owed phases run once.
-    verify(initial, run, true);
+    // The one exception is the runtime's own removal of containers the receipt
+    // already records removed but a lost VM brought back; no hook runs for it.
+    await verifyStoppedRepairing(initial);
     await opts.retireHostProcesses?.(run);
     await wait();
     await owedAfterStop();
@@ -1039,11 +1394,20 @@ async function nativeProjectDownOnce(opts: {
     } as const;
   }
   const session = hooks
-    ? await openNativeDownHookSession({
+    ? await openLiveDownHookSession({
         scope: opts.scope,
         run,
-        graphStopped: false,
         configured: hooks.configured,
+        bootEnded,
+        selection,
+        selectOwner: () =>
+          selectForegroundOwner({
+            runtime: opts.runtime,
+            projectRoot: opts.scope.projectRoot,
+            run,
+            invoke,
+            verb,
+          }),
       })
     : undefined;
   await opts.before?.(run);
@@ -1053,7 +1417,7 @@ async function nativeProjectDownOnce(opts: {
     );
   }
   // Recheck after hooks, which may run arbitrary user-authorized commands.
-  verify(await inspect(), run, false);
+  verify(await inspect(), run, false, opts.recover === true);
   if (finalization !== undefined) {
     const current = await captureFinalization({ scope: opts.scope, run });
     if (nativeFinalizationLeaseAdded(finalization, current)) {
@@ -1070,6 +1434,9 @@ async function nativeProjectDownOnce(opts: {
     run,
     invoke,
     selection,
+    verb,
+    ownerExitWaitMs: opts.ownerExitWaitMs,
+    notice: opts.notice,
   });
   verify(await inspect(), run, true);
   await opts.retireHostProcesses?.(run);
@@ -1098,6 +1465,64 @@ async function nativeProjectDownOnce(opts: {
  */
 
 /**
+ * After `hack down --recover` stopped `run` with its data kept, retire a
+ * pending restart of it (HACK-2096; see {@link retireCleanedNativeRestart}),
+ * re-inspecting the run under the restart lock, and say what happened in one
+ * line whatever it did with an intent it found: retired, or kept for a held
+ * lock, an unreadable intent, or a run it could not confirm still stopped. A
+ * plain down and the restart coordinator's own down (`deferFinalization`)
+ * never retire.
+ *
+ * The re-inspect waits out `provider_busy` like any mutating command's inspect
+ * ({@link INSPECT_BUSY_WAIT_MS}): a read-only `hack ps` or `hack logs`, or
+ * another project's starting foreground `up`, holds the lease only briefly or
+ * until its ready line, and is no sign that this run was resumed.
+ */
+async function retirePendingRestartAfterRecover(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly scope: NativeProjectRunScope;
+  readonly run: string;
+  readonly recover?: boolean;
+  readonly deferFinalization?: boolean;
+  readonly invoke?: typeof invokeNativeRuntime;
+  readonly restartRetireBusyWaitMs?: number;
+  readonly notice?: (line: string) => void;
+}): Promise<void> {
+  if (opts.recover !== true || opts.deferFinalization === true) {
+    return;
+  }
+  const invoke = withNativeRecoveryGuidance(opts.invoke ?? invokeNativeRuntime);
+  const retirement = await retireCleanedNativeRestart({
+    ...opts.scope,
+    run: opts.run,
+    stillStopped: async () =>
+      stoppedRetained(
+        await inspectNativeProjectGraph({
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          run: opts.run,
+          invoke,
+          busyWaitMs: opts.restartRetireBusyWaitMs ?? INSPECT_BUSY_WAIT_MS,
+        })
+      ),
+  });
+  const notice =
+    opts.notice ?? ((line: string) => process.stderr.write(`${line}\n`));
+  if (retirement.status === "retired") {
+    notice(NATIVE_RECOVERED_RESTART_NOTE);
+  } else if (retirement.status === "locked") {
+    notice(nativeRestartLockHeldNote(retirement.lock));
+  } else if (retirement.status === "unreadable") {
+    notice(NATIVE_RESTART_INTENT_UNREADABLE_NOTE);
+  } else if (
+    retirement.status === "running" ||
+    retirement.status === "unconfirmed"
+  ) {
+    notice(NATIVE_RESTART_KEPT_UNCONFIRMED_NOTE);
+  }
+}
+
+/**
  * Stop an instance's native run. See {@link nativeProjectDownOnce}. A down
  * that waited on a start resuming the retained run begins once more, with no
  * further startup wait, so it stops the resumed graph under its new owner.
@@ -1108,7 +1533,10 @@ async function nativeProjectDownOnce(opts: {
  * coordinator (`deferFinalization`) never starts it.
  */
 export async function nativeProjectDown(
-  opts: Omit<Parameters<typeof nativeProjectDownOnce>[0], "startStoppedPool">
+  opts: Omit<
+    Parameters<typeof nativeProjectDownOnce>[0],
+    "startStoppedPool" | "bootEnded"
+  >
 ): Promise<
   Awaited<ReturnType<typeof nativeProjectDownOnce>> & {
     readonly runtimeStarted?: true;
@@ -1123,8 +1551,12 @@ export async function nativeProjectDown(
       const result = await nativeProjectDownOnce({
         ...opts,
         startStoppedPool: opts.deferFinalization !== true && !started,
+        bootEnded: started || recovered,
         startupWaitMs,
       });
+      if (result.status === "stopped") {
+        await retirePendingRestartAfterRecover({ ...opts, run: result.run });
+      }
       return started ? { ...result, runtimeStarted: true } : result;
     } catch (error) {
       if (error instanceof StoppedPoolStarted && !started) {
@@ -1237,10 +1669,22 @@ function requireActiveRemoval(signal: AbortSignal | undefined): void {
   }
 }
 
-/** Thrown when the graph still runs: removal never stops compute itself. */
+/** Steady running graphs require an explicit retaining stop. */
 function removalRequiresStop(): Error {
   return new ClosedCliError(
     "Native data removal requires a stopped project; run `hack down` first, then `hack down --remove-data`. Nothing was removed."
+  );
+}
+
+/**
+ * The owner had no active append when the guarded stop arrived. That covers a
+ * commit during the confirmation, an append that failed and rolled back, an
+ * append whose own CLI was canceled, and a refused rollback, so the wording
+ * names none of them. Nothing was stopped or removed.
+ */
+function removalAppendNotActive(): Error {
+  return new ClosedCliError(
+    "The service add is no longer in progress (it finished or was rolled back), so the project is still running. Nothing was removed. Run `hack down`, then `hack down --remove-data`."
   );
 }
 
@@ -1254,6 +1698,85 @@ function sameRun(receipt: Record<string, unknown>, run: NativeProjectRun) {
     receipt.plan_id === run.planId &&
     isRecord(receipt.resources)
   );
+}
+
+async function appendingNativeGraph(
+  observed: unknown,
+  opts: {
+    readonly runtime: NativeRuntimeSelection;
+    readonly projectRoot: string;
+    readonly run: NativeProjectRun;
+    readonly invoke: typeof invokeNativeRuntime;
+    readonly signal?: AbortSignal;
+  }
+): Promise<boolean> {
+  const { run, runtime, projectRoot, invoke, signal } = opts;
+  if (
+    !(
+      isRecord(observed) &&
+      isRecord(observed.receipt) &&
+      sameRun(observed.receipt, run)
+    ) ||
+    observed.receipt.phase !== "ready-observed"
+  ) {
+    return false;
+  }
+  const extending = observed.receipt.extending;
+  if (Array.isArray(extending) && extending.length > 0) {
+    return true;
+  }
+  // Prior to the first receipt write, the append only shows up on the owner socket.
+  const owner = await invoke({
+    runtime,
+    cwd: projectRoot,
+    args: ["graph", "owner-status", "--run-id", run.run, "--json"],
+    timeoutMs: 2000,
+    signal,
+  }).catch(() => undefined);
+  return (
+    isRecord(owner) &&
+    owner.ok === true &&
+    owner.run === run.run &&
+    owner.plan === run.planId &&
+    owner.runtime_error === "graph_starting"
+  );
+}
+
+async function stopAppendingNativeGraph(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly projectRoot: string;
+  readonly run: NativeProjectRun;
+  readonly invoke: typeof invokeNativeRuntime;
+  readonly signal?: AbortSignal;
+}): Promise<void> {
+  const { runtime, projectRoot, run, invoke, signal } = opts;
+  requireActiveRemoval(signal);
+  try {
+    await invoke({
+      runtime,
+      cwd: projectRoot,
+      args: [
+        "graph",
+        "cleanup",
+        "--run-id",
+        run.run,
+        "--cancel-append",
+        "--json",
+      ],
+      timeoutMs: 590_000,
+      signal,
+    });
+  } catch (error) {
+    // The owner refuses when no append is active any more: it committed,
+    // rolled back or failed while the confirmation was open.
+    if (
+      error instanceof NativeRuntimeRequestError &&
+      error.nativeCauseCode === "graph_append_not_active"
+    ) {
+      throw removalAppendNotActive();
+    }
+    throw removalRefused(error);
+  }
 }
 
 /**
@@ -1348,8 +1871,9 @@ function confirmRemoved(value: unknown, run: NativeProjectRun): void {
 
 /**
  * Explicit retained-data removal for a stopped native Compose-file project
- * (Compose parity: `down --volumes`). It never stops compute or runs hooks:
- * a running graph refuses, so `hack down` must stop it first. Under the
+ * (Compose parity: `down --volumes`). An append in progress can be canceled
+ * with a retaining stop that only the appending owner may accept. A steady
+ * running graph requires a separate stop. Under the
  * native operation lock and after the original frontend's finalization, it
  * asks the graph owner for `graph cleanup --remove-data --retained-only`,
  * which deletes only receipt-owned volumes behind a durable cleanup intent
@@ -1374,10 +1898,10 @@ export async function nativeProjectRemoveData(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeProjectRunScope;
   /**
-   * Asked once, after a read-only check that the exact saved run is stopped
+   * Asked once, after observing the exact saved run stopped or appending
    * and before any lock or effect. `false` keeps everything.
    */
-  readonly confirm?: () => Promise<boolean>;
+  readonly confirm?: (appending: boolean) => Promise<boolean>;
   readonly invoke?: typeof invokeNativeRuntime;
   readonly finalizationTimeoutMs?: number;
   /** Ordinary cancellation (SIGINT/SIGTERM in the command). */
@@ -1385,13 +1909,14 @@ export async function nativeProjectRemoveData(opts: {
 }) {
   const invoke = opts.invoke ?? invokeNativeRuntime;
   const { signal } = opts;
-  const inspect = (run: NativeProjectRun) =>
+  const inspect = (run: NativeProjectRun, busyWaitMs?: number) =>
     inspectNativeProjectGraph({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
       run: run.run,
       invoke,
       signal,
+      busyWaitMs,
     });
   const notStarted = {
     backend: "native",
@@ -1402,8 +1927,34 @@ export async function nativeProjectRemoveData(opts: {
   if (!selected) {
     return notStarted;
   }
-  removalStart(await inspect(selected), selected);
-  if (opts.confirm && !(await opts.confirm())) {
+  let observed: unknown;
+  let providerBusy = false;
+  try {
+    observed = await inspect(selected, 0);
+  } catch (error) {
+    if (!isNativeProviderBusy(error)) {
+      throw error;
+    }
+    providerBusy = true;
+    observed = await observeStartingNativeProjectGraph({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      run: selected.run,
+      invoke,
+      signal,
+    }).catch(() => undefined);
+  }
+  const appending = await appendingNativeGraph(observed, {
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    run: selected,
+    invoke,
+    signal,
+  });
+  if (!appending) {
+    removalStart(providerBusy ? await inspect(selected) : observed, selected);
+  }
+  if (opts.confirm && !(await opts.confirm(appending))) {
     return {
       backend: "native",
       status: "kept",
@@ -1426,8 +1977,17 @@ export async function nativeProjectRemoveData(opts: {
     if (!isDeepStrictEqual(run, selected)) {
       throw removalRefused();
     }
-    const start = removalStart(await inspect(run), run);
     const finalization = await captureFinalization({ scope: opts.scope, run });
+    if (appending) {
+      await stopAppendingNativeGraph({
+        runtime: opts.runtime,
+        projectRoot: opts.scope.projectRoot,
+        run,
+        invoke,
+        signal,
+      });
+    }
+    const start = removalStart(await inspect(run), run);
     try {
       await waitNativeProjectFinalization({
         scope: opts.scope,

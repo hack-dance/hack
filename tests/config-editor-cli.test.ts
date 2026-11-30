@@ -845,7 +845,8 @@ test("show and validation previews omit authorization headers and commands", asy
   if (!(projectPath && composePath)) {
     throw new Error("Expected fixture layer paths.");
   }
-  const command = "curl -H 'Authorization: fixture-ciphertext-marker'";
+  const marker = crypto.randomUUID();
+  const command = `curl -H 'Authorization: ${marker}'`;
   await Promise.all([
     writeFile(
       projectPath,
@@ -860,21 +861,22 @@ test("show and validation previews omit authorization headers and commands", asy
       compose
         .replace(
           "- unrelated=kept",
-          "- caddy.reverse_proxy.header_up=Authorization Bearer fixture-ciphertext-marker"
+          `- caddy.reverse_proxy.header_up=Authorization Bearer ${marker}`
         )
         .replace(
           '      caddy.handle_path: "/foo/*"',
-          "      caddy.reverse_proxy.header_up: Authorization fixture-ciphertext-marker"
+          `      caddy.reverse_proxy.header_up: Authorization ${marker}`
         )
     ),
     writeFile(
       join(f.project, "hack.env.default.yaml"),
       env(
-        "  global:\n    REDIS_URL: redis://:fixture-ciphertext-marker@redis.example.test:6379\n    REGISTRY_URL: https://fixture-ciphertext-marker@registry.example.test"
+        `  global:\n    REDIS_URL: redis://:${marker}@redis.example.test:6379\n    REGISTRY_URL: https://${marker}@registry.example.test`
       )
     ),
   ]);
   const report = await show(f.root, f.main);
+  expect(JSON.stringify(report)).not.toContain(marker);
   expect(report.layers[0]?.hidden).toBe(true);
   expect(report.layers[1]?.hidden).toBe(true);
   expect(
@@ -900,12 +902,13 @@ test("show and validation previews omit authorization headers and commands", asy
       ],
     },
   });
+  expect(JSON.stringify(result.payload)).not.toContain(marker);
   expect(result.payload.data.valid).toBe(true);
   expect(result.payload.data.previews["1"]).toContain('"[redacted:');
   expect(result.payload.data.previews["2"]).toContain('"[redacted:');
   await writeFile(
     composePath,
-    `${compose}# Registry example https://fixture-ciphertext-marker@registry.example.test\n`
+    `${compose}# Registry example https://${marker}@registry.example.test\n`
   );
   const privateComment = await show(f.root, f.main);
   expect(privateComment.layers[1]?.source).toBeNull();

@@ -51,9 +51,18 @@ pub enum Fixture {
     /// The selected project's base instance is stopped while two branch
     /// instances (`hack up --branch <name>`) run.
     Branches,
+    ConfigProject,
+    ConfigGlobal,
+    ConfigInvalid,
+    ConfigSaved,
+    ConfigError,
+    ConfigLoading,
     ResourcesUnavailable,
     ResourcesEmpty,
     ResourcesReady,
+    ResourcesInventory,
+    ResourcesConfirm,
+    ResourcesPartial,
     GroupedSidebar,
     CatalogNative,
     CatalogNativeSaved,
@@ -106,7 +115,7 @@ pub enum Fixture {
 }
 
 impl Fixture {
-    pub const ALL: [Self; 68] = [
+    pub const ALL: [Self; 77] = [
         Self::EnvLoading,
         Self::EnvError,
         Self::EnvNormal,
@@ -136,9 +145,18 @@ impl Fixture {
         Self::FailedStart,
         Self::NeedsAttention,
         Self::Branches,
+        Self::ConfigProject,
+        Self::ConfigGlobal,
+        Self::ConfigInvalid,
+        Self::ConfigSaved,
+        Self::ConfigError,
+        Self::ConfigLoading,
         Self::ResourcesUnavailable,
         Self::ResourcesEmpty,
         Self::ResourcesReady,
+        Self::ResourcesInventory,
+        Self::ResourcesConfirm,
+        Self::ResourcesPartial,
         Self::GroupedSidebar,
         Self::CatalogNative,
         Self::CatalogNativeSaved,
@@ -209,9 +227,18 @@ impl Fixture {
             Self::FailedStart => "failed-start",
             Self::NeedsAttention => "needs-attention",
             Self::Branches => "branches",
+            Self::ConfigProject => "config-project",
+            Self::ConfigGlobal => "config-global",
+            Self::ConfigInvalid => "config-invalid",
+            Self::ConfigSaved => "config-saved",
+            Self::ConfigError => "config-error",
+            Self::ConfigLoading => "config-loading",
             Self::ResourcesUnavailable => "resources-unavailable",
             Self::ResourcesEmpty => "resources-empty",
             Self::ResourcesReady => "resources-ready",
+            Self::ResourcesInventory => "resources-inventory",
+            Self::ResourcesConfirm => "resources-confirm",
+            Self::ResourcesPartial => "resources-partial",
             Self::GroupedSidebar => "grouped-sidebar",
             Self::CatalogNative => "catalog-native",
             Self::CatalogNativeSaved => "catalog-native-saved",
@@ -484,6 +511,7 @@ fn simple(name: &str, status: &str, backend: &str, always_on: bool) -> ProjectRo
             } else {
                 vec![]
             },
+            ..Default::default()
         }),
         autostart: always_on.then(|| Autostart {
             enabled: true,
@@ -646,6 +674,7 @@ pub fn project(f: Fixture) -> ProjectsPayload {
                 p.native = Some(crate::models::NativePs {
                     status: "runtime_not_running".into(),
                     items: vec![],
+                    ..Default::default()
                 });
             }
         }

@@ -57,7 +57,8 @@ After `hack down`, `hack data export` copies the project's own Compose named
 volumes into verified tar files under `~/.hack/data-backups/` (or `--out <dir>`).
 It refuses while the project runs and skips external and foreign volumes.
 `hack data import <backup>` restores one into the project's volumes after
-checking every tar, and verifies the restored files. It never overwrites a
+checking every tar’s bytes and tree digest against the manifest. It also verifies
+the restored files. It never overwrites a
 volume that holds data. Use `--from-project <name>` to restore a backup taken
 from another Compose project, such as a branch instance. If a refusal reports a
 helper container it could not track or confirm removed, run the `hack data cleanup --nonce …`

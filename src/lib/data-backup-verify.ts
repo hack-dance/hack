@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { lstat, open, readFile } from "node:fs/promises";
+import { constants, createWriteStream } from "node:fs";
+import { lstat, mkdtemp, open, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { pipeline } from "node:stream/promises";
 import { HackCliError } from "./cli-result.ts";
 import {
   DATA_BACKUP_MANIFEST,
@@ -19,6 +22,7 @@ const SHA256_HEX = /^[a-f0-9]{64}$/;
 /** A backup whose manifest and every listed tar were checked byte for byte. */
 export type VerifiedBackup = {
   readonly path: string;
+  readonly archiveDir: string;
   /** sha256 of the manifest bytes: names this exact backup in labels and journals. */
   readonly id: string;
   readonly manifest: DataBackupManifest;
@@ -126,20 +130,57 @@ export function parseDataBackupManifest(
   };
 }
 
-async function fileSha256(path: string): Promise<string> {
-  const hash = createHash("sha256");
-  const handle = await open(path, "r");
+/** Copy and hash the same byte stream. Restore only opens this private copy. */
+async function stageArchive(
+  path: string,
+  archiveDir: string,
+  volume: DataBackupVolume
+): Promise<void> {
+  const source = await open(
+    join(path, volume.file),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  ).catch(() => null);
+  if (!source) {
+    return invalid(path, `${volume.file} is missing or unreadable`);
+  }
   try {
-    const buffer = Buffer.allocUnsafe(1 << 20);
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-      if (bytesRead === 0) {
-        return hash.digest("hex");
-      }
-      hash.update(buffer.subarray(0, bytesRead));
+    const stat = await source.stat();
+    if (!stat.isFile()) {
+      return invalid(path, `${volume.file} is not a regular file`);
+    }
+    if (stat.size !== volume.tarBytes) {
+      return invalid(
+        path,
+        `${volume.file} has ${stat.size} bytes, the manifest records ${volume.tarBytes}`
+      );
+    }
+    const hash = createHash("sha256");
+    let bytes = 0;
+    await pipeline(
+      source.createReadStream(),
+      async function* hashChunks(chunks: AsyncIterable<Buffer>) {
+        for await (const chunk of chunks) {
+          bytes += chunk.length;
+          if (bytes > volume.tarBytes) {
+            return invalid(
+              path,
+              `${volume.file} grew beyond its recorded size`
+            );
+          }
+          hash.update(chunk);
+          yield chunk;
+        }
+      },
+      createWriteStream(join(archiveDir, volume.file), {
+        flags: "wx",
+        mode: 0o600,
+      })
+    );
+    if (bytes !== volume.tarBytes || hash.digest("hex") !== volume.tarSha256) {
+      return invalid(path, `${volume.file} does not match its recorded sha256`);
     }
   } finally {
-    await handle.close();
+    await source.close();
   }
 }
 
@@ -148,7 +189,10 @@ async function fileSha256(path: string): Promise<string> {
  * export, a `hack.data-backup.v1` manifest, and every listed tar a regular
  * file (never a symlink) with the recorded size and sha256.
  */
-export async function verifyDataBackup(path: string): Promise<VerifiedBackup> {
+export async function withVerifiedDataBackup<T>(
+  path: string,
+  run: (backup: VerifiedBackup) => Promise<T>
+): Promise<T> {
   if (basename(path).endsWith(DATA_BACKUP_PARTIAL_SUFFIX)) {
     return invalid(
       path,
@@ -172,25 +216,18 @@ export async function verifyDataBackup(path: string): Promise<VerifiedBackup> {
     path,
     parseJsonText(bytes.toString("utf8"))
   );
-  for (const volume of manifest.volumes) {
-    const tarPath = join(path, volume.file);
-    const tar = await lstat(tarPath).catch(() => null);
-    if (!tar?.isFile()) {
-      return invalid(path, `${volume.file} is missing`);
+  const archiveDir = await mkdtemp(join(tmpdir(), "hack-import-"));
+  try {
+    for (const volume of manifest.volumes) {
+      await stageArchive(path, archiveDir, volume);
     }
-    if (tar.size !== volume.tarBytes) {
-      return invalid(
-        path,
-        `${volume.file} has ${tar.size} bytes, the manifest records ${volume.tarBytes}`
-      );
-    }
-    if ((await fileSha256(tarPath)) !== volume.tarSha256) {
-      return invalid(path, `${volume.file} does not match its recorded sha256`);
-    }
+    return await run({
+      path,
+      archiveDir,
+      id: createHash("sha256").update(bytes).digest("hex"),
+      manifest,
+    });
+  } finally {
+    await rm(archiveDir, { recursive: true, force: true });
   }
-  return {
-    path,
-    id: createHash("sha256").update(bytes).digest("hex"),
-    manifest,
-  };
 }

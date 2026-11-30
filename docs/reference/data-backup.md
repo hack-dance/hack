@@ -553,7 +553,11 @@ Before any write it checks, in order:
 1. **The backup.** A `.partial` directory, a directory without
    `manifest.json`, a manifest that is not `hack.data-backup.v1`, or a tar
    that is missing, is not a regular file, or differs in size or sha256 from
-   the manifest refuses with `E_BACKUP_INVALID`. The backup id is the sha256
+   the manifest refuses with `E_BACKUP_INVALID`. Import copies the tars into
+   a private temporary directory while hashing them. Allow space for their
+   combined size. Before creating, clearing or filling any target, a helper
+   with no volume mounted verifies every copy’s tree digest and entry count
+   against the manifest. Extraction reads those same copies. The backup id is the sha256
    of `manifest.json`.
 2. **The source project and names.** The backup's `composeProjectSha256`
    must equal the sha256 of this instance's resolved Compose project name,

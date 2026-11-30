@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readFile, rm, stat } from "node:fs/promises";
+import { cp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { DATA_BACKUP_DIGEST_SCRIPT } from "../../../src/lib/data-backup-format.ts";
@@ -325,6 +325,7 @@ async function interruptedBetweenTargets(
     "rm",
     ...keys.map((key) => `${fixture.name}_${key}`),
   ]);
+  await refuseCorruptBackup(ctx, fixture, path, keys);
   const full = await importData(ctx, fixture, path, []);
   expect({
     that: full.data?.volumes?.length === 2,
@@ -393,6 +394,48 @@ async function interruptedBetweenTargets(
     message: "a volume emptied after its restore should refuse and stay empty",
     result: refused,
   });
+}
+
+/** Tar bytes are intact, but the second archive's recorded tree digest is wrong. */
+async function refuseCorruptBackup(
+  ctx: ScenarioContext,
+  fixture: MonorepoFixture,
+  backup: string,
+  keys: readonly string[]
+): Promise<void> {
+  const corrupt = join(ctx.tempRoot, "corrupt-backup");
+  await cp(backup, corrupt, {
+    recursive: true,
+    errorOnExist: true,
+    force: false,
+  });
+  const path = join(corrupt, "manifest.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.volumes[1].contentDigest = "0".repeat(64);
+  await writeFile(path, JSON.stringify(manifest));
+  const result = await ctx.cli({
+    args: ["data", "import", corrupt, "--json"],
+    cwd: fixture.root,
+    timeoutMs: TIMEOUT_MS,
+  });
+  const refusal = extractJsonObject<Envelope>({ text: result.stdout });
+  expect({
+    that: result.exitCode === 1 && refusal?.error?.code === "E_BACKUP_INVALID",
+    message: "refuse a corrupt second archive before restoring the first",
+  });
+  const listed = await docker(ctx, ["volume", "ls", "--format", "{{.Name}}"]);
+  expectExit({
+    result: listed,
+    codes: [0],
+    message: "list volumes after refusal",
+  });
+  const names = new Set(listed.stdout.trim().split("\n"));
+  for (const key of keys) {
+    expect({
+      that: !names.has(`${fixture.name}_${key}`),
+      message: `the refused import must leave ${key} absent`,
+    });
+  }
 }
 
 function composeFile(fixture: MonorepoFixture): string {

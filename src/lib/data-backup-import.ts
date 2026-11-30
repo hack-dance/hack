@@ -10,7 +10,9 @@ import {
 } from "./data-backup-deadlines.ts";
 import type { DataBackupDocker } from "./data-backup-docker.ts";
 import {
+  DATA_BACKUP_ARCHIVE_DIGEST_SCRIPT,
   type DataBackupVolume,
+  dataBackupHelperImage,
   dataBackupNameSha256,
 } from "./data-backup-format.ts";
 import {
@@ -19,15 +21,24 @@ import {
   requireStep,
   type VolumeReferences,
   withHeldVolume,
+  withTrackedContainer,
   withVolumeReferences,
 } from "./data-backup-held-volume.ts";
-import { parseJsonText, refuseRunning } from "./data-backup-helper.ts";
+import {
+  helperContainerName,
+  parseJsonText,
+  parseTreeDigest,
+  refuseRunning,
+} from "./data-backup-helper.ts";
 import {
   foreignMountError,
   type MountMonitor,
   startMountMonitor,
 } from "./data-backup-mount-monitor.ts";
-import { type VerifiedBackup, verifyDataBackup } from "./data-backup-verify.ts";
+import {
+  type VerifiedBackup,
+  withVerifiedDataBackup,
+} from "./data-backup-verify.ts";
 import {
   COMPOSE_PROJECT_LABEL,
   COMPOSE_VOLUME_LABEL,
@@ -192,8 +203,16 @@ type Context = {
 export async function importProjectData(
   input: DataImportInput
 ): Promise<DataImportResult> {
+  return await withVerifiedDataBackup(input.backupPath, (backup) =>
+    importVerifiedBackup(input, backup)
+  );
+}
+
+async function importVerifiedBackup(
+  input: DataImportInput,
+  backup: VerifiedBackup
+): Promise<DataImportResult> {
   const deadlines = input.deadlines ?? resolveDataBackupDeadlines();
-  const backup = await verifyDataBackup(input.backupPath);
   const config = await input.docker.capture([
     ...input.composeArgs,
     "config",
@@ -382,6 +401,83 @@ async function importWithin(
   return restored.volumes;
 }
 
+/** Check every archive tree with export's parser in a helper with no target mounted. */
+async function verifyArchiveTrees(context: Context): Promise<void> {
+  const {
+    backup,
+    deadlines,
+    helpers,
+    input: { docker },
+  } = context;
+  for (const volume of backup.manifest.volumes) {
+    const step = {
+      label: volume.key,
+      action: "verify the archive of",
+      timeoutMs: deadlines.stepMs,
+      consequence: "nothing was written to any volume.",
+      redactValues: docker.redactValues,
+    };
+    await withTrackedContainer(
+      {
+        docker,
+        deadlines,
+        helpers,
+        name: `${helperContainerName("import")}-verify`,
+        createTimeoutMs: deadlines.stepMs,
+        createArgs: [
+          "--interactive",
+          "--network",
+          "none",
+          "--log-driver",
+          "none",
+          "--pull",
+          "missing",
+          "--read-only",
+          "--security-opt",
+          "no-new-privileges",
+          "--label",
+          "io.hack.data-backup=import",
+          "--env",
+          "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0",
+          "--entrypoint",
+          "bun",
+          dataBackupHelperImage(),
+          "-e",
+          DATA_BACKUP_ARCHIVE_DIGEST_SCRIPT,
+        ],
+        checkCreate: (result) => {
+          requireStep({ ...step, result });
+        },
+      },
+      async (container) => {
+        const result = await docker.streamFromFile({
+          argv: ["docker", "start", "--attach", "--interactive", container],
+          path: join(backup.archiveDir, volume.file),
+          timeoutMs: deadlines.stepMs,
+        });
+        // The archive parser exits 3 when the tar is malformed.
+        if (result.exitCode === 3) {
+          throw new HackCliError({
+            code: "E_BACKUP_INVALID",
+            message: `${volume.file} is not a readable backup archive. Nothing was written to any volume.`,
+          });
+        }
+        requireStep({ ...step, result });
+        const tree = parseTreeDigest({ ...step, stdout: result.stdout });
+        if (
+          tree.digest !== volume.contentDigest ||
+          tree.entries !== volume.entries
+        ) {
+          throw new HackCliError({
+            code: "E_BACKUP_INVALID",
+            message: `${volume.file} does not match the tree digest and entry count in manifest.json. Nothing was written to any volume.`,
+          });
+        }
+      }
+    );
+  }
+}
+
 /**
  * Restore every prepared target, then run the window's last checks: the
  * running check, the end of the event window, destroy and create events of
@@ -402,6 +498,7 @@ async function restoreWithinWindow(opts: {
   const { context, selected, monitor, watched, stopCommand, prove } = opts;
   const { input, plan } = context;
   const targets = await prepareTargets(context, selected);
+  await verifyArchiveTrees(context);
   const composeVersion = targets.some((target) => target.kind === "created")
     ? await readComposeVersion(input.docker)
     : null;
@@ -960,7 +1057,7 @@ async function restoreTarget(
       }
       const extracted = await held.execFromFile(
         ["tar", "--numeric-owner", "-xpf", "-", "-C", "/v"],
-        join(context.backup.path, target.volume.file)
+        join(context.backup.archiveDir, target.volume.file)
       );
       if (extracted.exitCode !== 0) {
         await writeJournal(context, target, "failed");

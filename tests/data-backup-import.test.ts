@@ -180,6 +180,66 @@ describe("backup verification runs before any effect", () => {
     expect(fake.volumes.get("shop__data")?.content).toBe("rows-_data");
   });
 
+  test.each([
+    "contentDigest",
+    "entries",
+    "malformed tar",
+  ] as const)("a later archive with invalid %s is refused before the first volume write", async (field) => {
+    const dir = await writeBackup({ keys: ["db", "cache"] });
+    const manifestPath = join(dir, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const later = manifest.volumes[1];
+    if (field === "malformed tar") {
+      const bytes = "bad archive";
+      await writeFile(join(dir, later.file), bytes);
+      later.tarBytes = bytes.length;
+      later.tarSha256 = sha(bytes);
+    } else {
+      later[field] =
+        field === "entries" ? later.entries + 1 : sha("different tree");
+    }
+    await writeFile(manifestPath, JSON.stringify(manifest));
+    const fake = engine();
+    fake.volume("shop_db", { labels: OWNED("db"), content: "" });
+    const error = await caught(importProjectData(input(fake, dir)));
+    expect(error.code).toBe("E_BACKUP_INVALID");
+    expect(error.message).toContain("cache.tar");
+    expect(writes(fake)).toEqual([]);
+    expect(fake.volumes.get("shop_db")?.content).toBe("");
+    expect(fake.volumes.has("shop_cache")).toBe(false);
+    expect(await journal("db")).toBeNull();
+    expect(fake.leftovers()).toEqual([]);
+  });
+
+  test("changing the original tar after verification cannot change the restore", async () => {
+    const dir = await writeBackup({ keys: ["db"] });
+    const fake = engine();
+    const docker = fake.docker();
+    const verified = new Set<string>();
+    await importProjectData(
+      input(fake, dir, {
+        docker: {
+          ...docker,
+          streamFromFile: async (opts) => {
+            if (opts.argv.includes("-xpf")) {
+              await writeFile(join(dir, "db.tar"), "tar:changed");
+              expect(verified.has(opts.path)).toBe(true);
+            }
+            const result = await docker.streamFromFile(opts);
+            if (opts.argv[1] === "start") {
+              verified.add(opts.path);
+            }
+            return result;
+          },
+        },
+      })
+    );
+    expect(fake.volumes.get("shop_db")?.content).toBe("rows-db");
+    for (const path of verified) {
+      expect(await Bun.file(path).exists()).toBe(false);
+    }
+  });
+
   test("an interrupted .partial export is refused", async () => {
     const dir = await writeBackup({
       keys: ["db"],
@@ -684,8 +744,10 @@ describe("binding, deadlines and cleanup", () => {
       streamFromFile: async (
         opts: Parameters<typeof docker.streamFromFile>[0]
       ) => {
-        await docker.streamFromFile(opts);
-        return { exitCode: FAKE_TIMEOUT_EXIT, stdout: "", stderr: "" };
+        const result = await docker.streamFromFile(opts);
+        return opts.argv.includes("-xpf")
+          ? { exitCode: FAKE_TIMEOUT_EXIT, stdout: "", stderr: "" }
+          : result;
       },
     };
     const error = await caught(
@@ -813,7 +875,7 @@ describe("helper containers are tracked by ID, never by name", () => {
         reuser = fake.createForeign(markerNames(fake)[0] ?? "");
         // Live now: the target's reference, then the write hold.
         live = fake.created
-          .filter((entry) => !entry.name.endsWith("-start"))
+          .filter((entry) => fake.containers.has(entry.id))
           .map((entry) => entry.id);
         firstCall = fake.calls.length;
         const handler = process

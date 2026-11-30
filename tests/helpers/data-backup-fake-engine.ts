@@ -417,6 +417,9 @@ export class FakeEngine {
       },
       streamFromFile: async ({ argv, path }) => {
         this.calls.push([...argv]);
+        if (argv[1] === "start" && argv.includes("--interactive")) {
+          return await this.verifyArchive(argv, path);
+        }
         const container = argv[argv.indexOf("exec") + 2] ?? "";
         const { held, volume } = this.exec(container, argv.slice(4));
         if (!(held?.running && volume)) {
@@ -441,6 +444,27 @@ export class FakeEngine {
       },
       watch: (argv, onLine) => this.events.watch(argv, onLine),
     };
+  }
+
+  private async verifyArchive(
+    argv: readonly string[],
+    path: string
+  ): Promise<DataBackupProcessResult> {
+    const helper = this.containers.get(argv.at(-1) ?? "");
+    if (!helper?.name.endsWith("-verify") || helper.volume !== null) {
+      return fail("not an archive verification helper");
+    }
+    const tar = await readFile(path, "utf8");
+    return tar.startsWith("tar:")
+      ? ok(
+          JSON.stringify({
+            algorithm: "hack.tree-digest.v1",
+            entries: 3,
+            excludedSockets: 0,
+            digest: sha(tar.slice(4)),
+          })
+        )
+      : fail("invalid archive", 3);
   }
 
   capture(argv: readonly string[]): DataBackupProcessResult {

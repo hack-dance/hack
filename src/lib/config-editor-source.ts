@@ -91,10 +91,10 @@ export function hasPrivateOverlayValue(
   return false;
 }
 
-function secretProperty(key: string): boolean {
+function secretProperty(key: string, objectValue = false): boolean {
   // OAuth routing configuration is an object of public settings.
   return (
-    key !== "oauth" &&
+    !(key === "oauth" && objectValue) &&
     key !== "secretsprovider" &&
     key !== "secretsProvider" &&
     isConfigSecret(key, null)
@@ -208,7 +208,8 @@ function jsonSecretRanges(
     return true;
   }
   if (
-    (typeof key === "string" && secretProperty(key)) ||
+    (typeof key === "string" &&
+      secretProperty(key, path.length === 1 && node.type === "object")) ||
     (node.type === "string" &&
       (privateProjectCommand(path) ||
         isConfigSecret("", node.value) ||
@@ -339,7 +340,7 @@ function yamlSecretRanges(
       if (
         !(
           privateKeys.has(key) ||
-          secretProperty(key) ||
+          secretProperty(key, isMap(node)) ||
           (compose &&
             (PRIVATE_COMPOSE_FIELDS.test(key) || CADDY_HEADER.test(key)))
         )

@@ -711,6 +711,72 @@ test("show omits credential-bearing map keys from legacy project data and env pr
   });
 });
 
+test("JSON Config reports mask opaque OAuth values and retain object routing settings", async () => {
+  const f = await fixture();
+  const marker = "fixture-opaque-value";
+  const file = join(f.project, "hack.config.json");
+  const masked = "[redacted:1]";
+  for (const [oauth, expected] of [
+    [marker, masked],
+    [[marker], masked],
+    [
+      { enabled: true, tld: "oauth.hack", token: marker },
+      { enabled: true, tld: "oauth.hack", token: masked },
+    ],
+  ] as const) {
+    const original = JSON.stringify({ name: "storefront", oauth });
+    await writeFile(file, original);
+    const report = await show(f.root, f.main);
+    expect(JSON.stringify(report).includes(marker)).toBe(false);
+    expect(report.project).toEqual({ name: "storefront", oauth: expected });
+    const layer = report.layers.find((item) => item.id === "1");
+    expect(layer?.hidden).toBe(true);
+    expect(JSON.parse(layer?.source ?? "null")).toEqual(report.project);
+    const applied = await cli({
+      root: f.root,
+      cwd: f.main,
+      args: ["apply"],
+      patch: {
+        base: bases(report),
+        changes: [
+          {
+            kind: "source",
+            layer: "1",
+            text: layer?.source?.replace("storefront", "updated"),
+          },
+        ],
+      },
+    });
+    expect(applied.payload.ok).toBe(true);
+    expect(
+      (await readFile(file, "utf8")) ===
+        original.replace("storefront", "updated")
+    ).toBe(true);
+  }
+});
+
+test("Compose Source masks scalar OAuth environment entries in both syntaxes", async () => {
+  const f = await fixture();
+  const marker = "fixture-opaque-compose-value";
+  const file = join(f.project, "docker-compose.yml");
+  const text = [
+    "services:",
+    "  api:",
+    "    environment:",
+    `      oauth: ${marker}`,
+    "  worker:",
+    "    environment:",
+    `      - oauth=${marker}`,
+  ].join("\n");
+  await writeFile(file, text);
+  const report = await show(f.root, f.main);
+  const layer = report.layers.find((item) => item.id === "2");
+  expect(JSON.stringify(report).includes(marker)).toBe(false);
+  expect(layer?.source).toContain('oauth: "[redacted:1]"');
+  expect(layer?.source).toContain('- "[redacted:2]"');
+  expect((await readFile(file, "utf8")) === text).toBe(true);
+});
+
 test("legacy OAuth reports redact scalar credentials and preserve routing settings", async () => {
   const f = await fixture();
   const credential = `ghp_${"FixtureOnly".repeat(4)}`;

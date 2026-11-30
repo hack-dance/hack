@@ -53,6 +53,7 @@ import {
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
+  NativeAuthoredHookInputsUnavailableError,
   NativeAuthoredHookUnknownError,
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredTakeoverRequiredError,
@@ -1150,6 +1151,10 @@ async function requestOwnerCleanup(
       owner.ready.record.receipt,
       "cleanup"
     ).receipt;
+    // The owner answers only after it retired its publication: the mark
+    // records that answer, so a crash from here on resumes the takeover. An
+    // owner that kept its publication never answered and is never marked.
+    await store.takeoverMark.write(owner.run);
   } catch (error) {
     if (signal?.aborted) {
       return refused();
@@ -1230,8 +1235,6 @@ async function selectTakeoverIntent(opts: TakeoverOptions): Promise<Intent> {
     receipt = await inspectRemoved(opts, ready.record.receipt, run, store);
   } else {
     await takeoverBefore(takeover, hooks);
-    // The mark comes first: a run without it never resumes a takeover.
-    await store.takeoverMark.write(run);
     receipt = await requestOwnerCleanup(opts);
   }
   await takeoverAfter(store, run, takeover, hooks);
@@ -1392,7 +1395,16 @@ async function selectFirstIntent(opts: {
     }
     try {
       return await selectTakeoverIntent({ ...opts, owner, resume: true });
-    } catch {
+    } catch (resumeError) {
+      // A resume that applied but stops at a named step says so; one that
+      // does not apply (the run is not removed) keeps the original refusal.
+      if (
+        resumeError instanceof NativeAuthoredHookUnknownError ||
+        resumeError instanceof NativeAuthoredHookInputsUnavailableError ||
+        resumeError instanceof NativeAuthoredStopOwnerStillStoppingError
+      ) {
+        throw resumeError;
+      }
       throw error;
     }
   }

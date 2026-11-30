@@ -1806,3 +1806,230 @@ originalCase(
     }
   }
 );
+
+/** A fake runtime for a hook takeover: the owner answers its cleanup once. */
+function takeoverRuntime(
+  current: Awaited<ReturnType<typeof hookFixture>>,
+  order: string[],
+  opts: { readonly refuseCleanup?: boolean } = {}
+): typeof invokeNativeRuntime {
+  return async (request) => {
+    if (request.args[2] === "control" && request.args[6] === "cleanup") {
+      order.push("cleanup");
+      if (opts.refuseCleanup) {
+        throw new NativeRuntimeRequestError({
+          message: "Native cleanup refused; values omitted.",
+          nativeCode: "engine_stop_failed",
+        });
+      }
+      process.kill(current.native, "SIGKILL");
+      return {
+        version: 2,
+        kind: "native-graph-control-reply",
+        run: "a".repeat(32),
+        review: receipt().review.review_id,
+        result: { outcome: "cleaned", receipt: removed() },
+      };
+    }
+    if (request.args[2] === "inspect") {
+      return { receipt: removed(), observations: { web: null } };
+    }
+    if (request.args[2] === "recovery-selection") {
+      order.push("recovery-selection");
+      // The owner retired its publication: no recovery selection exists.
+      throw new NativeRuntimeRequestError({
+        message: "Native recovery selection refused; values omitted.",
+        nativeCode: "graph_owner_absent",
+      });
+    }
+    throw new Error(`unexpected native request ${request.args.join(" ")}`);
+  };
+}
+function hookResult(
+  exitCode = 0,
+  outcome: "complete" | "uncertain" = "complete"
+) {
+  return { outcome, exitCode, timedOut: false, canceled: false } as const;
+}
+function killed(pid: number) {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
+originalCase(
+  "HACK-2780: a takeover interrupted after the owner answered resumes from its mark; an unmarked exited owner keeps its refusal",
+  async () => {
+    const current = await hookFixture();
+    const order: string[] = [];
+    const options = {
+      scope: current.scope,
+      runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+      timeoutMs: 30_000,
+      request: takeoverRuntime(current, order),
+    };
+    try {
+      // The command dies while preparing down.after, after the cleanup.
+      await expect(
+        recoverNativeAuthoredProject({
+          ...options,
+          takeover: {
+            prepareHook: async (input) => {
+              if (input.phase === "down.after") {
+                throw new Error("interrupted");
+              }
+              return () => {
+                order.push(input.phase);
+                return Promise.resolve(hookResult());
+              };
+            },
+          },
+        })
+      ).rejects.toThrow();
+      expect(order).toEqual(["down.before", "cleanup"]);
+      const mark = join(current.dir, `${"a".repeat(32)}.takeover.json`);
+      expect(await Bun.file(mark).exists()).toBe(true);
+      order.length = 0;
+      const result = await recoverNativeAuthoredProject({
+        ...options,
+        takeover: {
+          prepareHook: async (input) => () => {
+            order.push(input.phase);
+            return Promise.resolve(hookResult());
+          },
+        },
+      });
+      expect(result.receipt.phase).toBe("removed");
+      // No second cleanup and no second down.before: only the owed after.
+      expect(order).toEqual(["recovery-selection", "down.after"]);
+      expect(await Bun.file(mark).exists()).toBe(false);
+    } finally {
+      killed(current.native);
+    }
+    // Without the mark, an exited owner's refusal is kept and nothing runs.
+    const other = await hookFixture();
+    const seen: string[] = [];
+    try {
+      killed(other.native);
+      await Bun.sleep(100);
+      await expect(
+        recoverNativeAuthoredProject({
+          scope: other.scope,
+          runtime: { binary: "/bin/sleep", home: other.scope.nativeHome },
+          timeoutMs: 30_000,
+          request: takeoverRuntime(other, seen),
+          takeover: {
+            prepareHook: () => {
+              throw new Error("No hook may run.");
+            },
+          },
+        })
+      ).rejects.toThrow();
+      expect(seen).toEqual(["recovery-selection"]);
+    } finally {
+      killed(other.native);
+    }
+  }
+);
+
+originalCase(
+  "HACK-2780: changed hooks veto like a failure, an uncertain hook blocks by name, and a live owner's refused cleanup stays unconfirmed",
+  async () => {
+    const {
+      NativeAuthoredHookChangedError,
+      NativeAuthoredHookUnknownError,
+      NativeAuthoredDownBeforeFailedError,
+      NativeAuthoredStopOwnerStillStoppingError,
+    } = await import("../src/backends/native-authored-stop-errors.ts");
+    const scopeOf = (current: Awaited<ReturnType<typeof hookFixture>>) => ({
+      scope: current.scope,
+      runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+      timeoutMs: 30_000,
+    });
+    // Changed hooks: journaled as not run, so the next down forces the stop.
+    const changed = await hookFixture();
+    const order: string[] = [];
+    try {
+      await expect(
+        recoverNativeAuthoredProject({
+          ...scopeOf(changed),
+          request: takeoverRuntime(changed, order),
+          takeover: {
+            prepareHook: () => {
+              throw new NativeAuthoredHookChangedError();
+            },
+          },
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredHookChangedError);
+      expect(order).toEqual([]);
+      const kinds: string[] = [];
+      await recoverNativeAuthoredProject({
+        ...scopeOf(changed),
+        request: takeoverRuntime(changed, order),
+        takeover: {
+          prepareHook: () => {
+            throw new Error("A forced stop runs no hook.");
+          },
+          onTakeover: (kind) => kinds.push(kind),
+        },
+      });
+      expect(kinds).toEqual(["forced"]);
+      expect(order).toEqual(["cleanup"]);
+    } finally {
+      killed(changed.native);
+    }
+    // An uncertain down.before: its outcome is never inferred.
+    const uncertain = await hookFixture();
+    try {
+      await expect(
+        recoverNativeAuthoredProject({
+          ...scopeOf(uncertain),
+          request: takeoverRuntime(uncertain, []),
+          takeover: {
+            prepareHook: async () => () =>
+              Promise.resolve(hookResult(0, "uncertain")),
+          },
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredDownBeforeFailedError);
+      await expect(
+        recoverNativeAuthoredProject({
+          ...scopeOf(uncertain),
+          request: takeoverRuntime(uncertain, []),
+          takeover: {
+            prepareHook: () => {
+              throw new Error("No hook may run.");
+            },
+          },
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredHookUnknownError);
+      process.kill(uncertain.native, 0);
+    } finally {
+      killed(uncertain.native);
+    }
+    // A live owner that refuses its cleanup: unconfirmed, not "still stopping".
+    const refusing = await hookFixture();
+    try {
+      const failure = await recoverNativeAuthoredProject({
+        ...scopeOf(refusing),
+        request: takeoverRuntime(refusing, [], { refuseCleanup: true }),
+        takeover: {
+          prepareHook: async () => () => Promise.resolve(hookResult()),
+        },
+      }).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect(failure).not.toBeInstanceOf(
+        NativeAuthoredStopOwnerStillStoppingError
+      );
+      process.kill(refusing.native, 0);
+      expect(
+        await Bun.file(
+          join(refusing.dir, `${"a".repeat(32)}.takeover.json`)
+        ).exists()
+      ).toBe(false);
+    } finally {
+      killed(refusing.native);
+    }
+  }
+);

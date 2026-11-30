@@ -38,6 +38,7 @@ import { NativeAuthoredProjectNotStartedError } from "../backends/native-authore
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
+  NativeAuthoredHookInputsUnavailableError,
   NativeAuthoredHookUnknownError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
@@ -573,6 +574,13 @@ function lostFrontendRefusal(
         "Native project down.before was not run, so nothing was stopped: the project's hooks or project file changed since it started, and the project is still running. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks.",
     });
   }
+  if (error instanceof NativeAuthoredHookInputsUnavailableError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message:
+        "Native project down hook could not be prepared, so nothing was stopped: the project file or its environment selection cannot be read now, and the project is still running. Its foreground hack up was lost earlier. Fix the project file or environment, then run hack down again.",
+    });
+  }
   if (error instanceof NativeAuthoredHookUnknownError) {
     return new HackCliError({
       code: "E_LIFECYCLE_FAILED",
@@ -609,6 +617,10 @@ function commandFailure(options: {
   }
   if (options.mode === "recovery" || options.mode === "stop") {
     if (options.signal.aborted) {
+      if (options.error instanceof NativeAuthoredDownBeforeFailedError) {
+        // HACK-2780: a Ctrl-C during the takeover's down.before cancels it.
+        logger.info({ message: NATIVE_AUTHORED_DOWN_BEFORE_INTERRUPTED });
+      }
       return interruptedExit(options.signal);
     }
     const lost = lostFrontendRefusal(options.error, options.mode);
@@ -809,6 +821,10 @@ async function noteStartedPoolOnFailure<T>(
     throw error;
   }
 }
+
+/** Shown when a Ctrl-C canceled a takeover's `down.before` (HACK-2780). */
+export const NATIVE_AUTHORED_DOWN_BEFORE_INTERRUPTED =
+  "down.before was interrupted, so nothing was stopped and the project is still running. The next hack down stops it without its down hooks.";
 
 /** What plain `hack down` says when it takes over a lost frontend's stop (HACK-2780). */
 export const NATIVE_AUTHORED_TAKEOVER_NOTES = {

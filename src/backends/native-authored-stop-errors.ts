@@ -105,3 +105,17 @@ export class NativeAuthoredHookUnknownError extends Error {
     this.name = "NativeAuthoredHookUnknownError";
   }
 }
+
+/**
+ * The run's inputs cannot be acquired for a takeover's down hook (HACK-2780):
+ * its project file or environment selection cannot be read now. Nothing was
+ * journaled or stopped; the same command works once they can be read again.
+ */
+export class NativeAuthoredHookInputsUnavailableError extends Error {
+  constructor() {
+    super(
+      "Native hook inputs are unavailable; nothing was run. Values omitted."
+    );
+    this.name = "NativeAuthoredHookInputsUnavailableError";
+  }
+}

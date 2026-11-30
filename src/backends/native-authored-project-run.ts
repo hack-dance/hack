@@ -57,6 +57,7 @@ import type { NativeAuthoredProcessIncarnation } from "./native-authored-process
 import {
   NativeAuthoredDownBeforeFailedError,
   NativeAuthoredHookChangedError,
+  NativeAuthoredHookInputsUnavailableError,
   NativeAuthoredHookUnknownError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
@@ -476,6 +477,7 @@ async function storage<T>(
       error instanceof NativeAuthoredTakeoverRequiredError ||
       error instanceof NativeAuthoredHookChangedError ||
       error instanceof NativeAuthoredHookUnknownError ||
+      error instanceof NativeAuthoredHookInputsUnavailableError ||
       error instanceof NativeAuthoredReservedStartError ||
       isNativeEnvironmentNameError(error)
     ) {
@@ -582,9 +584,10 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
     /** Stop and retire the run's host processes, after native Removed. */
     readonly retireHostProcesses: (run: string) => Promise<void>;
     /**
-     * The durable mark a takeover writes before it sends the owner its
-     * cleanup (HACK-2780): only a run that carries it may resume a takeover
-     * from its removed receipt, never one whose owner kept its publication.
+     * The durable mark a takeover writes once the owner answered its cleanup
+     * (HACK-2780), which the owner does only after retiring its publication:
+     * only a run that carries it may resume a takeover from its removed
+     * receipt, never one whose owner kept its publication.
      */
     readonly takeoverMark: {
       readonly write: (run: string) => Promise<void>;

@@ -2090,7 +2090,7 @@ violates `BeforeGatesStop`, `replay-before` `HooksAtMostOnce`,
 `AfterOnlyAfterRemoved` and `unmarked-resume` (a resume that ignores the
 takeover mark, `MarkGate = FALSE`) `DoneIsStopped`: `RecoverFlake` refuses the
 dead-owner recovery once though the publication is there, and only a run that
-carries the mark written before `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
+carries the mark written once the owner answered its `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
 killed during its own stop, the runtime's proofs and the real VM are outside the
 model.
 

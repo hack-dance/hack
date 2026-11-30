@@ -44,8 +44,9 @@
 \*                 no recovery selection; a removed run resumes the takeover
 \*   RecoverFlake  the dead-owner recovery refuses once though the publication
 \*                 is there; only a run carrying the takeover mark
-\*                 (store.takeoverMark, written before Cleanup, removed when
-\*                 the intent is committed) resumes (MarkGate = FALSE: any)
+\*                 (store.takeoverMark, written once the owner answered its
+\*                 cleanup, removed when the intent is committed) resumes
+\*                 (MarkGate = FALSE: any)
 \*   Rerun         the user follows a named refusal
 EXTENDS Naturals, TLC
 CONSTANTS Watch, Keep, Wait, AdmitRemoved, Hup, MaxPolls,

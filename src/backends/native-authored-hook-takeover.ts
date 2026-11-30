@@ -12,7 +12,10 @@ import {
 import { hookSelection } from "./native-authored-hook-lifecycle.ts";
 import type { NativeAuthoredStopTakeover } from "./native-authored-project-recovery.ts";
 import type { NativeAuthoredProjectRunScope } from "./native-authored-project-run.ts";
-import { NativeAuthoredHookChangedError } from "./native-authored-stop-errors.ts";
+import {
+  NativeAuthoredHookChangedError,
+  NativeAuthoredHookInputsUnavailableError,
+} from "./native-authored-stop-errors.ts";
 
 /**
  * The part of a lost frontend's stop that only a CLI can do (HACK-2780):
@@ -25,8 +28,9 @@ export function nativeAuthoredStopTakeover(opts: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly httpsPort: number | null;
   /**
-   * The command's second interrupt, as for the frontend's own down hooks: a
-   * first Ctrl-C ends the command after the running hook, never the hook.
+   * Cancels a running hook's preparation and supervision. A Ctrl-C during a
+   * hook also reaches the hook's group, as for the frontend's own down hooks
+   * during their stop, and cancels it.
    */
   readonly hookSignal: AbortSignal;
   readonly onTakeover?: NativeAuthoredStopTakeover["onTakeover"];
@@ -37,19 +41,27 @@ export function nativeAuthoredStopTakeover(opts: {
     onDownAfterFailed: opts.onDownAfterFailed,
     async prepareHook(input) {
       const signal = opts.hookSignal;
-      const inputs = await acquireNativeExecutionInputs({
-        projectRoot: opts.scope.projectRoot,
-        profiles: input.profiles,
-        explicitOverlay: input.overlay,
-        compilerBranch: opts.scope.branch ?? undefined,
-        runtimeMetadata: {
-          branch: opts.scope.branch,
-          httpsPort: opts.httpsPort,
-        },
-        signal,
-        // Down hooks are not part of startup: the compiler's largest budget.
-        compilerTimeoutMs: () => NATIVE_CONFIG_COMPILER_MAX_TIMEOUT_MS,
-      });
+      let inputs: Awaited<ReturnType<typeof acquireNativeExecutionInputs>>;
+      try {
+        inputs = await acquireNativeExecutionInputs({
+          projectRoot: opts.scope.projectRoot,
+          profiles: input.profiles,
+          explicitOverlay: input.overlay,
+          compilerBranch: opts.scope.branch ?? undefined,
+          runtimeMetadata: {
+            branch: opts.scope.branch,
+            httpsPort: opts.httpsPort,
+          },
+          signal,
+          // Down hooks are not part of startup: the compiler's largest budget.
+          compilerTimeoutMs: () => NATIVE_CONFIG_COMPILER_MAX_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (signal.aborted) {
+          throw error;
+        }
+        throw new NativeAuthoredHookInputsUnavailableError();
+      }
       if (
         createHash("sha256").update(hookSelection(inputs)).digest("hex") !==
           input.selection ||

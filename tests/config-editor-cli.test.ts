@@ -338,6 +338,50 @@ test("refuses generated layers and rejects an invalid prospective source with a 
   ).toBe(compose);
 });
 
+test("an absent optional Compose dependency allows an unrelated Config save", async () => {
+  const f = await fixture();
+  const path = join(f.project, "docker-compose.yml");
+  const optional = "cache: {condition: service_started, required: false}";
+  const text = compose.replace(
+    "depends_on: [api]",
+    `depends_on: {${optional}}`
+  );
+  await writeFile(path, text);
+  const report = await show(f.root, f.main);
+  expect(
+    report.services.find((service) => service.name === "web")?.depends_on
+  ).toEqual(["cache"]);
+  const result = await cli({
+    root: f.root,
+    cwd: f.main,
+    args: ["apply"],
+    patch: {
+      base: bases(report),
+      changes: [{ layer: "1", kind: "project", path: "name", value: "shop" }],
+    },
+  });
+  expect(result.code).toBe(0);
+  expect((await show(f.root, f.main)).project.name).toBe("shop");
+  expect(await readFile(path, "utf8")).toBe(text);
+
+  for (const required of ["", ", required: true"]) {
+    await writeFile(
+      path,
+      text.replace(
+        optional,
+        `${optional}, db: {condition: service_started${required}}`
+      )
+    );
+    const invalid = await show(f.root, f.main);
+    expect(invalid.issues).toContainEqual(
+      expect.objectContaining({
+        path: ["services", "web", "depends_on"],
+        message: "depends_on names a service that is not defined: db",
+      })
+    );
+  }
+});
+
 test("show reports missing, unreadable JSON and read-only layers distinctly", async () => {
   const f = await fixture();
   expect((await show(f.root, f.root)).state).toBe("missing");

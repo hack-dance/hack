@@ -747,8 +747,9 @@ function validDependencyCondition(value: unknown, complete: boolean): boolean {
 function composeDependencyIssue(
   source: ComposeSource,
   service: string,
-  dependencies: readonly string[]
+  dependsOn: unknown
 ): ConfigIssue | null {
+  const dependencies = serviceNames(dependsOn);
   const path = ["services", service, "depends_on"];
   if (dependencies.includes(service)) {
     return composeFieldIssue(
@@ -760,9 +761,11 @@ function composeDependencyIssue(
   if (!source.checksDependencies) {
     return null;
   }
-  const missing = dependencies.find(
-    (dependency) => !Object.hasOwn(source.services, dependency)
-  );
+  const missing = dependencies.find((dependency) => {
+    const options = isRecord(dependsOn) ? dependsOn[dependency] : undefined;
+    const required = !(isRecord(options) && options.required === false);
+    return required && !Object.hasOwn(source.services, dependency);
+  });
   if (missing === undefined) {
     return null;
   }
@@ -858,7 +861,7 @@ export function composeModel(opts: {
       return [];
     }
     const dependencies = serviceNames(service.depends_on);
-    issues.push(...composeServiceIssues(source, name, service, dependencies));
+    issues.push(...composeServiceIssues(source, name, service));
     const labels = composeLabels(service);
     const { routes, droppedAll } = resolveRoutes
       ? serviceRoutes({
@@ -922,8 +925,7 @@ export function composeModel(opts: {
 function composeServiceIssues(
   source: ComposeSource,
   name: string,
-  service: Record<string, unknown>,
-  dependencies: readonly string[]
+  service: Record<string, unknown>
 ): ConfigIssue[] {
   const issues: ConfigIssue[] = [];
   if (
@@ -942,7 +944,7 @@ function composeServiceIssues(
     service.depends_on,
     source.checksDependencies
   )
-    ? composeDependencyIssue(source, name, dependencies)
+    ? composeDependencyIssue(source, name, service.depends_on)
     : composeFieldIssue(
         source,
         ["services", name, "depends_on"],

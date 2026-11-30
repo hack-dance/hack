@@ -211,6 +211,29 @@ describe("backup verification runs before any effect", () => {
     expect(fake.leftovers()).toEqual([]);
   });
 
+  test("a changed tar with a matching rewritten sha256 creates no target volumes", async () => {
+    const dir = await writeBackup({ keys: ["db", "cache"] });
+    const manifestPath = join(dir, "manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const changed = manifest.volumes[1];
+    const bytes = "tar:rows-cachX";
+    expect(bytes.length).toBe(changed.tarBytes);
+    await writeFile(join(dir, changed.file), bytes);
+    changed.tarSha256 = sha(bytes);
+    await writeFile(manifestPath, JSON.stringify(manifest));
+
+    const fake = engine();
+    const error = await caught(importProjectData(input(fake, dir)));
+    expect(error.code).toBe("E_BACKUP_INVALID");
+    expect(error.message).toContain("cache.tar does not match the tree digest");
+    expect(writes(fake)).toEqual([]);
+    expect(fake.volumes.size).toBe(0);
+    for (const key of ["db", "cache"]) {
+      expect(await journal(key)).toBeNull();
+    }
+    expect(fake.leftovers()).toEqual([]);
+  });
+
   test("changing the original tar after verification cannot change the restore", async () => {
     const dir = await writeBackup({ keys: ["db"] });
     const fake = engine();

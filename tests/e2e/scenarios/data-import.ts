@@ -26,7 +26,11 @@ const KEY = "pgdata";
 
 type Envelope = {
   readonly ok?: boolean;
-  readonly error?: { readonly code?: string; readonly detail?: unknown };
+  readonly error?: {
+    readonly code?: string;
+    readonly message?: string;
+    readonly detail?: unknown;
+  };
   readonly data?: {
     readonly schema?: string;
     readonly backup?: string;
@@ -396,7 +400,7 @@ async function interruptedBetweenTargets(
   });
 }
 
-/** Tar bytes are intact, but the second archive's recorded tree digest is wrong. */
+/** Change a file's contents in the second tar and rewrite only the tar checksum. */
 async function refuseCorruptBackup(
   ctx: ScenarioContext,
   fixture: MonorepoFixture,
@@ -411,7 +415,18 @@ async function refuseCorruptBackup(
   });
   const path = join(corrupt, "manifest.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
-  manifest.volumes[1].contentDigest = "0".repeat(64);
+  const volume = manifest.volumes[1];
+  const tarPath = join(corrupt, volume.file);
+  const bytes = await readFile(tarPath);
+  const payload = bytes.indexOf(Buffer.from("nested\n"));
+  if (payload < 0) {
+    throw new Error(
+      "expected the exported tar to contain the fixture file d/n"
+    );
+  }
+  bytes.write("N", payload, "ascii");
+  await writeFile(tarPath, bytes);
+  volume.tarSha256 = createHash("sha256").update(bytes).digest("hex");
   await writeFile(path, JSON.stringify(manifest));
   const result = await ctx.cli({
     args: ["data", "import", corrupt, "--json"],
@@ -420,7 +435,12 @@ async function refuseCorruptBackup(
   });
   const refusal = extractJsonObject<Envelope>({ text: result.stdout });
   expect({
-    that: result.exitCode === 1 && refusal?.error?.code === "E_BACKUP_INVALID",
+    that:
+      result.exitCode === 1 &&
+      refusal?.error?.code === "E_BACKUP_INVALID" &&
+      refusal.error.message?.includes(
+        `${volume.file} does not match the tree digest`
+      ) === true,
     message: "refuse a corrupt second archive before restoring the first",
   });
   const listed = await docker(ctx, ["volume", "ls", "--format", "{{.Name}}"]);

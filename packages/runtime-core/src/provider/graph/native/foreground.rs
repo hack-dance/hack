@@ -447,24 +447,53 @@ fn pool_ended() -> CandidateError {
     )
 }
 
-/// This process remains supervised until TERM/INT, authenticated exact-run cleanup, or
-/// the end of its pool boot.
+/// The owner's own exit after it stopped its run because its frontend was lost
+/// (HACK-2775): a killed foreground `hack up`, or a closed terminal that took
+/// the frontend with it. The run is stopped with its data retained; the
+/// publication stays so the dead-owner recovery of `hack down` can prove this
+/// owner gone and retire the frontend's records, which only the frontend could
+/// otherwise retire.
+fn frontend_lost() -> CandidateError {
+    error(
+        "native_graph_frontend_lost",
+        "The foreground hack up of this run was lost; its owner stopped the run with data retained and exited, and hack down in its project finishes the stop. Values omitted.",
+    )
+}
+
+/// This process remains supervised until TERM/INT, the exit of its frontend,
+/// authenticated exact-run cleanup, or the end of its pool boot.
 /// Startup and cleanup use the owning native runtime; no Compose receipt is constructed.
 pub fn serve(
     candidate: &Candidate,
     prepared: selection::Prepared,
 ) -> Result<Receipt, CandidateError> {
-    serve_with_storage_tool(candidate, prepared, None)
+    serve_with_storage_tool(candidate, prepared, None, FrontendLoss::Stop)
+}
+/// What a ready owner does when its frontend exits (HACK-2775).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontendLoss {
+    /// `graph native serve`: stop the run with data retained, keep the
+    /// publication for the dead-owner recovery, and exit.
+    Stop,
+    /// `graph native frontend-serve`: the frontend owns the project's down
+    /// hooks and host processes, which a lost frontend can no longer run or
+    /// retire, so the owner keeps serving until it is asked to stop.
+    Ignore,
 }
 pub fn serve_with_storage_tool(
     candidate: &Candidate,
     prepared: selection::Prepared,
     storage_tool: Option<&StorageTool>,
+    frontend_loss: FrontendLoss,
 ) -> Result<Receipt, CandidateError> {
     prepared.assert_fresh(candidate)?;
     let read_pin = prepared.read_pin();
     let review = prepared.input().review().clone();
     let run = review.scope().run.to_owned();
+    // The frontend that started this owner (HACK-2775), recorded before any
+    // wait so a frontend lost during startup is never mistaken for launchd.
+    // SAFETY: read-only observation of this process's original supervisor.
+    let frontend = unsafe { libc::getppid() };
     let mut publication = owner::Publication::bind(candidate, &review)?;
     let signals = match signals::Events::new_descriptor(publication.descriptor()) {
         Ok(signals) => signals,
@@ -549,11 +578,30 @@ pub fn serve_with_storage_tool(
             .and_then(|_| stdout.flush())
             .map_err(|_| refused())?;
     }
+    // HACK-2775 (seen on a real VM): a ready owner whose foreground `hack up`
+    // was killed kept the run up with no frontend to stop it, and `hack down`
+    // refused. Like a Compose owner, it now watches its frontend once Ready
+    // and stops the run with data retained when the frontend goes. The watch
+    // starts only here: before Ready a lost frontend ends the startup through
+    // its Ready line, which no longer has a reader. A hook project's owner
+    // (`frontend-serve`) does not: its down hooks and host processes belong
+    // to the frontend, and stopping without them is a separate decision.
+    if frontend_loss == FrontendLoss::Stop {
+        signals.watch_started_frontend(frontend);
+    }
     let mut ended_seen = false;
     loop {
         match signals.wait_until(Some(Instant::now() + POOL_BOOT_CHECK))? {
             Wake::Signal | Wake::FrontendExit => {
                 let receipt = clean()?;
+                // Only the frontend retires its own records after a stop. With
+                // the frontend gone, keep the publication as the evidence the
+                // dead-owner recovery selects; finishing it would leave records
+                // that no command can retire. Checked after the cleanup, so a
+                // frontend lost during it counts too.
+                if signals::frontend_lost() {
+                    return Err(frontend_lost());
+                }
                 publication.finish()?;
                 return Ok(receipt);
             }

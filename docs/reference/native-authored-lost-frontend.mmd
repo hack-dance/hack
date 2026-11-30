@@ -1,0 +1,54 @@
+---
+title: AuthoredLostFrontend · lost up
+---
+stateDiagram-v2
+    direction TB
+    classDef live stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    [*] --> running : foreground up is Ready
+    running --> stopping : Hangup [SIGHUP]
+    running --> lost : Kill [SIGKILL]
+    lost --> stopping : BeginStop
+    stopping --> exited : FinishStop, Exit
+    stopping --> retired : Retire [frontend up]
+    exited --> wait : Down
+    lost --> wait : Down
+    wait --> wait : WaitOwner [owner runs]
+    wait --> refused : [running at bound]
+    refused --> wait : Rerun
+    wait --> recover : [owner exited]
+    recover --> retired : Recover
+    retired --> [*]
+
+    note right of lost
+        The owner watches its frontend
+        once Ready and stops the run
+        with data retained by itself.
+    end note
+    note right of exited
+        Frontend lost: the owner keeps
+        its publication, the evidence
+        the dead-owner recovery selects.
+    end note
+    note left of refused
+        INV NoDeadEnd: the refusal
+        says to wait for the owner,
+        then run hack down again.
+    end note
+    note left of retired
+        Records retired, data kept;
+        hack up starts again. SIGHUP
+        exits 129 as Compose does.
+    end note
+
+    class running live
+    class stopping wait
+    class lost wait
+    class exited wait
+    class wait wait
+    class recover wait
+    class retired ok
+    class refused fail

@@ -17,6 +17,8 @@ mod native_test;
 pub(in crate::provider::graph) mod publishers;
 pub(in crate::provider::graph) mod redelivery;
 pub use dependency_refresh::request as refresh_dependencies_request;
+#[cfg(all(test, feature = "native-config-plan"))]
+mod frontend_watch_tests;
 #[cfg(all(test, feature = "native-stream-relay"))]
 mod lifetime_tests;
 mod retained_data;

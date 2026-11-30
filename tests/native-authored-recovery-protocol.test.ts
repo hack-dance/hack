@@ -594,3 +594,42 @@ test("graph4 recovery mirrors enrolled data and installed tool admission without
     })
   ).toThrow();
 });
+test("HACK-2775: a readied run its own owner removed after its frontend was lost selects as removed, bound to Ready", () => {
+  const admitted = parseNativeAuthoredReceipt(receipt());
+  const removed = () => {
+    const selected = selection();
+    selected.receipt.phase = "removed";
+    for (const resource of Object.values(selected.receipt.resources)) {
+      resource.phase = "removed";
+    }
+    return selected;
+  };
+  const expected = parseNativeAuthoredRecoverySelection({
+    value: removed(),
+    admitted,
+  });
+  expect(expected.receipt.phase).toBe("removed");
+  // The recovery that follows reports the same membership Removed.
+  expect(
+    parseNativeAuthoredRecoveryResult({ value: result(), expected }).receipt
+      .phase
+  ).toBe("removed");
+  // A stop the owner did not finish stays refused, as does a member it did
+  // not remove or a foreign member.
+  for (const phase of ["stop-intent", "stopped", "removal-intent"]) {
+    const selected = removed();
+    selected.receipt.phase = phase;
+    expect(() =>
+      parseNativeAuthoredRecoverySelection({ value: selected, admitted })
+    ).toThrow("invalid");
+  }
+  const partial = removed();
+  partial.receipt.resources["container:web"].phase = "stopped";
+  const foreign = removed();
+  foreign.receipt.resources["container:web"].id = "9".repeat(64);
+  for (const selected of [partial, foreign]) {
+    expect(() =>
+      parseNativeAuthoredRecoverySelection({ value: selected, admitted })
+    ).toThrow("invalid");
+  }
+});

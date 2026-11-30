@@ -311,6 +311,11 @@ pub(super) fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, Can
             candidate,
             prepared,
             storage_tool.as_ref(),
+            if *action == "serve" {
+                native::foreground::FrontendLoss::Stop
+            } else {
+                native::foreground::FrontendLoss::Ignore
+            },
         )?)
         .map_err(|_| refused());
     }

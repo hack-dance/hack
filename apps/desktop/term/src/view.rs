@@ -845,20 +845,23 @@ impl TerminalView {
 fn apply_ghostty_colors(mut theme: TermTheme, look: &GhosttyLook) -> TermTheme {
     if let Some(fg) = look.foreground {
         theme.foreground = fg;
-        // Keep the inherited foreground cursor for configs that set only
-        // foreground. An explicit cursor color takes precedence below.
-        theme.cursor = fg;
-        theme.cursor_fg = None;
     }
     if let Some(bg) = look.background {
         theme.background = bg;
     }
-    if let Some(color) = look.cursor_color {
+    // The foreground supplies the cursor color unless Ghostty sets one.
+    if let Some(color) = look.cursor_color.or(look.foreground) {
         theme.cursor = color;
+        // A custom cursor uses the terminal background for its text
+        // unless Ghostty explicitly supplies cursor-text.
+        theme.cursor_fg = None;
     }
     theme.cursor_fg = look.cursor_text.or(theme.cursor_fg);
     if let Some(bg) = look.selection_background {
         theme.selection_bg = bg;
+        // Keep the cell's foreground unless the custom palette pairs the
+        // background with an explicit selection foreground.
+        theme.selection_fg = None;
     }
     theme.selection_fg = look.selection_foreground.or(theme.selection_fg);
     for (index, color) in look.palette.range(..16) {
@@ -867,9 +870,59 @@ fn apply_ghostty_colors(mut theme: TermTheme, look: &GhosttyLook) -> TermTheme {
     theme
 }
 
+/// OSC 12 replaces the block fill at runtime. Only an explicit cursor-text
+/// setting still applies to that color; the built-in ink was paired with
+/// the theme cursor. Pick black or white by relative sRGB luminance.
+fn block_cursor_text(theme: TermTheme, explicit: Option<Rgb>, cursor: Rgb, background: Rgb) -> Rgb {
+    if let Some(text) = explicit {
+        return text;
+    }
+    if cursor == theme.cursor {
+        return theme.cursor_fg.unwrap_or(background);
+    }
+    let linear = |channel: u8| {
+        let c = f32::from(channel) / 255.;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance =
+        0.2126 * linear(cursor.r) + 0.7152 * linear(cursor.g) + 0.0722 * linear(cursor.b);
+    if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) {
+        Rgb::from_u32(0)
+    } else {
+        Rgb::from_u32(0xFFFFFF)
+    }
+}
+
 #[cfg(test)]
 mod appearance_tests {
     use super::*;
+
+    #[test]
+    fn runtime_block_cursor_respects_explicit_text() {
+        let theme = TermTheme::DARK;
+        let light = Rgb::from_u32(0xEFF8FF);
+        let dark = Rgb::from_u32(0x020304);
+        assert_eq!(
+            block_cursor_text(theme, Some(light), dark, theme.background),
+            light
+        );
+        assert_eq!(
+            block_cursor_text(theme, None, dark, theme.background),
+            Rgb::from_u32(0xFFFFFF)
+        );
+        assert_eq!(
+            block_cursor_text(theme, None, light, theme.background),
+            Rgb::from_u32(0)
+        );
+        assert_eq!(
+            block_cursor_text(theme, None, theme.cursor, theme.background),
+            light
+        );
+    }
 
     #[test]
     fn ghostty_colors_override_merino_per_setting() {
@@ -944,6 +997,7 @@ impl Render for TerminalView {
         let cell_h = (font_size * self.font.line_height).round();
         let focused = self.focus.is_focused(window);
         let theme = self.applied_theme.unwrap_or(TermTheme::DARK);
+        let explicit_cursor_text = self.look.cursor_text;
         let entity = cx.entity();
         // A log stream has no input, so it has no cursor.
         let show_cursor = !self.core.read_only();
@@ -962,6 +1016,12 @@ impl Render for TerminalView {
                 paint_frame(
                     &PaintArgs {
                         bounds,
+                        cursor_text: block_cursor_text(
+                            theme,
+                            explicit_cursor_text,
+                            frame.cursor_color,
+                            frame.background,
+                        ),
                         frame: &frame,
                         font: &base_font,
                         font_size,
@@ -1110,6 +1170,7 @@ impl Render for TerminalView {
 }
 
 struct PaintArgs<'a> {
+    cursor_text: Rgb,
     bounds: Bounds<Pixels>,
     frame: &'a Frame,
     font: &'a Font,
@@ -1367,7 +1428,7 @@ fn paint_frame(a: &PaintArgs<'_>, window: &mut Window, cx: &mut App) {
     let glyph_fg = |x: usize, y: usize, fg: Rgb| {
         let col = x as u16;
         if block_cursor && a.frame.cursor == Some((col, y as u16)) {
-            return a.theme.cursor_fg.unwrap_or(a.frame.background);
+            return a.cursor_text;
         }
         if let Some(selection_fg) = a.theme.selection_fg
             && let Some(Some((start, end))) = a.frame.selection.get(y)

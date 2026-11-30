@@ -200,6 +200,7 @@ pub struct HackApp {
     /// When each project's running action started, for the slow-action
     /// warning. Display only: the app never terminates a lifecycle command.
     action_started: std::collections::HashMap<InstanceKey, Instant>,
+    action_progress: std::collections::HashMap<InstanceKey, String>,
 }
 
 impl HackApp {
@@ -285,6 +286,7 @@ impl HackApp {
             stats: Default::default(),
             hackd_evidence_seen: String::new(),
             action_started: std::collections::HashMap::new(),
+            action_progress: std::collections::HashMap::new(),
             setup: Default::default(),
             #[cfg(hack_terminal)]
             setup_command_check: None,
@@ -611,6 +613,12 @@ impl HackApp {
     /// Fixtures: mark an action as in flight without running it.
     pub fn simulate_in_flight(&mut self, action: Action) {
         if let Some(key) = self.model.detail().map(|d| d.key) {
+            let message = if action == Action::Start {
+                "Waiting for dependencies · db"
+            } else {
+                "Stopping services…"
+            };
+            self.action_progress.insert(key.clone(), message.into());
             self.model.apply(Event::ActionStarted { key, action });
         }
     }
@@ -720,18 +728,53 @@ impl HackApp {
         // task runs cannot make this action run another CLI.
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         let epoch = self.model.source_epoch();
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let pending = progress.clone();
+        let progress_key = key.clone();
+        let started = self.action_started[&key];
+        if !native && action != Action::Open {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(200))
+                        .await;
+                    let active = this.update(cx, |this, cx| {
+                        if this.model.source_epoch() != epoch
+                            || this.action_started.get(&progress_key) != Some(&started)
+                        {
+                            return false;
+                        }
+                        if let Some(message) = pending.lock().ok().and_then(|mut slot| slot.take())
+                        {
+                            this.action_progress.insert(progress_key.clone(), message);
+                            cx.notify();
+                        }
+                        true
+                    });
+                    if !matches!(active, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn({
                     let branch = key.branch.clone();
                     async move {
-                        source.act_on_copy(
+                        source.act_with_progress(
                             &root,
                             native,
                             branch.as_deref(),
                             compose_project.as_deref(),
                             action,
+                            Box::new(move |message| {
+                                if let Ok(mut slot) = progress.lock() {
+                                    *slot = Some(message);
+                                }
+                            }),
                         )
                     }
                 })
@@ -739,6 +782,10 @@ impl HackApp {
             let _ = this.update(cx, |this, cx| {
                 // Started under a CLI the app no longer runs: its result
                 // belongs to that installation, not to what is shown now.
+                if this.action_started.get(&key) != Some(&started) {
+                    return;
+                }
+                this.action_progress.remove(&key);
                 if this.model.source_epoch() != epoch {
                     this.action_started.remove(&key);
                     cx.notify();
@@ -1145,8 +1192,7 @@ impl HackApp {
     }
 
     /// The status bar, naming the Hack CLI the app runs (`hack-next
-    /// 5.0.0-next.19 · prerelease`) and offering another install when one
-    /// was found (HACK-2283).
+    /// 5.0.0-next.19 · prerelease`) and offering another compatible install.
     fn status_bar_with_cli(
         &self,
         list: &ListView,
@@ -1155,19 +1201,36 @@ impl HackApp {
     ) -> gpui_kit::Div {
         let choice = self.source.cli_choice();
         let version = self.cli_label_for(list);
-        let other = choice.as_ref().and_then(|c| c.others().next().cloned());
+        let other = choice
+            .as_ref()
+            .and_then(|c| c.compatible_alternatives().next().cloned());
         let p = ui.p;
-        status_bar(self.status_items(list), version, ui).children(other.map(|o| {
-            let label = format!("Use {} ({})", o.name, o.channel.label());
+        let disconnected = disconnected_status(list);
+        let setup = (self.pane != Pane::Setup && disconnected.is_some()).then(|| {
             div()
-                .id("use-other-cli")
+                .id("status-setup")
                 .ml(space::S5)
                 .cursor_pointer()
-                .text_color(p.accent)
+                .text_color(p.text_primary)
                 .hover(|d| d.underline())
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.use_cli(&o.path, window, cx)))
-        }))
+                .child("Set up")
+                .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx)))
+        });
+        status_bar(self.status_items(list, disconnected), version, ui)
+            .children(setup)
+            .children(other.map(|o| {
+                let label = format!("Use {} ({})", o.name, o.channel.label());
+                div()
+                    .id("use-other-cli")
+                    .ml(space::S5)
+                    .cursor_pointer()
+                    .text_color(p.text_primary)
+                    .hover(|d| d.underline())
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.use_cli(&o.path, window, cx)),
+                    )
+            }))
     }
 
     /// The status bar's CLI label: `hack-next 5.0.0-next.19 · prerelease`.
@@ -1213,6 +1276,7 @@ impl HackApp {
             self.configuration.invalidate();
             self.changes = Default::default();
             self.action_started.clear();
+            self.action_progress.clear();
             self.copies = Default::default();
             // A Start or Restart hackd still running belongs to the
             // previous installation: it must not block this one.
@@ -1354,7 +1418,10 @@ impl HackApp {
             Phase::Ready => {
                 projects = projects.child(self.project_tree(list, ui, cx));
             }
-            Phase::Empty | Phase::CliMissing | Phase::Error { .. } => {}
+            Phase::Empty
+            | Phase::CliMissing
+            | Phase::CliUnsupported { .. }
+            | Phase::Error { .. } => {}
         }
         let routing = self.routing_status();
         let hackd = self.hackd_sidebar_status();
@@ -1490,9 +1557,14 @@ impl HackApp {
 
         let now = Instant::now();
         let setup = setup.zip(self.setup.observed_at).filter(|_| {
-            self.setup.checked_at.is_some_and(|at| {
-                now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
-            })
+            self.model.project_list_readable()
+                && self.setup.checked_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
+                })
+                && self
+                    .model
+                    .snapshot()
+                    .is_some_and(|snapshot| self.setup.report.routing_matches(&snapshot.projects))
         });
         let doctor = self.doctor.fresh_observation(now);
         if let Some((status, start)) = setup
@@ -1793,6 +1865,17 @@ impl HackApp {
                             .child(w)
                     }),
             )
+            .children(
+                self.action_progress
+                    .get(&d.key)
+                    .filter(|_| d.busy)
+                    .map(|message| {
+                        div()
+                            .type_step(text::BODY)
+                            .text_color(p.text_secondary)
+                            .child(message.clone())
+                    }),
+            )
             .children(d.note.clone().filter(|_| !compact).map(|n| {
                 div()
                     .type_step(text::SMALL)
@@ -2072,9 +2155,16 @@ impl HackApp {
         })
     }
 
-    fn status_items(&self, list: &ListView) -> Vec<(Option<Status>, String)> {
-        if list.cli_version.is_none() {
-            return vec![(None, "not connected".into())];
+    fn status_items(
+        &self,
+        list: &ListView,
+        disconnected: Option<(Status, String)>,
+    ) -> Vec<(Option<Status>, String)> {
+        if let Some((status, detail)) = disconnected {
+            return vec![(Some(status), detail)];
+        }
+        if matches!(list.phase, Phase::Loading) {
+            return vec![(None, "Checking Hack…".into())];
         }
         let c = list.counts;
         let always_on = list
@@ -2102,14 +2192,6 @@ impl HackApp {
             (Status::Running, "engine ok")
         };
         items.push((Some(engine.0), engine.1.into()));
-        if banners.iter().any(|b| matches!(b, Banner::DaemonOff)) {
-            items.push((Some(Status::Stopped), "hackd off".into()));
-        } else if banners
-            .iter()
-            .any(|b| matches!(b, Banner::DaemonMismatch { .. }))
-        {
-            items.push((Some(Status::Degraded), "hackd mismatch".into()));
-        }
         items
     }
 }
@@ -2123,6 +2205,40 @@ fn machine_status_label(status: Status) -> &'static str {
         Status::Busy => "In progress",
         Status::Stopped => "Off",
     }
+}
+
+fn disconnected_status(list: &ListView) -> Option<(Status, String)> {
+    let cause = match &list.phase {
+        Phase::CliMissing => (Status::Unknown, "Hack CLI not found".into()),
+        Phase::CliUnsupported { version } => {
+            (Status::Degraded, format!("Hack {version} · needs Hack 5"))
+        }
+        _ => {
+            if let Some(cause) = list.banners.iter().find_map(|banner| match banner {
+                Banner::DaemonOff => Some((Status::Stopped, "hackd not running")),
+                Banner::DaemonUnreadable => Some((Status::Unknown, "Couldn't check hackd")),
+                Banner::DaemonMismatch { .. } => Some((Status::Degraded, "hackd version mismatch")),
+                Banner::DaemonReadFailed { .. } => {
+                    Some((Status::Unknown, "Couldn't read projects from hackd"))
+                }
+                Banner::SharedHome { .. } => {
+                    Some((Status::Degraded, "hackd belongs to another Hack install"))
+                }
+                _ => None,
+            }) {
+                return Some((cause.0, cause.1.into()));
+            }
+            match &list.phase {
+                Phase::Error { code, .. } if code == "E_APP_CONTEXT" => (
+                    Status::Unknown,
+                    "Couldn't check the Hack CLI environment".into(),
+                ),
+                Phase::Error { .. } => (Status::Unknown, "Couldn't check the Hack CLI".into()),
+                _ => return None,
+            }
+        }
+    };
+    Some(cause)
 }
 
 impl HackApp {
@@ -2256,9 +2372,21 @@ impl Render for HackApp {
             _ if self.pane == Pane::Doctor => crate::doctor_view::render(self, &ui, window, cx),
             Phase::CliMissing => empty_pane(
                 Glyph::CircleAlert,
-                "Hack CLI not found",
-                "The app runs the hack command for everything. Install it, then reopen the app.",
-                Some("brew install hack-dance/tap/hack"),
+                "Hack isn't connected",
+                "The app can't find a Hack 5 CLI on this machine.",
+                None,
+                &ui,
+            )
+            .child(
+                primary_button("missing-cli-setup", Glyph::Stethoscope, "Set up Hack", &ui)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
+            )
+            .into_any_element(),
+            Phase::CliUnsupported { version } => empty_pane(
+                Glyph::CircleAlert,
+                "Hack 5 required",
+                hack_desktop_core::setup::unsupported_cli_detail(version),
+                None,
                 &ui,
             )
             .into_any_element(),
@@ -2266,9 +2394,7 @@ impl Render for HackApp {
                 Glyph::CircleAlert,
                 "Could not read projects",
                 format!("{message} ({code})"),
-                self.model
-                    .daemon_recovery()
-                    .is_none()
+                (self.model.daemon_recovery().is_none() && code != "E_APP_DAEMON_UNREADABLE")
                     .then_some("hack projects --json"),
                 &ui,
             )
@@ -2552,6 +2678,23 @@ mod tests {
     }
 
     #[test]
+    fn footer_distinguishes_missing_unsupported_and_unreachable() {
+        let label = |list: &ListView| disconnected_status(list).unwrap().1;
+        assert_eq!(label(&list(Fixture::CliMissing)), "Hack CLI not found");
+
+        let mut model = AppModel::new();
+        model.apply(Event::Refreshed(Err(SourceError::CliUnsupported {
+            version: "4.3.1".into(),
+        })));
+        assert_eq!(label(&model.list()), "Hack 4.3.1 · needs Hack 5");
+
+        model.apply(Event::Refreshed(Err(SourceError::DaemonUnreadable)));
+        assert_eq!(label(&model.list()), "Couldn't check hackd");
+        assert_eq!(model.daemon_recovery(), None);
+        assert_eq!(label(&list(Fixture::DaemonDown)), "hackd not running");
+    }
+
+    #[test]
     fn routing_follows_the_completed_doctor_run() {
         let DoctorStateView::Loaded(v) = &loaded(Fixture::Doctor).result else {
             panic!("doctor fixture loads");
@@ -2604,6 +2747,42 @@ mod machine_status_render_tests {
         doctor::{DoctorRun, Finish},
         setup::Status,
     };
+
+    #[test]
+    fn sidebar_drops_cached_setup_dns_after_a_project_is_registered() {
+        let (mut cx, window, app) = open(1);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.show_project();
+                cx.notify();
+            })
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            "routing",
+            "Routing and DNS: Needs attention",
+            None,
+        );
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut snapshot = app.model.snapshot().unwrap().clone();
+                snapshot.doctor = None;
+                snapshot
+                    .projects
+                    .projects
+                    .push(hack_desktop_core::models::ProjectRow {
+                        name: "new-project".into(),
+                        backend: Some("native".into()),
+                        repo_root: Some("/work/new-project".into()),
+                        ..Default::default()
+                    });
+                app.model.apply(Event::Refreshed(Ok(snapshot)));
+                cx.notify();
+            })
+        });
+        assert_rendered_status(&mut cx, window, "routing", "Routing and DNS: Unknown", None);
+    }
 
     #[test]
     fn rendered_dns_tracks_a_fresh_setup_check_and_rejects_older_and_stale_reads() {

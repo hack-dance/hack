@@ -23,6 +23,7 @@ export const MACHINE_SCHEMAS = {
   envOverlays: "hack.env-overlays.v1",
   config: "hack.config.v1",
   dataExport: "hack.data-export.v1",
+  dataImport: "hack.data-import.v1",
   dataCleanup: "hack.data-cleanup.v1",
 } as const;
 

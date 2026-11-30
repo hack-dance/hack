@@ -67,6 +67,7 @@ export const JSON_COMMAND_SHAPES = {
   "config import": "legacy-object",
   "config adopt": "legacy-object",
   "data export": "schema-envelope",
+  "data import": "schema-envelope",
   "data cleanup": "schema-envelope",
   "setup sync": "error-only",
   "setup migrate": "envelope",
@@ -131,6 +132,7 @@ export const SCHEMA_JSON_VARIANTS = [
   { command: "config show", flags: [], schema: MACHINE_SCHEMAS.config },
   { command: "config apply", flags: [], schema: MACHINE_SCHEMAS.config },
   { command: "data export", flags: [], schema: "hack.data-export.v1" },
+  { command: "data import", flags: [], schema: "hack.data-import.v1" },
   { command: "data cleanup", flags: [], schema: "hack.data-cleanup.v1" },
   {
     command: "projects",

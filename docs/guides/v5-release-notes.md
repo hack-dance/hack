@@ -113,8 +113,11 @@ A live project, pending recovery or open session blocks the in-place update. See
 
 `hack config validate` and `hack config plan` inspect a supported
 `.hack/hack.project.json`. `hack config import --dry-run` previews conversion.
-`hack config adopt --dry-run` inspects existing Compose resources and requires
-Docker. Supported authored projects can run on Compose or on a prepared native
+`hack config adopt --dry-run` reads existing containers and volumes through
+the Compose backend. On Apple Silicon, the `hack-next` launcher's native
+default returns `E_NATIVE_PROJECT_UNSUPPORTED` even for a dry run. Run
+`HACK_RUNTIME_BACKEND=compose hack-next config adopt --dry-run` for the preview.
+Supported authored projects can run on Compose or on a prepared native
 runtime. See [config import](../reference/native-config-import.md) and
 [authored native commands](../reference/native-authored-commands.md).
 
@@ -195,8 +198,9 @@ See [installation recovery](upgrading-from-v4.md#download-and-installation-recov
 
 The client can install the skills-only `hack` plugin and the separate
 `hack-mcp` integration. `hack setup migrate` previews the move from standalone
-files. The old `hack setup sync` and `hack agent prime` commands now print a
-retirement notice. `hack project target` inspects a command's destination and
+files. `hack agent prime` prints a retirement notice and exits 0.
+`hack setup sync` refuses with `E_USAGE` and exits 1.
+`hack project target` inspects a command's destination and
 `hack project task list` lists reviewed task recipes without running them.
 Hosted accounts, the dashboard, Hack Tickets and the built-in GitHub and
 Linear integrations are retired. See [agent integrations](../integrations.md).

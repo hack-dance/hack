@@ -47,13 +47,13 @@ Run the candidate explicitly:
 "$HOME/.hack-next/bin/hack-next" --manager status
 ```
 
-On Apple Silicon macOS, `hack-next` defaults to native with the selected version's private
+Compose is the default for stable v5. On Apple Silicon macOS, opting into
+`hack-next` selects native with the selected version's private
 native and CLI homes, overriding inherited selectors such as `HACK_NATIVE_BINARY`,
 `HACK_NATIVE_HOME`, `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH`. To run the same
-verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`; any other
-non-empty value refuses before the candidate starts. On supported Linux,
-`hack-next` uses Compose and refuses explicit native selection. Native is the
-planned default for stable v5. Explicit native project
+verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`. The macOS
+launcher also accepts `HACK_RUNTIME_BACKEND=native`. On supported Linux,
+`hack-next` uses Compose and refuses explicit native selection. Explicit native project
 adaptation, dependency, routing and source-sharing settings still reach the CLI, as
 do the committed `.hack/native/adaptation.json` and the per-machine
 `~/.config/hack/native/<project>/settings.json`

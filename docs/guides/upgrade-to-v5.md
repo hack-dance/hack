@@ -9,8 +9,12 @@ stop any v4 zellij lifecycle from the old CLI before replacing it.
 ## What stays the same
 
 - Project configuration stays in `.hack/`; legacy env files can be migrated.
-- Existing projects keep their `.hack.local` names. Doctor can check whether
-  the system trusts the certificate authority.
+- Existing v4 projects keep their configured `dev_host`, usually a `.hack` name.
+  New v5 projects use `.hack.local` unless you set the global `default_domain` or pass
+  `--dev-host` to `hack init`. To move an existing `.hack` project, run
+  `hack doctor --domain-migration preview` and review the proposed changes
+  before running `hack doctor --domain-migration apply`. Doctor can also
+  check whether the system trusts the certificate authority.
 
 ## What is new
 
@@ -87,8 +91,8 @@ the working tree and records resumable steps; repeat the same command after an
 interruption. Add `--accept-tracked-env-changes` only when consenting to the
 previewed shared edits. `doctor --migrate-env-config` still applies the migration,
 alongside its existing hygiene repairs; the env journal covers migration writes,
-not earlier doctor repairs. Use `hack env migrate --json` for the migration-only preview. Snapshot storage and the target files must share a
-filesystem; apply refuses before writing project files if rollback would cross one.
+not earlier doctor repairs. Snapshot storage and the target files must share a
+filesystem. Apply refuses before writing project files if rollback would cross one.
 Every migrating route now retains all legacy copies, including untracked dotenv files and tracked
 `hack.env.json`. Implicit migrations retain them too.
 

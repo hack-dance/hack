@@ -77,7 +77,10 @@ impl ImageCache {
                     || state::Lock::acquire(root),
                 )?
             };
-            remove_retired_archive(&root.with_file_name(".image-archive-retired"))?;
+            // Recover a clean crash remnant eagerly. An unknown retired file
+            // cannot affect active entries. Only an eviction needs this path
+            // cleared, and it repeats the check before renaming any victim.
+            let _ = remove_retired_archive(&root.with_file_name(".image-archive-retired"));
             let staging = root.with_file_name("image-staging");
             if staging.try_exists().map_err(state::io)? {
                 clean_staging(&staging, 0)?;
@@ -470,6 +473,7 @@ fn make_archive_room(
         .parent()
         .ok_or_else(|| refused("Archive cache parent is missing."))?;
     let retired = root.with_file_name(".image-archive-retired");
+    remove_retired_archive(&retired)?;
     for (_, victim, size) in eligible {
         if count < MAX_ARCHIVES && bytes + incoming <= budget {
             break;
@@ -1863,6 +1867,28 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn unknown_retired_files_block_only_eviction_and_preserve_the_victims() {
+        let f = Fixture::new();
+        sized_image(&f.1, 1, 7, 14).unwrap();
+        let root = f.1.state_root.join("artifacts/images");
+        let retired = root.with_file_name(".image-archive-retired");
+        state::private_directory(&retired).unwrap();
+        fs::write(retired.join("unknown"), b"preserve").unwrap();
+        assert!(sized_image(&f.1, 1, 7, 14).unwrap().archive_reused);
+        sized_image(&f.1, 2, 7, 14).unwrap();
+        let error = sized_image(&f.1, 3, 7, 14).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Unknown retired archive cache files")
+        );
+        assert_eq!(fs::read(retired.join("unknown")).unwrap(), b"preserve");
+        assert_eq!(usage(&f.1, &root).unwrap(), (2, 14));
+        assert!(root.join(key(&pin(1))).exists());
+        assert!(root.join(key(&pin(2))).exists());
     }
 
     #[test]

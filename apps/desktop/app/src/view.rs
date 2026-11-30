@@ -1472,9 +1472,14 @@ impl HackApp {
 
         let now = Instant::now();
         let setup = setup.zip(self.setup.observed_at).filter(|_| {
-            self.setup.checked_at.is_some_and(|at| {
-                now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
-            })
+            self.model.project_list_readable()
+                && self.setup.checked_at.is_some_and(|at| {
+                    now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
+                })
+                && self
+                    .model
+                    .snapshot()
+                    .is_some_and(|snapshot| self.setup.report.routing_matches(&snapshot.projects))
         });
         let doctor = self.doctor.fresh_observation(now);
         if let Some((status, start)) = setup
@@ -2582,6 +2587,42 @@ mod machine_status_render_tests {
     };
 
     #[test]
+    fn sidebar_drops_cached_setup_dns_after_a_project_is_registered() {
+        let (mut cx, window, app) = open(1);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.show_project();
+                cx.notify();
+            })
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            "routing",
+            "Routing and DNS: Needs attention",
+            None,
+        );
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut snapshot = app.model.snapshot().unwrap().clone();
+                snapshot.doctor = None;
+                snapshot
+                    .projects
+                    .projects
+                    .push(hack_desktop_core::models::ProjectRow {
+                        name: "new-project".into(),
+                        backend: Some("native".into()),
+                        repo_root: Some("/work/new-project".into()),
+                        ..Default::default()
+                    });
+                app.model.apply(Event::Refreshed(Ok(snapshot)));
+                cx.notify();
+            })
+        });
+        assert_rendered_status(&mut cx, window, "routing", "Routing and DNS: Unknown", None);
+    }
+
+    #[test]
     fn rendered_dns_tracks_a_fresh_setup_check_and_rejects_older_and_stale_reads() {
         let (mut cx, window, app) = open(1);
         assert_rendered_status(
@@ -2593,6 +2634,7 @@ mod machine_status_render_tests {
         );
         let warn = DoctorRun::machine(Ok(DoctorReport {
             checks: vec![DoctorCheck {
+                native_pool: None,
                 id: "resolver:hack".into(),
                 status: "warn".into(),
                 detail: "Resolver missing".into(),

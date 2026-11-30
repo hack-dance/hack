@@ -220,8 +220,13 @@ If the VM provider exits unexpectedly, run `hack up -d` again to recover the
 project with its data retained. The new start owns the replacement boot and
 keeps its HTTPS routes and loopback ports served after recovery.
 
-Text output reports each build as it finishes, including its service names,
-outcome and elapsed time. Build output stays with foreground `hack up`.
+During a detached start, stderr reports when the pool and each image are ready,
+which builds finished or reused an image, and which services started. These
+lines also appear with `--json`. Stdout carries the final result. A build
+failure names its service and stage. The failure message gives the path to
+the last 64 KiB of owner stderr in the instance’s private run state. This file
+can contain environment values. Hack removes the previous diagnostic after a
+detached retry settles or a successful `hack down`.
 See [native command forms and startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the
 separate detached and graph readiness limits. If detached startup times out,
 run `down` next. It waits up to two minutes for a pending owner and stops what

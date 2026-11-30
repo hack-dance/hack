@@ -1,6 +1,6 @@
 import { ChildProcess, spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
-import { rename, writeFile } from "node:fs/promises";
+import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   batchImageFailure,
@@ -20,6 +20,7 @@ import {
 } from "../../src/lib/command-timings.ts";
 import type { NativeDetachedStartPhase } from "../../src/lib/native-detached-start-deadline.ts";
 import {
+  nativeDetachedUnitFinished,
   nativeDetachedUpBranchDropped,
   nativeDetachedUpBuildProgress,
   nativeDetachedUpFailedServices,
@@ -525,9 +526,22 @@ if (role === "channel-holder") {
         ? deliverExitBeforeMessages()
         : undefined;
   try {
+    const diagnosticScope = {
+      projectRoot: root,
+      projectDir: join(root, ".hack"),
+      nativeHome: root,
+      branch: null,
+    };
+    const golden = ["first-build", "warm-build", "build-progress"].includes(
+      mode
+    );
+    if (golden) {
+      await mkdir(diagnosticScope.projectDir, { recursive: true, mode: 0o700 });
+    }
     const launch = () =>
       startNativeDetachedUp({
         cwd: root,
+        diagnosticScope: golden ? diagnosticScope : undefined,
         args: [],
         json: !process.env.FIXTURE_TEXT_OUTPUT,
         ...(mode === "restart-action" ? { action: "restart" as const } : {}),
@@ -549,7 +563,10 @@ if (role === "channel-holder") {
         : await launch();
   } catch (error) {
     if (mode === "build-progress" && process.env.FIXTURE_TEXT_OUTPUT) {
-      process.stderr.write(`${String(error)}\n`);
+      if (!(error instanceof HackCliError)) {
+        throw error;
+      }
+      process.stderr.write(`${error.code}: ${error.message}\n`);
     }
     process.exitCode = [
       ...(mode === "build-progress" && !process.env.FIXTURE_TEXT_OUTPUT
@@ -604,7 +621,11 @@ if (role === "channel-holder") {
       process.on("SIGTERM", terminate);
       const server = Bun.serve({
         unix: join(root, "control.sock"),
-        fetch: () => {
+        fetch: async () => {
+          if (mode === "first-build" || mode === "warm-build") {
+            // A live owner must still be able to write fd 2 after the launcher exits.
+            await Bun.write(Bun.stderr, "after-handoff".repeat(32_768));
+          }
           stop();
           return new Response("stopping");
         },
@@ -936,7 +957,43 @@ if (role === "channel-holder") {
         // handoff, with the real owner handler still processing that accept.
         process.prependListener("message", cancelAtAccept);
       }
+      if (["first-build", "warm-build", "build-progress"].includes(mode)) {
+        nativeDetachedUnitFinished({ kind: "pool-ready" });
+        nativeDetachedUpProgress("images");
+        nativeDetachedUpProgress("images");
+        process.send?.({
+          kind: "image-ready",
+          reference: "private-build-line",
+          extra: "forbidden",
+        });
+        process.send?.({
+          kind: "service-started",
+          service: "private-build-line\nignored",
+        });
+      }
+      if (mode === "first-build" || mode === "warm-build") {
+        nativeDetachedUpBuildProgress({
+          services: ["web"],
+          outcome: mode === "first-build" ? "built" : "reused",
+          durationMs: mode === "first-build" ? 2400 : 100,
+        });
+        nativeDetachedUnitFinished({
+          kind: "image-ready",
+          reference: "sample/cache:1",
+        });
+        nativeDetachedUnitFinished({
+          kind: "image-ready",
+          reference: "sample/cache:1",
+        });
+        nativeDetachedUpProgress("services");
+        nativeDetachedUnitFinished({ kind: "service-started", service: "web" });
+      }
       if (mode === "build-progress") {
+        // Exercise raw fd 2, with more output than the saved tail.
+        await Bun.write(
+          Bun.stderr,
+          `discard-prefix${"z".repeat(72_000)}private-fixture-tail\n`
+        );
         process.send?.({
           kind: "build-settled",
           outcome: "failed",
@@ -974,6 +1031,8 @@ if (role === "channel-holder") {
       if (
         [
           "ready",
+          "first-build",
+          "warm-build",
           "profile-notice",
           "pool-restart-notice",
           "branch-dropped",

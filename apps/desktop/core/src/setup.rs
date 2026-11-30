@@ -260,7 +260,10 @@ impl Pane {
         // Docker reads machine Doctor, but skips per-project DNS. Its
         // combined routing result is authoritative only for Compose alone.
         if scope == CheckScope::Docker
-            && report.cards.iter().any(|card| card.id.starts_with("dns:"))
+            && report
+                .cards
+                .iter()
+                .any(|card| card.id.starts_with("native:") || card.id.starts_with("dns:"))
         {
             report.routing_targets = None;
         }
@@ -812,6 +815,20 @@ mod routing_tests {
         assert_eq!(pane.routing_observed_at, Some(old));
         assert_eq!(pane.report.routing_targets, ready.routing_targets);
         assert_eq!(pane.report.cards, ready.cards);
+    }
+
+    #[test]
+    fn docker_only_check_cannot_confirm_dns_for_a_new_native_project() {
+        let mut pane = Pane::default();
+        let mut report = crate::setup_fixtures::load("native-unknown").unwrap();
+        assert!(report.routing_targets.is_some());
+        report
+            .cards
+            .retain(|card| CheckScope::Docker.includes(&card.id));
+        assert!(report.cards.iter().all(|card| !card.id.starts_with("dns:")));
+        let generation = pane.begin();
+        pane.finish_scoped(generation, report, CheckScope::Docker);
+        assert!(pane.report.routing_targets.is_none());
     }
 
     #[test]

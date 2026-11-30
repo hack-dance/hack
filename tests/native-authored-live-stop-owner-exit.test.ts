@@ -5,22 +5,49 @@ import {
 } from "../src/backends/native-authored-live-stop.ts";
 import { captureNativeAuthoredProcessIncarnation } from "../src/backends/native-authored-process-incarnation.ts";
 
+import { installFixtureProcessCensus } from "./helpers/fixture-process-census.ts";
+
 const budget = () => 60_000;
+
+// An open input pipe keeps the owner alive until the test ends it.
+function spawnOwner(detached = false) {
+  return Bun.spawn(["/bin/cat"], { detached, stdin: "pipe", stdout: "ignore" });
+}
+
+async function reapOwner(child: ReturnType<typeof spawnOwner>) {
+  child.stdin.end();
+  await child.exited;
+}
 
 // HACK-2715 review round 2 (seen on a real VM): after a dispatched stop whose
 // cleanup could not remove the run, the requester waits, bounded, for the
 // recorded owner process to exit, so `hack down` can settle the run by the
 // dead-owner recovery in the same command instead of reporting "unconfirmed".
 test("HACK-2715 review round 2: a stop requester sees its owner exit, and only then", async () => {
-  const owner = Bun.spawn(["sleep", "30"], { stdout: "ignore" });
-  setTimeout(() => owner.kill("SIGTERM"), 200);
-  expect(
-    await waitForNativeAuthoredStopOwnerExit(owner.pid, budget, undefined)
-  ).toBe(true);
-  await owner.exited;
+  const owner = spawnOwner();
+  let observedAlive = false;
+  try {
+    expect(
+      await waitForNativeAuthoredStopOwnerExit(
+        owner.pid,
+        () => {
+          // The requester checks its budget after observing a live owner.
+          if (!observedAlive) {
+            observedAlive = true;
+            owner.stdin.end();
+          }
+          return budget();
+        },
+        undefined
+      )
+    ).toBe(true);
+    expect(observedAlive).toBe(true);
+  } finally {
+    await reapOwner(owner);
+  }
 
   // An owner that stays up is reported as not exited once the bound passes.
-  const stays = Bun.spawn(["sleep", "30"], { stdout: "ignore" });
+  const stays = spawnOwner();
   try {
     expect(
       await waitForNativeAuthoredStopOwnerExit(
@@ -51,8 +78,7 @@ test("HACK-2715 review round 2: a stop requester sees its owner exit, and only t
       )
     ).toBe(false);
   } finally {
-    stays.kill("SIGKILL");
-    await stays.exited;
+    await reapOwner(stays);
   }
   // Never this process, and never an invalid pid.
   for (const pid of [process.pid, 0, 1, -5, 1.5]) {
@@ -68,16 +94,31 @@ test("HACK-2715 review round 2: a stop requester sees its owner exit, and only t
 // owner here is this test's child, captured as the CLI captures it: a recorded
 // frontend other than this process stands for one that is gone, since the
 // owner's parent no longer matches it.
-async function owner() {
-  const child = Bun.spawn(["/bin/sleep", "30"], {
-    stdout: "ignore",
-    detached: true,
-  });
-  const original = await captureNativeAuthoredProcessIncarnation({
-    pid: child.pid,
-    selected: "/bin/sleep",
-  });
-  return { child, original };
+async function withOwner(
+  frontend: number,
+  check: (
+    child: ReturnType<typeof spawnOwner>,
+    original: Awaited<
+      ReturnType<typeof captureNativeAuthoredProcessIncarnation>
+    >
+  ) => Promise<void>
+) {
+  const child = spawnOwner(true);
+  const restore = installFixtureProcessCensus(() => [
+    process.pid,
+    frontend,
+    child.pid,
+  ]);
+  try {
+    const original = await captureNativeAuthoredProcessIncarnation({
+      pid: child.pid,
+      selected: "/bin/cat",
+    });
+    await check(child, original);
+  } finally {
+    restore();
+    await reapOwner(child);
+  }
 }
 async function goneFrontend(): Promise<number> {
   const frontend = Bun.spawn(["true"], { stdout: "ignore" });
@@ -86,30 +127,32 @@ async function goneFrontend(): Promise<number> {
 }
 test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and only then", async () => {
   const parent = await goneFrontend();
-  const { child, original } = await owner();
-  let announced = 0;
-  setTimeout(() => child.kill("SIGTERM"), 300);
-  expect(
-    await waitForNativeAuthoredLostFrontendOwner({
-      original: { ...original, parent },
-      onWaiting: () => announced++,
-    })
-  ).toBe("exited");
-  expect(announced).toBe(1);
-  await child.exited;
-  // An owner already gone is not waited for or announced.
-  expect(
-    await waitForNativeAuthoredLostFrontendOwner({
-      original: { ...original, parent },
-      onWaiting: () => announced++,
-    })
-  ).toBe("exited");
-  expect(announced).toBe(1);
+  await withOwner(parent, async (child, original) => {
+    let announced = 0;
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: { ...original, parent },
+        onWaiting: () => {
+          announced++;
+          child.stdin.end();
+        },
+      })
+    ).toBe("exited");
+    expect(announced).toBe(1);
+    await child.exited;
+    // An owner already gone is not waited for or announced.
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: { ...original, parent },
+        onWaiting: () => announced++,
+      })
+    ).toBe("exited");
+    expect(announced).toBe(1);
+  });
 }, 30_000);
 test("HACK-2775: an owner still running at the bound is named; a present frontend, another boot or a reused PID is never waited for", async () => {
   const parent = await goneFrontend();
-  const { child, original } = await owner();
-  try {
+  await withOwner(parent, async (_child, original) => {
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: { ...original, parent },
@@ -146,8 +189,5 @@ test("HACK-2775: an owner still running at the bound is named; a present fronten
       })
     ).toBe("exited");
     expect(announced).toBe(0);
-  } finally {
-    child.kill("SIGKILL");
-    await child.exited;
-  }
+  });
 }, 30_000);

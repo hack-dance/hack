@@ -172,6 +172,14 @@ function journal(key: string, project = PROJECT) {
 }
 
 describe("backup verification runs before any effect", () => {
+  test("restores a Compose key with a leading underscore", async () => {
+    const dir = await writeBackup({ keys: ["_data"] });
+    const fake = engine();
+    fake.model = model({ _data: {} });
+    await importProjectData(input(fake, dir));
+    expect(fake.volumes.get("shop__data")?.content).toBe("rows-_data");
+  });
+
   test("an interrupted .partial export is refused", async () => {
     const dir = await writeBackup({
       keys: ["db"],
@@ -699,8 +707,13 @@ describe("binding, deadlines and cleanup", () => {
     };
     const error = await caught(importProjectData(input(fake, dir)));
     const [container] = fake.leftovers();
-    expect(error.message).toContain(`docker rm -f ${container}`);
-    expect(error.detail).toEqual({ cleanup: { container, removed: false } });
+    const [record] = await readdir(join(root, "home", "data-cleanup"));
+    expect(record).toMatch(/^[a-f0-9]{32}\.json$/);
+    const hackCommand = `hack data cleanup --nonce=${record?.slice(0, -5)}`;
+    expect(error.message).toContain(hackCommand);
+    expect(error.detail).toEqual({
+      cleanup: { container, removed: false, hackCommand },
+    });
     expect((await journal("db"))?.state).toBe("started");
   });
 });

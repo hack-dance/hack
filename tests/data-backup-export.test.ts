@@ -121,6 +121,13 @@ function input(fake: FakeEngine, extra: Partial<DataExportInput> = {}) {
   } satisfies DataExportInput;
 }
 
+async function recordedCleanupCommand(): Promise<string> {
+  const [file] = await readdir(join(root, "home", "data-cleanup"));
+  const nonce = file?.split(".")[0];
+  expect(nonce).toMatch(/^[a-f0-9]{32}$/);
+  return `hack data cleanup --nonce=${nonce}`;
+}
+
 async function caught(promise: Promise<unknown>): Promise<HackCliError> {
   try {
     await promise;
@@ -133,8 +140,8 @@ async function caught(promise: Promise<unknown>): Promise<HackCliError> {
   throw new Error("expected a HackCliError");
 }
 
-const partialDir = (): string =>
-  join(root, "home", "data-backups", PROJECT, "20261123T140501Z.partial");
+const partialDir = (project = PROJECT): string =>
+  join(root, "home", "data-backups", project, "20261123T140501Z.partial");
 
 /** Every bind-hold helper `docker create` a run issued. */
 const creates = (fake: FakeEngine): string[][] =>
@@ -181,6 +188,18 @@ describe("planDeclaredVolumes", () => {
     expect(plan.external).toEqual([{ key: "shared", reason: "external" }]);
   });
 
+  test("exports an underscore-prefixed key and skips a dot-prefixed external key", async () => {
+    const fake = new FakeEngine();
+    fake.model = model({ _data: {}, ".shared": { external: true } });
+    fake.volume("shop__data", owned("_data", "rows"));
+    const { manifest, backup } = await exportProjectData(input(fake));
+    expect(manifest.volumes.map((volume) => volume.file)).toEqual([
+      "_data.tar",
+    ]);
+    expect(await readdir(backup)).toContain("_data.tar");
+    expect(manifest.skipped).toEqual([{ key: ".shared", reason: "external" }]);
+  });
+
   test("a model without volumes declares none", () => {
     expect(
       planDeclaredVolumes({ name: PROJECT, services: {} }).declared
@@ -192,6 +211,7 @@ describe("planDeclaredVolumes", () => {
       { name: "../x", volumes: {} },
       { name: PROJECT, volumes: { "../etc": {} } },
       { name: PROJECT, volumes: { db: { name: "a/b" } } },
+      { name: PROJECT, volumes: { _data: { name: "_invalid" } } },
       null,
     ]) {
       expect(() => planDeclaredVolumes(bad)).toThrow(HackCliError);
@@ -470,14 +490,29 @@ describe("binding to the validated volume", () => {
         }
       }
     };
-    const error = await caught(exportProjectData(input(fake)));
+    const error = await caught(
+      exportProjectData(
+        input(fake, {
+          branch: "feature",
+          docker: {
+            ...fake.docker(),
+            engine: { context: "managed-context", host: null },
+            hackCleanupCommand: (nonce) =>
+              `hack data cleanup --nonce=${nonce} --branch=feature`,
+          },
+        })
+      )
+    );
     const [left] = fake.leftovers();
     expect(left).toMatch(/^[a-f0-9]{64}$/);
-    expect(error.message).toContain(`docker rm -f ${left}`);
+    const hackCommand = `${await recordedCleanupCommand()} --branch=feature`;
+    expect(error.message).toContain(hackCommand);
+    expect(error.message).not.toContain("docker rm");
+    expect(error.message).not.toContain("managed-context");
     expect(error.detail).toEqual({
-      cleanup: { container: left, removed: false },
+      cleanup: { container: left, removed: false, hackCommand },
     });
-    expect(await readdir(partialDir())).toEqual(["db.tar"]);
+    expect(await readdir(partialDir("shop--feature"))).toEqual(["db.tar"]);
   });
 
   /**
@@ -792,8 +827,11 @@ describe("deadlines and cleanup", () => {
     const [container] = fake.leftovers();
     expect(container).toMatch(/^[a-f0-9]{64}$/);
     expect(error.message).toContain("input/output error");
-    expect(error.message).toContain(`docker rm -f ${container}`);
-    expect(error.detail).toEqual({ cleanup: { container, removed: false } });
+    const hackCommand = await recordedCleanupCommand();
+    expect(error.message).toContain(hackCommand);
+    expect(error.detail).toEqual({
+      cleanup: { container, removed: false, hackCommand },
+    });
   });
 
   test("a full disk while writing the tar removes the helper container", async () => {
@@ -814,8 +852,11 @@ describe("deadlines and cleanup", () => {
     const error = await caught(exportProjectData(input(fake)));
     const [container] = fake.leftovers();
     expect(container).toMatch(/^[a-f0-9]{64}$/);
-    expect(error.message).toContain(`docker rm -f ${container}`);
-    expect(error.detail).toEqual({ cleanup: { container, removed: false } });
+    const hackCommand = await recordedCleanupCommand();
+    expect(error.message).toContain(hackCommand);
+    expect(error.detail).toEqual({
+      cleanup: { container, removed: false, hackCommand },
+    });
     // Nothing was published.
     expect(await readdir(join(root, "home", "data-backups", PROJECT))).toEqual([
       "20261123T140501Z.partial",

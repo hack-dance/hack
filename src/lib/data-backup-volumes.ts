@@ -6,6 +6,7 @@ import type {
   DataBackupProcessResult,
 } from "./data-backup-docker.ts";
 import {
+  DATA_BACKUP_VOLUME_KEY,
   DATA_BACKUP_VOLUME_NAME,
   type DataBackupSkipped,
 } from "./data-backup-format.ts";
@@ -101,7 +102,7 @@ export function planDeclaredVolumes(model: unknown): DeclaredVolumePlan {
   const external: DataBackupSkipped[] = [];
   for (const key of Object.keys(volumes).sort()) {
     const definition = volumes[key] ?? {};
-    if (!(DATA_BACKUP_VOLUME_NAME.test(key) && isRecord(definition))) {
+    if (!(DATA_BACKUP_VOLUME_KEY.test(key) && isRecord(definition))) {
       return invalidModel("a volume key is not a plain name");
     }
     const rawName = definition.name ?? `${composeProject}_${key}`;

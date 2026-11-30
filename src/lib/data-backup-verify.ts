@@ -7,7 +7,7 @@ import {
   DATA_BACKUP_PARTIAL_SUFFIX,
   DATA_BACKUP_SCHEMA,
   DATA_BACKUP_TREE_DIGEST,
-  DATA_BACKUP_VOLUME_NAME,
+  DATA_BACKUP_VOLUME_KEY,
   type DataBackupManifest,
   type DataBackupVolume,
 } from "./data-backup-format.ts";
@@ -42,7 +42,7 @@ function verifiedVolume(path: string, value: unknown): DataBackupVolume {
     !(
       isRecord(value) &&
       typeof value.key === "string" &&
-      DATA_BACKUP_VOLUME_NAME.test(value.key) &&
+      DATA_BACKUP_VOLUME_KEY.test(value.key) &&
       typeof value.nameSha256 === "string" &&
       SHA256_HEX.test(value.nameSha256) &&
       typeof value.driver === "string" &&

@@ -301,8 +301,8 @@ runs. A step past its bound is stopped and refuses with
 `E_DOCKER_UNAVAILABLE` (`detail.reason: step_timeout`). On a timeout, a full
 disk or any other failure the helper container is removed; if Docker cannot
 confirm the removal, the outcome says so (`detail.cleanup: {container,
-removed: false}`, the container ID, and the `docker rm -f <id>` command to
-run) instead of claiming cleanup, and nothing is published. When a `docker
+removed: false, hackCommand}`, with the container ID and the run’s scoped
+`hack data cleanup --nonce <nonce>` command) instead of claiming cleanup, and nothing is published. When a `docker
 create` for a helper, marker or reference returns no container ID and
 Hack cannot find the container by its name and the run's random
 `io.hack.data-backup.nonce` label, a container of this run may exist that

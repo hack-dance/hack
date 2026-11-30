@@ -17,7 +17,10 @@ export const DATA_BACKUP_MANIFEST = "manifest.json";
 export const DATA_BACKUP_PARTIAL_SUFFIX = ".partial";
 export const DATA_BACKUPS_DIR_NAME = "data-backups";
 
-/** Compose volume keys and Docker volume names that are safe as file names. */
+/** Compose model keys used in the single-component archive name `<key>.tar`. */
+export const DATA_BACKUP_VOLUME_KEY = /^[A-Za-z0-9_.-]+$/;
+
+/** Resolved Docker volume names. */
 export const DATA_BACKUP_VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,254}$/;
 
 /**

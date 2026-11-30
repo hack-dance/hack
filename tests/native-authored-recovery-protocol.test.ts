@@ -390,7 +390,8 @@ test("native recovered result closes outcome flags unknown fields and nested pri
   const canary = "private-recovery-result-canary";
   for (const value of [
     { ...result(), publication_retired: false },
-    { ...result(), same_boot: false },
+    { ...result(), same_boot: "false" },
+    { ...result(), same_boot: null },
     { ...result(), run: "9".repeat(32) },
     { ...result(), values: canary },
     { ...result(), receipt: receipt() },
@@ -415,6 +416,97 @@ test("native recovered result closes outcome flags unknown fields and nested pri
       expect(String(error)).not.toContain(canary);
     }
   }
+});
+
+test("HACK-2715: a recovery from an ended pool boot reports same_boot false and is otherwise the same result", () => {
+  const expected = parseNativeAuthoredRecoverySelection({
+    value: selection(),
+    admitted: parseNativeAuthoredReceipt(receipt()),
+  });
+  for (const sameBoot of [true, false]) {
+    const parsed = parseNativeAuthoredRecoveryResult({
+      value: { ...result(), same_boot: sameBoot },
+      expected,
+    });
+    expect(parsed.same_boot).toBe(sameBoot);
+    expect(parsed.receipt.phase).toBe("removed");
+    expect(parsed.publication_retired).toBe(true);
+  }
+});
+
+test("HACK-2715 review: only an ended-boot selection admits a start caught mid-way, bound as before", () => {
+  const start = parseNativeAuthoredReceipt(receipt()).review;
+  const admitted = parseNativeAuthoredReceipt(receipt());
+  const midway = (phase: "preparing" | "ready-observed") => {
+    const value = selection();
+    value.receipt.phase = phase;
+    if (phase === "preparing") {
+      Object.assign(value.receipt.resources["container:web"], {
+        id: null,
+        phase: "create-intent",
+      });
+    } else {
+      Object.assign(value.receipt, {
+        failure: { service: "web", observation: { state: "dead" } },
+      });
+    }
+    return value;
+  };
+  for (const phase of ["preparing", "ready-observed"] as const) {
+    // Without the runtime's ended-boot marker, both stay refused.
+    expect(() =>
+      parseNativeAuthoredRecoverySelection({ value: midway(phase), start })
+    ).toThrow();
+    const ended = { ...midway(phase), ended_boot: true };
+    const parsed = parseNativeAuthoredRecoverySelection({
+      value: ended,
+      start,
+    });
+    expect(parsed.ended_boot).toBe(true);
+    expect(parsed.receipt.phase).toBe(phase);
+    if (phase === "ready-observed") {
+      // A readied run's selection still binds to its admitted Ready.
+      expect(
+        parseNativeAuthoredRecoverySelection({ value: ended, admitted })
+          .ended_boot
+      ).toBe(true);
+    }
+    // The stored selection re-parses as the recovery's expected selection, and
+    // binds the removed result of that same run.
+    const removed = structuredClone(midway(phase).receipt);
+    removed.phase = "removed";
+    Reflect.deleteProperty(removed, "failure");
+    for (const resource of Object.values(removed.resources)) {
+      resource.phase = "removed";
+    }
+    expect(
+      parseNativeAuthoredRecoveryResult({
+        value: { ...result(), same_boot: false, receipt: removed },
+        expected: parsed,
+      }).same_boot
+    ).toBe(false);
+    for (const marker of [false, "true", null]) {
+      expect(() =>
+        parseNativeAuthoredRecoverySelection({
+          value: { ...midway(phase), ended_boot: marker },
+          start,
+        })
+      ).toThrow();
+    }
+  }
+  // Only graph2 receipts are recovered from an ended boot.
+  const graph4 = { ...midway("preparing"), ended_boot: true };
+  graph4.receipt.version = 4;
+  expect(() =>
+    parseNativeAuthoredRecoverySelection({ value: graph4, start })
+  ).toThrow();
+  // A same-boot selection keeps its bytes: no marker is added.
+  expect(
+    Object.hasOwn(
+      parseNativeAuthoredRecoverySelection({ value: selection(), start }),
+      "ended_boot"
+    )
+  ).toBe(false);
 });
 
 test("graph4 recovery mirrors enrolled data and installed tool admission without widening other receipt families", () => {
@@ -501,4 +593,43 @@ test("graph4 recovery mirrors enrolled data and installed tool admission without
       admitted,
     })
   ).toThrow();
+});
+test("HACK-2775: a readied run its own owner removed after its frontend was lost selects as removed, bound to Ready", () => {
+  const admitted = parseNativeAuthoredReceipt(receipt());
+  const removed = () => {
+    const selected = selection();
+    selected.receipt.phase = "removed";
+    for (const resource of Object.values(selected.receipt.resources)) {
+      resource.phase = "removed";
+    }
+    return selected;
+  };
+  const expected = parseNativeAuthoredRecoverySelection({
+    value: removed(),
+    admitted,
+  });
+  expect(expected.receipt.phase).toBe("removed");
+  // The recovery that follows reports the same membership Removed.
+  expect(
+    parseNativeAuthoredRecoveryResult({ value: result(), expected }).receipt
+      .phase
+  ).toBe("removed");
+  // A stop the owner did not finish stays refused, as does a member it did
+  // not remove or a foreign member.
+  for (const phase of ["stop-intent", "stopped", "removal-intent"]) {
+    const selected = removed();
+    selected.receipt.phase = phase;
+    expect(() =>
+      parseNativeAuthoredRecoverySelection({ value: selected, admitted })
+    ).toThrow("invalid");
+  }
+  const partial = removed();
+  partial.receipt.resources["container:web"].phase = "stopped";
+  const foreign = removed();
+  foreign.receipt.resources["container:web"].id = "9".repeat(64);
+  for (const selected of [partial, foreign]) {
+    expect(() =>
+      parseNativeAuthoredRecoverySelection({ value: selected, admitted })
+    ).toThrow("invalid");
+  }
 });

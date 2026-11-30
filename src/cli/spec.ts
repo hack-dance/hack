@@ -6,6 +6,7 @@ import { commandsCommand } from "../commands/commands.ts";
 import { configCommand } from "../commands/config.ts";
 import { crashCaptureCommand } from "../commands/crash-capture.ts";
 import { daemonCommand } from "../commands/daemon.ts";
+import { dataCommand } from "../commands/data.ts";
 import { devCommand } from "../commands/dev.ts";
 import { dispatchCommand } from "../commands/dispatch.ts";
 import { doctorCommand } from "../commands/doctor.ts";
@@ -35,7 +36,9 @@ import {
 import { projectCommand } from "../commands/project-admin.ts";
 import { projectsCommand, statusCommand } from "../commands/projects.ts";
 import { remoteCommand } from "../commands/remote.ts";
+import { resourcesCommand } from "../commands/resources.ts";
 import { secretsCommand } from "../commands/secrets.ts";
+import { serviceCommand } from "../commands/service.ts";
 import { sessionCommand } from "../commands/session.ts";
 import { setupCommand } from "../commands/setup.ts";
 import { sshCommand } from "../commands/ssh.ts";
@@ -80,6 +83,8 @@ export const CLI_SPEC = defineCli({
     runCommand,
     execCommand,
     filesCommand,
+    resourcesCommand,
+    serviceCommand,
     execSessionsCommand,
     commandsCommand,
     logsCommand,
@@ -96,6 +101,7 @@ export const CLI_SPEC = defineCli({
     envCommand,
     hostCommand,
     configCommand,
+    dataCommand,
     mcpCommand,
     setupCommand,
     nativeCommand,

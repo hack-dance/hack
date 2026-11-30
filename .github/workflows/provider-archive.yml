@@ -1,0 +1,204 @@
+name: Provider archive
+
+# HACK-2766. Builds Hack's SmolVM provider archive: the official upstream release with
+# lib/libkrun.dylib rebuilt from the patches committed under
+# packages/runtime-core/provider-patches/ (see its README). Every run builds the archive
+# twice from clean with the pinned Rust and Xcode, and requires both builds and
+# provider-pins.json to agree on the SHA-256 and size.
+#
+# A pull request that touches the recipe only builds and checks. A workflow_dispatch with
+# publish: true from next or main also publishes the checked archive as the asset of the
+# GitHub prerelease named by the recipe's release_tag. Provider releases use the
+# provider-* tag namespace, are prereleases and are never marked latest, so no Hack update
+# path reads them: self-update and the stable update check read releases/latest, which
+# excludes prereleases; the next-channel check, the prerelease planner and the release
+# workflows accept only vX.Y.Z and vX.Y.Z-next.N tags.
+on:
+  pull_request:
+    paths:
+      - packages/runtime-core/provider-patches/**
+      - packages/runtime-core/provider-pins.json
+      - scripts/build-provider-archive.ts
+      - .github/workflows/provider-archive.yml
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the checked archive as the provider prerelease asset (next or main only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: provider-archive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - name: Select the pinned Xcode and Rust
+        run: |
+          set -euo pipefail
+          recipe=packages/runtime-core/provider-patches/smolvm.json
+          xcode=$(jq -r .toolchain.xcode "$recipe")
+          rust=$(jq -r .toolchain.rust "$recipe")
+          musl=$(jq -r .toolchain.musl_target "$recipe")
+          developer="/Applications/Xcode_${xcode}.app/Contents/Developer"
+          if [ ! -d "$developer" ]; then
+            ls -d /Applications/Xcode*.app || true
+            echo "::error::Xcode ${xcode} is not installed on this runner; the archive digest depends on it."
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$developer" >> "$GITHUB_ENV"
+          rustup toolchain install "$rust" --profile minimal --target "$musl"
+      - name: Build twice from clean
+        run: |
+          set -euo pipefail
+          bun --no-env-file scripts/build-provider-archive.ts --out "$RUNNER_TEMP/build-a"
+          bun --no-env-file scripts/build-provider-archive.ts --out "$RUNNER_TEMP/build-b"
+      - name: Require identical builds equal to the pin
+        run: |
+          set -euo pipefail
+          asset=$(jq -r .asset packages/runtime-core/provider-patches/smolvm.json)
+          a=$(shasum -a 256 "$RUNNER_TEMP/build-a/$asset" | cut -d' ' -f1)
+          b=$(shasum -a 256 "$RUNNER_TEMP/build-b/$asset" | cut -d' ' -f1)
+          size=$(stat -f %z "$RUNNER_TEMP/build-a/$asset")
+          pinned=$(jq -r .smolvm.archive_sha256 packages/runtime-core/provider-pins.json)
+          pinned_size=$(jq -r .smolvm.size_bytes packages/runtime-core/provider-pins.json)
+          {
+            echo "### Provider archive"
+            echo
+            echo "| | SHA-256 | Bytes |"
+            echo "| --- | --- | --- |"
+            echo "| Build A | \`$a\` | $size |"
+            echo "| Build B | \`$b\` | $(stat -f %z "$RUNNER_TEMP/build-b/$asset") |"
+            echo "| provider-pins.json | \`$pinned\` | $pinned_size |"
+            echo
+            echo '```json'
+            cat "$RUNNER_TEMP/build-a/build-info.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$a" != "$b" ]; then
+            echo "::error::Two clean builds differ: $a and $b."
+            exit 1
+          fi
+          if [ "$a" != "$pinned" ] || [ "$size" != "$pinned_size" ]; then
+            echo "::error::The build ($a, $size bytes) does not match provider-pins.json ($pinned, $pinned_size bytes)."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$RUNNER_TEMP/build-a/$asset" "$RUNNER_TEMP/build-a/$asset.sha256" \
+            "$RUNNER_TEMP/build-a/build-info.json" "$RUNNER_TEMP/dist/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: provider-archive
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish provider prerelease
+    needs: build
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.publish &&
+      (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: provider-archive
+          path: dist
+      - name: Publish and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          recipe=packages/runtime-core/provider-patches/smolvm.json
+          pins=packages/runtime-core/provider-pins.json
+          tag=$(jq -r .release_tag "$recipe")
+          asset=$(jq -r .asset "$recipe")
+          version=$(jq -r .version "$recipe")
+          expected=$(jq -r .smolvm.archive_sha256 "$pins")
+          url=$(jq -r .smolvm.url "$pins")
+          case "$tag" in
+            provider-*) ;;
+            *) echo "::error::Provider releases use the provider-* tag namespace, not $tag."; exit 1 ;;
+          esac
+          if [ "$url" != "https://github.com/$GH_REPO/releases/download/$tag/$asset" ]; then
+            echo "::error::provider-pins.json does not point at $tag/$asset."
+            exit 1
+          fi
+          if [ "$(sha256sum "dist/$asset" | cut -d' ' -f1)" != "$expected" ]; then
+            echo "::error::The built archive does not match provider-pins.json."
+            exit 1
+          fi
+          {
+            echo "Hack's build of SmolVM $(jq -r .smolvm.upstream.version "$pins") for the native runtime (HACK-2766)."
+            echo
+            echo "The official upstream archive with lib/libkrun.dylib rebuilt from libkrun $(jq -r .libkrun.commit "$recipe") plus the patches in packages/runtime-core/provider-patches/ at $TARGET. Every other file is the upstream file."
+            echo
+            echo "This is not a Hack release. Hack's native setup downloads this asset by its pinned SHA-256:"
+            echo
+            echo "    $expected  $asset"
+          } > notes.md
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            # Idempotent: an existing provider release must serve exactly this archive. A
+            # draft left by an interrupted run gets the checked assets again and is published.
+            if [ "$draft" = true ]; then
+              # Every asset again: an interrupted upload may have left any of them missing.
+              gh release upload "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json --clobber
+              gh release edit "$tag" --draft=false --prerelease --latest=false
+              echo "Published the existing draft $tag."
+            else
+              mkdir existing
+              served=""
+              if gh release download "$tag" --pattern "$asset" --dir existing; then
+                served=$(sha256sum "existing/$asset" | cut -d' ' -f1)
+              fi
+              if [ "$served" != "$expected" ]; then
+                echo "::error::$tag is published without this $asset; publish a new -hack.N version instead."
+                exit 1
+              fi
+              echo "$tag already publishes this archive."
+            fi
+          else
+            # Drafts take their assets before publication, so the published release is complete.
+            gh release create "$tag" "dist/$asset" "dist/$asset.sha256" dist/build-info.json \
+              --draft --prerelease --latest=false --target "$TARGET" \
+              --title "SmolVM provider $version" --notes-file notes.md
+            gh release edit "$tag" --draft=false --prerelease --latest=false
+          fi
+          if [ "$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq .prerelease)" != true ]; then
+            echo "::error::$tag must be a prerelease."
+            exit 1
+          fi
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ "$latest" = "$tag" ]; then
+            echo "::error::$tag must never be the latest release."
+            exit 1
+          fi
+          curl --fail --silent --show-error --location --retry 3 "$url" --output served
+          if [ "$(sha256sum served | cut -d' ' -f1)" != "$expected" ]; then
+            echo "::error::The pinned URL does not serve the pinned archive."
+            exit 1
+          fi
+          echo "Published $tag: $url ($expected)."

@@ -21,6 +21,16 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "The selected native home needs runtime setup before project startup.",
     readFirst: "`hack doctor --native-preflight --json`",
   },
+  E_NATIVE_STILL_STARTING: {
+    meaning:
+      "The native owner is still starting the project or selected services.",
+    readFirst: "`hack ps --json`",
+  },
+  E_NATIVE_START_OUTCOME_UNKNOWN: {
+    meaning:
+      "The selected service start was interrupted before its result arrived.",
+    readFirst: "`hack ps --json`",
+  },
   E_UNSUPPORTED_PLATFORM: {
     meaning:
       "The command needs a platform this host is not, such as the native runtime outside Apple Silicon macOS.",
@@ -28,7 +38,8 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "The error's first line names the supported platform; use the Compose backend instead.",
   },
   E_DOCKER_UNAVAILABLE: {
-    meaning: "The container runtime CLI or engine cannot be reached.",
+    meaning:
+      "The container runtime CLI or engine cannot be reached, or the Docker Compose v2 plugin is missing.",
     readFirst: "`hack doctor --json`",
   },
   E_GLOBAL_INFRA_DOWN: {
@@ -164,6 +175,17 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "After start or restart, a service is neither running nor a successful one-shot.",
     readFirst: "`hack ps --json`",
   },
+  E_PROJECT_RUNNING: {
+    meaning:
+      "The command needs the project stopped, and some of its containers (or containers using its volumes) are running; nothing was changed. `error.detail.running` names them. Hack never stops them for you.",
+    readFirst: "`hack ps --json`",
+  },
+  E_SERVICE_EXITED: {
+    meaning:
+      "A native start failed because a service's own process exited before it was ready; the failed start was stopped. `error.detail.services` names each service and its exit code.",
+    readFirst:
+      "Read `error.detail.services`; a foreground `hack up` (without `-d`) failure also prints each service's last output lines.",
+  },
   E_RECOVERY_REQUIRED: {
     meaning:
       "The last native run of this instance has no confirmed shutdown (its owner exited before finishing it, or another start replaced it), so `up` started nothing. `hack down --recover` finishes that cleanup with data kept, starting the native runtime if it needs to.",
@@ -210,6 +232,11 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
     meaning:
       "A file Hack must write could not be written because the disk is full or the disk quota is exceeded.",
     readFirst: "`df -h <path from the message>`",
+  },
+  E_DATA_CLEANUP_RECORD: {
+    meaning:
+      "`hack data cleanup --nonce` found no usable cleanup record for that nonce under `$HACK_HOME/data-cleanup/`, or the record's project, instance, env selection, engine endpoint or Docker daemon ID no longer matches what this project's managed env reaches (or the ID cannot be read, or the record has none); nothing was listed or removed.",
+    readFirst: "`ls $HACK_HOME/data-cleanup/`",
   },
   E_PATH_CONFLICT: {
     meaning:

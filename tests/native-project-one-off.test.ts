@@ -11,6 +11,12 @@ import {
   saveNativeProjectRun,
 } from "../src/backends/native-project-run.ts";
 import {
+  parseCliArgv,
+  parsePositionalsForCommand,
+  resolveCommand,
+} from "../src/cli/command.ts";
+import { CLI_SPEC } from "../src/cli/spec.ts";
+import {
   expectClosedRefusal,
   expectCodedRefusal,
 } from "./helpers/closed-refusal.ts";
@@ -105,6 +111,7 @@ test("one-off preserves default command or literal argv and fresh private delive
       },
     });
     expect(calls).toEqual([
+      "status",
       "refresh-dependencies",
       "run-selection",
       "run-service",
@@ -118,6 +125,46 @@ test("one-off preserves default command or literal argv and fresh private delive
     });
   }
 });
+test("run's command reaches the run-service request as the replacement argv, with or without `--`", async () => {
+  // HACK-2740: the runtime replaces the service command with exactly the argv
+  // after `--` in the run-service request. `-c` belongs to the child, never Hack.
+  const opts = await fixture();
+  for (const cli of [
+    ["run", "db-ops", "sh", "-c", "echo x"],
+    ["run", "db-ops", "--", "sh", "-c", "echo x"],
+  ]) {
+    const parsed = parseCliArgv(CLI_SPEC, cli);
+    const resolved = resolveCommand(CLI_SPEC, parsed.positionals);
+    expect(resolved.path.map((command) => command.name)).toEqual(["run"]);
+    const positionals: Readonly<Record<string, unknown>> =
+      parsePositionalsForCommand(
+        resolved.command?.positionals ?? [],
+        resolved.remainingPositionals
+      );
+    const requested: string[] = [];
+    await nativeProjectOneOff({
+      ...opts,
+      service: String(positionals.service),
+      argv: positionals.cmd as string[],
+      invoke: async (request) => {
+        if (request.args[1] === "refresh-dependencies") {
+          return refreshed();
+        }
+        if (request.args[1] === "run-selection") {
+          return selection;
+        }
+        expect(request.args[1]).toBe("run-service");
+        expect(request.args).toContain("db-ops");
+        requested.push(
+          ...request.args.slice(request.args.indexOf("--") + 1).map(String)
+        );
+        return completion;
+      },
+    });
+    expect(requested).toEqual(["sh", "-c", "echo x"]);
+  }
+});
+
 test("stale selection and missing project never request a job", async () => {
   const opts = await fixture();
   let mutations = 0;
@@ -128,6 +175,10 @@ test("stale selection and missing project never request a job", async () => {
       invoke: async (request) => {
         if (request.args[1] === "refresh-dependencies") {
           return refreshed();
+        }
+        // The read-only warming check (PR B) is not a mutation.
+        if (request.args[1] === "status") {
+          return {};
         }
         if (request.args[1] !== "run-selection") {
           mutations++;
@@ -200,6 +251,7 @@ test("one-off explicitly delivers an empty environment and wipes it after comple
     },
   });
   expect(calls).toEqual([
+    "status",
     "refresh-dependencies",
     "run-selection",
     "run-service",
@@ -222,6 +274,10 @@ test("unconfirmed cleanup or transport failure never replays and wipes delivery"
           }
           if (request.args[1] === "run-selection") {
             return selection;
+          }
+          // The read-only warming check (PR B) is not a mutation.
+          if (request.args[1] === "status") {
+            return {};
           }
           mutations++;
           payload = request.privateInput;
@@ -274,7 +330,7 @@ test("environment preparation cannot authorize a job after the project mapping c
     }),
     "unconfirmed"
   );
-  expect(calls).toEqual(["refresh-dependencies", "run-selection"]);
+  expect(calls).toEqual(["status", "refresh-dependencies", "run-selection"]);
 });
 
 test("failed dependency refresh refuses before one-off selection or private preparation without replay", async () => {
@@ -300,7 +356,7 @@ test("failed dependency refresh refuses before one-off selection or private prep
         },
       })
     ).rejects.toThrow("dependency refresh identity or outcome is unconfirmed");
-    expect(calls).toEqual(["refresh-dependencies"]);
+    expect(calls).toEqual(["status", "refresh-dependencies"]);
     expect(prepared).toBe(0);
   }
 });
@@ -336,6 +392,7 @@ test("a run selection equal to the running one proceeds to the job", async () =>
       },
     });
     expect(calls).toEqual([
+      "status",
       "refresh-dependencies",
       "run-selection",
       "run-service",

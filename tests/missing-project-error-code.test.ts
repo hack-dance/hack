@@ -76,6 +76,10 @@ const COMMANDS: Readonly<Record<string, Expectation>> = {
     kind: "envelope",
     argv: ["files", "cat", "-p", "DIR", "--json", "web", "/app/example.txt"],
   },
+  "service add": {
+    kind: "envelope",
+    argv: ["service", "add", "redis", "--path", "DIR", "--json"],
+  },
   "commands read": {
     kind: "envelope",
     argv: [
@@ -242,6 +246,22 @@ const COMMANDS: Readonly<Record<string, Expectation>> = {
   init: { kind: "not-a-project-command", reason: NOT_REQUIRED },
   doctor: { kind: "not-a-project-command", reason: NOT_REQUIRED },
   "crash-capture": { kind: "not-a-project-command", reason: NOT_REQUIRED },
+  "data export": {
+    kind: "envelope",
+    argv: ["data", "export", "-p", "DIR", "--json"],
+  },
+  "data cleanup": {
+    kind: "envelope",
+    argv: [
+      "data",
+      "cleanup",
+      "-p",
+      "DIR",
+      "--nonce",
+      "0123456789abcdef0123456789abcdef",
+      "--json",
+    ],
+  },
   "mcp install": { kind: "not-a-project-command", reason: NOT_REQUIRED },
   "mcp print": { kind: "not-a-project-command", reason: NOT_REQUIRED },
   "setup cursor": { kind: "not-a-project-command", reason: NOT_REQUIRED },

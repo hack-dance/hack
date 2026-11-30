@@ -27,12 +27,16 @@ pub(super) struct WireRequest {
     pub version: u8,
     pub run: String,
     pub remove_data: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancel_append: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_dependencies: Option<DependencyRefreshRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extend: Option<super::service_start::ExtendRequest>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,17 +46,23 @@ pub(super) struct DependencyRefreshRequest {
     pub boot: String,
 }
 impl WireRequest {
+    fn keeps_write_open(&self) -> bool {
+        self.version == 2 && self.extend.is_some()
+    }
+
     pub fn exclusive(&self) -> bool {
-        [
-            self.remove_data.is_some(),
-            self.restore.is_some(),
-            self.job.is_some(),
-            self.refresh_dependencies.is_some(),
-        ]
-        .into_iter()
-        .filter(|selected| *selected)
-        .count()
-            <= 1
+        (!self.cancel_append || self.remove_data == Some(false))
+            && [
+                self.remove_data.is_some(),
+                self.restore.is_some(),
+                self.job.is_some(),
+                self.refresh_dependencies.is_some(),
+                self.extend.is_some(),
+            ]
+            .into_iter()
+            .filter(|selected| *selected)
+            .count()
+                <= 1
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -73,8 +83,10 @@ pub(super) struct JobCommand {
     pub environment: PrivateText,
 }
 const PRIVATE_LIMIT: usize = crate::provider::managed_environment::MAX_INPUT_BYTES;
-// JSON string escaping may double the private envelope, plus fixed routing metadata.
-pub(super) const REQUEST_LIMIT: usize = 2 * PRIVATE_LIMIT + 4096;
+// JSON string escaping may double the selected input and private environment.
+pub(super) const REQUEST_LIMIT: usize = 4 * PRIVATE_LIMIT + 32 * 1024;
+// Append may also forward the normalized review for the whole graph.
+const APPEND_REQUEST_LIMIT: usize = REQUEST_LIMIT + 2 * crate::project::yaml::MAX_BYTES;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +270,74 @@ fn selected_retirement_path(
         return Err(retirement_refused());
     }
     Ok((path, is_original))
+}
+
+/// After the run is pruned, only fully retired and identity-matched publication
+/// records may be included in a host-root removal plan.
+#[cfg(target_os = "macos")]
+pub(in crate::provider::graph) fn prunable_root(
+    candidate: &Candidate,
+    run: &str,
+    root: &Path,
+) -> Result<(super::super::host_root_retirement::Selection, state::Lock), CandidateError> {
+    let guard = Retired::acquire(candidate, run)?.ok_or_else(retirement_refused)?;
+    if root != guard.root {
+        return Err(retirement_refused());
+    }
+    let mut files = std::collections::BTreeMap::new();
+    for (index, entry) in fs::read_dir(root).map_err(state::io)?.take(130).enumerate() {
+        if index >= 129 {
+            return Err(retirement_refused());
+        }
+        let entry = entry.map_err(state::io)?;
+        let name = entry.file_name();
+        let Some(digest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("retirement-"))
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|digest| super::super::hex(digest, 64))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let intent: Retirement = state::read_bounded(&path, 8192)?;
+        if verify_retirement(
+            candidate,
+            run,
+            (digest, &intent.receipt_sha256),
+            root,
+            &guard._lock,
+            &intent,
+            None,
+        )? != (false, false)
+        {
+            return Err(retirement_refused());
+        }
+        files.insert(
+            name.to_string_lossy().into_owned(),
+            id(&fs::symlink_metadata(path).map_err(state::io)?),
+        );
+        for (socket, identity) in [(true, intent.socket), (false, intent.record)] {
+            let path = retired_path(root, digest, socket);
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(retirement_refused)?;
+            if files.insert(name.into(), identity).is_some() {
+                return Err(retirement_refused());
+            }
+        }
+    }
+    Ok((
+        super::super::host_root_retirement::Selection {
+            directory: guard.identity,
+            lock_directory: guard.identity,
+            lock: guard.lock_identity,
+            files,
+            lifecycle: None,
+        },
+        guard._lock,
+    ))
 }
 
 fn verify_retirement(
@@ -1045,6 +1125,12 @@ impl Publication {
         super::super::host_pin_recovery::exact_lock_path(&self.pin.root, &self._lock)?;
         self.pin.verify()
     }
+    /// A second handle to this owner's listener, for the requests answered while the
+    /// start loop runs (`StartupServer`); it accepts on the same verified socket.
+    pub(super) fn startup_listener(&self) -> Result<UnixListener, CandidateError> {
+        self.verify()?;
+        self.listener.try_clone().map_err(|_| refused())
+    }
     pub fn accept(&self) -> Result<Option<UnixStream>, CandidateError> {
         self.verify()?;
         match self.listener.accept() {
@@ -1149,6 +1235,35 @@ pub(in crate::provider::graph) fn read<T: DeserializeOwned>(
     limit: usize,
 ) -> Result<T, CandidateError> {
     let deadline = Instant::now() + budget;
+    let value = read_frame(stream, deadline, limit)?;
+    if receive(stream, &mut [0], deadline)? != 0 {
+        return Err(refused());
+    }
+    Ok(value)
+}
+
+/// An extension keeps its request stream open after the frame so a peer close
+/// unambiguously cancels that attempt. Other requests still end in EOF.
+pub(super) fn read_request(
+    stream: &UnixStream,
+    budget: Duration,
+) -> Result<WireRequest, CandidateError> {
+    let deadline = Instant::now() + budget;
+    let request: WireRequest = read_frame(stream, deadline, APPEND_REQUEST_LIMIT)?;
+    if request.keeps_write_open() && request.exclusive() {
+        return Ok(request);
+    }
+    if request.version != 1 || receive(stream, &mut [0], deadline)? != 0 {
+        return Err(refused());
+    }
+    Ok(request)
+}
+
+fn read_frame<T: DeserializeOwned>(
+    stream: &UnixStream,
+    deadline: Instant,
+    limit: usize,
+) -> Result<T, CandidateError> {
     let mut prefix = [0; 4];
     read_exact(stream, &mut prefix, deadline)?;
     let length = u32::from_be_bytes(prefix) as usize;
@@ -1157,9 +1272,6 @@ pub(in crate::provider::graph) fn read<T: DeserializeOwned>(
     }
     let mut bytes = Zeroizing::new(vec![0; length]);
     read_exact(stream, &mut bytes, deadline)?;
-    if receive(stream, &mut [0], deadline)? != 0 {
-        return Err(refused());
-    }
     serde_json::from_slice(&bytes).map_err(|_| refused())
 }
 fn read_exact(
@@ -1181,17 +1293,115 @@ pub(in crate::provider::graph) fn write<T: Serialize>(
     value: &T,
     budget: Duration,
 ) -> Result<(), CandidateError> {
-    write_bounded(stream, value, budget, REQUEST_LIMIT)
+    write_bounded(stream, value, budget, REQUEST_LIMIT)?;
+    stream.shutdown(Shutdown::Write).map_err(|_| refused())
 }
+
+pub(super) fn write_extension(
+    stream: &UnixStream,
+    request: &WireRequest,
+    budget: Duration,
+) -> Result<(), CandidateError> {
+    if !request.keeps_write_open() || !request.exclusive() {
+        return Err(refused());
+    }
+    write_bounded(stream, request, budget, APPEND_REQUEST_LIMIT)
+}
+/// [`write`] for a reply frame of up to `limit` bytes. A native authored command
+/// reply carries two output streams of up to 1 MiB each in base64, beyond the
+/// request bound (HACK-2742 review).
+#[cfg(feature = "native-config-plan")]
+pub(in crate::provider::graph) fn write_limited<T: Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+    budget: Duration,
+    limit: usize,
+) -> Result<(), CandidateError> {
+    write_bounded(stream, value, budget, limit)?;
+    stream.shutdown(Shutdown::Write).map_err(|_| refused())
+}
+
+/// Send one marker byte ahead of any frame. An error means the byte was not
+/// queued for the peer; a success means the peer will read it before anything
+/// sent after it, even if this side then closes.
+#[cfg(feature = "native-config-plan")]
+pub(in crate::provider::graph) fn send_marker(
+    stream: &UnixStream,
+    marker: u8,
+    budget: Duration,
+) -> Result<(), CandidateError> {
+    let deadline = Instant::now() + budget;
+    loop {
+        wait_io(stream.as_raw_fd(), libc::POLLOUT, deadline)?;
+        // SAFETY: one readable byte, and the stream owns the FD. Nonblocking send
+        // keeps the deadline; NOSIGNAL keeps a disconnect local.
+        let n = unsafe {
+            libc::send(
+                stream.as_raw_fd(),
+                (&marker as *const u8).cast(),
+                1,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n == 1 {
+            return Ok(());
+        }
+        if n < 0
+            && matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            )
+        {
+            continue;
+        }
+        return Err(refused());
+    }
+}
+
+/// The peer's first byte, consumed, or `None` when the peer closed the stream
+/// without sending one (an end of file, or a reset or disconnect with nothing
+/// queued: queued bytes are always read before such an error is reported). A
+/// timeout or any other failure is an error and proves nothing.
+#[cfg(feature = "native-config-plan")]
+pub(in crate::provider::graph) fn receive_marker(
+    stream: &UnixStream,
+    deadline: Instant,
+) -> Result<Option<u8>, CandidateError> {
+    loop {
+        wait_io(stream.as_raw_fd(), libc::POLLIN, deadline)?;
+        let mut byte = 0_u8;
+        // SAFETY: one writable byte, and the stream owns the FD. MSG_DONTWAIT
+        // keeps a readiness race within the deadline.
+        let count = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        match count {
+            1 => return Ok(Some(byte)),
+            0 => return Ok(None),
+            _ => match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::ECONNRESET | libc::ENOTCONN | libc::EPIPE) => return Ok(None),
+                Some(libc::EAGAIN | libc::EINTR) => continue,
+                _ => return Err(refused()),
+            },
+        }
+    }
+}
+
 pub(super) fn write_job<T: Serialize>(
     stream: &mut UnixStream,
     value: &T,
     budget: Duration,
 ) -> Result<(), CandidateError> {
-    write_bounded(stream, value, budget, 4 * 1024 * 1024)
+    write_bounded(stream, value, budget, 4 * 1024 * 1024)?;
+    stream.shutdown(Shutdown::Write).map_err(|_| refused())
 }
 fn write_bounded<T: Serialize>(
-    stream: &mut UnixStream,
+    stream: &UnixStream,
     value: &T,
     budget: Duration,
     limit: usize,
@@ -1238,7 +1448,7 @@ fn write_bounded<T: Serialize>(
         remaining(deadline)?;
         offset += n as usize;
     }
-    stream.shutdown(Shutdown::Write).map_err(|_| refused())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1523,13 +1733,13 @@ pub(in crate::provider::graph) fn resume_recovered_publisher(
     )
 }
 
-/// The framed client shuts down only its write side. A read-side EOF therefore
-/// cannot prove abandonment; EVFILT_WRITE reports EV_EOF when its read side closes.
+/// Legacy Compose and authored clients half-close as part of framing. Watch the peer's
+/// read side so a request EOF does not cancel an active operation.
 pub(in crate::provider::graph) struct ClientWatch {
     queue: OwnedFd,
 }
 impl ClientWatch {
-    pub fn new(stream: &UnixStream) -> Result<Self, CandidateError> {
+    pub fn half_closed(stream: &UnixStream) -> Result<Self, CandidateError> {
         // SAFETY: kqueue creates a new owned descriptor or reports failure.
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
@@ -1577,5 +1787,35 @@ impl ClientWatch {
             || (count == 1
                 && (event.filter != libc::EVFILT_WRITE
                     || event.flags & (libc::EV_EOF | libc::EV_ERROR) != 0))
+    }
+}
+
+/// An open extension stream carries exactly one request. EOF or unexpected
+/// additional bytes cancel the effect without touching the rest of the run.
+pub(in crate::provider::graph) struct AppendClientWatch {
+    stream: UnixStream,
+}
+impl AppendClientWatch {
+    pub fn new(stream: &UnixStream) -> Result<Self, CandidateError> {
+        Ok(Self {
+            stream: stream.try_clone().map_err(|_| refused())?,
+        })
+    }
+    pub fn disconnected(&self) -> bool {
+        let mut byte = 0u8;
+        // SAFETY: the descriptor is owned and byte is writable for one byte.
+        let count = unsafe {
+            libc::recv(
+                self.stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        count >= 0
+            || !matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            )
     }
 }

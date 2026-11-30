@@ -1,5 +1,9 @@
 import type { NativeImageTagStatus } from "../backends/native-image-tags.ts";
-import type { NativeProjectPsResult } from "../backends/native-project-observe.ts";
+import {
+  describeNativeFailureAfterStarted,
+  type NativeProjectPsResult,
+  nativeFailedServicesLabel,
+} from "../backends/native-project-observe.ts";
 import { NATIVE_PROVIDER_PIN_MESSAGE } from "../backends/native-runtime-client.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
 import { display } from "../ui/display.ts";
@@ -132,7 +136,14 @@ function displayNativeServiceRows(
       service: item.service,
       container: item.container,
       exitCode: item.exitCode,
-      state: psServiceState(item),
+      state:
+        result.readiness === "warming" &&
+        item.state === "running" &&
+        item.readiness === "healthy" &&
+        item.health !== "healthy" &&
+        item.health !== "unhealthy"
+          ? "warming"
+          : psServiceState(item),
     })),
     ...[...portServices].map((service) => ({
       service,
@@ -182,6 +193,22 @@ function displayNativeServiceRows(
       `${reason} · retain data and stop with ${ps.recoveryCommand ?? "hack down"}`,
       "faint"
     );
+  }
+  if (result.failure) {
+    // A start that failed after `up` returned (it returns at started): findable here.
+    const { service, at } = result.failure;
+    output.line();
+    output.blocker({
+      thing: service ? nativeFailedServicesLabel(result.failure) : "project",
+      // A record without a reason (written before reasons, or naming no
+      // observation) keeps the code form.
+      problem: result.failure.reason
+        ? `${describeNativeFailureAfterStarted(result.failure)} after up returned`
+        : `failed after up returned · ${result.failure.code}`,
+      which: new Date(at * 1000).toISOString(),
+      needs: "see why it did not become ready",
+      command: service ? `hack logs ${service}` : "hack ps --json",
+    });
   }
 }
 

@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 
 use crate::models::{
-    Autostart, AutostartFailures, BranchRuntime, Container, DaemonApiStatus, DoctorCheck,
-    DoctorReport, InputDiagnostic, LogEntry, ProjectRow, ProjectRuntime, ProjectsPayload,
-    RuntimeService,
+    Autostart, AutostartFailures, BranchCheckout, BranchCopy, BranchRuntime, Container,
+    DaemonApiStatus, DoctorCheck, DoctorReport, InputDiagnostic, LogEntry, ProjectRow,
+    ProjectRuntime, ProjectsPayload, RuntimeService, Worktree,
 };
 use crate::source::{Snapshot, SourceError};
 use crate::state::{Action, LocalContext};
@@ -42,6 +42,7 @@ pub enum Fixture {
     Stopped,
     Starting,
     Running,
+    Remotes,
     Files,
     Degraded,
     Stopping,
@@ -62,10 +63,18 @@ pub enum Fixture {
     ResourcesUnavailable,
     ResourcesEmpty,
     ResourcesReady,
+    ResourcesInventory,
+    ResourcesConfirm,
+    ResourcesPartial,
+    GroupedSidebar,
     CatalogNative,
+    CatalogNativeSaved,
     CatalogAll,
     CatalogEmpty,
     CatalogPreview,
+    CatalogSearch,
+    CatalogDiff,
+    CatalogSaved,
     ChangesError,
     ChangesLoading,
     ChangesClean,
@@ -109,7 +118,7 @@ pub enum Fixture {
 }
 
 impl Fixture {
-    pub const ALL: [Self; 71] = [
+    pub const ALL: [Self; 80] = [
         Self::EnvLoading,
         Self::EnvError,
         Self::EnvNormal,
@@ -132,6 +141,7 @@ impl Fixture {
         Self::Stopped,
         Self::Starting,
         Self::Running,
+        Self::Remotes,
         Self::Files,
         Self::Degraded,
         Self::Stopping,
@@ -150,10 +160,18 @@ impl Fixture {
         Self::ResourcesUnavailable,
         Self::ResourcesEmpty,
         Self::ResourcesReady,
+        Self::ResourcesInventory,
+        Self::ResourcesConfirm,
+        Self::ResourcesPartial,
+        Self::GroupedSidebar,
         Self::CatalogNative,
+        Self::CatalogNativeSaved,
         Self::CatalogAll,
         Self::CatalogEmpty,
         Self::CatalogPreview,
+        Self::CatalogSearch,
+        Self::CatalogDiff,
+        Self::CatalogSaved,
         Self::ChangesError,
         Self::ChangesLoading,
         Self::ChangesClean,
@@ -208,6 +226,7 @@ impl Fixture {
             Self::Stopped => "stopped",
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::Remotes => "remotes",
             Self::Files => "files",
             Self::Degraded => "degraded",
             Self::Stopping => "stopping",
@@ -226,10 +245,18 @@ impl Fixture {
             Self::ResourcesUnavailable => "resources-unavailable",
             Self::ResourcesEmpty => "resources-empty",
             Self::ResourcesReady => "resources-ready",
+            Self::ResourcesInventory => "resources-inventory",
+            Self::ResourcesConfirm => "resources-confirm",
+            Self::ResourcesPartial => "resources-partial",
+            Self::GroupedSidebar => "grouped-sidebar",
             Self::CatalogNative => "catalog-native",
+            Self::CatalogNativeSaved => "catalog-native-saved",
             Self::CatalogAll => "catalog-all",
             Self::CatalogEmpty => "catalog-empty",
             Self::CatalogPreview => "catalog-preview",
+            Self::CatalogSearch => "catalog-search",
+            Self::CatalogDiff => "catalog-diff",
+            Self::CatalogSaved => "catalog-saved",
             Self::ChangesError => "changes-error",
             Self::ChangesLoading => "changes-loading",
             Self::ChangesClean => "changes-clean",
@@ -270,8 +297,6 @@ pub const CLI_VERSION: &str = "5.0.0";
 
 fn container(state: &str, status: &str) -> Container {
     Container {
-        id: None,
-        name: None,
         state: state.into(),
         status: status.into(),
         labels: BTreeMap::new(),
@@ -321,7 +346,6 @@ fn running_branch(branch: &str) -> BranchRuntime {
         name: None,
     });
     BranchRuntime {
-        owner: None,
         branch: branch.into(),
         runtime: ProjectRuntime {
             project: Some(format!("storefront--{branch}")),
@@ -339,13 +363,13 @@ fn running_branch(branch: &str) -> BranchRuntime {
                 ),
             ],
         },
+        ..BranchRuntime::default()
     }
 }
 
 /// A branch instance whose api exited non-zero.
 fn failed_branch(branch: &str) -> BranchRuntime {
     BranchRuntime {
-        owner: None,
         branch: branch.into(),
         runtime: ProjectRuntime {
             project: Some(format!("storefront--{branch}")),
@@ -362,6 +386,7 @@ fn failed_branch(branch: &str) -> BranchRuntime {
                 svc("db", container("exited", "Exited (0) 5 minutes ago")),
             ],
         },
+        ..BranchRuntime::default()
     }
 }
 
@@ -379,7 +404,6 @@ fn subdomain_branch(branch: &str) -> BranchRuntime {
         )
     };
     BranchRuntime {
-        owner: None,
         branch: branch.into(),
         runtime: ProjectRuntime {
             project: Some(format!("storefront--{branch}")),
@@ -390,6 +414,7 @@ fn subdomain_branch(branch: &str) -> BranchRuntime {
                 routed_at("temporal-server"),
             ],
         },
+        ..BranchRuntime::default()
     }
 }
 
@@ -495,6 +520,7 @@ fn simple(name: &str, status: &str, backend: &str, always_on: bool) -> ProjectRo
             } else {
                 vec![]
             },
+            ..Default::default()
         }),
         autostart: always_on.then(|| Autostart {
             enabled: true,
@@ -569,9 +595,27 @@ pub fn project(f: Fixture) -> ProjectsPayload {
             }];
             r
         }
-        Fixture::CatalogNative => {
+        Fixture::CatalogNative | Fixture::CatalogNativeSaved => {
             let mut row = storefront(vec![], "stopped");
             row.backend = Some("native".into());
+            if f == Fixture::CatalogNative {
+                row.input_diagnostic = Some(crate::models::InputDiagnostic {
+                    code: crate::models::NATIVE_PROJECT_CODE.into(),
+                    message: "This project declares native workloads.".into(),
+                });
+            }
+            row
+        }
+        Fixture::Remotes => {
+            let mut row = storefront(all_up(), "running");
+            row.remotes = serde_json::from_str(r#"[
+              {"service":"redis","target":"unknown","state":"declared","probe":"not checked",
+               "address":null},
+              {"service":"database","target":"staging","state":"declared","probe":"not checked",
+               "address":{"kind":"env_ref","name":"STAGING_DB_HOST","port":5432}},
+              {"service":"search","target":"preview","state":"tunnel not started by this version",
+               "probe":"not checked","address":{"kind":"hostname","hostname":"search.example.invalid","port":443}}
+            ]"#).expect("remote descriptors fixture");
             row
         }
         Fixture::Branches | Fixture::ResourcesReady => {
@@ -587,10 +631,47 @@ pub fn project(f: Fixture) -> ProjectsPayload {
             }];
             r
         }
+        Fixture::GroupedSidebar => {
+            let mut r = storefront(vec![], "stopped");
+            let root = "/work/storefront/.worktrees/feature-search";
+            let mut feature = running_branch("feature-search");
+            feature.runtime.working_dir = Some(format!("{root}/.hack"));
+            feature
+                .runtime
+                .services
+                .push(svc("worker", container("exited", "Exited (0) an hour ago")));
+            r.worktrees = vec![
+                Worktree {
+                    path: Some(root.into()),
+                    branch: Some("feature-search".into()),
+                },
+                Worktree {
+                    path: Some(STOREFRONT_WORKTREE.into()),
+                    branch: Some("fix-login".into()),
+                },
+            ];
+            r.branch_runtime = owned(vec![feature, failed_branch("fix-login")]);
+            r.branch_copies = vec![BranchCopy {
+                branch: Some("release-2".into()),
+                branch_name: "release-2".into(),
+                checkout: BranchCheckout {
+                    root: "/work/storefront".into(),
+                    kind: "primary".into(),
+                },
+                url: Some("https://release-2.storefront.hack".into()),
+                defined_services: vec!["deploy".into()],
+                ..BranchCopy::default()
+            }];
+            r.runtime_status = Some("stopped".into());
+            r
+        }
         _ => storefront(all_up(), "running"),
     };
     let mut projects = vec![main];
     projects.extend(others());
+    if f == Fixture::GroupedSidebar {
+        projects.push(simple("example-sync", "stopped", "compose", false));
+    }
     if f == Fixture::NeedsAttention {
         // Unrelated: a second way to need attention.
         projects[3].input_diagnostic = Some(InputDiagnostic {
@@ -606,6 +687,7 @@ pub fn project(f: Fixture) -> ProjectsPayload {
                 p.native = Some(crate::models::NativePs {
                     status: "runtime_not_running".into(),
                     items: vec![],
+                    ..Default::default()
                 });
             }
         }
@@ -614,6 +696,7 @@ pub fn project(f: Fixture) -> ProjectsPayload {
         generated_at: Some("2026-01-01T09:00:00Z".into()),
         detail_level: None,
         runtime_ok: Some(f != Fixture::EngineDown),
+        runtime_checked_at: None,
         runtime_error: (f == Fixture::EngineDown)
             .then(|| "Cannot connect to the Docker daemon".into()),
         projects,
@@ -674,11 +757,11 @@ pub fn local(f: Fixture) -> LocalContext {
     match f {
         Fixture::Starting => LocalContext {
             in_flight: Some(Action::Start),
-            last_failed: vec![],
+            ..LocalContext::default()
         },
         Fixture::Stopping => LocalContext {
             in_flight: Some(Action::Stop),
-            last_failed: vec![],
+            ..LocalContext::default()
         },
         _ => LocalContext::default(),
     }
@@ -889,7 +972,9 @@ pub fn service_usage(_f: Fixture) -> Result<crate::usage::UsageReport, String> {
             {"composeProject": "storefront", "service": "db", "containers": 1, "cpuPercent": 1.4, "memUsedBytes": 388 * MIB, "memLimitBytes": null},
             {"composeProject": "storefront", "service": "web", "containers": 1, "cpuPercent": 0.6, "memUsedBytes": 96 * MIB, "memLimitBytes": null},
             {"composeProject": "storefront", "service": "worker", "containers": 1, "cpuPercent": 87.5, "memUsedBytes": 640 * MIB, "memLimitBytes": null},
-            {"composeProject": "storefront--feature-search", "service": "api", "containers": 1, "cpuPercent": 2.0, "memUsedBytes": 180 * MIB, "memLimitBytes": null}
+            {"composeProject": "storefront--feature-search", "service": "api", "containers": 1, "cpuPercent": 2.0, "memUsedBytes": 180 * MIB, "memLimitBytes": null},
+            {"composeProject": "storefront--feature-search", "service": "web", "containers": 1, "cpuPercent": 0.4, "memUsedBytes": 96 * MIB, "memLimitBytes": null},
+            {"composeProject": "storefront--feature-search", "service": "db", "containers": 1, "cpuPercent": 0.9, "memUsedBytes": 212 * MIB, "memLimitBytes": null}
         ]
     }))
 }

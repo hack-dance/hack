@@ -20,10 +20,15 @@ extern "C" fn notified(_: libc::c_int) {
 }
 /// The caller retains Events for the entire callback lifetime.
 pub(in crate::provider::graph) fn startup_pending() -> bool {
+    PENDING.load(Ordering::Acquire) || frontend_lost()
+}
+/// Whether the watched frontend has exited (HACK-2775): this owner was
+/// reparented away from the frontend it recorded. Unset (no watch) is never lost.
+pub(in crate::provider::graph) fn frontend_lost() -> bool {
     let frontend = FRONTEND.load(Ordering::Acquire);
     // SAFETY: getppid is a read-only kernel observation. A dead parent is
     // reparented, so its PID cannot be confused with a reused incarnation.
-    PENDING.load(Ordering::Acquire) || (frontend > 1 && unsafe { libc::getppid() } != frontend)
+    frontend > 1 && unsafe { libc::getppid() } != frontend
 }
 pub(in crate::provider::graph) struct Events {
     queue: OwnedFd,
@@ -44,6 +49,26 @@ impl Events {
             PENDING.store(true, Ordering::Release);
         }
         Ok(())
+    }
+    /// Watch the frontend a native owner recorded when it started (HACK-2775).
+    /// The owner registers this only after its Ready line, so `frontend` is the
+    /// parent it had at startup: a frontend already gone by then is reported as
+    /// lost (the owner was reparented, so its parent no longer matches), never
+    /// as a new frontend to watch. Infallible on purpose: after Ready an error
+    /// here would leave the run with no owner. A watch that cannot be
+    /// registered falls back to the parent check every wake makes, which the
+    /// owner's one-second pool-boot timeout bounds; only a parent that no
+    /// longer matches counts as lost, so a live frontend is never stopped.
+    #[cfg(feature = "native-config-plan")]
+    pub(in crate::provider::graph) fn watch_started_frontend(&self, frontend: i32) {
+        if frontend <= 1 {
+            return;
+        }
+        FRONTEND.store(frontend, Ordering::Release);
+        if let Ok(identity) = crate::provider::identity::observe(frontend) {
+            // A failed or stale registration is covered by the parent check.
+            let _ = self.watch_exit(&identity, FRONTEND_EXIT);
+        }
     }
     /// Caller retains the exact listener for the entire signal queue lifetime.
     pub(in crate::provider::graph) fn new_descriptor(
@@ -266,9 +291,10 @@ impl Events {
         }
         Ok(())
     }
-    /// Untimed wait: `true` for a termination signal. The compose foreground
-    /// loop uses [`Self::wait_until`] for its bounded refresh retries.
-    #[cfg(any(test, feature = "native-config-plan"))]
+    /// Untimed wait: `true` for a termination signal (tests). The foreground loops
+    /// use [`Self::wait_until`]: Compose for its bounded refresh retries, the native
+    /// owner to notice its pool boot ended (HACK-2715 review round 2).
+    #[cfg(test)]
     pub fn wait(&self) -> Result<bool, CandidateError> {
         Ok(matches!(
             self.wait_until(None)?,

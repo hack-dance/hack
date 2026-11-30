@@ -55,6 +55,7 @@ registry and container cleanup to one project family.
 
 After `hack down`, `hack data export` copies the project's own Compose named
 volumes into verified tar files under `~/.hack/data-backups/` (or `--out <dir>`).
+Volume keys must fit the 251-byte limit for `<key>.tar`.
 It refuses while the project runs and skips external and foreign volumes. It
 works on Compose only and cannot restore yet. If a refusal reports a helper
 container it could not track or confirm removed, run the `hack data cleanup --nonce …` command it

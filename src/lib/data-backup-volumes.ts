@@ -52,7 +52,7 @@ function invalidModel(why: string): never {
 /**
  * Split the top-level `volumes:` of `docker compose config --format json`
  * output. Keys are sorted so the manifest order is stable. Only names that
- * are safe file names are accepted; Compose itself enforces the same set.
+ * fit the archive filename and resolve to valid Docker names are accepted.
  */
 export function planDeclaredVolumes(model: unknown): DeclaredVolumePlan {
   if (!isRecord(model)) {
@@ -73,8 +73,13 @@ export function planDeclaredVolumes(model: unknown): DeclaredVolumePlan {
   const external: DataBackupSkipped[] = [];
   for (const key of Object.keys(volumes).sort()) {
     const definition = volumes[key] ?? {};
-    if (!(DATA_BACKUP_VOLUME_KEY.test(key) && isRecord(definition))) {
-      return invalidModel("a volume key is not a plain name");
+    if (!DATA_BACKUP_VOLUME_KEY.test(key)) {
+      return invalidModel(
+        "a volume key must be a plain name of at most 251 bytes"
+      );
+    }
+    if (!isRecord(definition)) {
+      return invalidModel("a volume definition is not an object");
     }
     const rawName = definition.name ?? `${composeProject}_${key}`;
     const name =

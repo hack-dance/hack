@@ -44,7 +44,9 @@ startup), with every profile active (`--profile '*'`) so a profile-gated
 service's volume is included. It takes the model's top-level named volumes.
 Compose leaves out a declared volume that no service uses, so that one is not
 listed. Each volume key maps to its Docker volume name: the volume's `name:`,
-or `<compose project>_<key>`.
+or `<compose project>_<key>`. The key is limited to 251 ASCII bytes so
+`<key>.tar` fits in a 255-byte filename, even with an explicit Docker name.
+Longer keys fail during planning with `E_COMPOSE_OUTPUT_INVALID`.
 
 | Volume | Result |
 | --- | --- |
@@ -397,7 +399,7 @@ resolved value is written or printed:
 
 A restore compares these hashes instead of the values.
 
-## Cleaning up an untracked helper (`hack data cleanup`)
+## Cleaning up leftover helpers (`hack data cleanup`)
 
 ```sh
 hack data cleanup --nonce <nonce> [--path <dir>] [--project <name>] [--branch <name>] [--json]
@@ -432,8 +434,9 @@ value or any other managed value. The run removes the record once
 every container it created is confirmed removed and no create is unknown
 or in flight; otherwise it stays.
 
-A refusal with an unknown cleanup outcome (see Deadlines) prints this
-command with the run's project and instance. It takes no `--env`: it reads
+If Docker cannot confirm that a helper was created or that a tracked helper
+was removed, Hack prints this command with the run's project and instance.
+It takes no `--env`: it reads
 the record for the run's selection instead, refuses unless the record is
 for the same Hack project and branch, re-resolves the managed env through
 the recorded selection, and refuses unless the engine is selected the same

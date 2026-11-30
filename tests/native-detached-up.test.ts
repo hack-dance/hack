@@ -805,6 +805,7 @@ for (const json of [false, true]) {
         {
           env: {
             ...fixtureEnv(root),
+            HACK_LOGGER: "console",
             ...(json ? {} : { FIXTURE_TEXT_OUTPUT: "1" }),
           },
           stdout: "pipe",
@@ -868,7 +869,7 @@ for (const json of [false, true]) {
           } else {
             expect(result.stdout).toBe("");
             expect(result.stderr).toBe(
-              `${progress}E_STARTUP_INCOMPLETE: ${fullMessage}\n`
+              `${progress}ERROR: E_STARTUP_INCOMPLETE: ${fullMessage}\n`
             );
           }
           continue;

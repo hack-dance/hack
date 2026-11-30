@@ -562,16 +562,8 @@ if (role === "channel-holder") {
         ? await withCommandTimings(join(root, "timings.jsonl"), launch)
         : await launch();
   } catch (error) {
-    if (mode === "build-progress" && process.env.FIXTURE_TEXT_OUTPUT) {
-      if (!(error instanceof HackCliError)) {
-        throw error;
-      }
-      process.stderr.write(`${error.code}: ${error.message}\n`);
-    }
     process.exitCode = [
-      ...(mode === "build-progress" && !process.env.FIXTURE_TEXT_OUTPUT
-        ? ["build-progress"]
-        : []),
+      "build-progress",
       "authored-attempt-limit",
       "wrapped-failure",
       "wrapped-static-failure",
@@ -598,7 +590,11 @@ if (role === "channel-holder") {
       "images-ceiling",
       "images-wait-ceiling",
     ].includes(mode)
-      ? await handleRunCliError({ error, jsonRequested: true })
+      ? await handleRunCliError({
+          error,
+          jsonRequested: !process.env.FIXTURE_TEXT_OUTPUT,
+          handlerPath: ["up"],
+        })
       : 1;
   } finally {
     restore?.();

@@ -941,7 +941,10 @@ function configMigrationErrorMessage(
   error: unknown,
   privateOverlays: ReadonlySet<string>
 ): string {
-  if (!(error instanceof ClosedCliError || error instanceof HackCliError)) {
+  if (
+    !(error instanceof ClosedCliError || error instanceof HackCliError) ||
+    isConfigSecret("", error.message)
+  ) {
     return "Could not prepare the legacy env migration.";
   }
   let message = error.message;

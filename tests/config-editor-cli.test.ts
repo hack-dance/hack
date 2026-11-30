@@ -2330,6 +2330,37 @@ test("modern env layers allow correction of a private overlay despite an inacces
   expect(JSON.stringify(next).includes(marker)).toBe(false);
 });
 
+test("Config migration diagnostics withhold credential-bearing contract labels", async () => {
+  const f = await legacyOverlayFixture({ name: "legacy" });
+  const marker = "synthetic-contract-label";
+  const contract = {
+    version: 1,
+    vars: [
+      {
+        key: "MODE",
+        source: "plain_env",
+        services: [`https://fixture:${marker}@example.invalid`],
+      },
+    ],
+  };
+  await writeFile(join(f.project, "hack.env.json"), JSON.stringify(contract));
+  const patch = {
+    base: bases(await show(f.root, f.cwd)),
+    changes: [addEnvChoice],
+  };
+  for (const command of ["validate", "apply"]) {
+    const { payload } = await cli({ ...f, args: [command], patch });
+    const issues = payload.data?.issues ?? payload.error?.detail.issues;
+    expect(issues).toContainEqual(
+      expect.objectContaining({
+        code: "E_CONFIG_INVALID",
+        message: "Could not prepare the legacy env migration.",
+      })
+    );
+    expect(JSON.stringify(payload).includes(marker)).toBe(false);
+  }
+});
+
 test("legacy migration errors redact private dotenv filenames", async () => {
   const marker = "private-dotenv-error-fixture";
   const authored = `https://fixture:${marker}@example.invalid`;

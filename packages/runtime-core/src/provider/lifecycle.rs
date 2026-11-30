@@ -1245,7 +1245,18 @@ pub fn check_project_share(
     candidate: &Candidate,
     requested: &super::ProjectShareIntent,
 ) -> Result<serde_json::Value, CandidateError> {
+    check_project_share_with_bridges(candidate, requested, None)
+}
+
+pub fn check_project_share_with_bridges(
+    candidate: &Candidate,
+    requested: &super::ProjectShareIntent,
+    bridges: Option<&super::graph::BridgeDemand>,
+) -> Result<serde_json::Value, CandidateError> {
     requested.validate()?;
+    let demand = bridges
+        .map(|d| d.total().map(|total| (d, total)))
+        .transpose()?;
     reject_aliased_state(&root(candidate))?;
     super::network_update::require_complete(candidate)?;
     super::share_update::require_complete(candidate)?;
@@ -1260,6 +1271,14 @@ pub fn check_project_share(
             &owner.project_shares(),
             Some(requested),
         )?;
+        // An exited provider takes the existing recovery path. Its old assignments
+        // cannot tell us what a replacement boot will have available.
+        if let (Some((demand, total)), Some(process)) = (demand, owner.process.as_ref())
+            && owner.phase == "running"
+            && !identity::provider_gone(process)?
+        {
+            demand.check(candidate, &owner, total)?;
+        }
     } else {
         require_fresh_source_pool(candidate)?;
     }
@@ -1715,6 +1734,7 @@ fn start_pool_observed(
         dependencies: dependency_request,
         project_share: project_share.as_ref(),
         amd64_emulation: start.amd64_emulation,
+        own_run: retained.map(|(run, _)| run),
     };
     super::network_update::require_complete(candidate)?;
     super::share_update::require_complete(candidate)?;
@@ -2003,6 +2023,8 @@ fn start_pool_observed(
     check_amd64_emulation_request(&owner, start.amd64_emulation, alive)?;
     if fresh_owner {
         super::graph::initialize_owner_registry(candidate, &owner)?;
+    } else if owner.phase == "running" {
+        request.check_bridge_registry(candidate, &owner)?;
     } else {
         super::graph::verify_owner_registry(candidate, &owner)?;
     }

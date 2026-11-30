@@ -258,7 +258,8 @@ use Compose. Native runs supported projects in a Linux VM. The version on
 and platform limits](docs/guides/prereleases.md).
 
 Native and Compose keep separate data. To back up a stopped Compose project's
-owned named volumes, use `hack data export`. See [data backup](docs/reference/data-backup.md)
+owned named volumes, use `hack data export`. Restore the backup into a stopped
+Compose project with `hack data import <backup-dir>`. See [data backup](docs/reference/data-backup.md)
 and [native support and limits](docs/native/limits.md).
 
 **Single project file (experimental).** The compiler validates a supported

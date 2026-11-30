@@ -220,8 +220,23 @@ and no recorded selection remains, pass the original `--env <name>` or
 `--env base`. For a `hack-next` Compose trial on macOS arm64, set
 `HACK_RUNTIME_BACKEND=compose` for both commands. Hack writes one verified tar per owned volume and a manifest
 with sizes and digests. External, foreign and absent volumes are reported as
-skipped. Bind mounts and anonymous volumes are outside the backup. Hack provides export only. Keep your existing restore procedure.
-Switching backends or prerelease versions does not move data. See [data backup](../reference/data-backup.md).
+skipped. Bind mounts and anonymous volumes are outside the backup.
+
+### Restore a verified backup into Compose volumes
+
+With the destination project stopped, run `hack data import <backup-dir>`.
+Select the destination overlay with `--env <name>` or use `--env base`
+for the base layers. On Apple Silicon with `hack-next`, set
+`HACK_RUNTIME_BACKEND=compose` for import too. To restore into a different
+branch instance or a renamed project, pass `--from-project` with the source
+Hack project name from the manifest.
+
+Import verifies the manifest and archives before writing. It creates missing
+plain local volumes or fills empty ones owned by the destination project.
+It checks the restored tree digest and entry count against the manifest.
+Foreign volumes and unrelated non-empty volumes cause a refusal.
+Switching backends or prerelease versions does not move data.
+See [data backup and import recovery](../reference/data-backup.md).
 
 ## CLI output
 

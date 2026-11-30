@@ -3797,7 +3797,30 @@ async function startNativeProjectAttempt(
     invoke: deps.invoke,
     signal: opts.signal,
   });
-  await preflightNativeProjectSource({
+  // Size a new pool for all declared profiles. On an existing pool only the
+  // active selection needs free slots, including when appending to a live owner.
+  const bridgeCapacity = nativeBridgeSocketCount({
+    routes: nativeBridgeCapacity(specs),
+    ports: nativePortPublicationCount(specs),
+  });
+  const bridgeServices: Record<string, number> = Object.create(null);
+  let activeBridges = 0;
+  for (const [name, spec] of Object.entries(specs)) {
+    if (nativeServiceActive(spec, profiles)) {
+      const service = { [name]: spec };
+      const count =
+        nativeBridgeCapacity(service) + nativePortPublicationCount(service);
+      if (count > 0) {
+        bridgeServices[name] = count;
+        activeBridges += count;
+      }
+    }
+  }
+  const initialized = await preflightNativeProjectSource({
+    bridgeDemand:
+      activeBridges > 0
+        ? { services: bridgeServices, run: retained?.run }
+        : undefined,
     runtime: opts.runtime,
     projectRoot: opts.scope.projectRoot,
     signal: opts.signal,
@@ -3829,10 +3852,7 @@ async function startNativeProjectAttempt(
     invoke: deps.invoke,
   });
   requireActiveStartup(opts.signal);
-  const bridgeCapacity = nativeBridgeSocketCount({
-    routes: nativeBridgeCapacity(specs),
-    ports: nativePortPublicationCount(specs),
-  });
+  const minimumBridges = initialized ? activeBridges : bridgeCapacity;
   const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
   const artifactFile = Bun.file(artifact);
   if (
@@ -4036,8 +4056,8 @@ async function startNativeProjectAttempt(
                       ),
                     ]
                   : []),
-                ...(bridgeCapacity > 0
-                  ? ["--minimum-bridge-sockets", String(bridgeCapacity)]
+                ...(minimumBridges > 0
+                  ? ["--minimum-bridge-sockets", String(minimumBridges)]
                   : []),
                 ...(allowedHosts.length > 0
                   ? allowedHosts.flatMap((host) => ["--allow-host", host])

@@ -91,9 +91,10 @@ These limits still apply to a packaged candidate:
   installed dependencies off the shared checkout if you need hot reload.
   See [shared-source limits](../native/limits.md#other-limits).
 - **Concurrent projects.** Published ports and routes share the pool's bridge
-  sockets. A second project can pass the initial capacity check and fail at
-  graph start with `bridge_capacity_exhausted` if other runs hold the slots
-  it needs. See [shared pool capacity](../reference/native-compose-commands.md#shared-pool-socket-capacity).
+  sockets. If other runs hold the slots a second project needs, startup
+  returns `bridge_capacity_exhausted` before running hooks or pulling images.
+  This check reserves no slots. Graph start or append can still refuse if
+  another run takes them first. See [shared pool capacity](../reference/native-compose-commands.md#shared-pool-socket-capacity).
 - **Lost owner during shutdown (HACK-2763).** If the owner dies during a stop
   and its provider VM stays alive, the ended-boot recovery cannot retire that
   run. Preserve the state for diagnosis. See [native recovery](native-candidate.md).

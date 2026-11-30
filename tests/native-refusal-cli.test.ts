@@ -687,7 +687,7 @@ test(
       JSON.stringify({
         services: {
           web: { image },
-          redis: { image, depends_on: ["cache"] },
+          redis: { image, depends_on: ["cache"], ports: ["18105:80"] },
           cache: { image },
           unused: { image, ports: ["18080:80/udp"] },
         },
@@ -717,6 +717,37 @@ test(
     await f.reply("runtime status", { phase: "running", process_alive: true });
     await scriptUpThroughReview(f, {
       services: { cache: { active: true }, redis: { active: true } },
+    });
+    // A selected append skips runtime up, so its source admission must check
+    // publications before any image work or request to the live graph owner.
+    await rm(join(f.root, "stub", "runtime-check-project-share.out"));
+    await f.fail("runtime check-project-share", {
+      code: "bridge_capacity_exhausted",
+      message: "Insufficient free bridge sockets.",
+      message_fixed: true,
+    });
+    const early = await cli({
+      fixture: f,
+      args: ["up", "redis", "--json"],
+      env: SHARED,
+    });
+    expect(early.code).toBe(1);
+    expect(early.stdout).toContain("bridge_capacity_exhausted");
+    const preflight = (await f.argv()).find((line) =>
+      line.includes(" --bridge-demand ")
+    );
+    expect(preflight).toBeDefined();
+    expect(
+      JSON.parse(preflight!.split(" --bridge-demand ")[1]!.split(" --json")[0]!)
+    ).toEqual({
+      services: { redis: 1 },
+      run: run.run,
+    });
+    expect((await f.calls()).at(-1)).toBe("runtime check-project-share");
+    expect(await loadNativeProjectRun(f.scope)).toEqual(run);
+    await f.reply("runtime check-project-share", {
+      source_admitted: true,
+      pool_initialized: true,
     });
     await f.reply("graph extend", {
       ok: true,

@@ -27,6 +27,7 @@ import {
   ENV_KEY_INVALID_MESSAGE,
   ENV_SCOPE_INVALID_MESSAGE,
 } from "../src/lib/project-env-config.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /**
  * Key- and scope-argument refusals in `hack env` and `hack host` must never
@@ -43,6 +44,7 @@ import {
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const transpilerCache = sourceCliTranspilerCache();
 const ENTRYPOINT = resolve(REPO_ROOT, "index.ts");
 const RECORDER = resolve(import.meta.dir, "fixtures/spawn-argv-recorder.ts");
 /** Lowercase canary: valid as a scope fragment, invalid as an env key. */
@@ -100,6 +102,7 @@ async function runHack(input: {
         PATH: process.env.PATH ?? "/usr/bin:/bin",
         HOME: join(base, "home"),
         TMPDIR: join(base, "home"),
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
         HACK_GLOBAL_CONFIG_PATH: join(base, "home", "hack-config.json"),
         HACK_LOGGER: "console",
         HACK_NO_INTERACTIVE: input.noInteractive ? "1" : "0",

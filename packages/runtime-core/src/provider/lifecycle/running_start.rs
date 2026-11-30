@@ -76,9 +76,8 @@ impl StartRequest<'_> {
     }
 
     /// A minimum bridge request also needs that many slots free of other runs in the
-    /// running pool (`graph::require_free_slots`), so a second project that cannot fit is
-    /// refused before any hook, image or graph work.
-    pub(super) fn check_free_slots(
+    /// running pool. Read the registry once under the lease for either request kind.
+    pub(super) fn check_bridge_registry(
         &self,
         candidate: &Candidate,
         owner: &Owner,
@@ -87,7 +86,7 @@ impl StartRequest<'_> {
             Some(required) => {
                 super::super::graph::require_free_slots(candidate, owner, required, self.own_run)
             }
-            None => Ok(()),
+            None => super::super::graph::verify_owner_registry(candidate, owner),
         }
     }
 }
@@ -175,8 +174,7 @@ pub(super) fn resume_leased(
     // `select` verified this provider; `verify_running` below checks it again.
     request.check(&owner, true)?;
     verify_running(candidate, &owner)?;
-    super::super::graph::verify_owner_registry(candidate, &owner)?;
-    request.check_free_slots(candidate, &owner)?;
+    request.check_bridge_registry(candidate, &owner)?;
     super::super::dependency_socket::verify(candidate, &owner)?;
     verify_trees(candidate, &owner, lock)?;
     super::super::network_tools::verify(candidate)?;

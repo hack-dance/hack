@@ -642,11 +642,12 @@ bridge to the container's target port, after the graph is ready. The rules:
   pool's application bridge sockets across every project. A fresh development
   project pool normally has 16 application and eight dependency sockets, with
   a combined maximum of 32. If spare sockets would exceed the boot command-line
-  budget, the pool uses the requested counts. A running pool keeps its count. A second project that needs more sockets than that count is refused
-  with `bridge_conflict`. One that needs more than the other projects' runs
-  leave free is refused with `bridge_capacity_exhausted` before any hook, image
-  or graph work. In both cases the running projects are left untouched; stop one
-  of them and start again.
+  budget, the pool uses the requested counts. A running pool keeps its count.
+  A selection above the pool's application capacity gets `bridge_conflict`.
+  When other assignments leave too few free, `hack up` returns
+  `bridge_capacity_exhausted` before startup hooks, image acquisition or graph
+  start. A targeted append can reuse its selected services' slots. Running
+  projects keep serving. Stop a project using the sockets or select fewer services.
 - Two active services, two graphs in the same pool, or a graph and any other
   host process cannot hold the same host port. Before graph admission, and again
   under the provider lease just before binding, native refuses a host port that

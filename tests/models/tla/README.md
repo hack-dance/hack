@@ -1182,8 +1182,9 @@ Actual Rosetta execution in the guest needs host evidence.
 `bridge-slots/BridgeSlots.tla` checks how two project runs share one running pool's
 application bridge slots (U13). The pool has `Capacity` slots and is never resized.
 Each run asks for 1..`MaxNeed` slots for its routes and published ports. A start first
-passes `Check`, the early refusal in `runtime up` (`graph/bridges.rs`
-`require_free_slots`), which reads the slot registry and reserves nothing. Then it
+passes `Check`, the advisory read of the slot registry. Project source admission
+makes this check before hooks and for targeted appends. A minimum request to
+`runtime up` rechecks under the startup lease (`graph/bridges.rs` `require_free_slots`). Then it
 takes `Reserve`, the graph-start reservation under the provider mutation lock
 (`reserve_publications`), which takes every slot or none. A stopped or failed run
 releases all its slots (`release_run`). Bounds: two runs, `Capacity` 4, `MaxNeed` 3.

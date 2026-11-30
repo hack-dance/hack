@@ -3242,7 +3242,6 @@ const contracts: readonly ModelContract[] = [
     module: "BridgeSlots",
     states: 674,
     invariant: "Safe",
-
     fields: [
       'phase = [a |-> "running", b |-> "failed"]',
       "raced = [a |-> FALSE, b |-> FALSE]",
@@ -3257,7 +3256,6 @@ const contracts: readonly ModelContract[] = [
       {
         name: "partial",
         negative: true,
-
         fields: [
           'phase = [a |-> "running", b |-> "failed"]',
           "raced = [a |-> FALSE, b |-> TRUE]",
@@ -3272,14 +3270,12 @@ const contracts: readonly ModelContract[] = [
       {
         name: "trust-check",
         negative: true,
-
         fields: ["stolen = TRUE", 'phase = [a |-> "running", b |-> "running"]'],
       },
       {
         name: "both-running",
         negative: true,
         invariant: "NeverBothRunning",
-
         fields: [
           "stolen = FALSE",
           'phase = [a |-> "running", b |-> "running"]',

@@ -283,7 +283,11 @@ pub(crate) mod tests {
             );
             let card = Step::Daemon.card(&app.setup.report).unwrap();
             assert_eq!(card.status, Status::NeedsAttention);
-            assert!(card.detail.contains("hackd off"));
+            assert_eq!(card.detail, "hackd is not running");
+            assert_eq!(
+                card.remedy,
+                Remedy::Run(hack_desktop_core::setup::SafeAction::StartDaemon)
+            );
         });
         assert_rendered_status(
             &mut cx,

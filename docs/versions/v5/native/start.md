@@ -239,7 +239,8 @@ while its services run, run `"$CANDIDATE" down --recover --path /absolute/projec
 then `"$CANDIDATE" up` to start it again. The graph owner notices that its
 frontend went and stops the services on its own, with data retained. `down
 --recover` stops an owner that is still running through its own cleanup,
-waits up to 15 s for one that is finishing its own stop, accepts the stop the
+waits for one that is finishing its own stop (within the command's budget,
+`HACK_COMPOSE_STARTUP_TIMEOUT_MS`, 90 s by default), accepts the stop the
 owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.

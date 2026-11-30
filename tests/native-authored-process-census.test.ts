@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { lstat, realpath } from "node:fs/promises";
 import {
+  assertNativeAuthoredOriginalGroupAbsent,
   assertNativeAuthoredProcessQuiescent,
+  captureNativeAuthoredProcessIncarnation,
+  NATIVE_PROCESS_CENSUS_MAX_MS,
   parseNativeAuthoredProcessIncarnation,
   readNativeAuthoredProcessCensus,
   requireNativeAuthoredProcessQuiescent,
@@ -51,6 +54,11 @@ async function standin(
       | "after-final-pair"
       | "churn";
     readonly foreignSession?: boolean;
+    /**
+     * Clock time each session inspector use takes (two per `ps` observation),
+     * as on a loaded host; advanced after the observation's child completed.
+     */
+    readonly slowMs?: number;
     /** Successive SID lookup results for a PID; the last one repeats. */
     readonly lookups?: {
       readonly [pid: number]: readonly (number | null)[] | undefined;
@@ -104,6 +112,7 @@ async function standin(
         } else if (expiry === "churn" && failed) {
           offset += 1000;
         }
+        offset += options.slowMs ?? 0;
       },
     };
   });
@@ -152,7 +161,7 @@ censusTest(
     await standin(
       { frames: [raw(88), raw(77), raw(77), raw(77)] },
       async (calls) => {
-        const result = await readNativeAuthoredProcessCensus();
+        const result = await readNativeAuthoredProcessCensus(3000);
         expect(result.map((row) => row.pid)).toEqual([77]);
         expect(calls()).toBe(4);
         expect(() =>
@@ -168,7 +177,7 @@ censusTest(
     await standin(
       { frames: [raw(88), raw(77), raw(89), raw(77), raw(77), raw(77)] },
       async (calls) => {
-        const result = await readNativeAuthoredProcessCensus();
+        const result = await readNativeAuthoredProcessCensus(3000);
         expect(result.map((row) => row.pid)).toEqual([77]);
         expect(calls()).toBe(6);
         expect(() =>
@@ -189,7 +198,7 @@ censusTest(
       await standin(
         { frames: [raw(88), raw(77), current, current], foreignSession },
         async (calls) => {
-          const result = await readNativeAuthoredProcessCensus();
+          const result = await readNativeAuthoredProcessCensus(3000);
           expect(calls()).toBe(4);
           expect(() =>
             requireNativeAuthoredProcessQuiescent(original, result)
@@ -244,7 +253,9 @@ censusTest.each([
   "$name cannot restart or discard unknown membership",
   async ({ frames, reason }) => {
     await standin({ frames }, async (calls) => {
-      await expect(readNativeAuthoredProcessCensus()).rejects.toThrow(reason);
+      await expect(readNativeAuthoredProcessCensus(3000)).rejects.toThrow(
+        reason
+      );
       expect(calls()).toBe(frames.length);
     });
   }
@@ -255,7 +266,7 @@ censusTest(
     await standin(
       { frames: [raw(88), raw(77)], expiry: "after-disappearance" },
       async (calls) => {
-        await expect(readNativeAuthoredProcessCensus()).rejects.toThrow(
+        await expect(readNativeAuthoredProcessCensus(3000)).rejects.toThrow(
           "(disappeared)"
         );
         expect(calls()).toBe(2);
@@ -272,7 +283,7 @@ censusTest(
       ["churn", [raw(88), raw(77), raw(89), raw(77), raw(90), raw(77)]],
     ] as const) {
       await standin({ frames, expiry }, async (calls) => {
-        await expect(readNativeAuthoredProcessCensus()).rejects.toThrow();
+        await expect(readNativeAuthoredProcessCensus(3000)).rejects.toThrow();
         expect(calls()).toBe(frames.length);
       });
     }
@@ -393,7 +404,7 @@ censusTest.each([
       ).not.toThrow();
     });
     await standin({ frames: [raw(77), after] }, async (calls) => {
-      await expect(readNativeAuthoredProcessCensus()).rejects.toThrow(
+      await expect(readNativeAuthoredProcessCensus(3000)).rejects.toThrow(
         "identity changed"
       );
       expect(calls()).toBe(2);
@@ -710,6 +721,97 @@ censusTest(
           assertNativeAuthoredProcessQuiescent(value, () => 3000)
         ).rejects.toThrow("identity changed");
         expect(calls()).toBe(3);
+      }
+    );
+  }
+);
+
+// HACK-2797 (seen on a real VM at load 81 to 160): one `ps` observation took
+// over a second, so a census pair outran the former fixed 3 s bound and a
+// healthy `hack down` refused as unconfirmed. A census now takes as long as the
+// host needs within the caller's own budget, which is never renewed.
+censusTest(
+  "HACK-2797: a loaded host's slow census completes within the caller's budget and still refuses once that budget ends",
+  async () => {
+    // Four inspector uses of 800 ms: the pair takes 3.2 s of clock time.
+    await standin(
+      { frames: [raw(77), raw(77)], slowMs: 800 },
+      async (calls) => {
+        const rows = await readNativeAuthoredProcessCensus(30_000);
+        expect(rows.map((row) => row.pid)).toEqual([77]);
+        expect(calls()).toBe(2);
+      }
+    );
+    await standin(
+      { frames: [raw(77), raw(77)], slowMs: 800 },
+      async (calls) => {
+        await expect(readNativeAuthoredProcessCensus(3000)).rejects.toThrow();
+        expect(calls()).toBe(2);
+      }
+    );
+    // A budget beyond the largest command budget refuses before any child.
+    await standin({ frames: [] }, async (calls) => {
+      await expect(
+        readNativeAuthoredProcessCensus(NATIVE_PROCESS_CENSUS_MAX_MS + 1)
+      ).rejects.toThrow();
+      expect(calls()).toBe(0);
+    });
+  }
+);
+censusTest(
+  "HACK-2797: the recovery's quiescence check takes its own budget, not 3 s, on a loaded host",
+  async () => {
+    const boot = await readNativeComposeHostBootId();
+    const path = await realpath("/bin/sleep");
+    const stat = await lstat(path, { bigint: true });
+    const image = { path, dev: String(stat.dev), ino: String(stat.ino) };
+    const value = parseNativeAuthoredProcessIncarnation({
+      ...original,
+      uid: process.getuid?.(),
+      executable: path,
+      boot,
+      image,
+      selected: image,
+    });
+    await standin(
+      { frames: [`${boot}\n`, raw(77), execImage(raw(77))], slowMs: 800 },
+      async (calls) => {
+        expect(
+          await assertNativeAuthoredProcessQuiescent(value, () => 30_000)
+        ).toEqual({ kind: "no-live-members", unresolvedZombies: 0 });
+        expect(calls()).toBe(3);
+      }
+    );
+  }
+);
+censusTest(
+  "HACK-2797: a stop owner's settlement census takes the budget it is given",
+  async () => {
+    const child = Bun.spawn(["/bin/sleep", "30"], {
+      detached: true,
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    let captured: Awaited<
+      ReturnType<typeof captureNativeAuthoredProcessIncarnation>
+    >;
+    try {
+      captured = await captureNativeAuthoredProcessIncarnation({
+        pid: child.pid,
+        selected: "/bin/sleep",
+        remaining: () => 30_000,
+      });
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+    const boot = await readNativeComposeHostBootId();
+    // One observation of 3.5 s of clock time: beyond the former fixed 3 s.
+    await standin(
+      { frames: [`${boot}\n`, raw(77)], slowMs: 3500 },
+      async (calls) => {
+        await assertNativeAuthoredOriginalGroupAbsent(captured, () => 30_000);
+        expect(calls()).toBe(2);
       }
     );
   }

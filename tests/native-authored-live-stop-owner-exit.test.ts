@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   waitForNativeAuthoredLostFrontendOwner,
   waitForNativeAuthoredStopOwnerExit,
@@ -76,6 +76,7 @@ async function owner() {
   const original = await captureNativeAuthoredProcessIncarnation({
     pid: child.pid,
     selected: "/bin/sleep",
+    remaining: budget,
   });
   return { child, original };
 }
@@ -88,10 +89,11 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
   const parent = await goneFrontend();
   const { child, original } = await owner();
   let announced = 0;
-  setTimeout(() => child.kill("SIGTERM"), 300);
+  setTimeout(() => child.kill("SIGTERM"), 1000);
   expect(
     await waitForNativeAuthoredLostFrontendOwner({
       original: { ...original, parent },
+      waitMs: 30_000,
       onWaiting: () => announced++,
     })
   ).toBe("exited");
@@ -101,6 +103,7 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
   expect(
     await waitForNativeAuthoredLostFrontendOwner({
       original: { ...original, parent },
+      waitMs: 30_000,
       onWaiting: () => announced++,
     })
   ).toBe("exited");
@@ -113,7 +116,7 @@ test("HACK-2775: an owner still running at the bound is named; a present fronten
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: { ...original, parent },
-        waitMs: 300,
+        waitMs: 2000,
       })
     ).toBe("running");
     // An interrupted wait ends at once and reports the same.
@@ -123,30 +126,75 @@ test("HACK-2775: an owner still running at the bound is named; a present fronten
       await waitForNativeAuthoredLostFrontendOwner({
         original: { ...original, parent },
         signal: controller.signal,
+        waitMs: 30_000,
       })
     ).toBe("running");
     let announced = 0;
     const onWaiting = () => announced++;
     // The owner is still the child of its recorded frontend (this process).
     expect(
-      await waitForNativeAuthoredLostFrontendOwner({ original, onWaiting })
+      await waitForNativeAuthoredLostFrontendOwner({
+        waitMs: 30_000,
+        original,
+        onWaiting,
+      })
     ).toBe("frontend-present");
     // A record of an earlier host boot, or a live process that only shares
     // the recorded PID (another birth), is not the owner.
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: { ...original, parent, boot: "earlier-boot" },
+        waitMs: 30_000,
         onWaiting,
       })
     ).toBe("exited");
     expect(
       await waitForNativeAuthoredLostFrontendOwner({
         original: { ...original, parent, birth: "Mon Jan  1 00:00:00 2001" },
+        waitMs: 30_000,
         onWaiting,
       })
     ).toBe("exited");
     expect(announced).toBe(0);
   } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+  }
+}, 30_000);
+
+// HACK-2797 (seen on a real VM at load 110): the first census of the wait
+// expired, and the wait took that for a present frontend, so the recovery ran
+// at once against the owner that was still stopping and refused. A census
+// that cannot be read is no answer: the wait reads again within its budget.
+test("HACK-2797: a census that cannot be read does not end the wait for a lost frontend's owner", async () => {
+  const parent = await goneFrontend();
+  const { child, original } = await owner();
+  const spawn = Bun.spawn;
+  let failed = 0;
+  const census = spyOn(Bun, "spawn").mockImplementation(((
+    command: string[],
+    options: Parameters<typeof Bun.spawn>[1]
+  ) => {
+    if (command[0] === "/bin/ps" && failed === 0) {
+      failed++;
+      // A census child that ends without a listing, as an expired one does.
+      return spawn(["/usr/bin/false"], options);
+    }
+    return spawn(command, options);
+  }) as typeof Bun.spawn);
+  let announced = 0;
+  try {
+    setTimeout(() => child.kill("SIGTERM"), 1000);
+    expect(
+      await waitForNativeAuthoredLostFrontendOwner({
+        original: { ...original, parent },
+        waitMs: 30_000,
+        onWaiting: () => announced++,
+      })
+    ).toBe("exited");
+    expect(failed).toBe(1);
+  } finally {
+    census.mockRestore();
     child.kill("SIGKILL");
     await child.exited;
   }

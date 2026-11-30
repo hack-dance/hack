@@ -818,6 +818,8 @@ async function awaitLostFrontendOwner(opts: RecoveryOptions): Promise<void> {
   )({
     original,
     signal: opts.signal,
+    // HACK-2797: as long as the recovery's own budget, which starts after it.
+    waitMs: opts.timeoutMs,
     onWaiting: opts.onOwnerStopping,
   });
   if (found === "running") {

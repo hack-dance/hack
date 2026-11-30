@@ -196,11 +196,11 @@ async function fixture(
           `const {installFixtureProcessCensus}=await import(${JSON.stringify(join(import.meta.dir, "helpers/fixture-process-census.ts"))});`,
           "installFixtureProcessCensus(()=>[process.pid,native.pid]);",
           "await Bun.write(scope.projectRoot+'/native-pid',String(native.pid));",
-          "phase='capture';const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep'});",
+          "phase='capture';const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep',remaining:()=>30000});",
           "phase='endpoint';const live=await admission.publishLiveStop({expectedStart:start,expectedRun:ready,source,original,assertFresh:async()=>undefined,stop:async()=>false});",
           orphanOriginal
             ? "void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();"
-            : `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled();" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
+            : `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled(()=>30000);" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
         ]
       : []),
     ...(preReady === "released"
@@ -1462,10 +1462,17 @@ originalCase(
       // The owner removed its run, then exits while the next command waits.
       current.selection.receipt = removed();
       setTimeout(() => process.kill(native, "SIGKILL"), 300);
+      let bound: number | undefined;
       const result = await recoverNativeAuthoredProject({
         ...current.options,
         onOwnerStopping: () => announced++,
+        // HACK-2797: the wait is as long as the recovery's own budget.
+        awaitLostFrontendOwner: (opts) => {
+          bound = opts.waitMs;
+          return waitForNativeAuthoredLostFrontendOwner(opts);
+        },
       });
+      expect(bound).toBe(current.options.timeoutMs);
       expect(announced).toBe(2);
       expect(result.receipt.phase).toBe("removed");
       expect(current.cleanupCalls()).toBe(1);

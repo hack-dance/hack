@@ -67,6 +67,7 @@ import {
   readNativeConfigurationRefusals,
 } from "./native-configuration-refusals.ts";
 import {
+  NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS,
   type NativeExitDiagnostic,
   serveNativeAuthoredProjectGraph,
 } from "./native-project-process.ts";
@@ -123,6 +124,17 @@ const COMPILER_CODES = new Set([
   "E_NATIVE_PROJECT_UNSUPPORTED",
 ]);
 
+/** A budget of `ms` from now; it throws once it has run out. */
+function budgetOf(ms: number): () => number {
+  const deadline = performance.now() + ms;
+  return () => {
+    const left = Math.ceil(deadline - performance.now());
+    if (left < 1) {
+      throw new Error("Native settlement budget expired; values omitted.");
+    }
+    return left;
+  };
+}
 function compilerDiagnostic(error: unknown): string | undefined {
   return error instanceof NativeConfigCompilerError ? error.code : undefined;
 }
@@ -737,7 +749,9 @@ async function runPreparedLifecycle(ctx: {
           ? { requested: () => liveStopRequested }
           : undefined,
       onSettled: async () => {
-        await liveStop?.settled();
+        // HACK-2797: the census proving the original group gone takes as long
+        // as the host needs, within the graph owner's own stop allowance.
+        await liveStop?.settled(budgetOf(NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS));
         processSettled = true;
         return undefined;
       },
@@ -747,6 +761,7 @@ async function runPreparedLifecycle(ctx: {
           original = await captureNativeAuthoredProcessIncarnation({
             pid,
             selected: ctx.options.runtime.binary,
+            remaining: ctx.remaining,
           });
         }),
       beforeStop: ctx.hookOwner

@@ -759,6 +759,51 @@ describe("binding, deadlines and cleanup", () => {
     expect(fake.leftovers()).toEqual([]);
   });
 
+  test.each([
+    1,
+    FAKE_TIMEOUT_EXIT,
+  ])("flush failure %i leaves the restore unfinished and recoverable", async (exitCode) => {
+    const dir = await writeBackup({ keys: ["db"] });
+    const fake = engine();
+    const docker = fake.docker();
+    const error = await caught(
+      importProjectData(
+        input(fake, dir, {
+          docker: {
+            ...docker,
+            capture: async (argv, opts) => {
+              if (!argv.includes("sync")) {
+                return await docker.capture(argv, opts);
+              }
+              const extract = fake.calls.find((call) => call.includes("-xpf"));
+              const helperId = extract?.[3] ?? "";
+              expect(helperId).toMatch(/^[a-f0-9]{64}$/);
+              expect(argv).toEqual([
+                "docker",
+                "exec",
+                helperId,
+                "sync",
+                "-f",
+                "/v",
+              ]);
+              expect(opts?.timeoutMs).toBe(DEADLINES.stepMs);
+              expect(fake.volumes.get("shop_db")?.content).toBe("rows-db");
+              return { exitCode, stdout: "", stderr: "" };
+            },
+          },
+        })
+      )
+    );
+    expect(error.code).toBe(
+      exitCode === FAKE_TIMEOUT_EXIT ? "E_DOCKER_UNAVAILABLE" : "E_UNEXPECTED"
+    );
+    expect((await journal("db"))?.state).toBe("started");
+    expect(fake.leftovers()).toEqual([]);
+    const result = await importProjectData(input(fake, dir));
+    expect(result.volumes[0]?.target).toBe("replaced-partial");
+    expect((await journal("db"))?.state).toBe("complete");
+  });
+
   test("a helper removal Docker cannot confirm is reported", async () => {
     const dir = await writeBackup({ keys: ["db"] });
     const fake = engine();

@@ -732,6 +732,9 @@ export class FakeEngine {
       if (argv.includes("-quit")) {
         return ok(volume.content ? "/v/x\n" : "");
       }
+      if (args.slice(2).join(" ") === "sync -f /v") {
+        return ok();
+      }
       if (argv.includes("-delete")) {
         volume.content = "";
         return ok();

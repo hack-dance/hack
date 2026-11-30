@@ -1070,6 +1070,16 @@ async function restoreTarget(
         consequence: partialNote,
         redactValues: context.input.docker.redactValues,
       });
+      // The journal lives on the CLI host. Flush the volume on its engine
+      // while this helper still holds the validated target filesystem.
+      requireStep({
+        result: await held.exec(["sync", "-f", "/v"]),
+        label: key,
+        action: "flush the filesystem holding",
+        timeoutMs: context.deadlines.stepMs,
+        consequence: partialNote,
+        redactValues: context.input.docker.redactValues,
+      });
       const restored = await held.treeDigest(partialNote);
       // A removal under the bind would leave the restore in a deleted
       // directory: the volume must still be the one written.

@@ -642,8 +642,10 @@ create`):
    Anything else refuses as `changed` before anything is written.
 3. The journal records `started`; our own interrupted copy is cleared
    (`find /v -mindepth 1 -delete`); the tar is streamed in through `docker
-   exec` running `tar --numeric-owner -xpf - -C /v`; and the helper computes
-   the same `hack.tree-digest.v1` digest as export.
+   exec` running `tar --numeric-owner -xpf - -C /v`. The helper runs
+   `sync -f /v` on the Docker engine to flush the target filesystem, then
+   computes the same `hack.tree-digest.v1` digest as export. A failed or
+   timed-out flush leaves the journal at `started` for recovery.
 4. A digest or entry count that differs from the manifest marks the journal
    `failed`, leaves the volume as it is and exits 1 (`E_UNEXPECTED`); a step
    past its deadline refuses with `E_DOCKER_UNAVAILABLE` (`step_timeout`).

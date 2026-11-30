@@ -1028,6 +1028,11 @@ jobs:
           mode: rust
       - name: Prepare matching compiler for private file owner tests
         run: bun run build:config-compiler
+      # Files checked out in the same second as the Git index can require a
+      # content comparison on every read-only status. Refresh the disposable
+      # runner index once before the per-file checkout write guards start.
+      - name: Refresh checkout index for test files
+        run: git status --porcelain=v1 --untracked-files=no > /dev/null
       # Runs check:bun-version and test:preflight as `bun run test` does, then
       # verifies that the shards (and, when pooled, the two pools) cover the
       # full test file set, the both-pool files once on each host.

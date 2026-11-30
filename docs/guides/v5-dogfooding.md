@@ -1,8 +1,8 @@
 # Qualify a project on v5 alongside v4
 
-Stable `hack` uses Compose. The current `hack-next` prerelease defaults to native
-on Apple Silicon macOS and uses Compose on supported Linux. Native is the planned
-default for stable v5. Use the native candidate for explicitly qualified projects.
+Compose is the default for stable v5. To opt into native for a trial on Apple
+Silicon macOS, use the `hack-next` prerelease. It uses Compose on supported
+Linux. Use the native candidate for explicitly qualified projects.
 Keep stable v4 available for existing work until each project's actual workflow
 passes. Publishing a prerelease or passing hosted CI does not establish application
 compatibility, lower resource use or whole-product readiness.

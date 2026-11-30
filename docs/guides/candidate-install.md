@@ -362,6 +362,16 @@ candidate that refuses state written by a newer one is not a successful rollback
 `stable` deselects the candidate: `hack-next` then reports that no candidate is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
 
+If a recorded version folder is missing, the manager names it on stderr. When the
+selected folder is intact, the launcher, status and upgrade still work. Status
+omits the missing version, and the next selection write drops its record.
+If the selected folder is missing, run the printed `--manager install --version`
+command to reinstall that version, or `--manager rollback` if the previous version
+is available. Reinstalling creates fresh version-owned homes on macOS.
+An incomplete or altered folder still fails verification. If an older manager
+stops at `ENOENT`, use the standalone manager replacement procedure below with
+a release that includes this fix.
+
 A bundle whose layout the installed manager does not understand needs a newer
 manager first. Such an `upgrade` refuses and changes nothing. Managers from
 `5.0.0-next.19` onward name the unknown file and this step. A `5.0.0-next.17` or

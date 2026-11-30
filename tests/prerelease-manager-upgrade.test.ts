@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -415,3 +417,78 @@ test("select needs an installed --version; rollback without one returns to the p
     })
   ).toThrow("No retained rollback version.");
 });
+
+fixtureTest(
+  "a present retained folder or dangling symlink still requires its recorded receipt",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const channel = new Channel(join(root, "channel"), source, hooks);
+    channel.initialize();
+    const first = "5.0.0-next.16";
+    const second = "5.0.0-next.17";
+    const a = archive(root, first);
+    const b = archive(root, second);
+    await channel.install(first, a.archive, a.checksum);
+    await channel.install(second, b.archive, b.checksum, true);
+    const directory = join(channel.root, "versions", first);
+    const receipt = join(directory, ".receipt.json");
+    appendFileSync(receipt, "\n");
+    expect(() => channel.lock(true)).toThrow("installation receipt changed");
+    rmSync(receipt);
+    expect(() => channel.lock(true)).toThrow("Incomplete or foreign version");
+    rmSync(directory, { recursive: true });
+    symlinkSync(join(root, "absent"), directory);
+    expect(() => channel.lock(true)).toThrow("Foreign or aliased path");
+  }
+);
+
+fixtureTest(
+  "an interrupted reinstall always leaves the selected version recoverable",
+  async () => {
+    const root = scratch();
+    const source = join(root, "manager");
+    writeFileSync(source, "manager bytes", { mode: 0o700 });
+    const version = "5.0.0-next.17";
+    const bundle = archive(root, version);
+    const channelRoot = join(root, "channel");
+    const channel = new Channel(channelRoot, source, hooks);
+    channel.initialize();
+    await channel.install(version, bundle.archive, bundle.checksum);
+    rmSync(join(channelRoot, "versions", version), { recursive: true });
+    for (const stop of ["sync:.selection.json", "version-published"]) {
+      const repair = new Channel(
+        channelRoot,
+        source,
+        {
+          ...hooks,
+          checkpoint: (point) => {
+            if (point === stop) {
+              throw new Error("interrupted");
+            }
+          },
+        },
+        "darwin-arm64",
+        { command: "install", version }
+      );
+      const unlock = repair.lock();
+      try {
+        await expect(
+          repair.install(version, bundle.archive, bundle.checksum)
+        ).rejects.toThrow(
+          stop === "version-published"
+            ? "interrupted"
+            : "Publication durability is uncertain"
+        );
+      } finally {
+        unlock();
+      }
+    }
+    channel.validate();
+    expect(channel.state.selected).toBe(version);
+    expect(channel.state.installed[version]).toBe(
+      digest(join(channelRoot, "versions", version, ".receipt.json"))
+    );
+  }
+);

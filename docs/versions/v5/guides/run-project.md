@@ -55,9 +55,10 @@ registry and container cleanup to one project family.
 
 After `hack down`, `hack data export` copies the project's own Compose named
 volumes into verified tar files under `~/.hack/data-backups/` (or `--out <dir>`).
+Volume keys must fit the 251-byte limit for `<key>.tar`.
 It refuses while the project runs and skips external and foreign volumes. It
 works on Compose only and cannot restore yet. If a refusal reports a helper
-container it could not track, run the `hack data cleanup --nonce …` command it
+container it could not track or confirm removed, run the `hack data cleanup --nonce …` command it
 prints: it reads the run's cleanup record under `~/.hack/data-cleanup/` and
 removes the container only on the same engine the export used; see
 [Data backup](https://github.com/hack-dance/hack/blob/next/docs/reference/data-backup.md).

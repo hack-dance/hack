@@ -384,11 +384,16 @@ async function release(opts: {
 /** Add the unconfirmed cleanup to a refusal (or make one) and name the fix. */
 function withUnconfirmedCleanup(
   failure: unknown,
-  released: HeldVolumeRelease
+  released: HeldVolumeRelease,
+  run: {
+    readonly docker: DataBackupDocker;
+    readonly helpers: DataHelperContainers;
+  }
 ): unknown {
+  const hackCommand = runCleanupCommand(run.docker, run.helpers.nonce);
   return withCleanupNote(failure, {
-    note: `The helper container ${released.container} could not be confirmed removed and may still hold the volume; remove it with \`docker rm -f ${released.container}\`.`,
-    cleanup: { container: released.container, removed: false },
+    note: `The helper container ${released.container} could not be confirmed removed and may still hold the volume; remove it with \`${hackCommand}\`.`,
+    cleanup: { container: released.container, removed: false, hackCommand },
   });
 }
 
@@ -405,10 +410,7 @@ function withUnknownCleanup(
   opts: { readonly nonce: string; readonly docker: DataBackupDocker }
 ): unknown {
   const label = `${HELPER_NONCE_LABEL}=${opts.nonce}`;
-  const hackCommand = cleanupInstruction({
-    nonce: opts.nonce,
-    hackCommand: opts.docker.hackCleanupCommand?.(opts.nonce),
-  });
+  const hackCommand = runCleanupCommand(opts.docker, opts.nonce);
   return withCleanupNote(failure, {
     note: `A helper container may have been created without Hack learning its ID, so it was not removed and may hold a volume. Remove it with \`${hackCommand}\` (it finds containers by their label ${label}, on the engine this command used).`,
     cleanup: {
@@ -418,6 +420,13 @@ function withUnknownCleanup(
       label,
       hackCommand,
     },
+  });
+}
+
+function runCleanupCommand(docker: DataBackupDocker, nonce: string): string {
+  return cleanupInstruction({
+    nonce,
+    hackCommand: docker.hackCleanupCommand?.(nonce),
   });
 }
 
@@ -680,7 +689,7 @@ export async function withTrackedContainer<T>(
       deadlines: opts.deadlines,
     }).catch((): HeldVolumeRelease => ({ container, removed: false }));
     if (!released.removed) {
-      throw withUnconfirmedCleanup(ok ? undefined : failure, released);
+      throw withUnconfirmedCleanup(ok ? undefined : failure, released, opts);
     }
     opts.helpers.retire(container);
   }
@@ -1069,7 +1078,7 @@ export async function withVolumeReferences<T>(
   }
   const unconfirmed = await references.releaseAll();
   if (unconfirmed) {
-    throw withUnconfirmedCleanup(ok ? undefined : failure, unconfirmed);
+    throw withUnconfirmedCleanup(ok ? undefined : failure, unconfirmed, opts);
   }
   if (!ok) {
     throw failure;

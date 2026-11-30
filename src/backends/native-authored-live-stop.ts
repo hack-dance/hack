@@ -5,6 +5,7 @@ import {
   type HeldDirectory,
   hasCode,
   keys,
+  readNativeComposeHostBootId,
   readPrivate,
   sameFile,
   synchronizeDirectories,
@@ -22,7 +23,9 @@ import {
   assertNativeAuthoredOriginalGroupAbsent,
   isCapturedNativeAuthoredProcess,
   type NativeAuthoredProcessIncarnation,
+  type NativeAuthoredProcessRow,
   parseNativeAuthoredProcessIncarnation,
+  readNativeAuthoredProcessCensus,
 } from "./native-authored-process-incarnation.ts";
 import {
   NativeAuthoredStopOwnerExitedError,
@@ -380,6 +383,101 @@ export async function waitForNativeAuthoredStopOwnerExit(
     await Bun.sleep(100);
   }
   return false;
+}
+
+/**
+ * How long a recovery waits for a graph owner that is stopping its run on its
+ * own because its frontend was lost (HACK-2775). An answered `hack down` waits
+ * for the same cleanup. The wait has its own bound; the recovery's budget
+ * starts after it.
+ */
+export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
+
+/**
+ * The recorded owner's current row, matched by PID, birth and UID so a reused
+ * PID is never taken for it; null when it is gone. A census that cannot be
+ * read is `unknown`.
+ */
+async function ownerRow(
+  original: NativeAuthoredProcessIncarnation
+): Promise<NativeAuthoredProcessRow | null | "unknown"> {
+  try {
+    const rows = await readNativeAuthoredProcessCensus(3000, {
+      interest: original,
+    });
+    return (
+      rows.find(
+        (row) =>
+          row.pid === original.pid &&
+          row.birth === original.birth &&
+          row.uid === original.uid &&
+          row.state !== "zombie"
+      ) ?? null
+    );
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * What a recovery found about the original graph owner of a ready run
+ * (HACK-2775). `frontend-present`: the owner is still the child of the
+ * frontend that recorded it, or nothing could be told, so nothing is awaited
+ * and the recovery's own checks decide. `exited`: the exact owner is gone
+ * (or belongs to an earlier host boot). `running`: the frontend is gone and
+ * the exact owner was still running when the wait ended.
+ */
+export type NativeAuthoredLostFrontendOwner =
+  | "frontend-present"
+  | "exited"
+  | "running";
+
+/**
+ * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
+ * HACK-2775 such an owner stops the run with data retained by itself and then
+ * exits; the dead-owner recovery can act only after that. A lost frontend is
+ * told the way the owner tells it (`getppid`): the owner was reparented, which
+ * also holds while the dead frontend is an unreaped zombie. The owner is
+ * matched by boot, PID, birth and UID, never by a bare PID. Observation only:
+ * the recovery proves the exact incarnation absent again before any effect.
+ */
+export async function waitForNativeAuthoredLostFrontendOwner(opts: {
+  readonly original: NativeAuthoredProcessIncarnation;
+  readonly signal?: AbortSignal;
+  readonly waitMs?: number;
+  /** Called once, when the wait starts. */
+  readonly onWaiting?: () => void;
+}): Promise<NativeAuthoredLostFrontendOwner> {
+  const original = opts.original;
+  try {
+    if (original.boot !== (await readNativeComposeHostBootId())) {
+      // An owner of an earlier host boot is gone; its PID may be reused.
+      return "exited";
+    }
+  } catch {
+    return "frontend-present";
+  }
+  const first = await ownerRow(original);
+  if (first === "unknown") {
+    return "frontend-present";
+  }
+  if (first === null) {
+    return "exited";
+  }
+  if (first.parent === original.parent) {
+    return "frontend-present";
+  }
+  opts.onWaiting?.();
+  const deadline =
+    performance.now() +
+    (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
+  while (!opts.signal?.aborted && performance.now() < deadline) {
+    await Bun.sleep(250);
+    if ((await ownerRow(original)) === null) {
+      return "exited";
+    }
+  }
+  return "running";
 }
 
 /** Returns false only for a missing new-format record, allowing the unchanged

@@ -89,6 +89,8 @@ import {
   classifyNativeLostProvider,
   NATIVE_START_POOL_CHECK_MS,
   NATIVE_START_POOL_GRACE_MS,
+  type NativeForegroundLossStage,
+  nativeForegroundPoolEndMessage,
   watchNativeStartPool,
 } from "../src/backends/native-start-pool-watch.ts";
 import type { NativeStartupLogTail } from "../src/backends/native-startup-logs.ts";
@@ -942,6 +944,35 @@ test("a post-start failure with an unauthenticated receipt records no owner", as
   expect(events).not.toContain("finalization");
   expect(events).not.toContain("save");
   expect(await loadNativeProjectRun(opts.scope)).toBeNull();
+});
+
+test("the start that takes over a run that failed after up returned says so once", async () => {
+  const { opts, saved, state } = await retainedFinalizationFixture();
+  await acknowledgeRetainedFrontend(opts.scope, saved);
+  const warnings: string[] = [];
+  opts.dependencies.warn = (line) => warnings.push(line);
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    const value = await invoke(request);
+    // The superseded run's snapshot carries its failure record.
+    return request.args[1] === "inspect" && !state.serving && isRecord(value)
+      ? {
+          ...value,
+          failed_after_started: {
+            code: "graph_timeout",
+            service: "api",
+            services: ["api", "worker"],
+            at: 1,
+            reason: "not_ready",
+          },
+        }
+      : value;
+  };
+  await startNativeProject(opts).catch(() => undefined);
+  const notices = warnings.filter((line) => line.includes("Starting again"));
+  expect(notices).toEqual([
+    "The last start failed after up returned: api (and 1 more) not ready at 1970-01-01T00:00:01.000Z. Starting again.",
+  ]);
 });
 
 test("a retained run's post-start failure keeps its existing mapping unchanged", async () => {
@@ -2554,6 +2585,56 @@ test("a foreground started return whose owner fails later prints the log tails a
   expect(message).toContain("(graph_service_failed)");
   expect(message).toContain("--- web stderr ---");
   expect(message).toContain("crashed");
+});
+
+test("after a started return each ready service and a later failure get their own line", async () => {
+  const { opts, state } = await fixture();
+  const serve = opts.dependencies.serve!;
+  let served = false;
+  opts.dependencies.serve = async (request) => {
+    await serve(request);
+    served = true;
+    request.onServiceReady?.("web");
+    request.onExitDiagnostic?.({
+      exitCode: 1,
+      nativeCode: "graph_service_failed",
+    });
+    return 1;
+  };
+  const invoke = opts.dependencies.invoke!;
+  // After the owner's cleanup the snapshot carries the failure record.
+  opts.dependencies.invoke = async (request) => {
+    const value = await invoke(request);
+    return served && request.args[1] === "inspect" && isRecord(value)
+      ? {
+          ...value,
+          failed_after_started: {
+            code: "graph_service_failed",
+            service: "web",
+            at: 1,
+            reason: "exited",
+            exit_code: 3,
+          },
+        }
+      : value;
+  };
+  const progress: string[] = [];
+  const failure = await startNativeProject({
+    ...opts,
+    waitForReady: false,
+    onProgress: (event) => {
+      if (event.phase === "service-ready") {
+        progress.push(`ready:${event.service}`);
+      } else if (event.phase === "service-failed") {
+        progress.push(`failed:${event.service} ${event.reason}`);
+      } else if (event.phase === "started") {
+        progress.push("started");
+      }
+    },
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(Error);
+  expect(progress).toEqual(["started", "ready:web", "failed:web exited (3)"]);
+  expect(state.refused).toEqual([]);
 });
 
 test("failed services' output is printed with managed values redacted and never saved", async () => {
@@ -8758,6 +8839,25 @@ test("a failed exited-provider recovery says so, then keeps the original refusal
   ).toHaveLength(1);
 });
 
+/** The run a lost start's selection is read for, and a full reply for it. */
+const lostRun = { run: "1".repeat(32), owner: "2".repeat(32) };
+function foregroundOwnerReply(
+  selected: Record<string, unknown>
+): Record<string, unknown> {
+  return {
+    version: 1,
+    run: lostRun.run,
+    owner: lostRun.owner,
+    receipt_sha256: "c".repeat(64),
+    foreground: "exited",
+    live_owner_recovery: null,
+    ...selected,
+  };
+}
+const lostRuntime = { home: "/unused" } as Parameters<
+  typeof nativeLostStartRetirable
+>[0]["runtime"];
+
 test.each([
   {
     name: "settled",
@@ -8784,6 +8884,29 @@ test.each([
     retirable: true,
   },
   { name: "ready", selected: { phase: "ready-observed" }, retirable: true },
+  // HACK-2746: a stop interrupted inside its enrolled relay cleanup.
+  {
+    name: "interrupted stop",
+    selected: { phase: "cleanup-intent", cross_boot_stop: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent without cross_boot_stop",
+    selected: { phase: "cleanup-intent", cross_boot_stop: false },
+    retirable: false,
+  },
+  // HACK-2731: a live run with no published port and an unsettled relay
+  // startup, which the runtime refuses (`relay_owner_refused`).
+  {
+    name: "started, relay unprovable",
+    selected: { phase: "started-observed", cross_boot_relay: false },
+    retirable: false,
+  },
+  {
+    name: "started, relay provable",
+    selected: { phase: "started-observed", cross_boot_relay: true },
+    retirable: true,
+  },
   // A pending same-boot recovery resumes only in its own boot.
   {
     name: "same-boot recovery pending",
@@ -8797,49 +8920,369 @@ test.each([
   },
   // An older runtime that does not report it, or a failed selection.
   { name: "older runtime", selected: { phase: "restoring" }, retirable: false },
-  { name: "no phase", selected: {}, retirable: false },
+  { name: "no phase", selected: { phase: undefined }, retirable: false },
   { name: "failed selection", selected: undefined, retirable: false },
+  // HACK-2731: the reply is read by the down's own parser, so a reply the down
+  // refuses never names it. Before, each of these was read as retirable.
+  {
+    name: "another version",
+    selected: { phase: "ready-observed", version: 2 },
+    retirable: false,
+  },
+  {
+    name: "another owner",
+    selected: { phase: "ready-observed", owner: "9".repeat(32) },
+    retirable: false,
+  },
+  {
+    name: "pending recovery not a digest",
+    selected: { phase: "ready-observed", live_owner_recovery: "pending" },
+    retirable: false,
+  },
+  {
+    name: "pending recovery not a string",
+    selected: { phase: "ready-observed", live_owner_recovery: 7 },
+    retirable: false,
+  },
+  {
+    name: "no receipt digest",
+    selected: { phase: "ready-observed", receipt_sha256: undefined },
+    retirable: false,
+  },
 ])("a recorded run lost before ready is retirable only as the runtime admits it ($name)", async ({
   selected,
   retirable,
 }) => {
-  const runId = "1".repeat(32);
   const calls: string[][] = [];
   const loss = await nativeLostStartRetirable({
     loss: { stage: "requested", recorded: true },
-    runtime: { home: "/unused" } as Parameters<
-      typeof nativeLostStartRetirable
-    >[0]["runtime"],
+    runtime: lostRuntime,
     projectRoot: "/unused",
-    run: runId,
+    run: lostRun,
     invoke: (async (request: { args: readonly string[] }) => {
       calls.push([...request.args]);
       if (selected === undefined) {
         throw new Error("selection failed");
       }
-      return { version: 1, run: runId, ...selected };
+      return foregroundOwnerReply(selected);
     }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"],
   });
   expect(loss).toEqual({ stage: "requested", recorded: true, retirable });
   expect(calls).toEqual([
-    ["graph", "foreground-owner", "--run-id", runId, "--json"],
+    ["graph", "foreground-owner", "--run-id", lostRun.run, "--json"],
   ]);
 });
 
-test("only a recorded requested loss asks the runtime", async () => {
+test.each([
+  // HACK-2731: the ready-stage advice had the same gap before #1273.
+  {
+    name: "relay unprovable",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+      cross_boot_relay: false,
+    }),
+    expected: { stage: "ready", retirable: false, withheld: "relay" },
+  },
+  {
+    name: "relay provable",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // An older runtime does not report it: retired as before.
+  {
+    name: "older runtime",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // #1279 review: a ready-stage loss whose receipt is not live is not refused
+  // for `cross_boot_relay`. HACK-2746 (real VM, 3 of 3): a VM lost during the
+  // owner's own stop leaves `cleanup-intent`, which the runtime finishes across
+  // the boot only with `cross_boot_stop` (or once a dead-owner recovery of it
+  // is selected); without it the down was refused (`runtime_not_running`), so
+  // no command is named for it.
+  {
+    name: "owner's stop, cleanup-intent with a dead-owner hint",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: true,
+      dead_owner_recovery: "d".repeat(64),
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  {
+    name: "owner's stop, cleanup-intent finished across the boot",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: false,
+      cross_boot_stop: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  {
+    name: "owner's stop, cleanup-intent the runtime refuses",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: true,
+      cross_boot_stop: false,
+    }),
+    expected: { stage: "ready", retirable: false, withheld: "stop" },
+  },
+  {
+    name: "owner's stop, cleanup-intent, older runtime",
+    reply: foregroundOwnerReply({ phase: "cleanup-intent" }),
+    expected: { stage: "ready", retirable: false, withheld: "stop-unreported" },
+  },
+  {
+    name: "stopped retained",
+    reply: foregroundOwnerReply({
+      phase: "stopped-data-retained",
+      foreground: "absent",
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // A pending same-boot recovery is not a relay refusal either.
+  {
+    name: "same-boot recovery pending",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      live_owner_recovery: "a".repeat(64),
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // A failed or foreign read keeps the down advice a ready run always had.
+  {
+    name: "failed selection",
+    reply: undefined,
+    expected: { stage: "ready" },
+  },
+  {
+    name: "foreign selection",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      owner: "9".repeat(32),
+    }),
+    expected: { stage: "ready" },
+  },
+])("a ready run lost with its VM is retirable unless its relay owner is unprovable ($name)", async ({
+  reply,
+  expected,
+}) => {
+  const loss = await nativeLostStartRetirable({
+    loss: { stage: "ready" },
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () => {
+      if (reply === undefined) {
+        throw new Error("selection failed");
+      }
+      return reply;
+    }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"],
+  });
+  expect(loss).toEqual(expected as NativeForegroundLossStage);
+});
+
+// A restart lost in its preflight has the ready stage (its old run is still
+// the live run) and goes through the same selection (#1279 review).
+test.each([
+  {
+    name: "relay unprovable",
+    selected: { phase: "ready-observed", cross_boot_relay: false },
+    retirable: false,
+    withheld: "relay",
+  },
+  {
+    name: "relay provable",
+    selected: { phase: "ready-observed", cross_boot_relay: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent finished across the boot",
+    selected: { phase: "cleanup-intent", cross_boot_stop: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent the runtime refuses",
+    selected: { phase: "cleanup-intent", cross_boot_relay: false },
+    retirable: false,
+    withheld: "stop-unreported",
+  },
+  {
+    name: "stopped retained",
+    selected: { phase: "stopped-data-retained", foreground: "absent" },
+    retirable: true,
+  },
+] as {
+  name: string;
+  selected: Record<string, unknown>;
+  retirable: boolean;
+  withheld?: "relay" | "stop" | "stop-unreported";
+}[])("a restart lost in its preflight withholds the down only for an unprovable live relay ($name)", async ({
+  selected,
+  retirable,
+  withheld,
+}) => {
+  const loss = restartPreflightLossStage({
+    cleanedRetry: false,
+    preparedRetry: false,
+  });
+  expect(loss).toEqual({ stage: "ready" });
+  const resolved = await nativeLostStartRetirable({
+    loss,
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () =>
+      foregroundOwnerReply(selected)) as unknown as Parameters<
+      typeof nativeLostStartRetirable
+    >[0]["invoke"],
+  });
+  expect(resolved).toEqual(
+    withheld === undefined
+      ? { stage: "ready", retirable }
+      : { stage: "ready", retirable, withheld }
+  );
+  const message = nativeForegroundPoolEndMessage(
+    { bootId: "b".repeat(32) },
+    resolved
+  );
+  expect(message.includes("Run hack down --recover")).toBe(retirable);
+});
+
+// #1279 review (Codex P2): the start's own error (here the final inspection's
+// unconfirmed cleanup) recommends `hack down --recover`. Its cause line must
+// not name that command when the stage message says none can retire the run.
+test.each([
+  { name: "unprovable ready", loss: { stage: "ready", retirable: false } },
+  { name: "provable ready", loss: { stage: "ready", retirable: true } },
+  { name: "ready, not read", loss: { stage: "ready" } },
+] as {
+  name: string;
+  loss: NativeForegroundLossStage;
+}[])("a lost VM's cause line names the down only where the stage message does ($name)", ({
+  loss,
+}) => {
+  const end = { bootId: "b".repeat(32), providerPid: 4242 };
+  const cause = new Error(
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained. Run hack down --recover to resume this run's confirmed cleanup with data retained. Native exit diagnostic: process_identity_unavailable."
+  );
+  const lost = new NativeForegroundVmLostError({ end, loss, cause });
+  const withheld = loss.stage === "ready" && loss.retirable === false;
+  const cleanup =
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained.";
+  const diagnostic = "Native exit diagnostic: process_identity_unavailable.";
+  expect(lost.message).toBe(
+    [
+      nativeForegroundPoolEndMessage(end, loss),
+      withheld
+        ? `(cause: ${cleanup} ${diagnostic})`
+        : `(cause: ${cleanup} Run hack down --recover to resume this run's confirmed cleanup with data retained. ${diagnostic})`,
+    ].join("\n")
+  );
+  expect(lost.message.includes("hack down --recover")).toBe(!withheld);
+});
+
+// HACK-2746 with the #1279 cause-line fix: a VM lost during the owner's own
+// stop at `cleanup-intent` names `hack down --recover` in both the advice and
+// the cause line only with `cross_boot_stop`; without it, neither names it.
+test.each([
+  { name: "finished across the boot", crossBootStop: true },
+  { name: "not finished", crossBootStop: false },
+])("a Ctrl-C stop lost with its VM names the down in advice and cause only when the runtime finishes it ($name)", async ({
+  crossBootStop,
+}) => {
+  const loss = await nativeLostStartRetirable({
+    loss: { stage: "ready" },
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () =>
+      foregroundOwnerReply({
+        phase: "cleanup-intent",
+        cross_boot_relay: true,
+        cross_boot_stop: crossBootStop,
+      })) as unknown as Parameters<
+      typeof nativeLostStartRetirable
+    >[0]["invoke"],
+  });
+  expect(loss).toEqual(
+    crossBootStop
+      ? { stage: "ready", retirable: true }
+      : { stage: "ready", retirable: false, withheld: "stop" }
+  );
+  const end = { bootId: "b".repeat(32), providerPid: 4242 };
+  const cause = new Error(
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained. Run hack down --recover to resume this run's confirmed cleanup with data retained."
+  );
+  const lost = new NativeForegroundVmLostError({ end, loss, cause });
+  const [, , advice, causeLine] = lost.message.split("\n");
+  expect(advice?.includes("hack down --recover")).toBe(crossBootStop);
+  expect(causeLine?.includes("hack down --recover")).toBe(crossBootStop);
+});
+
+// HACK-2757 (review of #1290): a ready-stage loss that names no command says
+// why: an unprovable relay, a stop the runtime cannot finish across the boot,
+// or a runtime too old to say.
+test.each([
+  { withheld: "relay", says: "publishes no port" },
+  { withheld: "stop", says: "relay cleanup marker names no ended boot" },
+  { withheld: "stop-unreported", says: "too old to report" },
+] as const)("a ready-stage loss that names no command gives its reason ($withheld)", ({
+  withheld,
+  says,
+}) => {
+  const message = nativeForegroundPoolEndMessage(
+    { bootId: "b".repeat(32) },
+    { stage: "ready", retirable: false, withheld }
+  );
+  expect(message).toContain(says);
+  expect(message).not.toContain("hack down");
+  expect(message).toContain("Keep this native home unchanged");
+  const reasons = [
+    "publishes no port",
+    "relay cleanup marker names no ended boot",
+    "too old to report",
+  ];
+  expect(reasons.filter((reason) => message.includes(reason))).toEqual([says]);
+});
+
+test("a ready run whose relay owner is unprovable is told no command", () => {
+  const end = { bootId: "b".repeat(32) };
+  const named = nativeForegroundPoolEndMessage(end, { stage: "ready" });
+  expect(named).toContain("Run hack down --recover");
+  expect(
+    nativeForegroundPoolEndMessage(end, { stage: "ready", retirable: true })
+  ).toBe(named);
+  const withheld = nativeForegroundPoolEndMessage(end, {
+    stage: "ready",
+    retirable: false,
+  });
+  expect(withheld).not.toContain("hack down");
+  expect(withheld).not.toContain("hack up");
+  expect(withheld).toContain("Keep this native home unchanged");
+});
+
+test("only a recorded requested loss, or a ready one, asks the runtime", async () => {
   const invoke = (async () => {
     throw new Error("not asked");
   }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"];
   const base = {
-    runtime: { home: "/unused" } as Parameters<
-      typeof nativeLostStartRetirable
-    >[0]["runtime"],
+    runtime: lostRuntime,
     projectRoot: "/unused",
-    run: "1".repeat(32),
+    run: lostRun,
     invoke,
   };
   for (const loss of [
-    { stage: "ready" } as const,
     { stage: "preparing", recorded: true } as const,
     { stage: "requested", recorded: false } as const,
   ]) {
@@ -8852,6 +9295,14 @@ test("only a recorded requested loss asks the runtime", async () => {
       loss: { stage: "requested", recorded: true },
     })
   ).toEqual({ stage: "requested", recorded: true, retirable: false });
+  // A ready run whose mapping is unknown keeps its advice.
+  expect(
+    await nativeLostStartRetirable({
+      ...base,
+      run: undefined,
+      loss: { stage: "ready" },
+    })
+  ).toEqual({ stage: "ready" });
 });
 
 test("a restart preflight's loss stage follows the restart it retries", () => {

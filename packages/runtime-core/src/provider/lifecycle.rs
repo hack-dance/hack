@@ -423,8 +423,9 @@ pub(super) const COMMAND_LEASE_WAIT: Duration = Duration::from_secs(15);
 /// still costs only its own hold, and an uncontended acquisition returns at once.
 pub(super) const COMMAND_REQUEST_LEASE_WAIT: Duration = START_LEASE_WAIT;
 
-/// The requesting process of an authored `hack exec` waits here, before it sends
-/// anything to its owner, until the provider lease is free (HACK-2739). The owner
+/// The requesting process of an authored `hack exec` (HACK-2739), one-off
+/// `hack run` and interactive `hack exec` (HACK-2742) waits here, before it sends
+/// anything to its owner, until the provider lease is free. The owner
 /// answers on its only loop thread, where its own wait keeps `COMMAND_LEASE_WAIT`
 /// inside a fixed 30 s budget that the requester reads for a fixed 40 s, so the
 /// wait for another project's stop belongs on this side, as the Compose
@@ -452,18 +453,34 @@ pub(super) const COMMAND_REQUEST_LEASE_WAIT: Duration = START_LEASE_WAIT;
 ///
 /// The lease can be taken again between this wait and the owner's acquisition.
 /// The owner then waits its own 15 s, and on expiry answers with a pre-effect
-/// code of its own (`graph_authored_exec_lease_busy`).
+/// code of its own (`graph_authored_exec_lease_busy` or
+/// `graph_authored_run_lease_busy`); if its own check ends that wait (a pending
+/// signal, its `hack down`), it answers `graph_authored_command_not_started`.
 #[cfg(all(target_os = "macos", any(test, feature = "native-config-plan")))]
 pub(in crate::provider) fn await_free_command_lease(
     candidate: &Candidate,
     deadline: Instant,
 ) -> Result<(), CandidateError> {
+    await_free_command_lease_checked(candidate, deadline, &|| Ok(()))
+}
+
+/// [`await_free_command_lease`] with the caller's `check`, which runs before every
+/// lock attempt (HACK-2742): an interactive exec passes its frontend leash, so a
+/// frontend that is gone ends the wait within one backoff step. A refusal from
+/// `check` is returned as is; nothing was sent.
+#[cfg(all(target_os = "macos", any(test, feature = "native-config-plan")))]
+pub(in crate::provider) fn await_free_command_lease_checked(
+    candidate: &Candidate,
+    deadline: Instant,
+    check: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
     let lease =
         super::engine::command_lease_deadline(Instant::now(), deadline, COMMAND_REQUEST_LEASE_WAIT);
     let root = root(candidate);
+    let check_refused = std::cell::Cell::new(false);
     match state::wait_for_acquisition(
         lease,
-        || Ok(()),
+        || check().inspect_err(|_| check_refused.set(true)),
         || state::Lock::acquire_existing(&root),
         state::acquisition_expired,
     ) {
@@ -471,7 +488,7 @@ pub(in crate::provider) fn await_free_command_lease(
             drop(lock);
             Ok(())
         }
-        Err(error) if error.code == "provider_busy" => Err(error),
+        Err(error) if error.code == "provider_busy" || check_refused.get() => Err(error),
         Err(_) => Ok(()),
     }
 }
@@ -3193,7 +3210,7 @@ fn down_observed(
     // nothing from it, so a tree changed outside Hack cannot block quiescence; any later
     // start still verifies the tree (see `repair_provider_trees`).
     if !stopped {
-        artifact::verify(candidate)?;
+        artifact::verify_for_stop(candidate)?;
     }
     let release = |owner: &Owner| -> Result<(), CandidateError> {
         super::hostname_authority::managed::stop(candidate, owner)?;
@@ -3349,6 +3366,61 @@ fn repair_trees(
     }
     Ok(ProviderRepair {
         trees,
+        runtime: status(candidate)?,
+    })
+}
+
+/// The outcome of the in-place provider upgrade that native setup applies.
+#[derive(Serialize)]
+pub struct ProviderUpgrade {
+    pub tree: artifact::TreeUpgrade,
+    /// The pool ran idle on the previous build and was stopped for the upgrade.
+    pub stopped_idle_pool: bool,
+    pub runtime: RuntimeStatus,
+}
+
+/// Upgrade a home prepared with a predecessor of this executor's SmolVM pin (see
+/// `artifact::Predecessor`) from the pinned `archive`, in place.
+///
+/// A pool that still runs the previous build is stopped first when nothing uses it
+/// ([`stop_idle_pool`], checked twice under the provider lease, as a stopped-pool share
+/// update does); a pool with a live project run, a pending recovery or an open session is
+/// left running and the upgrade refuses. The upgrade itself then runs under the provider
+/// lock with the pool stopped or uninitialized and no active image build, like
+/// [`repair_provider_trees`], so no provider runs from the tree while it is replaced and
+/// no start can begin meanwhile; a start that boots the pool between the stop and the lock
+/// makes it refuse. Runtime state, disks and volumes are kept.
+pub fn upgrade_provider_tree(
+    candidate: &Candidate,
+    archive: &Path,
+) -> Result<ProviderUpgrade, CandidateError> {
+    const RUNNING: &str = "This home's native pool still runs the previous provider build and is in use, so it was not upgraded. Stop its projects (hack down in each native project, then runtime down --json) and run setup again; volumes and project state are kept.";
+    let before = status(candidate)?;
+    let stopped_idle_pool =
+        before.phase != "uninitialized" && !provider_stopped(&before.phase, before.process_alive);
+    if stopped_idle_pool {
+        stop_idle_pool(candidate).map_err(|error| {
+            CandidateError::new(
+                "provider_upgrade_requires_stopped_runtime",
+                format!("{RUNNING} ({}: {})", error.code, error.message),
+            )
+        })?;
+    }
+    let lock = state::Lock::acquire(&root(candidate))?;
+    super::image_build::require_no_active_build(candidate)?;
+    let current = status(candidate)?;
+    if current.phase != "uninitialized" && !provider_stopped(&current.phase, current.process_alive)
+    {
+        return Err(CandidateError::new(
+            "provider_upgrade_requires_stopped_runtime",
+            RUNNING,
+        ));
+    }
+    lock.verify_path(&root(candidate))?;
+    let tree = artifact::upgrade_tree(candidate, &artifact::SMOLVM, archive, &lock)?;
+    Ok(ProviderUpgrade {
+        tree,
+        stopped_idle_pool,
         runtime: status(candidate)?,
     })
 }

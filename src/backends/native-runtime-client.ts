@@ -1212,7 +1212,7 @@ function validNativeAuthoredRecoveryDrainSelection(
 }
 
 export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. Use the native executor from the release that started its pool to run runtime down --json on this home. Preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, stop its native pool (runtime down --json) and run hack native setup to upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
 
 /**
  * The whole line for an exec that brought fresh values to a service container
@@ -1377,9 +1377,13 @@ function nativeFailureCause(input: {
     (input.code === "native_graph_foreground" &&
       (input.cause === NATIVE_RUNTIME_NOT_RUNNING ||
         input.cause === "graph_status_changed" ||
-        // The authored owner's pre-effect exec lease refusal (HACK-2739),
-        // `NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY` in native-command-lease.ts.
-        input.cause === "graph_authored_exec_lease_busy"))
+        // The authored owner's pre-effect wait refusals (HACK-2739, HACK-2742),
+        // `NATIVE_OWNER_AUTHORED_*` in native-command-lease.ts.
+        input.cause === "graph_authored_exec_lease_busy" ||
+        input.cause === "graph_authored_run_lease_busy" ||
+        input.cause === "graph_authored_command_not_started" ||
+        // HACK-2752: a one-off of a storage-backed or live-source service.
+        input.cause === "graph_authored_run_mounts_unsupported"))
     ? input.cause
     : undefined;
 }

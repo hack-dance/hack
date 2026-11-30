@@ -150,8 +150,12 @@ mod startup_test;
 pub use environment::stage_environment;
 mod export;
 pub use export::{Export, export};
+#[cfg(any(target_os = "macos", all(target_os = "linux", test)))]
+mod host_root_retirement;
 mod journal;
 mod retention;
+#[cfg(target_os = "macos")]
+pub use host_root_retirement::retire_pruned;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod retired_history;
 mod storage;
@@ -349,6 +353,21 @@ impl Receipt {
         if phase != "ready-observed" {
             self.extending.clear();
         }
+    }
+}
+
+/// A failure in `started-observed` is a failure after `up` returned only when the
+/// owner says `up` returned there (`--returned-at-started`); otherwise (`up --wait`
+/// still waiting) it stays an ordinary startup failure and nothing is recorded.
+fn record_failure_after_started(
+    startup: Option<&(dyn startup::Driver + '_)>,
+    root: &std::path::Path,
+    receipt: &Receipt,
+    failure: &CandidateError,
+    below_goal: &[String],
+) {
+    if startup.is_some_and(|startup| startup.returned_at_started()) {
+        startup_failure::record_after_started(root, receipt, failure, below_goal);
     }
 }
 
@@ -919,6 +938,9 @@ struct Session<'a, 's> {
     /// What each probed service's latest unhealthy observation found, for its failure's
     /// diagnostic (HACK-2416).
     probe_findings: BTreeMap<String, crate::ProbeFinding>,
+    /// At a readiness deadline: every service still below its goal, in execution
+    /// order (see [`Driver::below_goal_at_deadline`]). Empty otherwise.
+    below_goal: Vec<String>,
 }
 #[cfg(any(test, all(debug_assertions, target_os = "macos")))]
 pub(super) fn fault_pause(
@@ -949,6 +971,17 @@ impl Session<'_, '_> {
     #[cfg(test)]
     fn fault_pause(&self, point: &str) -> Result<(), CandidateError> {
         fault_pause(&self.root, &self.receipt.run, point)
+    }
+    /// Before a failure replaces the receipt's phase: keep the failure-after-started
+    /// record, only for an owner whose `up` returned at started.
+    fn record_after_started(&self, failure: &CandidateError) {
+        record_failure_after_started(
+            self.startup.as_deref(),
+            &self.root,
+            &self.receipt,
+            failure,
+            &self.below_goal,
+        );
     }
     // Pure create/inspect gate: explicit compiled inputs keep it testable without
     // constructing a provider lease or a live guest engine.
@@ -1228,6 +1261,9 @@ impl Driver for Session<'_, '_> {
             .as_ref()
             .is_some_and(|startup| startup.reports_started())
     }
+    fn below_goal_at_deadline(&mut self, services: &[&str]) {
+        self.below_goal = services.iter().map(|&service| service.to_owned()).collect();
+    }
 
     fn record(&mut self, event: Event<'_>) -> Result<(), CandidateError> {
         match event {
@@ -1504,6 +1540,9 @@ impl Driver for Session<'_, '_> {
             startup.verify(&self.engine, &mut self.receipt, &self.root)?;
         }
         self.check_cancelled()?;
+        if let Some(startup) = self.startup.as_mut() {
+            startup.before_start(&self.engine, service, &id)?;
+        }
         crate::timings::measure(crate::timings::Step::ContainerStart, None, |_| {
             self.engine
                 .request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)
@@ -1989,6 +2028,7 @@ fn run_inputs(
         environments,
         leases: BTreeMap::new(),
         launcher,
+        below_goal: Vec::new(),
     };
     session.save()?;
     let result = (|| {
@@ -2012,7 +2052,7 @@ fn run_inputs(
         )
     })();
     if let Err(failure) = result {
-        startup_failure::record_after_started(&session.root, &session.receipt, &failure);
+        session.record_after_started(&failure);
         session.receipt.set_phase("failed-retained");
         session.save()?;
         return Err(failure);
@@ -2121,6 +2161,22 @@ pub fn foreground_owner(candidate: &Candidate, run: &str) -> Result<Value, Candi
         // receipt alone: a caller also requires the owner exited (`foreground`).
         // Selection only, like the fields around it.
         "cross_boot_start": dead_owner_cleanup::unconfirmed_start(&receipt),
+        // Whether that recovery can prove the dead owner's relay (HACK-2731): the
+        // run holds a bridge slot, or its relay startup settled. A run with no
+        // published port and an unsettled relay startup is refused
+        // (`relay_owner_refused`), so a caller names `hack down --recover` for
+        // a live phase only with this. Selection only, like the fields around it.
+        "cross_boot_relay": bridges::cleanup::relay_owner_provable(candidate, &owner.token, &receipt),
+        // A stop its owner left at `cleanup-intent` inside its enrolled relay
+        // cleanup in a boot that has ended, which the cross-boot recovery retires
+        // once the pool boots again (HACK-2746). Never a boot whose provider is
+        // still alive (HACK-2757). A caller starts a stopped pool or names
+        // `hack down --recover` for it. Selection only, like the fields around it.
+        "cross_boot_stop": dead_owner_cleanup::interrupted_stop(candidate, &root, &receipt, &owner),
+        // A lost-removal repair whose storage barrier has not confirmed (HACK-2719),
+        // read from its host marker: only `hack down --recover` on a running pool
+        // finishes it, so a down finding the pool stopped starts it (HACK-2731).
+        "lost_removal_pending": fs::symlink_metadata(root.join(LOST_REMOVAL_REPAIR)).is_ok(),
         "dead_owner_recovery": predecessor,
         "dead_owner_recovery_complete": predecessor_complete,
         "dead_owner_recovery_error": predecessor_error,
@@ -2480,7 +2536,7 @@ fn inspect_using(
     }
     let storage_references = storage::references(&receipt, journal_incomplete, &observations);
     let pending_cleanup = cleanup_diagnostics::pending(&receipt, &observations, journal_incomplete);
-    let failed_after_started = startup_failure::after_started(&root);
+    let failed_after_started = startup_failure::after_started(&root, &receipt);
     let lost_removal_pending = fs::symlink_metadata(root.join(LOST_REMOVAL_REPAIR)).is_ok();
     Ok(Snapshot {
         receipt,
@@ -2777,12 +2833,31 @@ const STORAGE_BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
 /// which a repeated `hack down` (and every recovery) resumes by reinspection.
 pub(super) fn storage_barrier(engine: &Engine<'_>) -> Result<(), CandidateError> {
     let deadline = std::time::Instant::now() + STORAGE_BARRIER_TIMEOUT;
-    let output = engine
-        .guest()
-        .execute_cleanup_until(STORAGE_BARRIER, &[], deadline)
-        .map_err(|_| storage_barrier_refused())?;
-    storage_barrier_confirmed(&output)
+    storage_barrier_outcome(
+        engine
+            .guest()
+            .execute_cleanup_until(STORAGE_BARRIER, &[], deadline),
+    )
 }
+
+/// Only a barrier that did not confirm is reported as one: the exec's deadline
+/// or a lost reply (`agent_protocol_uncertain`), or a guest command that did not
+/// complete with exit 0 (`guest_command_failed`). Every other error keeps its
+/// own code and message, so a replaced VM (`guest_identity_mismatch`) or a
+/// changed runtime (`runtime_changed`) is not reported as a slow flush
+/// (HACK-2731).
+fn storage_barrier_outcome(result: Result<String, CandidateError>) -> Result<(), CandidateError> {
+    match result {
+        Ok(output) => storage_barrier_confirmed(&output),
+        Err(error) if STORAGE_BARRIER_UNCONFIRMED.contains(&error.code) => {
+            Err(storage_barrier_refused())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The exec errors of a barrier that did not confirm ([`storage_barrier_outcome`]).
+const STORAGE_BARRIER_UNCONFIRMED: [&str; 2] = ["agent_protocol_uncertain", "guest_command_failed"];
 
 fn storage_barrier_refused() -> CandidateError {
     error(
@@ -2818,6 +2893,31 @@ mod storage_barrier_tests {
             assert_eq!(refused.code, "graph_cleanup_uncertain");
             assert!(refused.message.contains("Run hack down again."));
         }
+    }
+
+    #[test]
+    fn only_an_unconfirmed_barrier_reports_the_barrier_refusal() {
+        // A deadline or lost reply, and a guest command that did not exit 0, did
+        // not confirm the flush: they report the barrier's own refusal.
+        for code in STORAGE_BARRIER_UNCONFIRMED {
+            let refused =
+                storage_barrier_outcome(Err(CandidateError::new(code, "failed"))).unwrap_err();
+            assert_eq!(refused.code, "graph_cleanup_uncertain");
+        }
+        // A replaced VM or a changed runtime keeps its own code and message.
+        let kept_codes = [
+            "guest_identity_mismatch",
+            "runtime_changed",
+            "provider_busy",
+        ];
+        for code in kept_codes {
+            let kept = storage_barrier_outcome(Err(CandidateError::new(code, "kept"))).unwrap_err();
+            assert_eq!(kept.code, code);
+            assert_eq!(kept.message, "kept");
+        }
+        storage_barrier_outcome(Ok(STORAGE_BARRIER_DONE.into())).unwrap();
+        let unconfirmed = storage_barrier_outcome(Ok(String::new())).unwrap_err();
+        assert_eq!(unconfirmed.code, "graph_cleanup_uncertain");
     }
 }
 
@@ -2875,6 +2975,18 @@ fn contains_request(expected: &Value, actual: &Value) -> bool {
 }
 
 /// A receipt phase an explicit restart may start from: ready, or every service started.
+/// The receipt an in-place restart commits before any effect: its containers, and
+/// so its [`startup_failure::attempt_generation`], are kept.
+fn reserve_restart(receipt: &mut Receipt) {
+    receipt.set_phase("restarting");
+    for resource in receipt
+        .resources
+        .values_mut()
+        .filter(|r| r.kind == Kind::Container)
+    {
+        resource.phase = "restart-reserved".into();
+    }
+}
 fn restartable(receipt: &Receipt) -> bool {
     matches!(receipt.phase.as_str(), "ready-observed" | STARTED_OBSERVED)
 }
@@ -3004,14 +3116,7 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
     source::verify_cache_scope(source.as_ref(), project_path)?;
     #[cfg(target_os = "macos")]
     source_device_rebind::verify_cache_scope_origin(candidate, &receipt)?;
-    receipt.set_phase("restarting");
-    for resource in receipt
-        .resources
-        .values_mut()
-        .filter(|r| r.kind == Kind::Container)
-    {
-        resource.phase = "restart-reserved".into();
-    }
+    reserve_restart(&mut receipt);
     let mut session = Session {
         startup: None,
         engine,
@@ -3027,16 +3132,22 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
         environments: BTreeMap::new(),
         leases: BTreeMap::new(),
         launcher: None,
+        below_goal: Vec::new(),
     };
+    // A restart keeps its containers, and with them the attempt generation the
+    // record is bound to, so the previous start's record goes before the restarting
+    // receipt commits: a crash between the two cannot leave it beside this attempt.
+    // A crash after the removal leaves the previous receipt without it (diagnostic
+    // only); every check above already passed, so a refused restart keeps it.
+    startup_failure::clear_after_started(&session.root)?;
     session.save()?;
     let changes = session.engine_changes();
-    // The restarting receipt is committed: the previous start's record is superseded.
-    if let Err(failure) = startup_failure::clear_after_started(&session.root).and_then(|_| {
+    if let Err(failure) =
         execution::run_with_wait(&prepared.graph, &mut session, options.timeout, |interval| {
             changes.wait(interval)
         })
-    }) {
-        startup_failure::record_after_started(&session.root, &session.receipt, &failure);
+    {
+        session.record_after_started(&failure);
         session.receipt.set_phase("failed-retained");
         session.save()?;
         return Err(failure);

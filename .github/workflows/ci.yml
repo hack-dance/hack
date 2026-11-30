@@ -410,7 +410,7 @@ jobs:
             fi
             sleep "$((attempt * 5))"
           done
-          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/bun-crash-experiment.yml
+          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/bun-crash-experiment.yml .github/workflows/provider-archive.yml
       - name: Fetch pinned model checker
         run: curl --fail --location --retry 2 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$RUNNER_TEMP/tla2tools.jar"
       - name: Check evidence validation and models
@@ -761,6 +761,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Prepare Compose fixtures
         run: |
+          # tmux comes from Ubuntu's own archive. The runner image also ships a
+          # Microsoft package source that has returned 403 and failed the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install --yes tmux
           docker pull alpine:3.20
@@ -820,7 +823,12 @@ jobs:
         with:
           bun-version: "1.4.4"
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install --yes tmux
+        run: |
+          # tmux comes from Ubuntu's own archive. The runner image also ships a
+          # Microsoft package source that has returned 403 and failed the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install --yes tmux
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Create isolated Hack network

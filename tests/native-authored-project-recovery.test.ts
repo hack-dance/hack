@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-graph-protocol.ts";
 import * as incarnation from "../src/backends/native-authored-process-incarnation.ts";
+import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
 import { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import {
   loadNativeAuthoredProjectRun,
@@ -154,7 +155,12 @@ async function fixture(
    * the frontend does once its graph owner exits) before it ends as a crash
    * would, the shape a live-stop owner leaves when its pool boot ended.
    */
-  settledBeforeExit = false
+  settledBeforeExit = false,
+  /**
+   * HACK-2775: the frontend is killed and its graph owner outlives it. The
+   * frontend exits at once and leaves the original running; the test ends it.
+   */
+  orphanOriginal = false
 ) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), "native-frontend-recovery-"))
@@ -192,7 +198,9 @@ async function fixture(
           "await Bun.write(scope.projectRoot+'/native-pid',String(native.pid));",
           "phase='capture';const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep'});",
           "phase='endpoint';const live=await admission.publishLiveStop({expectedStart:start,expectedRun:ready,source,original,assertFresh:async()=>undefined,stop:async()=>false});",
-          `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled();" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
+          orphanOriginal
+            ? "void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();"
+            : `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled();" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
         ]
       : []),
     ...(preReady === "released"
@@ -687,6 +695,54 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
   const completedFiles = await readdir(current.paths.dir);
   const calls = current.calls.length;
   expect(await nativeAuthoredProjectNothingToRecover(current.scope)).toBe(true);
+  // HACK-2619: ps reads completed recovery history as not started, invoking
+  // nothing and changing nothing, as the reference says.
+  const ps = () =>
+    nativeAuthoredProjectPs({
+      runtime: current.options.runtime,
+      scope: current.scope,
+      invoke: () => Promise.reject(new Error("ps must not invoke the runtime")),
+    });
+  expect(await ps()).toEqual({
+    backend: "native",
+    status: "not_started",
+    run: null,
+    phase: null,
+    items: [],
+  });
+  if (process.platform === "darwin") {
+    const stdout: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array) => {
+        stdout.push(String(chunk));
+        return true;
+      }
+    );
+    let code: number | null;
+    try {
+      code = await tryNativeAuthoredCommand({
+        selected: { kind: "native", projectRoot: current.root },
+        options: {
+          cwd: current.root,
+          operation: "ps",
+          json: true,
+          instance: current.scope.branch ?? undefined,
+        },
+        env: {
+          HACK_RUNTIME_BACKEND: "native",
+          HACK_NATIVE_BINARY: current.options.runtime.binary,
+          HACK_NATIVE_HOME: current.scope.nativeHome,
+        },
+      });
+    } finally {
+      write.mockRestore();
+    }
+    expect(code).toBe(0);
+    expect(JSON.parse(stdout.join(""))).toMatchObject({
+      ok: true,
+      data: { status: "not_started", run: null, items: [] },
+    });
+  }
   expect(current.calls.length).toBe(calls);
   expect(await Bun.file(current.paths.intent).text()).toBe(completedHistory);
   expect(await readdir(current.paths.dir)).toEqual(completedFiles);
@@ -698,6 +754,8 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
     expect(await nativeAuthoredProjectNothingToRecover(current.scope)).toBe(
       false
     );
+    // Recovery that is not complete stays a refusal, not a false "not started".
+    await expect(ps()).rejects.toThrow();
   }
   await files.writeFile(current.paths.intent, completedHistory);
   expect(await nativeAuthoredProjectNothingToRecover(current.scope)).toBe(true);
@@ -1363,5 +1421,67 @@ originalCase(
     expect(saved.record.admission.kind).toBe("native-private-interrupted-lock");
     expect(saved.record.admission.owner.pid).toBe(current.child.pid);
     expect(saved.record.live_stop.original.parent).toBe(current.child.pid);
+  }
+);
+
+// HACK-2775 (seen on a real VM): the foreground `hack up` is killed and its
+// graph owner outlives it. Since the fix the owner stops the run with data
+// retained by itself, keeps its publication and exits. The recovery waits for
+// that exit before any lock or native request, then selects the run Removed
+// and retires the dead frontend's records.
+originalCase(
+  "HACK-2775: a lost frontend's owner that is still stopping is awaited, then its removed run is recovered",
+  async () => {
+    const current = await fixture(true, true, undefined, false, true);
+    const native = Number(
+      await Bun.file(join(current.root, "native-pid")).text()
+    );
+    const { NativeAuthoredStopOwnerStillStoppingError } = await import(
+      "../src/backends/native-authored-stop-errors.ts"
+    );
+    const { waitForNativeAuthoredLostFrontendOwner } = await import(
+      "../src/backends/native-authored-live-stop.ts"
+    );
+    try {
+      // The frontend is killed; its owner still runs its own stop.
+      await current.kill();
+      const before = (await readdir(current.paths.dir)).sort();
+      let announced = 0;
+      await expect(
+        recoverNativeAuthoredProject({
+          ...current.options,
+          onOwnerStopping: () => announced++,
+          awaitLostFrontendOwner: (opts) =>
+            waitForNativeAuthoredLostFrontendOwner({ ...opts, waitMs: 300 }),
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredStopOwnerStillStoppingError);
+      expect(announced).toBe(1);
+      // Nothing was asked of the runtime and nothing was changed.
+      expect(current.calls).toEqual([]);
+      expect((await readdir(current.paths.dir)).sort()).toEqual(before);
+      // The owner removed its run, then exits while the next command waits.
+      current.selection.receipt = removed();
+      setTimeout(() => process.kill(native, "SIGKILL"), 300);
+      const result = await recoverNativeAuthoredProject({
+        ...current.options,
+        onOwnerStopping: () => announced++,
+      });
+      expect(announced).toBe(2);
+      expect(result.receipt.phase).toBe("removed");
+      expect(current.cleanupCalls()).toBe(1);
+      expect((await readdir(current.paths.dir)).sort()).toEqual(
+        [".gitignore", basename(current.paths.intent)].sort()
+      );
+      const saved = JSON.parse(await Bun.file(current.paths.intent).text());
+      expect(saved.record.version).toBe(2);
+      expect(saved.record.live_stop_retired).toBe(true);
+      expect(saved.record.native.receipt.phase).toBe("removed");
+    } finally {
+      try {
+        process.kill(native, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
   }
 );

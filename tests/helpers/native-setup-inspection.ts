@@ -4,7 +4,9 @@ export function nativeSetupInspection(state = "ready") {
     protocol_version: 1,
     state,
     code:
-      state === "not_set_up" || state === "partial_resumable"
+      state === "not_set_up" ||
+      state === "partial_resumable" ||
+      state === "upgrade_available"
         ? "E_NATIVE_SETUP_REQUIRED"
         : state === "unsupported_host"
           ? "unsupported_host"

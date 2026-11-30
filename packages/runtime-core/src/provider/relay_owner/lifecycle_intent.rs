@@ -202,47 +202,7 @@ impl Store {
     }
     fn read(&self) -> Result<Option<Snapshot>, CandidateError> {
         self.verify_parent()?;
-        let path = self.directory.join("state.json");
-        let mut file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-                return Ok(None);
-            }
-            Err(_) => return Err(refused()),
-        };
-        let m = file.metadata().map_err(|_| refused())?;
-        // SAFETY: geteuid has no pointer arguments.
-        if !m.is_file()
-            || m.nlink() != 1
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o077 != 0
-            || m.len() > LIMIT as u64
-        {
-            return Err(refused());
-        }
-        let mut bytes = Vec::new();
-        Read::by_ref(&mut file)
-            .take(LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| refused())?;
-        if bytes.len() > LIMIT {
-            return Err(refused());
-        }
-        let current = fs::symlink_metadata(&path).map_err(|_| refused())?;
-        if (m.dev(), m.ino()) != (current.dev(), current.ino()) {
-            return Err(refused());
-        }
-        let record: Record = serde_json::from_slice(&bytes).map_err(|_| refused())?;
-        record.validate(self.parent)?;
-        Ok(Some(Snapshot {
-            record,
-            bytes,
-            identity: (m.dev(), m.ino()),
-        }))
+        read_journal(&self.directory, self.parent)
     }
     fn verify(&self, expected: &Snapshot) -> Result<(), CandidateError> {
         let current = self.read()?.ok_or_else(refused)?;
@@ -280,6 +240,71 @@ impl Store {
         Ok(snapshot)
     }
 }
+fn read_journal(directory: &Path, parent: (u64, u64)) -> Result<Option<Snapshot>, CandidateError> {
+    let path = directory.join("state.json");
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(None);
+        }
+        Err(_) => return Err(refused()),
+    };
+    let m = file.metadata().map_err(|_| refused())?;
+    // SAFETY: geteuid has no pointer arguments.
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || m.len() > LIMIT as u64
+    {
+        return Err(refused());
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused())?;
+    if bytes.len() > LIMIT {
+        return Err(refused());
+    }
+    let current = fs::symlink_metadata(&path).map_err(|_| refused())?;
+    if (m.dev(), m.ino()) != (current.dev(), current.ino()) {
+        return Err(refused());
+    }
+    let record: Record = serde_json::from_slice(&bytes).map_err(|_| refused())?;
+    record.validate(parent)?;
+    Ok(Some(Snapshot {
+        record,
+        bytes,
+        identity: (m.dev(), m.ino()),
+    }))
+}
+
+/// The relay lifecycle journal of a pruned relay root, for host-root retirement.
+/// Returns the identity of a settled journal (confirmed, with any caller
+/// acknowledgement persisted), `None` when no journal was ever written, and refuses
+/// an interrupted, unacknowledged or malformed one: that is evidence to keep. The
+/// caller holds the directory's `operation.lock`, so no writer is active.
+pub(crate) fn settled_journal(directory: &Path) -> Result<Option<(u64, u64)>, CandidateError> {
+    state::check_private_directory(directory).map_err(|_| refused())?;
+    let m = fs::symlink_metadata(directory).map_err(|_| refused())?;
+    match fs::symlink_metadata(directory.join("state.pending")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(refused()),
+    }
+    match read_journal(directory, (m.dev(), m.ino()))? {
+        None => Ok(None),
+        Some(s) if s.record.phase == Phase::Confirmed && !s.record.ack_required => {
+            Ok(Some(s.identity))
+        }
+        Some(_) => Err(refused()),
+    }
+}
+
 pub(super) struct Registration {
     _store: Store,
 }

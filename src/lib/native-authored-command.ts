@@ -33,6 +33,7 @@ import { NativeAuthoredProjectNotStartedError } from "../backends/native-authore
 import {
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
+  NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredStopUnavailableError,
 } from "../backends/native-authored-stop-errors.ts";
 import {
@@ -67,6 +68,7 @@ import { logger } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
 import { nativeDetachedUpReady } from "./native-detached-up.ts";
@@ -83,7 +85,12 @@ import {
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
 function unsupported(): never {
-  throw new HackCliError({
+  throw nativeAuthoredUnsupportedError();
+}
+
+/** The closed refusal for a command form authored projects do not support yet. */
+export function nativeAuthoredUnsupportedError(): HackCliError {
+  return new HackCliError({
     code: "E_NATIVE_PROJECT_UNSUPPORTED",
     message:
       "Native authored execution requires whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS. This request ran no input or runtime operation.",
@@ -500,6 +507,14 @@ async function showStatus(options: {
   }
 }
 
+/**
+ * The exit of a command its user interrupted: 143 for SIGTERM, 129 for a
+ * closed terminal (SIGHUP, as Compose `hack up`), otherwise 130.
+ */
+function interruptedExit(signal: AbortSignal): number {
+  return signal.reason === 143 || signal.reason === 129 ? signal.reason : 130;
+}
+
 function commandFailure(options: {
   readonly error: unknown;
   readonly mode: Mode;
@@ -517,7 +532,15 @@ function commandFailure(options: {
   }
   if (options.mode === "recovery" || options.mode === "stop") {
     if (options.signal.aborted) {
-      return options.signal.reason === 143 ? 143 : 130;
+      return interruptedExit(options.signal);
+    }
+    if (options.error instanceof NativeAuthoredStopOwnerStillStoppingError) {
+      // HACK-2775: the foreground `hack up` is gone and its owner is still
+      // running its own retaining stop. The same command works once it exits.
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message: `Native project stop is not finished: its foreground hack up was lost, and its graph owner is still stopping the project with data retained. Nothing was changed. Wait for that owner to exit, then run ${options.mode === "stop" ? "hack down" : "hack down --recover"} again.`,
+      });
     }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
@@ -540,10 +563,14 @@ function commandFailure(options: {
           : "Native project recovery is incomplete or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted.",
     });
   }
+  // A closed terminal (SIGHUP) asks for the same retaining stop as Ctrl-C and
+  // then exits 129, as Compose `hack up` does (HACK-2775).
+  const hangup = (code: number) =>
+    code === 130 && options.signal.reason === 129 ? 129 : code;
   if (options.mode === "restart") {
-    return restartFailure(options.error);
+    return hangup(restartFailure(options.error));
   }
-  return startupFailure(options.error);
+  return hangup(startupFailure(options.error));
 }
 
 function captureCommandOptions(
@@ -700,6 +727,10 @@ async function noteStartedPoolOnFailure<T>(
   }
 }
 
+/** Shown while a recovery waits for an owner stopping on its own (HACK-2775). */
+export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT =
+  "The foreground hack up of this project is gone; its graph owner is stopping the project with data retained. Waiting for it to exit.";
+
 async function runRecovery(
   input: LifecycleInput,
   checked?: PoolChecked
@@ -761,6 +792,8 @@ async function runRecovery(
       scope: input.scope,
       timeoutMs: input.startupTimeoutMs,
       signal: input.signal,
+      onOwnerStopping: () =>
+        logger.info({ message: NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT }),
     })
   );
   logger.info({
@@ -980,8 +1013,13 @@ async function runAuthoredLifecycle(
     (controller.signal.aborted ? forceController : controller).abort(code);
   const interrupt = () => cancel(130);
   const terminate = () => cancel(143);
+  // HACK-2775: a closed terminal sends SIGHUP to the foreground group. Without
+  // a handler it killed this frontend and left its graph owner running. Like
+  // Compose `hack up`, it now requests the same retaining stop as Ctrl-C.
+  const hangup = () => cancel(129);
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
+  process.on("SIGHUP", hangup);
   try {
     const root = await realpath(input.projectRoot);
     return await action({
@@ -1001,6 +1039,7 @@ async function runAuthoredLifecycle(
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
+    process.off("SIGHUP", hangup);
   }
 }
 
@@ -1205,7 +1244,6 @@ function assertCommandOptions(
   }
 }
 type CommandContract = {
-  readonly truncated: string;
   readonly unconfirmed: string;
   /** Closed refusals when no Ready generation is saved; nothing was sent. */
   readonly notStarted: string;
@@ -1213,7 +1251,6 @@ type CommandContract = {
 };
 const COMMAND_CONTRACTS: Readonly<Record<"exec" | "run", CommandContract>> = {
   exec: {
-    truncated: "Native exec output was truncated.\n",
     unconfirmed:
       "Native authored exec completion is unconfirmed; command effects may have occurred. Values omitted. No request was replayed.",
     notStarted:
@@ -1222,7 +1259,6 @@ const COMMAND_CONTRACTS: Readonly<Record<"exec" | "run", CommandContract>> = {
       "Native project startup is pending and has not reached Ready; nothing was executed. Check `hack ps` before retrying.",
   },
   run: {
-    truncated: "Native run output was truncated.\n",
     unconfirmed:
       "Native authored run completion is unconfirmed; command effects may have occurred and its one-off container may remain until down. Values omitted. No request was replayed.",
     notStarted:
@@ -1300,6 +1336,8 @@ type CommandCompletion = {
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly truncated: boolean;
+  /** Bytes of each stream past the 1 MiB cap; absent from an owner that predates them. */
+  readonly dropped?: { readonly stdout: number; readonly stderr: number };
 };
 /** One owner-mediated command whose validated completion is written in order; cancellation stops further writes. */
 async function runAuthoredCommand(input: {
@@ -1359,7 +1397,12 @@ async function runAuthoredCommand(input: {
       return 130;
     }
     if (result.truncated) {
-      process.stderr.write(COMMAND_CONTRACTS[input.operation].truncated);
+      process.stderr.write(
+        nativeCommandTruncatedMessage({
+          operation: input.operation,
+          dropped: result.dropped,
+        })
+      );
     }
     return controller.signal.aborted ? 130 : result.exitCode;
   } catch (error: unknown) {

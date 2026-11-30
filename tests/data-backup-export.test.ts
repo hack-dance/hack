@@ -200,6 +200,49 @@ describe("planDeclaredVolumes", () => {
     expect(manifest.skipped).toEqual([{ key: ".shared", reason: "external" }]);
   });
 
+  test("exports a dot-prefixed key and an underscore key with an explicit Docker name", async () => {
+    const fake = new FakeEngine();
+    fake.model = model({ ".cache": {}, _rows: { name: "custom-db" } });
+    fake.volume("shop_.cache", owned(".cache", "cached"));
+    fake.volume("custom-db", owned("_rows", "rows"));
+    const { manifest, backup } = await exportProjectData(input(fake));
+    expect(
+      manifest.volumes.map(({ file, nameSha256 }) => [file, nameSha256])
+    ).toEqual([
+      [".cache.tar", sha("shop_.cache")],
+      ["_rows.tar", sha("custom-db")],
+    ]);
+    expect((await readdir(backup)).sort()).toEqual([
+      ".cache.tar",
+      "_rows.tar",
+      "manifest.json",
+    ]);
+  });
+
+  test("a 251-byte key fits the archive filename with its .tar suffix", async () => {
+    const key = "v".repeat(251);
+    const fake = new FakeEngine();
+    fake.model = model({ [key]: { name: "short" } });
+    fake.volume("short", owned(key, "rows"));
+    const { backup } = await exportProjectData(input(fake));
+    expect(await readdir(backup)).toContain(`${key}.tar`);
+  });
+
+  test("oversized archive filenames refuse during planning before creating a partial backup", async () => {
+    for (const [key, name] of [
+      ["v".repeat(252), "short"],
+      ["v".repeat(253), undefined],
+    ] as const) {
+      const fake = new FakeEngine();
+      fake.model = { name: "p", volumes: { [key]: { name } } };
+      fake.volume(name ?? `p_${key}`, owned(key, "rows", "p"));
+      const error = await caught(exportProjectData(input(fake)));
+      expect(error.code).toBe("E_COMPOSE_OUTPUT_INVALID");
+      expect(fake.calls).toEqual([[...COMPOSE, "config", "--format", "json"]]);
+      expect(await readdir(root)).toEqual([]);
+    }
+  });
+
   test("a model without volumes declares none", () => {
     expect(
       planDeclaredVolumes({ name: PROJECT, services: {} }).declared
@@ -861,19 +904,55 @@ describe("deadlines and cleanup", () => {
     expect(await readdir(join(root, "home", "data-backups", PROJECT))).toEqual([
       "20261123T140501Z.partial",
     ]);
+  });
 
-    // On a failure path the refusal keeps its code and gains the cleanup note.
-    const failing = engine({ only: "db" });
-    failing.tarExit.shop_db = FAKE_TIMEOUT_EXIT;
-    failing.onExec = (name) => failing.rmFails.add(name);
-    const timeout = await caught(
-      exportProjectData(input(failing, { outDir: join(root, "t") }))
-    );
-    expect(timeout.code).toBe("E_DOCKER_UNAVAILABLE");
-    expect(timeout.detail).toMatchObject({
-      reason: "step_timeout",
-      cleanup: { removed: false },
+  test("a timed-out export prints the managed host's cleanup command and its record removes the retained helper", async () => {
+    const fake = engine({ only: "db" });
+    fake.tarExit.shop_db = FAKE_TIMEOUT_EXIT;
+    fake.onExec = (container) => fake.rmFails.add(container);
+    const host = "unix:///managed-engine.sock";
+    const docker: DataBackupDocker = {
+      ...fake.docker(),
+      engine: { host, context: null },
+      hackCleanupCommand: (nonce) =>
+        `hack data cleanup --nonce=${nonce} --branch=feature`,
+    };
+    const run = input(fake, { docker, branch: "feature" });
+    const timeout = await caught(exportProjectData(run));
+    const retained = fake.leftovers();
+    expect(retained).toHaveLength(1);
+    const [container] = retained;
+    expect(container).toMatch(/^[a-f0-9]{64}$/);
+    const recordsDir = join(run.hackHome, "data-cleanup");
+    const files = await readdir(recordsDir);
+    expect(files).toHaveLength(1);
+    const nonce = files[0]?.split(".")[0] ?? "";
+    const record = await readDataCleanupRecord({
+      hackHome: run.hackHome,
+      nonce,
     });
+    expect(record.engine.kind).toBe("managed-host");
+    expect(record.endpointSha256).toBe(sha(`host\n${host}`));
+    const hackCommand = `hack data cleanup --nonce=${record.nonce} --branch=feature`;
+    expect(timeout.code).toBe("E_DOCKER_UNAVAILABLE");
+    expect(timeout.message).toContain(hackCommand);
+    expect(timeout.message).not.toContain(host);
+    expect(timeout.detail).toEqual({
+      reason: "step_timeout",
+      timeoutMs: DEADLINES.stepMs,
+      cleanup: { container, removed: false, hackCommand },
+    });
+
+    fake.rmFails.clear();
+    const result = await cleanupRecordedRun({
+      docker,
+      hackHome: run.hackHome,
+      record,
+      deadlines: DEADLINES,
+    });
+    expect(result.removed).toEqual(retained);
+    expect(fake.leftovers()).toEqual([]);
+    expect(await readdir(recordsDir)).toEqual([]);
   });
 });
 

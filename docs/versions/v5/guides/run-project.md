@@ -55,6 +55,7 @@ registry and container cleanup to one project family.
 
 After `hack down`, `hack data export` copies the project's own Compose named
 volumes into verified tar files under `~/.hack/data-backups/` (or `--out <dir>`).
+Volume keys must fit the 251-byte limit for `<key>.tar`.
 It refuses while the project runs and skips external and foreign volumes.
 `hack data import <backup>` restores one into the project's volumes after
 checking every tar’s bytes and tree digest against the manifest. It also verifies

@@ -105,10 +105,10 @@ const optNonce = defineOption({
 
 const cleanupSpec = defineCommand({
   name: "cleanup",
-  summary: "Remove a helper container a data command could not track",
+  summary: "Remove leftover helper containers from a data command",
   group: "Project",
   description:
-    "Removes the containers labeled io.hack.data-backup.nonce=<nonce>, which a data command's refusal names when a helper create's outcome could not be reconciled. Reads the run's cleanup record under $HACK_HOME/data-cleanup/ for its env selection and engine, and refuses (E_DATA_CLEANUP_RECORD, no engine call) unless the project's managed env still resolves to the same engine. Removes by ID with removal confirmed; never removes a volume.",
+    "Removes containers labeled io.hack.data-backup.nonce=<nonce>. A data command prints this command when Docker could not confirm a helper's creation or removal. Reads the run's cleanup record under $HACK_HOME/data-cleanup/ for its env selection and engine, and refuses (E_DATA_CLEANUP_RECORD, no engine call) unless the project's managed env still resolves to the same engine. Removes by ID with removal confirmed; never removes a volume.",
   options: [optPath, optProject, optBranch, optNonce, optJson],
   positionals: [],
   subcommands: [],

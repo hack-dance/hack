@@ -358,14 +358,18 @@ test.each([
       expect.stringMatching(/^failed-start-[a-f0-9-]{36}$/),
     ]);
     expect(await Bun.file(join(store, ".gitignore")).text()).toBe("*\n");
-    const failedRun = join(store, entries[1]);
+    const name = entries[1];
+    if (!name) {
+      throw new Error("Missing failed-start directory");
+    }
+    const failedRun = join(store, name);
     expect(await readdir(failedRun)).toEqual(["owner.stderr"]);
     const diagnostic = join(failedRun, "owner.stderr");
     const info = await lstat(diagnostic);
     expect(info.isFile()).toBe(true);
     expect(info.mode & 0o777).toBe(0o600);
     expect(info.size).toBeLessThanOrEqual(64 * 1024);
-    const message = flags.includes("--json")
+    const message = flags.some((flag) => flag === "--json")
       ? JSON.parse(value.stdout).error.message
       : value.stdout + value.stderr;
     expect(message).toContain(`Owner stderr: ${diagnostic}`);

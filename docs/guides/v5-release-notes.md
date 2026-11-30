@@ -132,6 +132,12 @@ sockets. Some interrupted stops still require investigation. See the
 
 ## Upgrade
 
+### New projects default to `.hack.local`
+
+Existing v4 projects keep their configured `dev_host`, usually a `.hack` name.
+To move one to `.hack.local`, run `hack doctor --domain-migration preview`,
+review the changes, then run `hack doctor --domain-migration apply`.
+
 ### Check a v4 installation before changing files
 
 Run the **v5 CLI's** `hack upgrade check` for machine and checkout findings.

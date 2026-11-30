@@ -3268,7 +3268,9 @@ dependencies = [
 name = "hack-desktop-core"
 version = "0.0.0"
 dependencies = [
+ "enum-iterator",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

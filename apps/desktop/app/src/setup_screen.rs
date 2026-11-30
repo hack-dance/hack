@@ -779,6 +779,34 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
                             .child(card.detail.clone()),
                     ),
             );
+            for check in &card.checks {
+                let state = match check.status {
+                    Status::Passed => "Passed",
+                    Status::NeedsAttention => "Needs attention",
+                    Status::Unknown => "Couldn't check",
+                    Status::Blocked => "Blocked",
+                    Status::VersionMismatch => "Version mismatch",
+                };
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(space::S2)
+                        .child(
+                            div()
+                                .type_step(text::BODY_STRONG)
+                                .child(format!("{} · {state}", dns_piece_name(&check.id))),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui.mono.clone())
+                                .type_step(text::MONO)
+                                .text_color(p.text_muted)
+                                .child(check.id.clone()),
+                        )
+                        .child(div().type_step(text::SMALL).child(check.detail.clone())),
+                );
+            }
             if native
                 && card.status != Status::Passed
                 && let Remedy::Doc(url) = &card.remedy
@@ -810,6 +838,23 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
         container = container.child(rows);
     }
     container
+}
+
+fn dns_piece_name(id: &str) -> String {
+    match id {
+        "dnsmasq:53" => "Local DNS server answers".into(),
+        "coredns forwarding" => "Containers can resolve project names".into(),
+        "linux dns route" => "Linux sends project domains to Hack".into(),
+        _ => {
+            if let Some(domain) = id.strip_prefix("resolver:") {
+                format!("Mac sends *.{domain} to Hack")
+            } else if let Some(domain) = id.strip_prefix("dnsmasq.conf:") {
+                format!("Hack answers for *.{domain}")
+            } else {
+                id.into()
+            }
+        }
+    }
 }
 
 #[cfg(feature = "screenshots")]

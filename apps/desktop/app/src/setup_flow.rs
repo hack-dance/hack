@@ -124,6 +124,9 @@ impl Step {
             match card.status {
                 Status::Blocked => return StepState::Blocked,
                 Status::VersionMismatch => return StepState::VersionMismatch,
+                Status::NeedsAttention if self == Self::Cli && report.force_cli_gate => {
+                    return StepState::VersionMismatch;
+                }
                 Status::Unknown => state = StepState::Unchecked,
                 Status::NeedsAttention if state != StepState::Unchecked => {
                     state = StepState::NeedsAction
@@ -380,6 +383,24 @@ mod tests {
             Screen::Step(Step::Docker)
         );
         assert_eq!(flow.state(Step::Docker, &pane), StepState::Todo);
+    }
+
+    #[test]
+    fn an_incompatible_cli_report_blocks_the_wizard_at_the_cli_step() {
+        let mut flow = Flow::default();
+        let mut pane = ready();
+        pane.report = hack_desktop_core::setup::derive(
+            Ok("4.9.0"),
+            None,
+            None,
+            None,
+            &[],
+            hack_desktop_core::setup::Platform::Linux,
+        );
+        flow.enter(Screen::Step(Step::Cli));
+        assert_eq!(flow.state(Step::Cli, &pane), StepState::VersionMismatch);
+        assert_eq!(flow.state(Step::Daemon, &pane), StepState::Blocked);
+        assert!(!flow.can_advance(&pane));
     }
 
     #[test]

@@ -11,6 +11,15 @@ the pool (one line says so). When another project is running there, or
 the pool is starting or stopping, `hack up` refuses the start and names up to three
 of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
 
+Each route and published port uses one application bridge socket. A new
+development project pool normally has 16 application sockets and eight host
+dependency sockets. The two kinds share a 32-socket limit. If spare sockets
+would exceed the provider's boot command-line budget, the pool starts with the
+requested counts. A running pool keeps its size. A request above its application
+capacity gets `bridge_conflict`. If other runs hold too many slots, startup
+returns `bridge_capacity_exhausted` before startup hooks or image acquisition.
+The other projects keep running. Stop one to free slots and retry.
+
 The desktop preview's **Doctor** view shows the selected native pool's state and
 any memory or graph counts reported by Hack. A failed observation shows the pool
 state as unknown.

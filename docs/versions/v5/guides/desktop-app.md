@@ -35,7 +35,7 @@ in the Stats charts while the app is open.
 | Where | What you see | CLI behind it |
 | --- | --- | --- |
 | Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
-| Project header | Start, Stop, Restart and Open, with progress and errors. | `hack up`, `down`, `restart`, `open` |
+| Project header | Start, Stop, Restart and Open, with errors and live phases for local Compose lifecycle actions. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
 | Services tab | Each service, its state and its routes. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
 | Logs tab | Live logs with pause, search and a filter for one service. | `hack logs --json` |
@@ -63,10 +63,13 @@ The app looks for two installs:
 - stable `hack` on your `PATH`;
 - the prerelease `hack-next`, on your `PATH` or at `~/.hack-next/bin/hack-next`.
 
-It offers only an install that no other user on the machine can change. It uses
-the one you chose last time; otherwise stable; otherwise the prerelease. The
-status bar names the CLI in use, for example
-`hack-next 5.0.0-next.19 · prerelease`, and one click switches to the other.
+It offers only an install that no other user on the machine can change. Among
+compatible Hack 5 installs, it prefers the one you chose last time, then stable,
+then the prerelease. If the installed CLI is too old, Setup names its version
+and shows the later steps as blocked. The status bar names the CLI in use, for
+example `hack-next 5.0.0-next.19 · prerelease`. It offers a switch when another
+compatible install was confirmed. If no CLI was found, use **Set up Hack** in
+the main pane to check your install.
 
 The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
 and reads that one. This matters with a prerelease: `hack-next` keeps its own
@@ -78,6 +81,10 @@ Your choice is saved in the app's settings file
 `$XDG_CONFIG_HOME/hack-desktop/settings.json` elsewhere, by default under
 `~/.config`). No environment
 variable selects the CLI.
+
+When the app cannot check `hackd`, use **Check again** in Setup. The routing
+card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
+details** to see each check's result and diagnostic.
 
 ## The Files tab
 

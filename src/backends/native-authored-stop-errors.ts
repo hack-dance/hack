@@ -75,3 +75,33 @@ export class NativeAuthoredTakeoverRequiredError extends Error {
     this.name = "NativeAuthoredTakeoverRequiredError";
   }
 }
+
+/**
+ * The run's hook selection or authored identity changed since it started
+ * (HACK-2780): a takeover never runs the edited hooks in place of the ones the
+ * run started with. The phase is journaled as not run, so, as after a failed
+ * `down.before`, the next `hack down` stops without down hooks.
+ */
+export class NativeAuthoredHookChangedError extends Error {
+  constructor() {
+    super(
+      "Native hook selection changed since the run started; values omitted. No hook was run."
+    );
+    this.name = "NativeAuthoredHookChangedError";
+  }
+}
+
+/**
+ * A down hook of a lost frontend's stop has an intent and no known
+ * completion: an earlier `hack down` was interrupted while it ran (HACK-2780).
+ * No hook is replayed and no completion is inferred; the project keeps
+ * running and its evidence is retained.
+ */
+export class NativeAuthoredHookUnknownError extends Error {
+  constructor() {
+    super(
+      "Native down hook completion is unknown; nothing was replayed. Values omitted."
+    );
+    this.name = "NativeAuthoredHookUnknownError";
+  }
+}

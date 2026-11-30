@@ -37,6 +37,8 @@ import {
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
+  NativeAuthoredHookChangedError,
+  NativeAuthoredHookUnknownError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
   NativeAuthoredStopOwnerStillStoppingError,
@@ -574,6 +576,21 @@ function commandFailure(options: {
           "Native project recovery refused: its foreground hack up was lost and its graph owner still runs the project. Nothing was changed. Run hack down (without --recover): it runs the project's down hooks and stops it with data retained.",
       });
     }
+    if (options.error instanceof NativeAuthoredHookChangedError) {
+      // HACK-2780: the edited hooks never stand in for the run's own.
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message:
+          "Native project down.before was not run, so nothing was stopped: the project's hooks or project file changed since it started, and the project is still running. Its foreground hack up was lost earlier. Run hack down again to stop it without its down hooks.",
+      });
+    }
+    if (options.error instanceof NativeAuthoredHookUnknownError) {
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message:
+          "Native project stop is blocked: an earlier hack down was interrupted while a down hook of this project ran, so that hook's outcome is unknown. Nothing was replayed or changed, and its evidence is kept. Hack does not run a hook twice or guess its outcome; inspect what the hook does before you remove anything.",
+      });
+    }
     if (options.error instanceof NativeAuthoredDownBeforeFailedError) {
       // HACK-2780: as in the foreground's own stop, a failed `down.before`
       // vetoes the stop; the journaled phase never runs again.
@@ -911,6 +928,7 @@ async function runStop(input: LifecycleInput): Promise<number> {
         nativeAuthoredStopTakeover({
           scope: input.scope,
           httpsPort: nativeHttpsPort(input.env),
+          hookSignal: input.forceSignal,
           onTakeover: (kind) =>
             logger.info({ message: NATIVE_AUTHORED_TAKEOVER_NOTES[kind] }),
           onDownAfterFailed: () => {

@@ -42,15 +42,22 @@
 \*   DownCrash     the `hack down` dies between steps (not inside a hook)
 \*   Resume        selectFirstIntent: after a crash past Cleanup the run has
 \*                 no recovery selection; a removed run resumes the takeover
+\*   RecoverFlake  the dead-owner recovery refuses once though the publication
+\*                 is there; only a run carrying the takeover mark
+\*                 (store.takeoverMark, written before Cleanup, removed when
+\*                 the intent is committed) resumes (MarkGate = FALSE: any)
 \*   Rerun         the user follows a named refusal
 EXTENDS Naturals, TLC
 CONSTANTS Watch, Keep, Wait, AdmitRemoved, Hup, MaxPolls,
-          Hooks, Takeover, SelfStopHooks, Replay, HostsFirst, AfterGate
+          Hooks, Takeover, SelfStopHooks, Replay, HostsFirst, AfterGate,
+          MarkGate
 VARIABLES frontend, owner, graph, pub, records, pc, polls, why,
-          before, after, hosts, beforeRuns, stoppedBy, crashed
+          before, after, hosts, beforeRuns, stoppedBy, crashed, marked,
+          flaked
 vars == <<frontend, owner, graph, pub, records, pc, polls, why,
-          before, after, hosts, beforeRuns, stoppedBy, crashed>>
-downVars == <<pc, polls, why, crashed>>
+          before, after, hosts, beforeRuns, stoppedBy, crashed, marked,
+          flaked>>
+downVars == <<pc, polls, why, crashed, marked, flaked>>
 hookVars == <<before, after, hosts, beforeRuns>>
 
 Frontends == {"present", "stopping", "gone"}
@@ -66,6 +73,7 @@ TypeOK == /\ frontend \in Frontends /\ owner \in Owners /\ graph \in Graphs
           /\ before \in {"none", "ok", "failed"} /\ after \in {"none", "done"}
           /\ hosts \in {"running", "stopped"} /\ beforeRuns \in 0..2
           /\ stoppedBy \in Stoppers /\ crashed \in BOOLEAN
+          /\ marked \in BOOLEAN /\ flaked \in BOOLEAN
 
 Init == /\ frontend = "present" /\ owner = "running" /\ graph = "ready"
         /\ pub = TRUE /\ records = TRUE
@@ -73,6 +81,7 @@ Init == /\ frontend = "present" /\ owner = "running" /\ graph = "ready"
         /\ before = "none" /\ after = "none"
         /\ hosts = IF Hooks THEN "running" ELSE "stopped"
         /\ beforeRuns = 0 /\ stoppedBy = "none" /\ crashed = FALSE
+        /\ marked = FALSE /\ flaked = FALSE
 
 \* ---- the frontend and the owner -------------------------------------------
 Kill == /\ frontend = "present" /\ frontend' = "gone"
@@ -114,25 +123,25 @@ Retire == /\ frontend = "stopping" /\ owner = "exited" /\ ~pub
           /\ UNCHANGED downVars
 
 \* ---- `hack down` -----------------------------------------------------------
-Refuse(w) == pc' = "refused" /\ why' = w /\ UNCHANGED crashed
+Refuse(w) == pc' = "refused" /\ why' = w /\ UNCHANGED <<crashed, marked, flaked>>
 
 Down == /\ pc = "idle" /\ frontend = "gone" /\ records
-        /\ pc' = "wait" /\ polls' = 0 /\ why' = "none" /\ UNCHANGED crashed
+        /\ pc' = "wait" /\ polls' = 0 /\ why' = "none" /\ UNCHANGED <<crashed, marked, flaked>>
         /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
         /\ UNCHANGED hookVars
 \* No-hook owners are waited for; a hook project's owner is taken over at once.
 WaitOwner ==
     /\ pc = "wait"
     /\ IF owner = "exited"
-       THEN pc' = "recover" /\ UNCHANGED <<polls, why, crashed>>
+       THEN pc' = "recover" /\ UNCHANGED <<polls, why, crashed, marked, flaked>>
        ELSE IF Hooks
             THEN IF Takeover
-                 THEN pc' = "takeover" /\ UNCHANGED <<polls, why, crashed>>
+                 THEN pc' = "takeover" /\ UNCHANGED <<polls, why, crashed, marked, flaked>>
                  ELSE Refuse("unnamed") /\ UNCHANGED polls
             ELSE IF Wait /\ polls < MaxPolls
-                 THEN polls' = polls + 1 /\ UNCHANGED <<pc, why, crashed>>
+                 THEN polls' = polls + 1 /\ UNCHANGED <<pc, why, crashed, marked, flaked>>
                  ELSE IF Takeover /\ owner = "running"
-                      THEN pc' = "takeover" /\ UNCHANGED <<polls, why, crashed>>
+                      THEN pc' = "takeover" /\ UNCHANGED <<polls, why, crashed, marked, flaked>>
                       ELSE Refuse(IF Wait THEN "stopping" ELSE "unnamed")
                            /\ UNCHANGED polls
     /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
@@ -143,15 +152,27 @@ Recover ==
     /\ pc = "recover"
     /\ IF pub /\ (graph = "ready" \/ (graph = "removed" /\ AdmitRemoved))
        THEN /\ graph' = "removed" /\ pub' = FALSE /\ records' = FALSE
-            /\ hosts' = "stopped" /\ pc' = "done" /\ UNCHANGED <<why, crashed>>
+            /\ hosts' = "stopped" /\ pc' = "done" /\ marked' = FALSE
+            /\ UNCHANGED <<why, crashed, flaked>>
             /\ stoppedBy' = IF graph = "ready" THEN "recovery" ELSE stoppedBy
-       ELSE IF Takeover /\ ~pub /\ graph = "removed"
+       ELSE IF Takeover /\ ~pub /\ graph = "removed" /\ (marked \/ ~MarkGate)
             THEN /\ pc' = "takeover"
-                 /\ UNCHANGED <<graph, pub, records, hosts, why, stoppedBy, crashed>>
+                 /\ UNCHANGED <<graph, pub, records, hosts, why, stoppedBy, crashed, marked, flaked>>
             ELSE /\ Refuse("unnamed")
                  /\ UNCHANGED <<graph, pub, records, hosts, stoppedBy>>
     /\ UNCHANGED <<frontend, owner, polls, before, after, beforeRuns>>
 
+\* The dead-owner recovery refuses once though the owner's publication is
+\* there (a census, binary or selection read that does not settle). Only a
+\* takeover this command marked may resume from the removed receipt; any
+\* other run keeps that refusal and the rerun recovers it (MarkGate = FALSE
+\* is the resume that ignored the mark).
+RecoverFlake == /\ pc = "recover" /\ pub /\ ~flaked
+                /\ flaked' = TRUE
+                /\ IF Takeover /\ graph = "removed" /\ (marked \/ ~MarkGate)
+                   THEN pc' = "takeover" /\ UNCHANGED why
+                   ELSE pc' = "refused" /\ why' = "stopping"
+                /\ UNCHANGED <<frontend, owner, graph, pub, records, polls, before, after, hosts, beforeRuns, stoppedBy, crashed, marked>>
 \* down.before: ok or failed (a veto: nothing stops, the project runs on).
 BeforeOk == /\ pc = "takeover" /\ Hooks /\ graph = "ready"
             /\ (before = "none" \/ (Replay /\ before = "failed"))
@@ -170,8 +191,8 @@ Cleanup == /\ pc = "takeover" /\ owner = "running" /\ graph = "ready"
            /\ (~Hooks \/ before \in {"ok", "failed"})
            /\ ~(Replay /\ before = "failed")
            /\ owner' = "exited" /\ graph' = "removed" /\ pub' = FALSE
-           /\ stoppedBy' = "takeover"
-           /\ UNCHANGED <<frontend, records>> /\ UNCHANGED downVars
+           /\ stoppedBy' = "takeover" /\ marked' = TRUE
+           /\ UNCHANGED <<frontend, records, pc, polls, why, crashed, flaked>>
            /\ UNCHANGED hookVars
 \* The owner died before it answered: the cleanup request fails and the
 \* refusal says to rerun, which finds a dead owner for the recovery.
@@ -194,14 +215,15 @@ RetireRecords ==
     /\ pc = "takeover" /\ graph = "removed" /\ owner = "exited"
     /\ (~Hooks \/ hosts = "stopped" \/ ~HostsFirst)
     /\ (~Hooks \/ before # "ok" \/ after = "done")
-    /\ records' = FALSE /\ pc' = "done"
-    /\ UNCHANGED <<frontend, owner, graph, pub, polls, why, before, after, hosts, beforeRuns, stoppedBy, crashed>>
+    /\ records' = FALSE /\ pc' = "done" /\ marked' = FALSE
+    /\ UNCHANGED <<frontend, owner, graph, pub, polls, why, before, after, hosts, beforeRuns, stoppedBy, crashed, flaked>>
 DownCrash == /\ pc = "takeover" /\ ~crashed
-             /\ pc' = "idle" /\ crashed' = TRUE /\ UNCHANGED <<polls, why>>
+             /\ pc' = "idle" /\ crashed' = TRUE
+             /\ UNCHANGED <<polls, why, marked, flaked>>
              /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
              /\ UNCHANGED hookVars
 Rerun == /\ pc = "refused" /\ why \in {"stopping", "vetoed"}
-         /\ pc' = "wait" /\ polls' = 0 /\ why' = "none" /\ UNCHANGED crashed
+         /\ pc' = "wait" /\ polls' = 0 /\ why' = "none" /\ UNCHANGED <<crashed, marked, flaked>>
          /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
          /\ UNCHANGED hookVars
 
@@ -209,7 +231,7 @@ OwnerNext == Kill \/ Hangup \/ BeginStop \/ FinishStop \/ Exit \/ Die \/ Retire
 TakeoverNext == BeforeOk \/ BeforeFail \/ Cleanup \/ CleanupUnanswered
                 \/ StopHosts \/ After
                 \/ RetireRecords \/ DownCrash
-DownNext == Down \/ WaitOwner \/ Recover \/ TakeoverNext \/ Rerun
+DownNext == Down \/ WaitOwner \/ Recover \/ RecoverFlake \/ TakeoverNext \/ Rerun
 Next == OwnerNext \/ DownNext
 Spec == Init /\ [][Next]_vars
 \* The owner finishes a stop it can take, the frontend its own retirement,

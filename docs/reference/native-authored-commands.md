@@ -770,8 +770,12 @@ frontend's interrupted admission lock and the owner's authenticated status for
 this run and native home. It holds the recovery and mutation locks, reacquires
 the run's inputs with the same hook selection and semantic identity, and runs
 `down.before` through the same journal records (intent, child groups, known
-completion). A failed phase vetoes the stop and never runs again; the next
-`down` then stops without down hooks. The owner's own authenticated cleanup,
+completion), under the command's second interrupt as in the frontend. A failed
+phase, or one not run because the hook selection or authored identity changed,
+vetoes the stop and never runs again; the next `down` then stops without down
+hooks. Unknown completion still blocks, as for the frontend. A takeover writes a
+private mark before the owner's cleanup; only a marked run resumes from the
+removed receipt after an interruption. The owner's own authenticated cleanup,
 the token-bound host-process stop and `down.after` follow, and the recovery
 retires the frontend's records from the owner's removed reply. `down
 --recover` performs no hooks and refuses a live owner, naming plain `down`.

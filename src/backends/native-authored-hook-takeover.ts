@@ -12,12 +12,7 @@ import {
 import { hookSelection } from "./native-authored-hook-lifecycle.ts";
 import type { NativeAuthoredStopTakeover } from "./native-authored-project-recovery.ts";
 import type { NativeAuthoredProjectRunScope } from "./native-authored-project-run.ts";
-
-function changed(): never {
-  throw new Error(
-    "Native hook selection changed since the run started; values omitted. No hook was run."
-  );
-}
+import { NativeAuthoredHookChangedError } from "./native-authored-stop-errors.ts";
 
 /**
  * The part of a lost frontend's stop that only a CLI can do (HACK-2780):
@@ -29,6 +24,11 @@ function changed(): never {
 export function nativeAuthoredStopTakeover(opts: {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly httpsPort: number | null;
+  /**
+   * The command's second interrupt, as for the frontend's own down hooks: a
+   * first Ctrl-C ends the command after the running hook, never the hook.
+   */
+  readonly hookSignal: AbortSignal;
   readonly onTakeover?: NativeAuthoredStopTakeover["onTakeover"];
   readonly onDownAfterFailed?: () => void;
 }): NativeAuthoredStopTakeover {
@@ -36,7 +36,7 @@ export function nativeAuthoredStopTakeover(opts: {
     onTakeover: opts.onTakeover,
     onDownAfterFailed: opts.onDownAfterFailed,
     async prepareHook(input) {
-      const signal = input.signal ?? new AbortController().signal;
+      const signal = opts.hookSignal;
       const inputs = await acquireNativeExecutionInputs({
         projectRoot: opts.scope.projectRoot,
         profiles: input.profiles,
@@ -55,7 +55,7 @@ export function nativeAuthoredStopTakeover(opts: {
           input.selection ||
         inputs.result.semantic_hash !== input.semanticHash
       ) {
-        return changed();
+        throw new NativeAuthoredHookChangedError();
       }
       const plan = inputs.result.plan;
       const lifecycle = selectNativeHostLifecycle(plan);

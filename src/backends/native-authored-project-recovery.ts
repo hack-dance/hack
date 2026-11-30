@@ -51,11 +51,14 @@ import {
 } from "./native-authored-recovery-protocol.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
+  NativeAuthoredHookChangedError,
+  NativeAuthoredHookUnknownError,
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
 import {
   invokeNativeRuntime,
+  NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 
@@ -1024,6 +1027,7 @@ async function selectTakeoverIntent(opts: {
     await opts.lease.assertHeld();
     await opts.mutationLease.assertHeld();
   };
+  let changed = false;
   const runHook = async (phase: "down.before" | "down.after") => {
     if (!(hooks && owner.journal)) {
       return refused();
@@ -1032,38 +1036,67 @@ async function selectTakeoverIntent(opts: {
     return await hooks.phase({
       phase,
       assertFresh: check,
-      prepare: (child) =>
-        takeover.prepareHook({
-          phase,
-          run,
-          selection: owner.journal?.owner.selection ?? refused(),
-          semanticHash:
-            ready.record.receipt.review.provenance.input.semantic_hash,
-          profiles: selection.profiles,
-          overlay: selection.overlay,
-          child,
-          assertFresh: check,
-          signal,
-        }),
+      prepare: async (child) => {
+        try {
+          return await takeover.prepareHook({
+            phase,
+            run,
+            selection: owner.journal?.owner.selection ?? refused(),
+            semanticHash:
+              ready.record.receipt.review.provenance.input.semantic_hash,
+            profiles: selection.profiles,
+            overlay: selection.overlay,
+            child,
+            assertFresh: check,
+            signal,
+          });
+        } catch (error) {
+          if (!(error instanceof NativeAuthoredHookChangedError)) {
+            throw error;
+          }
+          // Journaled as not run (canceled before any spawn): the edited
+          // hooks never stand in for the ones the run started with, and the
+          // stop can still go on without them.
+          changed = true;
+          return () =>
+            Promise.resolve({
+              outcome: "complete" as const,
+              exitCode: 0,
+              timedOut: false,
+              canceled: true,
+            });
+        }
+      },
     });
   };
-  let receipt: NativeAuthoredReceipt;
-  if (opts.resume) {
-    receipt = await inspectRemoved(opts, ready.record.receipt, run, store);
-  } else {
+  /** An earlier interrupted hook's outcome is never inferred. */
+  const requireKnown = () => {
     const phases = hooks?.state().phases;
     if (
       phases &&
       (phases["down.before"] === "unknown" ||
         phases["down.after"] === "unknown")
     ) {
+      throw new NativeAuthoredHookUnknownError();
+    }
+  };
+  let receipt: NativeAuthoredReceipt;
+  if (opts.resume) {
+    receipt = await inspectRemoved(opts, ready.record.receipt, run, store);
+  } else {
+    requireKnown();
+    const phases = hooks?.state().phases;
+    if (phases && phases["up.after"] !== "ok") {
       return refused();
     }
-    if (phases?.["down.before"] === "none" && phases["up.after"] === "ok") {
+    if (phases?.["down.before"] === "none") {
       takeover.onTakeover?.("hooks");
       // Hooks have no duration ceiling; the recovery's budget starts after.
       const before = await runHook("down.before");
       opts.restartBudget();
+      if (changed) {
+        throw new NativeAuthoredHookChangedError();
+      }
       if (!hookSucceeded(before)) {
         throw new NativeAuthoredDownBeforeFailedError();
       }
@@ -1072,6 +1105,8 @@ async function selectTakeoverIntent(opts: {
         phases?.["down.before"] === "failed" ? "forced" : "stop"
       );
     }
+    // The mark comes first: a run without it never resumes a takeover.
+    await store.takeoverMark.write(run);
     try {
       receipt = parseNativeAuthoredControl(
         await opts.request({
@@ -1094,11 +1129,20 @@ async function selectTakeoverIntent(opts: {
         ready.record.receipt,
         "cleanup"
       ).receipt;
-    } catch {
+    } catch (error) {
       if (signal?.aborted) {
         return refused();
       }
-      // An owner still running its own stop does not answer; rerun after it.
+      // An owner that answered with a refusal still runs: the stop is
+      // unconfirmed and the same command asks it again. One still stopping
+      // or gone: the rerun waits for it or recovers it as a dead owner.
+      if (
+        owner.original &&
+        (await nativeAuthoredOwnerFrontendState(owner.original)) === "lost" &&
+        error instanceof NativeRuntimeRequestError
+      ) {
+        throw error;
+      }
       throw new NativeAuthoredStopOwnerStillStoppingError();
     }
     if (!(await waitForOwnerGone(owner))) {
@@ -1106,13 +1150,14 @@ async function selectTakeoverIntent(opts: {
     }
   }
   if (hooks) {
+    requireKnown();
     await store.retireHostProcesses(run);
     await hooks.graphRemoved();
     const phases = hooks.state().phases;
     if (phases["down.before"] === "ok" && phases["down.after"] === "none") {
       const after = await runHook("down.after");
       opts.restartBudget();
-      if (!hookSucceeded(after)) {
+      if (changed || !hookSucceeded(after)) {
         takeover.onDownAfterFailed?.();
       }
     }
@@ -1260,10 +1305,23 @@ async function selectFirstIntent(opts: {
   try {
     return await selectInitialIntent(opts);
   } catch (error) {
-    if (owner?.state !== "exited" || !opts.takeover || opts.signal?.aborted) {
+    // Only a run this command's takeover marked before it sent the cleanup
+    // resumes from its removed receipt; an owner that kept its publication
+    // (its own stop after a lost frontend) is never retired this way. A
+    // resume that does not apply keeps the original refusal.
+    if (
+      owner?.state !== "exited" ||
+      !opts.takeover ||
+      opts.signal?.aborted ||
+      !(await opts.store.takeoverMark.present(owner.run).catch(() => false))
+    ) {
       throw error;
     }
-    return await selectTakeoverIntent({ ...opts, owner, resume: true });
+    try {
+      return await selectTakeoverIntent({ ...opts, owner, resume: true });
+    } catch {
+      throw error;
+    }
   }
 }
 async function selectInitialIntent(opts: {
@@ -1582,6 +1640,9 @@ async function recoverUsing(
             if (!saved) {
               return refused();
             }
+            // A committed intent carries any resume from here on, including
+            // a dead-owner recovery after a takeover whose cleanup failed.
+            await store.takeoverMark.remove(saved.record.native.run);
             await both();
             await bindings(store, saved.record, remaining, held);
             await both();

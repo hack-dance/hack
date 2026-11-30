@@ -2075,8 +2075,8 @@ died first), `StopHosts`, `After` and `RetireRecords`. `DownCrash` stops that
 publication left. `Rerun` follows a named refusal; after a veto it is the forced
 stop without hooks.
 
-The three positive configurations explore 88 (`positive`, hooks), 91
-(`positive-no-hooks`) and 49 (`old-owner`) states and check `TypeOK`,
+The three positive configurations explore 112 (`positive`, hooks), 115
+(`positive-no-hooks`) and 61 (`old-owner`) states and check `TypeOK`,
 `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery`, `BeforeGatesStop`,
 `HooksAtMostOnce`, `AfterOnlyAfterRemoved`, `HostsBeforeRetire` and `Recovers`
 (`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
@@ -2086,8 +2086,11 @@ controls: `negative` (the code before #1298), `finished-publication`, `no-wait`
 and `ready-only` (its rejected variants) and `no-takeover` (the hook path before
 HACK-2780) violate `NoDeadEnd` with an unnamed refusal; `self-stop-hooks`
 violates `BeforeGatesStop`, `replay-before` `HooksAtMostOnce`,
-`retire-before-hosts` `HostsBeforeRetire` and `after-without-before`
-`AfterOnlyAfterRemoved`. A crash inside a hook (its completion unknown), an owner
+`retire-before-hosts` `HostsBeforeRetire`, `after-without-before`
+`AfterOnlyAfterRemoved` and `unmarked-resume` (a resume that ignores the
+takeover mark, `MarkGate = FALSE`) `DoneIsStopped`: `RecoverFlake` refuses the
+dead-owner recovery once though the publication is there, and only a run that
+carries the mark written before `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
 killed during its own stop, the runtime's proofs and the real VM are outside the
 model.
 

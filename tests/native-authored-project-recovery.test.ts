@@ -1580,3 +1580,229 @@ originalCase(
     }
   }
 );
+
+/**
+ * HACK-2780: a ready hook project whose frontend is killed. The frontend ran
+ * up.before and up.after through its hook journal, recorded its graph owner's
+ * exact incarnation (version 2 graph child) and published Ready, then exits
+ * without stopping the owner, which keeps serving.
+ */
+async function hookFixture() {
+  const root = await realpath(
+    await mkdtemp(join(tmpdir(), "native-hook-takeover-"))
+  );
+  await chmod(root, 0o700);
+  const scope = {
+    projectRoot: root,
+    projectDir: join(root, ".hack"),
+    nativeHome: join(root, "candidate"),
+    branch: "qa",
+  };
+  await mkdir(scope.projectDir, { mode: 0o700 });
+  await mkdir(scope.nativeHome, { mode: 0o700 });
+  const ok =
+    "async()=>async()=>({outcome:'complete',exitCode:0,timedOut:false,canceled:false})";
+  const program = [
+    `import { withNativeAuthoredProjectAdmission } from ${JSON.stringify(join(import.meta.dir, "../src/backends/native-authored-project-run.ts"))};`,
+    `const {captureNativeAuthoredProcessIncarnation}=await import(${JSON.stringify(join(import.meta.dir, "../src/backends/native-authored-process-incarnation.ts"))});`,
+    `const {installFixtureProcessCensus}=await import(${JSON.stringify(join(import.meta.dir, "helpers/fixture-process-census.ts"))});`,
+    `const scope = ${JSON.stringify(scope)}; const receipt = ${JSON.stringify(receipt())};`,
+    "let native;",
+    "await withNativeAuthoredProjectAdmission(scope, async admission => {",
+    "const owner=await admission.createHooks({run:receipt.review.provenance.run,selectionHash:'b'.repeat(64)});",
+    `await owner.phase({phase:'up.before',assertFresh:admission.assertHeld,beforeSpawn:()=>undefined,prepare:${ok}});`,
+    "await owner.graphEntered();",
+    "native=Bun.spawn(['/bin/sleep','120'],{detached:true,stdin:'ignore',stdout:'ignore',stderr:'ignore'});",
+    "installFixtureProcessCensus(()=>[process.pid,native.pid]);",
+    "await Bun.write(scope.projectRoot+'/native-pid',String(native.pid));",
+    "const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep'});",
+    "await owner.graphChild(native.pid, original);",
+    `await owner.phase({phase:'up.after',assertFresh:admission.assertHeld,beforeSpawn:()=>undefined,prepare:${ok}});`,
+    "const source=await admission.prepareSource({run:receipt.review.provenance.run,metadata:{metadata_version:1,overlay:null,overlay_exists:true,workloads:{web:{TOKEN:{scope:'global',secret:true}}},inactive_scopes:[]}});",
+    "const start = await admission.reserve({review:receipt.review});",
+    "await admission.publish({expectedStart:start,record:{version:2,kind:'native-authored-project-run',receipt}});",
+    "await owner.publishStop({port:9,token:'c'.repeat(64)});",
+    "await Bun.write(scope.projectRoot+'/witness','ready');",
+    "while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);",
+    "process.exit(77);",
+    "});",
+  ].join("\n");
+  const child = Bun.spawn([process.execPath, "--eval", program], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "inherit",
+    env: privateCliEnv({ root }),
+  });
+  fixtures.push({ root, child });
+  const deadline = performance.now() + 15_000;
+  while (!(await Bun.file(join(root, "witness")).exists())) {
+    if (child.exitCode !== null || performance.now() >= deadline) {
+      throw new Error("Owned hook frontend did not publish Ready.");
+    }
+    await Bun.sleep(10);
+  }
+  const native = Number(await Bun.file(join(root, "native-pid")).text());
+  censusPids.add(native);
+  censusPids.add(child.pid);
+  await Bun.write(join(root, "stop-original"), "yes");
+  expect(await child.exited).toBe(77);
+  const dir = join(scope.projectDir, ".internal", "native-authored-runs");
+  return { root, scope, native, dir };
+}
+
+originalCase(
+  "HACK-2780: plain down takes over a lost hook project's stop in the frontend's order; down --recover refuses with the command that does",
+  async () => {
+    const current = await hookFixture();
+    const {
+      NativeAuthoredTakeoverRequiredError,
+      NativeAuthoredDownBeforeFailedError,
+    } = await import("../src/backends/native-authored-stop-errors.ts");
+    const order: string[] = [];
+    const calls: string[][] = [];
+    const options = {
+      scope: current.scope,
+      runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+      timeoutMs: 30_000,
+    };
+    const request: typeof invokeNativeRuntime = async (opts) => {
+      calls.push([...opts.args]);
+      if (opts.args[2] === "control" && opts.args[6] === "cleanup") {
+        order.push("cleanup");
+        process.kill(current.native, "SIGKILL");
+        return {
+          version: 2,
+          kind: "native-graph-control-reply",
+          run: "a".repeat(32),
+          review: receipt().review.review_id,
+          result: { outcome: "cleaned", receipt: removed() },
+        };
+      }
+      if (opts.args[2] === "inspect") {
+        return { receipt: removed(), observations: { web: null } };
+      }
+      throw new Error(`unexpected native request ${opts.args.join(" ")}`);
+    };
+    const takeover = (before: number) => ({
+      prepareHook: async (input: { readonly phase: string }) => {
+        order.push(`prepare ${input.phase}`);
+        return () => {
+          order.push(input.phase);
+          return Promise.resolve({
+            outcome: "complete" as const,
+            exitCode: input.phase === "down.before" ? before : 0,
+            timedOut: false,
+            canceled: false,
+          });
+        };
+      },
+      onTakeover: (kind: string) => order.push(`takeover ${kind}`),
+    });
+    try {
+      // `down --recover` never takes over a live owner; nothing is asked.
+      await expect(
+        recoverNativeAuthoredProject({ ...options, request })
+      ).rejects.toBeInstanceOf(NativeAuthoredTakeoverRequiredError);
+      expect(calls).toEqual([]);
+      // A failing down.before vetoes the stop: the owner was never asked.
+      await expect(
+        recoverNativeAuthoredProject({
+          ...options,
+          request,
+          takeover: takeover(3),
+        })
+      ).rejects.toBeInstanceOf(NativeAuthoredDownBeforeFailedError);
+      expect(order).toEqual([
+        "takeover hooks",
+        "prepare down.before",
+        "down.before",
+      ]);
+      expect(calls).toEqual([]);
+      process.kill(current.native, 0);
+      // The next plain down stops it without its down hooks.
+      order.length = 0;
+      const forced = await recoverNativeAuthoredProject({
+        ...options,
+        request,
+        takeover: takeover(0),
+      });
+      expect(forced.receipt.phase).toBe("removed");
+      expect(order).toEqual(["takeover forced", "cleanup"]);
+      expect(
+        calls.filter((args) =>
+          ["recovery-selection", "recover-live-owner"].includes(args[2] ?? "")
+        )
+      ).toEqual([]);
+      const left = (await readdir(current.dir)).filter(
+        (name) =>
+          name.endsWith(".json") &&
+          !name.includes(".hook-") &&
+          !name.endsWith(".recovery.json")
+      );
+      expect(left).toEqual([]);
+    } finally {
+      try {
+        process.kill(current.native, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+);
+
+originalCase(
+  "HACK-2780: a successful down.before is followed by the owner's cleanup and down.after, once each",
+  async () => {
+    const current = await hookFixture();
+    const order: string[] = [];
+    const request: typeof invokeNativeRuntime = async (opts) => {
+      if (opts.args[2] === "control" && opts.args[6] === "cleanup") {
+        order.push("cleanup");
+        process.kill(current.native, "SIGKILL");
+        return {
+          version: 2,
+          kind: "native-graph-control-reply",
+          run: "a".repeat(32),
+          review: receipt().review.review_id,
+          result: { outcome: "cleaned", receipt: removed() },
+        };
+      }
+      if (opts.args[2] === "inspect") {
+        return { receipt: removed(), observations: { web: null } };
+      }
+      throw new Error(`unexpected native request ${opts.args.join(" ")}`);
+    };
+    try {
+      const result = await recoverNativeAuthoredProject({
+        scope: current.scope,
+        runtime: { binary: "/bin/sleep", home: current.scope.nativeHome },
+        timeoutMs: 30_000,
+        request,
+        takeover: {
+          prepareHook: async (input) => () => {
+            order.push(input.phase);
+            return Promise.resolve({
+              outcome: "complete" as const,
+              exitCode: 0,
+              timedOut: false,
+              canceled: false,
+            });
+          },
+        },
+      });
+      expect(result.receipt.phase).toBe("removed");
+      expect(order).toEqual(["down.before", "cleanup", "down.after"]);
+      expect(
+        await Bun.file(
+          join(current.dir, `${"a".repeat(32)}.takeover.json`)
+        ).exists()
+      ).toBe(false);
+    } finally {
+      try {
+        process.kill(current.native, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+);

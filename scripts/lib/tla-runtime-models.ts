@@ -3758,15 +3758,24 @@ const contracts: readonly ModelContract[] = [
     // variants; `no-takeover` the hook path before HACK-2780. The hook
     // controls break one rule each: `self-stop-hooks` (the owner stops
     // without down.before), `replay-before` (a rerun runs it again),
-    // `retire-before-hosts` and `after-without-before`.
+    // `retire-before-hosts`, `after-without-before` and `unmarked-resume`
+    // (a takeover resume without the cleanup mark).
     name: "native-authored-lost-frontend",
     module: "AuthoredLostFrontend",
-    states: 88,
+    states: 112,
     invariant: "NoDeadEnd",
     fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
     additionalControls: [
-      { name: "positive-no-hooks", negative: false, states: 91 },
-      { name: "old-owner", negative: false, states: 49 },
+      { name: "positive-no-hooks", negative: false, states: 115 },
+      { name: "old-owner", negative: false, states: 61 },
+      {
+        // HACK-2780 review: a resume that ignored the takeover mark retired
+        // the records of an owner that kept its publication.
+        name: "unmarked-resume",
+        negative: true,
+        invariant: "DoneIsStopped",
+        fields: ['pc = "done"', "pub = TRUE", "marked = FALSE"],
+      },
       {
         name: "finished-publication",
         negative: true,

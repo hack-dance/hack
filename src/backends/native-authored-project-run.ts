@@ -56,6 +56,8 @@ import {
 import type { NativeAuthoredProcessIncarnation } from "./native-authored-process-incarnation.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
+  NativeAuthoredHookChangedError,
+  NativeAuthoredHookUnknownError,
   NativeAuthoredReservedStartError,
   NativeAuthoredStopOwnerExitedError,
   NativeAuthoredStopOwnerStillStoppingError,
@@ -472,6 +474,8 @@ async function storage<T>(
       error instanceof NativeAuthoredStopOwnerStillStoppingError ||
       error instanceof NativeAuthoredDownBeforeFailedError ||
       error instanceof NativeAuthoredTakeoverRequiredError ||
+      error instanceof NativeAuthoredHookChangedError ||
+      error instanceof NativeAuthoredHookUnknownError ||
       error instanceof NativeAuthoredReservedStartError ||
       isNativeEnvironmentNameError(error)
     ) {
@@ -577,6 +581,16 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
     ) => Promise<NativeAuthoredSuccessorHooks>;
     /** Stop and retire the run's host processes, after native Removed. */
     readonly retireHostProcesses: (run: string) => Promise<void>;
+    /**
+     * The durable mark a takeover writes before it sends the owner its
+     * cleanup (HACK-2780): only a run that carries it may resume a takeover
+     * from its removed receipt, never one whose owner kept its publication.
+     */
+    readonly takeoverMark: {
+      readonly write: (run: string) => Promise<void>;
+      readonly present: (run: string) => Promise<boolean>;
+      readonly remove: (run: string) => Promise<void>;
+    };
   }) => Promise<T>
 ): Promise<T> {
   return await storage(opts, false, async (store) => {
@@ -588,6 +602,12 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
         return refused();
       }
       return join(store.root.path, `${run}.source.json`);
+    };
+    const takeoverMarkPath = (run: string) => {
+      if (!HEX32.test(run)) {
+        return refused();
+      }
+      return join(store.root.path, `${run}.takeover.json`);
     };
     const hookStore = () => ({
       root: store.root,
@@ -655,6 +675,60 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
           run,
           assertFresh: store.check,
         }),
+      takeoverMark: {
+        write: async (run) => {
+          const path = takeoverMarkPath(run);
+          const text = JSON.stringify({
+            version: 1,
+            kind: "native-authored-takeover-cleanup",
+            run,
+          });
+          try {
+            const current = await readPrivate(path, 1024);
+            if (current.text === text) {
+              return;
+            }
+            return refused();
+          } catch (error) {
+            if (!hasCode(error, "ENOENT")) {
+              throw error;
+            }
+          }
+          await store.check();
+          await writeExclusive(path, text);
+          await synchronizeDirectories(store.held);
+          await store.check();
+        },
+        present: async (run) => {
+          try {
+            const current = await readPrivate(takeoverMarkPath(run), 1024);
+            const value: unknown = JSON.parse(current.text);
+            return (
+              isRecord(value) &&
+              keys(value, "kind,run,version") &&
+              value.version === 1 &&
+              value.kind === "native-authored-takeover-cleanup" &&
+              value.run === run
+            );
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              return false;
+            }
+            throw error;
+          }
+        },
+        remove: async (run) => {
+          try {
+            await unlink(takeoverMarkPath(run));
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              return;
+            }
+            throw error;
+          }
+          await synchronizeDirectories(store.held);
+        },
+      },
       retireHooks: async (run) => {
         await retireNativeAuthoredHostProcesses({
           scope: opts,

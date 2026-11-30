@@ -5229,7 +5229,12 @@ the owner to stop with its own authenticated cleanup, stops the host processes
 through the same token-bound tmux adoption as the frontend, runs `down.after`
 and retires the frontend's records, so plain `hack up` starts again. Each hook
 runs at most once; a `hack down` that is interrupted resumes without running a
-hook again. `hack down --recover` never takes over a live owner: its refusal
+hook again, and a first Ctrl-C lets a running hook finish. If the project's hooks
+or project file changed since the run started, `down.before` is not run (the
+edited hooks never stand in for the run's own) and the refusal is the same as
+for a failed one. A down hook whose outcome is unknown, because an earlier
+`hack down` was interrupted while it ran, blocks the stop and keeps its evidence:
+Hack does not run it twice or guess its outcome. `hack down --recover` never takes over a live owner: its refusal
 names plain `hack down`. The sequence is checked as the TLA+ model
 `tests/models/tla/native-authored-lost-frontend`.
 

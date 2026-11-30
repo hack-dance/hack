@@ -24,6 +24,7 @@ import {
   nativeDetachedUpHotReload,
   nativeDetachedUpProfileNotice,
   nativeDetachedUpShellVariables,
+  nativeDetachedUpSupersededFailure,
   nativeShellForwardingNotice,
   reportNativeImageDownloadWait,
   reportNativeImageNotice,
@@ -185,6 +186,12 @@ import {
   recoverNativeInterruptedStartupCleanup,
 } from "./native-project-interrupted-cleanup.ts";
 import { validateNativeAllowedHosts } from "./native-project-network.ts";
+import {
+  describeNativeFailureAfterStarted,
+  nativeFailedServicesLabel,
+  nativeFailureAfterStarted,
+  nativeFailureRetryNotice,
+} from "./native-project-observe.ts";
 import {
   ensuredPlatformAccepted,
   type NativeEmulationPolicy,
@@ -2852,7 +2859,22 @@ export type NativeStartupProgress =
       readonly endpoints: readonly string[];
     }
   | ({ readonly phase: "service-exited" } & NativeServiceExit)
-  | ({ readonly phase: "build-settled" } & NativeBuildSettlement);
+  | ({ readonly phase: "build-settled" } & NativeBuildSettlement)
+  | {
+      /** After a started return: this service met its goal (published, if routed). */
+      readonly phase: "service-ready";
+      readonly service: string;
+      readonly elapsedMs: number;
+    }
+  | {
+      /** After a started return the run failed: this service, and why (value-free). */
+      readonly phase: "service-failed";
+      /** The first failed service, for its `hack logs` command. */
+      readonly service: string | null;
+      /** All of them: `api`, or `api (and 1 more)`. */
+      readonly label: string;
+      readonly reason: string;
+    };
 
 function progressReporter(
   observe: ((event: NativeStartupProgress) => void) | undefined
@@ -4048,6 +4070,21 @@ async function startNativeProjectAttempt(
         ? recordLostRemovalOf(opts.scope, retained)
         : undefined,
     });
+    // The run this start takes over failed after `up` returned: say so once,
+    // from the start itself. Its finalization admission is exclusive, so of two
+    // racing `up` commands only the one that takes the run over says it.
+    // A detached owner's stderr is discarded: its launcher prints the notice.
+    const superseded = nativeFailureAfterStarted(resumed?.snapshot);
+    if (
+      superseded &&
+      !nativeDetachedUpSupersededFailure(
+        isRecord(resumed?.snapshot)
+          ? resumed.snapshot.failed_after_started
+          : undefined
+      )
+    ) {
+      deps.warn(nativeFailureRetryNotice(superseded));
+    }
     const reviewedBranch = await prepareNativeReviewBranch({
       runtime: opts.runtime,
       scope: opts.scope,
@@ -4663,6 +4700,13 @@ async function startNativeProjectAttempt(
               onAllReady: () => {
                 void allReady();
               },
+              onServiceReady: (service) => {
+                progress({
+                  phase: "service-ready",
+                  service,
+                  elapsedMs: performance.now() - servicesRequestedAt,
+                });
+              },
               onRoutesAdded: () => {
                 if (
                   !(opts.https && mapped) ||
@@ -4831,6 +4875,19 @@ async function startNativeProjectAttempt(
             let final: unknown;
             try {
               final = await invokeInspect();
+              // A failure after a started return names its service and reason,
+              // before the error and its log tails.
+              const failed = returnAtStarted
+                ? nativeFailureAfterStarted(final)
+                : undefined;
+              if (failed && serveFailure !== undefined) {
+                progress({
+                  phase: "service-failed",
+                  service: failed.service ?? null,
+                  label: nativeFailedServicesLabel(failed),
+                  reason: describeNativeFailureAfterStarted(failed),
+                });
+              }
               // The runtime's deadline names no service: say which were not
               // ready, from the last startup status read before it (HACK-2351).
               serveFailure = withGraphTimeoutDetail({

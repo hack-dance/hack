@@ -18,6 +18,9 @@ use std::{
 pub enum InstallationState {
     NotSetUp,
     PartialResumable,
+    /// Prepared with an earlier build of this executor's provider release; setup upgrades
+    /// it in place (`artifact::Predecessor`) after download consent.
+    UpgradeAvailable,
     Ready,
     InvalidPreserved,
     PinMismatch,
@@ -29,7 +32,9 @@ pub enum InstallationState {
 impl InstallationState {
     fn code(self) -> &'static str {
         match self {
-            Self::NotSetUp | Self::PartialResumable => "E_NATIVE_SETUP_REQUIRED",
+            Self::NotSetUp | Self::PartialResumable | Self::UpgradeAvailable => {
+                "E_NATIVE_SETUP_REQUIRED"
+            }
             Self::Ready => "native_setup_ready",
             Self::InvalidPreserved => "native_setup_invalid",
             Self::PinMismatch => "native_setup_pin_mismatch",
@@ -264,6 +269,9 @@ fn classify_candidate(candidate: &Candidate) -> Result<InstallationState, Candid
         return Ok(InstallationState::PartialResumable);
     }
     state::check_private_directory(&providers)?;
+    if artifact::upgrade_pending(candidate, &artifact::SMOLVM)? {
+        return Ok(InstallationState::UpgradeAvailable);
+    }
     for pin in [&artifact::SMOLVM, &artifact::ENGINE] {
         installed_metadata(&providers.join(pin.record_name()))?;
         let record = artifact::verify_record(candidate, pin)?;
@@ -558,6 +566,59 @@ pub(super) mod tests {
             InstallationState::UnsafeHome
         );
         assert_eq!(fs::metadata(&fixture.0).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn a_home_on_the_upstream_build_of_this_release_reports_an_upgrade_not_a_mismatch() {
+        let fixture = Fixture::new();
+        let candidate = Candidate::discover_installed(&fixture.0).unwrap();
+        prepared_records(&candidate);
+        let record = candidate.state_root.join("providers/smolvm.json");
+        let current: serde_json::Value = state::read(&record).unwrap();
+        fs::remove_file(&record).unwrap();
+        state::write(
+            &record,
+            &serde_json::json!({
+                "version": artifact::UPSTREAM_VERSION,
+                "archive_sha256": artifact::UPSTREAM_ARCHIVE_SHA256,
+                "tree_sha256": "a".repeat(64),
+            }),
+        )
+        .unwrap();
+        let inspection = inspect(&fixture.0, true).unwrap();
+        assert_eq!(inspection.state, InstallationState::UpgradeAvailable);
+        assert_eq!(inspection.code, "E_NATIVE_SETUP_REQUIRED");
+        assert_eq!(
+            serde_json::to_value(&inspection).unwrap()["state"],
+            "upgrade_available"
+        );
+        // Setup does not reuse such a home; `run` upgrades it after consent.
+        assert!(
+            super::super::reuse_existing(&candidate, super::super::BuilderSource::Absent, false)
+                .unwrap()
+                .is_none()
+        );
+        // The same version with another archive is not this build's predecessor.
+        fs::remove_file(&record).unwrap();
+        state::write(
+            &record,
+            &serde_json::json!({
+                "version": artifact::UPSTREAM_VERSION,
+                "archive_sha256": "b".repeat(64),
+                "tree_sha256": "a".repeat(64),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect(&fixture.0, true).unwrap().state,
+            InstallationState::PinMismatch
+        );
+        fs::remove_file(&record).unwrap();
+        state::write(&record, &current).unwrap();
+        assert_eq!(
+            inspect(&fixture.0, true).unwrap().state,
+            InstallationState::Ready
+        );
     }
 
     #[test]

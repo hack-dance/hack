@@ -27,7 +27,7 @@ Usage:
   hack-local project publish-source --project <directory> --file <compose.yaml> --expect-plan <sha256> [--profile <name>] [--reconcile] [--json]
   hack-local project verify-source --project <directory> --file <compose.yaml> --expect-plan <sha256> [--profile <name>] [--json]
   hack-local graph run|restart|restore --project <directory> --file <compose.yaml> --expect-plan <sha256> --run-id <32-hex> --ready <service=started|healthy|completed>... [--source-revision <sha256>] [--live-source] [--profile <name>] [--timeout-seconds <seconds>] [--json]
-  hack-local graph inspect|status|observe|reconcile|archive|export|reconcile-export|prune --run-id <32-hex> [--json]
+  hack-local graph inspect|status|observe|reconcile|archive|export|reconcile-export|prune|retire-pruned-host-roots --run-id <32-hex> [--json]
   hack-local graph cleanup --run-id <32-hex> [--remove-data] [--json]
   hack-local graph clear-failure-after-started --run-id <32-hex> [--json]
   hack-local service serve [--idle-seconds <1..86400>] [--drain-seconds <1..60>] [--notify-fd <3..1023>]
@@ -96,7 +96,7 @@ Usage:
   hack-local graph reserve-bridge --run-id <32-hex> --service <name> --slot <index> --expect-generation <sha256> [--json]
   hack-local graph serve ... [--route-slot <service=index|auto>]...
   hack-local graph serve|serve-restore ... [--auto-dependency-slots]
-  hack-local graph serve|serve-restore ... [--report-started]
+  hack-local graph serve|serve-restore ... [--report-started [--returned-at-started]]
   hack-local graph start-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> [--json]
   hack-local graph publish-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> (--port <loopback-port> | --unix [--hostname <name>]...)
   hack-local graph unpublish-bridge --run-id <32-hex> --expect-reservation <32-hex> [--json]
@@ -2377,9 +2377,9 @@ fn print_json(value: &impl Serialize) -> Result<(), CandidateError> {
 mod usage_tests {
     #[test]
     fn the_usage_names_the_report_started_flag() {
-        assert!(
-            super::HELP.contains("hack-local graph serve|serve-restore ... [--report-started]")
-        );
+        assert!(super::HELP.contains(
+            "hack-local graph serve|serve-restore ... [--report-started [--returned-at-started]]"
+        ));
     }
     /// HACK-2477: every `runtime down` form, in either flag order, and nothing else.
     #[test]

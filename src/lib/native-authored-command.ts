@@ -85,7 +85,12 @@ import {
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
 function unsupported(): never {
-  throw new HackCliError({
+  throw nativeAuthoredUnsupportedError();
+}
+
+/** The closed refusal for a command form authored projects do not support yet. */
+export function nativeAuthoredUnsupportedError(): HackCliError {
+  return new HackCliError({
     code: "E_NATIVE_PROJECT_UNSUPPORTED",
     message:
       "Native authored execution requires whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS. This request ran no input or runtime operation.",

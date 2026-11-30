@@ -362,6 +362,37 @@ fn confirmed_history_reuses_one_record_and_restart_keeps_unfinished_grants_fence
 }
 
 #[test]
+fn settled_journal_accepts_only_confirmed_history_for_host_root_retirement() {
+    let root = Root::new();
+    let directory = root.0.join("relay-lifecycle");
+    drop(Store::open(&root.0).unwrap());
+    assert_eq!(settled_journal(&directory).unwrap(), None);
+    let server = Server::new(&root);
+    let mut coordinator = Coordinator::begin(&server.endpoint, server.mutation()).unwrap();
+    // An open intent is evidence to keep, not a settled journal.
+    assert!(settled_journal(&directory).is_err());
+    coordinator
+        .retire(&server.endpoint, Duration::from_secs(2))
+        .unwrap();
+    coordinator.execute::<()>(EFFECT, || Ok(())).unwrap();
+    assert!(settled_journal(&directory).is_err());
+    coordinator.confirm(EFFECT, || Ok([7; 32])).unwrap();
+    let path = directory.join("state.json");
+    let metadata = fs::symlink_metadata(&path).unwrap();
+    assert_eq!(
+        settled_journal(&directory).unwrap(),
+        Some((metadata.dev(), metadata.ino()))
+    );
+    drop(coordinator);
+    // A pending write or a malformed journal is refused.
+    fs::write(directory.join("state.pending"), b"{}").unwrap();
+    assert!(settled_journal(&directory).is_err());
+    fs::remove_file(directory.join("state.pending")).unwrap();
+    fs::write(&path, b"not json").unwrap();
+    assert!(settled_journal(&directory).is_err());
+}
+
+#[test]
 #[ignore = "owned coordinator crash fixture launched by crash_after_effect_start_cannot_replay"]
 fn effect_crash_child() {
     let root = PathBuf::from(std::env::var_os("HACK_RELAY_INTENT_ROOT").expect("explicit root"));

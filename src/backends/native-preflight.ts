@@ -1889,6 +1889,7 @@ function deliveryFindings(
 const PRE_SETUP_REVIEW_STATES: ReadonlySet<NativeSetupState> = new Set([
   "not_set_up",
   "partial_resumable",
+  "upgrade_available",
 ]);
 
 /**

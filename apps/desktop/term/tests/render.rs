@@ -46,6 +46,10 @@ fn main() {
             "custom_cursor_color_keeps_block_cursor_text_visible",
             custom_cursor_color_keeps_block_cursor_text_visible,
         ),
+        (
+            "runtime_cursor_color_keeps_block_cursor_text_visible",
+            runtime_cursor_color_keeps_block_cursor_text_visible,
+        ),
     ]);
 }
 
@@ -458,23 +462,34 @@ fn custom_selection_background_keeps_the_cell_foreground() {
 }
 
 fn custom_cursor_color_keeps_block_cursor_text_visible() {
+    check_cursor_text("cursor-custom-color.png", false);
+}
+
+fn runtime_cursor_color_keeps_block_cursor_text_visible() {
+    check_cursor_text("cursor-runtime-color.png", true);
+}
+
+fn check_cursor_text(dump: &str, runtime: bool) {
     let home = TempHome::new();
     let opts = sh("IFS= read -r unused", &home);
     let color = TermTheme::DARK.cursor_fg.expect("Merino block cursor text");
     let Some(shot) = capture_terminal(
-        "cursor-custom-color.png",
+        dump,
         (560., 120.),
         |cx| TerminalView::new_pty(&opts, cx).expect("open PTY"),
         |view, window, cx| {
             Theme::change(ThemeMode::Dark, None, cx);
             view.set_look(
                 GhosttyLook {
-                    cursor_color: Some(color),
+                    cursor_color: (!runtime).then_some(color),
                     cursor_style: Some(CursorShape::Block),
                     ..GhosttyLook::default()
                 },
                 cx,
             );
+            if runtime {
+                view.emulator().feed(b"\x1b]12;#eff8ff\x07");
+            }
             // Put the cursor on the glyph independently of PTY scheduling.
             view.emulator().feed(b" M\x1b[D");
             window.focus(&view.focus_handle(cx), cx);

@@ -5,6 +5,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   writeFile,
@@ -836,24 +837,47 @@ test("overlapping failures keep the latest three run directories across the proj
       )
     );
     const attempts = paths
-      .map((path, i) => {
-        if (!path) {
-          throw new Error("missing attempt path");
-        }
-        return { path, i, name: basename(dirname(path)) };
-      })
+      .flatMap((path, i) =>
+        path ? [{ path, i, name: basename(dirname(path)) }] : []
+      )
       .sort((a, b) => b.name.localeCompare(a.name));
+    expect(attempts.length).toBeGreaterThanOrEqual(3);
     for (const [index, attempt] of attempts.entries()) {
       if (index < 3) {
         expect(await Bun.file(attempt.path).text()).toBe(
           `attempt-${attempt.i}`
         );
       } else {
-        expect(await stat(dirname(attempt.path)).catch(() => null)).toBeNull();
+        await expect(stat(dirname(attempt.path))).rejects.toHaveProperty(
+          "code",
+          "ENOENT"
+        );
       }
     }
 
+    // Model a late writer whose trim sees three newer UUIDv7 attempts. It
+    // cannot offer a path to the file its own trim just removed.
     const internal = join(projectDir, ".internal");
+    for (const [i, attempt] of attempts.slice(0, 3).entries()) {
+      const directory = dirname(attempt.path);
+      await rename(
+        directory,
+        join(
+          dirname(directory),
+          `failed-start-ffffffff-ffff-7000-8000-00000000000${i}`
+        )
+      );
+    }
+    expect(
+      await saveNativeOwnerStderr(scope, Buffer.from("late"))
+    ).toBeUndefined();
+    const storeRoots = ["native-runs", "native-authored-runs"].map((name) =>
+      join(internal, name)
+    );
+    const files = (
+      await Promise.all(storeRoots.map((root) => readdir(root)))
+    ).flat();
+    expect(files.filter((name) => name !== ".gitignore")).toHaveLength(3);
     const legacy = `${"0".repeat(64)}.json.${"1".repeat(64)}.${crypto.randomUUID()}.owner-stderr`;
     await writeFile(join(internal, "native-authored-runs", legacy), "old", {
       mode: 0o600,

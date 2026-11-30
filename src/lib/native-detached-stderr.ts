@@ -208,5 +208,6 @@ export async function saveNativeOwnerStderr(
     throw error;
   }
   await trimFailedRuns(scope, MAX_FAILED_RUNS);
-  return file;
+  // Three newer failures may already have superseded this one.
+  return (await Bun.file(file).exists()) ? file : undefined;
 }

@@ -110,6 +110,10 @@ import {
   unreadableContainerPaths,
 } from "../lib/global-container-config.ts";
 import {
+  ensureGlobalDockerNetwork,
+  networkHasSubnet,
+} from "../lib/global-docker-network.ts";
+import {
   LOGGING_ENABLE_COMMAND,
   LOGGING_ENABLED_CONFIG_KEY,
   resolveAndSaveGlobalLogging,
@@ -204,12 +208,7 @@ import {
   detectDockerBackend,
   formatDockerConnectionGuidance,
 } from "../lib/runtime-guidance.ts";
-import {
-  exec,
-  execOrThrow,
-  findExecutableInPath,
-  run as runShell,
-} from "../lib/shell.ts";
+import { exec, findExecutableInPath, run as runShell } from "../lib/shell.ts";
 import { createTrustedDockerExec } from "../lib/trusted-docker.ts";
 import { resolveSessionsMuxMode } from "../mux/mux-config.ts";
 import {
@@ -1127,55 +1126,6 @@ async function warnIfSessionsMuxUnavailable(): Promise<void> {
   }
 }
 
-async function ensureNetwork(
-  name: string,
-  opts?: { readonly subnet?: string; readonly gateway?: string }
-): Promise<{ readonly hasSubnet: boolean }> {
-  const inspect = await exec(["docker", "network", "inspect", name], {
-    stdin: "ignore",
-  });
-  if (inspect.exitCode === 0) {
-    const hasSubnet = opts?.subnet
-      ? networkHasSubnet(inspect.stdout, opts.subnet)
-      : true;
-    return { hasSubnet };
-  }
-
-  const cmd = ["docker", "network", "create", name];
-  if (opts?.subnet) {
-    cmd.push("--subnet", opts.subnet);
-  }
-  if (opts?.gateway) {
-    cmd.push("--gateway", opts.gateway);
-  }
-  await execOrThrow(cmd, { stdin: "ignore" });
-  return { hasSubnet: Boolean(opts?.subnet) };
-}
-
-function networkHasSubnet(raw: string, subnet: string): boolean {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return false;
-  }
-  if (!Array.isArray(parsed)) {
-    return false;
-  }
-  for (const item of parsed) {
-    if (!item || typeof item !== "object") {
-      continue;
-    }
-    const ipam = (item as { IPAM?: { Config?: Array<{ Subnet?: string }> } })
-      .IPAM;
-    const configs = ipam?.Config ?? [];
-    if (configs.some((cfg) => cfg?.Subnet === subnet)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 async function globalInstall(installBrewDeps: boolean): Promise<number> {
   if (resolveNativeRuntimeSelection()) {
     logger.error({
@@ -1378,11 +1328,12 @@ async function ensureGlobalDockerNetworks(opts: {
   opts.spinner.stop("Docker is running");
 
   opts.spinner.start("Ensuring shared networks…");
-  const ingressNetwork = await ensureNetwork(DEFAULT_INGRESS_NETWORK, {
+  const ingressNetwork = await ensureGlobalDockerNetwork({
+    name: DEFAULT_INGRESS_NETWORK,
     subnet: DEFAULT_INGRESS_SUBNET,
     gateway: DEFAULT_INGRESS_GATEWAY,
   });
-  await ensureNetwork(DEFAULT_LOGGING_NETWORK);
+  await ensureGlobalDockerNetwork({ name: DEFAULT_LOGGING_NETWORK });
   opts.spinner.stop(
     `Networks ready (${DEFAULT_INGRESS_NETWORK}, ${DEFAULT_LOGGING_NETWORK})`
   );

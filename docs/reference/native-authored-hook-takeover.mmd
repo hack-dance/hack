@@ -1,0 +1,54 @@
+---
+title: AuthoredLostFrontend · takeover
+---
+stateDiagram-v2
+    direction TB
+    classDef live stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    [*] --> running : Kill [hook project]
+    running --> takeover : Down [owner runs]
+    takeover --> before : BeforeOk / BeforeFail
+    before --> refused : [failed: vetoed]
+    refused --> takeover : Rerun [forced, no hooks]
+    before --> cleanup : [ok]
+    takeover --> cleanup : [no hooks or forced]
+    cleanup --> hosts : Cleanup [owner answers]
+    cleanup --> refused : CleanupUnanswered
+    hosts --> after : StopHosts
+    after --> retired : After, RetireRecords
+    hosts --> retired : [before not ok]
+    retired --> [*]
+
+    note right of running
+        No owner stops without
+        down.before: it serves on
+        until hack down. ps adds
+        frontend lost.
+    end note
+    note right of cleanup
+        The owner's own authenticated
+        cleanup; it retires its
+        publication and exits.
+    end note
+    note left of refused
+        INV NoDeadEnd: each refusal
+        names hack down again.
+        INV HooksAtMostOnce.
+    end note
+    note left of retired
+        INV HostsBeforeRetire and
+        AfterOnlyAfterRemoved.
+        A crash resumes, no replay.
+    end note
+
+    class running live
+    class takeover wait
+    class before wait
+    class cleanup wait
+    class hosts wait
+    class after wait
+    class retired ok
+    class refused fail

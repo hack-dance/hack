@@ -110,13 +110,13 @@ pub struct Palette {
     /// Sidebar and status bar.
     pub chrome: Hsla,
     pub raised: Hsla,
+    /// Selected navigation, tabs and dark file rows.
+    pub selection: Hsla,
     pub attention: Hsla,
     /// Hover, log block, neutral pills.
     pub surface_1: Hsla,
-    /// Pressed.
+    /// Pressed and selected light file rows.
     pub surface_2: Hsla,
-    /// Selected navigation and file rows.
-    pub selection: Hsla,
     /// Read-only file preview body.
     pub preview_surface: Hsla,
     pub border: Hsla,

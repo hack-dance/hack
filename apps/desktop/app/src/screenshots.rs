@@ -132,6 +132,9 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                             if let Some(a) = fixtures::local(f).in_flight {
                                 app.simulate_in_flight(a);
                             }
+                            if let Some(error) = fixtures::action_refusal(f) {
+                                app.simulate_refusal(error);
+                            }
                             if let Some(l) = logs {
                                 app.show_logs_fixture(l, window, cx);
                             }
@@ -402,7 +405,7 @@ pub fn sequence(dir: &Path) {
         Arc::new(hack_desktop_ui::icons::Assets),
         gpui_kit::platform::current_headless_renderer,
     );
-    cx.update(hack_desktop_ui::tokens::init);
+    cx.update(crate::theme::init);
     cx.update(crate::view::bind_keys);
     cx.update(|cx| Theme::change(ThemeMode::Dark, None, cx));
     let f = Fixture::Running;

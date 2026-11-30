@@ -93,7 +93,7 @@ Detail content is inset 20 left and right; the sidebar list 6.
 |---|---|---|---|
 | `window` | `#FFFFFF` | `#090C10` | Window background outside Projects, native dark title bar |
 | `surface` | `#FFFFFF` | `#0D1117` | Cards and controls |
-| `chrome` | `#F7F7F5` | `#06080A` | Title bar, sidebar, status bar |
+| `chrome` | `#F7F7F5` | `#06080A` | Projects title bar, sidebar, status bar |
 | `raised` | `#EFEFEC` | `#1C2026` | Menus and tooltips |
 | `selection` | `#EFEFEC` | `#24272B` | Selected navigation, tabs, selected file row in dark mode |
 | `attention` | `#EFEFEC` | `#21252B` | Running command box |
@@ -107,9 +107,10 @@ Detail content is inset 20 left and right; the sidebar list 6.
 | `text_muted` | `#8B8A85` | `#8B9197` | Captions, table header, timestamps |
 | `accent` | `#2F6FDB` | `#E6EDF3` | Switch on, focus ring |
 
-The dark palette is Merino Dark. GPUI components such as the search field,
-tooltips and scrollbars use the same palette. The Projects pane uses its own
-Builtin Light and Merino Dark accents for the tree and copy pane.
+The dark palette uses Merino Dark from the HACK-2595 desktop frames. The
+search field, title bar, tooltips and scrollbars use the same palette. The
+Projects pane uses its own Builtin Light and Merino Dark accents for the tree
+and copy pane. Outside Projects the dark title bar uses the window color.
 
 State colours (dot / pill background / pill text):
 

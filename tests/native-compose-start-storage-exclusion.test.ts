@@ -83,7 +83,11 @@ test("a pre-spawn guard storage proof longer than the start budget does not cons
     anchor: "const output=[];",
     source: `if(args[0]==="image"&&args[1]==="inspect"){
 ${guardStorageOpenSource(stderrFile)}
- if(guardStorageOpen){await appendFile(root+"/guard-carrier-delays","1\\n");await Bun.sleep(${GUARD_CARRIER_DELAY_MS});}
+ // One delayed carrier already outlasts the whole start budget.
+ if(guardStorageOpen && !(await Bun.file(root+"/guard-carrier-delays").exists())){
+   await appendFile(root+"/guard-carrier-delays","1\\n");
+   await Bun.sleep(${GUARD_CARRIER_DELAY_MS});
+ }
 }`,
   });
   const result = await invoke(
@@ -131,7 +135,16 @@ test("a pre-spawn guard storage freshness check longer than the start budget con
     file: join(root, "compiler"),
     anchor: 'import {createHash} from "node:crypto";',
     source: `${guardStorageOpenSource(stderrFile)}
-if(guardStorageOpen){await import("node:fs/promises").then(m=>m.appendFile(${JSON.stringify(delays)},"1\\n"));await Bun.sleep(${GUARD_FRESHNESS_DELAY_MS});}`,
+if(guardStorageOpen){
+ const path=${JSON.stringify(delays)};
+ const log=Bun.file(path);
+ const delayed=await log.exists()?(await log.text()).trim().split("\\n").length:0;
+ // Later freshness checks still run after the injected waits exceed the budget.
+ if(delayed * ${GUARD_FRESHNESS_DELAY_MS} <= ${FRESHNESS_START_BUDGET_MS}){
+  await import("node:fs/promises").then(m=>m.appendFile(path,"1\\n"));
+  await Bun.sleep(${GUARD_FRESHNESS_DELAY_MS});
+ }
+}`,
   });
   const result = await invoke(
     root,

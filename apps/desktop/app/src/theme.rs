@@ -1,5 +1,7 @@
 //! Native component colors and deterministic fonts for design captures.
 
+pub use hack_desktop_ui::tokens::init;
+
 #[cfg(all(feature = "screenshots", target_os = "linux"))]
 pub fn capture_fonts(cx: &mut gpui_kit::App) {
     use gpui_kit::component::Theme;

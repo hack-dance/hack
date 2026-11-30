@@ -2094,33 +2094,43 @@ are outside the model; see `native-publisher-stop` and
 
 ## Down after a lost authored foreground
 
-`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775) starts
-with a native authored project's foreground `hack up` Ready and its graph owner
-running in its own process group. The frontend may be killed (`Kill`, SIGKILL to
-its group) or its terminal closed (`Hangup`, SIGHUP). With `Hup`, SIGHUP asks for
-the same retaining stop as Ctrl-C: the owner stops, finishes its publication for
-the present frontend, and the frontend retires its own records (`Retire`) and
-exits 129. Without a frontend, the owner, which watches its frontend once Ready
-(`Watch`), stops the run itself (`BeginStop`, `FinishStop`) and exits keeping its
-publication (`Exit`, `Keep`). It may also be killed while running (`Die`). The
-user's `hack down` (`Down`) finds the frontend's stop endpoint gone and runs the
-dead-owner recovery, which first waits while the owner still runs (`WaitOwner`,
-`Wait`, at most `MaxPolls` polls, then the "still stopping" refusal that
-`Rerun` follows), then recovers (`Recover`): a ready receipt through
-`recover-live-owner`, a removed one only with `AdmitRemoved`, and never without
-the owner's publication. The positive configuration explores 40 states and checks
-`TypeOK`, `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery` and `Recovers`
+`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775, HACK-2780)
+starts with a native authored project's foreground `hack up` Ready and its graph
+owner running in its own process group. The frontend may be killed (`Kill`) or
+its terminal closed (`Hangup`; with `Hup` the frontend runs its own stop, hooks
+included, and retires its records, exit 129). Without hooks the owner watches its
+frontend once Ready (`Watch`), stops the run itself (`BeginStop`, `FinishStop`)
+and exits keeping its publication (`Exit`, `Keep`); `hack down` (`Down`) waits
+for it (`WaitOwner`, at most `MaxPolls` polls) and recovers it (`Recover`, which
+needs that publication and admits a removed receipt only with `AdmitRemoved`).
+With `Hooks` the owner never stops by itself (`SelfStopHooks` is the rejected
+design), and with `Takeover` plain `hack down` takes over the lost frontend's
+stop, as it also does for a no-hook owner still running when the wait ends (an
+owner from an earlier release, `Watch = FALSE`): `BeforeOk` or `BeforeFail` (a
+veto), the owner's own authenticated `Cleanup` (or `CleanupUnanswered` when it
+died first), `StopHosts`, `After` and `RetireRecords`. `DownCrash` stops that
+`hack down` once between steps; `Recover` resumes a removed run that has no
+publication left. `Rerun` follows a named refusal; after a veto it is the forced
+stop without hooks.
+
+The three positive configurations explore 112 (`positive`, hooks), 115
+(`positive-no-hooks`) and 61 (`old-owner`) states and check `TypeOK`,
+`DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery`, `BeforeGatesStop`,
+`HooksAtMostOnce`, `AfterOnlyAfterRemoved`, `HostsBeforeRetire` and `Recovers`
 (`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
-frontend's retirement, the down's steps and the rerun; `Kill`, `Hangup` and
-`Die` are never forced. `negative` (every constant `FALSE`, the code before),
-`finished-publication` (`Keep = FALSE`), `no-wait` (`Wait = FALSE`) and
-`ready-only` (`AdmitRemoved = FALSE`) must each violate `NoDeadEnd` with an
-unnamed refusal. With `Watch = FALSE` alone (an owner started by an earlier
-release) the refusal stays named but `Recovers` fails: the owner never exits, so
-the rerun never succeeds; the runner checks invariant controls only, so this
-case is a documented manual check. An owner killed during its own stop, a
-frontend killed during the stop it requested, hook projects and the runtime's
-proofs are outside the model.
+frontend's retirement, the down's and takeover's steps and the rerun; `Kill`,
+`Hangup`, `Die`, a failing `down.before` and a crash are never forced. Failing
+controls: `negative` (the code before #1298), `finished-publication`, `no-wait`
+and `ready-only` (its rejected variants) and `no-takeover` (the hook path before
+HACK-2780) violate `NoDeadEnd` with an unnamed refusal; `self-stop-hooks`
+violates `BeforeGatesStop`, `replay-before` `HooksAtMostOnce`,
+`retire-before-hosts` `HostsBeforeRetire`, `after-without-before`
+`AfterOnlyAfterRemoved` and `unmarked-resume` (a resume that ignores the
+takeover mark, `MarkGate = FALSE`) `DoneIsStopped`: `RecoverFlake` refuses the
+dead-owner recovery once though the publication is there, and only a run that
+carries the mark written once the owner answered its `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
+killed during its own stop, the runtime's proofs and the real VM are outside the
+model.
 
 ## Foreground port publisher shutdown
 

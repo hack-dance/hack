@@ -1413,6 +1413,20 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "848752215a51317462d7432f5b8bc7184d14eb29238a22faae4507d2b215a5d1",
       },
     },
+    "5.0.0-next.30": {
+      "linux-x86_64": {
+        manager:
+          "06c15d82541b983be868e89e942408c4a0ebb3110d21c4e53bbdea1d902802d0",
+        archive:
+          "1948145f86381baa2943fa94eca1e65587b29ed98600f1c062b821eaf690fd32",
+      },
+      "linux-arm64": {
+        manager:
+          "9a1c16e597fcd80730cee364b6ce07da26ed0a90607583fa9ccdfb5eb2bf4192",
+        archive:
+          "ecc5df500796579f3b9c3f4cadd9ec70dced2142e4fb979029fb74f3a4bdcf1c",
+      },
+    },
   });
   for (const [version, pins] of Object.entries(PUBLISHED_RELEASES)) {
     expect(Object.keys(pins).sort()).toEqual(["archive", "manager"]);
@@ -2335,4 +2349,133 @@ ${takeoverWorks ? ': > "$2/taken-over"' : 'echo "unknown predecessor" >&2; exit 
       upgraded: false,
     });
   }
+);
+
+test.skipIf(linuxHost === null || linuxHost === "darwin-arm64")(
+  "the launcher tolerates missing retained folders and repairs a missing selection",
+  async () => {
+    const platform = linuxHost as BundlePlatform;
+    const home = scratch();
+    const root = join(home, "channel");
+    const manager = join(home, "manager");
+    await buildPrereleaseManager(manager);
+    const launcher = join(root, "bin/hack-next");
+    const receipt = join(root, ".selection.json");
+    const run = (...argv: string[]) =>
+      spawnSyncBounded(argv, {
+        env: {
+          PATH: "/bin:/usr/bin",
+          HOME: home,
+          HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        },
+        timeout: 60_000,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+    const upgrade = async (version: string) => {
+      const bundle = await composeBundle(home, platform, { version });
+      const { archive, checksum } = tar(
+        join(home, `${version}.tar.gz`),
+        bundle,
+        readdirSync(bundle)
+      );
+      const args = [
+        "--version",
+        version,
+        "--archive",
+        archive,
+        "--sha256",
+        checksum,
+      ];
+      const result = run(
+        manager,
+        "--root",
+        root,
+        existsSync(root) ? "upgrade" : "install",
+        ...args
+      );
+      expect(result.exitCode).toBe(0);
+      return { args, result };
+    };
+    const older = "5.0.0-next.21";
+    const previous = "5.0.0-next.22";
+    await upgrade(older);
+    await upgrade(previous);
+    await upgrade(VERSION);
+    const before = readFileSync(receipt);
+    for (const version of [older, previous]) {
+      rmSync(join(root, "versions", version), { recursive: true });
+    }
+    for (const args of [["--version"], ["--manager", "status"]]) {
+      const result = run(launcher, ...args);
+      expect(result.exitCode).toBe(0);
+      const warning = result.stderr.toString().trimEnd().split("\n");
+      expect(warning).toHaveLength(1);
+      expect(warning[0]).toContain(older);
+      expect(warning[0]).toContain(previous);
+      if (args[0] === "--version") {
+        expect(result.stdout.toString()).toBe(`hack v${VERSION}\n`);
+      } else {
+        expect(JSON.parse(result.stdout.toString())).toMatchObject({
+          selected: VERSION,
+          previous: null,
+          installed: [VERSION],
+        });
+      }
+    }
+    expect(readFileSync(receipt)).toEqual(before);
+    const newer = "5.0.0-next.24";
+    const { args, result } = await upgrade(newer);
+    expect(result.stderr.toString().trimEnd().split("\n")).toHaveLength(1);
+    const persisted = JSON.parse(readFileSync(receipt, "utf8"));
+    expect(Object.keys(persisted.installed).sort()).toEqual([VERSION, newer]);
+    expect(persisted.previous).toBe(VERSION);
+
+    const selected = join(root, "versions", newer);
+    rmSync(selected, { recursive: true });
+    const refuses = run(launcher, "--version");
+    expect(refuses.exitCode).toBe(1);
+    expect(refuses.stderr.toString()).toContain(
+      `Selected version ${newer} is missing`
+    );
+    expect(refuses.stderr.toString()).toContain(
+      `${launcher} --manager install --version ${newer}`
+    );
+    expect(refuses.stderr.toString()).toContain(
+      `${launcher} --manager rollback`
+    );
+    const failed = run(
+      launcher,
+      "--manager",
+      "install",
+      ...args.slice(0, -1),
+      "0".repeat(64)
+    );
+    expect(failed.exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(receipt, "utf8"))).toEqual(persisted);
+    const repaired = run(launcher, "--manager", "install", ...args);
+    expect(repaired.exitCode).toBe(0);
+    expect(JSON.parse(repaired.stdout.toString())).toMatchObject({
+      selected: newer,
+      previous: VERSION,
+    });
+    expect(run(launcher, "--manager", "status").stderr.toString()).toBe("");
+    rmSync(selected, { recursive: true });
+    const rollback = run(launcher, "--manager", "rollback");
+    expect(rollback.exitCode).toBe(0);
+    expect(JSON.parse(rollback.stdout.toString())).toMatchObject({
+      selected: VERSION,
+      previous: null,
+      installed: [VERSION],
+    });
+    expect(run(launcher, "--version").exitCode).toBe(0);
+    rmSync(join(root, "versions", VERSION), { recursive: true });
+    const noPrevious = run(launcher, "--manager", "status");
+    expect(noPrevious.exitCode).toBe(1);
+    expect(noPrevious.stderr.toString()).toContain(
+      `--manager install --version ${VERSION}`
+    );
+    expect(noPrevious.stderr.toString()).not.toContain("rollback");
+  },
+  180_000
 );

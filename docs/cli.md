@@ -257,9 +257,10 @@ Historical remote guides are excluded from the supported documentation.
   `restart` in the [activity log](./reference/activity-log.md) that `hack activity` reads; unset or
   any other value records `cli`.
 
-Automatic agent instruction management is retired in v5. `hack setup sync`, the standalone
-`hack setup cursor|claude|agents` exports and `hack agent prime` refuse with a retirement notice,
-and ordinary commands, `hack update` and `hack doctor --fix` never write agent files. Guidance
+Automatic agent instruction management is retired in v5. `hack agent prime` prints a
+retirement notice and exits 0. The retired `hack setup` subcommands `sync`, `cursor`,
+`claude` and `agents` return `E_USAGE` and exit 1. Ordinary commands, `hack update`
+and `hack doctor --fix` never write agent files. Guidance
 arrives through the opt-in `hack` plugin; `hack setup codex` and `hack setup mcp` remain as explicit
 opt-ins. See [Agent integrations](integrations.md).
 

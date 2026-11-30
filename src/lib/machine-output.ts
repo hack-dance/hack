@@ -11,6 +11,9 @@ export const MACHINE_SCHEMAS = {
   globalUp: "hack.global-up.v1",
   usageByService: "hack.usage.by-service.v1",
   files: "hack.files.v1",
+  resources: "hack.resources.v1",
+  resourceRemoval: "hack.resource-remove.v1",
+  serviceAdd: "hack.service-add.v1",
   updateCheck: "hack.update-check.v1",
   daemonStart: "hack.daemon-start.v1",
   daemonStop: "hack.daemon-stop.v1",
@@ -18,6 +21,8 @@ export const MACHINE_SCHEMAS = {
   daemonInstall: "hack.daemon-install.v1",
   doctorMachine: "hack.doctor.machine.v1",
   envOverlays: "hack.env-overlays.v1",
+  dataExport: "hack.data-export.v1",
+  dataCleanup: "hack.data-cleanup.v1",
 } as const;
 
 export function machineSuccess<T extends object>(opts: {

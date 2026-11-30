@@ -17,7 +17,10 @@ import {
   NativeHttpsLeaseAcquisitionError,
 } from "../src/backends/native-https-owner.ts";
 import { NativeHttpsStartupError } from "../src/backends/native-https-startup-failure.ts";
-import { NATIVE_IMAGE_ENSURE_TIMEOUT_MS } from "../src/backends/native-image-policy.ts";
+import {
+  NATIVE_IMAGE_ENSURE_TIMEOUT_MS,
+  NativeImageBatchError,
+} from "../src/backends/native-image-policy.ts";
 import { selectNativeProfiles } from "../src/backends/native-profile-selection.ts";
 import {
   admitNativeProjectBuilds,
@@ -54,15 +57,22 @@ import {
 } from "../src/backends/native-project-run.ts";
 import {
   NATIVE_CONFIGURATION_REFUSAL,
+  NATIVE_EXITED_OWNER_RECOVERED_NOTE,
+  NATIVE_EXITED_RUNTIME_RECOVERY_FAILED,
   NATIVE_SHARED_SOURCE_REFUSAL,
+  NativeForegroundVmLostError,
   NativeStartupCanceledError,
   type NativeStartupProgress,
+  nativeLostStartRetirable,
   nativeReadinessArgs,
   nativeReadySummary,
   nativeStoppedNotice,
   parseNativeHttpsSelection,
   prepareNativeProjectServices,
+  restartPreflightLossStage,
   reviewedNativeHttpsRoutes,
+  routeNativeLostVm,
+  serviceExitedFailure,
   startedServiceSummary,
   startNativeProject,
   verifyHttpsRoutes,
@@ -73,18 +83,65 @@ import {
   nativeRuntimeFailure,
 } from "../src/backends/native-runtime-client.ts";
 import { NATIVE_EXITED_RUNTIME_NOTICE } from "../src/backends/native-runtime-preflight.ts";
+import { selectNativeServices } from "../src/backends/native-service-selection.ts";
+import { isNativeStartLeaseRefusal } from "../src/backends/native-start-lease.ts";
+import {
+  classifyNativeLostProvider,
+  NATIVE_START_POOL_CHECK_MS,
+  NATIVE_START_POOL_GRACE_MS,
+  type NativeForegroundLossStage,
+  nativeForegroundPoolEndMessage,
+  watchNativeStartPool,
+} from "../src/backends/native-start-pool-watch.ts";
+import type { NativeStartupLogTail } from "../src/backends/native-startup-logs.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
 import {
   type ComposeEnvFingerprintRecord,
   evaluateComposeServiceEnvFreshness,
 } from "../src/lib/compose-env-fingerprint.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import { NativeServiceExitedError } from "../src/lib/native-service-exited.ts";
 import { expectClosedRefusal } from "./helpers/closed-refusal.ts";
 import { nativeSourceSizeReceipt } from "./helpers/native-source-size.ts";
 import { mkdirOwnedFixture } from "./helpers/owned-fixture.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const roots: string[] = [];
+
+test("targeted selection keeps transitive conditions and omits unrelated service specs", () => {
+  const selected = selectNativeServices({
+    targets: ["redis", "job"],
+    profiles: [],
+    existingImages: new Map([["web", `sha256:${"a".repeat(64)}`]]),
+    services: {
+      redis: { image: "redis", profiles: ["cache"], depends_on: ["cache"] },
+      cache: {
+        image: "alpine",
+        depends_on: {
+          web: { condition: "service_started" },
+          unused: { condition: "service_started", required: false },
+        },
+      },
+      web: { image: "changed", ports: ["8080:80"], env_file: "web.env" },
+      job: { image: "alpine" },
+      unused: { image: "alpine", profiles: ["other"] },
+    },
+  });
+  expect(Object.keys(selected).sort()).toEqual([
+    "cache",
+    "job",
+    "redis",
+    "web",
+  ]);
+  expect(selected.redis).toMatchObject({ image: "redis" });
+  expect(selected.cache).toEqual({
+    image: "alpine",
+    profiles: undefined,
+    depends_on: { web: { condition: "service_started" } },
+  });
+  expect(selected.web).toEqual({ image: `sha256:${"a".repeat(64)}` });
+});
+
 afterEach(async () => {
   await Promise.all(
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
@@ -513,6 +570,51 @@ test("foreground saves after readiness and retains mapping after confirmed stop"
   ]);
 });
 
+test("HACK-2724: the final inspection after serve settles keeps the short wait and no progress line", async () => {
+  const { opts } = await fixture();
+  const invoke = opts.dependencies.invoke;
+  if (!invoke) {
+    throw new Error("the fixture supplies an invoke");
+  }
+  const inspections: { startupWait: boolean; reports: boolean }[] = [];
+  const runtimeUp: boolean[] = [];
+  opts.dependencies.invoke = async (request) => {
+    if (request.args[0] === "graph" && request.args[1] === "inspect") {
+      inspections.push({
+        startupWait: request.args.includes("--startup-wait"),
+        reports: request.onLeaseWait !== undefined,
+      });
+    }
+    if (request.args[0] === "runtime" && request.args[1] === "up") {
+      runtimeUp.push(request.onLeaseWait !== undefined);
+    }
+    return await invoke(request);
+  };
+  expect(await startNativeProject(opts)).toBe(0);
+  // The start's own runtime up reports a long lease wait...
+  expect(runtimeUp).toEqual([true]);
+  // ...but the inspection after serve settled (Ctrl-C or a stop) neither
+  // waits 35 s in the runtime nor prints "This start continues".
+  expect(inspections.at(-1)).toEqual({ startupWait: false, reports: false });
+});
+
+test("HACK-2724: only a start's own raw lease refusal is marked for the detached report", async () => {
+  const { opts } = await fixture();
+  opts.dependencies.invoke = async () => {
+    throw new NativeRuntimeRequestError({
+      message: "Native runtime request failed (provider_busy).",
+      nativeCode: "provider_busy",
+      nativeMessage:
+        "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.",
+    });
+  };
+  const error = await startNativeProject(opts).catch(
+    (caught: unknown) => caught
+  );
+  expect(isNativeStartLeaseRefusal(error)).toBe(true);
+  expect(isNativeStartLeaseRefusal(new Error("provider_busy"))).toBe(false);
+});
+
 test("a pool bridge boot failure reaches foreground up with recovery guidance before any project mapping", async () => {
   const { opts, events } = await fixture(false);
   const message =
@@ -842,6 +944,35 @@ test("a post-start failure with an unauthenticated receipt records no owner", as
   expect(events).not.toContain("finalization");
   expect(events).not.toContain("save");
   expect(await loadNativeProjectRun(opts.scope)).toBeNull();
+});
+
+test("the start that takes over a run that failed after up returned says so once", async () => {
+  const { opts, saved, state } = await retainedFinalizationFixture();
+  await acknowledgeRetainedFrontend(opts.scope, saved);
+  const warnings: string[] = [];
+  opts.dependencies.warn = (line) => warnings.push(line);
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    const value = await invoke(request);
+    // The superseded run's snapshot carries its failure record.
+    return request.args[1] === "inspect" && !state.serving && isRecord(value)
+      ? {
+          ...value,
+          failed_after_started: {
+            code: "graph_timeout",
+            service: "api",
+            services: ["api", "worker"],
+            at: 1,
+            reason: "not_ready",
+          },
+        }
+      : value;
+  };
+  await startNativeProject(opts).catch(() => undefined);
+  const notices = warnings.filter((line) => line.includes("Starting again"));
+  expect(notices).toEqual([
+    "The last start failed after up returned: api (and 1 more) not ready at 1970-01-01T00:00:01.000Z. Starting again.",
+  ]);
 });
 
 test("a retained run's post-start failure keeps its existing mapping unchanged", async () => {
@@ -2456,6 +2587,56 @@ test("a foreground started return whose owner fails later prints the log tails a
   expect(message).toContain("crashed");
 });
 
+test("after a started return each ready service and a later failure get their own line", async () => {
+  const { opts, state } = await fixture();
+  const serve = opts.dependencies.serve!;
+  let served = false;
+  opts.dependencies.serve = async (request) => {
+    await serve(request);
+    served = true;
+    request.onServiceReady?.("web");
+    request.onExitDiagnostic?.({
+      exitCode: 1,
+      nativeCode: "graph_service_failed",
+    });
+    return 1;
+  };
+  const invoke = opts.dependencies.invoke!;
+  // After the owner's cleanup the snapshot carries the failure record.
+  opts.dependencies.invoke = async (request) => {
+    const value = await invoke(request);
+    return served && request.args[1] === "inspect" && isRecord(value)
+      ? {
+          ...value,
+          failed_after_started: {
+            code: "graph_service_failed",
+            service: "web",
+            at: 1,
+            reason: "exited",
+            exit_code: 3,
+          },
+        }
+      : value;
+  };
+  const progress: string[] = [];
+  const failure = await startNativeProject({
+    ...opts,
+    waitForReady: false,
+    onProgress: (event) => {
+      if (event.phase === "service-ready") {
+        progress.push(`ready:${event.service}`);
+      } else if (event.phase === "service-failed") {
+        progress.push(`failed:${event.service} ${event.reason}`);
+      } else if (event.phase === "started") {
+        progress.push("started");
+      }
+    },
+  }).catch((error: unknown) => error);
+  expect(failure).toBeInstanceOf(Error);
+  expect(progress).toEqual(["started", "ready:web", "failed:web exited (3)"]);
+  expect(state.refused).toEqual([]);
+});
+
 test("failed services' output is printed with managed values redacted and never saved", async () => {
   const { opts, events } = await fixture();
   const invoke = opts.dependencies.invoke!;
@@ -2514,6 +2695,261 @@ test("failed services' output is printed with managed values redacted and never 
     expect(text).not.toContain("boot failed");
     expect(text).not.toContain("synthetic-secret");
   }
+});
+
+// HACK-2194: a service whose own command exits is its own failure, not the
+// runtime's code for a later engine call.
+for (const { exitCode, phrase } of [
+  { exitCode: 1, phrase: "exited with code 1 during startup" },
+  { exitCode: 0, phrase: "exited with code 0 before it was ready" },
+]) {
+  test(`a service that exits ${exitCode} during startup is reported as E_SERVICE_EXITED with its last lines`, async () => {
+    const { opts, events } = await fixture();
+    const invoke = opts.dependencies.invoke!;
+    let selectedRun = "";
+    opts.dependencies.serve = async (request) => {
+      selectedRun = request.run;
+      request.onStartupLogs?.([
+        {
+          service: "web",
+          stdout: "",
+          stderr: 'error: Script not found "dev" TOKEN=synthetic-secret',
+          truncated: false,
+          exitCode,
+        },
+        { service: "worker", stdout: "", stderr: "", truncated: false },
+      ]);
+      request.onExitDiagnostic?.({
+        exitCode: 1,
+        nativeCode: "engine_rejected",
+      });
+      throw new NativeRuntimeRequestError({
+        message:
+          "Native graph startup was interrupted or failed (engine_rejected); inspect owned state before retrying.",
+        nativeCode: "engine_rejected",
+      });
+    };
+    opts.dependencies.invoke = async (request) =>
+      request.args[1] === "inspect"
+        ? stoppedGraph({
+            run: selectedRun,
+            owner: "c".repeat(32),
+            namespace: "b".repeat(64),
+            planId: "a".repeat(64),
+            effectiveEnvName: null,
+            profiles: [],
+            aws: null,
+          })
+        : invoke(request);
+    const failure = await startNativeProject(opts).catch(
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(HackCliError);
+    const error = failure as HackCliError;
+    expect(error.code).toBe("E_SERVICE_EXITED");
+    expect(error.detail).toEqual({
+      reason: "service_exited",
+      services: [{ name: "web", exitCode }],
+      alsoFailed: ["worker"],
+      nativeCode: "engine_rejected",
+    });
+    const [headline, ...report] = error.message.split("\n");
+    expect(headline).toBe(
+      `Service web ${phrase}. Also failed during startup: worker. The failed start was stopped. Fix the service's command or configuration and run hack up again.`
+    );
+    expect(error.message).not.toContain("engine_rejected");
+    expect(error.message).not.toContain("retained");
+    expect(report).toEqual([
+      "Last output of failed services (at most 64 lines each; managed values redacted; not saved):",
+      "--- web stderr ---",
+      'error: Script not found "dev" TOKEN=[REDACTED]',
+      "--- worker ---",
+      "(no output)",
+    ]);
+    expect(error.message).not.toContain("synthetic-secret");
+    expect(events.at(-1)).toBe("cleanup");
+  });
+}
+
+/** A fresh start whose serve reports `logs` and fails with `failure`, cleanup confirmed. */
+async function confirmedFailedStart(
+  logs: readonly NativeStartupLogTail[],
+  failure: Error
+): Promise<unknown> {
+  const { opts } = await fixture();
+  const invoke = opts.dependencies.invoke!;
+  let selectedRun = "";
+  opts.dependencies.serve = async (request) => {
+    selectedRun = request.run;
+    request.onStartupLogs?.(logs);
+    throw failure;
+  };
+  opts.dependencies.invoke = async (request) =>
+    request.args[1] === "inspect"
+      ? stoppedGraph({
+          run: selectedRun,
+          owner: "c".repeat(32),
+          namespace: "b".repeat(64),
+          planId: "a".repeat(64),
+          effectiveEnvName: null,
+          profiles: [],
+          aws: null,
+        })
+      : invoke(request);
+  return await startNativeProject(opts).catch((error: unknown) => error);
+}
+
+test("a failed service without an exit status keeps the runtime's startup failure", async () => {
+  const failure = await confirmedFailedStart(
+    [{ service: "web", stdout: "", stderr: "killed", truncated: false }],
+    new NativeRuntimeRequestError({
+      message:
+        "Native graph startup was interrupted or failed (graph_service_failed); inspect owned state before retrying.",
+      nativeCode: "graph_service_failed",
+    })
+  );
+  expect(failure).toBeInstanceOf(NativeRuntimeRequestError);
+  expect((failure as Error).message).toContain("(graph_service_failed)");
+});
+
+test("a service that exited after the recorded startup failure is not reported as the cause", async () => {
+  // The runtime lists the recorded failure first: db never became healthy,
+  // and api exited because it could not connect to it.
+  const runtime = new NativeRuntimeRequestError({
+    message:
+      "Native graph startup was interrupted or failed (graph_service_failed); inspect owned state before retrying. Runtime: db is unhealthy.",
+    nativeCode: "graph_service_failed",
+    nativeMessage: "db is unhealthy.",
+  });
+  const failure = await confirmedFailedStart(
+    [
+      { service: "db", stdout: "", stderr: "", truncated: false },
+      {
+        service: "api",
+        stdout: "",
+        stderr: "connection refused",
+        truncated: false,
+        exitCode: 1,
+      },
+    ],
+    runtime
+  );
+  expect(failure).toBe(runtime);
+  expect((failure as Error).message).toContain("Runtime: db is unhealthy.");
+  expect((failure as Error).message).toContain("--- api stderr ---");
+  expect((failure as Error).message).not.toContain("E_SERVICE_EXITED");
+});
+
+for (const { name, inspect } of [
+  { name: "the final inspection fails", inspect: "throw" },
+  { name: "cleanup cannot be confirmed", inspect: "running" },
+] as const) {
+  test(`an exited service keeps the retained-state error when ${name}`, async () => {
+    const value = await fixture(false);
+    const { opts } = value;
+    failedStartupFixture(value);
+    const serve = opts.dependencies.serve!;
+    opts.dependencies.serve = async (request) => {
+      request.onStartupLogs?.([
+        {
+          service: "web",
+          stdout: "",
+          stderr: "exited",
+          truncated: false,
+          exitCode: 1,
+        },
+      ]);
+      return await serve(request);
+    };
+    if (inspect === "throw") {
+      const invoke = opts.dependencies.invoke!;
+      opts.dependencies.invoke = async (request) => {
+        if (request.args[1] === "inspect") {
+          throw new Error("synthetic inspection failure");
+        }
+        return await invoke(request);
+      };
+    }
+    const failure = await startNativeProject(opts).catch(
+      (error: unknown) => error
+    );
+    expect(failure).not.toBeInstanceOf(NativeServiceExitedError);
+    expect(failure).toBeInstanceOf(Error);
+    const message = (failure as Error).message;
+    expect(message).toContain("unconfirmed");
+    expect(message).not.toContain("The failed start was stopped");
+  });
+}
+
+test("only a confirmed-cleanup startup failure becomes E_SERVICE_EXITED", () => {
+  const startupFailure = new Error("startup");
+  const base = {
+    error: startupFailure,
+    startupFailure,
+    cleanupConfirmed: true,
+    aborted: false,
+    exited: [{ service: "web", exitCode: 2 }],
+    failed: ["web"],
+    nativeCode: "engine_rejected",
+  };
+  const exited = serviceExitedFailure(base);
+  expect(exited).toBeInstanceOf(HackCliError);
+  expect((exited as HackCliError).code).toBe("E_SERVICE_EXITED");
+  expect((exited as NativeServiceExitedError).original).toBe(startupFailure);
+  const stopped = new NativeRuntimeRequestError({
+    message: "Native runtime request was interrupted.",
+    stopSignal: "SIGTERM",
+  });
+  const cancelled = new NativeRuntimeRequestError({
+    message: "Native graph startup was cancelled (graph_cancelled).",
+    nativeCode: "graph_cancelled",
+  });
+  const namedDb = new NativeRuntimeRequestError({
+    message: "Native graph startup failed (graph_service_failed).",
+    nativeCode: "graph_service_failed",
+    nativeService: "db",
+  });
+  // Unconfirmed cleanup, a stop request, a child stopped by a signal, a
+  // cancellation, a later error, no exit, or an exit that is not the startup
+  // failure: unchanged.
+  for (const change of [
+    { cleanupConfirmed: false },
+    { aborted: true },
+    { error: stopped, startupFailure: stopped },
+    { nativeCode: "graph_cancelled" },
+    { error: cancelled, startupFailure: cancelled, nativeCode: undefined },
+    { error: new Error("cleanup") },
+    { exited: [] },
+    // The recorded failure (first tail) did not exit.
+    { failed: ["db", "web"] },
+    // The runtime names a service that did not exit.
+    { error: namedDb, startupFailure: namedDb, failed: ["web", "db"] },
+  ]) {
+    const original = change.error ?? startupFailure;
+    expect(serviceExitedFailure({ ...base, ...change })).toBe(original);
+  }
+  // The service the runtime names leads, even when it is not the first tail.
+  const namedApi = new NativeRuntimeRequestError({
+    message: "Native graph startup failed (engine_rejected).",
+    nativeCode: "engine_rejected",
+    nativeService: "api",
+  });
+  const led = serviceExitedFailure({
+    ...base,
+    error: namedApi,
+    startupFailure: namedApi,
+    exited: [
+      { service: "web", exitCode: 2 },
+      { service: "api", exitCode: 1 },
+    ],
+    failed: ["web", "api"],
+  });
+  expect((led as HackCliError).detail).toMatchObject({
+    services: [
+      { name: "api", exitCode: 1 },
+      { name: "web", exitCode: 2 },
+    ],
+  });
 });
 
 // Built at runtime so the synthetic PEM framing is not a key-shaped literal.
@@ -3005,7 +3441,12 @@ const httpsSelection = {
 };
 async function httpsFixture() {
   const result = await fixture(false);
-  const { opts } = result;
+  configureHttpsFixture(result.opts);
+  return result;
+}
+function configureHttpsFixture(
+  opts: Awaited<ReturnType<typeof fixture>>["opts"]
+) {
   const prepare = opts.dependencies.prepare!;
   const review = opts.dependencies.review!;
   const probe = {
@@ -3055,7 +3496,6 @@ async function httpsFixture() {
           },
         }),
     });
-  return result;
 }
 test("HTTPS selection requires all explicit canonical fields before effects", async () => {
   expect(parseNativeHttpsSelection({})).toBeUndefined();
@@ -3088,6 +3528,39 @@ test("unrouted graphs do not start the selected HTTPS frontend", async () => {
     throw new Error("unexpected frontend");
   };
   expect(await startNativeProject({ ...opts, https: httpsSelection })).toBe(0);
+});
+test("the first appended route joins shared HTTPS on the existing frontend lifetime", async () => {
+  const { opts, events } = await fixture(false);
+  const serve = opts.dependencies.serve!;
+  opts.dependencies.serve = async (request) =>
+    await serve({
+      ...request,
+      onReady: async () => {
+        await request.onReady();
+        expect(events).not.toContain("https-start");
+        request.onRoutesAdded?.();
+        request.onRoutesAdded?.();
+      },
+    });
+  opts.dependencies.https = async (selection) => {
+    events.push("https-start");
+    return {
+      identity: leaseIdentity(selection),
+      caPath: "/synthetic/root.crt",
+      httpsPort: 8443,
+      exited: new Promise(() => {}),
+      verifyHostname: async () => ({ statusCode: 200 }),
+      releaseAfterCleanup: async () => {
+        events.push("https-close");
+      },
+    };
+  };
+  expect(await startNativeProject({ ...opts, https: httpsSelection })).toBe(0);
+  expect(events.filter((event) => event === "https-start")).toHaveLength(1);
+  expect(events.indexOf("save")).toBeLessThan(events.indexOf("https-start"));
+  expect(events.indexOf("https-start")).toBeLessThan(
+    events.indexOf("https-close")
+  );
 });
 test("routed HTTPS verification precedes readiness and closes after graph cleanup", async () => {
   const { opts, events } = await httpsFixture();
@@ -4675,6 +5148,79 @@ test("lost shared HTTPS acquire reply retains intent and recovers only after gra
   }
 });
 
+test("a stop during a started return's HTTPS acquisition waits for it before cleanup (HACK-2707)", async () => {
+  // `hack down` right after `up -d`: the owner reaches its ready line, the
+  // frontend starts taking the shared HTTPS lease, and the stop ends the owner
+  // while that acquisition is still in flight (the shared owner is starting,
+  // its authority waiting for the lease the stop holds). Cleanup must wait for
+  // the acquisition to settle, then recover its intent, and only then
+  // acknowledge the lifetime. It must not report the refused acquire, which
+  // only says the graph is no longer ready, as an infrastructure failure.
+  for (const outcome of ["refused", "admitted"] as const) {
+    const { opts, events } = await httpsFixture();
+    let intent: ReturnType<typeof leaseIdentity> | undefined;
+    opts.dependencies.finalization = async (request) => {
+      const lifetime = await beginNativeProjectFinalization(request);
+      events.push(request.httpsLease ? "intent" : "lifetime");
+      return {
+        ...lifetime,
+        complete: async () => {
+          await lifetime.complete();
+          events.push("finalized");
+        },
+      };
+    };
+    opts.dependencies.https = async (selection) => {
+      // The shared owner takes a while to start (its authority waits out the
+      // stop's lease) before the intent and the acquire.
+      await Bun.sleep(150);
+      intent = leaseIdentity(selection);
+      await selection.onIntent?.(intent);
+      await Bun.sleep(50);
+      if (outcome === "refused") {
+        events.push("acquire-refused");
+        throw new Error("graph no longer ready");
+      }
+      events.push("acquire-admitted");
+      return {
+        identity: intent,
+        caPath: "/synthetic/root.crt",
+        httpsPort: 8443,
+        exited: new Promise(() => {}),
+        verifyHostname: async () => ({ statusCode: 200 }),
+        releaseAfterCleanup: async () => {
+          events.push("https-close");
+        },
+      };
+    };
+    opts.dependencies.recoverHttps = async ({ identity }) => {
+      if (!intent) {
+        throw new Error("missing acquire intent");
+      }
+      expect(identity).toEqual(intent);
+      events.push("recover-lease");
+    };
+    const progress: string[] = [];
+    expect(
+      await startNativeProject({
+        ...opts,
+        https: httpsSelection,
+        waitForReady: false,
+        onProgress: (event) => progress.push(event.phase),
+      })
+    ).toBe(0);
+    const settled =
+      outcome === "refused" ? "acquire-refused" : "acquire-admitted";
+    const cleanup = outcome === "refused" ? "recover-lease" : "https-close";
+    expect(events).toContain("intent");
+    expect(events.indexOf("intent")).toBeLessThan(events.indexOf(settled));
+    expect(events.indexOf(settled)).toBeLessThan(events.indexOf(cleanup));
+    expect(events.indexOf(cleanup)).toBeLessThan(events.indexOf("finalized"));
+    expect(events.filter((event) => event === cleanup)).toHaveLength(1);
+    expect(progress).not.toContain("routes-not-answering");
+  }
+});
+
 test("restart callback follows ready and acknowledgement follows all finalizers", async () => {
   const { opts, events } = await httpsFixture();
   opts.dependencies.finalization = async (request) => {
@@ -5940,7 +6486,9 @@ test("retained startup asks the runtime for each build, a restart's resolved ima
   const retained = `sha256:${"e".repeat(64)}`;
   const rebuilt = `sha256:${"7".repeat(64)}`;
   const previous = process.env.HACK_NATIVE_BUILDS;
-  process.env.HACK_NATIVE_BUILDS = "1";
+  // Unset: builds are on by default (HACK-2532), so this reaches the
+  // in-process admission path with no opt-in.
+  Reflect.deleteProperty(process.env, "HACK_NATIVE_BUILDS");
   try {
     for (const [restart, reused] of [
       [false, false],
@@ -7429,8 +7977,14 @@ function ownerExitedRefusal() {
     message: "The run's foreground owner exited.",
   });
 }
-async function stoppedPoolUnderRunFixture(poolPhase: "stopped" | "running") {
+async function stoppedPoolUnderRunFixture(
+  poolPhase: "stopped" | "running",
+  routed = false
+) {
   const { opts, events } = await retainedFinalizationFixture();
+  if (routed) {
+    configureHttpsFixture(opts);
+  }
   const saved = await opts.dependencies.load!(opts.scope);
   await acknowledgeRetainedFrontend(opts.scope, saved!);
   let recovered = false;
@@ -7512,8 +8066,9 @@ test("up on a pool whose provider exited under a running record recovers it with
     return await invoke(request);
   };
   expect(await startNativeProject(start)).toBe(0);
-  expect(events.slice(0, 4)).toEqual([
+  expect(events.slice(0, 5)).toEqual([
     "graph retained-preflight owner running",
+    "graph inspect",
     "runtime status exited",
     "runtime recover",
     "graph retained-preflight refused",
@@ -7525,8 +8080,1370 @@ test("up on a pool whose provider exited under a running record recovers it with
   ).toHaveLength(1);
 });
 
-test("up keeps the owner-exited refusal on a running pool without recovery or runtime up", async () => {
+// HACK-2732: two projects' `hack up -d` on a stopped pool. This start's
+// preflight selected the stopped pool; the other start booted it before this
+// one's `runtime up` held the startup lease.
+async function changedPoolFixture(refusals: readonly string[]) {
+  const { opts, events, saved } = await retainedFinalizationFixture();
+  await acknowledgeRetainedFrontend(opts.scope, saved);
+  const invoke = opts.dependencies.invoke!;
+  const selections: string[] = [];
+  let peerBooted = false;
+  opts.dependencies.invoke = async (request) => {
+    if (request.args[1] === "retained-preflight") {
+      events.push(
+        `graph retained-preflight ${peerBooted ? "running" : "stopped"}`
+      );
+      return {
+        ...retainedPreflight(saved, peerBooted ? "running" : "stopped"),
+        selection: (peerBooted ? "8" : "7").repeat(64),
+      };
+    }
+    if (request.args[0] === "runtime" && request.args[1] === "up") {
+      const at = request.args.indexOf("--expect-retained-selection");
+      selections.push(request.args[at + 1] ?? "");
+      const refusal = refusals[selections.length - 1];
+      if (refusal) {
+        peerBooted = true;
+        events.push(`runtime up ${refusal}`);
+        throw new NativeRuntimeRequestError({
+          nativeCode: refusal,
+          message: `Native runtime request failed (${refusal}).`,
+        });
+      }
+    }
+    return await invoke(request);
+  };
+  return { opts, events, selections };
+}
+
+test("a retained start whose pool another start booted takes its selection again and joins the running pool (HACK-2732)", async () => {
+  const { opts, events, selections } = await changedPoolFixture([
+    "graph_retained_pool_changed",
+  ]);
+  expect(await startNativeProject(opts)).toBe(0);
+  expect(selections).toEqual(["7".repeat(64), "8".repeat(64)]);
+  const at = events.indexOf("runtime up graph_retained_pool_changed");
+  expect(events.slice(at, at + 4)).toEqual([
+    "runtime up graph_retained_pool_changed",
+    "graph retained-preflight running",
+    "graph inspect",
+    "runtime up",
+  ]);
+  expect(events.indexOf("graph retained-preflight stopped")).toBeLessThan(at);
+  expect(events).toContain("save");
+});
+
+test("a retained start retries a changed pool once, and never another refusal (HACK-2732)", async () => {
+  for (const refusals of [
+    ["graph_retained_pool_changed", "graph_retained_pool_changed"],
+    // A replaced owner, token or disk.
+    ["graph_retained_startup"],
+  ]) {
+    const { opts, events, selections } = await changedPoolFixture(refusals);
+    const error = await startNativeProject(opts).catch(
+      (caught: unknown) => caught
+    );
+    expect(String(error)).toContain(refusals.at(-1) ?? "");
+    expect(selections).toHaveLength(refusals.length);
+    expect(
+      events.filter((event) => event.startsWith("graph retained-preflight"))
+    ).toHaveLength(refusals.length);
+    expect(events).not.toContain("save");
+  }
+});
+
+test.each([
+  { routed: true },
+  { routed: false },
+])("detached recovery only retires after its own provider exits (routed: $routed)", async ({
+  routed,
+}) => {
+  const { start } = await stoppedPoolUnderRunFixture("stopped", routed);
+  const previousBoot = "12345678-1234-1234-1234-123456789abc";
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  const token = "c".repeat(32);
+  const oldPid = 1234;
+  const newPid = 2345;
+  let pid = oldPid;
+  let newProviderGone = false;
+  let exits = 0;
+  let leases = 0;
+  let serveArgs: readonly string[] | undefined;
+  const ready = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const exit = Promise.withResolvers<void>();
+  start.dependencies.watchPool = (options) =>
+    watchNativeStartPool({
+      ...options,
+      checkMs: 5,
+      graceMs: () =>
+        typeof options.graceMs === "function" && options.graceMs() === 0
+          ? 0
+          : 100,
+      read: async () => ({
+        phase: "running",
+        token,
+        guest_boot_id: pid === oldPid ? previousBoot : boot,
+        process: { pid },
+      }),
+      gone: (candidate) => candidate === oldPid || newProviderGone,
+    });
+  const invoke = start.dependencies.invoke!;
+  start.dependencies.invoke = async (request) => {
+    if (request.args[0] === "runtime" && request.args[1] === "up") {
+      pid = newPid;
+      return { phase: "running", process_alive: true, guest_boot_id: boot };
+    }
+    if (
+      request.args[0] === "runtime" &&
+      request.args[1] === "status" &&
+      pid === newPid
+    ) {
+      return { phase: "running", process_alive: true, guest_boot_id: boot };
+    }
+    return await invoke(request);
+  };
+  start.dependencies.https = async (selection) => {
+    expect(selection.pool.bootId).toBe(boot);
+    leases++;
+    return {
+      identity: leaseIdentity(selection),
+      caPath: "/synthetic/ca",
+      httpsPort: selection.httpsPort,
+      exited: new Promise(() => {}),
+      verifyHostname: async () => ({ statusCode: 200 }),
+      releaseAfterCleanup: async () => {},
+    };
+  };
+  const serve = start.dependencies.serve!;
+  start.dependencies.serve = async (request) => {
+    serveArgs = request.args;
+    return await serve({
+      ...request,
+      onReady: async () => {
+        await request.onReady();
+        ready.resolve();
+        await stopped.promise;
+      },
+    });
+  };
+  const attempt = startNativeProject({
+    ...start,
+    ...(routed ? { https: httpsSelection } : {}),
+    watchPool: true,
+    exitOnPoolEnd: () => {
+      exits++;
+      exit.resolve();
+    },
+    recoverStoppedPool: async () => {
+      // Let an eager watch observe the exited provider before the VM is replaced.
+      await Bun.sleep(25);
+      await start.recoverStoppedPool();
+    },
+  });
+  try {
+    await Promise.race([ready.promise, attempt]);
+    expect(leases).toBe(routed ? 1 : 0);
+    await Bun.sleep(150);
+    expect(exits).toBe(0);
+    const bootArg = serveArgs?.indexOf("--expect-boot") ?? -1;
+    expect(bootArg).toBeGreaterThanOrEqual(0);
+    expect(serveArgs?.[bootArg + 1]).toBe(boot);
+    newProviderGone = true;
+    await Promise.race([exit.promise, Bun.sleep(250)]);
+    expect(exits).toBe(1);
+  } finally {
+    stopped.resolve();
+    await attempt;
+  }
+});
+
+/**
+ * How long a foreground start may outlive its lost VM (HACK-2096): one pool
+ * check, the in-progress grace, and margin. The production constants must fit.
+ */
+const FOREGROUND_POOL_END_BOUND_MS = 15_000;
+
+test("the foreground lost-VM bound covers one pool check and the grace", () => {
+  expect(NATIVE_START_POOL_CHECK_MS + NATIVE_START_POOL_GRACE_MS).toBeLessThan(
+    FOREGROUND_POOL_END_BOUND_MS
+  );
+});
+
+/**
+ * HACK-2096: a foreground start whose provider VM is killed under it. Before,
+ * only a detached owner watched its pool, so the foreground waited on a graph
+ * owner in a lost VM and never exited. Now it names the lost VM and what to run
+ * next, then exits non-zero: at once when ready, after the grace otherwise.
+ *
+ * - `serving`: ready, nothing left to finish.
+ * - `graph-ready`: the runtime reported the graph ready and the run is mapped,
+ *   and the frontend's own readiness work (here the caller's `onReady`, where
+ *   `hack restart` retires its intent) still runs. The run is retired across
+ *   boots by `hack down --recover`, which also retires a restart still pending.
+ * - `ready-unmapped`: a started return whose runtime frame came, but whose
+ *   mapping save is still running (review L4). `down` would find no run, so
+ *   it is still the requested stage, not the ready one.
+ * - `starting`: services requested by a fresh `up`, lost before the graph
+ *   was ready. No run record exists for `hack down --recover` to find, so the
+ *   message names no command (a resumed run's names down, then up: HACK-2714).
+ * - `preparing` / `preparing-restore`: lost during image pulls, before any
+ *   service was requested (review M1). A fresh `up` has no run record, so the
+ *   message names `hack up` alone; a restore (a restart's replacement, or a
+ *   resumed retained run) names `hack down --recover`, then `hack up`.
+ *
+ * Every case runs `beforeLostExit` (a restart releases its lock there) once,
+ * after the startup observation finished and before the exit.
+ */
+test.each([
+  { stage: "serving" },
+  { stage: "graph-ready" },
+  { stage: "ready-unmapped" },
+  { stage: "starting" },
+  { stage: "preparing" },
+  { stage: "preparing-restore" },
+] as const)("a foreground start exits non-zero when its provider VM dies ($stage)", async ({
+  stage,
+}) => {
+  const { opts } = await fixture(false);
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  const pid = 2345;
+  const graceMs = 40;
+  let providerGone = false;
+  let watched: string | undefined;
+  const warnings: string[] = [];
+  const exits: number[] = [];
+  const order: string[] = [];
+  const reached = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const exited = Promise.withResolvers<void>();
+  opts.dependencies.warn = (line) => void warnings.push(line);
+  if (stage === "preparing" || stage === "preparing-restore") {
+    // Lost while the start acquires its images.
+    const retainedImages = opts.dependencies.retainedImages!;
+    opts.dependencies.retainedImages = async (request) => {
+      reached.resolve();
+      await released.promise;
+      return await retainedImages(request);
+    };
+  }
+  if (stage === "ready-unmapped") {
+    // The mapping save of a started return is still in flight.
+    const save = opts.dependencies.save!;
+    opts.dependencies.save = async (request) => {
+      reached.resolve();
+      await released.promise;
+      return await save(request);
+    };
+  }
+  opts.dependencies.watchPool = (options) => {
+    watched = options.bootId;
+    return watchNativeStartPool({
+      ...options,
+      checkMs: 5,
+      // Keep the production choice (0 once ready), with a short in-progress grace.
+      graceMs: () =>
+        typeof options.graceMs === "function" && options.graceMs() === 0
+          ? 0
+          : graceMs,
+      read: async () => ({
+        phase: "running",
+        token: "c".repeat(32),
+        guest_boot_id: boot,
+        process: { pid },
+      }),
+      gone: (candidate) => candidate === pid && providerGone,
+    });
+  };
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) =>
+    request.args[0] === "runtime" && request.args[1] === "up"
+      ? { phase: "running", process_alive: true, guest_boot_id: boot }
+      : await invoke(request);
+  const serve = opts.dependencies.serve!;
+  opts.dependencies.serve = async (request) => {
+    if (stage === "starting") {
+      // The VM is lost while the owner is still starting its services.
+      reached.resolve();
+      await released.promise;
+      return 1;
+    }
+    return await serve({
+      ...request,
+      onReady: async () => {
+        await request.onReady();
+        if (stage === "serving") {
+          reached.resolve();
+          await released.promise;
+        }
+      },
+    });
+  };
+  const started = performance.now();
+  // No watchPool option: a foreground start watches by default.
+  const attempt = startNativeProject({
+    ...opts,
+    ...(stage === "graph-ready"
+      ? {
+          // The caller's readiness work, which runs before `ready` progress.
+          onReady: async () => {
+            reached.resolve();
+            await released.promise;
+          },
+        }
+      : {}),
+    // A started return: the mapping is saved after the runtime's frame.
+    ...(stage === "ready-unmapped" ? { waitForReady: false } : {}),
+    // A restart's replacement (or a resumed retained run) has a run record.
+    ...(stage === "preparing-restore"
+      ? {
+          restore: {
+            run: "1".repeat(32),
+            owner: "c".repeat(32),
+            namespace: "b".repeat(64),
+            planId: "a".repeat(64),
+          },
+        }
+      : {}),
+    beforeLostExit: async () => {
+      order.push("beforeLostExit");
+    },
+    exitOnPoolEnd: () => {
+      order.push("exit");
+      exits.push(performance.now() - started);
+      exited.resolve();
+    },
+  });
+  try {
+    await Promise.race([reached.promise, attempt]);
+    expect(watched).toBe(boot);
+    await Bun.sleep(30);
+    expect(exits).toEqual([]);
+    expect(warnings.join("\n")).not.toContain("native runtime VM");
+    const killedAt = performance.now();
+    providerGone = true;
+    await Promise.race([
+      exited.promise,
+      Bun.sleep(FOREGROUND_POOL_END_BOUND_MS),
+    ]);
+    expect(exits).toHaveLength(1);
+    expect(order).toEqual(["beforeLostExit", "exit"]);
+    const elapsed = performance.now() - killedAt;
+    expect(elapsed).toBeLessThan(FOREGROUND_POOL_END_BOUND_MS);
+    if (stage === "serving") {
+      // Ready: nothing left to finish, so no grace (checks every 5 ms).
+      expect(elapsed).toBeLessThan(graceMs);
+    } else {
+      // Still starting or finishing readiness: the start keeps its grace.
+      expect(elapsed).toBeGreaterThanOrEqual(graceMs - 5);
+    }
+    const message = warnings.find((line) => line.includes("native runtime VM"));
+    expect(message).toContain(`pid ${pid}`);
+    expect(message).toContain(boot);
+    expect(message).toContain("exit code 1");
+    expect(message).not.toContain("hack restart");
+    if (stage === "starting" || stage === "ready-unmapped") {
+      expect(message).not.toContain("hack down");
+      expect(message).not.toContain("hack up");
+      expect(message).toContain("Keep this native home unchanged");
+    } else if (stage === "preparing") {
+      expect(message).not.toContain("hack down");
+      expect(message?.split("\n").at(-1)).toBe(
+        "Run hack up to start it again."
+      );
+    } else if (stage === "preparing-restore") {
+      expect(message).toContain(
+        "Run hack down --recover to retire the interrupted start with the run's data kept, then hack up to start it again."
+      );
+    } else {
+      expect(message).toContain(
+        "Run hack down --recover to retire this run with its data kept, then hack up to start it again."
+      );
+    }
+  } finally {
+    released.resolve();
+    await attempt.catch(() => undefined);
+  }
+  // The start settling afterwards never exits a second time.
+  expect(exits).toHaveLength(1);
+});
+
+/**
+ * HACK-2096 real-VM review: on a real VM the start's own error path reports a
+ * lost provider within 0.13 to 1.6 s, before the pool watch's check and grace,
+ * so the stage message never printed: a restart lost in its image pull said
+ * only `process_identity_unavailable`, a resumed `up` said "Image preparation
+ * failed ... hack up" (which refuses), and a started return said the generic
+ * cleanup text. Every path now goes through `classifyNativeLostProvider` and
+ * fails with the stage message, from the stage the graph reached. Here the
+ * watch never fires, as when the start error wins the race.
+ *
+ * - `request`: a runtime request refused `process_identity_unavailable`.
+ * - `image`: image preparation reported that code for an image.
+ * - `unwind`: the serve request failed, before or after a started return.
+ * - `record`: the error names no code, but the pool record shows the watched
+ *   boot's provider pid gone.
+ */
+test.each([
+  { path: "request", stage: "preparing-restore" },
+  { path: "image", stage: "preparing" },
+  { path: "image", stage: "preparing-restore" },
+  { path: "unwind", stage: "requested" },
+  { path: "unwind", stage: "ready" },
+  { path: "unwind", stage: "started" },
+  { path: "record", stage: "preparing" },
+] as const)("a start error from a lost provider fails with the stage message ($path, $stage)", async ({
+  path,
+  stage,
+}) => {
+  const { opts } = await fixture(false);
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  const pid = 2345;
+  const lostRequest = () =>
+    new NativeRuntimeRequestError({
+      message:
+        "Native runtime request failed (process_identity_unavailable); inspect owned state before retrying.",
+      nativeCode: "process_identity_unavailable",
+    });
+  let watched: string | undefined;
+  // The watch is bound but never fires: the start error wins.
+  opts.dependencies.watchPool = (options) => {
+    watched = options.bootId;
+    return () => undefined;
+  };
+  opts.dependencies.classifyLostProvider = (options) =>
+    classifyNativeLostProvider({
+      ...options,
+      read: async () => ({
+        phase: "running",
+        token: "c".repeat(32),
+        guest_boot_id: boot,
+        process: { pid },
+      }),
+      gone: (candidate) => candidate === pid,
+    });
+  // Once the VM is lost, every later runtime request refuses, so the start's
+  // own unwind cannot confirm its cleanup (the real-VM row: "Native foreground
+  // exit cleanup is unconfirmed ... process_identity_unavailable").
+  let vmLost = false;
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (request.args[0] === "runtime" && request.args[1] === "up") {
+      return { phase: "running", process_alive: true, guest_boot_id: boot };
+    }
+    if (vmLost) {
+      throw lostRequest();
+    }
+    return await invoke(request);
+  };
+  let original: unknown;
+  if (path === "request") {
+    opts.dependencies.review = async () => {
+      original = lostRequest();
+      throw original;
+    };
+  } else if (path === "image" || path === "record") {
+    opts.dependencies.retainedImages = async () => {
+      original =
+        path === "image"
+          ? new NativeImageBatchError([
+              {
+                reference: "docker.io/library/python:3.10-alpine",
+                code: "process_identity_unavailable",
+                reason: "Cannot establish native provider process identity",
+                recovery: "Inspect hack doctor, then retry hack up.",
+                services: ["web"],
+              },
+            ])
+          : new Error("synthetic image read failure");
+      throw original;
+    };
+  } else {
+    const serve = opts.dependencies.serve!;
+    opts.dependencies.serve = async (request) => {
+      if (stage === "ready") {
+        // A started return (mapped), then the owner's ready line, then
+        // the owner's request fails.
+        await serve(request);
+      } else if (stage === "started") {
+        // Real-VM row 2: a started return (mapped) whose owner never
+        // reached its ready line; the runtime has not confirmed the start.
+        await request.onReady();
+      }
+      vmLost = true;
+      original = lostRequest();
+      throw original;
+    };
+  }
+  const failure = await startNativeProject({
+    ...opts,
+    ...(stage === "ready" || stage === "started"
+      ? { waitForReady: false }
+      : {}),
+    ...(stage === "preparing-restore"
+      ? {
+          restore: {
+            run: "1".repeat(32),
+            owner: "c".repeat(32),
+            namespace: "b".repeat(64),
+            planId: "a".repeat(64),
+          },
+        }
+      : {}),
+  }).then(
+    () => undefined,
+    (error: unknown) => error
+  );
+  expect(watched).toBe(boot);
+  expect(failure).toBeInstanceOf(NativeForegroundVmLostError);
+  const lost = failure as NativeForegroundVmLostError;
+  if (path === "request" || path === "image" || path === "record") {
+    // The thrown error is the original one, kept as the cause.
+    expect(lost.cause).toBe(original);
+  }
+  expect(lost.end).toEqual({ bootId: boot, providerPid: pid });
+  // The stage message, then the start's own error on one cause line (round-4
+  // review: a misclassification stays diagnosable).
+  const lines = lost.message.split("\n");
+  const causeLine = lines.at(-1) ?? "";
+  const advice = lines.slice(0, -1).join("\n");
+  expect(causeLine.startsWith("(cause: ")).toBe(true);
+  if (path === "unwind") {
+    // The start's own unwind error (real-VM row 2's shape), whichever of its
+    // cleanup refusals the fixture reaches.
+    expect(causeLine.startsWith("(cause: Native foreground ")).toBe(true);
+  } else if (original instanceof Error) {
+    expect(causeLine).toContain(original.message.split("\n")[0]!);
+  }
+  expect(advice).toContain(`pid ${pid}`);
+  expect(advice).toContain("exit code 1");
+  expect(advice).not.toContain("hack restart");
+  expect(advice).not.toContain("Image preparation failed");
+  if (stage === "preparing") {
+    expect(lost.loss).toEqual({ stage: "preparing", recorded: false });
+    expect(advice).not.toContain("hack down");
+    expect(lines.at(-2)).toBe("Run hack up to start it again.");
+  } else if (stage === "preparing-restore") {
+    expect(lost.loss).toEqual({ stage: "preparing", recorded: true });
+    expect(advice).toContain(
+      "Run hack down --recover to retire the interrupted start with the run's data kept, then hack up to start it again."
+    );
+  } else if (stage === "requested" || stage === "started") {
+    expect(lost.loss).toEqual({ stage: "requested", recorded: false });
+    expect(advice).not.toContain("hack down");
+    expect(advice).toContain("Keep this native home unchanged");
+    // A fresh `up` has no run to retire, so the cause names no step either.
+    expect(causeLine).not.toContain("hack down");
+  } else {
+    expect(lost.loss).toEqual({ stage: "ready" });
+    expect(advice).toContain(
+      "Run hack down --recover to retire this run with its data kept, then hack up to start it again."
+    );
+  }
+});
+
+/**
+ * Round-4 review: the runtime also reports `process_identity_unavailable` for
+ * failures on a healthy VM (an image build's context snapshot, an incarnation
+ * read, a helper scan). A live provider on the watched boot vetoes the code.
+ */
+test.each([
+  { error: "plain" },
+  { error: "lost-provider code" },
+] as const)("a start error on a live VM keeps its own message ($error)", async ({
+  error,
+}) => {
+  const { opts } = await fixture(false);
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  opts.dependencies.watchPool = () => () => undefined;
+  opts.dependencies.classifyLostProvider = (options) =>
+    classifyNativeLostProvider({
+      ...options,
+      read: async () => ({
+        phase: "running",
+        token: "c".repeat(32),
+        guest_boot_id: boot,
+        process: { pid: 2345 },
+      }),
+      gone: () => false,
+    });
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) =>
+    request.args[0] === "runtime" && request.args[1] === "up"
+      ? { phase: "running", process_alive: true, guest_boot_id: boot }
+      : await invoke(request);
+  const original =
+    error === "plain"
+      ? new Error("synthetic image read failure")
+      : new NativeImageBatchError([
+          {
+            reference: "docker.io/library/python:3.10-alpine",
+            code: "process_identity_unavailable",
+            reason: "Cannot establish native provider process identity",
+            recovery: "Inspect hack doctor, then retry hack up.",
+            services: ["web"],
+          },
+        ]);
+  opts.dependencies.retainedImages = async () => {
+    throw original;
+  };
+  await expect(startNativeProject(opts)).rejects.toBe(original);
+});
+
+/**
+ * HACK-2096 real-VM row 6 at c624229e: `hack restart` pulls images in its
+ * preflight, before it saves its intent or stops anything, so a provider killed
+ * there printed only the raw `process_identity_unavailable`. The preflight now
+ * runs through `routeNativeLostVm`, with the stage its restart is in.
+ */
+test("a restart preflight lost with its VM fails with the stage message", async () => {
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  const running = {
+    phase: "running",
+    token: "c".repeat(32),
+    guest_boot_id: boot,
+    process: { pid: 2345 },
+  };
+  const original = new NativeRuntimeRequestError({
+    message:
+      "Native runtime request failed (process_identity_unavailable); inspect owned state before retrying.",
+    nativeCode: "process_identity_unavailable",
+  });
+  const route = (gone: boolean, record: unknown = running) =>
+    routeNativeLostVm({
+      home: "/unused",
+      loss: restartPreflightLossStage({
+        cleanedRetry: false,
+        preparedRetry: false,
+      }),
+      read: async () => record,
+      classify: (options) =>
+        classifyNativeLostProvider({
+          ...options,
+          read: async () => record,
+          gone: () => gone,
+        }),
+      run: async () => {
+        throw original;
+      },
+    }).then(
+      () => undefined,
+      (error: unknown) => error
+    );
+  const lost = await route(true);
+  expect(lost).toBeInstanceOf(NativeForegroundVmLostError);
+  expect((lost as NativeForegroundVmLostError).loss).toEqual({
+    stage: "ready",
+  });
+  expect((lost as Error).message).toContain(
+    "Run hack down --recover to retire this run with its data kept, then hack up to start it again."
+  );
+  expect((lost as Error).message).toContain(
+    "(cause: Native runtime request failed (process_identity_unavailable)"
+  );
+  // A live provider keeps the preflight's own error, code and all.
+  expect(await route(false)).toBe(original);
+  // No running boot when the preflight began: nothing to classify against.
+  expect(await route(true, { phase: "stopped", token: "c".repeat(32) })).toBe(
+    original
+  );
+});
+
+/**
+ * HACK-2096 real-VM row 7 at c624229e: after a fresh `up` lost its VM, the
+ * `hack up` its message names failed at once: `runtime up` refused
+ * `process_identity_unavailable` because the dead provider's record still said
+ * `running`, and a fresh start has no retained preflight to trigger the
+ * HACK-2579 recovery. `runtime up` now recovers an exited provider first, once.
+ */
+test.each([
+  { status: "process-exited", recovers: true },
+  { status: "running", recovers: false },
+] as const)("a fresh up recovers an exited provider before runtime up ($status)", async ({
+  status,
+  recovers,
+}) => {
+  const { opts, events } = await fixture(false);
+  const notices: string[] = [];
+  opts.dependencies.warn = (line) => void notices.push(line);
+  let ups = 0;
+  let recovered = false;
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    const [area, command] = request.args;
+    if (area === "runtime" && command === "up") {
+      ups++;
+      events.push("runtime up");
+      if (!recovered) {
+        throw new NativeRuntimeRequestError({
+          message:
+            "Native runtime request failed (process_identity_unavailable); inspect owned state before retrying.",
+          nativeCode: "process_identity_unavailable",
+        });
+      }
+      return { phase: "running", process_alive: true };
+    }
+    if (area === "runtime" && command === "status") {
+      events.push(`runtime status ${status}`);
+      return { phase: status, process_alive: status === "running" };
+    }
+    if (area === "runtime" && command === "recover") {
+      events.push("runtime recover");
+      recovered = true;
+      return { phase: "recovered-unclean" };
+    }
+    return await invoke(request);
+  };
+  const started = startNativeProject({ ...opts, watchPool: false });
+  if (recovers) {
+    expect(await started).toBe(0);
+    expect(ups).toBe(2);
+    expect(events).toContain("runtime recover");
+    expect(notices).toContain(NATIVE_EXITED_RUNTIME_NOTICE);
+  } else {
+    await expect(started).rejects.toBeInstanceOf(NativeRuntimeRequestError);
+    expect(ups).toBe(1);
+    expect(events).not.toContain("runtime recover");
+  }
+});
+
+test("a failed exited-provider recovery says so, then keeps the original refusal", async () => {
+  const { opts } = await fixture(false);
+  const notices: string[] = [];
+  opts.dependencies.warn = (line) => void notices.push(line);
+  const original = new NativeRuntimeRequestError({
+    message:
+      "Native runtime request failed (process_identity_unavailable); inspect owned state before retrying.",
+    nativeCode: "process_identity_unavailable",
+  });
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    const [area, command] = request.args;
+    if (area === "runtime" && command === "up") {
+      throw original;
+    }
+    if (area === "runtime" && command === "status") {
+      return { phase: "process-exited", process_alive: false };
+    }
+    if (area === "runtime" && command === "recover") {
+      throw new Error("synthetic recovery failure");
+    }
+    return await invoke(request);
+  };
+  await expect(startNativeProject({ ...opts, watchPool: false })).rejects.toBe(
+    original
+  );
+  expect(
+    notices.filter((line) => line === NATIVE_EXITED_RUNTIME_RECOVERY_FAILED)
+  ).toHaveLength(1);
+});
+
+/** The run a lost start's selection is read for, and a full reply for it. */
+const lostRun = { run: "1".repeat(32), owner: "2".repeat(32) };
+function foregroundOwnerReply(
+  selected: Record<string, unknown>
+): Record<string, unknown> {
+  return {
+    version: 1,
+    run: lostRun.run,
+    owner: lostRun.owner,
+    receipt_sha256: "c".repeat(64),
+    foreground: "exited",
+    live_owner_recovery: null,
+    ...selected,
+  };
+}
+const lostRuntime = { home: "/unused" } as Parameters<
+  typeof nativeLostStartRetirable
+>[0]["runtime"];
+
+test.each([
+  {
+    name: "settled",
+    selected: { phase: "failed-retained", cross_boot_start: true },
+    retirable: true,
+  },
+  // #1273 review: dependency services still `Prepared`.
+  {
+    name: "unsettled",
+    selected: { phase: "failed-retained", cross_boot_start: false },
+    retirable: false,
+  },
+  // Real VM at d19aa31a (the `restoring` variant: graph owner and provider
+  // killed together): the restore had started every service, so the receipt
+  // was `started-observed` (`started_from: restoring`), a live phase the
+  // recovery admits, while `cross_boot_start` is false for it.
+  {
+    name: "started restore",
+    selected: {
+      phase: "started-observed",
+      cross_boot_start: false,
+      live_owner_recovery: null,
+    },
+    retirable: true,
+  },
+  { name: "ready", selected: { phase: "ready-observed" }, retirable: true },
+  // HACK-2746: a stop interrupted inside its enrolled relay cleanup.
+  {
+    name: "interrupted stop",
+    selected: { phase: "cleanup-intent", cross_boot_stop: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent without cross_boot_stop",
+    selected: { phase: "cleanup-intent", cross_boot_stop: false },
+    retirable: false,
+  },
+  // HACK-2731: a live run with no published port and an unsettled relay
+  // startup, which the runtime refuses (`relay_owner_refused`).
+  {
+    name: "started, relay unprovable",
+    selected: { phase: "started-observed", cross_boot_relay: false },
+    retirable: false,
+  },
+  {
+    name: "started, relay provable",
+    selected: { phase: "started-observed", cross_boot_relay: true },
+    retirable: true,
+  },
+  // A pending same-boot recovery resumes only in its own boot.
+  {
+    name: "same-boot recovery pending",
+    selected: { phase: "ready-observed", live_owner_recovery: "a".repeat(64) },
+    retirable: false,
+  },
+  {
+    name: "restart in progress",
+    selected: { phase: "restarting" },
+    retirable: false,
+  },
+  // An older runtime that does not report it, or a failed selection.
+  { name: "older runtime", selected: { phase: "restoring" }, retirable: false },
+  { name: "no phase", selected: { phase: undefined }, retirable: false },
+  { name: "failed selection", selected: undefined, retirable: false },
+  // HACK-2731: the reply is read by the down's own parser, so a reply the down
+  // refuses never names it. Before, each of these was read as retirable.
+  {
+    name: "another version",
+    selected: { phase: "ready-observed", version: 2 },
+    retirable: false,
+  },
+  {
+    name: "another owner",
+    selected: { phase: "ready-observed", owner: "9".repeat(32) },
+    retirable: false,
+  },
+  {
+    name: "pending recovery not a digest",
+    selected: { phase: "ready-observed", live_owner_recovery: "pending" },
+    retirable: false,
+  },
+  {
+    name: "pending recovery not a string",
+    selected: { phase: "ready-observed", live_owner_recovery: 7 },
+    retirable: false,
+  },
+  {
+    name: "no receipt digest",
+    selected: { phase: "ready-observed", receipt_sha256: undefined },
+    retirable: false,
+  },
+])("a recorded run lost before ready is retirable only as the runtime admits it ($name)", async ({
+  selected,
+  retirable,
+}) => {
+  const calls: string[][] = [];
+  const loss = await nativeLostStartRetirable({
+    loss: { stage: "requested", recorded: true },
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async (request: { args: readonly string[] }) => {
+      calls.push([...request.args]);
+      if (selected === undefined) {
+        throw new Error("selection failed");
+      }
+      return foregroundOwnerReply(selected);
+    }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"],
+  });
+  expect(loss).toEqual({ stage: "requested", recorded: true, retirable });
+  expect(calls).toEqual([
+    ["graph", "foreground-owner", "--run-id", lostRun.run, "--json"],
+  ]);
+});
+
+test.each([
+  // HACK-2731: the ready-stage advice had the same gap before #1273.
+  {
+    name: "relay unprovable",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+      cross_boot_relay: false,
+    }),
+    expected: { stage: "ready", retirable: false, withheld: "relay" },
+  },
+  {
+    name: "relay provable",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // An older runtime does not report it: retired as before.
+  {
+    name: "older runtime",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      foreground: "running",
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // #1279 review: a ready-stage loss whose receipt is not live is not refused
+  // for `cross_boot_relay`. HACK-2746 (real VM, 3 of 3): a VM lost during the
+  // owner's own stop leaves `cleanup-intent`, which the runtime finishes across
+  // the boot only with `cross_boot_stop` (or once a dead-owner recovery of it
+  // is selected); without it the down was refused (`runtime_not_running`), so
+  // no command is named for it.
+  {
+    name: "owner's stop, cleanup-intent with a dead-owner hint",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: true,
+      dead_owner_recovery: "d".repeat(64),
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  {
+    name: "owner's stop, cleanup-intent finished across the boot",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: false,
+      cross_boot_stop: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  {
+    name: "owner's stop, cleanup-intent the runtime refuses",
+    reply: foregroundOwnerReply({
+      phase: "cleanup-intent",
+      cross_boot_relay: true,
+      cross_boot_stop: false,
+    }),
+    expected: { stage: "ready", retirable: false, withheld: "stop" },
+  },
+  {
+    name: "owner's stop, cleanup-intent, older runtime",
+    reply: foregroundOwnerReply({ phase: "cleanup-intent" }),
+    expected: { stage: "ready", retirable: false, withheld: "stop-unreported" },
+  },
+  {
+    name: "stopped retained",
+    reply: foregroundOwnerReply({
+      phase: "stopped-data-retained",
+      foreground: "absent",
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // A pending same-boot recovery is not a relay refusal either.
+  {
+    name: "same-boot recovery pending",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      live_owner_recovery: "a".repeat(64),
+      cross_boot_relay: true,
+    }),
+    expected: { stage: "ready", retirable: true },
+  },
+  // A failed or foreign read keeps the down advice a ready run always had.
+  {
+    name: "failed selection",
+    reply: undefined,
+    expected: { stage: "ready" },
+  },
+  {
+    name: "foreign selection",
+    reply: foregroundOwnerReply({
+      phase: "ready-observed",
+      owner: "9".repeat(32),
+    }),
+    expected: { stage: "ready" },
+  },
+])("a ready run lost with its VM is retirable unless its relay owner is unprovable ($name)", async ({
+  reply,
+  expected,
+}) => {
+  const loss = await nativeLostStartRetirable({
+    loss: { stage: "ready" },
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () => {
+      if (reply === undefined) {
+        throw new Error("selection failed");
+      }
+      return reply;
+    }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"],
+  });
+  expect(loss).toEqual(expected as NativeForegroundLossStage);
+});
+
+// A restart lost in its preflight has the ready stage (its old run is still
+// the live run) and goes through the same selection (#1279 review).
+test.each([
+  {
+    name: "relay unprovable",
+    selected: { phase: "ready-observed", cross_boot_relay: false },
+    retirable: false,
+    withheld: "relay",
+  },
+  {
+    name: "relay provable",
+    selected: { phase: "ready-observed", cross_boot_relay: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent finished across the boot",
+    selected: { phase: "cleanup-intent", cross_boot_stop: true },
+    retirable: true,
+  },
+  {
+    name: "cleanup-intent the runtime refuses",
+    selected: { phase: "cleanup-intent", cross_boot_relay: false },
+    retirable: false,
+    withheld: "stop-unreported",
+  },
+  {
+    name: "stopped retained",
+    selected: { phase: "stopped-data-retained", foreground: "absent" },
+    retirable: true,
+  },
+] as {
+  name: string;
+  selected: Record<string, unknown>;
+  retirable: boolean;
+  withheld?: "relay" | "stop" | "stop-unreported";
+}[])("a restart lost in its preflight withholds the down only for an unprovable live relay ($name)", async ({
+  selected,
+  retirable,
+  withheld,
+}) => {
+  const loss = restartPreflightLossStage({
+    cleanedRetry: false,
+    preparedRetry: false,
+  });
+  expect(loss).toEqual({ stage: "ready" });
+  const resolved = await nativeLostStartRetirable({
+    loss,
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () =>
+      foregroundOwnerReply(selected)) as unknown as Parameters<
+      typeof nativeLostStartRetirable
+    >[0]["invoke"],
+  });
+  expect(resolved).toEqual(
+    withheld === undefined
+      ? { stage: "ready", retirable }
+      : { stage: "ready", retirable, withheld }
+  );
+  const message = nativeForegroundPoolEndMessage(
+    { bootId: "b".repeat(32) },
+    resolved
+  );
+  expect(message.includes("Run hack down --recover")).toBe(retirable);
+});
+
+// #1279 review (Codex P2): the start's own error (here the final inspection's
+// unconfirmed cleanup) recommends `hack down --recover`. Its cause line must
+// not name that command when the stage message says none can retire the run.
+test.each([
+  { name: "unprovable ready", loss: { stage: "ready", retirable: false } },
+  { name: "provable ready", loss: { stage: "ready", retirable: true } },
+  { name: "ready, not read", loss: { stage: "ready" } },
+] as {
+  name: string;
+  loss: NativeForegroundLossStage;
+}[])("a lost VM's cause line names the down only where the stage message does ($name)", ({
+  loss,
+}) => {
+  const end = { bootId: "b".repeat(32), providerPid: 4242 };
+  const cause = new Error(
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained. Run hack down --recover to resume this run's confirmed cleanup with data retained. Native exit diagnostic: process_identity_unavailable."
+  );
+  const lost = new NativeForegroundVmLostError({ end, loss, cause });
+  const withheld = loss.stage === "ready" && loss.retirable === false;
+  const cleanup =
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained.";
+  const diagnostic = "Native exit diagnostic: process_identity_unavailable.";
+  expect(lost.message).toBe(
+    [
+      nativeForegroundPoolEndMessage(end, loss),
+      withheld
+        ? `(cause: ${cleanup} ${diagnostic})`
+        : `(cause: ${cleanup} Run hack down --recover to resume this run's confirmed cleanup with data retained. ${diagnostic})`,
+    ].join("\n")
+  );
+  expect(lost.message.includes("hack down --recover")).toBe(!withheld);
+});
+
+// HACK-2746 with the #1279 cause-line fix: a VM lost during the owner's own
+// stop at `cleanup-intent` names `hack down --recover` in both the advice and
+// the cause line only with `cross_boot_stop`; without it, neither names it.
+test.each([
+  { name: "finished across the boot", crossBootStop: true },
+  { name: "not finished", crossBootStop: false },
+])("a Ctrl-C stop lost with its VM names the down in advice and cause only when the runtime finishes it ($name)", async ({
+  crossBootStop,
+}) => {
+  const loss = await nativeLostStartRetirable({
+    loss: { stage: "ready" },
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke: (async () =>
+      foregroundOwnerReply({
+        phase: "cleanup-intent",
+        cross_boot_relay: true,
+        cross_boot_stop: crossBootStop,
+      })) as unknown as Parameters<
+      typeof nativeLostStartRetirable
+    >[0]["invoke"],
+  });
+  expect(loss).toEqual(
+    crossBootStop
+      ? { stage: "ready", retirable: true }
+      : { stage: "ready", retirable: false, withheld: "stop" }
+  );
+  const end = { bootId: "b".repeat(32), providerPid: 4242 };
+  const cause = new Error(
+    "Native foreground exit cleanup is unconfirmed; runtime and bridge state may be retained. Run hack down --recover to resume this run's confirmed cleanup with data retained."
+  );
+  const lost = new NativeForegroundVmLostError({ end, loss, cause });
+  const [, , advice, causeLine] = lost.message.split("\n");
+  expect(advice?.includes("hack down --recover")).toBe(crossBootStop);
+  expect(causeLine?.includes("hack down --recover")).toBe(crossBootStop);
+});
+
+// HACK-2757 (review of #1290): a ready-stage loss that names no command says
+// why: an unprovable relay, a stop the runtime cannot finish across the boot,
+// or a runtime too old to say.
+test.each([
+  { withheld: "relay", says: "publishes no port" },
+  { withheld: "stop", says: "relay cleanup marker names no ended boot" },
+  { withheld: "stop-unreported", says: "too old to report" },
+] as const)("a ready-stage loss that names no command gives its reason ($withheld)", ({
+  withheld,
+  says,
+}) => {
+  const message = nativeForegroundPoolEndMessage(
+    { bootId: "b".repeat(32) },
+    { stage: "ready", retirable: false, withheld }
+  );
+  expect(message).toContain(says);
+  expect(message).not.toContain("hack down");
+  expect(message).toContain("Keep this native home unchanged");
+  const reasons = [
+    "publishes no port",
+    "relay cleanup marker names no ended boot",
+    "too old to report",
+  ];
+  expect(reasons.filter((reason) => message.includes(reason))).toEqual([says]);
+});
+
+test("a ready run whose relay owner is unprovable is told no command", () => {
+  const end = { bootId: "b".repeat(32) };
+  const named = nativeForegroundPoolEndMessage(end, { stage: "ready" });
+  expect(named).toContain("Run hack down --recover");
+  expect(
+    nativeForegroundPoolEndMessage(end, { stage: "ready", retirable: true })
+  ).toBe(named);
+  const withheld = nativeForegroundPoolEndMessage(end, {
+    stage: "ready",
+    retirable: false,
+  });
+  expect(withheld).not.toContain("hack down");
+  expect(withheld).not.toContain("hack up");
+  expect(withheld).toContain("Keep this native home unchanged");
+});
+
+test("only a recorded requested loss, or a ready one, asks the runtime", async () => {
+  const invoke = (async () => {
+    throw new Error("not asked");
+  }) as unknown as Parameters<typeof nativeLostStartRetirable>[0]["invoke"];
+  const base = {
+    runtime: lostRuntime,
+    projectRoot: "/unused",
+    run: lostRun,
+    invoke,
+  };
+  for (const loss of [
+    { stage: "preparing", recorded: true } as const,
+    { stage: "requested", recorded: false } as const,
+  ]) {
+    expect(await nativeLostStartRetirable({ ...base, loss })).toEqual(loss);
+  }
+  expect(
+    await nativeLostStartRetirable({
+      ...base,
+      run: undefined,
+      loss: { stage: "requested", recorded: true },
+    })
+  ).toEqual({ stage: "requested", recorded: true, retirable: false });
+  // A ready run whose mapping is unknown keeps its advice.
+  expect(
+    await nativeLostStartRetirable({
+      ...base,
+      run: undefined,
+      loss: { stage: "ready" },
+    })
+  ).toEqual({ stage: "ready" });
+});
+
+test("a restart preflight's loss stage follows the restart it retries", () => {
+  expect(
+    restartPreflightLossStage({ cleanedRetry: false, preparedRetry: false })
+  ).toEqual({ stage: "ready" });
+  expect(
+    restartPreflightLossStage({ cleanedRetry: true, preparedRetry: false })
+  ).toEqual({ stage: "preparing", recorded: true });
+  expect(
+    restartPreflightLossStage({ cleanedRetry: false, preparedRetry: true })
+  ).toEqual({ stage: "requested", recorded: false });
+});
+
+/**
+ * HACK-2096 review: once the graph is confirmed stopped, the pool counts as
+ * idle, and another project's up (or a runtime down) may stop it while this
+ * start still runs its lifecycle cleanup, down.after and the finalization
+ * acknowledgement. That is not a lost VM: the start finishes on its own, with
+ * no lost-VM message and no exit.
+ */
+test.each([
+  { readyFirst: true },
+  { readyFirst: false },
+])("a foreground start whose graph has stopped ignores a later pool stop (ready: $readyFirst)", async ({
+  readyFirst,
+}) => {
+  const { opts, events } = await fixture(false);
+  const boot = "87654321-4321-4321-4321-cba987654321";
+  const pid = 2345;
+  const graceMs = 40;
+  let providerGone = false;
+  let watched: string | undefined;
+  const warnings: string[] = [];
+  const exits: number[] = [];
+  const finishing = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  opts.dependencies.warn = (line) => void warnings.push(line);
+  opts.dependencies.watchPool = (options) => {
+    watched = options.bootId;
+    return watchNativeStartPool({
+      ...options,
+      checkMs: 5,
+      graceMs: () =>
+        typeof options.graceMs === "function" && options.graceMs() === 0
+          ? 0
+          : graceMs,
+      read: async () => ({
+        phase: "running",
+        token: "c".repeat(32),
+        guest_boot_id: boot,
+        process: { pid },
+      }),
+      gone: (candidate) => candidate === pid && providerGone,
+    });
+  };
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) =>
+    request.args[0] === "runtime" && request.args[1] === "up"
+      ? { phase: "running", process_alive: true, guest_boot_id: boot }
+      : await invoke(request);
+  const serve = opts.dependencies.serve!;
+  opts.dependencies.serve = async (request) => {
+    if (readyFirst) {
+      return await serve(request);
+    }
+    // The owner fails before ready and stops its graph: never serving.
+    await serve({
+      ...request,
+      onStarted: async () => {},
+      onReady: async () => {},
+    });
+    return 1;
+  };
+  // Lifecycle cleanup runs after the graph is confirmed stopped and before
+  // down.after and the finalization acknowledgement: hold the start there.
+  const before = opts.before;
+  opts.before = async () => {
+    const hooks = await before();
+    return {
+      ...hooks,
+      cleanup: async () => {
+        finishing.resolve();
+        await finished.promise;
+        await hooks.cleanup();
+      },
+    };
+  };
+  const attempt = startNativeProject({
+    ...opts,
+    exitOnPoolEnd: () => {
+      exits.push(performance.now());
+    },
+  });
+  try {
+    await Promise.race([finishing.promise, attempt]);
+    expect(watched).toBe(boot);
+    // The pool stops under the finishing start (another project's up stops
+    // the idle pool): well past one check and the grace, nothing happens.
+    providerGone = true;
+    await Bun.sleep(graceMs * 4);
+    expect(exits).toEqual([]);
+    expect(warnings.join("\n")).not.toContain("native runtime VM");
+  } finally {
+    finished.resolve();
+    await attempt.catch(() => undefined);
+  }
+  expect(exits).toEqual([]);
+  expect(events).toContain("cleanup");
+});
+
+// HACK-2715 review round 6 (seen on a real VM at 2d0d6b08, rows 2 and crash):
+// after `runtime down --force`, the native-authored project's `hack down`
+// started the pool again before this Compose project's `hack up`. The run's
+// owner had exited with the old boot; `hack up` refused and named `hack down
+// --recover`, while the forced-stop line had named `hack up`. It now recovers the
+// run on the running pool too, once, then starts it.
+test("up on a running pool whose run's owner exited recovers the run with data retained, then starts it", async () => {
+  const { start, events, notices } =
+    await stoppedPoolUnderRunFixture("running");
+  expect(await startNativeProject(start)).toBe(0);
+  expect(events.slice(0, 4)).toEqual([
+    "graph retained-preflight refused",
+    "runtime status",
+    "down --recover",
+    "graph retained-preflight",
+  ]);
+  expect(events.filter((event) => event === "down --recover")).toHaveLength(1);
+  expect(notices).toContain(NATIVE_EXITED_OWNER_RECOVERED_NOTE);
+});
+
+test("up keeps the owner-exited refusal when the pool's status cannot be read", async () => {
   const { start, events } = await stoppedPoolUnderRunFixture("running");
+  const invoke = start.dependencies.invoke!;
+  start.dependencies.invoke = async (request) => {
+    if (request.args[0] === "runtime" && request.args[1] === "status") {
+      events.push("runtime status unreadable");
+      throw new Error("unreadable");
+    }
+    return await invoke(request);
+  };
   const error = await startNativeProject(start).catch(
     (caught: unknown) => caught
   );
@@ -7536,7 +9453,7 @@ test("up keeps the owner-exited refusal on a running pool without recovery or ru
   );
   expect(events).toEqual([
     "graph retained-preflight refused",
-    "runtime status",
+    "runtime status unreadable",
   ]);
 });
 
@@ -7683,6 +9600,7 @@ test("a live foreground owner on a running pool keeps its refusal at once, with 
   );
   expect(events).toEqual([
     "graph retained-preflight owner running",
+    "graph inspect",
     "runtime status",
     "pool record",
   ]);
@@ -7710,6 +9628,10 @@ test.each([
     "Provider lease acquisition refused; recorded holder: retained startup check; no operation was admitted.",
     "retained startup check",
   ],
+  [
+    "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.",
+    "project stop",
+  ],
   [undefined, "unavailable"],
 ])("a bounded startup lock refusal reports holder %s and tells the user how to retry", async (nativeMessage, holder) => {
   const { opts, events } = await fixture();
@@ -7723,9 +9645,11 @@ test.each([
   };
   await expect(startNativeProject(opts)).rejects.toThrow(
     [
-      "Native startup could not acquire a runtime lock (provider_busy).",
+      "Native startup could not acquire the native runtime lock (provider_busy); nothing was started.",
       `Holder: ${holder}.`,
-      "Run hack up again after the holder finishes.",
+      holder === "unavailable"
+        ? "Retry hack up once the holder finishes."
+        : `Retry hack up once that ${holder} finishes.`,
     ].join("\n")
   );
   expect(events).toEqual([]);
@@ -7762,4 +9686,123 @@ test("the started envelope comes from observations: running jobs and unmet healt
     completed: [],
     warming: ["db", "migrate", "seed"],
   });
+});
+
+test.each([
+  [["redis"]],
+  [[]],
+])("up reports only owner-started services from the reviewed active closure (%j)", async (targets) => {
+  const { opts, events, saved } = await retainedFinalizationFixture();
+  const invoke = opts.dependencies.invoke!;
+  const boot = "12345678-1234-1234-1234-123456789abc";
+  opts.dependencies.watchPool = () => {
+    events.push("watch pool");
+    return () => {};
+  };
+  const image = `sha256:${"e".repeat(64)}`;
+  const shape = {
+    ...stoppedGraph(saved),
+    receipt: {
+      ...stoppedGraph(saved).receipt,
+      phase: "ready-observed",
+      readiness: { web: "started", redis: "started" },
+    },
+  };
+  opts.dependencies.prepare = async () => ({
+    originalSha256: "a".repeat(64),
+    normalizedComposeJson: JSON.stringify({
+      services: { web: { image }, redis: { image, depends_on: ["web"] } },
+    }),
+    managedEnvironment: {},
+    lifecycleHostEnvironment: {},
+    environmentFiles: [],
+    effectiveEnvName: null,
+    serviceNames: ["web", "redis"],
+  });
+  opts.dependencies.review = async ({ run }) =>
+    run({
+      planId: saved.planId,
+      namespace: saved.namespace,
+      projectArgs: ["--project", opts.scope.projectRoot],
+      report: {
+        plan: {
+          enrollment_compatible: true,
+          services: {
+            web: { active: true, image, dependencies: {} },
+            redis: {
+              active: true,
+              image,
+              dependencies: { web: { condition: "service_started" } },
+            },
+            unrelated: { active: false, image },
+          },
+        },
+      },
+    });
+  opts.dependencies.invoke = async (request) => {
+    switch (request.args[1]) {
+      case "retained-preflight":
+        throw new NativeRuntimeRequestError({
+          nativeCode: "graph_foreground_owner_running",
+          message: "The run has a live foreground owner.",
+        });
+      case "inspect":
+      case "status":
+        if (request.args[0] === "graph") {
+          return shape;
+        }
+        if (request.args[0] === "runtime") {
+          events.push("runtime status");
+          return { phase: "running", process_alive: true, guest_boot_id: boot };
+        }
+        break;
+      case "owner-status":
+        return {
+          ok: true,
+          run: saved.run,
+          phase: "ready-observed",
+          plan: saved.planId,
+          runtime_verified: true,
+          generation: "f".repeat(64),
+          service_images: { web: image },
+        };
+      case "extend":
+        events.push("graph extend");
+        expect(request.args).toContain(saved.run);
+        expect(request.args).toContain("--expect-generation");
+        expect(request.args).not.toContain("--expect-boot");
+        return {
+          ok: true,
+          phase: "ready-observed",
+          receipt: shape.receipt,
+          started: ["redis"],
+          changed: ["web"],
+        };
+      default:
+        break;
+    }
+    return await invoke(request);
+  };
+  const outcomes: unknown[] = [];
+  expect(
+    await startNativeProject({
+      ...opts,
+      targets: targets.length ? targets : undefined,
+      watchPool: true,
+      onReady: (services) => void outcomes.push(services),
+    })
+  ).toBe(0);
+  expect(events).toContain("runtime status");
+  expect(events).toContain("graph extend");
+  expect(events).not.toContain("watch pool");
+  expect(events).not.toContain("before");
+  expect(outcomes).toEqual([
+    {
+      started: ["redis"],
+      completed: [],
+      readiness: "ready",
+      warming: [],
+      warnings: [expect.stringContaining("hack restart web")],
+    },
+  ]);
 });

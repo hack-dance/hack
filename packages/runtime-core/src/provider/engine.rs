@@ -12,8 +12,13 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+pub(in crate::provider) mod changes;
+#[cfg(all(test, target_os = "macos"))]
+pub(in crate::provider) mod command_lease_tests;
 #[cfg(any(target_os = "macos", test))]
 mod exec_io;
+#[cfg(all(test, target_os = "macos"))]
+pub(super) mod fixture;
 pub(in crate::provider) mod inspection;
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::provider) mod interactive_exec;
@@ -24,6 +29,9 @@ mod private_service_exec;
 #[cfg(any(target_os = "macos", test))]
 pub(super) mod relay_exec;
 mod service_exec;
+// Read by the macOS-only Compose one-off job path.
+#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
+pub(in crate::provider) use service_exec::Capture;
 mod stop;
 pub(in crate::provider) use stop::StopBatchFailure;
 #[cfg(test)]
@@ -243,6 +251,34 @@ fn failure(message: impl Into<crate::ErrorMessage>) -> CandidateError {
     CandidateError::new("engine_protocol", message)
 }
 
+/// The end of a service command's lease wait: its caller's `deadline`, or `wait`
+/// after `now`, whichever comes first.
+pub(in crate::provider) fn command_lease_deadline(
+    now: Instant,
+    deadline: Instant,
+    wait: Duration,
+) -> Instant {
+    deadline.min(now + wait)
+}
+
+/// A bounded lease wait that ended before any attempt saw the lease busy.
+fn lease_expired() -> CandidateError {
+    CandidateError::new(
+        "provider_busy",
+        "Provider lease acquisition expired before admission.",
+    )
+}
+
+/// A caller cancelled a bounded lease wait (an owner signal, a disconnected
+/// client); nothing was admitted.
+#[cfg(target_os = "macos")]
+pub(in crate::provider) fn acquisition_cancelled() -> CandidateError {
+    CandidateError::new(
+        "provider_acquisition_cancelled",
+        "Provider acquisition was cancelled before admission.",
+    )
+}
+
 #[derive(Debug, Serialize)]
 pub struct EngineInfo {
     pub version: String,
@@ -287,6 +323,20 @@ pub(super) struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn receipt_only_fixture(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        Ok(Self {
+            guest: OwnedGuest::receipt_only_fixture(candidate)?,
+            transport: Transport::new(
+                &candidate.state_root.join("no-test-engine.sock"),
+                Duration::from_secs(1),
+            )?,
+            cleanup_only: true,
+            #[cfg(feature = "native-config-plan")]
+            tool_lifetime: super::guest_tool::Lifetime::default(),
+        })
+    }
+
     #[cfg(feature = "native-config-plan")]
     pub(in crate::provider) fn tool_lifetime(&self) -> &super::guest_tool::Lifetime {
         &self.tool_lifetime
@@ -502,10 +552,7 @@ impl<'a> Engine<'a> {
     ) -> Result<Self, CandidateError> {
         Self::connect_for_start(candidate, ConnectionMode::Allocation, deadline, &|| {
             if cancelled() {
-                Err(CandidateError::new(
-                    "provider_acquisition_cancelled",
-                    "Provider acquisition was cancelled before admission.",
-                ))
+                Err(acquisition_cancelled())
             } else {
                 Ok(())
             }
@@ -522,12 +569,7 @@ impl<'a> Engine<'a> {
             deadline,
             check,
             || Self::connect_mode(candidate, mode == ConnectionMode::Cleanup),
-            || {
-                CandidateError::new(
-                    "provider_busy",
-                    "Provider lease acquisition expired before admission.",
-                )
-            },
+            lease_expired,
         )?;
         check()?;
         Ok(engine)
@@ -559,14 +601,80 @@ impl<'a> Engine<'a> {
         )
     }
 
-    /// One service command keeps its original budget through every engine query.
+    /// One authored service command (the owner-side native `exec`, interactive `exec`
+    /// and one-off `run`, and the compose interactive exec) keeps its original budget
+    /// through every engine query. Lease contention is waited out inside that same
+    /// budget, for at most [`COMMAND_LEASE_WAIT`](super::lifecycle::COMMAND_LEASE_WAIT)
+    /// (HACK-2669). This is deliberate: the native requester reads the owner's answer
+    /// for a fixed 40 s against the owner's 30 s budget, so the wait must not extend
+    /// the budget, and after a full 15 s wait the command has the other 15 s.
+    /// `check` (the caller's guard: owner signals, publication and pin, or the
+    /// interactive frontend's liveness) runs before every attempt and once more after
+    /// acquisition, so a pending signal ends the wait within one backoff step (at most
+    /// 50 ms). Waiting admits nothing; all identity checks run after acquisition.
     #[cfg(target_os = "macos")]
     pub(in crate::provider) fn connect_command_until(
         candidate: &'a Candidate,
         deadline: Instant,
+        check: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<Self, CandidateError> {
         super::managed_environment::remaining_until(deadline)?;
-        Self::from_guest_until(OwnedGuest::connect(candidate)?, false, Some(deadline))
+        let lease = deadline.min(Instant::now() + super::lifecycle::COMMAND_LEASE_WAIT);
+        let engine = super::state::wait_for_acquisition(
+            lease,
+            check,
+            || Self::from_guest_until(OwnedGuest::connect(candidate)?, false, Some(deadline)),
+            lease_expired,
+        )?;
+        check()?;
+        Ok(engine)
+    }
+
+    /// The mutation lease for one finite service command on an owner's loop thread:
+    /// the owner's answer to the dependency refresh that `hack exec` and `hack run`
+    /// send first, and a compose `hack run`'s job. A ready foreground owner holds the
+    /// lease briefly and often, so this waits while another holder has it, until
+    /// `deadline` and for at most
+    /// [`COMMAND_LEASE_WAIT`](super::lifecycle::COMMAND_LEASE_WAIT), instead of
+    /// refusing at once (HACK-2669). It is the bounded acquisition of `connect_until`
+    /// with that cap and a caller check: `check` runs before every attempt and once more after
+    /// acquisition, so a caller on an owner's loop thread passes its signal and
+    /// disconnect checks, and the wait ends within one backoff step of them. Waiting
+    /// admits nothing; all identity checks run after acquisition, and a command never
+    /// replaces or cancels the holder. The requesting process uses
+    /// `connect_command_request` instead (HACK-2729).
+    #[cfg(target_os = "macos")]
+    pub(in crate::provider) fn connect_command(
+        candidate: &'a Candidate,
+        deadline: Instant,
+        check: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<Self, CandidateError> {
+        let lease = command_lease_deadline(
+            Instant::now(),
+            deadline,
+            super::lifecycle::COMMAND_LEASE_WAIT,
+        );
+        Self::connect_for_start(candidate, ConnectionMode::Allocation, lease, check)
+    }
+
+    /// `connect_command` for the requesting process of `hack exec` (its
+    /// dependency refresh and the exec itself), which waits for at most
+    /// [`COMMAND_REQUEST_LEASE_WAIT`](super::lifecycle::COMMAND_REQUEST_LEASE_WAIT)
+    /// so that it outlasts another project's stop (HACK-2729). That process holds
+    /// nothing and serves no loop, so the longer wait delays only this command.
+    /// Waiting admits nothing: on expiry its own `provider_busy` refusal (holder
+    /// named) means nothing was sent to the owner and no command ran.
+    pub(in crate::provider) fn connect_command_request(
+        candidate: &'a Candidate,
+        deadline: Instant,
+        check: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<Self, CandidateError> {
+        let lease = command_lease_deadline(
+            Instant::now(),
+            deadline,
+            super::lifecycle::COMMAND_REQUEST_LEASE_WAIT,
+        );
+        Self::connect_for_start(candidate, ConnectionMode::Allocation, lease, check)
     }
 
     #[cfg(target_os = "macos")]
@@ -574,7 +682,31 @@ impl<'a> Engine<'a> {
         Self::from_guest(OwnedGuest::connect_cleanup_wait(candidate)?, true)
     }
 
+    /// The cleanup connection of a run's own owner or of its recovery: it waits for a
+    /// briefly held provider lease, as the Compose owner's cleanup does, because an owner
+    /// that gives up its cleanup exits with its services still bound (HACK-2715 review
+    /// round 2). Other platforms, and the receipt-only test engine, connect at once.
+    #[cfg(feature = "native-config-plan")]
+    pub(super) fn connect_owned_cleanup(candidate: &'a Candidate) -> Result<Self, CandidateError> {
+        #[cfg(all(test, target_os = "macos"))]
+        if fixture::active(candidate) {
+            return Self::connect_mode(candidate, true);
+        }
+        #[cfg(target_os = "macos")]
+        return Self::connect_cleanup_wait(candidate);
+        #[cfg(not(target_os = "macos"))]
+        Self::connect_cleanup(candidate)
+    }
+
     fn connect_mode(candidate: &'a Candidate, cleanup_only: bool) -> Result<Self, CandidateError> {
+        #[cfg(all(test, target_os = "macos"))]
+        if fixture::active(candidate) {
+            let mut engine = Self::receipt_only_fixture(candidate)?;
+            engine.guest.enable_fixture_allocation();
+            engine.cleanup_only = cleanup_only;
+            engine.info()?;
+            return Ok(engine);
+        }
         let guest = if cleanup_only {
             OwnedGuest::connect_cleanup(candidate)?
         } else {
@@ -623,6 +755,10 @@ impl<'a> Engine<'a> {
         // Cleanup must remain possible when a capacity check blocks new allocations.
         if method != Method::GET && method != Method::HEAD && method != Method::DELETE {
             self.guest.before_effect()?;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if fixture::active(self.guest.candidate()) {
+            return fixture::request(method, path, body);
         }
         let value = self.transport.request(method, path, body)?;
         self.guest.verify()?;

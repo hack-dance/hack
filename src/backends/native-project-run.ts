@@ -460,7 +460,7 @@ async function verifyIgnore(ignore: string) {
 async function paths(
   opts: NativeProjectRunScope,
   create: boolean,
-  kind: "run" | "restart" | "down-hooks" = "run"
+  kind: "run" | "restart" | "down-hooks" | "lost-removal" = "run"
 ) {
   const identity = await scope(opts);
   const internal = join(identity.projectDir, ".internal");
@@ -618,6 +618,105 @@ export async function removeNativeRestartIntent(
     await sync(p.root);
   } finally {
     await rmdir(p.lock);
+  }
+}
+/**
+ * What {@link retireCleanedNativeRestart} did. Only `retired` changed anything.
+ * - `none`: nothing to retire (no intent, a `prepared` one, or another run's).
+ * - `locked`: the operation lock (`lock`) is held by a restart, a filesystem
+ *   recovery or a data removal, live or interrupted before HACK-2096.
+ * - `running`: under the lock, the run no longer read as stopped with its data
+ *   retained; whoever resumed it owns the intent.
+ * - `unconfirmed`: the inspect under the lock failed (for example the provider
+ *   stayed busy past the wait), so the run could not be confirmed stopped.
+ * - `unreadable`: the intent could not be read, or removed once read.
+ */
+export type NativeRestartRetirement =
+  | {
+      readonly status:
+        | "retired"
+        | "none"
+        | "running"
+        | "unconfirmed"
+        | "unreadable";
+    }
+  | { readonly status: "locked"; readonly lock: string };
+/**
+ * After `hack down --recover` confirmed `run` stopped with its data retained,
+ * retire a pending restart of that run whose old run was already cleaned
+ * (HACK-2096). Such an intent is left by a replacement start that ended before
+ * readiness, for example when its VM was lost. Its old run is stopped and
+ * finalized, and its replacement is now retired with the same retained data, so
+ * the project is an ordinary stopped project that `hack up` resumes, as after a
+ * restart canceled once its cleanup finished.
+ *
+ * The intent and the run are read again under the operation lock: a restart,
+ * recovery or removal may have acted between the down and the lock, so
+ * `stillStopped` must confirm there that the run is still
+ * `stopped-data-retained`. A `prepared` intent (the old run's stop is
+ * unconfirmed), an intent for another run, a held lock and a run that no longer
+ * reads as stopped leave the intent alone. Nothing here fails the down that
+ * already succeeded: an intent that cannot be read is reported, not retired.
+ */
+export async function retireCleanedNativeRestart(
+  opts: NativeProjectRunScope & {
+    readonly run: string;
+    readonly stillStopped: () => Promise<boolean>;
+  }
+): Promise<NativeRestartRetirement> {
+  const pending = (intent: NativeRestartIntent | null) =>
+    intent?.phase === "cleaned" && intent.run.run === opts.run;
+  const read = () =>
+    loadNativeRestartIntent(opts).then(
+      (intent) => ({ intent }),
+      () => undefined
+    );
+  const first = await read();
+  if (!first) {
+    return { status: "unreadable" };
+  }
+  if (!pending(first.intent)) {
+    return { status: "none" };
+  }
+  const { lock } = await nativeRestartOperationLock(opts);
+  let entered = false;
+  try {
+    return await withNativeRestartLock(
+      opts,
+      async (): Promise<NativeRestartRetirement> => {
+        entered = true;
+        const current = await read();
+        if (!current) {
+          return { status: "unreadable" };
+        }
+        if (!(current.intent && pending(current.intent))) {
+          return { status: "none" };
+        }
+        const stopped = await opts.stillStopped().then(
+          (value) => (value ? "stopped" : "running"),
+          () => "unconfirmed" as const
+        );
+        if (stopped !== "stopped") {
+          return { status: stopped };
+        }
+        try {
+          await removeNativeRestartIntent({
+            ...opts,
+            expected: current.intent,
+          });
+        } catch {
+          return { status: "unreadable" };
+        }
+        return { status: "retired" };
+      }
+    );
+  } catch (error) {
+    if (!entered) {
+      // A live restart, recovery or removal (or a restart interrupted before
+      // HACK-2096) holds the lock; the intent stays for it.
+      return { status: "locked", lock };
+    }
+    throw error;
   }
 }
 function record(value: unknown, identity: unknown): NativeProjectRun {
@@ -1980,6 +2079,93 @@ export async function nativeProjectDownHookPaths(
   const p = await paths(opts, create, "down-hooks");
   return { root: p.root, file: p.file, lock: p.lock };
 }
+/** The run a lost-removal marker names. */
+export type NativeLostRemovalRun = Pick<
+  NativeProjectRun,
+  "run" | "owner" | "namespace" | "planId"
+>;
+
+function lostRemovalMarker(run: NativeLostRemovalRun): string {
+  return JSON.stringify({
+    version: 1,
+    lostRemoval: {
+      run: run.run,
+      owner: run.owner,
+      namespace: run.namespace,
+      planId: run.planId,
+    },
+  });
+}
+
+/**
+ * Note that a retained start found containers a lost VM brought back for
+ * `run` (HACK-2719): its receipt says they were removed, the guest lists them
+ * again, and only `hack down --recover` on a running pool removes them. The
+ * pool `hack up` booted may go idle and stop before the user runs that down;
+ * this marker lets the down start it again (HACK-2731). It is advisory: it
+ * grants nothing, the runtime revalidates the receipt and every container, and
+ * a stale marker costs one pool start, after which a verified stop clears it.
+ * A later marker replaces an earlier one.
+ */
+export async function recordNativeLostRemoval(
+  opts: NativeProjectRunScope & { readonly run: NativeLostRemovalRun }
+): Promise<void> {
+  const p = await paths(opts, true, "lost-removal");
+  // Named after the marker, so a removed mapping can sweep a leftover.
+  const temp = `${p.file}.${randomUUID()}.tmp`;
+  try {
+    await write(temp, lostRemovalMarker(opts.run));
+    await rename(temp, p.file);
+    await sync(p.root);
+  } finally {
+    await unlink(temp).catch(() => undefined);
+  }
+}
+
+/** Whether a lost-removal marker names exactly `run`; unreadable is false. */
+export async function nativeLostRemovalRecorded(
+  opts: NativeProjectRunScope & { readonly run: NativeLostRemovalRun }
+): Promise<boolean> {
+  try {
+    const p = await paths(opts, false, "lost-removal");
+    return JSON.stringify(await read(p.file)) === lostRemovalMarker(opts.run);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Remove the lost-removal marker once a down verified the run stopped, or once
+ * the run mapping it names is removed, with any temporary file an interrupted
+ * {@link recordNativeLostRemoval} left beside it.
+ */
+export async function clearNativeLostRemoval(
+  opts: NativeProjectRunScope
+): Promise<void> {
+  const p = await paths(opts, false, "lost-removal");
+  const prefix = `${basename(p.file)}.`;
+  const names = [
+    basename(p.file),
+    ...(await readdir(p.root)).filter(
+      (name) => name.startsWith(prefix) && name.endsWith(".tmp")
+    ),
+  ];
+  let removed = false;
+  for (const name of names) {
+    try {
+      await unlink(join(p.root, name));
+      removed = true;
+    } catch (error) {
+      if (!(isRecord(error) && error.code === "ENOENT")) {
+        throw error;
+      }
+    }
+  }
+  if (removed) {
+    await sync(p.root);
+  }
+}
+
 /** Establish excluded metadata before source identity is reviewed. */
 export async function prepareNativeProjectRunStorage(
   opts: NativeProjectRunScope
@@ -2251,6 +2437,9 @@ export async function removeNativeProjectRun(
   } catch {
     throw refused();
   }
+  // The lost-removal marker names this mapping's run; it is advisory, so a
+  // marker that cannot be removed never refuses the removal (HACK-2731).
+  await clearNativeLostRemoval(opts).catch(() => undefined);
 }
 
 /** Record completion of down hooks as well as backend cleanup before a retry can resume. */

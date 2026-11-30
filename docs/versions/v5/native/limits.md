@@ -11,6 +11,10 @@ the pool (one line says so). When another project is running there, or
 the pool is starting or stopping, `hack up` refuses the start and names up to three
 of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
 
+The desktop preview's **Doctor** view shows the selected native pool's state and
+any memory or graph counts reported by Hack. A failed observation shows the pool
+state as unknown.
+
 A native home keeps up to 64 graph runs. A run whose data was removed
 (`hack down --remove-data`, or a fresh start that failed) is archived on its own
 when a new run needs the room. Runs that keep their data are never archived; when
@@ -37,3 +41,12 @@ fills, the oldest receipts expire as new ones are added.
 
 If all 64 attempts need their active directories, startup reports the attempt
 limit. Run `hack doctor --native-cleanup inspect` for cleanup guidance.
+
+After an attempt has been archived, exported and pruned, run
+`hack-local graph retire-pruned-host-roots --run-id <id> --json` from the same
+native candidate to dispose of its proven host owner roots on macOS. The
+command is retryable after an interruption. Older relay roots without a recorded
+ownership identity are left alone. If any of the run's recorded roots holds
+uncertain evidence, such as a relay owner that may still run or a relay
+lifecycle journal that is not confirmed and acknowledged, the command refuses
+and removes nothing for that run.

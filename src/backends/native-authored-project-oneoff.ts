@@ -7,6 +7,11 @@ import {
   parseNativeAuthoredReceipt,
 } from "./native-authored-graph-protocol.ts";
 import {
+  type NativeOutputDrops,
+  nativeCommandReplyKeys,
+  nativeOutputDrops,
+} from "./native-authored-project-exec.ts";
+import {
   type NativeAuthoredProjectRunScope,
   withNativeAuthoredProjectStatus,
 } from "./native-authored-project-run.ts";
@@ -17,7 +22,13 @@ import {
   withPinnedRuntimeBinary,
 } from "./native-authored-runtime-binary.ts";
 import {
+  NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS,
+  nativeAuthoredCommandNotRun,
+  nativeCommandLeaseWaitReporter,
+} from "./native-command-lease.ts";
+import {
   invokeNativeRuntime,
+  NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 
@@ -41,6 +52,8 @@ export type NativeAuthoredOneOff = {
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly truncated: boolean;
+  /** Absent means nothing was reported dropped (HACK-2759). */
+  readonly dropped?: NativeOutputDrops;
 };
 function output(value: unknown): Uint8Array {
   if (typeof value !== "string" || value.length > 1_398_104) {
@@ -72,7 +85,7 @@ export function parseNativeAuthoredOneOff(
   if (
     !(
       isRecord(oneOff) &&
-      keys(
+      nativeCommandReplyKeys(
         oneOff,
         "container,exit_code,member,name,receipt,service,stderr_base64,stdout_base64,truncated"
       )
@@ -115,6 +128,7 @@ export function parseNativeAuthoredOneOff(
     stdout: output(oneOff.stdout_base64),
     stderr: output(oneOff.stderr_base64),
     truncated: oneOff.truncated,
+    dropped: nativeOutputDrops(oneOff, oneOff.truncated),
   };
 }
 /**
@@ -133,6 +147,8 @@ export async function nativeAuthoredProjectRun(input: {
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production uses the held saved-read owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
+  /** The lease-wait progress line; the CLI prints it once (HACK-2742). */
+  readonly onLeaseWait?: (holder: string) => void;
 }): Promise<NativeAuthoredOneOff> {
   const runtime = { ...input.runtime },
     scope = { ...input.scope },
@@ -141,6 +157,7 @@ export async function nativeAuthoredProjectRun(input: {
     workdir = input.workdir,
     signal = input.signal,
     invoke = input.invoke ?? invokeNativeRuntime,
+    onLeaseWait = nativeCommandLeaseWaitReporter({ given: input.onLeaseWait }),
     withStatus = input.withStatus ?? withNativeAuthoredProjectStatus;
   const active = () => {
     if (signal?.aborted) {
@@ -175,26 +192,41 @@ export async function nativeAuthoredProjectRun(input: {
         await check();
         // No await separates this final path/descriptor admission from real spawn.
         pin.checkSync();
-        const value = await invoke({
-          runtime,
-          cwd: scope.projectRoot,
-          args: [
-            "graph",
-            "native",
-            "one-off",
-            "--run-id",
-            receipt.review.provenance.run,
-            "--service",
-            service,
-            ...(workdir === undefined ? [] : ["--workdir", workdir]),
-            "--json",
-            "--",
-            ...command,
-          ],
-          timeoutMs: 45_000,
-          signal,
-          boundNativeAuthoredOneOffDrain: true,
-        });
+        let value: unknown;
+        try {
+          value = await invoke({
+            runtime,
+            cwd: scope.projectRoot,
+            args: [
+              "graph",
+              "native",
+              "one-off",
+              "--run-id",
+              receipt.review.provenance.run,
+              "--service",
+              service,
+              ...(workdir === undefined ? [] : ["--workdir", workdir]),
+              "--json",
+              "--",
+              ...command,
+            ],
+            // The requesting process first waits up to 35 s for a free provider
+            // lease, which another project's stop holds for its whole stop
+            // (HACK-2742), then sends and reads the owner's answer for 40 s.
+            timeoutMs: NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS,
+            signal,
+            onLeaseWait,
+            boundNativeAuthoredOneOffDrain: true,
+          });
+        } catch (error) {
+          // Returned, not thrown: the held saved-status owner reports any
+          // failure thrown inside it as an unconfirmed artifact failure.
+          const notRun = await nativeAuthoredCommandNotRun(error, "hack run");
+          if (notRun) {
+            return notRun;
+          }
+          throw error;
+        }
         await check();
         const result = parseNativeAuthoredOneOff(value, receipt, service);
         await check();
@@ -203,7 +235,11 @@ export async function nativeAuthoredProjectRun(input: {
     );
   });
   active();
-  if (result instanceof NativeAuthoredProjectNotStartedError) {
+  if (
+    result instanceof NativeAuthoredProjectNotStartedError ||
+    // Only a refusal that nothing ran is returned as this type (HACK-2742).
+    result instanceof NativeRuntimeRequestError
+  ) {
     throw result;
   }
   return result;

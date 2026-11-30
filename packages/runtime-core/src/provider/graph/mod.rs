@@ -9,6 +9,8 @@ pub use service_exec::{
     ServiceExecOptions, ServiceExecResult, service_exec, service_exec_generation,
     service_exec_with_environment,
 };
+#[cfg(any(test, target_os = "macos"))]
+mod extend;
 mod hostname_change;
 mod normalized;
 mod plan_reconcile;
@@ -150,8 +152,12 @@ mod startup_test;
 pub use environment::stage_environment;
 mod export;
 pub use export::{Export, export};
+#[cfg(any(target_os = "macos", all(target_os = "linux", test)))]
+mod host_root_retirement;
 mod journal;
 mod retention;
+#[cfg(target_os = "macos")]
+pub use host_root_retirement::retire_pruned;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod retired_history;
 mod storage;
@@ -288,6 +294,10 @@ pub struct Resource {
     pub key: String,
     pub name: String,
     pub id: Option<String>,
+    /// Cleanup verified and recorded the ID from an unacknowledged create.
+    /// Cleanup authorizations selected before that observation bound a missing ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleanup_observed_create: bool,
     pub image: Option<String>,
     pub phase: String,
     /// The service's reviewed opt-in policy for running a `linux/amd64` image under Rosetta
@@ -296,6 +306,38 @@ pub struct Resource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amd64_emulation: Option<crate::project::Amd64Emulation>,
 }
+
+impl Resource {
+    fn has_unacknowledged_create(&self) -> bool {
+        // The execution driver records "uncertain" if the engine create call
+        // fails before returning the ID, including when its reply is lost.
+        self.kind == Kind::Container
+            && self.id.is_none()
+            && matches!(self.phase.as_str(), "create-intent" | "uncertain")
+    }
+
+    fn has_cleanup_observed_id(&self, graph_phase: &str) -> bool {
+        self.cleanup_observed_create
+            && self.kind == Kind::Container
+            && self.id.as_deref().is_some_and(|id| hex(id, 64))
+            && matches!(
+                (graph_phase, self.phase.as_str()),
+                (
+                    "cleanup-intent" | "reconciled-cleanup-only",
+                    "create-intent" | "uncertain" | "absent"
+                ) | ("stopped-data-retained" | "removed", "absent")
+            )
+    }
+
+    /// Cleanup may resolve a missing create ID once. It still must match a
+    /// known ID when checking a receipt-bound authorization or archive.
+    #[cfg(any(target_os = "macos", test))]
+    fn matches_cleanup_id(&self, current: &Self, graph_phase: &str) -> bool {
+        self.id == current.id
+            || (self.has_unacknowledged_create() && current.has_cleanup_observed_id(graph_phase))
+    }
+}
+
 /// The phases of a start in progress, before every service has started: fresh,
 /// restore and restart.
 pub(super) const START_PHASES: [&str; 3] = ["preparing", "restoring", "restarting"];
@@ -310,6 +352,24 @@ impl Receipt {
     pub(super) fn set_phase(&mut self, phase: &str) {
         self.phase = phase.into();
         self.started_from = None;
+        if phase != "ready-observed" {
+            self.extending.clear();
+        }
+    }
+}
+
+/// A failure in `started-observed` is a failure after `up` returned only when the
+/// owner says `up` returned there (`--returned-at-started`); otherwise (`up --wait`
+/// still waiting) it stays an ordinary startup failure and nothing is recorded.
+fn record_failure_after_started(
+    startup: Option<&(dyn startup::Driver + '_)>,
+    root: &std::path::Path,
+    receipt: &Receipt,
+    failure: &CandidateError,
+    below_goal: &[String],
+) {
+    if startup.is_some_and(|startup| startup.returned_at_started()) {
+        startup_failure::record_after_started(root, receipt, failure, below_goal);
     }
 }
 
@@ -361,11 +421,19 @@ pub struct Receipt {
     /// `restoring` or `restarting`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_from: Option<String>,
+    /// Newly enrolled services whose targeted start has not committed. The
+    /// original graph stays ready and retains ownership of both sets.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub extending: BTreeSet<String>,
     /// Most recent observed startup failure; retained after cleanup and replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_failure: Option<startup_failure::Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normalized_input: Option<NormalizedInputIdentity>,
+    /// Logical review of the combined input. Resource labels retain the plan
+    /// under which the run enrolled, so cleanup and mapping can use one fence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_plan_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_startup: Option<startup::Startup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -394,8 +462,17 @@ pub struct Snapshot {
     /// Presentation only; native recovery selection still validates all evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_cleanup: Option<cleanup_diagnostics::PendingCleanup>,
+    /// A start that failed after `started-observed`, read from its own run-directory
+    /// file; see [`startup_failure::AfterStarted`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_after_started: Option<startup_failure::AfterStarted>,
     #[cfg(target_os = "macos")]
     pub interrupted_start_cleanup_incomplete: bool,
+    /// A lost-removal repair (HACK-2719) removed containers again but its storage
+    /// barrier has not confirmed: the stop is not yet durable, whatever the guest
+    /// lists now. Only that repair, run again, clears it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lost_removal_pending: bool,
     pub observations: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub startup_observed_ports: Vec<u16>,
@@ -693,6 +770,9 @@ fn load_at(
         || receipt.owner != incarnation
         || !hex(&receipt.namespace, 64)
         || !hex(&receipt.plan_id, 64)
+        || receipt.input_plan_id.as_ref().is_some_and(|plan| {
+            !hex(plan, 64) || receipt.normalized_input.is_none()
+        })
         || receipt
             .normalized_input
             .as_ref()
@@ -717,6 +797,9 @@ fn load_at(
             .values()
             .any(|r| r.outbound && r.kind != Kind::Network)
         || receipt.resources.is_empty()
+        || (!receipt.extending.is_empty()
+            && (!matches!(receipt.phase.as_str(), "ready-observed" | "cleanup-intent" | "reconciled-cleanup-only")
+                || !receipt.extending.iter().all(|service| receipt.readiness.contains_key(service))))
         || !resource_counts_fit(&receipt.resources)
         || !network_bindings_valid(&receipt.resources)
         || receipt.resources.values().any(|resource| {
@@ -787,6 +870,7 @@ fn load_at(
             )
             || (r.phase == "released" && r.cache.is_none())
             || r.id.as_deref().is_some_and(|id| !hex(id, 64))
+            || (r.cleanup_observed_create && !r.has_cleanup_observed_id(&receipt.phase))
             || (r.kind == Kind::Container && !r.image.as_deref().is_some_and(image_id))
             || (r.kind != Kind::Container && r.image.is_some())
             || (r.kind == Kind::Volume && r.id.is_some())
@@ -856,6 +940,9 @@ struct Session<'a, 's> {
     /// What each probed service's latest unhealthy observation found, for its failure's
     /// diagnostic (HACK-2416).
     probe_findings: BTreeMap<String, crate::ProbeFinding>,
+    /// At a readiness deadline: every service still below its goal, in execution
+    /// order (see [`Driver::below_goal_at_deadline`]). Empty otherwise.
+    below_goal: Vec<String>,
 }
 #[cfg(any(test, all(debug_assertions, target_os = "macos")))]
 pub(super) fn fault_pause(
@@ -886,6 +973,17 @@ impl Session<'_, '_> {
     #[cfg(test)]
     fn fault_pause(&self, point: &str) -> Result<(), CandidateError> {
         fault_pause(&self.root, &self.receipt.run, point)
+    }
+    /// Before a failure replaces the receipt's phase: keep the failure-after-started
+    /// record, only for an owner whose `up` returned at started.
+    fn record_after_started(&self, failure: &CandidateError) {
+        record_failure_after_started(
+            self.startup.as_deref(),
+            &self.root,
+            &self.receipt,
+            failure,
+            &self.below_goal,
+        );
     }
     // Pure create/inspect gate: explicit compiled inputs keep it testable without
     // constructing a provider lease or a live guest engine.
@@ -985,6 +1083,15 @@ impl Session<'_, '_> {
         }
         Ok(())
     }
+    /// The start loop's wait between passes: woken by an engine event for one of
+    /// this run's containers, else the whole pass interval (see `engine::changes`).
+    fn engine_changes(&self) -> crate::provider::engine::changes::EngineChanges {
+        use crate::provider::engine::changes::EngineChanges;
+        self.engine.guest().engine_socket().map_or_else(
+            |_| EngineChanges::sleeping(),
+            |socket| EngineChanges::follow(&socket, &self.receipt.run),
+        )
+    }
     fn save(&self) -> Result<(), CandidateError> {
         state::write(&self.root.join("state.json"), &self.receipt)
     }
@@ -997,9 +1104,14 @@ impl Session<'_, '_> {
         self.save()?;
         one_off::record_effect(&self.root, key, &self.receipt.resources[key])
     }
+
+    fn resumes_container(&self, service: &str) -> bool {
+        self.receipt.extending.contains(service)
+            && self.receipt.resources[&format!("container:{service}")]
+                .id
+                .is_some()
+    }
     fn create_resources(&mut self, retain_data: bool) -> Result<(), CandidateError> {
-        // Restore reattaches every settled volume. A volume still `reserved` never
-        // received a create intent; it is created exclusively, never adopted.
         let mut created_volumes = BTreeSet::new();
         let keys: Vec<_> = self
             .receipt
@@ -1009,16 +1121,35 @@ impl Session<'_, '_> {
             .map(|(k, _)| k.clone())
             .collect();
         for key in keys {
-            self.check_cancelled()?;
-            let resource = self.receipt.resources[&key].clone();
-            if retain_data && plan_reconcile::retained_volume(&resource) {
-                if inspect_resource(&self.engine, &self.receipt, &resource)?.is_none() {
-                    return Err(error(
-                        "graph_data_missing",
-                        "Retained data disappeared; restore will not recreate it.",
-                    ));
-                }
-                cache_provenance::verify(&self.engine, &self.receipt, &resource)?;
+            self.create_storage_resource(&key, retain_data, &mut created_volumes)?;
+        }
+        self.apply_created_volume_cadence(&created_volumes);
+        Ok(())
+    }
+
+    fn create_storage_resource(
+        &mut self,
+        key: &str,
+        retain_data: bool,
+        created_volumes: &mut BTreeSet<String>,
+    ) -> Result<(), CandidateError> {
+        // Restore reattaches every settled volume. A volume still `reserved` never
+        // received a create intent; it is created exclusively, never adopted.
+        self.check_cancelled()?;
+        let resource = self.receipt.resources[key].clone();
+        if retain_data && plan_reconcile::retained_volume(&resource) {
+            if inspect_resource(&self.engine, &self.receipt, &resource)?.is_none() {
+                return Err(error(
+                    "graph_data_missing",
+                    "Retained data disappeared; restore will not recreate it.",
+                ));
+            }
+            cache_provenance::verify(&self.engine, &self.receipt, &resource)?;
+            volume_subpaths::prepare(&self.engine, &self.receipt, &resource, &self.configs, false)?;
+            return Ok(());
+        }
+        if inspect_resource(&self.engine, &self.receipt, &resource)?.is_some() {
+            if resource.cache.is_some() {
                 volume_subpaths::prepare(
                     &self.engine,
                     &self.receipt,
@@ -1026,81 +1157,70 @@ impl Session<'_, '_> {
                     &self.configs,
                     false,
                 )?;
-                continue;
+                self.capture_cache_provenance(key, false)?;
+                self.reserve(key, "created")?;
+                return Ok(());
             }
-            if inspect_resource(&self.engine, &self.receipt, &resource)?.is_some() {
-                if resource.cache.is_some() {
-                    volume_subpaths::prepare(
-                        &self.engine,
-                        &self.receipt,
-                        &resource,
-                        &self.configs,
-                        false,
-                    )?;
-                    self.capture_cache_provenance(&key, false)?;
-                    self.reserve(&key, "created")?;
-                    continue;
-                }
-                return Err(error(
-                    "graph_resource_exists",
-                    "Fresh graph cannot adopt an existing resource.",
-                ));
-            }
-            if resource.cache.is_some() {
-                let run_dir = self.engine.guest().candidate().state_root.join("run");
-                check_cache_capacity(&self.engine, &self.receipt.owner, &run_dir)?;
-            }
-            self.check_cancelled()?;
-            self.reserve(&key, "create-intent")?;
-            let labels = expected_labels(&self.receipt, &resource);
-            let body = if resource.kind == Kind::Network {
-                json!({"Name":resource.name,"Driver":"bridge","Internal":!resource.outbound,"Labels":labels})
-            } else {
-                json!({"Name":resource.name,"Driver":"local","Labels":labels})
-            };
-            let value = self.engine.request(
-                Method::POST,
-                &format!("/v1.53/{}/create", resource.kind.collection()),
-                Some(&body),
-            )?;
-            if resource.kind == Kind::Network {
-                self.receipt.resources.get_mut(&key).expect("resource").id = Some(
-                    value["Id"]
-                        .as_str()
-                        .filter(|v| hex(v, 64))
-                        .ok_or_else(|| {
-                            error(
-                                "graph_resource_identity",
-                                "Missing created network identity.",
-                            )
-                        })?
-                        .into(),
-                );
-            }
-            if inspect_resource(&self.engine, &self.receipt, &self.receipt.resources[&key])?
-                .is_none()
-            {
-                return Err(error(
-                    "graph_resource_missing",
-                    "Created graph resource is missing.",
-                ));
-            }
-            volume_subpaths::prepare(&self.engine, &self.receipt, &resource, &self.configs, true)?;
-            self.capture_cache_provenance(&key, true)?;
-            self.reserve(&key, "created")?;
-            if resource.kind == Kind::Volume {
-                created_volumes.insert(resource.name);
-            }
+            return Err(error(
+                "graph_resource_exists",
+                "Fresh graph cannot adopt an existing resource.",
+            ));
         }
+        if resource.cache.is_some() {
+            let run_dir = self.engine.guest().candidate().state_root.join("run");
+            check_cache_capacity(&self.engine, &self.receipt.owner, &run_dir)?;
+        }
+        self.check_cancelled()?;
+        self.reserve(key, "create-intent")?;
+        let labels = expected_labels(&self.receipt, &resource);
+        let body = if resource.kind == Kind::Network {
+            json!({"Name":resource.name,"Driver":"bridge","Internal":!resource.outbound,"Labels":labels})
+        } else {
+            json!({"Name":resource.name,"Driver":"local","Labels":labels})
+        };
+        let value = self.engine.request(
+            Method::POST,
+            &format!("/v1.53/{}/create", resource.kind.collection()),
+            Some(&body),
+        )?;
+        if resource.kind == Kind::Network {
+            self.receipt.resources.get_mut(key).expect("resource").id = Some(
+                value["Id"]
+                    .as_str()
+                    .filter(|v| hex(v, 64))
+                    .ok_or_else(|| {
+                        error(
+                            "graph_resource_identity",
+                            "Missing created network identity.",
+                        )
+                    })?
+                    .into(),
+            );
+        }
+        if inspect_resource(&self.engine, &self.receipt, &self.receipt.resources[key])?.is_none() {
+            return Err(error(
+                "graph_resource_missing",
+                "Created graph resource is missing.",
+            ));
+        }
+        volume_subpaths::prepare(&self.engine, &self.receipt, &resource, &self.configs, true)?;
+        self.capture_cache_provenance(key, true)?;
+        self.reserve(key, "created")?;
+        if resource.kind == Kind::Volume {
+            created_volumes.insert(resource.name);
+        }
+        Ok(())
+    }
+
+    fn apply_created_volume_cadence(&mut self, created_volumes: &BTreeSet<String>) {
         if !created_volumes.is_empty() {
             for (service, cadence) in &self.default_health_cadence {
                 cadence.apply(
                     self.configs.get_mut(service).expect("compiled service"),
-                    &created_volumes,
+                    created_volumes,
                 );
             }
         }
-        Ok(())
     }
 }
 
@@ -1143,15 +1263,21 @@ impl Driver for Session<'_, '_> {
             .as_ref()
             .is_some_and(|startup| startup.reports_started())
     }
+    fn below_goal_at_deadline(&mut self, services: &[&str]) {
+        self.below_goal = services.iter().map(|&service| service.to_owned()).collect();
+    }
 
     fn record(&mut self, event: Event<'_>) -> Result<(), CandidateError> {
         match event {
             Event::StartIntent { service } => {
                 let key = format!("container:{service}");
+                let resumed = self.resumes_container(service);
                 if self.receipt.resources.get(&key).is_none_or(|r| {
                     r.phase
                         != if self.restarting {
                             "restart-reserved"
+                        } else if resumed {
+                            "started"
                         } else {
                             "reserved"
                         }
@@ -1162,11 +1288,17 @@ impl Driver for Session<'_, '_> {
                     ));
                 }
                 // The durable intent write between a met gate and the create.
-                let phase = if self.restarting {
+                let phase = if self.restarting || resumed {
                     "start-intent"
                 } else {
                     "create-intent"
                 };
+                // A fresh service with managed values stages them right after this
+                // write: its durable attachment marker goes in the same write
+                // instead of a second one (see `start`).
+                if !self.restarting && self.environments.contains_key(service) {
+                    self.receipt.environment_attached = true;
+                }
                 crate::timings::measure_candidate(
                     crate::timings::Step::StartWaveRecord,
                     None,
@@ -1211,6 +1343,10 @@ impl Driver for Session<'_, '_> {
                 if let Some(startup) = self.startup.as_mut() {
                     startup.verify(&self.engine, &mut self.receipt, &self.root)?;
                 }
+                if !self.receipt.extending.is_empty() {
+                    // The extension still has to verify its publication set.
+                    return Ok(());
+                }
                 self.receipt.set_phase("ready-observed");
                 self.save()
             }
@@ -1220,6 +1356,32 @@ impl Driver for Session<'_, '_> {
         self.check_cancelled()?;
         let key = format!("container:{service}");
         let resource = self.receipt.resources[&key].clone();
+        if self.resumes_container(service) {
+            let inspected =
+                inspect_resource(&self.engine, &self.receipt, &resource)?.ok_or_else(|| {
+                    error("graph_resource_missing", "Selected container disappeared.")
+                })?;
+            if resource.phase != "start-intent"
+                || !matches!(observation(&inspected)?, Observation::Exited { .. })
+            {
+                return Err(error(
+                    "graph_extend",
+                    "Selected container is no longer stopped.",
+                ));
+            }
+            restart_policy::verify_admitted(&resource, &inspected)?;
+            self.reset_probe(service, "reset")?;
+            self.check_cancelled()?;
+            let id = resource.id.as_deref().ok_or_else(|| {
+                error(
+                    "graph_resource_identity",
+                    "Selected container has no confirmed ID.",
+                )
+            })?;
+            self.engine
+                .request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)?;
+            return self.start_probe(service, id);
+        }
         if self.restarting {
             if resource.phase != "start-intent" {
                 return Err(error("graph_replay_refused", "Restart intent is missing."));
@@ -1287,19 +1449,32 @@ impl Driver for Session<'_, '_> {
         let spec = spec?;
         self.prepare_probe(service)?;
         if let Some(pending) = self.environments.remove(service) {
-            self.receipt.environment_attached = true;
-            self.save()?;
+            // The marker is durable before any bound intent. It is normally already
+            // in this service's start-intent write; only a caller that skipped it
+            // pays a write of its own here.
+            if !self.receipt.environment_attached {
+                self.receipt.environment_attached = true;
+                crate::timings::measure_candidate(
+                    crate::timings::Step::StartWaveRecord,
+                    None,
+                    |_| self.save(),
+                )?;
+            }
             let (uid, gid) = launcher::identity(&self.configs[service])?;
-            let lease = pending.with_identity(uid, gid).stage_bound(
-                self.engine.guest(),
-                Some(super::environment_recovery::GraphBinding {
-                    run: self.receipt.run.clone(),
-                    container: resource.name.clone(),
-                }),
-            )?;
-            #[cfg(test)]
-            self.fault_pause("after-environment-stage")?;
-            let path = lease.verified_path_with_guest(self.engine.guest(), service)?;
+            let (lease, path) =
+                crate::timings::measure_candidate(crate::timings::Step::EnvStage, None, |_| {
+                    let lease = pending.with_identity(uid, gid).stage_bound(
+                        self.engine.guest(),
+                        Some(super::environment_recovery::GraphBinding {
+                            run: self.receipt.run.clone(),
+                            container: resource.name.clone(),
+                        }),
+                    )?;
+                    #[cfg(test)]
+                    self.fault_pause("after-environment-stage")?;
+                    let path = lease.verified_path_with_guest(self.engine.guest(), service)?;
+                    Ok((lease, path))
+                })?;
             let files = lease.file_mounts();
             let wraps = lease.wraps_process();
             self.leases.insert(service.into(), lease);
@@ -1316,6 +1491,7 @@ impl Driver for Session<'_, '_> {
         if let Some(startup) = &self.receipt.relay_startup {
             if let Some(selected) = startup.services.get(service) {
                 startup::attach(
+                    self.engine.guest().socket_layout(),
                     self.configs.get_mut(service).expect("service"),
                     selected,
                     &startup::guest_directory(&self.receipt.run, &selected.generation),
@@ -1366,6 +1542,9 @@ impl Driver for Session<'_, '_> {
             startup.verify(&self.engine, &mut self.receipt, &self.root)?;
         }
         self.check_cancelled()?;
+        if let Some(startup) = self.startup.as_mut() {
+            startup.before_start(&self.engine, service, &id)?;
+        }
         crate::timings::measure(crate::timings::Step::ContainerStart, None, |_| {
             self.engine
                 .request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)
@@ -1391,13 +1570,15 @@ impl Driver for Session<'_, '_> {
         let resource = &self.receipt.resources[&format!("container:{service}")];
         let value = inspect_resource(&self.engine, &self.receipt, resource)?
             .ok_or_else(|| error("graph_resource_missing", "Owned service disappeared."))?;
-        Self::verify_config(
-            &self.receipt,
-            service,
-            &self.configs[service],
-            &self.expected_environment[service],
-            &value,
-        )?;
+        if let Some(config) = self.configs.get(service) {
+            Self::verify_config(
+                &self.receipt,
+                service,
+                config,
+                &self.expected_environment[service],
+                &value,
+            )?;
+        }
         let (observation, found) =
             probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
         match found {
@@ -1811,8 +1992,10 @@ fn run_inputs(
     let probe_states = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
     let receipt = Receipt {
         started_from: None,
+        extending: BTreeSet::new(),
         startup_failure: None,
         normalized_input,
+        input_plan_id: None,
         relay_startup: None,
         relay_cleanup: None,
         probes: probe_states,
@@ -1847,6 +2030,7 @@ fn run_inputs(
         environments,
         leases: BTreeMap::new(),
         launcher,
+        below_goal: Vec::new(),
     };
     session.save()?;
     let result = (|| {
@@ -1861,13 +2045,16 @@ fn run_inputs(
             )?;
         }
         session.create_resources(false)?;
-        execution::run(
+        let changes = session.engine_changes();
+        execution::run_with_wait(
             &prepared.graph,
             &mut session,
             admission_deadline.saturating_duration_since(std::time::Instant::now()),
+            |interval| changes.wait(interval),
         )
     })();
     if let Err(failure) = result {
+        session.record_after_started(&failure);
         session.receipt.set_phase("failed-retained");
         session.save()?;
         return Err(failure);
@@ -1970,10 +2157,50 @@ pub fn foreground_owner(candidate: &Candidate, run: &str) -> Result<Value, Candi
         "foreground": publication.word(),
         "live_owner_recovery": resumable,
         "failed_start_recoverable": !running && live_owner_cleanup::failed_start_recoverable(&root, &receipt),
+        // Whether the cross-boot dead-owner recovery admits this receipt as a start
+        // lost before ready (HACK-2714), so a caller starts a stopped pool, or names
+        // `hack down --recover`, only for a recovery that can use it. It reads the
+        // receipt alone: a caller also requires the owner exited (`foreground`).
+        // Selection only, like the fields around it.
+        "cross_boot_start": dead_owner_cleanup::unconfirmed_start(&receipt),
+        // Whether that recovery can prove the dead owner's relay (HACK-2731): the
+        // run holds a bridge slot, or its relay startup settled. A run with no
+        // published port and an unsettled relay startup is refused
+        // (`relay_owner_refused`), so a caller names `hack down --recover` for
+        // a live phase only with this. Selection only, like the fields around it.
+        "cross_boot_relay": bridges::cleanup::relay_owner_provable(candidate, &owner.token, &receipt),
+        // A stop its owner left at `cleanup-intent` inside its enrolled relay
+        // cleanup in a boot that has ended, which the cross-boot recovery retires
+        // once the pool boots again (HACK-2746). Never a boot whose provider is
+        // still alive (HACK-2757). A caller starts a stopped pool or names
+        // `hack down --recover` for it. Selection only, like the fields around it.
+        "cross_boot_stop": dead_owner_cleanup::interrupted_stop(candidate, &root, &receipt, &owner),
+        // A lost-removal repair whose storage barrier has not confirmed (HACK-2719),
+        // read from its host marker: only `hack down --recover` on a running pool
+        // finishes it, so a down finding the pool stopped starts it (HACK-2731).
+        "lost_removal_pending": fs::symlink_metadata(root.join(LOST_REMOVAL_REPAIR)).is_ok(),
         "dead_owner_recovery": predecessor,
         "dead_owner_recovery_complete": predecessor_complete,
         "dead_owner_recovery_error": predecessor_error,
     }))
+}
+
+/// Whether `run` belongs to a foreground relay owner, so its cleanup goes to that
+/// owner. Read with the provider lease when it is free, as before; while the lease is
+/// held (`provider_busy`, for example by a start loop still warming), the receipt is
+/// read without it: the owner, which holds the lease, then performs the cleanup, and
+/// no second lease is taken.
+#[cfg(target_os = "macos")]
+pub fn foreground_owned(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
+    match inspect(candidate, run) {
+        Ok(snapshot) => Ok(snapshot.receipt.relay_startup.is_some()),
+        Err(error) if error.code == "provider_busy" => {
+            let owner = state::Owner::load(candidate)?;
+            let (receipt, _) = load_at(directory(candidate, run)?, run, &owner.token)?;
+            Ok(receipt.relay_startup.is_some())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Read-only recovery inspection; historical ready phase is not a current health assertion.
@@ -2105,7 +2332,8 @@ fn unchanged_normalized_review(
     plan_id: &str,
     normalized: &NormalizedInputIdentity,
 ) -> bool {
-    receipt.plan_id == plan_id && receipt.normalized_input.as_ref() == Some(normalized)
+    receipt.input_plan_id.as_deref().unwrap_or(&receipt.plan_id) == plan_id
+        && receipt.normalized_input.as_ref() == Some(normalized)
 }
 
 /// Read-only proof for an exact normalized review or a compatible shared-source
@@ -2310,12 +2538,16 @@ fn inspect_using(
     }
     let storage_references = storage::references(&receipt, journal_incomplete, &observations);
     let pending_cleanup = cleanup_diagnostics::pending(&receipt, &observations, journal_incomplete);
+    let failed_after_started = startup_failure::after_started(&root, &receipt);
+    let lost_removal_pending = fs::symlink_metadata(root.join(LOST_REMOVAL_REPAIR)).is_ok();
     Ok(Snapshot {
         receipt,
         journal_incomplete,
         pending_cleanup,
+        failed_after_started,
         #[cfg(target_os = "macos")]
         interrupted_start_cleanup_incomplete,
+        lost_removal_pending,
         observations,
         startup_observed_ports: Vec::new(),
         guest_endpoints,
@@ -2333,6 +2565,7 @@ pub fn cleanup(
     let (receipt, root) = load(candidate, &engine, run)?;
     cleanup_enrollment::ordinary_mutation(&root, &receipt)?;
     let receipt = cleanup_owned(candidate, &engine, receipt, &root, remove_data)?;
+    explicit_cleanup_done(&root);
     // The cleaned receipt is committed and ordinary cleanup binds no relay effect identity to
     // its environment inventory, so history is compacted under the same lease. A refusal keeps
     // the records for the next cleanup, restore or archive; it never reports this cleanup failed.
@@ -2376,10 +2609,32 @@ pub fn remove_retained_data(candidate: &Candidate, run: &str) -> Result<Receipt,
     }
     cleanup_enrollment::ordinary_mutation(&root, &receipt)?;
     let receipt = cleanup_owned(candidate, &engine, receipt, &root, true)?;
+    explicit_cleanup_done(&root);
     if let Some(containers) = environment::bound_containers(&receipt) {
         environment::compact_history(candidate, &engine, &receipt.run, &containers);
     }
     Ok(receipt)
+}
+
+/// `graph clear-failure-after-started`: remove a stopped run's failure-after-started
+/// record under the same provider lease `graph cleanup` takes, so it never races a
+/// start. See [`startup_failure::clear_stopped`] for what it refuses.
+pub fn clear_failure_after_started(
+    candidate: &Candidate,
+    run: &str,
+) -> Result<Value, CandidateError> {
+    let engine = Engine::connect_cleanup(candidate)?;
+    let (receipt, root) = load(candidate, &engine, run)?;
+    let cleared = startup_failure::clear_stopped(&root, &receipt)?;
+    Ok(json!({"run": run, "cleared": cleared}))
+}
+
+/// After an explicit cleanup (`graph cleanup`, which `hack down` calls) committed:
+/// remove the failure-after-started record. The owner's own cleanup after a failure
+/// does not call this, so it keeps the record. Diagnostic only: a failed removal
+/// never reports the committed cleanup failed.
+pub(super) fn explicit_cleanup_done(root: &std::path::Path) {
+    let _ = startup_failure::clear_after_started(root);
 }
 
 // The caller retains the VM mutation lease through this entire effect and any
@@ -2394,6 +2649,46 @@ fn cleanup_owned(
     cleanup_owned_fenced(candidate, engine, receipt, root, remove_data, false, || {
         Ok(())
     })
+}
+
+/// Remove one journaled resource after stop, then independently observe absence.
+fn remove_owned_resource(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resource: &Resource,
+    fence: impl Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    fence()?;
+    let kind = resource.kind;
+    if let Some(value) = inspect_resource(engine, receipt, resource)? {
+        let target = if kind == Kind::Volume {
+            resource.name.as_str()
+        } else {
+            value["Id"].as_str().expect("verified id")
+        };
+        fence()?;
+        engine.request(
+            Method::DELETE,
+            &format!(
+                "/v1.53/{}/{target}{}",
+                kind.collection(),
+                if kind == Kind::Container {
+                    "?v=true"
+                } else {
+                    ""
+                }
+            ),
+            None,
+        )?;
+        if inspect_resource(engine, receipt, resource)?.is_some() {
+            return Err(error(
+                "graph_cleanup_uncertain",
+                "Removed graph resource remains visible.",
+            ));
+        }
+    }
+    volume_subpaths::forget_removed(engine, receipt, resource)?;
+    Ok(())
 }
 
 /// An explicit recovery can recheck its independent host proof immediately
@@ -2445,9 +2740,24 @@ fn cleanup_owned_fenced(
         slots
     };
     fence()?;
-    shutdown::stop_owned(engine, &receipt, root)?;
+    shutdown::stop_owned(engine, &mut receipt, root, &fence)?;
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
+            // A lost append create reply leaves a volume at create-intent.
+            // Settle the retained layout from exact ownership, not the pending
+            // receipt: confirmed data stays retained and an absent allocation
+            // remains eligible for a later create.
+            for key in receipt.resources.keys().cloned().collect::<Vec<_>>() {
+                let resource = &receipt.resources[&key];
+                if resource.kind == Kind::Volume
+                    && matches!(resource.phase.as_str(), "create-intent" | "uncertain")
+                {
+                    fence()?;
+                    let present = inspect_resource(engine, &receipt, resource)?.is_some();
+                    receipt.resources.get_mut(&key).expect("resource").phase =
+                        if present { "created" } else { "reserved" }.into();
+                }
+            }
             continue;
         }
         let keys: Vec<_> = receipt
@@ -2466,35 +2776,7 @@ fn cleanup_owned_fenced(
                 state::write(&root.join("state.json"), &receipt)?;
                 continue;
             }
-            fence()?;
-            if let Some(value) = inspect_resource(engine, &receipt, &resource)? {
-                let target = if kind == Kind::Volume {
-                    resource.name.as_str()
-                } else {
-                    value["Id"].as_str().expect("verified id")
-                };
-                fence()?;
-                engine.request(
-                    Method::DELETE,
-                    &format!(
-                        "/v1.53/{}/{target}{}",
-                        kind.collection(),
-                        if kind == Kind::Container {
-                            "?v=true"
-                        } else {
-                            ""
-                        }
-                    ),
-                    None,
-                )?;
-                if inspect_resource(engine, &receipt, &resource)?.is_some() {
-                    return Err(error(
-                        "graph_cleanup_uncertain",
-                        "Removed graph resource remains visible.",
-                    ));
-                }
-            }
-            volume_subpaths::forget_removed(engine, &receipt, &resource)?;
+            remove_owned_resource(engine, &receipt, &resource, &fence)?;
             receipt.resources.get_mut(&key).expect("resource").phase = "absent".into();
             // The durable cleanup intent owns every retry. Reinspection recovers partial removal;
             // only the final receipt needs another commit, including environment-slot retirement.
@@ -2515,6 +2797,11 @@ fn cleanup_owned_fenced(
         super::environment_recovery::retire(candidate, engine.guest(), &slot, None)?;
     }
     fence()?;
+    // HACK-2719: the receipt records the removals only once they are on the guest's
+    // persistent disk. Otherwise a VM lost seconds later boots the engine with the
+    // removed containers listed again while the receipt says they are absent.
+    storage_barrier(engine)?;
+    fence()?;
     receipt.set_phase(if remove_data {
         "removed"
     } else {
@@ -2525,6 +2812,115 @@ fn cleanup_owned_fenced(
     #[cfg(target_os = "macos")]
     crate::provider::interactive_session::after_cleanup(candidate, &receipt.run);
     Ok(receipt)
+}
+
+/// Flushes the guest's `/storage` filesystem, where the engine keeps its state, and
+/// confirms the flush returned. The guest's BusyBox `sync -f` flushes only that
+/// filesystem (`syncfs`); a build without that option ignores it and flushes all
+/// of them, which is slower but never less durable. The guest script itself first
+/// checks the boot, the pool owner and the ext4 `/storage` mount.
+const STORAGE_BARRIER: &str = "sync -f /storage\nprintf 'hack-storage-barrier-v1 synced\\n'\n";
+const STORAGE_BARRIER_DONE: &str = "hack-storage-barrier-v1 synced\n";
+/// The run-directory marker of a lost-removal repair whose barrier has not yet
+/// confirmed (`foreground::retained_data::repair_lost_removals`).
+pub(super) const LOST_REMOVAL_REPAIR: &str = "lost-removal-repair.json";
+/// The barrier's own bound. The cleanup holds the provider lease, so a flush that
+/// stalls must end well before another project's start gives up waiting for it.
+const STORAGE_BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Durability barrier for a cleanup that has removed guest resources: commit them
+/// to the guest disk before any host record says they are gone (HACK-2719). It runs
+/// without allocation admission, so memory pressure cannot refuse a `hack down`. A
+/// barrier that does not confirm in time leaves the receipt at `cleanup-intent`,
+/// which a repeated `hack down` (and every recovery) resumes by reinspection.
+pub(super) fn storage_barrier(engine: &Engine<'_>) -> Result<(), CandidateError> {
+    let deadline = std::time::Instant::now() + STORAGE_BARRIER_TIMEOUT;
+    storage_barrier_outcome(
+        engine
+            .guest()
+            .execute_cleanup_until(STORAGE_BARRIER, &[], deadline),
+    )
+}
+
+/// Only a barrier that did not confirm is reported as one: the exec's deadline
+/// or a lost reply (`agent_protocol_uncertain`), or a guest command that did not
+/// complete with exit 0 (`guest_command_failed`). Every other error keeps its
+/// own code and message, so a replaced VM (`guest_identity_mismatch`) or a
+/// changed runtime (`runtime_changed`) is not reported as a slow flush
+/// (HACK-2731).
+fn storage_barrier_outcome(result: Result<String, CandidateError>) -> Result<(), CandidateError> {
+    match result {
+        Ok(output) => storage_barrier_confirmed(&output),
+        Err(error) if STORAGE_BARRIER_UNCONFIRMED.contains(&error.code) => {
+            Err(storage_barrier_refused())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The exec errors of a barrier that did not confirm ([`storage_barrier_outcome`]).
+const STORAGE_BARRIER_UNCONFIRMED: [&str; 2] = ["agent_protocol_uncertain", "guest_command_failed"];
+
+fn storage_barrier_refused() -> CandidateError {
+    error(
+        "graph_cleanup_uncertain",
+        "The guest did not confirm within 10 seconds that the removed graph resources reached its disk, so the cleanup is not recorded yet; retained data is kept. Run hack down again.",
+    )
+}
+
+fn storage_barrier_confirmed(output: &str) -> Result<(), CandidateError> {
+    if output == STORAGE_BARRIER_DONE {
+        return Ok(());
+    }
+    Err(storage_barrier_refused())
+}
+
+#[cfg(test)]
+mod storage_barrier_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_confirmation_commits_a_cleanup() {
+        // Only the storage filesystem is flushed, within its own short bound.
+        assert!(STORAGE_BARRIER.starts_with("sync -f /storage\n"));
+        assert_eq!(STORAGE_BARRIER_TIMEOUT, Duration::from_secs(10));
+        storage_barrier_confirmed(STORAGE_BARRIER_DONE).unwrap();
+        for output in [
+            "",
+            "hack-storage-barrier-v1 synced",
+            "hack-storage-barrier-v1 synced\n\n",
+            "sync: error\nhack-storage-barrier-v1 synced\n",
+        ] {
+            let refused = storage_barrier_confirmed(output).unwrap_err();
+            assert_eq!(refused.code, "graph_cleanup_uncertain");
+            assert!(refused.message.contains("Run hack down again."));
+        }
+    }
+
+    #[test]
+    fn only_an_unconfirmed_barrier_reports_the_barrier_refusal() {
+        // A deadline or lost reply, and a guest command that did not exit 0, did
+        // not confirm the flush: they report the barrier's own refusal.
+        for code in STORAGE_BARRIER_UNCONFIRMED {
+            let refused =
+                storage_barrier_outcome(Err(CandidateError::new(code, "failed"))).unwrap_err();
+            assert_eq!(refused.code, "graph_cleanup_uncertain");
+        }
+        // A replaced VM or a changed runtime keeps its own code and message.
+        let kept_codes = [
+            "guest_identity_mismatch",
+            "runtime_changed",
+            "provider_busy",
+        ];
+        for code in kept_codes {
+            let kept = storage_barrier_outcome(Err(CandidateError::new(code, "kept"))).unwrap_err();
+            assert_eq!(kept.code, code);
+            assert_eq!(kept.message, "kept");
+        }
+        storage_barrier_outcome(Ok(STORAGE_BARRIER_DONE.into())).unwrap();
+        let unconfirmed = storage_barrier_outcome(Ok(String::new())).unwrap_err();
+        assert_eq!(unconfirmed.code, "graph_cleanup_uncertain");
+    }
 }
 
 /// The compiled `Healthcheck` to compare with a container's, accepting one created before
@@ -2581,6 +2977,18 @@ fn contains_request(expected: &Value, actual: &Value) -> bool {
 }
 
 /// A receipt phase an explicit restart may start from: ready, or every service started.
+/// The receipt an in-place restart commits before any effect: its containers, and
+/// so its [`startup_failure::attempt_generation`], are kept.
+fn reserve_restart(receipt: &mut Receipt) {
+    receipt.set_phase("restarting");
+    for resource in receipt
+        .resources
+        .values_mut()
+        .filter(|r| r.kind == Kind::Container)
+    {
+        resource.phase = "restart-reserved".into();
+    }
+}
 fn restartable(receipt: &Receipt) -> bool {
     matches!(receipt.phase.as_str(), "ready-observed" | STARTED_OBSERVED)
 }
@@ -2710,14 +3118,7 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
     source::verify_cache_scope(source.as_ref(), project_path)?;
     #[cfg(target_os = "macos")]
     source_device_rebind::verify_cache_scope_origin(candidate, &receipt)?;
-    receipt.set_phase("restarting");
-    for resource in receipt
-        .resources
-        .values_mut()
-        .filter(|r| r.kind == Kind::Container)
-    {
-        resource.phase = "restart-reserved".into();
-    }
+    reserve_restart(&mut receipt);
     let mut session = Session {
         startup: None,
         engine,
@@ -2733,9 +3134,22 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
         environments: BTreeMap::new(),
         leases: BTreeMap::new(),
         launcher: None,
+        below_goal: Vec::new(),
     };
+    // A restart keeps its containers, and with them the attempt generation the
+    // record is bound to, so the previous start's record goes before the restarting
+    // receipt commits: a crash between the two cannot leave it beside this attempt.
+    // A crash after the removal leaves the previous receipt without it (diagnostic
+    // only); every check above already passed, so a refused restart keeps it.
+    startup_failure::clear_after_started(&session.root)?;
     session.save()?;
-    if let Err(failure) = execution::run(&prepared.graph, &mut session, options.timeout) {
+    let changes = session.engine_changes();
+    if let Err(failure) =
+        execution::run_with_wait(&prepared.graph, &mut session, options.timeout, |interval| {
+            changes.wait(interval)
+        })
+    {
+        session.record_after_started(&failure);
         session.receipt.set_phase("failed-retained");
         session.save()?;
         return Err(failure);
@@ -2751,11 +3165,19 @@ mod tests;
 /// interrupted file is retained, existing resources are verified, and no engine mutation occurs.
 pub fn reconcile(candidate: &Candidate, run: &str) -> Result<Receipt, CandidateError> {
     let engine = Engine::connect_cleanup(candidate)?;
-    let (mut receipt, root) = archive::load_reconciliation(candidate, &engine, run)?;
+    let (receipt, root) = archive::load_reconciliation(candidate, &engine, run)?;
+    reconcile_receipt(&engine, receipt, &root)
+}
+
+fn reconcile_receipt(
+    engine: &Engine<'_>,
+    mut receipt: Receipt,
+    root: &std::path::Path,
+) -> Result<Receipt, CandidateError> {
     for resource in receipt.resources.values() {
-        inspect_resource(&engine, &receipt, resource)?;
+        inspect_resource(engine, &receipt, resource)?;
     }
-    if let Some(retained) = journal::retain(&root)? {
+    if let Some(retained) = journal::retain(root)? {
         state::write(&retained.join("committed.json"), &receipt)?;
         // Enrollment already fences ordinary mutations. Preserve committed
         // terminal evidence so explicit confirmation can independently recover.
@@ -3084,7 +3506,13 @@ fn verify_images(
 ) -> Result<BTreeMap<String, image_environment::Expected>, CandidateError> {
     let mut expected = BTreeMap::new();
     let mut refusals = process_refusals::Collector::default();
-    for resource in resources.values().filter(|r| r.kind == Kind::Container) {
+    // The selected configs determine which images to inspect. Volume
+    // admission still needs the full set of owned and newly enrolled storage.
+    for service in configs.keys().cloned().collect::<Vec<_>>() {
+        let resource = resources
+            .get(&format!("container:{service}"))
+            .filter(|resource| resource.kind == Kind::Container)
+            .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
         let image = engine.request(
             Method::GET,
             &format!(

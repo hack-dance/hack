@@ -11,11 +11,18 @@ the pool (one line says so). When another project is running there, or
 the pool is starting or stopping, `hack up` refuses the start and names up to three
 of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
 
-Projects running together also share the pool's bridge sockets: one per route
-and one per published port, at most 32. The first project to start the pool sets
-how many there are. A project that needs more than the others leave free is
-refused (`bridge_conflict` or `bridge_capacity_exhausted`), and the running projects
-are left as they were: run `hack down` in one of them and start again.
+Each route and published port uses one application bridge socket. A new
+development project pool normally has 16 application sockets and eight host
+dependency sockets. The two kinds share a 32-socket limit. If spare sockets
+would exceed the provider's boot command-line budget, the pool starts with the
+requested counts. A running pool keeps its size. A request above its application
+capacity gets `bridge_conflict`. If other runs hold too many slots, startup
+returns `bridge_capacity_exhausted` before startup hooks or image acquisition.
+The other projects keep running. Stop one to free slots and retry.
+
+The desktop preview's **Doctor** view shows the selected native pool's state and
+any memory or graph counts reported by Hack. A failed observation shows the pool
+state as unknown.
 
 A native home keeps up to 64 graph runs. A run whose data was removed
 (`hack down --remove-data`, or a fresh start that failed) is archived on its own
@@ -24,7 +31,7 @@ when a new run needs the room. Runs that keep their data are never archived; whe
 remove the data of a project you no longer use.
 
 The host image cache keeps up to 64 verified registry archives. An online
-acquisition at the slot limit can discard the oldest archive that retained
+acquisition at the slot limit can discard the least recently used archive that retained
 graph state does not reference. Images already loaded in the pool stay loaded.
 If every archive is referenced, the acquisition refuses.
 
@@ -43,3 +50,12 @@ fills, the oldest receipts expire as new ones are added.
 
 If all 64 attempts need their active directories, startup reports the attempt
 limit. Run `hack doctor --native-cleanup inspect` for cleanup guidance.
+
+After an attempt has been archived, exported and pruned, run
+`hack-local graph retire-pruned-host-roots --run-id <id> --json` from the same
+native candidate to dispose of its proven host owner roots on macOS. The
+command is retryable after an interruption. Older relay roots without a recorded
+ownership identity are left alone. If any of the run's recorded roots holds
+uncertain evidence, such as a relay owner that may still run or a relay
+lifecycle journal that is not confirmed and acknowledged, the command refuses
+and removes nothing for that run.

@@ -1,14 +1,21 @@
 {
   "schema_version": 1,
   "smolvm": {
-    "version": "1.35.4",
+    "version": "1.35.4-hack.1",
     "platform": "darwin-arm64",
-    "url": "https://github.com/smol-machines/smolvm/releases/download/v1.35.4/smolvm-1.35.4-darwin-arm64.tar.gz",
-    "archive_sha256": "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e",
+    "directory": "smolvm-1.35.4-darwin-arm64",
+    "url": "https://github.com/hack-dance/hack/releases/download/provider-smolvm-1.35.4-hack.1/smolvm-1.35.4-hack.1-darwin-arm64.tar.gz",
+    "archive_sha256": "c1059a1c82c4313d831c129efe4f97f244b73f65e9297a3964e05d3f85ed7542",
     "max_bytes": 134217728,
     "redirect_hosts": ["release-assets.githubusercontent.com"],
     "agent_protocol_version": 1,
-    "size_bytes": 43873883
+    "size_bytes": 43454645,
+    "upstream": {
+      "version": "1.35.4",
+      "url": "https://github.com/smol-machines/smolvm/releases/download/v1.35.4/smolvm-1.35.4-darwin-arm64.tar.gz",
+      "archive_sha256": "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e",
+      "size_bytes": 43873883
+    }
   },
   "docker": {
     "version": "29.5.2",

@@ -5,28 +5,36 @@ type ModelResult = {
   readonly exitCode: number | null;
   readonly output: string;
 };
-type ModelWitness = {
-  readonly action: string;
-  readonly fields: readonly string[];
-};
+type WitnessFields = readonly string[];
 type ModelContract = {
   readonly name: string;
   readonly module: string;
   readonly negativeModule?: string;
   readonly states: number;
   readonly invariant: string;
-  readonly action: string;
-  readonly fields: readonly string[];
-  readonly alternativeWitnesses?: readonly ModelWitness[];
+  readonly fields: WitnessFields;
+  readonly alternativeWitnesses?: readonly WitnessFields[];
   readonly additionalControls?: readonly {
     readonly name: string;
-    readonly module?: "TerminalReuse" | "MetadataAliasing" | "PreReady";
+    readonly module?:
+      | "TerminalReuse"
+      | "MetadataAliasing"
+      | "PreReady"
+      | "RetainedGuard"
+      | "ExecStopWait"
+      | "CommandAccept"
+      | "ServingExit";
     readonly negative: boolean;
     readonly states?: number;
     readonly invariant?: string;
-    readonly action?: string;
-    readonly fields?: readonly string[];
-    readonly alternativeWitnesses?: readonly ModelWitness[];
+    readonly fields?: WitnessFields;
+    readonly alternativeWitnesses?: readonly WitnessFields[];
+    /**
+     * TLC workers for this control (default 2). One worker makes breadth-first
+     * search report the shortest violation, for a control whose invariant other
+     * longer traces also break.
+     */
+    readonly workers?: 1;
   }[];
 };
 
@@ -43,23 +51,55 @@ function pairOf(
   const [first, second] = me === "c1" ? [mine, theirs] : [theirs, mine];
   return `${variable} = (c1 :> ${first} @@ c2 :> ${second})`;
 }
-function runtimeServiceEither(
-  action: string,
-  fields: ClientFields,
-  also?: { readonly action: string; readonly fields: ClientFields }
+function runtimeServiceEither(first: ClientFields, ...others: ClientFields[]) {
+  return {
+    fields: first("c1"),
+    alternativeWitnesses: [
+      first("c2"),
+      ...others.flatMap((fields) => [fields("c1"), fields("c2")]),
+    ],
+  };
+}
+
+// RetainedGuard's two starts are symmetric too: either may be the one that
+// boots the pool and either the one that refuses (or, with `retried`, selects
+// again and joins).
+function retainedGuardEither(
+  first: string,
+  second: string,
+  shared: readonly string[],
+  retried = false
 ) {
-  const witnesses = [
-    { action, fields: fields("c1") },
-    { action, fields: fields("c2") },
-    ...(also
+  const at = (a: string, b: string, secondRetried: boolean) => [
+    `pc = [a |-> "${a}", b |-> "${b}"]`,
+    ...shared,
+    ...(retried
       ? [
-          { action: also.action, fields: also.fields("c1") },
-          { action: also.action, fields: also.fields("c2") },
+          `retried = [a |-> ${secondRetried ? "FALSE" : "TRUE"}, b |-> ${secondRetried ? "TRUE" : "FALSE"}]`,
         ]
       : []),
   ];
-  const [first, ...alternativeWitnesses] = witnesses;
-  return { ...first, alternativeWitnesses };
+  return {
+    fields: at(first, second, true),
+    alternativeWitnesses: [at(second, first, false)],
+  };
+}
+
+// foreground-loss-recovery: a lost restart told `hack down --recover`, then
+// `hack up`, whose `hack up` refuses the intent the down could not retire
+// (kept, or the lock still held). Shortest while preparing; also once ready.
+function pendingRestartRefused(lock: "TRUE" | "FALSE") {
+  const at = (lostAt: string) => [
+    'outcome = "refused"',
+    `lostAt = "${lostAt}"`,
+    'kind = "restart"',
+    'intent = "cleaned"',
+    `lock = ${lock}`,
+  ];
+  return {
+    fields: at("Preparing"),
+    alternativeWitnesses: [at("GraphReady")],
+  };
 }
 
 // Bounds and witnesses are reviewed contracts, not learned from each run.
@@ -70,6 +110,20 @@ const laterIncompleteMissingLockStages = [
   "journal",
   "socket",
   "owner",
+] as const;
+const stoppedHttpsWitnessFields = [
+  'pool = "stopped"',
+  'run = "retained"',
+  "fin = TRUE",
+  'https = "records"',
+  'port = "free"',
+  "pub = FALSE",
+] as const;
+const unconfirmedRefreshReplayFields = [
+  "replayed = TRUE",
+  "unconfirmed = TRUE",
+  "closed = FALSE",
+  'journal = "none"',
 ] as const;
 // TLC's two-worker search does not always report the shortest trace: a deeper
 // first violation can be checked first. Each multi-root-share control therefore
@@ -112,16 +166,12 @@ const sharesFields = ([
   `mounted = ${sharesSet(mounted)}`,
   `ownerSet = ${sharesSet(ownerSet)}`,
 ];
-const sharesWitnesses = (
-  action: string,
-  [first, ...others]: readonly [SharesFirstViolation, ...SharesFirstViolation[]]
-) => ({
-  action,
+const sharesWitnesses = ([first, ...others]: readonly [
+  SharesFirstViolation,
+  ...SharesFirstViolation[],
+]) => ({
   fields: sharesFields(first),
-  alternativeWitnesses: others.map((state) => ({
-    action,
-    fields: sharesFields(state),
-  })),
+  alternativeWitnesses: others.map(sharesFields),
 });
 const sharesOwnShareViolations = [
   ["none", "live", "none", "a", "a", "a", "a", "idle", "a", "running"],
@@ -181,18 +231,23 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "native-pool-layout",
+    module: "PoolLayout",
+    states: 38,
+    invariant: "LayoutPreserved",
+    fields: ['owner = "legacy"', 'initial = "compact"', "refused = TRUE"],
+  },
+  {
     name: "project-remote-selection",
     module: "ProjectRemoteSelection",
     states: 11,
     invariant: "TeardownUsesStartedTarget",
-    action: "Teardown",
     fields: ['hook = "pending"', 'started = "none"', 'record = "none"'],
     additionalControls: [
       {
         name: "stale-negative",
         negative: true,
         invariant: "ActiveLabelWins",
-        action: "Teardown",
         fields: ["stale = TRUE", 'label = "qa"', 'hook = "none"'],
       },
     ],
@@ -202,35 +257,30 @@ const contracts: readonly ModelContract[] = [
     module: "GuestAgent",
     states: 6860,
     invariant: "ResultBeforeRelease",
-    action: "Next",
     fields: ['job = "released"', 'saved = "none"'],
     additionalControls: [
       {
         name: "unclean-restart",
         negative: true,
         invariant: "NoOrphan",
-        action: "AgentRestart",
         fields: ['agent = "online"', "survivor = TRUE", "epoch = 1"],
       },
       {
         name: "wait-eof",
         negative: true,
         invariant: "TerminalReleasable",
-        action: "Next",
         fields: ['job = "exit37"', 'saved = "exit37"', "writerOpen = TRUE"],
       },
       {
         name: "duplicate",
         negative: true,
         invariant: "StartedOnce",
-        action: "Next",
         fields: ["starts = <<2, 0>>", "id = 1"],
       },
       {
         name: "record-running",
         negative: true,
         invariant: "SavedOutcome",
-        action: "Next",
         fields: ['belief = "running"', 'saved = "running"'],
       },
     ],
@@ -240,7 +290,6 @@ const contracts: readonly ModelContract[] = [
     module: "ProjectPrerequisites",
     states: 13,
     invariant: "CheckedBeforeHooks",
-    action: "Login",
     fields: ['phase = "allowed"', "checked = FALSE", "loggedIn = TRUE"],
   },
   {
@@ -248,7 +297,6 @@ const contracts: readonly ModelContract[] = [
     module: "StartStop",
     states: 41,
     invariant: "NoStartAfterSuccessfulDown",
-    action: "ChildStart",
     fields: [
       'holder = "none"',
       "paused = TRUE",
@@ -263,7 +311,6 @@ const contracts: readonly ModelContract[] = [
     module: "LifecycleController",
     states: 21,
     invariant: "NoAdoptedStop",
-    action: "Abort",
     fields: [
       "unsafeStop = TRUE",
       "epoch = 2",
@@ -276,7 +323,6 @@ const contracts: readonly ModelContract[] = [
         name: "pending",
         negative: true,
         invariant: "DurableBeforeLaunch",
-        action: "Launch",
         fields: [
           "unsafeLaunch = TRUE",
           "pending = FALSE",
@@ -291,14 +337,12 @@ const contracts: readonly ModelContract[] = [
     module: "LifecycleSupervisor",
     states: 426,
     invariant: "NoDuplicate",
-    action: "Retry",
     fields: ["duplicate = TRUE", "live = TRUE", "durable = TRUE"],
     additionalControls: [
       {
         name: "sid-reuse",
         negative: true,
         invariant: "NoForeignSignal",
-        action: "RecoverOrphan",
         fields: [
           'identity = "sid-reused"',
           "unsafeSignal = TRUE",
@@ -309,7 +353,6 @@ const contracts: readonly ModelContract[] = [
         name: "witness-loss",
         negative: true,
         invariant: "RecoveryAuthorityRetained",
-        action: "WitnessExit",
         fields: ["snapshot = FALSE", "witness = FALSE", "live = TRUE"],
       },
     ],
@@ -319,7 +362,6 @@ const contracts: readonly ModelContract[] = [
     module: "Migration",
     states: 74,
     invariant: "NoSameRunCleanup",
-    action: "UnsafeRemoveDuringApply",
     fields: [
       'phase = "apply"',
       "legacy = FALSE",
@@ -335,7 +377,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-repair-proof",
         negative: true,
         invariant: "FreshRunProof",
-        action: "RequestRepair",
         fields: [
           'phase = "apply"',
           "complete = FALSE",
@@ -348,11 +389,42 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2188: without resume, a rerun refuses a restore that was only
+    // interrupted after moving the step's output aside.
+    name: "upgrade-restore",
+    module: "Restore",
+    states: 613,
+    invariant: "InterruptedRestoreResumes",
+    fields: [
+      'target = "none"',
+      'aside = <<"S">>',
+      'outcome = "conflict"',
+      'phase = "idle"',
+      "force = FALSE",
+    ],
+    additionalControls: [
+      {
+        // Review of HACK-2188: when a completed restore keeps the step
+        // output keyed, a plain rerun after the user deletes the restored
+        // file adopts it and recreates the path without overwrite.
+        name: "kept-keys",
+        negative: true,
+        invariant: "DeletionKept",
+        fields: [
+          "emptied = TRUE",
+          'outcome = "restored"',
+          "force = FALSE",
+          'aside = <<"S">>',
+          "consumed = 0",
+        ],
+      },
+    ],
+  },
+  {
     name: "interactive-session",
     module: "Session",
     states: 459,
     invariant: "NoReplay",
-    action: "ReplayStart",
     fields: [
       'stage = "started"',
       "starts = 2",
@@ -365,7 +437,6 @@ const contracts: readonly ModelContract[] = [
         name: "failed-inspect",
         negative: true,
         invariant: "RetiredWithProof",
-        action: "Retire",
         fields: [
           'stage = "retired"',
           "inspectFailed = TRUE",
@@ -379,7 +450,6 @@ const contracts: readonly ModelContract[] = [
         name: "eof-retirement",
         negative: true,
         invariant: "RetiredWithProof",
-        action: "Retire",
         fields: [
           'stage = "retired"',
           "ended = TRUE",
@@ -391,7 +461,6 @@ const contracts: readonly ModelContract[] = [
         name: "wrong-boot",
         negative: true,
         invariant: "RetiredWithProof",
-        action: "Retire",
         fields: [
           'stage = "retired"',
           'boot = "replacement"',
@@ -407,18 +476,9 @@ const contracts: readonly ModelContract[] = [
     module: "Envelope",
     states: 15,
     invariant: "NoRestoreOverPrivate",
-    action: "Fail",
     fields: ['stage = "failed"', "pending = 2", "echo = TRUE", "ack = FALSE"],
     alternativeWitnesses: [
-      {
-        action: "Fail",
-        fields: [
-          'stage = "failed"',
-          "pending = 1",
-          "echo = TRUE",
-          "ack = FALSE",
-        ],
-      },
+      ['stage = "failed"', "pending = 1", "echo = TRUE", "ack = FALSE"],
     ],
   },
   {
@@ -426,15 +486,38 @@ const contracts: readonly ModelContract[] = [
     module: "ShutdownRebase",
     states: 43,
     invariant: "StopAdmitted",
-    action: "Start",
     fields: ['phase = "running"', "archived = TRUE"],
     additionalControls: [
       {
         name: "absence",
         negative: true,
         invariant: "NoUnprovenPrune",
-        action: "Repair",
         fields: ["unsafePrune = TRUE", 'phase = "repaired"'],
+      },
+    ],
+  },
+  {
+    name: "shutdown-receipt",
+    module: "ShutdownReceipt",
+    states: 16,
+    invariant: "CleanupAdmitsRestore",
+    fields: [
+      'phase = "Refused"',
+      'receiptId = "none"',
+      'shutdownId = "original"',
+      'compute = "absent"',
+    ],
+    additionalControls: [
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "NeverRestored",
+        fields: [
+          'phase = "Restored"',
+          'receiptId = "original"',
+          'shutdownId = "original"',
+          'compute = "absent"',
+        ],
       },
     ],
   },
@@ -443,7 +526,6 @@ const contracts: readonly ModelContract[] = [
     module: "Reconcile",
     states: 747_656,
     invariant: "NoForeignAttach",
-    action: "Start",
     fields: ["foreignAttach = TRUE", "unrecordedAttach = FALSE"],
     additionalControls: [
       {
@@ -465,7 +547,6 @@ const contracts: readonly ModelContract[] = [
     module: "CacheReconcile",
     states: 2208,
     invariant: "UnrelatedEditKeepsCache",
-    action: "UpCache",
     fields: ["needlessRebuild = TRUE", "staleMounted = FALSE"],
     additionalControls: [
       {
@@ -493,7 +574,6 @@ const contracts: readonly ModelContract[] = [
     module: "Retirement",
     states: 10_965,
     invariant: "Safe",
-    action: "RequestHostStop",
     fields: ["unsafeSettlement = TRUE", "stopRequested = TRUE"],
     additionalControls: [
       {
@@ -519,7 +599,6 @@ const contracts: readonly ModelContract[] = [
       {
         name: "unconfirmed-host-exit",
         negative: true,
-        action: "Retire",
         fields: ["unsafeRetire = TRUE", "retired = TRUE"],
       },
       { name: "liveness", negative: false, states: 395 },
@@ -530,7 +609,6 @@ const contracts: readonly ModelContract[] = [
     module: "Enrollment",
     states: 38,
     invariant: "NoExistingAdoption",
-    action: "CreateOriginal",
     fields: ['phase = "created"', "volume = 2", "unsafeAdoption = TRUE"],
     additionalControls: [
       {
@@ -538,7 +616,6 @@ const contracts: readonly ModelContract[] = [
         module: "MetadataAliasing",
         negative: true,
         invariant: "NoAliasedMatch",
-        action: "ReadRetained",
         fields: [
           "actualVolume = 2",
           "reportedMetadata = 1",
@@ -552,27 +629,21 @@ const contracts: readonly ModelContract[] = [
         name: "wrong-birth",
         negative: true,
         invariant: "OriginalBirthAtCommit",
-        action: "PublishEnrollment",
         fields: ["captured = 1", "volume = 2", "unsafeCommit = TRUE"],
         alternativeWitnesses: [
-          {
-            action: "PublishEnrollment",
-            fields: ["captured = 2", "volume = 2", "unsafeCommit = TRUE"],
-          },
+          ["captured = 2", "volume = 2", "unsafeCommit = TRUE"],
         ],
       },
       {
         name: "pending-read",
         negative: true,
         invariant: "NoPendingMatch",
-        action: "ReadRetained",
         fields: ['record = "pending"', "matched = TRUE", "unsafeRead = TRUE"],
       },
       {
         name: "retire-data",
         negative: true,
         invariant: "RetirementPreservesData",
-        action: "RetireCompute",
         fields: ["run = 2", "volume = 0", "unsafeRetirement = TRUE"],
       },
     ],
@@ -582,7 +653,6 @@ const contracts: readonly ModelContract[] = [
     module: "Recovery",
     states: 1752,
     invariant: "NoUnreservedPromotion",
-    action: "PromoteCandidate",
     fields: [
       "unsafePromotion = TRUE",
       'stage = "promoted"',
@@ -601,7 +671,6 @@ const contracts: readonly ModelContract[] = [
         module: "PreReady",
         negative: true,
         invariant: "OnlySettledCleanup",
-        action: "Cleanup",
         fields: ["unsafeCleanup = TRUE", "intent = TRUE", "removed = TRUE"],
       },
       {
@@ -609,7 +678,6 @@ const contracts: readonly ModelContract[] = [
         module: "PreReady",
         negative: true,
         invariant: "ReleaseRecorded",
-        action: "Release",
         fields: ["unsafeRelease = TRUE", "release = FALSE", 'owner = "none"'],
       },
       {
@@ -617,7 +685,6 @@ const contracts: readonly ModelContract[] = [
         module: "PreReady",
         negative: true,
         invariant: "NoReplay",
-        action: "StartAnother",
         fields: [
           "starts = 2",
           "intent = TRUE",
@@ -629,7 +696,6 @@ const contracts: readonly ModelContract[] = [
         name: "live-launcher-recovery",
         negative: true,
         invariant: "NoLiveLauncherRecovery",
-        action: "TryLauncherRecovery",
         fields: [
           'launcherRecovery = "unsafe"',
           "launcherAlive = FALSE",
@@ -640,7 +706,6 @@ const contracts: readonly ModelContract[] = [
         name: "live-launcher-refusal-reachable",
         negative: true,
         invariant: "NeverLiveLauncherRefusal",
-        action: "TryLauncherRecovery",
         fields: [
           'launcherRecovery = "refused"',
           "launcherAlive = FALSE",
@@ -651,7 +716,6 @@ const contracts: readonly ModelContract[] = [
         name: "uncommitted-release",
         negative: true,
         invariant: "NoUncommittedAbsence",
-        action: "RemoveOwner",
         fields: [
           "unsafeAbsence = TRUE",
           'stage = "empty"',
@@ -663,54 +727,65 @@ const contracts: readonly ModelContract[] = [
         name: "revoked-authority",
         negative: true,
         invariant: "NoUnissuedEffect",
-        action: "AdvanceResources",
         fields: [
           "unsafeEffect = TRUE",
           "active = FALSE",
           "binding = 1",
           "progress = 1",
         ],
+        alternativeWitnesses: [
+          [
+            "unsafeEffect = TRUE",
+            "active = FALSE",
+            "binding = 1",
+            "progress = 2",
+          ],
+          [
+            "unsafeEffect = TRUE",
+            "active = FALSE",
+            "binding = 1",
+            "progress = 3",
+          ],
+        ],
       },
       {
         name: "changed-binding",
         negative: true,
         invariant: "NoUnissuedEffect",
-        action: "AdvanceResources",
         fields: ["unsafeEffect = TRUE", "binding = 2", "progress = 1"],
+        alternativeWitnesses: [
+          ["unsafeEffect = TRUE", "binding = 2", "progress = 2"],
+          ["unsafeEffect = TRUE", "binding = 2", "progress = 3"],
+        ],
       },
       {
         name: "reserved-crash-reachable",
         negative: true,
         invariant: "NeverReservedCrashCompletion",
-        action: "RemoveDirectory",
         fields: ['crashStage = "reserved"', "progress = 3", 'stage = "done"'],
       },
       {
         name: "promoted-crash-reachable",
         negative: true,
         invariant: "NeverPromotedCrashCompletion",
-        action: "RemoveDirectory",
         fields: ['crashStage = "promoted"', "progress = 3", 'stage = "done"'],
       },
       {
         name: "release-crash-reachable",
         negative: true,
         invariant: "NeverReleaseCrashCompletion",
-        action: "RemoveDirectory",
         fields: ['crashStage = "empty"', "progress = 3", 'stage = "done"'],
       },
       {
         name: "unknown-refusal-reachable",
         negative: true,
         invariant: "NeverUnknownRefusal",
-        action: "RefuseUnknown",
         fields: ['stage = "unknown-retained"', "pending = 2", "savedNext = 0"],
       },
       {
         name: "fresh-release-retention-reachable",
         negative: true,
         invariant: "NeverFreshReleaseRetention",
-        action: "FailFreshRelease",
         fields: [
           'stage = "release-failed"',
           "owner = 1",
@@ -725,7 +800,6 @@ const contracts: readonly ModelContract[] = [
     module: "Witness",
     states: 352,
     invariant: "NoSeedOnReopen",
-    action: "SeedOnResume",
     fields: [
       'operation = "resume"',
       "expected = 1",
@@ -743,7 +817,6 @@ const contracts: readonly ModelContract[] = [
         name: "missing-witness",
         negative: true,
         invariant: "NoWorkloadWithoutWitness",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           "expected = 1",
@@ -757,7 +830,6 @@ const contracts: readonly ModelContract[] = [
         name: "wrong-witness",
         negative: true,
         invariant: "NoWorkloadWithoutWitness",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           "expected = 1",
@@ -771,7 +843,6 @@ const contracts: readonly ModelContract[] = [
         name: "foreign-metadata",
         negative: true,
         invariant: "NoWorkloadWithoutWitness",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           "expected = 1",
@@ -785,7 +856,6 @@ const contracts: readonly ModelContract[] = [
         name: "premature-completion",
         negative: true,
         invariant: "NoUnprovedCompletion",
-        action: "CommitEnrollment",
         fields: [
           'phase = "enrolled"',
           "expected = 1",
@@ -799,7 +869,6 @@ const contracts: readonly ModelContract[] = [
         name: "expectation-replacement",
         negative: true,
         invariant: "NoChangedExpectation",
-        action: "ReplaceExpectation",
         fields: [
           'phase = "checking"',
           "expected = 2",
@@ -812,7 +881,6 @@ const contracts: readonly ModelContract[] = [
         name: "readonly-reenrollment",
         negative: true,
         invariant: "NoReadOnlyReenrollment",
-        action: "ReenrollReadOnly",
         fields: [
           'phase = "checked"',
           "expected = 1",
@@ -828,7 +896,6 @@ const contracts: readonly ModelContract[] = [
         name: "recovery-seed",
         negative: true,
         invariant: "NoSeedOnReopen",
-        action: "SeedOnRecovery",
         fields: [
           'phase = "interrupted"',
           'operation = "recovery"',
@@ -847,7 +914,6 @@ const contracts: readonly ModelContract[] = [
         name: "cold-reachable",
         negative: true,
         invariant: "NeverColdWorkload",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           'operation = "cold"',
@@ -865,7 +931,6 @@ const contracts: readonly ModelContract[] = [
         name: "resume-reachable",
         negative: true,
         invariant: "NeverReadOnlyResume",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           'operation = "resume"',
@@ -886,7 +951,6 @@ const contracts: readonly ModelContract[] = [
         name: "recovery-reachable",
         negative: true,
         invariant: "NeverEnrolledRecovery",
-        action: "StartWorkload",
         fields: [
           'phase = "running"',
           'operation = "recovery"',
@@ -907,7 +971,6 @@ const contracts: readonly ModelContract[] = [
         name: "empty-intent-refusal-reachable",
         negative: true,
         invariant: "NeverEmptyIntentRefusal",
-        action: "RecoveryDisposition",
         fields: [
           'phase = "refused"',
           'operation = "recovery"',
@@ -928,7 +991,6 @@ const contracts: readonly ModelContract[] = [
         name: "interrupted-missing-reachable",
         negative: true,
         invariant: "NeverInterruptedMissingRefusal",
-        action: "RecoveryDisposition",
         fields: [
           'phase = "refused"',
           'operation = "recovery"',
@@ -949,7 +1011,6 @@ const contracts: readonly ModelContract[] = [
         name: "interrupted-matching-reachable",
         negative: true,
         invariant: "NeverInterruptedMatchingRefusal",
-        action: "RecoveryDisposition",
         fields: [
           'phase = "refused"',
           'operation = "recovery"',
@@ -970,7 +1031,6 @@ const contracts: readonly ModelContract[] = [
         name: "missing-resume-refusal-reachable",
         negative: true,
         invariant: "NeverMissingResumeRefusal",
-        action: "RefuseResume",
         fields: [
           'phase = "refused"',
           'operation = "resume"',
@@ -992,7 +1052,6 @@ const contracts: readonly ModelContract[] = [
         name: "wrong-resume-refusal-reachable",
         negative: true,
         invariant: "NeverWrongResumeRefusal",
-        action: "RefuseResume",
         fields: [
           'phase = "refused"',
           'operation = "resume"',
@@ -1014,7 +1073,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-proof-refusal-reachable",
         negative: true,
         invariant: "NeverStaleProofRefusal",
-        action: "RefuseEnrollment",
         fields: [
           'phase = "refused"',
           'operation = "cold"',
@@ -1032,7 +1090,6 @@ const contracts: readonly ModelContract[] = [
         name: "legacy-refusal-reachable",
         negative: true,
         invariant: "NeverLegacyRefusal",
-        action: "RefuseLegacy",
         fields: [
           'phase = "refused"',
           'disposition = "needs-adoption"',
@@ -1053,7 +1110,6 @@ const contracts: readonly ModelContract[] = [
     module: "Material",
     states: 8388,
     invariant: "NoLostRecovery",
-    action: "CommitStop",
     fields: [
       'generation = "stopped"',
       "recoveryReference = FALSE",
@@ -1061,12 +1117,55 @@ const contracts: readonly ModelContract[] = [
       'retirement = "live"',
       'phase = "complete"',
     ],
+    alternativeWitnesses: [
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {1, 2}",
+        'retirement = "intent"',
+        'phase = "complete"',
+      ],
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {2}",
+        'retirement = "live"',
+        'phase = "complete"',
+      ],
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {1}",
+        'retirement = "live"',
+        'phase = "complete"',
+      ],
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {2}",
+        'retirement = "intent"',
+        'phase = "complete"',
+      ],
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {1}",
+        'retirement = "intent"',
+        'phase = "complete"',
+      ],
+      [
+        'generation = "stopped"',
+        "recoveryReference = FALSE",
+        "members = {}",
+        'retirement = "live"',
+        'phase = "complete"',
+      ],
+    ],
     additionalControls: [
       {
         name: "unproved-absence",
         negative: true,
         invariant: "NoUnprovedDeletion",
-        action: "DeleteMember",
         fields: [
           'phase = "retiring"',
           'retirement = "intent"',
@@ -1078,7 +1177,6 @@ const contracts: readonly ModelContract[] = [
         name: "uncertain-hook",
         negative: true,
         invariant: "NoUnprovedDeletion",
-        action: "DeleteMember",
         fields: [
           'phase = "retiring"',
           "hookPending = TRUE",
@@ -1090,7 +1188,6 @@ const contracts: readonly ModelContract[] = [
         name: "unknown-child",
         negative: true,
         invariant: "NoUnprovedDeletion",
-        action: "DeleteMember",
         fields: [
           'phase = "retiring"',
           "hookPending = FALSE",
@@ -1102,7 +1199,6 @@ const contracts: readonly ModelContract[] = [
         name: "unknown-stop-child",
         negative: true,
         invariant: "NoUnprovedDeletion",
-        action: "DeleteMember",
         fields: [
           'phase = "retiring"',
           'stopChild = "unknown"',
@@ -1115,7 +1211,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-reference",
         negative: true,
         invariant: "NoUnprovedDeletion",
-        action: "DeleteMember",
         fields: [
           'phase = "retiring"',
           "anchorVersion = 2",
@@ -1128,7 +1223,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-finalizer-owner",
         negative: true,
         invariant: "NoStaleCompletion",
-        action: "CommitStop",
         fields: [
           'phase = "complete"',
           'retirement = "retired"',
@@ -1142,7 +1236,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-finalizer-pending",
         negative: true,
         invariant: "NoStaleCompletion",
-        action: "CommitStop",
         fields: [
           'phase = "complete"',
           'retirement = "retired"',
@@ -1156,7 +1249,6 @@ const contracts: readonly ModelContract[] = [
         name: "missing-without-intent",
         negative: true,
         invariant: "NoInferredIntent",
-        action: "BeginRetirement",
         fields: [
           'phase = "retiring"',
           'retirement = "intent"',
@@ -1168,7 +1260,6 @@ const contracts: readonly ModelContract[] = [
         name: "partial-crash-reachable",
         negative: true,
         invariant: "NeverCompleteAfterPartialCrash",
-        action: "CommitStop",
         fields: [
           'generation = "stopped"',
           'retirement = "retired"',
@@ -1182,7 +1273,6 @@ const contracts: readonly ModelContract[] = [
         name: "missing-source-reachable",
         negative: true,
         invariant: "NeverCompleteWithoutSource",
-        action: "CommitStop",
         fields: [
           'generation = "stopped"',
           'retirement = "retired"',
@@ -1196,9 +1286,8 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-foreground-down-hooks",
     module: "DownHooks",
-    states: 1246,
+    states: 1288,
     invariant: "Safe",
-    action: "DStart",
     fields: [
       "unsafeBefore = TRUE",
       "beforeOpen = 2",
@@ -1206,27 +1295,22 @@ const contracts: readonly ModelContract[] = [
       'jGen = "D"',
     ],
     alternativeWitnesses: [
-      {
-        action: "FInterrupt",
-        fields: [
-          "unsafeBefore = TRUE",
-          "beforeOpen = 2",
-          'jState = "beforeStarted"',
-          'jGen = "F"',
-        ],
-      },
+      [
+        "unsafeBefore = TRUE",
+        "beforeOpen = 2",
+        'jState = "beforeStarted"',
+        'jGen = "F"',
+      ],
     ],
     additionalControls: [
       {
         name: "unknown-generation",
         negative: true,
-        action: "NewUp",
         fields: ["unsafeGen = TRUE", "newGen = TRUE", 'jState = "absent"'],
       },
       {
         name: "owed-after-interrupt",
         negative: true,
-        action: "FInterruptAtPublish",
         fields: [
           "unsafeOwe = TRUE",
           "upInterrupted = TRUE",
@@ -1238,33 +1322,45 @@ const contracts: readonly ModelContract[] = [
         name: "complete-reachable",
         negative: true,
         invariant: "NeverComplete",
-        action: "FAfterDone",
         fields: [
           'jState = "complete"',
           "afterDone = TRUE",
           "unsafeAfter = FALSE",
-        ],
-        alternativeWitnesses: [
-          {
-            action: "DAfterDone",
-            fields: [
-              'jState = "complete"',
-              "afterDone = TRUE",
-              "unsafeAfter = FALSE",
-            ],
-          },
         ],
       },
       {
         name: "recovery-reachable",
         negative: true,
         invariant: "NeverRecovered",
-        action: "DAfterDone",
         fields: [
           'fpc = "dead"',
           'jState = "complete"',
           'jGen = "D"',
           "unsafeBefore = FALSE",
+          "unsafeAfter = FALSE",
+        ],
+      },
+      {
+        // HACK-2715, real VM at efcec5d3: without the boot-ended forfeit, a
+        // down claims the ready run's owed record after the boot ended.
+        name: "owed-after-boot-end",
+        negative: true,
+        fields: [
+          "unsafeBoot = TRUE",
+          "ended = TRUE",
+          'jState = "beforeStarted"',
+          'jGen = "D"',
+        ],
+      },
+      {
+        name: "after-owed-post-boot-reachable",
+        negative: true,
+        invariant: "NeverAfterPostBoot",
+        fields: [
+          "ended = TRUE",
+          'jState = "complete"',
+          'jGen = "D"',
+          "unsafeBoot = FALSE",
           "unsafeAfter = FALSE",
         ],
       },
@@ -1275,7 +1371,6 @@ const contracts: readonly ModelContract[] = [
     module: "DigestCache",
     states: 1943,
     invariant: "CacheNeverStale",
-    action: "CacheHit",
     // Only CacheHit sets staleHit, and only from phase "idle", so these two
     // fields hold in every first violation, whichever tick the two-worker search
     // reaches first (it found the same stale hit at tick 1 and at tick 2).
@@ -1286,7 +1381,6 @@ const contracts: readonly ModelContract[] = [
     module: "StatusStart",
     states: 110,
     invariant: "ReaderNeverFailsStart",
-    action: "ReaderRefusal",
     fields: [
       "failedByReader = TRUE",
       "services = TRUE",
@@ -1299,29 +1393,25 @@ const contracts: readonly ModelContract[] = [
     module: "PublisherStop",
     states: 168,
     invariant: "NoUnsafeCleanup",
-    action: "ReleaseBridge",
     fields: [
       'phase = "bridge-retired"',
       "publisher = TRUE",
       "unsafeCleanup = TRUE",
     ],
     alternativeWitnesses: [
-      {
-        action: "ReleaseBridge",
-        fields: [
-          'phase = "bridge-retired"',
-          "publisher = FALSE",
-          "bridge = FALSE",
-          "unsafeCleanup = TRUE",
-        ],
-      },
+      [
+        'phase = "bridge-retired"',
+        "publisher = FALSE",
+        "bridge = FALSE",
+        "unsafeCleanup = TRUE",
+      ],
+      ['phase = "stopped"', "publisher = FALSE", "unsafeCleanup = TRUE"],
     ],
     additionalControls: [
       {
         name: "uncommitted-exit",
         negative: true,
         invariant: "NoUncommittedExit",
-        action: "ReleaseBridge",
         fields: [
           'phase = "bridge-retired"',
           "owner = TRUE",
@@ -1333,7 +1423,6 @@ const contracts: readonly ModelContract[] = [
         name: "reservation-tail",
         negative: true,
         invariant: "NoStrandedReservation",
-        action: "Retire",
         fields: [
           'phase = "retired"',
           "reservation = TRUE",
@@ -1344,14 +1433,20 @@ const contracts: readonly ModelContract[] = [
         name: "frontend-loss",
         negative: true,
         invariant: "NoSilentOrphan",
-        action: "FrontendLost",
         fields: ['phase = "ready"', "frontend = FALSE", "owner = TRUE"],
+        alternativeWitnesses: [
+          ['phase = "publisher-down"', "frontend = FALSE", "owner = TRUE"],
+          [
+            'phase = "publisher-exit-pending"',
+            "frontend = FALSE",
+            "owner = TRUE",
+          ],
+        ],
       },
       {
         name: "group-signal",
         negative: true,
         invariant: "NoInterruptRace",
-        action: "Interrupt",
         fields: [
           'phase = "enrolled"',
           "publisher = FALSE",
@@ -1363,7 +1458,6 @@ const contracts: readonly ModelContract[] = [
         name: "completion-reachable",
         negative: true,
         invariant: "NeverComplete",
-        action: "Retire",
         fields: [
           'phase = "retired"',
           "bridge = FALSE",
@@ -1374,11 +1468,84 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "native-route-lookup",
+    module: "RouteLookup",
+    states: 498,
+    invariant: "LiveRouteAllowed",
+    fields: [
+      'lookup = "deny"',
+      'pending = "claimed"',
+      'committed = [a |-> "original", b |-> "absent"]',
+    ],
+    alternativeWitnesses: [
+      [
+        'lookup = "deny"',
+        'pending = "staged"',
+        'committed = [a |-> "original", b |-> "claimed"]',
+      ],
+      [
+        'lookup = "deny"',
+        'pending = "absent"',
+        'committed = [a |-> "original", b |-> "staged"]',
+      ],
+    ],
+    additionalControls: [
+      {
+        name: "detached-inode",
+        negative: true,
+        invariant: "LiveRouteAllowed",
+        fields: [
+          'lookup = "deny"',
+          "linked = FALSE",
+          'committed = [a |-> "original", b |-> "claimed"]',
+        ],
+        alternativeWitnesses: ["absent", "staged"].map((phase) => [
+          'lookup = "deny"',
+          "linked = FALSE",
+          `committed = [a |-> "original", b |-> "${phase}"]`,
+        ]),
+      },
+      {
+        name: "stale-claim",
+        negative: true,
+        invariant: "AllowMatchesOpenedClaim",
+        fields: [
+          'lookup = "allow"',
+          'selected = "original"',
+          'opened = [a |-> "absent", b |-> "absent"]',
+        ],
+        alternativeWitnesses: [
+          ["absent", "claimed"],
+          ["absent", "staged"],
+          ["replacement", "absent"],
+          ["replacement", "claimed"],
+          ["replacement", "staged"],
+        ].map(([claim, phase]) => [
+          'lookup = "allow"',
+          'selected = "original"',
+          `opened = [a |-> "${claim}", b |-> "${phase}"]`,
+        ]),
+      },
+      {
+        name: "retirement-reachable",
+        negative: true,
+        invariant: "NeverDetachDuringRetirement",
+        fields: [
+          'lookup = "secondOpen"',
+          "linked = FALSE",
+          'pending = "none"',
+          'selected = "original"',
+          'opened = [a |-> "original", b |-> "staged"]',
+          'committed = [a |-> "original", b |-> "absent"]',
+        ],
+      },
+    ],
+  },
+  {
     name: "native-route-stop",
     module: "Stop",
     states: 202,
     invariant: "NoLostRecovery",
-    action: "CommitStop",
     fields: [
       'generation = "stopped"',
       'phase = "complete"',
@@ -1390,7 +1557,6 @@ const contracts: readonly ModelContract[] = [
         name: "unproved-retirement",
         negative: true,
         invariant: "NoUnprovedRelease",
-        action: "RetireClaims",
         fields: [
           'phase = "released"',
           "claimHeld = FALSE",
@@ -1402,7 +1568,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-reference",
         negative: true,
         invariant: "NoUnprovedRelease",
-        action: "RetireClaims",
         fields: [
           'phase = "released"',
           "claimHeld = FALSE",
@@ -1416,7 +1581,6 @@ const contracts: readonly ModelContract[] = [
         name: "uncertain-hook",
         negative: true,
         invariant: "NoUnprovedRelease",
-        action: "RetireClaims",
         fields: [
           'phase = "released"',
           "claimHeld = FALSE",
@@ -1429,7 +1593,6 @@ const contracts: readonly ModelContract[] = [
         name: "completion-reachable",
         negative: true,
         invariant: "NeverComplete",
-        action: "CommitStop",
         fields: [
           'generation = "stopped"',
           'phase = "complete"',
@@ -1447,7 +1610,6 @@ const contracts: readonly ModelContract[] = [
     module: "RegistryWriter",
     states: 7721,
     invariant: "NoLiveOwnershipLoss",
-    action: "Reap",
     fields: ["unsafeReap = TRUE", "lock = 0", "guard = 0"],
   },
   {
@@ -1455,7 +1617,6 @@ const contracts: readonly ModelContract[] = [
     module: "Absent",
     states: 247,
     invariant: "NoPrematurePublication",
-    action: "Publish",
     fields: [
       "intent = TRUE",
       "complete = FALSE",
@@ -1463,12 +1624,20 @@ const contracts: readonly ModelContract[] = [
       "published = TRUE",
       "unsafePublication = TRUE",
     ],
+    alternativeWitnesses: [
+      [
+        "intent = TRUE",
+        "complete = TRUE",
+        "retired = FALSE",
+        "published = TRUE",
+        "unsafePublication = TRUE",
+      ],
+    ],
     additionalControls: [
       {
         name: "unwitnessed-cleanup",
         negative: true,
         invariant: "NoUnwitnessedCleanup",
-        action: "CleanupOne",
         fields: [
           "intent = FALSE",
           "progress = 1",
@@ -1481,7 +1650,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-selection",
         negative: true,
         invariant: "NoUnwitnessedCleanup",
-        action: "CleanupOne",
         fields: [
           "intent = TRUE",
           "selected = 1",
@@ -1489,18 +1657,49 @@ const contracts: readonly ModelContract[] = [
           "progress = 1",
           "unsafeCleanup = TRUE",
         ],
+        alternativeWitnesses: [
+          [
+            "intent = TRUE",
+            "selected = 1",
+            "version = 2",
+            "progress = 2",
+            "unsafeCleanup = TRUE",
+          ],
+        ],
       },
       {
         name: "unconfirmed-retirement",
         negative: true,
         invariant: "NoUnconfirmedRetirement",
-        action: "RetireAbsentPublisher",
         fields: [
           "intent = FALSE",
           "complete = FALSE",
           "progress = 0",
           "retired = TRUE",
           "unsafeRetirement = TRUE",
+        ],
+        alternativeWitnesses: [
+          [
+            "intent = TRUE",
+            "complete = FALSE",
+            "progress = 0",
+            "retired = TRUE",
+            "unsafeRetirement = TRUE",
+          ],
+          [
+            "intent = TRUE",
+            "complete = FALSE",
+            "progress = 1",
+            "retired = TRUE",
+            "unsafeRetirement = TRUE",
+          ],
+          [
+            "intent = TRUE",
+            "complete = FALSE",
+            "progress = 2",
+            "retired = TRUE",
+            "unsafeRetirement = TRUE",
+          ],
         ],
       },
     ],
@@ -1510,7 +1709,6 @@ const contracts: readonly ModelContract[] = [
     module: "MissingLock",
     states: 96,
     invariant: "NoPrematureConsumer",
-    action: "AdmitOrdinary",
     fields: [
       'stage = "owner"',
       'consumer = "ordinary"',
@@ -1522,7 +1720,6 @@ const contracts: readonly ModelContract[] = [
         name: "retired-admission",
         negative: true,
         invariant: "NoPrematureConsumer",
-        action: "AdmitRetired",
         fields: [
           'stage = "owner"',
           'consumer = "retired"',
@@ -1534,7 +1731,6 @@ const contracts: readonly ModelContract[] = [
         name: "stale-proof",
         negative: true,
         invariant: "NoUnprovedCompletion",
-        action: "Commit",
         fields: [
           'stage = "complete"',
           "selected = 1",
@@ -1546,7 +1742,6 @@ const contracts: readonly ModelContract[] = [
         name: "replaced-lock",
         negative: true,
         invariant: "NoUnprovedCompletion",
-        action: "Commit",
         fields: [
           'stage = "complete"',
           'lockPath = "foreign"',
@@ -1557,28 +1752,23 @@ const contracts: readonly ModelContract[] = [
         name: "old-holder",
         negative: true,
         invariant: "NoUncoordinatedLegacy",
-        action: "OldHolderPublish",
         fields: [
           'stage = "intent"',
           'repair = "active"',
           "gate = TRUE",
           "legacyPublished = TRUE",
         ],
-        alternativeWitnesses: laterIncompleteMissingLockStages.map((stage) => ({
-          action: "OldHolderPublish",
-          fields: [
-            `stage = "${stage}"`,
-            'repair = "active"',
-            "gate = TRUE",
-            "legacyPublished = TRUE",
-          ],
-        })),
+        alternativeWitnesses: laterIncompleteMissingLockStages.map((stage) => [
+          `stage = "${stage}"`,
+          'repair = "active"',
+          "gate = TRUE",
+          "legacyPublished = TRUE",
+        ]),
       },
       {
         name: "completion-reachable",
         negative: true,
         invariant: "NeverComplete",
-        action: "Commit",
         fields: [
           'stage = "complete"',
           'lockPath = "replacement"',
@@ -1592,7 +1782,6 @@ const contracts: readonly ModelContract[] = [
     module: "SharedHttps",
     states: 64,
     invariant: "NoPrematureShutdown",
-    action: "FinishClose",
     fields: ['mode = "closed"', "leases = {2}", "unsafeShutdown = TRUE"],
   },
   {
@@ -1600,7 +1789,6 @@ const contracts: readonly ModelContract[] = [
     module: "ArchiveHttps",
     states: 92,
     invariant: "NoPrematurePublication",
-    action: "Publish",
     fields: [
       "intent = TRUE",
       "complete = FALSE",
@@ -1610,24 +1798,20 @@ const contracts: readonly ModelContract[] = [
       "unsafePublication = TRUE",
     ],
     alternativeWitnesses: [
-      {
-        action: "Publish",
-        fields: [
-          "intent = TRUE",
-          "complete = FALSE",
-          'archived = {"owner", "socket"}',
-          "crashed = TRUE",
-          "published = TRUE",
-          "unsafePublication = TRUE",
-        ],
-      },
+      [
+        "intent = TRUE",
+        "complete = FALSE",
+        'archived = {"owner", "socket"}',
+        "crashed = TRUE",
+        "published = TRUE",
+        "unsafePublication = TRUE",
+      ],
     ],
     additionalControls: [
       {
         name: "stale-selection",
         negative: true,
         invariant: "NoUnprovedArchive",
-        action: "ArchiveOwner",
         fields: [
           "intent = TRUE",
           "selected = 1",
@@ -1638,49 +1822,30 @@ const contracts: readonly ModelContract[] = [
           "unsafeArchive = TRUE",
         ],
         alternativeWitnesses: [
-          {
-            action: "ArchiveOwner",
-            fields: [
-              "intent = TRUE",
-              "selected = 1",
-              "version = 2",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"owner", "socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
-          {
-            action: "ArchiveSocket",
-            fields: [
-              "intent = TRUE",
-              "selected = 1",
-              "version = 2",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
-          {
-            action: "ArchiveSocket",
-            fields: [
-              "intent = TRUE",
-              "selected = 1",
-              "version = 2",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"owner", "socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
+          [
+            "intent = TRUE",
+            "selected = 1",
+            "version = 2",
+            "engine = TRUE",
+            'admission = "recovery"',
+            'archived = {"owner", "socket"}',
+            "unsafeArchive = TRUE",
+          ],
+          [
+            "intent = TRUE",
+            "selected = 1",
+            "version = 2",
+            "engine = TRUE",
+            'admission = "recovery"',
+            'archived = {"socket"}',
+            "unsafeArchive = TRUE",
+          ],
         ],
       },
       {
         name: "unproved-archive",
         negative: true,
         invariant: "NoUnprovedArchive",
-        action: "ArchiveOwner",
         fields: [
           "intent = TRUE",
           "eligible = FALSE",
@@ -1690,39 +1855,22 @@ const contracts: readonly ModelContract[] = [
           "unsafeArchive = TRUE",
         ],
         alternativeWitnesses: [
-          {
-            action: "ArchiveOwner",
-            fields: [
-              "intent = TRUE",
-              "eligible = FALSE",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"owner", "socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
-          {
-            action: "ArchiveSocket",
-            fields: [
-              "intent = TRUE",
-              "eligible = FALSE",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
-          {
-            action: "ArchiveSocket",
-            fields: [
-              "intent = TRUE",
-              "eligible = FALSE",
-              "engine = TRUE",
-              'admission = "recovery"',
-              'archived = {"owner", "socket"}',
-              "unsafeArchive = TRUE",
-            ],
-          },
+          [
+            "intent = TRUE",
+            "eligible = FALSE",
+            "engine = TRUE",
+            'admission = "recovery"',
+            'archived = {"owner", "socket"}',
+            "unsafeArchive = TRUE",
+          ],
+          [
+            "intent = TRUE",
+            "eligible = FALSE",
+            "engine = TRUE",
+            'admission = "recovery"',
+            'archived = {"socket"}',
+            "unsafeArchive = TRUE",
+          ],
         ],
       },
     ],
@@ -1730,9 +1878,8 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-startup-owner",
     module: "Owner",
-    states: 136,
+    states: 1720,
     invariant: "NoUnownedResources",
-    action: "ExitUnconfirmed",
     fields: [
       'mapping = "none"',
       'phase = "exited"',
@@ -1740,24 +1887,109 @@ const contracts: readonly ModelContract[] = [
       'resources = "present"',
     ],
     additionalControls: [
+      // --wait: the mapping is still saved at started; the release is at ready.
+      { name: "wait", negative: false, states: 806 },
       {
+        // The launcher is released at started before stop.owe committed.
         name: "detached-before-bookkeeping",
         negative: true,
         invariant: "NoPrematureReturn",
-        action: "Return",
         fields: [
           'launcher = "returned"',
           "accepted = TRUE",
-          "readied = TRUE",
+          "startedSeen = TRUE",
+          'mapping = "published"',
           "bookkept = FALSE",
         ],
       },
       {
-        name: "detached-before-ready",
+        // No release gate at all: success before every container started.
+        name: "detached-before-started",
         negative: true,
         invariant: "NoPrematureReturn",
-        action: "Return",
+        fields: [
+          'launcher = "returned"',
+          "accepted = TRUE",
+          "startedSeen = FALSE",
+        ],
+      },
+      {
+        // The same gap under --wait: success before ready.
+        name: "detached-before-ready-wait",
+        negative: true,
+        invariant: "NoPrematureReturn",
         fields: ['launcher = "returned"', "accepted = TRUE", "readied = FALSE"],
+      },
+      {
+        // Finding B: the launcher is released before the run mapping is saved.
+        name: "mapping-after-line",
+        negative: true,
+        invariant: "NoReturnWithoutMapping",
+        fields: [
+          'launcher = "notified"',
+          'mapping = "none"',
+          "startedSeen = TRUE",
+          "bookkept = TRUE",
+        ],
+      },
+      {
+        // Finding B under --wait: released at ready with no mapping saved.
+        name: "mapping-after-line-wait",
+        negative: true,
+        invariant: "NoReturnWithoutMapping",
+        fields: ['launcher = "notified"', 'mapping = "none"', "readied = TRUE"],
+      },
+      {
+        // The owner accepts a stop half-way through a publication, so the stop
+        // misses its staged route.
+        name: "stop-mid-publication",
+        negative: true,
+        invariant: "NoHalfPublicationAfterStop",
+        fields: [
+          'phase = "stopped"',
+          'pub = "publishing"',
+          'route = "bound"',
+          "recorded = FALSE",
+        ],
+      },
+      {
+        // The owner accepts a stop between started and ready without
+        // cancelling its wait.
+        name: "down-leaves-owner-waiting",
+        negative: true,
+        invariant: "DownCancelsWait",
+        fields: [
+          'phase = "started"',
+          'down = "accepted"',
+          'acceptAt = "started"',
+          'wait = "waiting"',
+        ],
+      },
+      {
+        // A queued stop takes effect without the owner's acceptance.
+        name: "stop-without-accept",
+        negative: true,
+        invariant: "StoppedOwnerNotWaiting",
+        fields: [
+          'phase = "stopped"',
+          'down = "done"',
+          'acceptAt = "none"',
+          'wait = "waiting"',
+        ],
+      },
+      {
+        // The owner stops the run before the frontend's own controller is
+        // aborted: the frontend still waits on a stopped owner.
+        name: "stop-before-frontend-cancel",
+        negative: true,
+        invariant: "StoppedFrontendCancelled",
+        fields: [
+          'phase = "stopped"',
+          'down = "done"',
+          'acceptAt = "started"',
+          'wait = "cancelled"',
+          'frontend = "live"',
+        ],
       },
       {
         name: "refused-inspection",
@@ -1779,7 +2011,6 @@ const contracts: readonly ModelContract[] = [
     module: "RestartIntent",
     states: 40,
     invariant: "InterruptLeavesNoIntent",
-    action: "Interrupt",
     fields: [
       "crashed = FALSE",
       "interrupted = TRUE",
@@ -1793,23 +2024,11 @@ const contracts: readonly ModelContract[] = [
         name: "no-resume",
         negative: true,
         invariant: "NoRecoveryLoop",
-        action: "Crash",
         fields: [
           "crashed = TRUE",
           'graph = "stopped"',
           'intent = "prepared"',
           'restart = "failed"',
-        ],
-        alternativeWitnesses: [
-          {
-            action: "OwnerStops",
-            fields: [
-              "crashed = TRUE",
-              'graph = "stopped"',
-              'intent = "prepared"',
-              'restart = "failed"',
-            ],
-          },
         ],
       },
       {
@@ -1818,38 +2037,26 @@ const contracts: readonly ModelContract[] = [
         name: "shared-group-loop",
         negative: true,
         invariant: "NoRecoveryLoop",
-        action: "Interrupt",
         fields: [
           'graph = "stopped"',
           'intent = "prepared"',
           'owner = "retired"',
           'restart = "failed"',
         ],
-        alternativeWitnesses: ["Crash", "OwnerStops"].map((action) => ({
-          action,
-          fields: [
-            'graph = "stopped"',
-            'intent = "prepared"',
-            'owner = "retired"',
-            'restart = "failed"',
-          ],
-        })),
       },
     ],
   },
   {
     name: "native-start-lock-wait",
     module: "LeaseWait",
-    states: 19,
+    states: 31,
     invariant: "NoEffectWhileHeld",
-    action: "Acquire",
     fields: ['holder = "second"', 'waiter = "acquired"', "earlyEffect = TRUE"],
     additionalControls: [
       {
         name: "acquisition-reachable",
         negative: true,
         invariant: "NeverAcquired",
-        action: "Acquire",
         fields: [
           'holder = "second"',
           'waiter = "acquired"',
@@ -1860,8 +2067,575 @@ const contracts: readonly ModelContract[] = [
         name: "expiry-reachable",
         negative: true,
         invariant: "NeverExpired",
-        action: "Expire",
         fields: ['waiter = "expired"', "elapsed = 5", "earlyEffect = FALSE"],
+      },
+      {
+        // HACK-2724: a start's 35 s wait outlasts another project's stop,
+        // which holds the lease for about 31 s (one tick is one second).
+        name: "stop-outlasted",
+        negative: false,
+        states: 160,
+      },
+      {
+        // The old 5 s start wait refused while that stop still held the lease.
+        name: "old-start-bound",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "expired"', "elapsed = 5"],
+      },
+      {
+        // The wait stays bounded: a holder past it is refused, still named.
+        name: "stop-past-bound",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "expired"', "elapsed = 35"],
+      },
+      {
+        // Review finding: a boot that waited while a peer booted the pool
+        // refused its rechecks under the lease (admission_owner_changed).
+        name: "peer-boot-refused",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "refused"', 'pool = "running"'],
+      },
+      {
+        // The fix is reachable: that boot resumes the running pool instead.
+        name: "peer-boot-resumed",
+        negative: true,
+        invariant: "NeverResumed",
+        fields: ['waiter = "resumed"', 'pool = "running"', 'holder = "second"'],
+      },
+      {
+        // HACK-2732: two retained starts on one stopped pool. The guard reads
+        // eligibility under the startup lease; a selection stale only by the
+        // peer's boot is selected again once, and the start joins the pool.
+        name: "retained-guard",
+        module: "RetainedGuard",
+        negative: false,
+        states: 22,
+      },
+      {
+        // The old order: the guard before the lease sees the peer's boot in
+        // progress (`booting`) and refuses graph_retained_startup.
+        name: "retained-guard-before-lease",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("booting", "refused", ['pool = "booting"']),
+      },
+      {
+        // Under the lease but without the changed-pool retry, the start that
+        // waited out the peer's boot refuses its stale selection.
+        name: "retained-guard-no-join",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("booted", "refused", ['pool = "running"']),
+      },
+      {
+        // A replaced owner (new token, machine and disks) never starts, even
+        // with the retry.
+        name: "retained-guard-replaced",
+        module: "RetainedGuard",
+        negative: false,
+        states: 38,
+      },
+      {
+        // ... and it is refused, not waited out or joined.
+        name: "retained-guard-replaced-refuses",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        fields: ["token = 1"],
+      },
+      {
+        // Three projects' retained starts: one boots, two select again and join.
+        name: "retained-guard-three",
+        module: "RetainedGuard",
+        negative: false,
+        states: 167,
+      },
+      {
+        // Other projects change the pool (their own share, network, capacity)
+        // twice: a start refuses only for a replaced owner or after its one
+        // retry met another change (`RefusedOnlyAfterRetry`).
+        name: "retained-guard-peer-changes",
+        module: "RetainedGuard",
+        negative: false,
+        states: 761,
+      },
+      {
+        // ... and that second change is reachable: it is reported as it comes,
+        // naming the retry, not retried without bound.
+        name: "retained-guard-changed-twice",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("preflight", "refused", ["peer = 2"], true),
+      },
+      {
+        // The retry then the join is reachable.
+        name: "retained-guard-rejoins",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NeverJoinedAfterRetry",
+        ...retainedGuardEither("booted", "joined", [], true),
+      },
+    ],
+  },
+  {
+    // HACK-2669: a service command (exec, and the dependency refresh before
+    // exec and run) waits out the ready owner's brief lease holds instead of
+    // refusing provider_busy. The negative control is the old nonblocking
+    // acquisition.
+    name: "native-command-lease",
+    module: "CommandLease",
+    states: 74,
+    invariant: "BriefHolderNeverRefuses",
+    fields: ['cmd = "refused"', 'lease = "owner"', "elapsed = 0"],
+    additionalControls: [
+      {
+        // Review finding: a waiter on an owner's loop thread that passed no
+        // check held a pending signal across the wait.
+        name: "unchecked-signal",
+        negative: true,
+        invariant: "SignalNotHeld",
+        fields: [
+          'cmd = "waiting"',
+          "signal = TRUE",
+          "sigAt = 0",
+          "elapsed = 1",
+        ],
+      },
+      {
+        // Without the check, a signal that arrived during the wait could
+        // still be followed by admission.
+        name: "unchecked-admission",
+        negative: true,
+        invariant: "NoAdmissionAfterSignal",
+        fields: ['cmd = "admitted"', "signal = TRUE", 'lease = "command"'],
+      },
+      {
+        // The wait stays bounded: a holder that keeps the lease past it is
+        // still refused, with the holder named.
+        name: "long-holder",
+        negative: true,
+        fields: ['cmd = "refused"', 'lease = "owner"', "elapsed = 4"],
+      },
+      {
+        name: "admitted-after-wait",
+        negative: true,
+        invariant: "NeverAdmittedAfterWait",
+        fields: ['cmd = "admitted"', 'lease = "command"', "elapsed = 1"],
+      },
+      {
+        // HACK-2729: `hack exec` in one project while another project's
+        // `hack down` holds the lease for about 31 s (one tick is one second),
+        // and a second holder may take it between the refresh and the exec.
+        // The requesting side waits 35 s for each step, sends only under its
+        // own lease, and says "unconfirmed" only after it sent the command.
+        name: "exec-outlasts-stop",
+        module: "ExecStopWait",
+        negative: false,
+        states: 352,
+      },
+      {
+        // The reported failure: the 15 s wait expired during the stop and
+        // was reported as unconfirmed although nothing had been sent.
+        name: "old-exec-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+          "elapsed = 15",
+        ],
+      },
+      {
+        // An honest refusal alone is not the fix: at 15 s the exec still
+        // refuses while the stop runs.
+        name: "honest-old-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['phase = "refused"', 'report = "not-run"', "elapsed = 15"],
+      },
+      {
+        // The wait stays bounded: a holder past 35 s is refused, nothing sent.
+        name: "exec-past-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: [
+          'phase = "refused"',
+          'report = "not-run"',
+          "sent = FALSE",
+          "elapsed = 35",
+        ],
+      },
+      {
+        // ... and that refusal still says the command did not run.
+        name: "exec-past-bound-honest",
+        module: "ExecStopWait",
+        negative: false,
+        states: 393,
+      },
+      {
+        // The exec runs after the stop held the lease for all 31 s.
+        name: "exec-ran-after-stop",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterStop",
+        fields: ['report = "ran"', "sent = TRUE", "held = 31"],
+      },
+      {
+        // The exec waits out a second holder that took the lease after the
+        // refresh, then runs.
+        name: "exec-ran-after-peer",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterPeer",
+        fields: ['report = "ran"', "sent = TRUE", "holds = 2"],
+      },
+      {
+        // A reply lost after the send is still reported as unconfirmed.
+        name: "exec-unconfirmed-after-send",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverUnconfirmed",
+        fields: ['report = "unconfirmed"', "sent = TRUE", 'phase = "done"'],
+      },
+      {
+        // Negative control: an exec that sends without its own lease breaks
+        // NoSendWhileHeld, so that invariant is not vacuous.
+        name: "send-while-held",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NoSendWhileHeld",
+        fields: ["sentHeld = TRUE", "sent = TRUE", 'phase = "sent"'],
+      },
+      {
+        // HACK-2739: authored `hack exec` during another project's 31 s stop.
+        // The requesting process waits 35 s for a free lease and sends nothing;
+        // the owner's own wait keeps 15 s (SecondBound) on its only loop. The
+        // exec outlasts the stop and is never refused.
+        name: "authored-outlasts-stop",
+        module: "ExecStopWait",
+        negative: false,
+        states: 192,
+      },
+      {
+        // A second holder may take the lease between the requester's wait and
+        // the owner's, and a stop may outlast the requester's bound: every
+        // refusal is still reported as not run, and "unconfirmed" only follows
+        // a send.
+        name: "authored-peer-race",
+        module: "ExecStopWait",
+        negative: false,
+        states: 293,
+      },
+      {
+        // That race is reachable: the owner's 15 s wait refuses as not run,
+        // nothing sent (the owner's pre-effect code).
+        name: "authored-peer-refused",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRefusedAtSecondWait",
+        fields: [
+          'phase = "refused"',
+          'report = "not-run"',
+          "sent = FALSE",
+          "elapsed = 15",
+          "holds = 2",
+        ],
+      },
+      {
+        // The failure confirmed on a real VM: no requester wait, the owner's
+        // 15 s wait expired during the stop, and it was reported as
+        // unconfirmed although nothing ran.
+        name: "authored-old",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+          "elapsed = 15",
+        ],
+      },
+      {
+        // An honest refusal alone is not the fix: without the requester's
+        // wait the exec still refuses at 15 s while the stop runs.
+        name: "authored-honest-no-wait",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['phase = "refused"', 'report = "not-run"', "elapsed = 15"],
+      },
+      {
+        // The authored exec runs after the stop held the lease for all 31 s.
+        name: "authored-ran-after-stop",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterStop",
+        fields: ['report = "ran"', "sent = TRUE", "held = 31"],
+      },
+      {
+        // HACK-2742: the owner's check (a pending signal, its own
+        // `hack down`) may end its wait. That refusal sent nothing and is
+        // reported as not run; "unconfirmed" still only follows a send. The
+        // same shape covers authored `hack run` and interactive `hack exec`.
+        name: "authored-cancel",
+        module: "ExecStopWait",
+        negative: false,
+        states: 335,
+      },
+      {
+        // The report before the fix: the owner's plain refusal read as
+        // "unconfirmed" although nothing was sent.
+        name: "authored-cancel-old",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          "cancelled = TRUE",
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+        ],
+      },
+      {
+        // The owner's check ending its wait is reachable, as not run.
+        name: "authored-cancel-reach",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverCancelled",
+        fields: ["cancelled = TRUE", 'report = "not-run"', "sent = FALSE"],
+      },
+      {
+        // HACK-2742 review (Codex P1): the owner accepts each authored command
+        // with one byte before any effect. "not started" only without that
+        // byte, the command never began, and after it every failure is
+        // "unconfirmed".
+        name: "accept-positive",
+        module: "CommandAccept",
+        negative: false,
+        states: 68,
+      },
+      {
+        // The rule before the fix, "closed with no byte of answer, then the
+        // owner's own cleanup": a command whose reply was lost after it ran,
+        // followed by the owner's `hack down`, is reported as not started.
+        name: "accept-old-retirement",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NothingRanWhenNotStarted",
+        fields: [
+          'report = "not-started"',
+          "started = TRUE",
+          'owner = "cleanup"',
+        ],
+      },
+      {
+        // Without the interactive leash check, this side's own shutdown hides
+        // a queued accept byte and reads as the owner's close.
+        name: "accept-no-leash-check",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NotStartedOnlyWithoutAccept",
+        fields: ['report = "not-started"', "accepted = TRUE", "local = TRUE"],
+      },
+      {
+        // VM row 4 stays reachable: a backlog request the owner never took,
+        // then its cleanup, is reported as not started.
+        name: "accept-backlog-reach",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NeverBacklogNotStarted",
+        fields: ['report = "not-started"', "took = FALSE", 'owner = "cleanup"'],
+      },
+      {
+        // Codex's case is reachable and reported as unconfirmed.
+        name: "accept-lost-reply-reach",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NeverLostReplyUnconfirmed",
+        fields: [
+          'report = "unconfirmed"',
+          "started = TRUE",
+          "replied = FALSE",
+          'owner = "cleanup"',
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2669 rows 1, 3, 4, HACK-2707, HACK-2708, HACK-2709: the warm-up
+    // window after `up -d`. The shared HTTPS owner's startup, acquire and
+    // release contend for the provider lease with commands and a stop. The
+    // negative control is the old single nonblocking graph read at the ready
+    // line: a brief holder made the acquire refuse and the run was torn down.
+    name: "native-warmup-window",
+    module: "WarmupWindow",
+    states: 272,
+    invariant: "NoTeardownByBriefHolder",
+    fields: ["torn = TRUE", 'https = "refused"', 'lease = "cmd"'],
+    additionalControls: [
+      {
+        // HACK-2708: the release after Ctrl-C read once while an exec that
+        // waited for the lease held it.
+        name: "nonblocking-release",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "retained"', 'lease = "cmd"'],
+      },
+      {
+        // HACK-2707: the authority gave up on the lease a `hack down` held
+        // for its stop, leaving the shared owner's startup failure retained.
+        name: "short-authority-wait",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "startupFailed"'],
+      },
+      {
+        // #1260 review, M3: a stop that holds the lease longer than the
+        // authority's wait (StopHold > AuthorityWait) still ends confirmed:
+        // recovery retires the owner generation that admitted nothing.
+        name: "long-stop",
+        negative: false,
+        states: 510,
+      },
+      {
+        // #1260 review, M3: the same long stop with the startup failure
+        // retained (the head before this fix) needs recovery.
+        name: "long-stop-retained",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: [
+          'run = "stopped"',
+          "torn = FALSE",
+          'fin = "unconfirmed"',
+          'https = "startupFailed"',
+        ],
+      },
+      {
+        // HACK-2707: cleanup did not wait for the in-flight acquisition.
+        name: "cleanup-before-settled",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "authority"'],
+        alternativeWitnesses: [['fin = "unconfirmed"', 'https = "verify"']],
+      },
+      {
+        // The same omission could acknowledge a lifetime whose acquisition
+        // had not even started its intent.
+        name: "acquire-after-cleanup",
+        negative: true,
+        invariant: "NoAcquisitionAfterCleanup",
+        fields: ['fin = "confirmed"', 'https = "pending"'],
+        alternativeWitnesses: [
+          ['fin = "confirmed"', 'https = "authority"'],
+          ['fin = "confirmed"', 'https = "verify"'],
+        ],
+        // With two workers a loaded runner may report a longer violation first:
+        // a cleanup that starts once the acquisition moved on leaves
+        // `fin = "unconfirmed"`, the bug cleanup-before-settled isolates (hosted
+        // CI, PR #1273). One worker reports this control's own shortest trace.
+        workers: 1,
+      },
+      {
+        // The waits stay bounded: a holder that outlasts the read's wait
+        // still makes the acquire refuse.
+        name: "long-holder",
+        negative: true,
+        invariant: "NoTeardownByBriefHolder",
+        fields: ["torn = TRUE", 'https = "refused"', 'lease = "cmd"'],
+      },
+      {
+        // Reachability: a stop during warm-up ends with a refused acquire,
+        // a verified release and confirmed cleanup.
+        name: "released-after-refusal",
+        negative: true,
+        invariant: "NeverReleasedAfterRefusal",
+        fields: [
+          'fin = "confirmed"',
+          'https = "released"',
+          "refusedSeen = TRUE",
+        ],
+      },
+      {
+        // HACK-2720: the shared owner killed while its run is ready. The
+        // authority notices its closed owner pipe within the deadline and stops
+        // its Caddy; `down` retires the exited owner and the next `up` starts.
+        name: "serving-exit",
+        module: "ServingExit",
+        negative: false,
+        states: 9,
+      },
+      {
+        // The old serving loop: `poll` never reports the closed named FIFO on
+        // macOS and waited with no timeout, so the authority served forever.
+        name: "serving-exit-old",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoticedInTime",
+        fields: ['authority = "serving"', 'owner = "killed"', "since = 3"],
+      },
+      {
+        // An authority that exits without stopping its Caddy leaves the port
+        // held, so `down` cannot prove the children gone.
+        name: "serving-exit-caddy-left",
+        module: "ServingExit",
+        negative: true,
+        invariant: "DownConfirms",
+        fields: ['caddy = "running"', 'down = "refused"'],
+      },
+      {
+        // Recovery that can release a lease only through a live owner: `down`
+        // fails and the next `up` refuses E_RECOVERY_REQUIRED.
+        name: "serving-exit-retained",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: [
+          'up = "recoveryRequired"',
+          'records = "held"',
+          'down = "refused"',
+        ],
+      },
+      {
+        // A pipe check that reports end of file while the owner still holds
+        // its writer stops a healthy owner's children: NoFalseExit can fail.
+        name: "serving-exit-spurious-eof",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoFalseExit",
+        fields: ['owner = "ready"', 'authority = "exited"'],
+      },
+      {
+        // Recovery without its owner-process proof retires a live owner's
+        // records: NoLiveRetire can fail.
+        name: "serving-exit-unproven",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoLiveRetire",
+        fields: ['owner = "ready"', 'records = "retired"'],
+      },
+      {
+        // Reachability: a killed owner is recovered and the next `up` starts.
+        name: "serving-exit-recovered",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NeverStartedAfterKill",
+        fields: [
+          'up = "started"',
+          'records = "retired"',
+          'caddy = "stopped"',
+          'authority = "exited"',
+        ],
       },
     ],
   },
@@ -1870,7 +2644,6 @@ const contracts: readonly ModelContract[] = [
     module: "Resume",
     states: 71,
     invariant: "NoSubstitutedBoot",
-    action: "Boot",
     fields: [
       'phase = "pending"',
       "attempts = 1",
@@ -1884,7 +2657,6 @@ const contracts: readonly ModelContract[] = [
         name: "uncertain-replay",
         negative: true,
         invariant: "NoUncertainReplay",
-        action: "Retry",
         fields: [
           'phase = "pending"',
           "attempts = 2",
@@ -1909,7 +2681,6 @@ const contracts: readonly ModelContract[] = [
     states: 220_686,
     // Development's second sample taken before the startup lease.
     invariant: "SecondSampleUnderLease",
-    action: "Recheck",
     fields: ['pc = "Proven"', 'profile = "development"'],
     additionalControls: [
       // The implementation's other path, a cleanly stopped pool's start: root files
@@ -1919,35 +2690,30 @@ const contracts: readonly ModelContract[] = [
         name: "window-not-enforced",
         negative: true,
         invariant: "WindowRespected",
-        action: "Recheck",
         fields: ['pc = "Qualified"', 'profile = "development"'],
       },
       {
         name: "unchained-recheck",
         negative: true,
         invariant: "ChainUnbroken",
-        action: "Recheck",
         fields: ['pc = "Qualified"', "swapouts = 1"],
       },
       {
         name: "unchained-boot",
         negative: true,
         invariant: "BootBaselineIsLastSample",
-        action: "AdmitBoot",
         fields: ['pc = "BootAdmitted"', "baseline = <<1>>", "swapouts = 1"],
       },
       {
         name: "research-two-samples",
         negative: true,
         invariant: "ResearchThreeSamples",
-        action: "Start",
         fields: ['pc = "Started"', 'profile = "research"', "vm = TRUE"],
       },
       {
         name: "root-unchecked",
         negative: true,
         invariant: "StartFromProvenRoot",
-        action: "RecheckRoot",
         fields: ['pc = "RootProven"', "rootOk = FALSE", "rootProved = TRUE"],
       },
       // Without the tree recheck under the lease, a tree that changed after
@@ -1956,7 +2722,6 @@ const contracts: readonly ModelContract[] = [
         name: "changed-tree-start",
         negative: true,
         invariant: "NoStartFromChangedTree",
-        action: "Start",
         fields: [
           'pc = "Started"',
           "treeOk = FALSE",
@@ -1968,21 +2733,18 @@ const contracts: readonly ModelContract[] = [
         name: "development-start-reachable",
         negative: true,
         invariant: "NeverStartsDevelopment",
-        action: "Start",
         fields: ['profile = "development"', "vm = TRUE"],
       },
       {
         name: "research-start-reachable",
         negative: true,
         invariant: "NeverStartsResearch",
-        action: "Start",
         fields: ['profile = "research"', "vm = TRUE"],
       },
       {
         name: "moved-alias-start-reachable",
         negative: true,
         invariant: "NeverStartsOnMovedAlias",
-        action: "Start",
         fields: ['alias = "moved"', "selected = 2", "vm = TRUE"],
       },
       // The first sample recorded without its predicate check.
@@ -1990,7 +2752,6 @@ const contracts: readonly ModelContract[] = [
         name: "first-sample-unchecked",
         negative: true,
         invariant: "SamplesTakenOnPassingHost",
-        action: "Open",
         fields: ['pc = "Opened"', "hostOk = FALSE"],
       },
       // The same for Development's sample under the lease ...
@@ -1998,7 +2759,6 @@ const contracts: readonly ModelContract[] = [
         name: "second-sample-unchecked",
         negative: true,
         invariant: "SamplesTakenOnPassingHost",
-        action: "Recheck",
         fields: [
           'pc = "Qualified"',
           'profile = "development"',
@@ -2010,7 +2770,6 @@ const contracts: readonly ModelContract[] = [
         name: "research-sample-unchecked",
         negative: true,
         invariant: "SamplesTakenOnPassingHost",
-        action: "ResearchSample",
         fields: ['pc = "Opened"', 'profile = "research"', "hostOk = FALSE"],
       },
       // What few samples do not see, as reachable facts: a start admitted
@@ -2019,7 +2778,6 @@ const contracts: readonly ModelContract[] = [
         name: "development-dip-start-reachable",
         negative: true,
         invariant: "NeverStartsDevelopmentAcrossADip",
-        action: "Start",
         fields: [
           'profile = "development"',
           "acrossDip = TRUE",
@@ -2031,7 +2789,6 @@ const contracts: readonly ModelContract[] = [
         name: "research-dip-start-reachable",
         negative: true,
         invariant: "NeverStartsResearchAcrossADip",
-        action: "Start",
         fields: [
           'profile = "research"',
           "acrossDip = TRUE",
@@ -2044,7 +2801,6 @@ const contracts: readonly ModelContract[] = [
         name: "boot-dip-start-reachable",
         negative: true,
         invariant: "NeverStartsAcrossADipBeforeBoot",
-        action: "Start",
         fields: ["bootAcrossDip = TRUE", "dips = 1", "vm = TRUE"],
       },
       // The pre-boot observation admitted without its predicate check ...
@@ -2052,7 +2808,6 @@ const contracts: readonly ModelContract[] = [
         name: "boot-host-unchecked",
         negative: true,
         invariant: "BootSampleOnPassingHost",
-        action: "AdmitBoot",
         fields: ['pc = "BootAdmitted"', "hostOk = FALSE"],
       },
       // ... or without comparing its swapout count with the baseline.
@@ -2060,7 +2815,6 @@ const contracts: readonly ModelContract[] = [
         name: "boot-swapouts-unchecked",
         negative: true,
         invariant: "BootSampleMatchesBaseline",
-        action: "AdmitBoot",
         fields: ['pc = "BootAdmitted"', "baseline = <<0>>", "swapouts = 1"],
       },
       // The record of an earlier passing sample that may replace the
@@ -2069,14 +2823,12 @@ const contracts: readonly ModelContract[] = [
         name: "reuse-other-boot",
         negative: true,
         invariant: "ReusedRecordSameBoot",
-        action: "Reuse",
         fields: ['pc = "Qualified"', 'reusedBoot = "other"'],
       },
       {
         name: "reuse-too-young",
         negative: true,
         invariant: "WindowRespected",
-        action: "Reuse",
         fields: [
           'pc = "Qualified"',
           'reusedBoot = "this"',
@@ -2087,7 +2839,6 @@ const contracts: readonly ModelContract[] = [
         name: "reuse-too-old",
         negative: true,
         invariant: "ReusedRecordWithinBound",
-        action: "Reuse",
         fields: [
           'pc = "Qualified"',
           'reusedBoot = "this"',
@@ -2098,7 +2849,6 @@ const contracts: readonly ModelContract[] = [
         name: "reuse-changed-count",
         negative: true,
         invariant: "ReusedRecordSameSwapouts",
-        action: "Reuse",
         fields: [
           'pc = "Qualified"',
           'reusedBoot = "this"',
@@ -2111,7 +2861,6 @@ const contracts: readonly ModelContract[] = [
         name: "record-unchecked",
         negative: true,
         invariant: "RecordsFromPassingSamples",
-        action: "OtherRecords",
         fields: ['recBoot = "this"', "recOk = FALSE", "hostOk = FALSE"],
       },
       // Reachable: a start that replaced its wait with a record, one that
@@ -2121,21 +2870,18 @@ const contracts: readonly ModelContract[] = [
         name: "reuse-start-reachable",
         negative: true,
         invariant: "NeverStartsOnReuse",
-        action: "Start",
         fields: ['reusedBoot = "this"', 'reusedAge = "ok"', "vm = TRUE"],
       },
       {
         name: "reuse-miss-start-reachable",
         negative: true,
         invariant: "NeverStartsPastAnUnusableRecord",
-        action: "Start",
         fields: ['reusedBoot = "none"', "missed = TRUE", "vm = TRUE"],
       },
       {
         name: "reuse-dip-start-reachable",
         negative: true,
         invariant: "NeverStartsOnReuseAcrossADip",
-        action: "Start",
         fields: [
           'reusedBoot = "this"',
           "reusedDip = TRUE",
@@ -2150,25 +2896,25 @@ const contracts: readonly ModelContract[] = [
     module: "Shares",
     states: 55,
     invariant: "OwnShareOnly",
-    ...sharesWitnesses("StartGraph", sharesOwnShareViolations),
+    ...sharesWitnesses(sharesOwnShareViolations),
     additionalControls: [
       {
         name: "unfenced-boot",
         negative: true,
         invariant: "RunningMountsAudited",
-        ...sharesWitnesses("Boot", sharesUnfencedBootViolations),
+        ...sharesWitnesses(sharesUnfencedBootViolations),
       },
       {
         name: "owner-first",
         negative: true,
         invariant: "OwnerNeverAhead",
-        ...sharesWitnesses("CommitOwner", sharesOwnerFirstViolations),
+        ...sharesWitnesses(sharesOwnerFirstViolations),
       },
       {
         name: "referenced-removal",
         negative: true,
         invariant: "ReferencedSharesKept",
-        ...sharesWitnesses("CommitRecord", sharesReferencedRemovalViolations),
+        ...sharesWitnesses(sharesReferencedRemovalViolations),
       },
     ],
   },
@@ -2177,7 +2923,6 @@ const contracts: readonly ModelContract[] = [
     module: "Rebind",
     states: 21,
     invariant: "NoEarlyAdmission",
-    action: "Release",
     fields: [
       'phase = "active"',
       "admitted = TRUE",
@@ -2201,7 +2946,6 @@ const contracts: readonly ModelContract[] = [
         module: "TerminalReuse",
         negative: true,
         invariant: "NoPrematureNewGrant",
-        action: "RegisterNew",
         fields: [
           'phase = "one-off"',
           "grants = {3}",
@@ -2214,7 +2958,6 @@ const contracts: readonly ModelContract[] = [
         name: "wrong-readiness",
         negative: true,
         invariant: "NoWrongTerminalReadiness",
-        action: "Review",
         fields: [
           'phase = "reviewed"',
           "completed = {2}",
@@ -2226,7 +2969,6 @@ const contracts: readonly ModelContract[] = [
         name: "failed-completed",
         negative: true,
         invariant: "NoWrongTerminalReadiness",
-        action: "Review",
         fields: [
           'phase = "reviewed"',
           "completed = {2}",
@@ -2244,33 +2986,57 @@ const contracts: readonly ModelContract[] = [
     module: "LoggingOptIn",
     states: 1014,
     invariant: "FreshNeverStartsUnasked",
-    action: "Install",
     fields: [
       "existing = FALSE",
       "asked = FALSE",
       "running = TRUE",
       'setting = "unset"',
     ],
+    alternativeWitnesses: [
+      ["existing = FALSE", "asked = FALSE", "running = TRUE", 'setting = "on"'],
+    ],
     additionalControls: [
       {
         name: "legacy-unset-off",
         negative: true,
         invariant: "ExistingHomeKept",
-        action: "Install",
         fields: ["existing = TRUE", 'setting = "unset"', "running = FALSE"],
-        alternativeWitnesses: [
-          {
-            action: "Up",
-            fields: ["existing = TRUE", 'setting = "unset"', "running = FALSE"],
-          },
-        ],
       },
       {
         name: "off-removes-volumes",
         negative: true,
         invariant: "NoSurpriseDataLoss",
-        action: "UpFlag",
         fields: ["prevData = TRUE", "data = FALSE", 'setting = "off"'],
+        alternativeWitnesses: [
+          [
+            "prevData = TRUE",
+            "data = FALSE",
+            'setting = "unset"',
+            'last = "upFlag"',
+            "running = FALSE",
+          ],
+          [
+            "prevData = TRUE",
+            "data = FALSE",
+            'setting = "on"',
+            'last = "upFlag"',
+            "running = FALSE",
+          ],
+          [
+            "prevData = TRUE",
+            "data = FALSE",
+            'setting = "unset"',
+            'last = "install"',
+            "running = FALSE",
+          ],
+          [
+            "prevData = TRUE",
+            "data = FALSE",
+            'setting = "unset"',
+            'last = "up"',
+            "running = FALSE",
+          ],
+        ],
       },
       {
         // The first start does not save an existing home's choice: with its
@@ -2278,23 +3044,11 @@ const contracts: readonly ModelContract[] = [
         name: "decision-not-saved",
         negative: true,
         invariant: "ExistingHomeKept",
-        action: "Install",
         fields: [
           "existing = TRUE",
           'setting = "unset"',
           "dir = FALSE",
           "running = FALSE",
-        ],
-        alternativeWitnesses: [
-          {
-            action: "Up",
-            fields: [
-              "existing = TRUE",
-              'setting = "unset"',
-              "dir = FALSE",
-              "running = FALSE",
-            ],
-          },
         ],
       },
       {
@@ -2303,7 +3057,6 @@ const contracts: readonly ModelContract[] = [
         name: "unsaved-silent",
         negative: true,
         invariant: "OffMeansStopped",
-        action: "UpFlag",
         fields: ['setting = "off"', "unsaved = FALSE", "running = TRUE"],
       },
     ],
@@ -2315,14 +3068,15 @@ const contracts: readonly ModelContract[] = [
     module: "ProcessExit",
     states: 298,
     invariant: "NoExitWithPendingHold",
-    action: "SnapshotSettled",
     fields: ['phase = "flushing"', "snap = {}", "buffered = FALSE"],
+    alternativeWitnesses: [
+      ['phase = "flushing"', "snap = {}", "buffered = TRUE"],
+    ],
     additionalControls: [
       {
         name: "no-end",
         negative: true,
         invariant: "NoLostOutput",
-        action: "Exit",
         fields: ['phase = "exited"', "buffered = TRUE"],
       },
     ],
@@ -2334,7 +3088,6 @@ const contracts: readonly ModelContract[] = [
     module: "IngressRecord",
     states: 922_875,
     invariant: "TrustedRecordIsCurrent",
-    action: "Write",
     // Addresses and changers are symmetric, so a two-worker search may end
     // on either; the pinned fields are the ones every first witness shares.
     fields: ["gen = 1", "settled = FALSE", "extSinceWrite = FALSE"],
@@ -2357,21 +3110,19 @@ const contracts: readonly ModelContract[] = [
     module: "AutoRefresh",
     states: 141,
     invariant: "NoReplayAfterUnconfirmed",
-    action: "Start",
-    fields: [
-      "replayed = TRUE",
-      "unconfirmed = TRUE",
-      "closed = FALSE",
-      'journal = "none"',
-      "attempts = 2",
-    ],
+    fields: [...unconfirmedRefreshReplayFields, "attempts = 2"],
+    // Earlier attempts may complete or refuse before an unconfirmed refresh.
+    // The negative config allows up to five attempts.
+    alternativeWitnesses: [3, 4, 5].map((attempts) => [
+      ...unconfirmedRefreshReplayFields,
+      `attempts = ${attempts}`,
+    ]),
   },
   {
     name: "relay-lifecycle-barrier",
     module: "Barrier",
     states: 1590,
     invariant: "NoUnretiredTarget",
-    action: "BeginEffect",
     fields: [
       "unsafeCommit = TRUE",
       'phase = "effect-started"',
@@ -2379,13 +3130,28 @@ const contracts: readonly ModelContract[] = [
       "ownerAlive = TRUE",
       "connections = {1, 2}",
     ],
+    alternativeWitnesses: [
+      [
+        "unsafeCommit = TRUE",
+        'phase = "effect-started"',
+        "journal = TRUE",
+        "ownerAlive = TRUE",
+        "connections = {2}",
+      ],
+      [
+        "unsafeCommit = TRUE",
+        'phase = "effect-started"',
+        "journal = TRUE",
+        "ownerAlive = TRUE",
+        "connections = {1}",
+      ],
+    ],
   },
   {
     name: "relay-authorization",
     module: "Authorization",
     states: 7,
     invariant: "NoLateWrite",
-    action: "Write",
     fields: ["active = FALSE", "lateWrite = TRUE", 'phase = "done"'],
   },
   {
@@ -2393,7 +3159,6 @@ const contracts: readonly ModelContract[] = [
     module: "Cancellation",
     states: 10,
     invariant: "NoLatePublication",
-    action: "Publish",
     fields: ["cancelled = TRUE", "latePublication = TRUE"],
   },
   {
@@ -2401,7 +3166,6 @@ const contracts: readonly ModelContract[] = [
     module: "Startup",
     states: 27,
     invariant: "NoRevokedGrant",
-    action: "Timeout",
     fields: ["granted = TRUE", "killed = TRUE"],
   },
   {
@@ -2409,7 +3173,6 @@ const contracts: readonly ModelContract[] = [
     module: "Routing",
     states: 11,
     invariant: "NoWrongReservation",
-    action: "Connect",
     fields: ["observed = 1", "delivered = 2"],
   },
   {
@@ -2417,7 +3180,6 @@ const contracts: readonly ModelContract[] = [
     module: "Lifetime",
     states: 9,
     invariant: "NoAuthorityAfterDown",
-    action: "StartBind",
     fields: ["running = FALSE", "authority = TRUE"],
   },
   {
@@ -2425,7 +3187,6 @@ const contracts: readonly ModelContract[] = [
     module: "Journal",
     states: 50,
     invariant: "Safe",
-    action: "Recover",
     fields: ["alive = TRUE", "recoveredLive = TRUE"],
   },
   {
@@ -2435,47 +3196,40 @@ const contracts: readonly ModelContract[] = [
     module: "BridgeBatch",
     states: 14_674,
     invariant: "Safe",
-    action: "Relays",
     fields: ['opc = "late"', 'relay = [r |-> "running", p |-> "running"]'],
     additionalControls: [
       {
         name: "child-fence",
         negative: true,
-        action: "ChildLaunch",
         fields: ["staleLaunch = TRUE", 'lease = "free"'],
       },
       {
         name: "release-order",
         negative: true,
-        action: "CleanStop",
         fields: ['rpc = "late"', 'lease = "cleanup"'],
       },
       {
         name: "ready-reachable",
         negative: true,
         invariant: "NeverReady",
-        action: "Await",
         fields: ['opc = "ready"', 'cpc = [r |-> "done", p |-> "done"]'],
       },
       {
         name: "release-reachable",
         negative: true,
         invariant: "NeverReleased",
-        action: "CleanDrop",
         fields: ['rpc = "done"', 'lease = "free"'],
       },
       {
         name: "release-after-ready",
         negative: true,
         invariant: "NeverReleasedAfterReady",
-        action: "CleanDrop",
         fields: ['rpc = "done"', "everReady = TRUE"],
       },
       {
         name: "stale-stop-reachable",
         negative: true,
         invariant: "NeverStaleStop",
-        action: "Fence3",
         fields: ['opc = "failed"', 'lease = "free"'],
       },
     ],
@@ -2488,50 +3242,44 @@ const contracts: readonly ModelContract[] = [
     module: "BridgeSlots",
     states: 674,
     invariant: "Safe",
-    action: "Reserve",
+
     fields: [
       'phase = [a |-> "running", b |-> "failed"]',
       "raced = [a |-> FALSE, b |-> FALSE]",
     ],
     alternativeWitnesses: [
-      {
-        action: "Reserve",
-        fields: [
-          'phase = [a |-> "failed", b |-> "running"]',
-          "raced = [a |-> FALSE, b |-> FALSE]",
-        ],
-      },
+      [
+        'phase = [a |-> "failed", b |-> "running"]',
+        "raced = [a |-> FALSE, b |-> FALSE]",
+      ],
     ],
     additionalControls: [
       {
         name: "partial",
         negative: true,
-        action: "Reserve",
+
         fields: [
           'phase = [a |-> "running", b |-> "failed"]',
           "raced = [a |-> FALSE, b |-> TRUE]",
         ],
         alternativeWitnesses: [
-          {
-            action: "Reserve",
-            fields: [
-              'phase = [a |-> "failed", b |-> "running"]',
-              "raced = [a |-> TRUE, b |-> FALSE]",
-            ],
-          },
+          [
+            'phase = [a |-> "failed", b |-> "running"]',
+            "raced = [a |-> TRUE, b |-> FALSE]",
+          ],
         ],
       },
       {
         name: "trust-check",
         negative: true,
-        action: "Reserve",
+
         fields: ["stolen = TRUE", 'phase = [a |-> "running", b |-> "running"]'],
       },
       {
         name: "both-running",
         negative: true,
         invariant: "NeverBothRunning",
-        action: "Reserve",
+
         fields: [
           "stolen = FALSE",
           'phase = [a |-> "running", b |-> "running"]',
@@ -2544,44 +3292,51 @@ const contracts: readonly ModelContract[] = [
     module: "PerServicePublication",
     states: 811,
     invariant: "Safe",
-    action: "Record",
     fields: [
       'recorded = {"first"}',
       'child = [first |-> "gated", second |-> "absent"]',
     ],
     alternativeWitnesses: [
-      {
-        action: "Record",
-        fields: [
-          'recorded = {"second"}',
-          'child = [first |-> "absent", second |-> "gated"]',
-        ],
-      },
+      [
+        'recorded = {"second"}',
+        'child = [first |-> "absent", second |-> "gated"]',
+      ],
+      [
+        'recorded = {"second"}',
+        'child = [first |-> "gated", second |-> "gated"]',
+      ],
+      [
+        'recorded = {"second"}',
+        'child = [first |-> "committed", second |-> "gated"]',
+      ],
     ],
     additionalControls: [
       {
         name: "bind-before-commit",
         negative: true,
-        action: "Bind",
         fields: [
           'child = [first |-> "uncommitted-bind", second |-> "absent"]',
           "recorded = {}",
         ],
         alternativeWitnesses: [
-          {
-            action: "Bind",
-            fields: [
-              'child = [first |-> "absent", second |-> "uncommitted-bind"]',
-              "recorded = {}",
-            ],
-          },
+          [
+            'child = [first |-> "absent", second |-> "uncommitted-bind"]',
+            "recorded = {}",
+          ],
+          [
+            'child = [first |-> "gated", second |-> "uncommitted-bind"]',
+            "recorded = {}",
+          ],
+          [
+            'child = [first |-> "committed", second |-> "uncommitted-bind"]',
+            "recorded = {}",
+          ],
         ],
       },
       {
         name: "dead-authorization",
         negative: true,
         invariant: "NoDeadAuthorizedBind",
-        action: "Bind",
         fields: ["lateBind = TRUE", 'phase = "dead"'],
       },
     ],
@@ -2594,39 +3349,29 @@ const contracts: readonly ModelContract[] = [
     module: "LoopbackPort",
     states: 1008,
     invariant: "Safe",
-    action: "Recover",
     fields: ["retiredLive = TRUE", "alive = [a |-> TRUE, b |-> TRUE]"],
+    alternativeWitnesses: [
+      ["retiredLive = TRUE", "alive = [a |-> FALSE, b |-> TRUE]"],
+      ["retiredLive = TRUE", "alive = [a |-> TRUE, b |-> FALSE]"],
+    ],
     additionalControls: [
       {
         name: "no-probe",
         negative: true,
-        action: "Publish",
         fields: ["shared = TRUE", 'holders = {"a", "foreign"}'],
         // TLC's two workers may report either owner as the second listener.
-        alternativeWitnesses: [
-          {
-            action: "Publish",
-            fields: ["shared = TRUE", 'holders = {"b", "foreign"}'],
-          },
-        ],
+        alternativeWitnesses: [["shared = TRUE", 'holders = {"b", "foreign"}']],
       },
       {
         name: "stale-target",
         negative: true,
-        action: "Forward",
         fields: ["staleForward = TRUE", "target = [a |-> 0, b |-> 0]"],
       },
       {
         name: "ack-before-close",
         negative: true,
-        action: "Retire",
         fields: ["ackedListening = TRUE", 'holders = {"a"}'],
-        alternativeWitnesses: [
-          {
-            action: "Retire",
-            fields: ["ackedListening = TRUE", 'holders = {"b"}'],
-          },
-        ],
+        alternativeWitnesses: [["ackedListening = TRUE", 'holders = {"b"}']],
       },
     ],
   },
@@ -2639,7 +3384,6 @@ const contracts: readonly ModelContract[] = [
     module: "ArchiveBound",
     states: 75,
     invariant: "AlwaysRecoverable",
-    action: "PoolStop",
     fields: ['phase = "stopped"', 'intent = "complete"'],
   },
   {
@@ -2647,7 +3391,6 @@ const contracts: readonly ModelContract[] = [
     module: "Publication",
     states: 16,
     invariant: "Safe",
-    action: "Retire",
     fields: ['process = "native"', "intent = FALSE"],
   },
   {
@@ -2656,7 +3399,6 @@ const contracts: readonly ModelContract[] = [
     negativeModule: "FirstBroken",
     states: 24,
     invariant: "Safe",
-    action: "Recover",
     fields: ["occupied = TRUE", "recovered = TRUE"],
   },
   {
@@ -2665,7 +3407,6 @@ const contracts: readonly ModelContract[] = [
     negativeModule: "FenceBroken",
     states: 7,
     invariant: "Safe",
-    action: "Recover",
     fields: ['phase = "stopped"', "alive = TRUE"],
   },
   {
@@ -2674,7 +3415,6 @@ const contracts: readonly ModelContract[] = [
     negativeModule: "StageBroken",
     states: 9,
     invariant: "Safe",
-    action: "Discard",
     fields: ['phase = "discarded"', "alive = TRUE"],
   },
   {
@@ -2690,7 +3430,6 @@ const contracts: readonly ModelContract[] = [
     module: "Instance",
     states: 7649,
     invariant: "SessionSafe",
-    action: "Succeed",
     fields: [
       'session = "absent"',
       'epoch = <<"b", "adopted">>',
@@ -2699,90 +3438,56 @@ const contracts: readonly ModelContract[] = [
     // TLC's two workers may report either up as the adopter, and the kill
     // may land after the adopter's Succeed (reported at Cleanup).
     alternativeWitnesses: [
-      {
-        action: "Succeed",
-        fields: [
-          'session = "absent"',
-          'epoch = <<"a", "adopted">>',
-          'pc = [a |-> "succeeded", b |-> "done"]',
-        ],
-      },
-      {
-        action: "Cleanup",
-        fields: [
-          'session = "absent"',
-          'epoch = <<"b", "adopted">>',
-          'pc = [a |-> "done", b |-> "succeeded"]',
-        ],
-      },
-      {
-        action: "Cleanup",
-        fields: [
-          'session = "absent"',
-          'epoch = <<"a", "adopted">>',
-          'pc = [a |-> "succeeded", b |-> "done"]',
-        ],
-      },
+      [
+        'session = "absent"',
+        'epoch = <<"a", "adopted">>',
+        'pc = [a |-> "succeeded", b |-> "done"]',
+      ],
     ],
     additionalControls: [
       {
         name: "no-revalidation",
         negative: true,
         invariant: "Reclaimable",
-        action: "Publish",
         fields: ['session = "alive"', 'token = "a"', 'entry = "b"'],
         alternativeWitnesses: [
-          {
-            action: "Publish",
-            fields: ['session = "alive"', 'token = "b"', 'entry = "a"'],
-          },
+          ['session = "alive"', 'token = "b"', 'entry = "a"'],
         ],
       },
       {
         name: "epoch-failure-unstopped",
         negative: true,
         invariant: "Reclaimable",
-        action: "RecordFailUnstopped",
         fields: ['session = "alive"', 'token = "a"', 'entry = "none"'],
         alternativeWitnesses: [
-          {
-            action: "RecordFailUnstopped",
-            fields: ['session = "alive"', 'token = "b"', 'entry = "none"'],
-          },
+          ['session = "alive"', 'token = "b"', 'entry = "none"'],
         ],
       },
       {
         name: "stale-finalize",
         negative: true,
         invariant: "Reclaimable",
-        action: "Finalize",
         fields: ['session = "alive"', 'token = "b"', 'entry = "a"'],
         // TLC's two workers may report either up as the displaced one.
         alternativeWitnesses: [
-          {
-            action: "Finalize",
-            fields: ['session = "alive"', 'token = "a"', 'entry = "b"'],
-          },
+          ['session = "alive"', 'token = "a"', 'entry = "b"'],
         ],
       },
       {
         name: "abandoned-create",
         negative: true,
         invariant: "Reclaimable",
-        action: "LateCreate",
         fields: ['session = "alive"', 'token = "a"', 'entry = "none"'],
         alternativeWitnesses: [
-          {
-            action: "LateCreate",
-            fields: ['session = "alive"', 'token = "b"', 'entry = "none"'],
-          },
+          ['session = "alive"', 'token = "b"', 'entry = "none"'],
+          ['session = "alive"', 'token = "a"', 'entry = "b"'],
+          ['session = "alive"', 'token = "b"', 'entry = "a"'],
         ],
       },
       {
         name: "abandoned-replace",
         negative: true,
         invariant: "SessionSafe",
-        action: "LateKill",
         fields: [
           'session = "absent"',
           'pc = [a |-> "succeeded", b |-> "done"]',
@@ -2790,34 +3495,13 @@ const contracts: readonly ModelContract[] = [
         // The stale kill can land before or after the victim's Succeed;
         // either up can be the victim.
         alternativeWitnesses: [
-          {
-            action: "LateKill",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "done", b |-> "succeeded"]',
-            ],
-          },
-          {
-            action: "Succeed",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "succeeded", b |-> "done"]',
-            ],
-          },
-          {
-            action: "Succeed",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "done", b |-> "succeeded"]',
-            ],
-          },
+          ['session = "absent"', 'pc = [a |-> "done", b |-> "succeeded"]'],
         ],
       },
       {
         name: "unlocked-failure-cleanup",
         negative: true,
         invariant: "SessionSafe",
-        action: "LateKill",
         fields: [
           'session = "absent"',
           'pc = [a |-> "done", b |-> "succeeded"]',
@@ -2825,60 +3509,31 @@ const contracts: readonly ModelContract[] = [
         // The stale kill can land before or after the victim's Succeed;
         // either up can be the victim.
         alternativeWitnesses: [
-          {
-            action: "LateKill",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "succeeded", b |-> "done"]',
-            ],
-          },
-          {
-            action: "Succeed",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "done", b |-> "succeeded"]',
-            ],
-          },
-          {
-            action: "Succeed",
-            fields: [
-              'session = "absent"',
-              'pc = [a |-> "succeeded", b |-> "done"]',
-            ],
-          },
+          ['session = "absent"', 'pc = [a |-> "succeeded", b |-> "done"]'],
         ],
       },
       {
         name: "unfenced-launch",
         negative: true,
         invariant: "NoForeignLaunch",
-        action: "StartProcesses",
         fields: ["foreign = TRUE", 'token = "b"', 'entry = "b"'],
         alternativeWitnesses: [
-          {
-            action: "StartProcesses",
-            fields: ["foreign = TRUE", 'token = "a"', 'entry = "a"'],
-          },
+          ["foreign = TRUE", 'token = "a"', 'entry = "a"'],
         ],
       },
       {
         name: "release-on-failed-stop",
         negative: true,
         invariant: "HelpersKeptForSession",
-        action: "DownStopFailed",
         fields: ['down = "failed"', "released = TRUE", 'session = "alive"'],
       },
       {
         name: "timeout-as-absence",
         negative: true,
         invariant: "Reclaimable",
-        action: "Publish",
         fields: ['session = "alive"', 'token = "a"', 'entry = "b"'],
         alternativeWitnesses: [
-          {
-            action: "Publish",
-            fields: ['session = "alive"', 'token = "b"', 'entry = "a"'],
-          },
+          ['session = "alive"', 'token = "b"', 'entry = "a"'],
         ],
       },
     ],
@@ -2888,7 +3543,6 @@ const contracts: readonly ModelContract[] = [
     module: "RestartPolicy",
     states: 134,
     invariant: "NoIncarnationAfterStop",
-    action: "DaemonRestart",
     fields: [
       'phase = "stopping"',
       'policy = "armed"',
@@ -2898,35 +3552,27 @@ const contracts: readonly ModelContract[] = [
     // DaemonRestart needs a present container, so a stop-requested phase is
     // either stopping or, after terminal proof, stopped.
     alternativeWitnesses: [
-      {
-        action: "DaemonRestart",
-        fields: [
-          'phase = "stopped"',
-          'policy = "armed"',
-          'engine = "running"',
-          "lateStart = TRUE",
-        ],
-      },
+      [
+        'phase = "stopped"',
+        'policy = "armed"',
+        'engine = "running"',
+        "lateStart = TRUE",
+      ],
     ],
     additionalControls: [
       {
         name: "rebind-reachable",
         negative: true,
         invariant: "NeverRebound",
-        action: "Rebind",
         fields: ['phase = "serving"', 'engine = "running"', "bound = 2"],
         alternativeWitnesses: [
-          {
-            action: "Rebind",
-            fields: ['phase = "serving"', 'engine = "running"', "bound = 3"],
-          },
+          ['phase = "serving"', 'engine = "running"', "bound = 3"],
         ],
       },
       {
         name: "unproved-terminal",
         negative: true,
         invariant: "TerminalProof",
-        action: "ObserveTerminal",
         fields: [
           'phase = "stopped"',
           'engine = "running"',
@@ -2935,43 +3581,37 @@ const contracts: readonly ModelContract[] = [
         ],
         // A non-terminal engine is either running or has a pending restart.
         alternativeWitnesses: [
-          {
-            action: "ObserveTerminal",
-            fields: [
-              'phase = "stopped"',
-              'engine = "restarting"',
-              "cancelled = TRUE",
-              "unsafeTerminal = TRUE",
-            ],
-          },
+          [
+            'phase = "stopped"',
+            'engine = "restarting"',
+            "cancelled = TRUE",
+            "unsafeTerminal = TRUE",
+          ],
         ],
       },
       {
         name: "stale-generation",
         negative: true,
         invariant: "NoStaleIncarnation",
-        action: "Use",
         fields: [
           'phase = "serving"',
           'engine = "restarting"',
           "bound = 1",
           "staleUse = TRUE",
         ],
-        alternativeWitnesses: restartPolicyStaleUses.slice(1).map((use) => ({
-          action: "Use",
-          fields: [
+        alternativeWitnesses: restartPolicyStaleUses
+          .slice(1)
+          .map((use) => [
             'phase = "serving"',
             `engine = "${use.engine}"`,
             `bound = ${use.bound}`,
             "staleUse = TRUE",
-          ],
-        })),
+          ]),
       },
       {
         name: "completion-reachable",
         negative: true,
         invariant: "NeverRemoved",
-        action: "Remove",
         fields: [
           'phase = "removed"',
           'engine = "absent"',
@@ -2987,14 +3627,12 @@ const contracts: readonly ModelContract[] = [
     module: "BaseScheduling",
     states: 12,
     invariant: "NoForegroundImport",
-    action: "Cold",
     fields: ['phase = "solving"', "foregroundDownload = TRUE"],
     additionalControls: [
       {
         name: "unsafe-overlap",
         negative: true,
         invariant: "OnlyIdleRetention",
-        action: "Stop",
         fields: ['phase = "stopping"', "retention = TRUE"],
       },
     ],
@@ -3004,28 +3642,24 @@ const contracts: readonly ModelContract[] = [
     module: "BuildAlias",
     states: 23,
     invariant: "BaseSurvives",
-    action: "Cleanup",
     fields: ["base = FALSE", "alias = FALSE"],
     additionalControls: [
       {
         name: "old-order",
         negative: true,
         invariant: "CanRecover",
-        action: "Refuse",
         fields: ['phase = "blocked"', "keeper = FALSE", "alias = TRUE"],
       },
       {
         name: "unsafe-remote",
         negative: true,
         invariant: "NoRegistryFallback",
-        action: "ResolveMissing",
         fields: ["wire = TRUE", 'phase = "solving"'],
       },
       {
         name: "unsafe-sweep",
         negative: true,
         invariant: "NoLiveSweep",
-        action: "Cleanup",
         fields: ["sweptLive = TRUE", "alias = FALSE"],
       },
     ],
@@ -3035,7 +3669,6 @@ const contracts: readonly ModelContract[] = [
     module: "KeeperReclaim",
     states: 5,
     invariant: "PinPreservesImage",
-    action: "Reclaim",
     fields: ['fence = "pinning"', "keeper = FALSE"],
   },
   {
@@ -3043,14 +3676,12 @@ const contracts: readonly ModelContract[] = [
     module: "BuildBatch",
     states: 296,
     invariant: "NoLiveReturn",
-    action: "Return",
     fields: ["result = -2"],
     additionalControls: [
       {
         name: "cancel-wins",
         negative: true,
         invariant: "FirstOutcome",
-        action: "Return",
         fields: ["active = {}"],
       },
     ],
@@ -3060,44 +3691,72 @@ const contracts: readonly ModelContract[] = [
     module: "BuildRetention",
     states: 6181,
     invariant: "NoReclaimReferenced",
-    action: "Reclaim",
     fields: ["refs = {1}", "removed = 1", "fence = FALSE"],
     // Two-worker TLC can first reclaim image 2; require the same exact
     // referenced-image violation rather than accepting an arbitrary failure.
-    alternativeWitnesses: [
-      {
-        action: "Reclaim",
-        fields: ["refs = {2}", "removed = 2", "fence = FALSE"],
-      },
-    ],
+    alternativeWitnesses: [["refs = {2}", "removed = 2", "fence = FALSE"]],
     additionalControls: [
       {
         name: "foreign-adoption",
         negative: true,
         invariant: "NoForeignAdoption",
-        action: "CompleteBuild",
         fields: [
           'receipt = [phase |-> "verified", image |-> 2, inc |-> 1]',
           "owner = <<1, 0, 0>>",
         ],
         alternativeWitnesses: [
-          {
-            action: "CompleteBuild",
-            fields: [
-              'receipt = [phase |-> "verified", image |-> 1, inc |-> 1]',
-              "owner = <<0, 1, 0>>",
-            ],
-          },
+          [
+            'receipt = [phase |-> "verified", image |-> 1, inc |-> 1]',
+            "owner = <<0, 1, 0>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 3, inc |-> 1]',
+            "owner = <<1, 0, 0>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 3, inc |-> 1]',
+            "owner = <<0, 1, 0>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 1, inc |-> 1]',
+            "owner = <<0, 0, 1>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 2, inc |-> 1]',
+            "owner = <<0, 0, 1>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 2, inc |-> 1]',
+            "owner = <<1, 0, 1>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 3, inc |-> 1]',
+            "owner = <<1, 1, 0>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 2, inc |-> 2]',
+            "owner = <<2, 0, 0>>",
+          ],
+          [
+            'receipt = [phase |-> "verified", image |-> 1, inc |-> 2]',
+            "owner = <<0, 2, 0>>",
+          ],
         ],
       },
       {
         name: "down-under-build",
         negative: true,
         invariant: "DownNotUnderBuild",
-        action: "Down",
         fields: ['build = "running"', "engineUp = FALSE", "fence = TRUE"],
       },
     ],
+  },
+  {
+    name: "host-root-retirement",
+    module: "HostRootRetirement",
+    states: 18,
+    invariant: "PreserveReferences",
+    fields: ['phase = "Quarantined"', 'reference = "Recoverable"'],
   },
   {
     name: "relay-fence",
@@ -3105,8 +3764,88 @@ const contracts: readonly ModelContract[] = [
     negativeModule: "RelayFenceBroken",
     states: 16,
     invariant: "Safe",
-    action: "Launch",
     fields: ["retired = <<1>>", "alive = 1"],
+    alternativeWitnesses: [
+      ["retired = <<1, 2>>", "alive = 1"],
+      ["retired = <<1, 2>>", "alive = 2"],
+    ],
+  },
+  {
+    // HACK-2097: `down --recover` after a lost foreground whose graph owner
+    // still runs and then stops itself (its publication reading `uncertain`
+    // mid-retirement), dies at any point of its run or its stop, or loses its
+    // publication. `negative` is the code before: a running selection whose
+    // stop found the owner gone refused without naming a working step.
+    // `no-settle` reselects without the bounded wait and refuses an owner
+    // still exiting. `unconfirmed-absent` accepts a retired publication
+    // without the stopped-receipt check and reports a false success.
+    name: "native-down-lost-frontend",
+    module: "DownLostFrontend",
+    states: 57,
+    invariant: "NoDeadEnd",
+    fields: ['pc = "refused"', 'why = "unnamed"', "reselected = FALSE"],
+    additionalControls: [
+      {
+        name: "no-settle",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', "reselected = TRUE"],
+      },
+      {
+        name: "unconfirmed-absent",
+        negative: true,
+        invariant: "DoneIsStopped",
+        fields: ['pc = "done"', 'graph = "ready"', "vanished = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-2775: a native authored foreground `hack up` whose frontend is
+    // killed (or whose terminal closes) while its detached graph owner runs a
+    // ready graph, then `hack down`. `negative` is the code before: the owner
+    // ran on, and the down refused it without naming a step that works.
+    // `finished-publication` lets the owner retire its publication after its
+    // own stop, which leaves the dead-owner recovery nothing to select.
+    // `no-wait` refuses an owner still stopping without the bounded wait, and
+    // `ready-only` refuses the removed receipt of a ready run.
+    name: "native-authored-lost-frontend",
+    module: "AuthoredLostFrontend",
+    states: 40,
+    invariant: "NoDeadEnd",
+    fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+    additionalControls: [
+      {
+        name: "finished-publication",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = FALSE",
+        ],
+      },
+      {
+        name: "no-wait",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+        alternativeWitnesses: [
+          ['pc = "refused"', 'why = "unnamed"', 'owner = "stopping"'],
+        ],
+      },
+      {
+        name: "ready-only",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = TRUE",
+        ],
+      },
+    ],
   },
   {
     // HACK-2456: a pool that stops or dies under a live run. Positive: the
@@ -3121,29 +3860,16 @@ const contracts: readonly ModelContract[] = [
     module: "PoolStop",
     states: 210,
     invariant: "NoDeadEnd",
-    action: "OwnerCrash",
     fields: [
       'pool = "stopped"',
       'run = "ready"',
       'owner = "dead"',
       "pub = TRUE",
     ],
-    alternativeWitnesses: [
-      {
-        action: "OwnerNotices",
-        fields: [
-          'pool = "stopped"',
-          'run = "ready"',
-          'owner = "dead"',
-          "pub = TRUE",
-        ],
-      },
-    ],
     additionalControls: [
       {
         name: "by-hand",
         negative: true,
-        action: "RuntimeUp",
         fields: [
           'pool = "running"',
           "runBoot = 1",
@@ -3153,48 +3879,31 @@ const contracts: readonly ModelContract[] = [
         // TLC's two workers may report the same dead end one boot later, after
         // an extra `runtime up` and stop before the start (fault bound 3).
         alternativeWitnesses: [
-          {
-            action: "RuntimeUp",
-            fields: [
-              'pool = "running"',
-              "runBoot = 2",
-              "boot = 4",
-              'owner = "dead"',
-            ],
-          },
+          ['pool = "running"', "runBoot = 2", "boot = 4", 'owner = "dead"'],
+          ['pool = "running"', "runBoot = 1", "boot = 4", 'owner = "dead"'],
         ],
       },
       {
         name: "strict",
         negative: true,
-        action: "RecoverStopped",
         fields: [
           'pool = "running"',
           "runBoot = 1",
           "boot = 3",
           'owner = "dead"',
         ],
-        alternativeWitnesses: [
-          {
-            action: "RuntimeUp",
-            fields: [
-              'pool = "running"',
-              "runBoot = 1",
-              "boot = 3",
-              'owner = "dead"',
-            ],
-          },
-        ],
       },
       {
         name: "crash-in-recovery",
         negative: true,
-        action: "RecoverStopped",
         fields: [
           'pool = "running"',
           "runBoot = 1",
           "boot = 3",
           "recovering = TRUE",
+        ],
+        alternativeWitnesses: [
+          ['pool = "running"', "runBoot = 2", "boot = 4", "recovering = TRUE"],
         ],
       },
       // The shared HTTPS owner (HACK-2456, seen on a real VM). `https` is this
@@ -3206,32 +3915,12 @@ const contracts: readonly ModelContract[] = [
       {
         name: "https-no-retire",
         negative: true,
-        action: "RecoverRunning",
         fields: ['https = "live"', "fin = TRUE", 'pool = "running"'],
-        // TLC's two workers may report the recovery's own boot instead.
-        alternativeWitnesses: [
-          {
-            action: "RecoverStopped",
-            fields: ['https = "live"', "fin = TRUE", 'pool = "running"'],
-          },
-        ],
       },
       {
         name: "https-archive",
         negative: true,
-        action: "RecoverRunning",
         fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-        // The owner may retire before or after the graph recovery.
-        alternativeWitnesses: [
-          {
-            action: "OwnerRetire",
-            fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-          },
-          {
-            action: "RecoverStopped",
-            fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-          },
-        ],
       },
       {
         // HACK-2550: a completed recovery whose archive could not run before its
@@ -3239,49 +3928,13 @@ const contracts: readonly ModelContract[] = [
         // the recovery's own boot.
         name: "https-finish-bound",
         negative: true,
-        action: "RuntimeUp",
         fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-        alternativeWitnesses: [
-          {
-            action: "RecoverStopped",
-            fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-          },
-          {
-            action: "TimeWaitEnds",
-            fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-          },
-          {
-            action: "OwnerRetire",
-            fields: ['https = "records"', "fin = TRUE", 'pool = "running"'],
-          },
-        ],
       },
       {
         name: "https-stopped",
         negative: true,
-        action: "OwnerRetire",
-        fields: ['pool = "stopped"', "fin = TRUE", 'run = "retained"'],
-        alternativeWitnesses: [
-          {
-            action: "RuntimeDown",
-            fields: ['pool = "stopped"', "fin = TRUE", 'run = "retained"'],
-          },
-          {
-            action: "TimeWaitEnds",
-            fields: ['pool = "stopped"', "fin = TRUE", 'run = "retained"'],
-          },
-          {
-            action: "PoolRecover",
-            fields: ['pool = "stopped"', "fin = TRUE", 'run = "retained"'],
-          },
-          // The same stranded finalization, reported one step later: a `Listen`
-          // fault earlier in the trace leaves `ListenerExits` as the last enabled
-          // step, which `NoDeadEnd` counts as progress (seen on the B1 factory).
-          {
-            action: "ListenerExits",
-            fields: ['pool = "stopped"', "fin = TRUE", 'run = "retained"'],
-          },
-        ],
+        // All first violations have a retired HTTPS owner and a free port.
+        fields: stoppedHttpsWitnessFields,
       },
       {
         // HACK-2550: the archive's port claim binds with address reuse so the
@@ -3291,18 +3944,7 @@ const contracts: readonly ModelContract[] = [
         name: "reuse-no-check",
         negative: true,
         invariant: "NoArchiveOverListener",
-        action: "Finalize",
         fields: ['port = "listener"', "overListener = TRUE", 'https = "none"'],
-        alternativeWitnesses: [
-          {
-            action: "FinishCompleted",
-            fields: [
-              'port = "listener"',
-              "overListener = TRUE",
-              'https = "none"',
-            ],
-          },
-        ],
       },
       // HACK-2535: another project's `up` stops an idle running pool to add its
       // share. A run that became live before that stop is never stopped by it;
@@ -3313,8 +3955,147 @@ const contracts: readonly ModelContract[] = [
         name: "idle-restart-one-check",
         negative: true,
         invariant: "NoRestartOverLiveRun",
-        action: "RestartStop",
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
+      },
+      // HACK-2477: a plain `runtime down` refuses while a run is live; only
+      // `--force` stops the pool under it. Without the refusal the plain down
+      // stops the pool under a ready run.
+      {
+        name: "down-no-refusal",
+        negative: true,
+        invariant: "NoDownOverLiveRun",
+        fields: ["downOverLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
+      },
+      // HACK-2715 (seen on a real VM): a native-authored project shares the pool.
+      // After `runtime down --force` (or a crash) each project comes back by its
+      // own commands (`CanComeUp`, `NativeCanComeUp`). Each control is `next`
+      // before the fix for one part: admission refused the native run of the
+      // ended boot, so the Compose start was refused for good; the native
+      // recovery accepted only its own boot; its down --recover did not start a
+      // stopped pool. The review of HACK-2715 adds a native start in progress
+      // (`preparing`), a run with boot-bound state that is refused by name
+      // (`NativeStranded`), and an owner that outlives the pool (seen on a real
+      // VM). Its controls: a start caught mid-way refused by admission and
+      // recovery; the live owner's stop same-boot only; `hack down` starting a
+      // stopped pool without checking the receipt first.
+      { name: "two-projects", negative: false, states: 12_290 },
+      {
+        name: "admission-ended-boot",
+        negative: true,
+        invariant: "CanComeUp",
+        fields: ['nrun = "preparing"', "nrunBoot = 1"],
+        alternativeWitnesses: [
+          ['nrun = "ready"', "nrunBoot = 1"],
+          ['nrun = "preparing"', "nrunBoot = 2"],
+          ['nrun = "ready"', "nrunBoot = 2"],
+        ],
+      },
+      {
+        name: "native-same-boot",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "running"', 'nrun = "preparing"', 'nowner = "dead"'],
+        alternativeWitnesses: [
+          ['pool = "running"', 'nrun = "ready"', 'nowner = "dead"'],
+        ],
+      },
+      {
+        name: "native-stopped-pool",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "stopped"', 'nrun = "preparing"', 'nowner = "dead"'],
+        alternativeWitnesses: [
+          ['pool = "stopped"', 'nrun = "ready"', 'nowner = "dead"'],
+          ['pool = "stopped"', 'nrun = "ready"', 'nowner = "live"'],
+        ],
+      },
+      {
+        name: "native-mid-start",
+        negative: true,
+        invariant: "CanComeUp",
+        fields: ['nrun = "preparing"', 'nowner = "dead"', "nbound = FALSE"],
+        alternativeWitnesses: [
+          ['nrun = "preparing"', 'nowner = "dead"', "nbound = TRUE"],
+        ],
+      },
+      {
+        name: "native-live-owner",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "running"', 'nrun = "ready"', 'nowner = "live"'],
+      },
+      {
+        name: "native-start-unchecked",
+        negative: true,
+        invariant: "NoWastedPoolStart",
+        fields: ["nwasted = TRUE", "nbound = TRUE", 'pool = "running"'],
+      },
+      // HACK-2715 review round 2: a boot-bound run of an ended boot is refused
+      // by name, but its live owner must still be asked to stop (that needs no
+      // pool). The old ordering refused before the stop on a stopped pool, so
+      // the owner and its publication stayed up: `NativeStranded` no longer
+      // accepts a live owner.
+      {
+        name: "native-bound-owner",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: [
+          'pool = "stopped"',
+          'nrun = "ready"',
+          'nowner = "live"',
+          "nbound = TRUE",
+        ],
+      },
+      // HACK-2715 review round 2 (real VM at c1dfac73): `hack down` started a
+      // stopped pool, then the live owner's stop did not confirm, and the run
+      // was left. The fix asks the owner to stop first, on the stopped pool,
+      // and settles the run by the dead-owner recovery in the same command.
+      {
+        name: "native-stop-after-start",
+        negative: true,
+        invariant: "DownConfirms",
+        fields: [
+          "nunconfirmed = TRUE",
+          'nowner = "dead"',
+          'nrun = "ready"',
+          'pool = "running"',
+        ],
+      },
+      // The same VM run: a native owner outlived `runtime down --force`. The fix
+      // makes the owner notice that its boot ended and exit, and `--force` waits.
+      {
+        name: "force-leaves-owner",
+        negative: true,
+        invariant: "NoOwnerLeftByForce",
+        fields: ["forcedOwner = TRUE", 'pool = "stopped"', 'nowner = "live"'],
+      },
+      // Codex P2 on #1257: a provider that died under the pool leaves its record
+      // `running`; only `hack native recover` moved such a pool on. The native
+      // `hack down` now runs `runtime recover` first, and owners count a provider
+      // proven gone as the end of their boot.
+      {
+        name: "native-down-on-crash",
+        negative: true,
+        invariant: "NativeDownActs",
+        fields: ['pool = "crashed"', 'nrun = "preparing"'],
+        alternativeWitnesses: [['pool = "crashed"', 'nrun = "ready"']],
+      },
+      // The real-VM regression at 3c88966f: an owner whose pool boot ended
+      // returned normally and released its admission lock, which the dead-owner
+      // recovery needs. It now ends as a crash would.
+      {
+        name: "owner-exits-released",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['nowner = "gone"', 'nrun = "ready"'],
+      },
+      // Review round 4 (High): a project with lifecycle hooks took the hook path
+      // once its pool boot ended and released the admission lock the same way.
+      {
+        name: "hook-owner-exits-released",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['nowner = "gone"', 'nrun = "ready"', "nhooks = TRUE"],
       },
     ],
   },
@@ -3322,27 +4103,287 @@ const contracts: readonly ModelContract[] = [
     // HACK-2524: release a checkout's run mapping whose native home is gone. The
     // positive control releases when the path no longer holds the home and no
     // process names it; `negative` is today (the clean-stop release from the
-    // home's own records), which strands a deleted home; `path-only` ignores the
+    // home's own records), which strands a deleted, moved or replaced home.
+    // The recorded path can be replaced before the old processes exit.
+    // `path-only` ignores the
     // process scan and releases while the home's run is still alive.
     name: "native-run-mapping-release",
     module: "MappingRelease",
     states: 21,
     invariant: "NoStrandedMapping",
-    action: "Delete",
     fields: ['home = "deleted"', 'mapping = "held"', "procs = FALSE"],
     alternativeWitnesses: [
-      {
-        action: "Move",
-        fields: ['home = "moved"', 'mapping = "held"', "procs = FALSE"],
-      },
+      ['home = "moved"', 'mapping = "held"', "procs = FALSE"],
+      ['home = "replaced"', 'mapping = "held"', "procs = FALSE"],
     ],
     additionalControls: [
       {
         name: "path-only",
         negative: true,
         invariant: "NeverReleaseLive",
-        action: "GoneHomeRelease",
         fields: ['mapping = "released"', "procs = TRUE", "unsafe = TRUE"],
+      },
+    ],
+  },
+  {
+    name: "detached-pool-watch",
+    module: "DetachedPoolWatch",
+    states: 53,
+    invariant: "NoStaleCleanup",
+    fields: ['phase = "Settled"', "grace = 1", "graph = 2", "stopped = 2"],
+    additionalControls: [
+      {
+        name: "unfenced-serve",
+        negative: true,
+        fields: [
+          'phase = "Settled"',
+          "selected = 2",
+          "grace = 2",
+          "graph = 3",
+          "stopped = 3",
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2096: a foreground start outlives its lost VM by at most the check
+    // and the grace, and never ends as a lost VM once its graph has stopped.
+    // The negative control is the old unwatched foreground; armed-finishing
+    // keeps the watch armed while the start finishes after its graph stopped.
+    name: "foreground-pool-watch",
+    module: "ForegroundPoolWatch",
+    states: 117,
+    invariant: "BoundedExit",
+    fields: ['phase = "Serving"', "live = FALSE", "watching = FALSE", "t = 4"],
+    alternativeWitnesses: [
+      ['phase = "Starting"', "live = FALSE", "watching = FALSE", "t = 4"],
+      ['phase = "Stopping"', "live = FALSE", "watching = FALSE", "t = 4"],
+    ],
+    additionalControls: [
+      {
+        name: "armed-finishing",
+        negative: true,
+        invariant: "NoExitAfterGraphStopped",
+        fields: ['phase = "Exited"', "graphStopped = TRUE", "watching = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-2096: after a foreground up or restart loses its VM, every command
+    // its message names is accepted in order, and it withholds a command only
+    // where none works, whether the pool watch or the start's own error ends
+    // the start. The negative control is PR #1253 at cd0ebff10 (restart named
+    // by intent everywhere, lock left held, intent kept, generic error text,
+    // brought-back containers unrepaired); keep-intent, leak-lock,
+    // intent-message, generic-error and keep-leftover each restore one old
+    // rule, and withhold-preparing is a6c4cba (no command before ready).
+    // pinned-relay (HACK-2711), no-cross-boot (HACK-2714), failed-only
+    // (01ab67fa: only a `failed-retained` lost start) and withhold-requested
+    // (#1253's message on the fixed runtime) restore one rule of the runtime or
+    // message before the VM-loss recovery fix. live-relay (HACK-2731) is
+    // #1273's message once ready, which ignored an unsettled relay startup.
+    // no-cross-boot-stop (HACK-2746) is the runtime and message before a stop
+    // interrupted at `cleanup-intent` was finished across the boot, and
+    // old-stop-advice (HACK-2757) is that runtime with the message before.
+    // restart-recovers is the reachability witness of a recovered restart.
+    name: "foreground-loss-recovery",
+    module: "ForegroundLossRecovery",
+    states: 752,
+    invariant: "NoRefusedAdvice",
+    fields: ['outcome = "refused"', 'lostAt = "Preparing"'],
+    alternativeWitnesses: [['outcome = "refused"', 'lostAt = "Requested"']],
+    additionalControls: [
+      {
+        // a8705a39 on a real VM: the start's error wins the race with its
+        // own text, and `hack up` (image preparation's advice) refuses.
+        name: "generic-error",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'endedBy = "error"',
+          'msg = "genericUp"',
+          'lostAt = "Preparing"',
+        ],
+      },
+      {
+        // 38347515 (round-4 review): a lost-provider code alone counts as a
+        // lost VM, so an ordinary failure on a healthy VM gets lost-VM advice.
+        name: "code-without-veto",
+        negative: true,
+        invariant: "NoFalseLoss",
+        fields: ['endedBy = "ordinary"', 'lostAt = "Preparing"'],
+      },
+      {
+        // c624229e (round-5 review): only a running record's pid was read and
+        // any record naming the boot vetoed, so a provider that died with the
+        // record stuck mid-stop got the start error's own text.
+        name: "transitional-veto",
+        negative: true,
+        invariant: "NoMissedLoss",
+        fields: ['endedBy = "error"', "stale = TRUE", 'lostAt = "Preparing"'],
+      },
+      {
+        // Real-VM row 8: containers a lost VM brought back are not removed,
+        // so `hack down --recover` cannot confirm the cleanup.
+        name: "keep-leftover",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "leftover = TRUE",
+          'msg = "downUp"',
+          'lostAt = "Preparing"',
+        ],
+      },
+      {
+        name: "keep-intent",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        ...pendingRestartRefused("FALSE"),
+      },
+      {
+        name: "leak-lock",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        ...pendingRestartRefused("TRUE"),
+      },
+      {
+        // Only the intent rule differs, and only once ready: the restart lost
+        // at GraphReady is told `hack restart`, which refuses after down
+        // --recover retired its intent.
+        name: "intent-message",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'kind = "restart"',
+          'msg = "downRestart"',
+          'lostAt = "GraphReady"',
+          'intent = "none"',
+        ],
+      },
+      {
+        name: "withhold-preparing",
+        negative: true,
+        invariant: "NoNeedlessWithholding",
+        fields: ['msg = "inspect"', 'lostAt = "Preparing"'],
+      },
+      {
+        // HACK-2711 (real VM): a run with no published port proves its dead
+        // owner's relay only by a still-published endpoint, which the owner's
+        // unwind removed, so `hack down --recover` refuses
+        // (`relay_owner_refused`) once the run was requested.
+        name: "pinned-relay",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "ports = FALSE",
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+        alternativeWitnesses: [
+          [
+            'outcome = "refused"',
+            "ports = FALSE",
+            'msg = "downUp"',
+            'lostAt = "GraphReady"',
+          ],
+        ],
+      },
+      {
+        // HACK-2731 (#1273 review): the message once ready names
+        // `hack down --recover` for a run with no published port whose relay
+        // startup had not settled; the runtime refuses it
+        // (`relay_owner_refused`), since its no-route proof needs a settled
+        // relay.
+        name: "live-relay",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "ports = FALSE",
+          "settled = FALSE",
+          'msg = "downUp"',
+          'lostAt = "GraphReady"',
+        ],
+      },
+      {
+        // HACK-2746 (real VM, 3 of 3): Ctrl-C, then the VM lost while the
+        // receipt read `cleanup-intent`. The message named
+        // `hack down --recover`, which kept `runtime_not_running`, and
+        // `hack up` refused: no command got the run back.
+        name: "no-cross-boot-stop",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'msg = "downUp"',
+          'lostAt = "Stopping"',
+        ],
+      },
+      {
+        // HACK-2757 (review of #1290): the runtime that finishes an interrupted
+        // stop across the boot, with the message that always named the down.
+        // A stop whose dead relay owner cannot be proved (no persisted route
+        // and an unsettled relay startup) is then told `hack down --recover`,
+        // which the recovery refuses.
+        name: "old-stop-advice",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'msg = "downUp"',
+          'lostAt = "Stopping"',
+          "ports = FALSE",
+          "settled = FALSE",
+        ],
+      },
+      {
+        // HACK-2714 (real VM, row 2): no cross-boot retirement of a start lost
+        // before ready, so the down keeps `runtime_not_running`.
+        name: "no-cross-boot",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "recorded = TRUE",
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+      },
+      {
+        // 01ab67fa (review of #1273): an owner killed mid-restore without its
+        // unwind leaves `restoring`, which that runtime did not admit, so the
+        // down --recover the message names is refused.
+        name: "failed-only",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'left = "restoring"',
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+      },
+      {
+        // PR #1253's Requested message once the runtime retires that run: a
+        // recorded run is told no command though down --recover works.
+        name: "withhold-requested",
+        negative: true,
+        invariant: "NoNeedlessWithholding",
+        fields: ['msg = "inspect"', 'lostAt = "Requested"', "recorded = TRUE"],
+      },
+      {
+        name: "restart-recovers",
+        negative: true,
+        invariant: "NoRestartRecovery",
+        fields: ['kind = "restart"', 'outcome = "ok"', 'lostAt = "Preparing"'],
+        alternativeWitnesses: [
+          ['kind = "restart"', 'outcome = "ok"', 'lostAt = "GraphReady"'],
+          ['kind = "restart"', 'outcome = "ok"', 'lostAt = "Serving"'],
+        ],
       },
     ],
   },
@@ -3354,25 +4395,20 @@ const contracts: readonly ModelContract[] = [
     module: "ProbeReadiness",
     states: 175_757,
     invariant: "OneCompile",
-    action: "Begin",
     fields: ["restarts = 1", 'app = "slow"'],
-    alternativeWitnesses: [
-      { action: "Begin", fields: ["restarts = 1", 'app = "hanging"'] },
-    ],
+    alternativeWitnesses: [["restarts = 1", 'app = "hanging"']],
     additionalControls: [
       { name: "legacy", negative: false, states: 132_615 },
       {
         name: "no-host-bound",
         negative: true,
         invariant: "BoundedStarting",
-        action: "Observe",
         fields: ['verdict = "starting"', "skewed = TRUE", "vt = 15"],
       },
       {
         name: "no-tolerance",
         negative: true,
         invariant: "NoFalseFailure",
-        action: "Observe",
         fields: ['verdict = "unhealthy"', 'app = "slow"'],
       },
       {
@@ -3380,14 +4416,12 @@ const contracts: readonly ModelContract[] = [
         name: "exhausts",
         negative: true,
         invariant: "NeverExhausted",
-        action: "Expire",
         fields: ['health = "unhealthy"', "failures = 2"],
       },
       {
         name: "tight-bound",
         negative: true,
         invariant: "NoPrematureFailure",
-        action: "Observe",
         fields: ['verdict = "unhealthy"', 'vh = "starting"'],
       },
     ],
@@ -3397,7 +4431,6 @@ const contracts: readonly ModelContract[] = [
     module: "Emulation",
     states: 13,
     invariant: "NoUntranslatedAmd64",
-    action: "StartAmd64",
     fields: [
       "amd64 = TRUE",
       "intent = TRUE",
@@ -3410,12 +4443,43 @@ const contracts: readonly ModelContract[] = [
         name: "running-upgrade",
         negative: true,
         invariant: "EngineMatchesIntent",
-        action: "RequestRunning",
         fields: [
           'phase = "running"',
           "intent = TRUE",
           "config = FALSE",
           "engine = TRUE",
+        ],
+      },
+    ],
+  },
+  {
+    name: "targeted-start",
+    module: "TargetedStart",
+    states: 1229,
+    invariant: "OwnedEffects",
+    fields: [
+      'phase = "Extending"',
+      'receipt = {"web", "redis"}',
+      "containers = [web |-> 1, cache |-> 2, redis |-> 0, api |-> 0, unused |-> 0]",
+    ],
+    additionalControls: [
+      {
+        name: "replace-existing",
+        negative: true,
+        invariant: "PreserveExisting",
+        fields: [
+          'phase = "Extending"',
+          "containers = [web |-> 2, cache |-> 0, redis |-> 0, api |-> 0, unused |-> 0]",
+        ],
+      },
+      {
+        name: "unproved-cancellation",
+        negative: true,
+        invariant: "ConfirmedCancelHasReply",
+        fields: [
+          'phase = "Extending"',
+          'client = "Confirmed"',
+          'reply = "None"',
         ],
       },
     ],
@@ -3428,7 +4492,6 @@ const contracts: readonly ModelContract[] = [
     module: "StartGraph",
     states: 1_656_372,
     invariant: "NoEffectWithoutIntent",
-    action: "Create",
     fields: ["intents = {}", "acted = TRUE", 'up = "running"'],
     additionalControls: [
       { name: "positive-reboot", negative: false, states: 81_534 },
@@ -3436,7 +4499,6 @@ const contracts: readonly ModelContract[] = [
         name: "ignore-deps",
         negative: true,
         invariant: "DepsBeforeStart",
-        action: "Start",
         fields: [
           startGraphBad("start"),
           "rgen = [a |-> 0, b |-> 1]",
@@ -3447,21 +4509,18 @@ const contracts: readonly ModelContract[] = [
         name: "no-publish-fence",
         negative: true,
         invariant: "NoPublishToReplaced",
-        action: "Publish",
         fields: [startGraphBad("publish"), "route = [a |-> 1, b |-> 0]"],
       },
       {
         name: "reuse-by-name",
         negative: true,
         invariant: "ReturnIsCurrent",
-        action: "Return",
         fields: [startGraphBad("return"), "boot = 1", 'up = "returned"'],
       },
       {
         name: "no-unpublish",
         negative: true,
         invariant: "NoReplaceWhileRouted",
-        action: "RemoveOld",
         fields: [
           startGraphBad("replace"),
           "route = [a |-> 1, b |-> 0]",
@@ -3472,7 +4531,6 @@ const contracts: readonly ModelContract[] = [
         name: "keep-across-boot",
         negative: true,
         invariant: "ReturnIsCurrent",
-        action: "Return",
         // Without the boot fence a dependent may also start on a stale
         // dependency, so both flags are set.
         fields: [
@@ -3481,26 +4539,16 @@ const contracts: readonly ModelContract[] = [
           'up = "returned"',
         ],
         alternativeWitnesses: [
-          {
-            action: "Return",
-            fields: [startGraphBad("return"), "boot = 2", 'up = "returned"'],
-          },
+          [startGraphBad("return"), "boot = 2", 'up = "returned"'],
         ],
       },
       {
         name: "blind-retry",
         negative: true,
         invariant: "OneContainerPerService",
-        action: "Create",
         fields: ["rgen = [a |-> 2, b |-> 0]", "nextGen = [a |-> 3, b |-> 1]"],
         alternativeWitnesses: [
-          {
-            action: "Create",
-            fields: [
-              "rgen = [a |-> 0, b |-> 2]",
-              "nextGen = [a |-> 1, b |-> 3]",
-            ],
-          },
+          ["rgen = [a |-> 0, b |-> 2]", "nextGen = [a |-> 1, b |-> 3]"],
         ],
       },
       {
@@ -3509,7 +4557,6 @@ const contracts: readonly ModelContract[] = [
         name: "reachable-noop",
         negative: true,
         invariant: "NeverNoOpUp",
-        action: "Return",
         fields: ["base = TRUE", "acted = FALSE", 'up = "returned"'],
       },
     ],
@@ -3521,13 +4568,12 @@ const contracts: readonly ModelContract[] = [
     // the two other positives. Each control removes one guard, except
     // `no-epoch`, which removes the boot id together with the observation (the
     // observation alone keeps boot skips sound). A `bad` flag is set only by the
-    // action that breaks its invariant, so the flag and the action pin the
-    // failure; `no-epoch` also pins the second boot to tell it from no-verify.
+    // action that breaks its invariant, so the flag identifies the failure.
+    // `no-epoch` also pins the second boot to tell it from no-verify.
     name: "step-store",
     module: "StepStore",
     states: 1_082_240,
     invariant: "NoUnsoundSkip",
-    action: "Skip",
     fields: [
       "bad = [pull |-> FALSE, skip |-> TRUE, use |-> FALSE, mixed |-> FALSE, stale |-> FALSE]",
       "done = TRUE",
@@ -3572,7 +4618,6 @@ const contracts: readonly ModelContract[] = [
         name: "no-pin",
         negative: true,
         invariant: "NoPruneInUse",
-        action: "PruneFinish",
         fields: [
           "bad = [pull |-> FALSE, skip |-> FALSE, use |-> TRUE, mixed |-> FALSE, stale |-> FALSE]",
           "pruning = <<0, 0>>",
@@ -3590,7 +4635,6 @@ const contracts: readonly ModelContract[] = [
         name: "ignore-ttl",
         negative: true,
         invariant: "NoSilentStaleTag",
-        action: "UseTag",
         fields: [
           "bad = [pull |-> FALSE, skip |-> FALSE, use |-> FALSE, mixed |-> FALSE, stale |-> TRUE]",
           "resolved = FALSE",
@@ -3601,7 +4645,6 @@ const contracts: readonly ModelContract[] = [
         name: "resolve-per-use",
         negative: true,
         invariant: "OneDigestPerCommand",
-        action: "UseTag",
         fields: [
           "bad = [pull |-> FALSE, skip |-> FALSE, use |-> FALSE, mixed |-> TRUE, stale |-> FALSE]",
           'cmd = "running"',
@@ -3642,18 +4685,13 @@ const contracts: readonly ModelContract[] = [
     module: "ImageBatch",
     states: 3233,
     invariant: "Safe",
-    action: "Import",
-    fields: [
-      'phase = <<"import", "import", "queued", "queued">>',
-      "verified = {1, 2}",
-    ],
+    ...imageBatchImportOverlap(),
   },
   {
     name: "native-image-presence",
     module: "ImagePresence",
     states: 7712,
     invariant: "Safe",
-    action: "Readback",
     fields: [
       'phase = "ready"',
       'source = "cached"',
@@ -3665,7 +4703,6 @@ const contracts: readonly ModelContract[] = [
         name: "expired-tag",
         negative: true,
         invariant: "TagSafe",
-        action: "ResolveTag",
         fields: [
           'mode = "normal"',
           'recorded = "expired"',
@@ -3673,10 +4710,17 @@ const contracts: readonly ModelContract[] = [
         ],
       },
       {
+        // HACK-2534. Restores the separate digest pass a cached archive took
+        // before import; import's validation already hashes every byte.
+        name: "early-digest",
+        negative: true,
+        invariant: "CachedSingleRead",
+        fields: ['source = "cached"', "reads = 2"],
+      },
+      {
         name: "eviction",
         negative: true,
         invariant: "NeverEvictionRefusal",
-        action: "Create",
         fields: [
           'phase = "create_refused"',
           'guest = "absent"',
@@ -3687,13 +4731,28 @@ const contracts: readonly ModelContract[] = [
         name: "reachability",
         negative: true,
         invariant: "NeverSkipsRead",
-        action: "Readback",
         fields: [
           'phase = "ready"',
           'receipt = "complete"',
           'guest = "present"',
           "verified = FALSE",
           "observed = TRUE",
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "ready"',
+            'receipt = "loading"',
+            'guest = "present"',
+            "verified = FALSE",
+            "observed = TRUE",
+          ],
+          [
+            'phase = "ready"',
+            'receipt = "none"',
+            'guest = "present"',
+            "verified = FALSE",
+            "observed = TRUE",
+          ],
         ],
       },
     ],
@@ -3705,12 +4764,11 @@ const contracts: readonly ModelContract[] = [
     module: "RuntimeService",
     states: 1_006_849,
     invariant: "LockedOwner",
-    action: "Bind",
     fields: ["lock = 0", "svcLease = 0"],
-    alternativeWitnesses: ["lock = 1", "lock = 2"].map((lock) => ({
-      action: "Bind",
-      fields: [lock, "svcLease = 0"],
-    })),
+    alternativeWitnesses: ["lock = 1", "lock = 2"].map((lock) => [
+      lock,
+      "svcLease = 0",
+    ]),
     additionalControls: [
       {
         // The effect runs before the durable intent record: a crash after
@@ -3718,7 +4776,7 @@ const contracts: readonly ModelContract[] = [
         name: "effect-before-accept",
         negative: true,
         invariant: "AtMostOnce",
-        ...runtimeServiceEither("Begin", (me) => [
+        ...runtimeServiceEither((me) => [
           pairOf("effects", me, "2", "0"),
           'intent = (c1 :> "none" @@ c2 :> "none")',
         ]),
@@ -3728,7 +4786,7 @@ const contracts: readonly ModelContract[] = [
         name: "no-dedupe",
         negative: true,
         invariant: "AtMostOnce",
-        ...runtimeServiceEither("Begin", (me) => [
+        ...runtimeServiceEither((me) => [
           pairOf("effects", me, "2", "0"),
           "oneLease = NoClient",
         ]),
@@ -3740,15 +4798,8 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "AtMostOnce",
         ...runtimeServiceEither(
-          "OneShotBegin",
           (me) => [pairOf("effects", me, "2", "0"), "svcLease = 0"],
-          {
-            action: "Begin",
-            fields: (me) => [
-              pairOf("effects", me, "2", "0"),
-              "oneLease = NoClient",
-            ],
-          }
+          (me) => [pairOf("effects", me, "2", "0"), "oneLease = NoClient"]
         ),
       },
       {
@@ -3756,7 +4807,6 @@ const contracts: readonly ModelContract[] = [
         name: "ignore-skew",
         negative: true,
         invariant: "SameBuild",
-        action: "Admit",
         fields: ["svcLease = 0", "effects = (c1 :> 0 @@ c2 :> 0)"],
       },
       {
@@ -3765,7 +4815,7 @@ const contracts: readonly ModelContract[] = [
         name: "inspect-while-held",
         negative: true,
         invariant: "ReportHonest",
-        ...runtimeServiceEither("Begin", (me) => [
+        ...runtimeServiceEither((me) => [
           pairOf("report", me, '"notdone"', '"none"'),
           pairOf("world", me, '"started"', '"none"'),
         ]),
@@ -3775,7 +4825,6 @@ const contracts: readonly ModelContract[] = [
         name: "reach-unknown",
         negative: true,
         invariant: "NeverUnknown",
-        action: "AnswerUnknown",
         fields: ["svcLease = 0", "effects = (c1 :> 0 @@ c2 :> 0)"],
       },
       {
@@ -3783,7 +4832,6 @@ const contracts: readonly ModelContract[] = [
         name: "reach-not-done",
         negative: true,
         invariant: "NeverNotDone",
-        action: "Inspect",
         fields: ["lock = 0", "effects = (c1 :> 0 @@ c2 :> 0)"],
       },
       {
@@ -3791,7 +4839,6 @@ const contracts: readonly ModelContract[] = [
         name: "reach-one-shot",
         negative: true,
         invariant: "NeverOneShotDone",
-        action: "OneShotEnd",
         fields: [
           "svcLease = 0",
           "oneLease = NoClient",
@@ -3804,7 +4851,7 @@ const contracts: readonly ModelContract[] = [
         name: "reach-inconclusive",
         negative: true,
         invariant: "NeverInconclusive",
-        ...runtimeServiceEither("Inspect", (me) => [
+        ...runtimeServiceEither((me) => [
           pairOf("report", me, '"unknown"', '"none"'),
           pairOf("world", me, '"started"', '"none"'),
         ]),
@@ -3813,48 +4860,71 @@ const contracts: readonly ModelContract[] = [
   },
 ];
 
+/** A first parallel-import violation has two importers among four jobs. */
+function imageBatchImportOverlap(): {
+  readonly fields: WitnessFields;
+  readonly alternativeWitnesses: readonly WitnessFields[];
+} {
+  // A failed job may have stopped before or after its archive was verified.
+  const jobStates = [
+    { phase: "queued", verified: false, worker: false },
+    { phase: "fetch", verified: false, worker: true },
+    { phase: "ready", verified: true, worker: true },
+    { phase: "import", verified: true, worker: true },
+    { phase: "confirmed", verified: true, worker: false },
+    { phase: "failed", verified: false, worker: false },
+    { phase: "failed", verified: true, worker: false },
+  ] as const;
+  const combinations = [1, 2, 3, 4].reduce<(typeof jobStates)[number][][]>(
+    (prefixes) =>
+      prefixes.flatMap((prefix) => jobStates.map((job) => [...prefix, job])),
+    [[]]
+  );
+  const [fields, ...alternativeWitnesses] = combinations
+    .filter(
+      (jobs) =>
+        jobs.filter(({ phase }) => phase === "import").length === 2 &&
+        jobs.filter(({ worker }) => worker).length <= 3
+    )
+    .map((jobs) => [
+      `phase = <<${jobs.map(({ phase }) => `"${phase}"`).join(", ")}>>`,
+      `verified = {${jobs.flatMap(({ verified }, index) => (verified ? [index + 1] : [])).join(", ")}}`,
+    ]);
+  if (!fields) {
+    throw new Error("Missing image batch import overlap states.");
+  }
+  return { fields, alternativeWitnesses };
+}
+
 /**
  * StatKeyedHash witnesses: every state in which a lookup would hit, written out
  * over the controls' finite bounds (times 0..4, contents "A"/"B"). A hit is a
  * valid entry whose key equals the current stat key; with `stale` its hash also
- * differs from the content, which is exactly a `HitIsFresh` violation. Only
- * `HashStore`, `Write` and `SetMtime` change the entry, the content or the times,
- * so the first violating state follows one of them. Matching the violating state
- * itself keeps the check independent of which content TLC's search reaches first.
+ * differs from the content, which is exactly a `HitIsFresh` violation.
  */
 function statKeyedHits(opts: {
   readonly withCtime: boolean;
   readonly stale: boolean;
 }): {
-  readonly action: string;
-  readonly fields: readonly string[];
-  readonly alternativeWitnesses: readonly ModelWitness[];
+  readonly fields: WitnessFields;
+  readonly alternativeWitnesses: readonly WitnessFields[];
 } {
   const times = [0, 1, 2, 3, 4];
   const other = (hash: string): string => (hash === "A" ? "B" : "A");
-  const witnesses = ["HashStore", "Write", "SetMtime"].flatMap((action) =>
-    times.flatMap((mtime) =>
-      (opts.withCtime ? times : [0]).flatMap((ctime) =>
-        ["A", "B"].map(
-          (hash): ModelWitness => ({
-            action,
-            fields: [
-              `entry = [valid |-> TRUE, key |-> <<${mtime}, ${ctime}>>, hash |-> "${hash}"]`,
-              `mtime = ${mtime}`,
-              ...(opts.withCtime ? [`ctime = ${ctime}`] : []),
-              ...(opts.stale ? [`content = "${other(hash)}"`] : []),
-            ],
-          })
-        )
-      )
+  const [fields, ...alternativeWitnesses] = times.flatMap((mtime) =>
+    (opts.withCtime ? times : [0]).flatMap((ctime) =>
+      ["A", "B"].map((hash) => [
+        `entry = [valid |-> TRUE, key |-> <<${mtime}, ${ctime}>>, hash |-> "${hash}"]`,
+        `mtime = ${mtime}`,
+        ...(opts.withCtime ? [`ctime = ${ctime}`] : []),
+        ...(opts.stale ? [`content = "${other(hash)}"`] : []),
+      ])
     )
   );
-  const [first, ...rest] = witnesses as [ModelWitness, ...ModelWitness[]];
-  return {
-    action: first.action,
-    fields: first.fields,
-    alternativeWitnesses: rest,
-  };
+  if (!fields) {
+    throw new Error("Missing stat-keyed hash witness states.");
+  }
+  return { fields, alternativeWitnesses };
 }
 
 export const runtimeModels = contracts.map((contract) => ({
@@ -3866,7 +4936,6 @@ export const runtimeModels = contracts.map((contract) => ({
       ...control,
       states: control.states ?? contract.states,
       invariant: control.invariant ?? contract.invariant,
-      action: control.action ?? contract.action,
       fields: control.fields ?? contract.fields,
     };
     return {

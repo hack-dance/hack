@@ -11,7 +11,8 @@ For a read-only inventory, use `hack projects --json --observe`. It lists
 registered projects even when hackd is off, preserves the registry, and starts
 no services or engine connection. Add `--runtime` only to opt in to Docker
 queries: contacting an on-demand engine can start it. Unknown runtime state stays unknown; native projects use their
-native `ps` observer. See the [listing contract](../cli.md).
+native `ps` observer. Full listings include routes for registered worktrees
+and Hack branches before the copy starts. See the [listing contract](../cli.md).
 
 ```mermaid
 ---
@@ -71,8 +72,21 @@ hack ps
 hack open
 ```
 
-Detached Compose `hack up` reports completed hooks by name and lists services
-after confirming startup. A successful start ends with the primary address,
+Detached Compose `hack up` reports completed hooks by name, prints an `images`
+row once images are ready and containers created (whether or not anything was
+built or pulled), and lists services after confirming startup. It does not pass
+through the Docker Compose client's own lines. A successful start repeats each
+Compose warning (such as an unset variable) once, as a `! compose` line. A
+failed start shows the client's last lines before the reason (20, or 40 when
+the images phase failed), with escapes removed and credentials in URLs,
+secret values and secret-looking values replaced by `[REDACTED]`. For
+Compose's full output, run `hack up` in the foreground or
+`hack up --detach --json`: both still pass the client's output through. A
+detached start cannot answer a Compose question, such as whether to recreate a
+volume: Compose reads no input, then either fails or goes on with its default
+answer. Either way Hack repeats the question (a successful start prints it as a
+`! compose  unanswered question:` line). Run `hack up` in the foreground to
+answer it. A successful start ends with the primary address,
 startup time, and count of configured routes for running services whose HTTP
 readiness has yet to be checked. The command makes no HTTP request to warm the
 routes. A detached native start reports its primary served HTTPS address and
@@ -82,6 +96,9 @@ and the elapsed time. Native stops report when they retain data.
 
 If `hack up` stops before the project is ready, look for the `!` line. It
 names the blocker and shows the command to run next.
+
+When checking for leftover Compose networks, Hack passes Docker connection
+settings and keeps application values out of the network probe's environment.
 
 `hack ps` lists services with their primary address and current state. An
 address followed by `+1` has one more configured address. Use `hack ps --wide`
@@ -123,6 +140,19 @@ When the project declares remotes, `hack ps` shows the observed target or
 `unknown` if it cannot identify one. An environment-backed hostname displays
 the variable name. Start the whole project with `hack up`. Use `hack down`
 followed by `hack up` to restart it.
+
+To add Redis to a Compose project, run `hack service add redis --dry-run` to
+review the diff, then `hack service add redis` to save it and `hack up redis`
+to start the service. In the desktop preview, open **Add service**, search for
+Redis, choose **Add to project** to preview the diff, then **Save to project**
+and **Start redis** on either backend for a Compose-file project.
+For projects authored in `.hack/hack.project.json`, add a workload in
+that file and run `hack config validate`.
+
+Review the saved file in **Changes** and commit it when
+you're ready. For PostgreSQL, MySQL, and MinIO, set the listed variables in the
+Env tab under the matching service scope before starting. Catalog services
+with image-declared storage use named Compose volumes.
 
 The desktop preview shows those descriptors on the registered project's
 **Services** tab. It shows the environment variable name for an
@@ -289,7 +319,9 @@ Machine-wide autostart progress is exposed locally, not through the unsupported 
 Lifecycle host processes can opt into `lifecycle.runner: "supervisor"` when the
 Rust supervisor executable is installed alongside the CLI. The default stays
 `"mux"`. This mode has no terminal: use noninteractive commands and
-`hack logs -f <name>` to watch output. See the
+`hack logs -f <name>` to watch output. On stop, commands get five seconds to
+respond to TERM. Hack gives the supervisor extra time to confirm they exited on
+a busy host. See the
 [lifecycle runner implementation contract](https://github.com/hack-dance/hack/blob/next/docs/lifecycle-supervisor.md) for prerequisites and
 recovery behavior.
 

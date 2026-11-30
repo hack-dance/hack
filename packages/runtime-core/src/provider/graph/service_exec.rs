@@ -36,6 +36,35 @@ fn refused() -> CandidateError {
     )
 }
 
+/// Fresh values arrived for a service whose exact container started without
+/// private environment delivery: its env changed after `up` (HACK-2740). Exec
+/// never attaches delivery to a running container; only a fresh start applies
+/// the change. The check is per service: another service's delivery (the
+/// run-wide `environment_attached` bit) does not count, only the selected
+/// container's own payload mount.
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "environment-launcher")),
+    allow(dead_code)
+)]
+fn started_with_environment(attached: bool, mounted: Option<&str>) -> Result<(), CandidateError> {
+    if attached && mounted.is_some() {
+        Ok(())
+    } else {
+        Err(environment_changed())
+    }
+}
+
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "environment-launcher")),
+    allow(dead_code)
+)]
+fn environment_changed() -> CandidateError {
+    error(
+        "graph_service_exec_environment_changed",
+        "The service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.",
+    )
+}
+
 fn validate(options: &ServiceExecOptions<'_>) -> Result<(), CandidateError> {
     if !hex(options.run, 32)
         || !hex(options.expected_container, 64)
@@ -81,7 +110,9 @@ pub(super) fn interactive(
     validate(options)?;
     live()?;
     let deadline = Instant::now() + options.timeout;
-    let engine = Engine::connect_command_until(candidate, deadline)?;
+    // The lease wait (HACK-2669) counts against this deadline and checks the
+    // frontend's liveness before every attempt.
+    let engine = Engine::connect_command_until(candidate, deadline, live)?;
     let (receipt, root) = load(candidate, &engine, options.run)?;
     super::startup::require_dependency_rebind_complete(&root, &receipt)?;
     let pending = root
@@ -112,8 +143,8 @@ pub(super) fn interactive(
         #[cfg(feature = "environment-launcher")]
         {
             managed.validate_binding(&receipt.plan_id, &receipt.run)?;
-            if !receipt.environment_attached
-                || managed.values().len() != 1
+            started_with_environment(receipt.environment_attached, mounted_slot.as_deref())?;
+            if managed.values().len() != 1
                 || managed
                     .values()
                     .get(options.service)
@@ -213,7 +244,27 @@ fn service_exec_inner(
     managed: Option<&super::super::managed_environment::Managed>,
 ) -> Result<ServiceExecResult, CandidateError> {
     validate(&options)?;
-    let engine = Engine::connect(candidate)?;
+    // Waits out a brief holder, such as the ready owner's restart supervision,
+    // instead of refusing `provider_busy` at random (HACK-2669), and another
+    // project's stop, for up to `COMMAND_REQUEST_LEASE_WAIT` (HACK-2729): this runs
+    // in the requesting `graph exec` process, which blocks no owner loop. The
+    // lease is the first thing this exec takes, so its own `provider_busy` means
+    // nothing was started. The exec's own timeout starts after acquisition.
+    // Fresh per-command values have their own delivery lifetime, which started
+    // when the CLI received them: the wait stops once it has passed, before
+    // admission, rather than admit a command whose values can no longer be
+    // delivered.
+    let check = || match managed {
+        Some(managed) => {
+            super::super::managed_environment::remaining_until(managed.deadline()).map(|_| ())
+        }
+        None => Ok(()),
+    };
+    let engine = Engine::connect_command_request(
+        candidate,
+        std::time::Instant::now() + super::super::lifecycle::COMMAND_REQUEST_LEASE_WAIT,
+        &check,
+    )?;
     let (receipt, root) = load(candidate, &engine, options.run)?;
     super::startup::require_dependency_rebind_complete(&root, &receipt)?;
     let pending = root.join("state.pending");
@@ -234,16 +285,15 @@ fn service_exec_inner(
         #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
         {
             managed.validate_binding(&receipt.plan_id, &receipt.run)?;
-            if !receipt.environment_attached {
-                return Err(refused());
-            }
+            let mounted = mounted_environment_slot(&container)?;
+            started_with_environment(receipt.environment_attached, mounted.as_deref())?;
             let slot = super::super::environment_recovery::active_exec_slot(
                 candidate,
                 engine.guest(),
                 &receipt.run,
                 options.service,
                 &resource.name,
-                mounted_environment_slot(&container)?.as_deref(),
+                mounted.as_deref(),
             )?;
             // The existing allocation must still belong to this exact container.
             // Its expiry is not renewed or read; only this command gets fresh values.
@@ -453,7 +503,7 @@ fn binding<'a>(
     pending: bool,
     options: &ServiceExecOptions<'_>,
 ) -> Result<&'a Resource, CandidateError> {
-    if receipt.phase != "ready-observed"
+    if !matches!(receipt.phase.as_str(), "ready-observed" | STARTED_OBSERVED)
         || pending
         || boot != options.expected_boot
         || service_exec_generation(receipt)? != options.expected_generation
@@ -464,9 +514,11 @@ fn binding<'a>(
         .resources
         .get(&format!("container:{}", options.service))
         .ok_or_else(refused)?;
+    // While warming (`started-observed`, as Compose `exec`), only a started service.
     if resource.kind != Kind::Container
         || resource.key != options.service
         || resource.id.as_deref() != Some(options.expected_container)
+        || (receipt.phase == STARTED_OBSERVED && resource.phase != "started")
     {
         return Err(refused());
     }
@@ -656,5 +708,63 @@ mod tests {
         receipt.resources.get_mut("container:web").unwrap().id = Some(id.clone());
         receipt.phase = "cleanup-intent".into();
         assert!(binding(&receipt, "boot-one", false, &opts).is_err());
+    }
+    #[test]
+    fn exec_reaches_a_started_service_of_a_warming_graph() {
+        let id = "e".repeat(64);
+        let mut receipt: Receipt = serde_json::from_value(json!({"version":1,"run":"a".repeat(32),"owner":"b".repeat(32),"namespace":"c".repeat(64),"plan_id":"d".repeat(64),"phase":"preparing","readiness":{},"resources":{"container:web":{"kind":"container","key":"web","name":"owned-web","id":id,"image":null,"phase":"started"}}})).unwrap();
+        super::super::mark_started(&mut receipt).unwrap();
+        let args = vec!["true".into()];
+        let generation = service_exec_generation(&receipt).unwrap();
+        let opts = ServiceExecOptions {
+            run: &receipt.run.clone(),
+            service: "web",
+            expected_container: &id,
+            expected_boot: "boot-one",
+            expected_generation: &generation,
+            argv: &args,
+            workdir: None,
+            timeout: Duration::from_secs(1),
+        };
+        assert!(binding(&receipt, "boot-one", false, &opts).is_ok());
+        // A service the warming graph has not started is refused.
+        receipt.resources.get_mut("container:web").unwrap().phase = "create-intent".into();
+        let generation = service_exec_generation(&receipt).unwrap();
+        let opts = ServiceExecOptions {
+            expected_generation: &generation,
+            ..opts
+        };
+        assert!(binding(&receipt, "boot-one", false, &opts).is_err());
+        // A start still in progress is refused as before.
+        receipt.set_phase("preparing");
+        receipt.resources.get_mut("container:web").unwrap().phase = "started".into();
+        let generation = service_exec_generation(&receipt).unwrap();
+        let opts = ServiceExecOptions {
+            expected_generation: &generation,
+            ..opts
+        };
+        assert!(binding(&receipt, "boot-one", false, &opts).is_err());
+    }
+
+    #[test]
+    fn new_env_on_a_run_without_delivery_names_the_restart() {
+        // HACK-2740: a fixed, one-line sentence the CLI prints as is.
+        let value = serde_json::to_value(environment_changed()).unwrap();
+        assert_eq!(value["code"], "graph_service_exec_environment_changed");
+        assert_eq!(value["message_fixed"], true);
+        let message = value["message"].as_str().unwrap();
+        assert!(message.len() <= 400 && message.bytes().all(|b| (0x20..0x7f).contains(&b)));
+        assert!(message.contains("hack down, then hack up"));
+        // Per service: another service's delivery does not count for this one.
+        let slot = Some("hack-env-lease-1");
+        assert!(started_with_environment(true, slot).is_ok());
+        for (attached, mounted) in [(true, None), (false, slot), (false, None)] {
+            assert_eq!(
+                started_with_environment(attached, mounted)
+                    .unwrap_err()
+                    .code,
+                "graph_service_exec_environment_changed"
+            );
+        }
     }
 }

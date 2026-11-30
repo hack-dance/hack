@@ -5,6 +5,7 @@ import {
   type HeldDirectory,
   hasCode,
   keys,
+  readNativeComposeHostBootId,
   readPrivate,
   sameFile,
   synchronizeDirectories,
@@ -22,8 +23,14 @@ import {
   assertNativeAuthoredOriginalGroupAbsent,
   isCapturedNativeAuthoredProcess,
   type NativeAuthoredProcessIncarnation,
+  type NativeAuthoredProcessRow,
   parseNativeAuthoredProcessIncarnation,
+  readNativeAuthoredProcessCensus,
 } from "./native-authored-process-incarnation.ts";
+import {
+  NativeAuthoredStopOwnerExitedError,
+  NativeAuthoredStopUnavailableError,
+} from "./native-authored-stop-errors.ts";
 
 const LIMIT = 64 * 1024;
 const SHA = /^[a-f0-9]{64}$/;
@@ -340,6 +347,139 @@ export async function publishNativeAuthoredLiveStop(input: {
   }
 }
 
+/** How long a requester waits for a stop owner to exit after its stop failed. */
+export const NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS = 15_000;
+
+/**
+ * Whether the stop owner process (`pid`, the recorded original's parent) has
+ * exited, polled for at most {@link NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS}
+ * within the stop's own budget. Observation only: the recovery that follows
+ * proves the owner's absence again before any effect.
+ */
+export async function waitForNativeAuthoredStopOwnerExit(
+  pid: number,
+  remaining: () => number,
+  signal: AbortSignal | undefined,
+  waitMs = NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS
+): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
+    return false;
+  }
+  const deadline = performance.now() + waitMs;
+  while (!signal?.aborted && performance.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if (hasCode(error, "ESRCH")) {
+        return true;
+      }
+      return false;
+    }
+    try {
+      remaining();
+    } catch {
+      return false;
+    }
+    await Bun.sleep(100);
+  }
+  return false;
+}
+
+/**
+ * How long a recovery waits for a graph owner that is stopping its run on its
+ * own because its frontend was lost (HACK-2775). An answered `hack down` waits
+ * for the same cleanup. The wait has its own bound; the recovery's budget
+ * starts after it.
+ */
+export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
+
+/**
+ * The recorded owner's current row, matched by PID, birth and UID so a reused
+ * PID is never taken for it; null when it is gone. A census that cannot be
+ * read is `unknown`.
+ */
+async function ownerRow(
+  original: NativeAuthoredProcessIncarnation
+): Promise<NativeAuthoredProcessRow | null | "unknown"> {
+  try {
+    const rows = await readNativeAuthoredProcessCensus(3000, {
+      interest: original,
+    });
+    return (
+      rows.find(
+        (row) =>
+          row.pid === original.pid &&
+          row.birth === original.birth &&
+          row.uid === original.uid &&
+          row.state !== "zombie"
+      ) ?? null
+    );
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * What a recovery found about the original graph owner of a ready run
+ * (HACK-2775). `frontend-present`: the owner is still the child of the
+ * frontend that recorded it, or nothing could be told, so nothing is awaited
+ * and the recovery's own checks decide. `exited`: the exact owner is gone
+ * (or belongs to an earlier host boot). `running`: the frontend is gone and
+ * the exact owner was still running when the wait ended.
+ */
+export type NativeAuthoredLostFrontendOwner =
+  | "frontend-present"
+  | "exited"
+  | "running";
+
+/**
+ * Wait, bounded, for the graph owner of a run whose frontend is gone. Since
+ * HACK-2775 such an owner stops the run with data retained by itself and then
+ * exits; the dead-owner recovery can act only after that. A lost frontend is
+ * told the way the owner tells it (`getppid`): the owner was reparented, which
+ * also holds while the dead frontend is an unreaped zombie. The owner is
+ * matched by boot, PID, birth and UID, never by a bare PID. Observation only:
+ * the recovery proves the exact incarnation absent again before any effect.
+ */
+export async function waitForNativeAuthoredLostFrontendOwner(opts: {
+  readonly original: NativeAuthoredProcessIncarnation;
+  readonly signal?: AbortSignal;
+  readonly waitMs?: number;
+  /** Called once, when the wait starts. */
+  readonly onWaiting?: () => void;
+}): Promise<NativeAuthoredLostFrontendOwner> {
+  const original = opts.original;
+  try {
+    if (original.boot !== (await readNativeComposeHostBootId())) {
+      // An owner of an earlier host boot is gone; its PID may be reused.
+      return "exited";
+    }
+  } catch {
+    return "frontend-present";
+  }
+  const first = await ownerRow(original);
+  if (first === "unknown") {
+    return "frontend-present";
+  }
+  if (first === null) {
+    return "exited";
+  }
+  if (first.parent === original.parent) {
+    return "frontend-present";
+  }
+  opts.onWaiting?.();
+  const deadline =
+    performance.now() +
+    (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
+  while (!opts.signal?.aborted && performance.now() < deadline) {
+    await Bun.sleep(250);
+    if ((await ownerRow(original)) === null) {
+      return "exited";
+    }
+  }
+  return "running";
+}
+
 /** Returns false only for a missing new-format record, allowing the unchanged
  * hook-owner client. Incomplete/malformed/foreign no-host records never fall back. */
 export async function requestNativeAuthoredLiveStop(input: {
@@ -397,13 +537,33 @@ export async function requestNativeAuthoredLiveStop(input: {
     await unchanged(current);
     await available(store);
   }
-  await requestNativeHookStop({
-    run,
-    port: value.port,
-    token: value.token,
-    timeoutMs: remaining(),
-    signal,
-  });
+  try {
+    await requestNativeHookStop({
+      run,
+      port: value.port,
+      token: value.token,
+      timeoutMs: remaining(),
+      signal,
+    });
+  } catch (error) {
+    // HACK-2715 review round 2: a dispatched stop whose cleanup could not remove
+    // the run (its pool stopped under it) ends with the owner exiting. Wait,
+    // bounded, for the recorded owner process to go, so the caller can run the
+    // dead-owner recovery in the same command instead of reporting "unconfirmed".
+    if (
+      error instanceof NativeAuthoredStopUnavailableError ||
+      signal?.aborted ||
+      value.original === undefined ||
+      !(await waitForNativeAuthoredStopOwnerExit(
+        value.original.parent,
+        remaining,
+        signal
+      ))
+    ) {
+      throw error;
+    }
+    throw new NativeAuthoredStopOwnerExitedError();
+  }
   remaining();
   await available(store);
   for (const path of [store.path, store.ready, store.start, store.source]) {

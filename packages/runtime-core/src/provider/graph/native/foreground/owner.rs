@@ -64,6 +64,13 @@ impl BootQualifiedRecord {
         )
     }
 }
+/// The owner record version that advertises command acceptance (HACK-2742
+/// review): the same session-qualified record as version 4, from an owner that
+/// accepts version-3 commands with its acceptance byte. A requester sends those
+/// only to such an owner; an owner of version 4 or earlier gets the version-2
+/// commands it serves, without the not-started proof.
+pub(super) const ACCEPTING_RECORD_VERSION: u32 = 5;
+const ACCEPTING_RECORD_VERSION_U64: u64 = ACCEPTING_RECORD_VERSION as u64;
 /// Version4 has no calendar qualifier: exact process incarnation remains a separate fence.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -121,7 +128,7 @@ fn decode(bytes: &[u8]) -> Result<(Record, Option<HostBoot>), CandidateError> {
             }
             Ok(record.into_record())
         }
-        Some(4) => {
+        Some(4 | ACCEPTING_RECORD_VERSION_U64) => {
             let record: SessionQualifiedRecord =
                 serde_json::from_slice(bytes).map_err(|_| refused())?;
             if record.process.start_micros == 0 {
@@ -170,6 +177,35 @@ pub(super) fn root(candidate: &Candidate, run: &str) -> Result<PathBuf, Candidat
     )
     .into())
 }
+/// Whether a foreground owner process still holds this run's owner lock, which its
+/// publication keeps for its whole life (HACK-2715 review round 2: `runtime down
+/// --force` waits for interrupted owners to exit). `Some(false)` when no lock file is
+/// left or nobody holds it; `None` when it cannot be read. A bare probe: it takes the
+/// lock for one instant only, grants nothing and changes no file.
+pub(super) fn holds_lock(candidate: &Candidate, run: &str) -> Option<bool> {
+    lock_held(&root(candidate, run).ok()?)
+}
+fn lock_held(root: &Path) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("operation.lock"))
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    if !file.metadata().is_ok_and(|metadata| private(&metadata)) {
+        return None;
+    }
+    // SAFETY: flock on a descriptor this function owns; closing it releases the lock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Some(false);
+    }
+    (std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)).then_some(true)
+}
+
 /// No PID-only fallback or dead-owner adoption. An orphan socket is still evidence.
 pub(super) fn present(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
     let root = root(candidate, run)?;
@@ -261,6 +297,10 @@ impl Pin {
     }
     pub(super) fn review(&self) -> &native_input::Review {
         &self.record.review
+    }
+    /// Whether this owner advertises command acceptance in its publication.
+    pub(super) fn accepts_commands(&self) -> bool {
+        self.record.version == ACCEPTING_RECORD_VERSION
     }
     /// The caller already authenticated its retained connection before the owner
     /// retired. Absence grants no new connection, process or cleanup authority.
@@ -358,7 +398,7 @@ impl RecoverySelection {
             .validate(record.review.scope())
             .map_err(|_| refused())?;
         // SAFETY: geteuid has no preconditions; private state remains same-user.
-        if !matches!(record.version, 3 | 4)
+        if !matches!(record.version, 3 | 4 | ACCEPTING_RECORD_VERSION)
             || record.candidate != candidate.checkout
             || record.review.scope().run != run
             || record.process.uid != unsafe { libc::geteuid() }
@@ -546,6 +586,23 @@ impl Publication {
         candidate: &Candidate,
         review: &native_input::Review,
     ) -> Result<Self, CandidateError> {
+        Self::bind_as(candidate, review, ACCEPTING_RECORD_VERSION)
+    }
+    /// An owner as an earlier prerelease published it (record version 4): it
+    /// does not accept commands (HACK-2742 review), so requesters send it the
+    /// version-2 commands it serves.
+    #[cfg(test)]
+    pub(super) fn bind_legacy(
+        candidate: &Candidate,
+        review: &native_input::Review,
+    ) -> Result<Self, CandidateError> {
+        Self::bind_as(candidate, review, 4)
+    }
+    fn bind_as(
+        candidate: &Candidate,
+        review: &native_input::Review,
+        version: u32,
+    ) -> Result<Self, CandidateError> {
         review.validate(review.scope()).map_err(|_| refused())?;
         let host_boot_uuid = host_boot::read()?;
         let gate = super::super::super::publication_gate::Guard::acquire(candidate)?;
@@ -564,7 +621,7 @@ impl Publication {
             .map_err(|_| refused())?;
         listener.set_nonblocking(true).map_err(|_| refused())?;
         let record = SessionQualifiedRecord {
-            version: 4,
+            version,
             kind: Kind::NativeGraphOwner,
             candidate: candidate.checkout.clone(),
             review: review.clone(),
@@ -652,6 +709,29 @@ mod boot_tests {
     const UUID: &str = "12345678-abcd-abcd-abcd-123456789abc";
     fn session(value: &str) -> host_boot::Session {
         serde_json::from_value(json!(value)).unwrap()
+    }
+    /// HACK-2715 review round 2: `runtime down --force` tells a running owner from one
+    /// that exited by its owner lock, which the publication holds for the owner's life.
+    /// The probe takes nothing it keeps, and an absent lock file is no owner.
+    #[test]
+    fn the_owner_lock_probe_tells_a_running_owner_from_one_that_exited() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hknf-probe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert_eq!(lock_held(&root), Some(false));
+        let held = state::Lock::acquire(&root).unwrap();
+        assert_eq!(lock_held(&root), Some(true));
+        assert_eq!(lock_held(&root), Some(true), "the probe keeps nothing");
+        drop(held);
+        assert_eq!(lock_held(&root), Some(false));
+        let again = state::Lock::acquire(&root).unwrap();
+        drop(again);
+        fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn session_authority_ignores_calendar_adjustment_but_not_reboot_or_unavailability() {

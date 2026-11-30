@@ -16,7 +16,7 @@ import {
 } from "../lib/missing-project-error.ts";
 import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
-import { logger } from "../ui/logger.ts";
+import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import {
   startRefusalBlocker,
   writeStartBlocker,
@@ -287,12 +287,17 @@ export async function handleRunCliError(opts: {
     return 1;
   }
 
+  // HACK-2759: `hack exec` and `hack run` write the command's own output to
+  // stdout, so their errors go to stderr. The UI logger cannot be used as is:
+  // clack writes errors to stdout.
+  const commandOutput =
+    opts.handlerPath?.[0] === "exec" || opts.handlerPath?.[0] === "run";
+  if (commandOutput) {
+    setLoggerBackendOverride({ backend: "console" });
+  }
+
   if (error instanceof HackCliError) {
-    if (opts.handlerPath?.[0] === "up") {
-      writeUpRefusal(error, opts.startSelector);
-    } else {
-      logger.error({ message: `${error.code}: ${error.message}` });
-    }
+    writeCodedRefusal(error, opts.handlerPath, opts.startSelector);
     if (error.detail !== undefined) {
       // Loaded only for a detailed error, off the ordinary CLI start path.
       const { nativeComposeEffectRefusalSummary } = await import(
@@ -317,7 +322,11 @@ export async function handleRunCliError(opts: {
 
   // Unexpected exceptions keep their stack: it is the only lead to the bug.
   const message = error instanceof Error ? error.message : "Unknown error";
-  cancel(message);
+  if (commandOutput) {
+    process.stderr.write(`ERROR: ${message}\n`);
+  } else {
+    cancel(message);
+  }
   if (error instanceof Error && error.stack) {
     logger.error({ message: error.stack });
   }
@@ -325,6 +334,26 @@ export async function handleRunCliError(opts: {
 }
 
 const REFUSAL_LINE_BREAK = /\r\n|[\r\n]/;
+
+/**
+ * Text form of a coded refusal. `up` gets the start blocker or its code-based
+ * guidance. `restart` reaches the same native start refusals (HACK-2541), so it
+ * renders an explicit blocker too, but never the code-based guidance, which
+ * would print `hack up` as the next step.
+ */
+function writeCodedRefusal(
+  error: HackCliError,
+  handlerPath: readonly string[] | undefined,
+  selection: Parameters<typeof selectedProjectBlocker>[1]
+): void {
+  if (handlerPath?.[0] === "up") {
+    writeUpRefusal(error, selection);
+  } else if (handlerPath?.[0] === "restart" && error.startBlocker) {
+    writeStartBlocker(error.startBlocker);
+  } else {
+    logger.error({ message: `${error.code}: ${error.message}` });
+  }
+}
 
 function writeUpRefusal(
   error: HackCliError,

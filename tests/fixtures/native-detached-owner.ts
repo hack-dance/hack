@@ -11,6 +11,7 @@ import {
   NativeRuntimeRequestError,
   retainNativeRuntimeFailure,
 } from "../../src/backends/native-runtime-client.ts";
+import { markNativeStartLeaseRefusal } from "../../src/backends/native-start-lease.ts";
 import { handleRunCliError } from "../../src/cli/run.ts";
 import { ClosedCliError, HackCliError } from "../../src/lib/cli-result.ts";
 import {
@@ -20,6 +21,7 @@ import {
 import type { NativeDetachedStartPhase } from "../../src/lib/native-detached-start-deadline.ts";
 import {
   nativeDetachedUpBranchDropped,
+  nativeDetachedUpBuildProgress,
   nativeDetachedUpFailedServices,
   nativeDetachedUpFailure,
   nativeDetachedUpHookFailed,
@@ -29,13 +31,16 @@ import {
   nativeDetachedUpProgress,
   nativeDetachedUpReady,
   nativeDetachedUpShellVariables,
+  nativeDetachedUpSupersededFailure,
   reportNativeImageDownloadWait,
   reportNativeImageWork,
+  reportNativeStartLeaseWait,
   runNativeDetachedOwner,
   setNativeDetachedHeartbeatIntervalForTests,
   startNativeDetachedUp,
 } from "../../src/lib/native-detached-up.ts";
 
+import { NativeServiceExitedError } from "../../src/lib/native-service-exited.ts";
 import { NativeAuthoredAttemptLimitError } from "../../src/lib/native-up-refusals.ts";
 
 /**
@@ -120,6 +125,25 @@ async function publishFixturePoolRestart(fixtureMode: string): Promise<void> {
   });
 }
 
+/** A start that took over a run which failed after `up` returned hands its record to the launcher. */
+function publishFixtureSupersededFailure(fixtureMode: string): void {
+  if (fixtureMode === "superseded-failure") {
+    nativeDetachedUpSupersededFailure({
+      code: "graph_timeout",
+      service: "api",
+      services: ["api", "worker"],
+      at: 1,
+      reason: "not_ready",
+      generation: "0".repeat(64),
+    });
+  } else if (fixtureMode === "superseded-failure-unsafe") {
+    // Not a valid record (no code): the launcher prints nothing.
+    nativeDetachedUpSupersededFailure({
+      service: "synthetic-private-value",
+      at: 1,
+    });
+  }
+}
 /** HACK-2409: a detached owner hands the pool's hot-reload notice to the launcher. */
 function publishFixtureHotReload(fixtureMode: string): void {
   if (fixtureMode === "hot-reload-off") {
@@ -524,7 +548,13 @@ if (role === "channel-holder") {
         ? await withCommandTimings(join(root, "timings.jsonl"), launch)
         : await launch();
   } catch (error) {
+    if (mode === "build-progress" && process.env.FIXTURE_TEXT_OUTPUT) {
+      process.stderr.write(`${String(error)}\n`);
+    }
     process.exitCode = [
+      ...(mode === "build-progress" && !process.env.FIXTURE_TEXT_OUTPUT
+        ? ["build-progress"]
+        : []),
       "authored-attempt-limit",
       "wrapped-failure",
       "wrapped-static-failure",
@@ -535,6 +565,11 @@ if (role === "channel-holder") {
       "immediate-failure",
       "exit-first-failure",
       "failed-services",
+      "lease-busy",
+      "wrapped-lease-busy",
+      "exited-service",
+      "exited-service-zero",
+      "exited-service-inadmissible",
       "image-batch-errors",
       "prestart-refusal",
       "prestart-after-runtime",
@@ -723,6 +758,70 @@ if (role === "channel-holder") {
         process.off("SIGTERM", terminate);
         return 1;
       }
+      if (mode === "lease-busy" || mode === "wrapped-lease-busy") {
+        // HACK-2724: the start waited on another project's stop and said so
+        // once, though two of its requests waited, then gave up with nothing
+        // admitted. A wrapped refusal is an unconfirmed exit cleanup instead.
+        reportNativeStartLeaseWait("project-stop");
+        reportNativeStartLeaseWait("start");
+        const busy = new NativeRuntimeRequestError({
+          message: "synthetic-private-value",
+          nativeCode: "provider_busy",
+          nativeMessage:
+            "Provider lease acquisition refused; recorded holder: project stop; no operation was admitted.",
+        });
+        if (mode === "lease-busy") {
+          markNativeStartLeaseRefusal(busy);
+        }
+        await nativeDetachedUpFailure(
+          mode === "lease-busy"
+            ? busy
+            : retainNativeRuntimeFailure({
+                error: new ClosedCliError("synthetic-private-value"),
+                original: busy,
+              })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
+      if (mode === "exited-service" || mode === "exited-service-zero") {
+        // HACK-2194: the service's own process exited. Its name and exit code
+        // cross IPC; its output, kept in the owner's message, never does.
+        nativeDetachedUpFailedServices(["api", "web"]);
+        const exited = new NativeServiceExitedError({
+          exited: [
+            { service: "web", exitCode: mode === "exited-service" ? 1 : 0 },
+          ],
+          alsoFailed: ["api", "web"],
+          nativeCode: "engine_rejected",
+          detached: false,
+        });
+        exited.message += "\nsynthetic-private-value";
+        await nativeDetachedUpFailure(exited);
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
+      if (mode === "exited-service-inadmissible") {
+        // A service-exited report that cannot cross IPC (its runtime code
+        // fails the code rule) falls back to the runtime failure it replaced.
+        nativeDetachedUpFailedServices(["web"]);
+        await nativeDetachedUpFailure(
+          new NativeServiceExitedError({
+            exited: [{ service: "web", exitCode: 1 }],
+            nativeCode: "Not A Code",
+            detached: false,
+            original: new NativeRuntimeRequestError({
+              message: "synthetic-private-value",
+              nativeCode: "engine_rejected",
+            }),
+          })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
       if (mode === "unsafe-failure") {
         for (const value of [
           {
@@ -763,6 +862,44 @@ if (role === "channel-holder") {
               startupPhase: "unknown-phase",
             },
           },
+          // Exited services only with their own reason, and only names and
+          // integer exit codes.
+          {
+            kind: "failure",
+            data: {
+              code: "engine_rejected",
+              exitedServices: [{ service: "web", exitCode: 1 }],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [{ service: "web", exitCode: "1" }],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [
+                {
+                  service: "web",
+                  exitCode: 1,
+                  stderr: "synthetic-private-value",
+                },
+              ],
+            },
+          },
+          {
+            kind: "failure",
+            data: {
+              code: "service_exited",
+              exitedServices: [
+                { service: "synthetic private value", exitCode: 1 },
+              ],
+            },
+          },
         ]) {
           process.send?.(value);
         }
@@ -799,10 +936,39 @@ if (role === "channel-holder") {
         // handoff, with the real owner handler still processing that accept.
         process.prependListener("message", cancelAtAccept);
       }
+      if (mode === "build-progress") {
+        process.send?.({
+          kind: "build-settled",
+          outcome: "failed",
+          durationMs: 500,
+          services: ["private-build-line"],
+          extra: "this field is forbidden",
+        });
+        nativeDetachedUpBuildProgress({
+          services: ["worker"],
+          outcome: "failed",
+          durationMs: 1500,
+        });
+        nativeDetachedUpBuildProgress({
+          services: ["web"],
+          outcome: "cancelled",
+          durationMs: 2000,
+        });
+        await nativeDetachedUpFailure(
+          new NativeRuntimeRequestError({
+            message: "fixture failure",
+            nativeCode: "native_build_failed",
+          })
+        );
+        server.stop(true);
+        process.off("SIGTERM", terminate);
+        return 1;
+      }
       await reportFixturePhases(mode, root, () => stopped);
       publishFixtureProfileNotice(mode);
       publishFixtureBranchDropped(mode);
       publishFixtureHotReload(mode);
+      publishFixtureSupersededFailure(mode);
       await publishFixturePoolRestart(mode);
       sendUnsafePrestartRefusals(mode);
       if (
@@ -813,6 +979,8 @@ if (role === "channel-holder") {
           "branch-dropped",
           "hot-reload-off",
           "hot-reload-unsafe",
+          "superseded-failure",
+          "superseded-failure-unsafe",
           "restart-action",
           "cancel-at-accept",
           "shell-names",

@@ -23,6 +23,21 @@ export class NativeAuthoredStopOwnerExitedError extends Error {
   }
 }
 
+/**
+ * The run's foreground `hack up` is gone and its graph owner was still running
+ * when the bounded wait for its own retaining stop ended (HACK-2775). Nothing
+ * was changed; once the owner exits, the same command finishes the stop. This
+ * is a routing hint, never recovery proof.
+ */
+export class NativeAuthoredStopOwnerStillStoppingError extends Error {
+  constructor() {
+    super(
+      "Native graph owner is still stopping after its foreground was lost; nothing was changed. Values omitted."
+    );
+    this.name = "NativeAuthoredStopOwnerStillStoppingError";
+  }
+}
+
 /** Inspection or a settled selection found a journal; cleanup still needs its own proof. */
 export class NativeAuthoredReservedStartError extends Error {
   constructor() {

@@ -5192,6 +5192,31 @@ admits `cleanup-intent`. Refusals name the command that ran, `down` or
 
 ![down --recover after a lost foreground](../reference/native-down-lost-frontend.svg)
 
+A native authored project (`.hack/hack.project.json`) follows the same rule
+(HACK-2775). Its graph owner runs in its own process group, so a killed
+foreground `hack up` used to leave the owner running the project with no frontend
+to stop it, and plain `hack down` and `hack down --recover` both refused. The
+owner now watches its frontend once the run is Ready. When the frontend goes, it
+stops the run with data retained by itself, keeps its publication as evidence
+and exits. `hack down` (or `hack down --recover`) then runs the dead-owner
+recovery: if the owner is still stopping, it says so on one line and waits for
+it, at most 60 s, before taking any lock; then it selects the removed run and
+retires the lost frontend's records, so plain `hack up` starts again. An owner
+still running when that wait ends is refused with the next step: wait for it to
+exit, then run the same command again. Closing the terminal (SIGHUP to the
+foreground group) is not a lost frontend: like Compose `hack up`, the frontend
+asks for the same retaining stop as Ctrl-C, waits for it and exits 129, and the
+project is stopped, not left running detached. An owner started by an earlier
+release does not watch its frontend; after its frontend is lost it keeps
+running, and `hack down` reports it as still stopping until it exits. A project
+with lifecycle hooks or host processes is not covered yet: its frontend runs the
+down hooks and owns the host processes, so its owner keeps serving after a lost
+frontend as before. The
+sequence is checked as the TLA+ model
+`tests/models/tla/native-authored-lost-frontend`.
+
+![down after a lost authored foreground](../reference/native-authored-lost-frontend.svg)
+
 If the runtime still cannot prove a same-boot recovery
 (`graph_live_owner_recovery`), the refusal keeps data and evidence and names the
 next step: wait for an owner that is still running or stopping, then run

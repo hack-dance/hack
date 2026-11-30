@@ -2439,6 +2439,79 @@ test("an include-only Compose root permits project and env edits", async () => {
   expect(await readFile(composeFile, "utf8")).toBe(root);
 });
 
+test("structured Compose edits preserve shared YAML anchors", async () => {
+  const f = await fixture();
+  const file = join(f.project, "docker-compose.yml");
+  const text = `services:
+  db: {}
+  web:
+    depends_on: &deps [db]
+    ports: [&port 8080]
+    labels:
+      caddy: &site web.storefront.hack
+      caddy.reverse_proxy: "{{upstreams 3000}}"
+    image: &unused original
+  worker:
+    depends_on: *deps
+    ports: [*port]
+    labels:
+      unrelated: *site
+  list:
+    labels: [&route "caddy=list.storefront.hack", "caddy.reverse_proxy={{upstreams 3000}}"]
+  template: &template {}
+  consumer: {<<: *template}
+x-label: *route
+`;
+  await writeFile(file, text);
+  const report = await show(f.root, f.main);
+  const service = (name: string) =>
+    report.services.find((row) => row.name === name);
+  const run = (command: string, change: Record<string, unknown>) =>
+    cli({
+      root: f.root,
+      cwd: f.main,
+      args: [command],
+      patch: { base: bases(report), changes: [{ layer: "2", ...change }] },
+    });
+  const clear = {
+    kind: "service",
+    service: "web",
+    field: "depends_on",
+    value: [],
+  };
+  const rejected = await run("apply", clear);
+  expect(rejected.payload.error?.detail.issues[0]).toMatchObject({
+    path: ["services", "web", "depends_on"],
+    message: "Edit this service field in Source.",
+  });
+  expect(await readFile(file, "utf8")).toBe(text);
+  expect(service("web")?.source_fields).toEqual(["ports", "depends_on"]);
+  expect(service("worker")?.source_fields).toContain("depends_on");
+  expect(service("web")?.route_edit).toBeNull();
+  expect(service("list")?.route_edit).toBeNull();
+  expect(service("worker")?.route_edit).toMatchObject({ sites: "" });
+  expect(service("template")?.source_fields).toContain("image");
+  for (const change of [
+    clear,
+    { ...clear, field: "ports" },
+    { ...clear, service: "template", field: "image", value: "example:v2" },
+    { kind: "route", service: "web", sites: "new.storefront.hack", port: 8081 },
+  ]) {
+    expect((await run("validate", change)).payload.data.valid).toBe(false);
+  }
+  expect(
+    (await run("apply", { ...clear, field: "image", value: "example:v2" }))
+      .payload.ok
+  ).toBe(true);
+  const updated = await show(f.root, f.main);
+  expect(updated.services.find((row) => row.name === "web")?.image).toBe(
+    "example:v2"
+  );
+  expect(
+    updated.services.find((row) => row.name === "worker")?.depends_on
+  ).toEqual(["db"]);
+});
+
 test("Compose ports and labels match runtime interpretation and sequence edits keep comments", async () => {
   const f = await fixture();
   const file = join(f.project, "docker-compose.yml");

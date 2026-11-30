@@ -2,10 +2,13 @@ import { isIP } from "node:net";
 import {
   isAlias,
   isMap,
+  isNode,
   isScalar,
   isSeq,
   LineCounter,
+  type Node,
   parseDocument,
+  visit,
   type YAMLSeq,
 } from "yaml";
 import {
@@ -427,11 +430,13 @@ export function parseComposeSource(text: string) {
     merge: true,
     prettyErrors: false,
   });
+  const sharedNodes = new Set<Node>();
   const error = doc.errors[0];
   if (error) {
     return {
       doc,
       lines,
+      sharedNodes,
       invalid: lines.linePos(error.pos[0]).line,
       services: {},
       checksDependencies: false,
@@ -439,6 +444,21 @@ export function parseComposeSource(text: string) {
   }
   try {
     const compose: unknown = doc.toJS();
+    // An alias refers to the most recent definition of its anchor name.
+    const anchors = new Map<string, Node>();
+    visit(doc, {
+      Value(_, node) {
+        if (node.anchor) {
+          anchors.set(node.anchor, node);
+        }
+      },
+      Alias(_, alias) {
+        const target = anchors.get(alias.source);
+        if (target) {
+          sharedNodes.add(target);
+        }
+      },
+    });
     const root = isRecord(compose) ? compose : {};
     const services = isRecord(root.services) ? root.services : null;
     const includes = root.include ?? undefined;
@@ -451,6 +471,7 @@ export function parseComposeSource(text: string) {
     return {
       doc,
       lines,
+      sharedNodes,
       invalid: valid ? null : 1,
       services: services ?? {},
       checksDependencies:
@@ -461,7 +482,14 @@ export function parseComposeSource(text: string) {
         ),
     };
   } catch {
-    return { doc, lines, invalid: 1, services: {}, checksDependencies: false };
+    return {
+      doc,
+      lines,
+      sharedNodes,
+      invalid: 1,
+      services: {},
+      checksDependencies: false,
+    };
   }
 }
 
@@ -636,6 +664,23 @@ function composePorts(value: unknown): unknown[] {
 
 export const COMPOSE_EDIT_FIELDS = ["image", "ports", "depends_on"] as const;
 
+/** A write below a shared mapping also changes every consumer of the mapping. */
+function sharedComposePath(
+  source: ComposeSource,
+  path: readonly string[]
+): boolean {
+  if (!source.sharedNodes.size) {
+    return false;
+  }
+  for (let depth = 0; depth <= path.length; depth++) {
+    const node = source.doc.getIn(path.slice(0, depth), true);
+    if (isNode(node) && source.sharedNodes.has(node)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function editableComposeField(opts: {
   readonly source: ComposeSource;
   readonly service: string;
@@ -647,6 +692,7 @@ export function editableComposeField(opts: {
   if (
     !isMap(node) ||
     node.has("<<") ||
+    sharedComposePath(opts.source, [...path, opts.field]) ||
     !isRecord(raw) ||
     raw.extends !== undefined
   ) {
@@ -656,7 +702,10 @@ export function editableComposeField(opts: {
   return !(
     isMap(field) ||
     isAlias(field) ||
-    (isSeq(field) && field.items.some((entry) => !isScalar(entry)))
+    (isSeq(field) &&
+      field.items.some(
+        (entry) => !isScalar(entry) || opts.source.sharedNodes.has(entry)
+      ))
   );
 }
 
@@ -835,6 +884,7 @@ export function composeModel(opts: {
       (isMap(labelsNode) ||
         isSeq(labelsNode) ||
         (labelsNode === undefined && service.labels === undefined)) &&
+      !sharedRouteLabels(source, name) &&
       !rawService.has("<<") &&
       !(isMap(labelsNode) && labelsNode.has("<<"));
     const route = directlyEditable ? simpleRoute(service, labels) : null;
@@ -967,6 +1017,34 @@ function composeFieldIssue(
   };
 }
 
+function sharedRouteLabels(source: ComposeSource, service: string): boolean {
+  const path = ["services", service, "labels"];
+  if (sharedComposePath(source, path)) {
+    return true;
+  }
+  const labels = source.doc.getIn(path, true);
+  const routeKeys = ["caddy", "caddy.reverse_proxy"];
+  if (isMap(labels)) {
+    return routeKeys.some((key) => {
+      const node = labels.get(key, true);
+      return isNode(node) && source.sharedNodes.has(node);
+    });
+  }
+  if (!isSeq(labels)) {
+    return false;
+  }
+  const raw = source.services[service];
+  const values = isRecord(raw) ? raw.labels : null;
+  return labels.items.some((item, index) => {
+    const value: unknown = Array.isArray(values) ? values[index] : undefined;
+    return (
+      typeof value === "string" &&
+      routeKeys.includes(value.split("=", 1)[0] ?? "") &&
+      (isAlias(item) || (isNode(item) && source.sharedNodes.has(item)))
+    );
+  });
+}
+
 /** Update only the label nodes in the parsed document, keeping pair/item order and comments. */
 export function changeComposeRoute(opts: {
   readonly source: ComposeSource;
@@ -979,7 +1057,11 @@ export function changeComposeRoute(opts: {
   const model = source.services[service];
   const node = source.doc.getIn(path, true);
   const rawService = source.doc.getIn(path.slice(0, -1), true);
-  if (!(isRecord(model) && isMap(rawService)) || rawService.has("<<")) {
+  if (
+    !(isRecord(model) && isMap(rawService)) ||
+    rawService.has("<<") ||
+    sharedRouteLabels(source, service)
+  ) {
     return false;
   }
   const route = simpleRoute(model, composeLabels(model));

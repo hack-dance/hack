@@ -116,8 +116,9 @@ Use the [CLI overview](cli.md) to choose a command and the
 
 ## Backends
 
-The examples on this page use Compose. The current v5 prerelease launcher
-`hack-next` selects native on Apple Silicon macOS unless you set
-`HACK_RUNTIME_BACKEND=compose`. On supported Linux it selects Compose and
-refuses native. Native is the planned default for stable v5. Native runs prepared projects without Docker Desktop or OrbStack. See [Upgrade to v5](guides/upgrade-to-v5.md)
+Compose is the default for stable v5 and for the examples on this page. On
+Apple Silicon macOS, opt into native through `hack-next`. Its launcher selects
+native unless you set `HACK_RUNTIME_BACKEND=compose`. On supported Linux it
+selects Compose. Native runs prepared projects without Docker Desktop or
+OrbStack. See [Upgrade to v5](guides/upgrade-to-v5.md)
 and [the native backend overview](native/README.md).

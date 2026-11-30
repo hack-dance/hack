@@ -62,9 +62,9 @@ unless you select Compose, and Compose on Linux.
 
 ## v5
 
-v5 keeps the v4 project model and commands. Stable Hack runs Compose; with no
-backend selected, the `hack-next` prerelease picks native on Apple Silicon macOS
-and Compose on Linux. Native is the planned default for stable v5.
+v5 keeps the v4 project model and commands. Compose is the stable v5 default.
+To opt into native on Apple Silicon macOS, use the `hack-next` prerelease.
+On supported Linux, `hack-next` uses Compose.
 
 - [What's new in v5](guides/v5-release-notes.md) — the 5.0.0 release notes.
 - [Upgrade to v5](guides/upgrade-to-v5.md) — what changed, what was retired, how to try it.

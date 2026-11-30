@@ -13,7 +13,7 @@ import {
 
 /**
  * Per-volume journal of `hack data import`, at
- * `$HACK_HOME/data-imports/<compose project>/<key>.json`. It records which
+ * the path returned by {@link dataImportJournalPath}. It records which
  * backup is being restored into which Docker volume and how far it got:
  * `started` before the target is created or filled, `complete` once the
  * restored tree matched the manifest digest, `failed` when it did not. A
@@ -44,11 +44,14 @@ export function dataImportJournalPath(opts: {
   readonly composeProject: string;
   readonly key: string;
 }): string {
+  // Keys are ASCII. Keep existing .json paths wherever the filename fits.
+  const filename =
+    opts.key.length <= 250 ? `${opts.key}.json` : `${opts.key}.jrn`;
   return join(
     opts.hackHome,
     DATA_IMPORTS_DIR_NAME,
     opts.composeProject,
-    `${opts.key}.json`
+    filename
   );
 }
 
@@ -83,8 +86,11 @@ export async function writeDataImportJournal(opts: {
   readonly journal: Omit<DataImportJournal, "schema" | "updatedAt">;
   readonly now: Date;
 }): Promise<void> {
-  const directory = join(opts.path, "..");
-  const temporary = `${opts.path}.${randomBytes(6).toString("hex")}.tmp`;
+  const directory = dirname(opts.path);
+  const temporary = join(
+    directory,
+    `.journal-${randomBytes(6).toString("hex")}.tmp`
+  );
   const journal: DataImportJournal = {
     schema: DATA_IMPORT_JOURNAL_SCHEMA,
     ...opts.journal,

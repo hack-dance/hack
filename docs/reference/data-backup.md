@@ -661,10 +661,14 @@ the event fence, as export does; only then are the journals marked
 
 ### Interruption and recovery
 
-The journal is `$HACK_HOME/data-imports/<hack project>[--<branch>]/<key>.json`
-(`hack.data-import-journal.v1`: backup id, backup path, key, the sha256 of
-the target's Docker name, state `started`, `complete` or `failed`), written
-atomically. Before it writes to a target, import flushes the parent directories
+Import writes each journal atomically under
+`$HACK_HOME/data-imports/<hack project>[--<branch>]/`. Keys up to 250 bytes
+use `<key>.json`. A 251-byte key uses `<key>.jrn` to fit the 255-byte filename
+limit. Both contain the same `hack.data-import-journal.v1` JSON with the
+backup ID, backup path, key, SHA-256 of the target's Docker name, and state
+(`started`, `complete`, or `failed`).
+
+Before it writes to a target, import flushes the parent directories
 that link the journal directory into the CLI host’s filesystem. If a flush fails,
 import stops before the restore begins. On a rerun, a non-empty target is treated as this import's own
 partial copy only when all of these hold: its `io.hack.data-backup.source`

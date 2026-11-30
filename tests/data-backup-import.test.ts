@@ -348,6 +348,34 @@ describe("backup verification runs before any effect", () => {
 });
 
 describe("targets", () => {
+  test.each([
+    [234, ".json"],
+    [250, ".json"],
+    [251, ".jrn"],
+  ] as const)("restores and re-verifies a %i-byte volume key", async (length, suffix) => {
+    const key = "v".repeat(length);
+    const project = "p";
+    const backup = await writeBackup({ keys: [key], composeProject: project });
+    const fake = new FakeEngine();
+    fake.model = model({ [key]: {} }, project);
+    const run = input(fake, backup, { project });
+    const restored = await importProjectData(run);
+    expect(restored.volumes[0]?.outcome).toBe("restored");
+    expect(fake.volumes.get(`${project}_${key}`)?.content).toBe(`rows-${key}`);
+    expect(await readdir(join(run.hackHome, "data-imports", project))).toEqual([
+      `${key}${suffix}`,
+    ]);
+    expect(await journal(key, project)).toMatchObject({
+      key,
+      state: "complete",
+    });
+
+    fake.calls = [];
+    const rerun = await importProjectData(run);
+    expect(rerun.volumes[0]?.outcome).toBe("verified");
+    expect(writes(fake)).toEqual([]);
+  });
+
   test("an absent target is created with Compose's labels and the backup id, then verified", async () => {
     const dir = await writeBackup({ keys: ["db", "gone", "shared"] });
     const fake = engine();

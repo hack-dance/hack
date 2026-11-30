@@ -13,9 +13,11 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /** Contract migration must keep legacy plaintext machine-local (HACK-1712/1713). */
 
+const transpilerCache = sourceCliTranspilerCache();
 const ENTRYPOINT = resolve(import.meta.dir, "..", "index.ts");
 const VALUE = ["synthetic", "local", "1710"].join("-");
 const CONTRACT = `${JSON.stringify({
@@ -104,6 +106,7 @@ async function runEnv(
       env: privateCliEnv({
         root: project.root,
         env: {
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
           HACK_GLOBAL_CONFIG_PATH: join(project.root, "hack-config.json"),
           HACK_HOME: join(project.root, "hack-home"),
           HACK_LOGGER: "console",

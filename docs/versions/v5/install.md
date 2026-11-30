@@ -88,8 +88,9 @@ Have a running Docker-compatible engine and Docker Compose. Check with
 | Stable v4 `hack` executable | Compose | Compose |
 | Current `hack-next` or manual `hack-v5` | Native by default. Set `HACK_RUNTIME_BACKEND=compose` for Compose project commands. | Compose only. Explicit native selection is refused. |
 
-Native is the planned default for stable v5. Set up the
-prerelease Compose path in this terminal. On Linux, the export is optional.
+Compose is the default for stable v5. To opt into native on Apple Silicon,
+use `hack-next`. To try the prerelease on Compose, run the following in this
+terminal. On Linux, the export is optional.
 
 ```sh
 export HACK_RUNTIME_BACKEND=compose

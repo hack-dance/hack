@@ -23,9 +23,9 @@ Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 
 ## What it is not
 
-- **Backend selection.** Set `HACK_RUNTIME_BACKEND=compose` to run project
-  commands through the macOS prerelease on Compose. Native is the planned default
-  for stable v5.
+- **Backend selection.** Compose is the stable v5 default. On Apple Silicon,
+  `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
+  commands through that launcher on Compose.
 - **Not in stable Hack.** It ships only through the separate `hack-next` channel.
   The stable release archives and the Homebrew formula do not contain it.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,

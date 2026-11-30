@@ -8,8 +8,9 @@ owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
 `HACK_NATIVE_HOME`. It requires
 the caller's separately prepared native provider pool and matching runtime binary.
-It does not install or select a runtime automatically. An omitted backend continues
-to use the [Compose command owner](native-compose-commands.md).
+It does not install or select a runtime automatically. The standalone stable CLI defaults to the
+[Compose command owner](native-compose-commands.md). The `hack-next` launcher
+selects native by default on Apple Silicon macOS.
 
 This bounded native consumer requires each service's `image` to be an immutable
 `sha256:` image **content ID**, such as the `image_id` returned by a successful

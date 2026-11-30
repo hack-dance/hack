@@ -82,7 +82,6 @@ pub enum Glyph {
     SetupFailed,
     SetupSkipped,
     Clock,
-    ChevronRight,
     Link,
     Pause,
     Filter,
@@ -153,7 +152,6 @@ impl Glyph {
             Self::SetupFailed => "icons/circle-x.svg",
             Self::SetupSkipped => "icons/skip-forward.svg",
             Self::Clock => "icons/clock.svg",
-            Self::ChevronRight => "icons/chevron-right.svg",
             Self::Directory => "icons/folder.svg",
             Self::FileText => "icons/file-text.svg",
             Self::Server => "icons/server.svg",
@@ -215,7 +213,6 @@ icon_assets!(
         CircleX,
         SkipForward,
         Clock,
-        ChevronRight,
         Folder,
         FileText,
         Server,
@@ -302,7 +299,6 @@ mod tests {
             Glyph::SetupFailed,
             Glyph::SetupSkipped,
             Glyph::Clock,
-            Glyph::ChevronRight,
         ] {
             assert!(
                 Assets.load(g.path()).unwrap().is_some(),

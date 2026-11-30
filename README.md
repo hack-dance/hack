@@ -243,51 +243,29 @@ instance. See [agent integrations](docs/integrations.md).
 
 ## Versions and backends
 
-**Stable is v4.** It runs services through Docker Compose and installs from
-Homebrew or the release installer above.
+**Compose is the default backend for v5 stable.** Existing projects keep their
+`.hack/` folder and Docker volumes. Before 5.0.0 is published, try v5 beside
+stable with `hack-next`. Use the [release list](https://github.com/hack-dance/hack/releases)
+to find the latest published version. See [what changed since v4.3.1](docs/guides/v5-release-notes.md)
+and [upgrade to v5](docs/guides/upgrade-to-v5.md).
 
-**v5 is in prerelease.** It keeps the same commands and the same `.hack/` folder
-and replaces the runtime layer underneath. Stable v4 uses Compose. The
-current prerelease is `5.0.0-next.24`. Prerelease builds install beside stable
-Hack through the separate `hack-next` channel and do not change the stable
-install. Read
-[what's new in v5](docs/guides/v5-release-notes.md),
-[upgrade to v5](docs/guides/upgrade-to-v5.md) and
-[install a prerelease](docs/guides/candidate-install.md). The `next` branch holds
-v5 work; `main` holds the stable line.
+**Native is opt-in on Apple Silicon macOS.** It ships through the separate
+`hack-next` channel, which selects native by default on macOS arm64. Use
+`HACK_RUNTIME_BACKEND=compose` for a Compose trial there. Linux prereleases
+use Compose. Native runs supported projects in a Linux VM. The version on
+`next` pins Hack's patched SmolVM build `1.35.4-hack.1`, which fixes lost
+`docker exec` output tails on the native engine. See [prerelease installation
+and platform limits](docs/guides/prereleases.md).
 
-**Native backend (beta, Apple Silicon macOS).** A second way to run the same
-project. Hack runs the project's containers in a Linux VM, without Docker Desktop
-or OrbStack. Preparing that VM is a separate step today. Your `.hack/` folder and
-your commands stay the same. The current `hack-next` prerelease selects native
-by default on Apple Silicon macOS and Compose on supported Linux. Use
-`HACK_RUNTIME_BACKEND=compose` to select Compose on macOS. Native is the planned
-default for stable v5.
+Native and Compose keep separate data. To back up a stopped Compose project's
+owned named volumes, use `hack data export`. Restore the backup into a stopped
+Compose project with `hack data import <backup-dir>`. See [data backup](docs/reference/data-backup.md)
+and [native support and limits](docs/native/limits.md).
 
-- It runs a whole multi-service Compose project: start, stop, restart, logs for
-  every service and `hack open`.
-- It supports part of what Compose supports. When a project needs something
-  outside that part, Hack refuses and names the feature.
-- Projects and worktrees the pool was started with can run together. A running VM cannot
-  add a project folder it was not started with. `hack up` there refuses and
-  explains what to stop. The folder joins when the VM next starts. See
-  [one VM, several project folders](docs/guides/native-candidate.md#explicit-writable-development-source).
-- With automatic branch selection enabled, an attached linked worktree starts
-  under its branch name on Compose and for Compose-backed projects on native.
-  A detached worktree needs `--branch <name>` unless automatic selection is off.
-- Native data does not carry over when you move to a new prerelease, and it does
-  not move between backends.
-- We have published no speed, memory or battery comparison with Compose. Do not
-  assume it is faster or lighter.
-
-Read the [overview](docs/native/README.md), [try it](docs/native/try-it.md), or
-check [what works and known limits](docs/native/limits.md).
-
-**Single project file (experimental).** Hack ships an experimental compiler for a
-bounded subset of a planned `.hack/hack.project.json` format. A successful compile
-is validation of the file. It does not change how existing projects run, and
-projects run from their `.hack/` Compose setup today. See
-[native configuration validation](docs/reference/native-config-compiler.md).
+**Single project file (experimental).** The compiler validates a supported
+subset of `.hack/hack.project.json`. You can run supported authored projects
+through [Compose](docs/reference/native-compose-commands.md) or a
+[prepared native runtime](docs/reference/native-authored-commands.md).
 
 **Another machine or a cloud agent.** The same `.hack/` folder starts the
 project on another machine with Docker and Docker Compose. That machine also

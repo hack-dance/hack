@@ -47,6 +47,7 @@ import {
 } from "../src/lib/project-env-config.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.ts";
 
 /**
  * HACK-1330: env write refusals left after #340. An unset on a layer it cannot
@@ -58,6 +59,7 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
  */
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
+const transpilerCache = sourceCliTranspilerCache();
 const ENTRYPOINT = resolve(REPO_ROOT, "index.ts");
 const FOREIGN_OWNER_WORKER = resolve(
   import.meta.dir,
@@ -355,6 +357,7 @@ async function runCli(opts: {
       env: privateCliEnv({
         root: opts.repo.root,
         env: {
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache(),
           HACK_GLOBAL_CONFIG_PATH: join(opts.repo.root, "hack-config.json"),
           HACK_LOGGER: opts.logger,
           HACK_NO_INTERACTIVE: "1",

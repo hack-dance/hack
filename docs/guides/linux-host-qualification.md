@@ -424,7 +424,10 @@ when another program holds :443; the logging stack stays off), init, `up`/`ps`/`
 Ctrl-C in a pty, `global up --logging` and `--no-logging` with every logging
 container's state, the daemon, the update check and `native setup`. It prints a
 Markdown table (step, command, exit, seconds, result, note), writes it to
-`<scratch>/report.md`, and exits 0 only when no step failed.
+`<scratch>/report.md`, and exits 0 only when no step failed. For failed
+commands, the job log and the report's **Command failure details** section
+include the exit reason and separate, redacted stdout and stderr tails. The
+initial install failure is also captured when it leads to a bind-address retry.
 
 The fixture's one-shot service sleeps 150 seconds by default
 (`--one-shot-seconds`); it runs on the default Compose startup budget, so a

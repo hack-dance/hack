@@ -134,6 +134,7 @@ test("HACK-2775: a recovery waits for the owner of a lost frontend to exit, and 
         original: { ...original, parent },
         onWaiting: () => {
           announced++;
+          // A slow census must observe the owner alive before we let it exit.
           child.stdin.end();
         },
       })

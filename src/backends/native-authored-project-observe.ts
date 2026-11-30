@@ -45,6 +45,11 @@ export type NativeAuthoredProjectStatus = {
   readonly run: string | null;
   readonly phase: string | null;
   readonly items: readonly Item[];
+  /**
+   * `lost`: the run's foreground `hack up` is gone while its graph owner
+   * still runs the project (HACK-2780); plain `hack down` stops it.
+   */
+  readonly frontend?: "lost";
 };
 
 /** One authenticated current status request, with no input acquisition or mutation.

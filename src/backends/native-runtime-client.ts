@@ -48,7 +48,7 @@ const NATIVE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
-interface NativeFailure {
+export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
   readonly code: string;
   readonly logPhase?: NativeLogFailurePhase;
@@ -800,6 +800,12 @@ export async function invokeNativeRuntime(opts: {
     reference?: string,
     working?: boolean
   ) => void;
+  /**
+   * A start's lease wait that lasted about 3 s (HACK-2724): called once per
+   * wait with the runtime's closed holder token (`hack.lease-wait:begin`).
+   * Only a request that sets this asks the runtime to report.
+   */
+  readonly onLeaseWait?: (holder: string) => void;
   readonly privateInput?: Uint8Array;
   /** Graph exec and run-service return command exit status alongside JSON. */
   readonly serviceExecResponse?: boolean;
@@ -895,6 +901,9 @@ export async function invokeNativeRuntime(opts: {
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }
+  if (opts.onLeaseWait) {
+    env.HACK_INTERNAL_REPORT_LEASE_WAIT = "1";
+  }
   const child = startupTimingSpawn(
     [
       opts.runtime.binary,
@@ -933,7 +942,8 @@ export async function invokeNativeRuntime(opts: {
     drain?.signal,
     undefined,
     false,
-    opts.onImageWait
+    opts.onImageWait,
+    opts.onLeaseWait
   );
   let timedOut = false;
   let canceled = false;
@@ -1202,11 +1212,26 @@ function validNativeAuthoredRecoveryDrainSelection(
 }
 
 export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. Use the native executor from the release that started its pool to run runtime down --json on this home. Preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, stop its native pool (runtime down --json) and run hack native setup to upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
 
-function nativeFailureMessage(failure: NativeFailure | undefined): string {
+/**
+ * The whole line for an exec that brought fresh values to a service container
+ * that started without them (HACK-2740). Nothing ran and nothing is uncertain,
+ * so it carries no generic "inspect owned state" advice. Finite and interactive
+ * exec print the same line.
+ */
+export const NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE =
+  "Native exec refused (graph_service_exec_environment_changed): the service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.";
+
+/** The line a failed runtime request prints; exported for its tests. */
+export function nativeFailureMessage(
+  failure: NativeFailure | undefined
+): string {
   if (failure?.code === "provider_pin_changed") {
     return `Native runtime request failed (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`;
+  }
+  if (failure?.code === "graph_service_exec_environment_changed") {
+    return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
   }
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
@@ -1351,7 +1376,14 @@ function nativeFailureCause(input: {
   ) ||
     (input.code === "native_graph_foreground" &&
       (input.cause === NATIVE_RUNTIME_NOT_RUNNING ||
-        input.cause === "graph_status_changed"))
+        input.cause === "graph_status_changed" ||
+        // The authored owner's pre-effect wait refusals (HACK-2739, HACK-2742),
+        // `NATIVE_OWNER_AUTHORED_*` in native-command-lease.ts.
+        input.cause === "graph_authored_exec_lease_busy" ||
+        input.cause === "graph_authored_run_lease_busy" ||
+        input.cause === "graph_authored_command_not_started" ||
+        // HACK-2752: a one-off of a storage-backed or live-source service.
+        input.cause === "graph_authored_run_mounts_unsupported"))
     ? input.cause
     : undefined;
 }
@@ -1417,7 +1449,8 @@ async function readNativeFailure(
     waiting: boolean,
     reference?: string,
     working?: boolean
-  ) => void
+  ) => void,
+  onLeaseWait?: (holder: string) => void
 ): Promise<NativeFailure | undefined> {
   const reader = stream.getReader();
   const cancel = () => {
@@ -1440,7 +1473,16 @@ async function readNativeFailure(
       bytes += result.value.byteLength;
       if (bytes <= limit) {
         text += decoder.decode(result.value, { stream: true });
-        if (onImageWait) {
+        // Image and lease lines may interleave; consume both until neither leads.
+        let scanned: string | undefined;
+        while (scanned !== text) {
+          scanned = text;
+          if (onLeaseWait) {
+            text = takeLeaseWaitLines(text, onLeaseWait);
+          }
+          if (!onImageWait) {
+            continue;
+          }
           while (text.startsWith("hack.image-wait:")) {
             const newline = text.indexOf("\n");
             if (newline === -1) {
@@ -1490,6 +1532,36 @@ async function readNativeFailure(
     signal?.removeEventListener("abort", cancel);
     reader.releaseLock();
   }
+}
+
+const LEASE_WAIT_LINE = /^hack\.lease-wait:(?:begin ([a-z-]{1,32})|end)$/;
+
+/**
+ * Consume the runtime's leading lease-wait lines (`hack.lease-wait:begin
+ * <holder>`, `hack.lease-wait:end`) and report each begin. A partial line waits
+ * for more output; any other leading text ends the scan, so the JSON failure
+ * after them still parses.
+ */
+export function takeLeaseWaitLines(
+  text: string,
+  onLeaseWait: (holder: string) => void
+): string {
+  let rest = text;
+  while (rest.startsWith("hack.lease-wait:")) {
+    const newline = rest.indexOf("\n");
+    if (newline === -1) {
+      break;
+    }
+    const line = LEASE_WAIT_LINE.exec(rest.slice(0, newline));
+    if (!line) {
+      break;
+    }
+    if (line[1] !== undefined) {
+      onLeaseWait(line[1]);
+    }
+    rest = rest.slice(newline + 1);
+  }
+  return rest;
 }
 
 export async function readNativeFailureCode(

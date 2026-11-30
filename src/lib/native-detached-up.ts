@@ -20,9 +20,19 @@ import {
 } from "../backends/native-profile-selection.ts";
 import type { NativeBuildSettlement } from "../backends/native-project-builds.ts";
 import {
+  nativeFailureAfterStarted,
+  nativeFailureRetryNotice,
+} from "../backends/native-project-observe.ts";
+import {
   NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
 } from "../backends/native-runtime-client.ts";
+import {
+  isNativeStartLeaseRefusal,
+  NATIVE_START_LEASE_BUSY,
+  nativeStartLeaseRefusal,
+  nativeStartLeaseWaitLine,
+} from "../backends/native-start-lease.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { writeLifecycleStarted } from "../ui/lifecycle-closing.ts";
 import { formatDuration } from "../ui/text-output.ts";
@@ -68,6 +78,12 @@ import {
   nativeBuilderMissingDetachedRefusal,
 } from "./native-image-builder.ts";
 import {
+  isNativeExitedServices,
+  NATIVE_SERVICE_EXITED,
+  type NativeExitedService,
+  NativeServiceExitedError,
+} from "./native-service-exited.ts";
+import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
   nativeStartOutcomeUnknown,
@@ -100,6 +116,7 @@ let publishImageNotice: ((notice: string) => void) | undefined;
 let publishProfileNotice: ((notice: NativeProfileNotice) => void) | undefined;
 let publishBranchDropped: ((details: BranchDroppedSites) => void) | undefined;
 let publishHotReload: ((notice: NativeHotReloadNotice) => void) | undefined;
+let publishSupersededFailure: ((record: unknown) => void) | undefined;
 let publishShellVariables:
   | ((names: readonly string[], ignoredRootDotenv?: boolean) => void)
   | undefined;
@@ -110,6 +127,8 @@ type StartupFailure = {
   readonly service?: string;
   /** Names only: services whose process failed during startup. Never their output. */
   readonly failedServices?: readonly string[];
+  /** Only with `code: "service_exited"`: names and exit codes, never output. */
+  readonly exitedServices?: readonly NativeExitedService[];
   readonly startupPhase?: "static-preflight";
 };
 let publishFailure: ((failure: StartupFailure) => Promise<void>) | undefined;
@@ -457,10 +476,33 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
     await publishFailure({ code: NATIVE_AUTHORED_ATTEMPT_LIMIT });
     return;
   }
+  let runtimeError = error;
+  if (error instanceof NativeServiceExitedError) {
+    const failure: StartupFailure = {
+      code: NATIVE_SERVICE_EXITED,
+      exitedServices: error.exited,
+      ...(error.alsoFailed.length > 0
+        ? { failedServices: error.alsoFailed }
+        : {}),
+      ...(error.nativeCode ? { causeCode: error.nativeCode } : {}),
+    };
+    if (isStartupFailure(failure)) {
+      await publishFailure(failure);
+      return;
+    }
+    // Not admissible over IPC: report the runtime failure it replaced, as
+    // before the service-exited reason existed.
+    runtimeError = error.original;
+  }
   const { nativeRuntimeFailure } = await import(
     "../backends/native-runtime-client.ts"
   );
-  const failure = nativeRuntimeFailure(error);
+  const failure = nativeRuntimeFailure(runtimeError);
+  const leaseFailure = startLeaseFailure(runtimeError, failure?.message);
+  if (leaseFailure) {
+    await publishFailure(leaseFailure);
+    return;
+  }
   if (isStartupFailure(failure)) {
     await publishFailure(
       failedStartupServices.length > 0 && failure.service === undefined
@@ -471,10 +513,28 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
   }
   // Before any VM work, a closed refusal is exactly what the foreground would
   // print (HACK-2339); anything else, and anything later, stays unconfirmed.
-  const refusal = prestart ? prestartRefusal(error) : undefined;
+  const refusal = prestart ? prestartRefusal(runtimeError) : undefined;
   if (refusal && isPrestartRefusal(refusal)) {
     await publishPrestartRefusal?.(refusal);
   }
+}
+
+/**
+ * Only the start's own lease refusal crosses IPC as {@link NATIVE_START_LEASE_BUSY},
+ * with the runtime's closed holder sentence (HACK-2724).
+ */
+function startLeaseFailure(
+  error: unknown,
+  message: string | undefined
+): StartupFailure | undefined {
+  if (!isNativeStartLeaseRefusal(error)) {
+    return;
+  }
+  const failure = {
+    code: NATIVE_START_LEASE_BUSY,
+    ...(message ? { message } : {}),
+  };
+  return isStartupFailure(failure) ? failure : undefined;
 }
 
 function isStartupFailure(value: unknown): value is StartupFailure {
@@ -487,9 +547,15 @@ function isStartupFailure(value: unknown): value is StartupFailure {
         "message",
         "service",
         "failedServices",
+        "exitedServices",
         "startupPhase",
       ].includes(key)
     ) &&
+    // Exited services belong to exactly the service-exited reason.
+    (value.exitedServices === undefined
+      ? value.code !== NATIVE_SERVICE_EXITED
+      : value.code === NATIVE_SERVICE_EXITED &&
+        isNativeExitedServices(value.exitedServices)) &&
     typeof value.code === "string" &&
     FAILURE_CODE.test(value.code) &&
     (value.causeCode === undefined ||
@@ -541,11 +607,34 @@ function startupFailureMessage(value: unknown): StartupFailure | undefined {
     : undefined;
 }
 
+/** The launcher's error for an owner's service-exited report (HACK-2194). */
+function serviceExitedError(
+  failure: StartupFailure
+): NativeServiceExitedError | undefined {
+  if (failure.code !== NATIVE_SERVICE_EXITED || !failure.exitedServices) {
+    return;
+  }
+  // The owner confirmed the failed start's cleanup before reporting it.
+  return new NativeServiceExitedError({
+    exited: failure.exitedServices,
+    ...(failure.failedServices ? { alsoFailed: failure.failedServices } : {}),
+    ...(failure.causeCode ? { nativeCode: failure.causeCode } : {}),
+    detached: true,
+    // As every other detached startup failure says: the pool outlives it.
+    note: NATIVE_IDLE_POOL_NOTE,
+  });
+}
+
 function startupFailureError(failure: StartupFailure): HackCliError {
   noteActivityFailedServices([
+    ...(failure.exitedServices?.map((exited) => exited.service) ?? []),
     ...(failure.failedServices ?? []),
     failure.service,
   ]);
+  const exited = serviceExitedError(failure);
+  if (exited) {
+    return exited;
+  }
   if (failure.code === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
     return new NativeAuthoredAttemptLimitError();
   }
@@ -561,6 +650,18 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
       message: `${nativeBuilderMissingDetachedRefusal()} ${NATIVE_IDLE_POOL_NOTE}`,
+    });
+  }
+  if (failure.code === NATIVE_START_LEASE_BUSY) {
+    // The start's own lease wait expired: nothing was admitted, and the pool
+    // belongs to whoever holds the lock. Name the holder and a plain retry, not
+    // hack ps or a pool stop (HACK-2724).
+    return new HackCliError({
+      code: "E_STARTUP_INCOMPLETE",
+      message: nativeStartLeaseRefusal({
+        nativeMessage: failure.message,
+        command: "hack up -d",
+      }),
     });
   }
   let detail = "";
@@ -685,6 +786,32 @@ function writeBranchDropped(value: unknown): boolean {
  * Hands the pool's hot-reload notice to the launcher of a detached owner, as
  * two names and a number; false otherwise, so the caller prints it.
  */
+/**
+ * The start that took over a run which failed after `up` returned hands that
+ * run's value-free failure record to the launcher, which prints the one retry
+ * notice (the owner's own stderr is discarded). False without a launcher.
+ */
+export function nativeDetachedUpSupersededFailure(record: unknown): boolean {
+  if (!publishSupersededFailure) {
+    return false;
+  }
+  publishSupersededFailure(record);
+  return true;
+}
+function writeSupersededFailure(value: unknown): boolean {
+  if (!(isRecord(value) && value.kind === "superseded-failure")) {
+    return false;
+  }
+  // Validated by the same parser as `hack ps`; anything else is dropped whole.
+  const failure = nativeFailureAfterStarted({
+    failed_after_started: value.record,
+  });
+  if (failure) {
+    process.stderr.write(`${nativeFailureRetryNotice(failure)}\n`);
+  }
+  return true;
+}
+
 export function nativeDetachedUpHotReload(
   notice: NativeHotReloadNotice
 ): boolean {
@@ -717,6 +844,26 @@ export function reportNativeImageDownloadWait(reference: string | null): void {
     if (!reportNativeImageNotice(line)) {
       process.stderr.write(`${line}\n`);
     }
+  }
+}
+
+let startLeaseWaitReported = false;
+
+/**
+ * The one progress line of a start waiting on the native runtime lock
+ * (HACK-2724), with the runtime's closed holder token. A detached owner hands
+ * it to its launcher, which prints it; a foreground start prints it itself.
+ */
+export function reportNativeStartLeaseWait(holder: string): void {
+  // One `hack up` makes several start requests that may each wait: say it once
+  // per command (each command runs in its own process).
+  if (startLeaseWaitReported) {
+    return;
+  }
+  startLeaseWaitReported = true;
+  const line = nativeStartLeaseWaitLine(holder);
+  if (!reportNativeImageNotice(line)) {
+    process.stderr.write(`${line}\n`);
   }
 }
 
@@ -753,7 +900,8 @@ function writeOwnerNotice(value: unknown): boolean {
     writeImageNotice(value) ||
     writeProfileNotice(value) ||
     writeBranchDropped(value) ||
-    writeHotReload(value)
+    writeHotReload(value) ||
+    writeSupersededFailure(value)
   );
 }
 
@@ -866,6 +1014,10 @@ export async function runNativeDetachedOwner(opts: {
           readonly detail: NativeImageBlockerDetail | readonly ImageFailure[];
         }
       | {
+          readonly kind: "superseded-failure";
+          readonly record: unknown;
+        }
+      | {
           readonly kind: "image-download-wait";
           readonly reference: string | null;
         }
@@ -947,6 +1099,11 @@ export async function runNativeDetachedOwner(opts: {
       send({ kind: "image-notice", notice });
     }
   };
+  publishSupersededFailure = (record) => {
+    if (!stopping) {
+      send({ kind: "superseded-failure", record });
+    }
+  };
   publishProfileNotice = (notice) => {
     if (!stopping) {
       send({ kind: "profile-notice", notice });
@@ -1016,6 +1173,7 @@ export async function runNativeDetachedOwner(opts: {
     publishImageBlocker = undefined;
     publishBranchDropped = undefined;
     publishHotReload = undefined;
+    publishSupersededFailure = undefined;
     publishFailure = undefined;
     failedStartupServices = [];
     publishPrestartRefusal = undefined;
@@ -1274,7 +1432,7 @@ export async function startNativeDetachedUp(opts: {
       new HackCliError({
         code: "E_STARTUP_INCOMPLETE",
         message:
-          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved.",
+          "Native detached startup was not confirmed. Inspect hack ps before retrying; retained owners and recovery evidence are preserved. If an earlier run of this project is retained (for example after the native runtime stopped under it), run hack down first.",
       })
     );
   };

@@ -93,6 +93,8 @@ pub mod storage_usage;
 #[cfg(all(test, unix))]
 mod test_executable;
 #[cfg(all(test, unix))]
+pub(crate) use test_executable::{ISOLATED_HANG_GUARD, run_isolated};
+#[cfg(all(test, unix))]
 mod test_socket;
 pub use image_load::{load as load_image, load_with as load_image_with};
 mod lifecycle;
@@ -150,11 +152,12 @@ mod socket_requests;
 pub(crate) mod state;
 mod tree_witness;
 pub use lifecycle::{
-    PreparedBaseBuilt, build_prepared_base, check_project_share, down, prepared_base_status,
+    AfterForcedStop, InterruptedOwners, LiveRuns, PreparedBaseBuilt, RuntimeStatus,
+    after_forced_stop, build_prepared_base, check_project_share, down, prepared_base_status,
     probe_with_profile, recover, remove_prepared_base, repair_provider_trees, status, up,
     up_with_bridge, up_with_capabilities, up_with_minimum_bridges, up_with_network_sockets,
     up_with_prepared_base, up_with_profile, up_with_project_share, up_with_retained_project_share,
-    up_with_socket_requests, up_with_sockets, verify_prepared_base,
+    up_with_socket_requests, up_with_sockets, upgrade_provider_tree, verify_prepared_base,
 };
 pub use socket_requests::SocketRequests;
 pub use source_transfer::{

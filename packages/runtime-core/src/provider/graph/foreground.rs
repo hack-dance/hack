@@ -17,6 +17,8 @@ mod native_test;
 pub(in crate::provider::graph) mod publishers;
 pub(in crate::provider::graph) mod redelivery;
 pub use dependency_refresh::request as refresh_dependencies_request;
+#[cfg(all(test, feature = "native-config-plan"))]
+mod frontend_watch_tests;
 #[cfg(all(test, feature = "native-stream-relay"))]
 mod lifetime_tests;
 mod retained_data;
@@ -845,6 +847,13 @@ pub fn cleanup_request(
     if remove_data {
         if let Some(removed) = remove_without_live_owner(candidate, run)? {
             return Ok(removed);
+        }
+    } else if retained_data::lost_removal_selected(candidate, run) {
+        // A stopped run's owner retired its publication, so there is no owner to
+        // ask. The only retaining effect left is removing containers a lost VM
+        // brought back (HACK-2719), under the retirement lock.
+        if let Some(guard) = transport::Retired::acquire(candidate, run)? {
+            return retained_data::repair_lost_removals(candidate, run, guard);
         }
     }
     request(candidate, run, Some(remove_data))

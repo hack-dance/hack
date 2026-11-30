@@ -123,6 +123,14 @@ Details and the exact checks:
   behind. This is a fault in the virtual machine's file share and is still present in
   the pinned SmolVM 1.35.4. Run the command again, remove the folder from the Mac, or
   keep that folder on a named volume.
+- **Large command output (5.0.0-next.29 and earlier).** Native `hack exec` can lose
+  the end of its output, from a few hundred KB upward, in about 1 in 4 runs, and
+  `hack run` can lose it when the Mac reads its output slowly. This was a fault in
+  the pinned virtual machine provider. The first prerelease after 5.0.0-next.29 pins
+  Hack's provider build with the fix, and an existing native home moves to it on its
+  first `hack up` or `hack native setup`. On earlier releases, redirect large output
+  to a file in the container and copy the file out with `docker cp`. See
+  [known issues](../guides/native-candidate.md#known-issues).
 - **Hot reload with a large checkout.** Normally an edit made on the Mac reaches
   services within about a tenth of a second and file watchers inside them fire.
   When the project folders shared into the virtual machine hold more than 100,000

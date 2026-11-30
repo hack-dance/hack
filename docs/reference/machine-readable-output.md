@@ -26,6 +26,12 @@ stops, `E_COMPOSE_FAILED` includes their IDs in `error.detail.stoppedContainerId
 and the receipt time in `error.detail.stoppedAt`. When inspect identified the
 execution before Stop, `error.detail.stoppedContainers` pairs the confirmed ID
 with its `startedAt`. Successful service stops include those fields in `data`.
+When a native `hack up` fails because a service's own process exited during
+startup, `E_SERVICE_EXITED` (exit 1) sets `error.detail.reason` to
+`service_exited`, lists `error.detail.services` as `{name, exitCode}` with the
+startup failure first, adds `error.detail.alsoFailed` for other failed services
+without an exit code, and keeps the runtime's own code in
+`error.detail.nativeCode` when it reported one.
 Unknown/offline state in an observation is still a successful observation;
 it is not a claim that the runtime is healthy.
 
@@ -103,6 +109,8 @@ success behavior stays covered by command-specific suites.
 | `hack daemon start --json` | Envelope; versioned `data.schema`: `hack.daemon-start.v1` |
 | `hack daemon status --json` | Legacy bare object (no `data` envelope) |
 | `hack daemon stop --json` | Envelope; versioned `data.schema`: `hack.daemon-stop.v1` |
+| `hack data cleanup --json` | Envelope; versioned `data.schema`: `hack.data-cleanup.v1` |
+| `hack data export --json` | Envelope; versioned `data.schema`: `hack.data-export.v1` |
 | `hack dispatch logs --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch run --json` | Legacy bare object (no `data` envelope) |
 | `hack dispatch status --json` | Legacy bare object (no `data` envelope) |

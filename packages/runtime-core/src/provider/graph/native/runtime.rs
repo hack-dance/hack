@@ -13,6 +13,8 @@ pub(super) use exec::ServiceExec;
 pub(super) use exec::execute as service_exec;
 #[cfg(target_os = "macos")]
 pub(super) use exec::interactive as interactive_exec;
+#[cfg(target_os = "macos")]
+pub(super) use exec::{OWNER_COMMAND_NOT_STARTED, owner_pre_effect_code};
 #[cfg(any(target_os = "macos", test))]
 mod run;
 #[cfg(target_os = "macos")]
@@ -21,9 +23,29 @@ pub(super) use run::RunSelection;
 pub(super) use run::ServiceRun;
 #[cfg(target_os = "macos")]
 pub(super) use run::execute as service_run;
-/// Engine identity, exit code, bounded stdout/stderr and truncation of one reaped one-off.
+/// Bytes of an exec's or one-off's stdout and stderr past the per-stream output
+/// cap, read to the end and dropped (HACK-2759). The kept bytes are the beginning.
+/// `lost` is an output whose end the engine socket lost past the kept range: the
+/// output is incomplete by an unknown amount, so both counts are zero.
 #[cfg(any(target_os = "macos", test))]
-type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, bool);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Dropped {
+    pub stdout: u64,
+    pub stderr: u64,
+    pub lost: bool,
+}
+#[cfg(any(target_os = "macos", test))]
+impl Dropped {
+    pub(super) fn any(self) -> bool {
+        self.lost || self.stdout + self.stderr > 0
+    }
+}
+/// Exit code, bounded stdout/stderr and dropped bytes of one service exec.
+#[cfg(any(target_os = "macos", test))]
+type ExecCompletion = (i32, Vec<u8>, Vec<u8>, Dropped);
+/// Engine identity, exit code, bounded stdout/stderr and dropped bytes of one reaped one-off.
+#[cfg(any(target_os = "macos", test))]
+type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, Dropped);
 
 /// Status has no mutation, guest-program or storage-witness capability.
 trait ReadBackend {
@@ -43,7 +65,7 @@ trait Backend {
         _selected: &ExecSelection,
         _deadline: Instant,
         _fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         Err(refused())
     }
     /// Create, start, await, read and remove one named one-off container; the
@@ -129,7 +151,7 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         selected: &ExecSelection,
         deadline: Instant,
         fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         let check = || {
             check_startup(self.guard)?;
             fresh()
@@ -250,7 +272,7 @@ impl Backend for OwnedBackend<'_> {
         selected: &ExecSelection,
         deadline: Instant,
         fresh: &dyn Fn() -> Result<(), CandidateError>,
-    ) -> Result<(i32, Vec<u8>, Vec<u8>, bool), CandidateError> {
+    ) -> Result<ExecCompletion, CandidateError> {
         self.engine
             .service_exec_until(
                 id,
@@ -259,7 +281,14 @@ impl Backend for OwnedBackend<'_> {
                 deadline,
                 fresh,
             )
-            .map(|v| (v.exit_code, v.stdout, v.stderr, v.truncated))
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.exit_code, v.stdout, v.stderr, dropped)
+            })
     }
     #[cfg(any(target_os = "macos", test))]
     fn one_off(
@@ -271,7 +300,14 @@ impl Backend for OwnedBackend<'_> {
     ) -> Result<OneOffCompletion, CandidateError> {
         self.engine
             .service_one_off_until(name, config, deadline, fresh)
-            .map(|v| (v.container, v.exit_code, v.stdout, v.stderr, v.truncated))
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.container, v.exit_code, v.stdout, v.stderr, dropped)
+            })
     }
     #[cfg(any(target_os = "macos", test))]
     fn logs(&self, id: &str, tail: u16) -> Result<(String, String, bool), CandidateError> {
@@ -353,6 +389,23 @@ fn verify_prior_data_retirement(
             && (prior.phase != Phase::Removed || !reference.enrolled())
     }) {
         return Err(refused());
+    }
+    Ok(())
+}
+
+/// Every earlier run of this pool owner, in any boot, that names one of `selected`'s
+/// volumes has retired it ([`verify_prior_data_retirement`]). A run of an ended boot
+/// (HACK-2715) that still names one keeps it until its own recovery; one that names none
+/// of them does not block this start, as it did when only the current boot was readable.
+fn prior_data_retired(
+    candidate: &Candidate,
+    owner: &str,
+    boot: &str,
+    selected: &BTreeMap<String, persistent_data::engine::Reference>,
+) -> Result<(), CandidateError> {
+    for run in storage_inventory::runs(&candidate.state_root.join("run/native-graphs"))? {
+        let (prior, _, _) = journal::load_any_boot(candidate, &run, owner, boot)?;
+        verify_prior_data_retirement(&prior, selected)?;
     }
     Ok(())
 }
@@ -445,8 +498,15 @@ fn storage_attempt_preflight(
     let runs = storage_inventory::runs(&candidate.state_root.join("run/native-graphs"))?;
     let archive = archive_at_limit(candidate, owner, &runs)?;
     for run in runs {
-        let (receipt, root) = journal::load_admission(candidate, &run, owner, boot)?;
+        // A run of an ended boot of this owner (HACK-2715) has saved state nothing can
+        // change any more: its guest stopped, and a pending helper call still refuses
+        // (`require_idle`). It is never waited on; its volumes stay protected by the
+        // prior-data check in `run_guarded`, which refuses a new consumer of any of them.
+        let (receipt, root, which) = journal::load_any_boot(candidate, &run, owner, boot)?;
         persistent_data::tool::require_idle(&root)?;
+        if which == journal::ReceiptBoot::Ended {
+            continue;
+        }
         if !matches!(receipt.phase, Phase::ReadyObserved | Phase::Removed) {
             return Err(refused());
         }
@@ -1067,15 +1127,12 @@ pub(super) fn run_guarded(
     // A new compute attempt may reuse data only after all earlier admitted consumers
     // have completed exact retirement. Exited/uncertain containers still count.
     if !config.data.is_empty() {
-        for run in storage_inventory::runs(&candidate.state_root.join("run/native-graphs"))? {
-            let (prior, _) = journal::load_admission(
-                candidate,
-                &run,
-                engine.guest().incarnation(),
-                engine.guest().boot_id(),
-            )?;
-            verify_prior_data_retirement(&prior, &config.data)?;
-        }
+        prior_data_retired(
+            candidate,
+            engine.guest().incarnation(),
+            engine.guest().boot_id(),
+            &config.data,
+        )?;
     }
     for (service, mounts) in &config.data_mounts {
         config.configs.get_mut(service).ok_or_else(refused)?["HostConfig"]["Mounts"] = json!(mounts.iter().map(|mount| {
@@ -1369,16 +1426,53 @@ fn snapshot_until<B: Backend>(
     receipt: Receipt,
     deadline: Option<Instant>,
 ) -> Result<Snapshot, CandidateError> {
+    snapshot_checked_until(backend, receipt, deadline, true)
+}
+
+/// [`snapshot_until`] without the persistent-data witness, for the recheck
+/// around each engine transport of a command in a running member (HACK-2752).
+/// The witness reopens the guest data tool and reads each enrolled volume's
+/// retained witness through it, twice per snapshot. A finite exec took eleven
+/// snapshots (one before and one after each of its three transports, plus the
+/// outer checks), 22 witness reads, so a storage-backed service's exec spent
+/// about 16 s of its fixed 30 s budget on a real VM proving the same volumes
+/// again. A transport into the
+/// running member cannot change its mounts: those are fixed by the member's
+/// start generation, which every recheck still compares. The command proves the
+/// witness with a full snapshot before its first transport and again after its
+/// last response, before any output is released.
+#[cfg(any(target_os = "macos", test))]
+fn snapshot_unwitnessed_until<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    deadline: Option<Instant>,
+) -> Result<Snapshot, CandidateError> {
+    snapshot_checked_until(backend, receipt, deadline, false)
+}
+
+fn snapshot_checked_until<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    deadline: Option<Instant>,
+    witness: bool,
+) -> Result<Snapshot, CandidateError> {
     let verify_source = || match deadline {
         Some(deadline) => backend.verify_source_until(&receipt, deadline),
         None => backend.verify_source(&receipt, receipt.phase != Phase::Removed),
     };
-    verify_source()?;
     let data_deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(40));
-    backend.verify_data(&receipt, data_deadline, &|| Ok(()))?;
+    let verify_data = || {
+        if witness {
+            backend.verify_data(&receipt, data_deadline, &|| Ok(()))
+        } else {
+            Ok(())
+        }
+    };
+    verify_source()?;
+    verify_data()?;
     let observations = service_observations(backend, &receipt)?;
     verify_source()?;
-    backend.verify_data(&receipt, data_deadline, &|| Ok(()))?;
+    verify_data()?;
     Ok(Snapshot {
         receipt,
         observations,
@@ -1475,8 +1569,18 @@ pub(super) fn cleanup_guarded(
     expected: Option<&Receipt>,
     guard: Option<&dyn Fn() -> Result<(), CandidateError>>,
 ) -> Result<Receipt, CandidateError> {
-    cleanup_inner(candidate, run, expected, guard, false, None, None)
+    // Bound to its receipt, this is the run's own owner stopping it: another
+    // project's start waiting on the lease names that stop (HACK-2724).
+    let _stop = expected.map(|_| crate::provider::state::RecordProjectStop::begin());
+    cleanup_inner(candidate, run, expected, guard, false, None, None).map(|(receipt, _)| receipt)
 }
+/// The explicit dead-owner recovery's cleanup. It also accepts a run of an ended boot
+/// of this pool (HACK-2715): after `runtime down --force`, a crash or a host reboot the
+/// run's containers stay, stopped, in the engine's persisted state, and this boot's
+/// engine removes each exact owned instance as the same-boot cleanup does (a stopped
+/// instance needs no stop request). Only [`journal::ended_boot_recoverable`] receipts
+/// qualify; the run's own owner's cleanup ([`cleanup_guarded`] with its bound receipt)
+/// follows the same rule. Also returns whether the receipt belonged to the current boot.
 #[cfg(target_os = "macos")]
 pub(super) fn cleanup_recovery(
     candidate: &Candidate,
@@ -1486,7 +1590,7 @@ pub(super) fn cleanup_recovery(
     environment_retired: bool,
     inventory: &native_environment::Inventory,
     finish: &dyn Fn(&Snapshot) -> Result<(), CandidateError>,
-) -> Result<Receipt, CandidateError> {
+) -> Result<(Receipt, bool), CandidateError> {
     cleanup_inner(
         candidate,
         run,
@@ -1496,8 +1600,40 @@ pub(super) fn cleanup_recovery(
         Some(inventory),
         Some(finish),
     )
+    .map(|(receipt, which)| (receipt, which == journal::ReceiptBoot::Current))
 }
 type CleanupFinish<'a> = dyn Fn(&Snapshot) -> Result<(), CandidateError> + 'a;
+/// The journal a cleanup acts on, against the connected engine's owner and boot, before
+/// any effect (the cross-boot gate of [`cleanup_inner`]).
+///
+/// A cleanup bound to the run's receipt (`expected`) may act on a run of an ended boot
+/// that [`journal::ended_boot_recoverable`] admits: the run's own live owner stopping it
+/// (`hack down` after `runtime down --force`: a native-authored owner outlives the pool,
+/// HACK-2715, seen on a real VM), or the explicit dead-owner recovery (`recovery`). The
+/// unbound `graph native cleanup` stays same-boot. The recovery admits a start caught
+/// mid-way only from an ended boot; if the engine says the run is of this boot after
+/// all, its effects may still be in flight, so it refuses here.
+fn cleanup_journal(
+    candidate: &Candidate,
+    run: &str,
+    owner: &str,
+    boot: &str,
+    expected: Option<&Receipt>,
+    recovery: bool,
+) -> Result<(Receipt, PathBuf, journal::ReceiptBoot), CandidateError> {
+    let (receipt, root, which) =
+        journal::load_for_recovery(candidate, run, owner, boot, expected.is_some())?;
+    if let Some(expected) = expected {
+        receipt.check_binding(expected)?;
+        #[cfg(any(target_os = "macos", test))]
+        if recovery && which == journal::ReceiptBoot::Current {
+            expected.require_recovery_settled()?;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", test)))]
+    let _ = recovery;
+    Ok((receipt, root, which))
+}
 fn cleanup_inner(
     candidate: &Candidate,
     run: &str,
@@ -1506,19 +1642,26 @@ fn cleanup_inner(
     environment_retired: bool,
     inventory: Option<&native_environment::Inventory>,
     finish: Option<&CleanupFinish<'_>>,
-) -> Result<Receipt, CandidateError> {
+) -> Result<(Receipt, journal::ReceiptBoot), CandidateError> {
     check_startup(guard)?;
-    let engine = Engine::connect_cleanup(candidate)?;
+    // A cleanup bound to the run's receipt (its own owner, or the recovery) waits for
+    // a briefly held lease instead of giving up (HACK-2715 review round 2, seen on a
+    // real VM: an owner's stop right after a pool start did not confirm). A stopped
+    // pool still refuses at once, before any wait.
+    let engine = if expected.is_some() {
+        Engine::connect_owned_cleanup(candidate)?
+    } else {
+        Engine::connect_cleanup(candidate)?
+    };
     check_startup(guard)?;
-    let (mut receipt, root) = journal::load(
+    let (mut receipt, root, which) = cleanup_journal(
         candidate,
         run,
         engine.guest().incarnation(),
         engine.guest().boot_id(),
+        expected,
+        finish.is_some(),
     )?;
-    if let Some(expected) = expected {
-        receipt.check_binding(expected)?;
-    }
     check_startup(guard)?;
     let backend = OwnedBackend {
         engine,
@@ -1575,7 +1718,7 @@ fn cleanup_inner(
     }
     #[cfg(target_os = "macos")]
     crate::provider::interactive_session::after_cleanup(candidate, receipt.review.scope().run);
-    Ok(receipt)
+    Ok((receipt, which))
 }
 #[cfg(test)]
 fn cleanup_using<B: Backend>(
@@ -1939,7 +2082,11 @@ pub(in crate::provider::graph) fn reservations_except(
         new_attempt,
         except.map(|receipt| receipt.review.scope().run),
         |receipt, resource| {
-            if verified_data.insert(receipt.review.scope().run.to_owned()) {
+            // An ended boot's run only reserves its present containers; its data is
+            // bound to that boot and is re-proved by the run's own recovery.
+            if receipt.boot == engine.guest().boot_id()
+                && verified_data.insert(receipt.review.scope().run.to_owned())
+            {
                 engine.verify_data(
                     receipt,
                     Instant::now() + Duration::from_secs(40),
@@ -1991,9 +2138,13 @@ fn reservations_using_except(
         if except == Some(run.as_str()) {
             continue;
         }
-        let (receipt, root) = journal::load_admission(candidate, run, owner, boot)?;
+        let (receipt, root, which) = journal::load_any_boot(candidate, run, owner, boot)?;
         persistent_data::tool::require_idle(&root)?;
         if receipt.phase == Phase::Removed {
+            continue;
+        }
+        if which == journal::ReceiptBoot::Ended {
+            ended_boot_reservations(&receipt, &mut inspect, &mut add)?;
             continue;
         }
         if receipt.phase != Phase::ReadyObserved {
@@ -2023,6 +2174,45 @@ fn reservations_using_except(
     }
     if let Some(source) = archive {
         super::archive::make_room(candidate, source)?;
+    }
+    Ok(())
+}
+
+/// What a native run of an ended pool boot reserves for another start (HACK-2715).
+///
+/// After `runtime down --force`, a crash or a host reboot, a run whose owner has not
+/// recovered it keeps its receipt from the boot that ended. Refusing it, as every
+/// same-boot rule must, blocked every other project's start in the new boot, so the
+/// Compose project that recovers first could not come up again. Its containers can no
+/// longer run their effects (the guest that owned them stopped, and the engine has no
+/// restart policy for native containers), but the engine keeps them, stopped, on the
+/// pool's disk until the run's own recovery removes them. Like an exited Compose
+/// container (`admission::check_using`), each one that is still present reserves its
+/// limits; one already gone reserves nothing. Its network members and data are not
+/// rechecked: they reserve no capacity, and the run's recovery re-proves them.
+///
+/// A start caught mid-way (`preparing`) may hold a container whose create was never
+/// recorded. In the current boot that create could still land, so a same-boot start in
+/// progress refuses. The ended boot's guest is gone, so nothing more can land: each
+/// member not yet removed is looked up by its recorded id or, without one, by its exact
+/// name, with ownership checked as always, and what is present reserves its limits.
+/// Such a run does not block another project's start (HACK-2715 review), unless a
+/// member found by its exact name fails that ownership check, its journal cannot be
+/// loaded (a `state.pending` left by a crash mid-save), or it has a pending helper
+/// call: admission then refuses, as it does for any such run (review round 2).
+fn ended_boot_reservations(
+    receipt: &Receipt,
+    inspect: &mut impl FnMut(&Receipt, &Resource) -> Result<Option<Value>, CandidateError>,
+    add: &mut impl FnMut(&Value) -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    for resource in receipt.resources.values().filter(|resource| {
+        resource.kind == Kind::Container
+            && resource.phase != "removed"
+            && (resource.id.is_some() || resource.phase != "reserved")
+    }) {
+        if let Some(value) = inspect(receipt, resource)? {
+            add(&value)?;
+        }
     }
     Ok(())
 }

@@ -410,7 +410,7 @@ jobs:
             fi
             sleep "$((attempt * 5))"
           done
-          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/bun-crash-experiment.yml
+          mise x actionlint@1.7.12 -- actionlint -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/release.yml .github/workflows/release-prepare.yml .github/workflows/prerelease.yml .github/workflows/bun-crash-experiment.yml .github/workflows/provider-archive.yml
       - name: Fetch pinned model checker
         run: curl --fail --location --retry 2 --max-time 60 https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar --output "$RUNNER_TEMP/tla2tools.jar"
       - name: Check evidence validation and models
@@ -496,10 +496,10 @@ jobs:
           esac
           archive="zig-${platform}-0.15.2.tar.xz"
           destination="${RUNNER_TEMP}/candidate-zig"
-          mkdir -p "$destination"
-          if [ ! -f "$destination/$archive" ]; then
-            curl --fail --location --retry 3 "https://ziglang.org/download/0.15.2/${archive}" -o "$destination/$archive"
-          fi
+          # ziglang.org first, then the pinned community mirrors, with
+          # resumable attempts and a time budget (HACK-2681); a cached
+          # tarball is re-verified and reused.
+          bash scripts/fetch-zig.sh 0.15.2 "$archive" "$checksum" "$destination"
           (cd "$destination" && echo "$checksum  $archive" | shasum -a 256 --check)
           tar -xf "$destination/$archive" -C "$destination"
           echo "$destination/zig-${platform}-0.15.2" >> "$GITHUB_PATH"
@@ -545,6 +545,14 @@ jobs:
         id: lint-all-features
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.zig.outcome == 'success' }}
         run: cargo clippy --locked --manifest-path packages/runtime-core/Cargo.toml --target-dir .hack-local/target --all-targets --all-features --jobs 2 -- -D warnings
+      # PRs defer the macOS leg, so lint the macOS-only code and the musl storage
+      # tool from Linux before review (HACK-2474). Compiles, never links or runs.
+      - name: Cross-lint candidate for macOS and the musl storage tool
+        id: lint-cross
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.zig.outcome == 'success' }}
+        run: |
+          rustup target add aarch64-apple-darwin aarch64-unknown-linux-musl
+          sh scripts/check-runtime-core-cross.sh
       - name: Test candidate optional feature contracts
         id: test-all-features
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.rust.outcome == 'success' && steps.zig.outcome == 'success' && steps.nextest.outcome == 'success' }}
@@ -753,6 +761,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Prepare Compose fixtures
         run: |
+          # tmux comes from Ubuntu's own archive. The runner image also ships a
+          # Microsoft package source that has returned 403 and failed the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
           sudo apt-get update
           sudo apt-get install --yes tmux
           docker pull alpine:3.20
@@ -812,7 +823,12 @@ jobs:
         with:
           bun-version: "1.4.4"
       - name: Install tmux
-        run: sudo apt-get update && sudo apt-get install --yes tmux
+        run: |
+          # tmux comes from Ubuntu's own archive. The runner image also ships a
+          # Microsoft package source that has returned 403 and failed the update.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
+          sudo apt-get update
+          sudo apt-get install --yes tmux
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Create isolated Hack network

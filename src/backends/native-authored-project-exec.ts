@@ -17,15 +17,29 @@ import {
   withPinnedRuntimeBinary,
 } from "./native-authored-runtime-binary.ts";
 import {
+  NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS,
+  nativeAuthoredCommandNotRun,
+  nativeCommandLeaseWaitReporter,
+} from "./native-command-lease.ts";
+import {
   nativeInteractiveExec,
   nativeInteractiveRequested,
 } from "./native-interactive-exec.ts";
 import {
   invokeNativeRuntime,
+  NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 
 const CONTAINER = /^[a-f0-9]{64}$/;
+
+/**
+ * The `graph native exec` request's bound: the requesting process's lease wait
+ * (35 s, HACK-2739), 5 s to send, the fixed 40 s read of the owner's answer,
+ * and a 5 s margin. It was 45 s before that wait.
+ */
+export const NATIVE_AUTHORED_EXEC_REQUEST_TIMEOUT_MS =
+  NATIVE_AUTHORED_COMMAND_REQUEST_TIMEOUT_MS;
 
 function refused(): never {
   throw new Error(
@@ -41,7 +55,58 @@ export type NativeAuthoredExec = {
   readonly stdout: Uint8Array;
   readonly stderr: Uint8Array;
   readonly truncated: boolean;
+  /** Absent means nothing was reported dropped (HACK-2759). */
+  readonly dropped?: NativeOutputDrops;
 };
+/**
+ * Bytes of each stream past the owner's 1 MiB cap, read to the end and dropped
+ * (HACK-2759). The kept bytes are the beginning. An owner that predates the
+ * counts, or dropped nothing, sends none.
+ */
+export type NativeOutputDrops = {
+  readonly stdout: number;
+  readonly stderr: number;
+};
+const DROPPED_KEYS: readonly string[] = ["stderr_dropped", "stdout_dropped"];
+/** The record's keys, other than the optional dropped counts, are exactly `expected`. */
+export function nativeCommandReplyKeys(
+  value: Record<string, unknown>,
+  expected: string
+): boolean {
+  return (
+    Object.keys(value)
+      .filter((key) => !DROPPED_KEYS.includes(key))
+      .sort()
+      .join(",") === expected
+  );
+}
+/** The optional dropped counts of a command reply; counts imply truncation. */
+export function nativeOutputDrops(
+  value: Record<string, unknown>,
+  truncated: boolean
+): NativeOutputDrops {
+  const count = (entry: unknown): number => {
+    if (entry === undefined) {
+      return 0;
+    }
+    if (
+      typeof entry !== "number" ||
+      !Number.isSafeInteger(entry) ||
+      entry < 1
+    ) {
+      return refused();
+    }
+    return entry;
+  };
+  const dropped = {
+    stdout: count(value.stdout_dropped),
+    stderr: count(value.stderr_dropped),
+  };
+  if (!truncated && dropped.stdout + dropped.stderr > 0) {
+    return refused();
+  }
+  return dropped;
+}
 function output(value: unknown): Uint8Array {
   if (typeof value !== "string" || value.length > 1_398_104) {
     return refused();
@@ -72,7 +137,7 @@ export function parseNativeAuthoredExec(
   if (
     !(
       isRecord(exec) &&
-      keys(
+      nativeCommandReplyKeys(
         exec,
         "container,exit_code,receipt,service,stderr_base64,stdout_base64,truncated"
       )
@@ -107,6 +172,7 @@ export function parseNativeAuthoredExec(
     stdout: output(exec.stdout_base64),
     stderr: output(exec.stderr_base64),
     truncated: exec.truncated,
+    dropped: nativeOutputDrops(exec, exec.truncated),
   };
 }
 /** One finite noninteractive command through the live owner; no input acquisition or fallback. */
@@ -120,6 +186,8 @@ export async function nativeAuthoredProjectExec(input: {
   readonly invoke?: typeof invokeNativeRuntime;
   /** Control seam; production uses the held saved-read owner. */
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
+  /** The lease-wait progress line; the CLI prints it once (HACK-2739). */
+  readonly onLeaseWait?: (holder: string) => void;
 }): Promise<NativeAuthoredExec> {
   const runtime = { ...input.runtime },
     scope = { ...input.scope },
@@ -128,6 +196,7 @@ export async function nativeAuthoredProjectExec(input: {
     workdir = input.workdir,
     signal = input.signal,
     invoke = input.invoke ?? invokeNativeRuntime,
+    onLeaseWait = nativeCommandLeaseWaitReporter({ given: input.onLeaseWait }),
     withStatus = input.withStatus ?? withNativeAuthoredProjectStatus;
   const active = () => {
     if (signal?.aborted) {
@@ -182,6 +251,7 @@ export async function nativeAuthoredProjectExec(input: {
       stdout: new Uint8Array(),
       stderr: new Uint8Array(),
       truncated: false,
+      dropped: { stdout: 0, stderr: 0 },
     };
   }
   const result = await withStatus(scope, async (saved) => {
@@ -205,26 +275,41 @@ export async function nativeAuthoredProjectExec(input: {
         await check();
         // No await separates this final path/descriptor admission from real spawn.
         pin.checkSync();
-        const value = await invoke({
-          runtime,
-          cwd: scope.projectRoot,
-          args: [
-            "graph",
-            "native",
-            "exec",
-            "--run-id",
-            receipt.review.provenance.run,
-            "--service",
-            service,
-            ...(workdir === undefined ? [] : ["--workdir", workdir]),
-            "--json",
-            "--",
-            ...command,
-          ],
-          timeoutMs: 45_000,
-          signal,
-          boundNativeAuthoredExecDrain: true,
-        });
+        let value: unknown;
+        try {
+          value = await invoke({
+            runtime,
+            cwd: scope.projectRoot,
+            args: [
+              "graph",
+              "native",
+              "exec",
+              "--run-id",
+              receipt.review.provenance.run,
+              "--service",
+              service,
+              ...(workdir === undefined ? [] : ["--workdir", workdir]),
+              "--json",
+              "--",
+              ...command,
+            ],
+            // The requesting process first waits up to 35 s for a free provider
+            // lease, which another project's stop holds for its whole stop
+            // (HACK-2739), then sends and reads the owner's answer for 40 s.
+            timeoutMs: NATIVE_AUTHORED_EXEC_REQUEST_TIMEOUT_MS,
+            signal,
+            onLeaseWait,
+            boundNativeAuthoredExecDrain: true,
+          });
+        } catch (error) {
+          // Returned, not thrown: the held saved-status owner reports any
+          // failure thrown inside it as an unconfirmed artifact failure.
+          const notRun = await nativeAuthoredCommandNotRun(error, "hack exec");
+          if (notRun) {
+            return notRun;
+          }
+          throw error;
+        }
         await check();
         const result = parseNativeAuthoredExec(value, receipt, service);
         await check();
@@ -233,7 +318,11 @@ export async function nativeAuthoredProjectExec(input: {
     );
   });
   active();
-  if (result instanceof NativeAuthoredProjectNotStartedError) {
+  if (
+    result instanceof NativeAuthoredProjectNotStartedError ||
+    // Only a refusal that nothing ran is returned as this type (HACK-2739).
+    result instanceof NativeRuntimeRequestError
+  ) {
     throw result;
   }
   return result;

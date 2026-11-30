@@ -1530,6 +1530,13 @@ test("packages exactly the native payload members despite macOS source extended 
   }
 });
 
+// Budget (60 s, below): this case waits on no timer of its own. It packages
+// and verifies the prerelease several times, and each pass hashes and archives
+// the bundle and starts every MCP executable's capability probe, so its wall
+// time is file and process-start work that grows with host load. It takes
+// 0.66 s alone and at most 0.58 s in 12-file batches, but 4.7 s, and past
+// Bun's 5 s default in every round, beside the suite's other compile-heavy
+// files (HACK-2727). A hang guard, not a speed assertion.
 test("packages a verified MCP selection with exact nested checksums and inventory", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-prerelease-mcp-"));
   try {
@@ -1616,7 +1623,7 @@ test("packages a verified MCP selection with exact nested checksums and inventor
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 test("local dry-run has no publishing effects and refuses SHA mismatch and injected input", async () => {
   const root = await mkdtemp(join(tmpdir(), "hack-prerelease-plan-"));
@@ -1931,6 +1938,56 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
   expect(JSON.stringify(prerelease)).not.toContain("RELEASE_PAT");
 });
 
+test("macOS prerelease restores and saves only the verified Zig archive", async () => {
+  const prerelease = Bun.YAML.parse(
+    await Bun.file(".github/workflows/prerelease.yml").text()
+  ) as {
+    jobs: {
+      build: {
+        steps: Array<{
+          uses?: string;
+          if?: string;
+          run?: string;
+          "continue-on-error"?: boolean;
+          with?: Record<string, unknown>;
+        }>;
+      };
+    };
+  };
+  const { steps } = prerelease.jobs.build;
+  const cacheIndex = steps.findIndex((step) =>
+    step.uses?.startsWith("actions/cache/restore@")
+  );
+  const saveIndex = steps.findIndex((step) =>
+    step.uses?.startsWith("actions/cache/save@")
+  );
+  const miseIndex = steps.findIndex((step) =>
+    step.uses?.startsWith("jdx/mise-action@")
+  );
+  const zigIndex = steps.findIndex((step) =>
+    step.run?.includes("mise install zig")
+  );
+  const bunInstallIndex = steps.findIndex(
+    (step) => step.run === "bun install --frozen-lockfile"
+  );
+  expect(cacheIndex).toBeGreaterThanOrEqual(0);
+  expect(miseIndex).toBeGreaterThan(cacheIndex);
+  expect(zigIndex).toBeGreaterThan(miseIndex);
+  expect(saveIndex).toBeGreaterThan(zigIndex);
+  expect(bunInstallIndex).toBeGreaterThan(saveIndex);
+  expect(steps[cacheIndex]?.["continue-on-error"]).toBe(true);
+  expect(steps[cacheIndex]?.with?.["fail-on-cache-miss"]).toBeUndefined();
+  expect(steps[cacheIndex]?.with?.path).toBe(
+    "${{ runner.temp }}/${{ env.HACK_PRERELEASE_ZIG_ARCHIVE }}"
+  );
+  expect(steps[saveIndex]?.with?.path).toBe(steps[cacheIndex]?.with?.path);
+  expect(steps[saveIndex]?.if).toContain("steps.zig.outputs.archive-ready");
+  expect(steps[saveIndex]?.["continue-on-error"]).toBe(true);
+  expect(steps[miseIndex]?.with?.install).toBe(false);
+  expect(steps[zigIndex]?.if).toBeUndefined();
+  expect(steps[zigIndex]?.["continue-on-error"]).toBeUndefined();
+});
+
 test("CI admits next branch pushes while excluding release tags", async () => {
   const ci = Bun.YAML.parse(
     await Bun.file(".github/workflows/ci.yml").text()
@@ -1958,7 +2015,7 @@ test("compiled CLI reports the embedded candidate version and ordinary source re
       [
         process.execPath,
         "build",
-        "index.ts",
+        join(import.meta.dir, "..", "index.ts"),
         "--compile",
         ...CLI_COMPILE_DEFINE_ARGS,
         "--define",
@@ -1966,7 +2023,9 @@ test("compiled CLI reports the embedded candidate version and ordinary source re
         "--outfile",
         executable,
       ],
-      { stdout: "pipe", stderr: "pipe" }
+      // The compiler stages a transient `.<hash>.bun-build` in its working
+      // directory: this test's root, never the checkout (HACK-2727).
+      { cwd: root, stdout: "pipe", stderr: "pipe" }
     );
     const errors = await new Response(build.stderr).text();
     expect(await build.exited).toBe(0);

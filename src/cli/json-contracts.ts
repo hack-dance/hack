@@ -62,6 +62,8 @@ export const JSON_COMMAND_SHAPES = {
   "config plan": "transport",
   "config import": "legacy-object",
   "config adopt": "legacy-object",
+  "data export": "schema-envelope",
+  "data cleanup": "schema-envelope",
   "setup sync": "error-only",
   "setup migrate": "envelope",
   "native setup": "runtime-passthrough",
@@ -122,6 +124,8 @@ export const SCHEMA_JSON_VARIANTS = [
   { command: "service add", flags: [], schema: "hack.service-add.v1" },
   { command: "env overlay add", flags: [], schema: "hack.env-overlays.v1" },
   { command: "env overlay list", flags: [], schema: "hack.env-overlays.v1" },
+  { command: "data export", flags: [], schema: "hack.data-export.v1" },
+  { command: "data cleanup", flags: [], schema: "hack.data-cleanup.v1" },
   {
     command: "projects",
     flags: ["--observe"],

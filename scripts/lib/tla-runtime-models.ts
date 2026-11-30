@@ -16,12 +16,25 @@ type ModelContract = {
   readonly alternativeWitnesses?: readonly WitnessFields[];
   readonly additionalControls?: readonly {
     readonly name: string;
-    readonly module?: "TerminalReuse" | "MetadataAliasing" | "PreReady";
+    readonly module?:
+      | "TerminalReuse"
+      | "MetadataAliasing"
+      | "PreReady"
+      | "RetainedGuard"
+      | "ExecStopWait"
+      | "CommandAccept"
+      | "ServingExit";
     readonly negative: boolean;
     readonly states?: number;
     readonly invariant?: string;
     readonly fields?: WitnessFields;
     readonly alternativeWitnesses?: readonly WitnessFields[];
+    /**
+     * TLC workers for this control (default 2). One worker makes breadth-first
+     * search report the shortest violation, for a control whose invariant other
+     * longer traces also break.
+     */
+    readonly workers?: 1;
   }[];
 };
 
@@ -45,6 +58,47 @@ function runtimeServiceEither(first: ClientFields, ...others: ClientFields[]) {
       first("c2"),
       ...others.flatMap((fields) => [fields("c1"), fields("c2")]),
     ],
+  };
+}
+
+// RetainedGuard's two starts are symmetric too: either may be the one that
+// boots the pool and either the one that refuses (or, with `retried`, selects
+// again and joins).
+function retainedGuardEither(
+  first: string,
+  second: string,
+  shared: readonly string[],
+  retried = false
+) {
+  const at = (a: string, b: string, secondRetried: boolean) => [
+    `pc = [a |-> "${a}", b |-> "${b}"]`,
+    ...shared,
+    ...(retried
+      ? [
+          `retried = [a |-> ${secondRetried ? "FALSE" : "TRUE"}, b |-> ${secondRetried ? "TRUE" : "FALSE"}]`,
+        ]
+      : []),
+  ];
+  return {
+    fields: at(first, second, true),
+    alternativeWitnesses: [at(second, first, false)],
+  };
+}
+
+// foreground-loss-recovery: a lost restart told `hack down --recover`, then
+// `hack up`, whose `hack up` refuses the intent the down could not retire
+// (kept, or the lock still held). Shortest while preparing; also once ready.
+function pendingRestartRefused(lock: "TRUE" | "FALSE") {
+  const at = (lostAt: string) => [
+    'outcome = "refused"',
+    `lostAt = "${lostAt}"`,
+    'kind = "restart"',
+    'intent = "cleaned"',
+    `lock = ${lock}`,
+  ];
+  return {
+    fields: at("Preparing"),
+    alternativeWitnesses: [at("GraphReady")],
   };
 }
 
@@ -330,6 +384,38 @@ const contracts: readonly ModelContract[] = [
           "snapshot = TRUE",
           "legacy = TRUE",
           "deferred = FALSE",
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2188: without resume, a rerun refuses a restore that was only
+    // interrupted after moving the step's output aside.
+    name: "upgrade-restore",
+    module: "Restore",
+    states: 613,
+    invariant: "InterruptedRestoreResumes",
+    fields: [
+      'target = "none"',
+      'aside = <<"S">>',
+      'outcome = "conflict"',
+      'phase = "idle"',
+      "force = FALSE",
+    ],
+    additionalControls: [
+      {
+        // Review of HACK-2188: when a completed restore keeps the step
+        // output keyed, a plain rerun after the user deletes the restored
+        // file adopts it and recreates the path without overwrite.
+        name: "kept-keys",
+        negative: true,
+        invariant: "DeletionKept",
+        fields: [
+          "emptied = TRUE",
+          'outcome = "restored"',
+          "force = FALSE",
+          'aside = <<"S">>',
+          "consumed = 0",
         ],
       },
     ],
@@ -1200,7 +1286,7 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-foreground-down-hooks",
     module: "DownHooks",
-    states: 1246,
+    states: 1288,
     invariant: "Safe",
     fields: [
       "unsafeBefore = TRUE",
@@ -1251,6 +1337,30 @@ const contracts: readonly ModelContract[] = [
           'jState = "complete"',
           'jGen = "D"',
           "unsafeBefore = FALSE",
+          "unsafeAfter = FALSE",
+        ],
+      },
+      {
+        // HACK-2715, real VM at efcec5d3: without the boot-ended forfeit, a
+        // down claims the ready run's owed record after the boot ended.
+        name: "owed-after-boot-end",
+        negative: true,
+        fields: [
+          "unsafeBoot = TRUE",
+          "ended = TRUE",
+          'jState = "beforeStarted"',
+          'jGen = "D"',
+        ],
+      },
+      {
+        name: "after-owed-post-boot-reachable",
+        negative: true,
+        invariant: "NeverAfterPostBoot",
+        fields: [
+          "ended = TRUE",
+          'jState = "complete"',
+          'jGen = "D"',
+          "unsafeBoot = FALSE",
           "unsafeAfter = FALSE",
         ],
       },
@@ -1939,7 +2049,7 @@ const contracts: readonly ModelContract[] = [
   {
     name: "native-start-lock-wait",
     module: "LeaseWait",
-    states: 19,
+    states: 31,
     invariant: "NoEffectWhileHeld",
     fields: ['holder = "second"', 'waiter = "acquired"', "earlyEffect = TRUE"],
     additionalControls: [
@@ -1958,6 +2068,574 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverExpired",
         fields: ['waiter = "expired"', "elapsed = 5", "earlyEffect = FALSE"],
+      },
+      {
+        // HACK-2724: a start's 35 s wait outlasts another project's stop,
+        // which holds the lease for about 31 s (one tick is one second).
+        name: "stop-outlasted",
+        negative: false,
+        states: 160,
+      },
+      {
+        // The old 5 s start wait refused while that stop still held the lease.
+        name: "old-start-bound",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "expired"', "elapsed = 5"],
+      },
+      {
+        // The wait stays bounded: a holder past it is refused, still named.
+        name: "stop-past-bound",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "expired"', "elapsed = 35"],
+      },
+      {
+        // Review finding: a boot that waited while a peer booted the pool
+        // refused its rechecks under the lease (admission_owner_changed).
+        name: "peer-boot-refused",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['waiter = "refused"', 'pool = "running"'],
+      },
+      {
+        // The fix is reachable: that boot resumes the running pool instead.
+        name: "peer-boot-resumed",
+        negative: true,
+        invariant: "NeverResumed",
+        fields: ['waiter = "resumed"', 'pool = "running"', 'holder = "second"'],
+      },
+      {
+        // HACK-2732: two retained starts on one stopped pool. The guard reads
+        // eligibility under the startup lease; a selection stale only by the
+        // peer's boot is selected again once, and the start joins the pool.
+        name: "retained-guard",
+        module: "RetainedGuard",
+        negative: false,
+        states: 22,
+      },
+      {
+        // The old order: the guard before the lease sees the peer's boot in
+        // progress (`booting`) and refuses graph_retained_startup.
+        name: "retained-guard-before-lease",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("booting", "refused", ['pool = "booting"']),
+      },
+      {
+        // Under the lease but without the changed-pool retry, the start that
+        // waited out the peer's boot refuses its stale selection.
+        name: "retained-guard-no-join",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("booted", "refused", ['pool = "running"']),
+      },
+      {
+        // A replaced owner (new token, machine and disks) never starts, even
+        // with the retry.
+        name: "retained-guard-replaced",
+        module: "RetainedGuard",
+        negative: false,
+        states: 38,
+      },
+      {
+        // ... and it is refused, not waited out or joined.
+        name: "retained-guard-replaced-refuses",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        fields: ["token = 1"],
+      },
+      {
+        // Three projects' retained starts: one boots, two select again and join.
+        name: "retained-guard-three",
+        module: "RetainedGuard",
+        negative: false,
+        states: 167,
+      },
+      {
+        // Other projects change the pool (their own share, network, capacity)
+        // twice: a start refuses only for a replaced owner or after its one
+        // retry met another change (`RefusedOnlyAfterRetry`).
+        name: "retained-guard-peer-changes",
+        module: "RetainedGuard",
+        negative: false,
+        states: 761,
+      },
+      {
+        // ... and that second change is reachable: it is reported as it comes,
+        // naming the retry, not retried without bound.
+        name: "retained-guard-changed-twice",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NoRefusal",
+        ...retainedGuardEither("preflight", "refused", ["peer = 2"], true),
+      },
+      {
+        // The retry then the join is reachable.
+        name: "retained-guard-rejoins",
+        module: "RetainedGuard",
+        negative: true,
+        invariant: "NeverJoinedAfterRetry",
+        ...retainedGuardEither("booted", "joined", [], true),
+      },
+    ],
+  },
+  {
+    // HACK-2669: a service command (exec, and the dependency refresh before
+    // exec and run) waits out the ready owner's brief lease holds instead of
+    // refusing provider_busy. The negative control is the old nonblocking
+    // acquisition.
+    name: "native-command-lease",
+    module: "CommandLease",
+    states: 74,
+    invariant: "BriefHolderNeverRefuses",
+    fields: ['cmd = "refused"', 'lease = "owner"', "elapsed = 0"],
+    additionalControls: [
+      {
+        // Review finding: a waiter on an owner's loop thread that passed no
+        // check held a pending signal across the wait.
+        name: "unchecked-signal",
+        negative: true,
+        invariant: "SignalNotHeld",
+        fields: [
+          'cmd = "waiting"',
+          "signal = TRUE",
+          "sigAt = 0",
+          "elapsed = 1",
+        ],
+      },
+      {
+        // Without the check, a signal that arrived during the wait could
+        // still be followed by admission.
+        name: "unchecked-admission",
+        negative: true,
+        invariant: "NoAdmissionAfterSignal",
+        fields: ['cmd = "admitted"', "signal = TRUE", 'lease = "command"'],
+      },
+      {
+        // The wait stays bounded: a holder that keeps the lease past it is
+        // still refused, with the holder named.
+        name: "long-holder",
+        negative: true,
+        fields: ['cmd = "refused"', 'lease = "owner"', "elapsed = 4"],
+      },
+      {
+        name: "admitted-after-wait",
+        negative: true,
+        invariant: "NeverAdmittedAfterWait",
+        fields: ['cmd = "admitted"', 'lease = "command"', "elapsed = 1"],
+      },
+      {
+        // HACK-2729: `hack exec` in one project while another project's
+        // `hack down` holds the lease for about 31 s (one tick is one second),
+        // and a second holder may take it between the refresh and the exec.
+        // The requesting side waits 35 s for each step, sends only under its
+        // own lease, and says "unconfirmed" only after it sent the command.
+        name: "exec-outlasts-stop",
+        module: "ExecStopWait",
+        negative: false,
+        states: 352,
+      },
+      {
+        // The reported failure: the 15 s wait expired during the stop and
+        // was reported as unconfirmed although nothing had been sent.
+        name: "old-exec-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+          "elapsed = 15",
+        ],
+      },
+      {
+        // An honest refusal alone is not the fix: at 15 s the exec still
+        // refuses while the stop runs.
+        name: "honest-old-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['phase = "refused"', 'report = "not-run"', "elapsed = 15"],
+      },
+      {
+        // The wait stays bounded: a holder past 35 s is refused, nothing sent.
+        name: "exec-past-bound",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: [
+          'phase = "refused"',
+          'report = "not-run"',
+          "sent = FALSE",
+          "elapsed = 35",
+        ],
+      },
+      {
+        // ... and that refusal still says the command did not run.
+        name: "exec-past-bound-honest",
+        module: "ExecStopWait",
+        negative: false,
+        states: 393,
+      },
+      {
+        // The exec runs after the stop held the lease for all 31 s.
+        name: "exec-ran-after-stop",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterStop",
+        fields: ['report = "ran"', "sent = TRUE", "held = 31"],
+      },
+      {
+        // The exec waits out a second holder that took the lease after the
+        // refresh, then runs.
+        name: "exec-ran-after-peer",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterPeer",
+        fields: ['report = "ran"', "sent = TRUE", "holds = 2"],
+      },
+      {
+        // A reply lost after the send is still reported as unconfirmed.
+        name: "exec-unconfirmed-after-send",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverUnconfirmed",
+        fields: ['report = "unconfirmed"', "sent = TRUE", 'phase = "done"'],
+      },
+      {
+        // Negative control: an exec that sends without its own lease breaks
+        // NoSendWhileHeld, so that invariant is not vacuous.
+        name: "send-while-held",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NoSendWhileHeld",
+        fields: ["sentHeld = TRUE", "sent = TRUE", 'phase = "sent"'],
+      },
+      {
+        // HACK-2739: authored `hack exec` during another project's 31 s stop.
+        // The requesting process waits 35 s for a free lease and sends nothing;
+        // the owner's own wait keeps 15 s (SecondBound) on its only loop. The
+        // exec outlasts the stop and is never refused.
+        name: "authored-outlasts-stop",
+        module: "ExecStopWait",
+        negative: false,
+        states: 192,
+      },
+      {
+        // A second holder may take the lease between the requester's wait and
+        // the owner's, and a stop may outlast the requester's bound: every
+        // refusal is still reported as not run, and "unconfirmed" only follows
+        // a send.
+        name: "authored-peer-race",
+        module: "ExecStopWait",
+        negative: false,
+        states: 293,
+      },
+      {
+        // That race is reachable: the owner's 15 s wait refuses as not run,
+        // nothing sent (the owner's pre-effect code).
+        name: "authored-peer-refused",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRefusedAtSecondWait",
+        fields: [
+          'phase = "refused"',
+          'report = "not-run"',
+          "sent = FALSE",
+          "elapsed = 15",
+          "holds = 2",
+        ],
+      },
+      {
+        // The failure confirmed on a real VM: no requester wait, the owner's
+        // 15 s wait expired during the stop, and it was reported as
+        // unconfirmed although nothing ran.
+        name: "authored-old",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+          "elapsed = 15",
+        ],
+      },
+      {
+        // An honest refusal alone is not the fix: without the requester's
+        // wait the exec still refuses at 15 s while the stop runs.
+        name: "authored-honest-no-wait",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "StopNeverRefuses",
+        fields: ['phase = "refused"', 'report = "not-run"', "elapsed = 15"],
+      },
+      {
+        // The authored exec runs after the stop held the lease for all 31 s.
+        name: "authored-ran-after-stop",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverRanAfterStop",
+        fields: ['report = "ran"', "sent = TRUE", "held = 31"],
+      },
+      {
+        // HACK-2742: the owner's check (a pending signal, its own
+        // `hack down`) may end its wait. That refusal sent nothing and is
+        // reported as not run; "unconfirmed" still only follows a send. The
+        // same shape covers authored `hack run` and interactive `hack exec`.
+        name: "authored-cancel",
+        module: "ExecStopWait",
+        negative: false,
+        states: 335,
+      },
+      {
+        // The report before the fix: the owner's plain refusal read as
+        // "unconfirmed" although nothing was sent.
+        name: "authored-cancel-old",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "UnconfirmedOnlyAfterSend",
+        fields: [
+          "cancelled = TRUE",
+          'phase = "refused"',
+          'report = "unconfirmed"',
+          "sent = FALSE",
+        ],
+      },
+      {
+        // The owner's check ending its wait is reachable, as not run.
+        name: "authored-cancel-reach",
+        module: "ExecStopWait",
+        negative: true,
+        invariant: "NeverCancelled",
+        fields: ["cancelled = TRUE", 'report = "not-run"', "sent = FALSE"],
+      },
+      {
+        // HACK-2742 review (Codex P1): the owner accepts each authored command
+        // with one byte before any effect. "not started" only without that
+        // byte, the command never began, and after it every failure is
+        // "unconfirmed".
+        name: "accept-positive",
+        module: "CommandAccept",
+        negative: false,
+        states: 68,
+      },
+      {
+        // The rule before the fix, "closed with no byte of answer, then the
+        // owner's own cleanup": a command whose reply was lost after it ran,
+        // followed by the owner's `hack down`, is reported as not started.
+        name: "accept-old-retirement",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NothingRanWhenNotStarted",
+        fields: [
+          'report = "not-started"',
+          "started = TRUE",
+          'owner = "cleanup"',
+        ],
+      },
+      {
+        // Without the interactive leash check, this side's own shutdown hides
+        // a queued accept byte and reads as the owner's close.
+        name: "accept-no-leash-check",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NotStartedOnlyWithoutAccept",
+        fields: ['report = "not-started"', "accepted = TRUE", "local = TRUE"],
+      },
+      {
+        // VM row 4 stays reachable: a backlog request the owner never took,
+        // then its cleanup, is reported as not started.
+        name: "accept-backlog-reach",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NeverBacklogNotStarted",
+        fields: ['report = "not-started"', "took = FALSE", 'owner = "cleanup"'],
+      },
+      {
+        // Codex's case is reachable and reported as unconfirmed.
+        name: "accept-lost-reply-reach",
+        module: "CommandAccept",
+        negative: true,
+        invariant: "NeverLostReplyUnconfirmed",
+        fields: [
+          'report = "unconfirmed"',
+          "started = TRUE",
+          "replied = FALSE",
+          'owner = "cleanup"',
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2669 rows 1, 3, 4, HACK-2707, HACK-2708, HACK-2709: the warm-up
+    // window after `up -d`. The shared HTTPS owner's startup, acquire and
+    // release contend for the provider lease with commands and a stop. The
+    // negative control is the old single nonblocking graph read at the ready
+    // line: a brief holder made the acquire refuse and the run was torn down.
+    name: "native-warmup-window",
+    module: "WarmupWindow",
+    states: 272,
+    invariant: "NoTeardownByBriefHolder",
+    fields: ["torn = TRUE", 'https = "refused"', 'lease = "cmd"'],
+    additionalControls: [
+      {
+        // HACK-2708: the release after Ctrl-C read once while an exec that
+        // waited for the lease held it.
+        name: "nonblocking-release",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "retained"', 'lease = "cmd"'],
+      },
+      {
+        // HACK-2707: the authority gave up on the lease a `hack down` held
+        // for its stop, leaving the shared owner's startup failure retained.
+        name: "short-authority-wait",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "startupFailed"'],
+      },
+      {
+        // #1260 review, M3: a stop that holds the lease longer than the
+        // authority's wait (StopHold > AuthorityWait) still ends confirmed:
+        // recovery retires the owner generation that admitted nothing.
+        name: "long-stop",
+        negative: false,
+        states: 510,
+      },
+      {
+        // #1260 review, M3: the same long stop with the startup failure
+        // retained (the head before this fix) needs recovery.
+        name: "long-stop-retained",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: [
+          'run = "stopped"',
+          "torn = FALSE",
+          'fin = "unconfirmed"',
+          'https = "startupFailed"',
+        ],
+      },
+      {
+        // HACK-2707: cleanup did not wait for the in-flight acquisition.
+        name: "cleanup-before-settled",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: ['fin = "unconfirmed"', 'https = "authority"'],
+        alternativeWitnesses: [['fin = "unconfirmed"', 'https = "verify"']],
+      },
+      {
+        // The same omission could acknowledge a lifetime whose acquisition
+        // had not even started its intent.
+        name: "acquire-after-cleanup",
+        negative: true,
+        invariant: "NoAcquisitionAfterCleanup",
+        fields: ['fin = "confirmed"', 'https = "pending"'],
+        alternativeWitnesses: [
+          ['fin = "confirmed"', 'https = "authority"'],
+          ['fin = "confirmed"', 'https = "verify"'],
+        ],
+        // With two workers a loaded runner may report a longer violation first:
+        // a cleanup that starts once the acquisition moved on leaves
+        // `fin = "unconfirmed"`, the bug cleanup-before-settled isolates (hosted
+        // CI, PR #1273). One worker reports this control's own shortest trace.
+        workers: 1,
+      },
+      {
+        // The waits stay bounded: a holder that outlasts the read's wait
+        // still makes the acquire refuse.
+        name: "long-holder",
+        negative: true,
+        invariant: "NoTeardownByBriefHolder",
+        fields: ["torn = TRUE", 'https = "refused"', 'lease = "cmd"'],
+      },
+      {
+        // Reachability: a stop during warm-up ends with a refused acquire,
+        // a verified release and confirmed cleanup.
+        name: "released-after-refusal",
+        negative: true,
+        invariant: "NeverReleasedAfterRefusal",
+        fields: [
+          'fin = "confirmed"',
+          'https = "released"',
+          "refusedSeen = TRUE",
+        ],
+      },
+      {
+        // HACK-2720: the shared owner killed while its run is ready. The
+        // authority notices its closed owner pipe within the deadline and stops
+        // its Caddy; `down` retires the exited owner and the next `up` starts.
+        name: "serving-exit",
+        module: "ServingExit",
+        negative: false,
+        states: 9,
+      },
+      {
+        // The old serving loop: `poll` never reports the closed named FIFO on
+        // macOS and waited with no timeout, so the authority served forever.
+        name: "serving-exit-old",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoticedInTime",
+        fields: ['authority = "serving"', 'owner = "killed"', "since = 3"],
+      },
+      {
+        // An authority that exits without stopping its Caddy leaves the port
+        // held, so `down` cannot prove the children gone.
+        name: "serving-exit-caddy-left",
+        module: "ServingExit",
+        negative: true,
+        invariant: "DownConfirms",
+        fields: ['caddy = "running"', 'down = "refused"'],
+      },
+      {
+        // Recovery that can release a lease only through a live owner: `down`
+        // fails and the next `up` refuses E_RECOVERY_REQUIRED.
+        name: "serving-exit-retained",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoRecoveryRequired",
+        fields: [
+          'up = "recoveryRequired"',
+          'records = "held"',
+          'down = "refused"',
+        ],
+      },
+      {
+        // A pipe check that reports end of file while the owner still holds
+        // its writer stops a healthy owner's children: NoFalseExit can fail.
+        name: "serving-exit-spurious-eof",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoFalseExit",
+        fields: ['owner = "ready"', 'authority = "exited"'],
+      },
+      {
+        // Recovery without its owner-process proof retires a live owner's
+        // records: NoLiveRetire can fail.
+        name: "serving-exit-unproven",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NoLiveRetire",
+        fields: ['owner = "ready"', 'records = "retired"'],
+      },
+      {
+        // Reachability: a killed owner is recovered and the next `up` starts.
+        name: "serving-exit-recovered",
+        module: "ServingExit",
+        negative: true,
+        invariant: "NeverStartedAfterKill",
+        fields: [
+          'up = "started"',
+          'records = "retired"',
+          'caddy = "stopped"',
+          'authority = "exited"',
+        ],
       },
     ],
   },
@@ -3021,6 +3699,13 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    name: "host-root-retirement",
+    module: "HostRootRetirement",
+    states: 18,
+    invariant: "PreserveReferences",
+    fields: ['phase = "Quarantined"', 'reference = "Recoverable"'],
+  },
+  {
     name: "relay-fence",
     module: "RelayFence",
     negativeModule: "RelayFenceBroken",
@@ -3030,6 +3715,83 @@ const contracts: readonly ModelContract[] = [
     alternativeWitnesses: [
       ["retired = <<1, 2>>", "alive = 1"],
       ["retired = <<1, 2>>", "alive = 2"],
+    ],
+  },
+  {
+    // HACK-2097: `down --recover` after a lost foreground whose graph owner
+    // still runs and then stops itself (its publication reading `uncertain`
+    // mid-retirement), dies at any point of its run or its stop, or loses its
+    // publication. `negative` is the code before: a running selection whose
+    // stop found the owner gone refused without naming a working step.
+    // `no-settle` reselects without the bounded wait and refuses an owner
+    // still exiting. `unconfirmed-absent` accepts a retired publication
+    // without the stopped-receipt check and reports a false success.
+    name: "native-down-lost-frontend",
+    module: "DownLostFrontend",
+    states: 57,
+    invariant: "NoDeadEnd",
+    fields: ['pc = "refused"', 'why = "unnamed"', "reselected = FALSE"],
+    additionalControls: [
+      {
+        name: "no-settle",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', "reselected = TRUE"],
+      },
+      {
+        name: "unconfirmed-absent",
+        negative: true,
+        invariant: "DoneIsStopped",
+        fields: ['pc = "done"', 'graph = "ready"', "vanished = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-2775: a native authored foreground `hack up` whose frontend is
+    // killed (or whose terminal closes) while its detached graph owner runs a
+    // ready graph, then `hack down`. `negative` is the code before: the owner
+    // ran on, and the down refused it without naming a step that works.
+    // `finished-publication` lets the owner retire its publication after its
+    // own stop, which leaves the dead-owner recovery nothing to select.
+    // `no-wait` refuses an owner still stopping without the bounded wait, and
+    // `ready-only` refuses the removed receipt of a ready run.
+    name: "native-authored-lost-frontend",
+    module: "AuthoredLostFrontend",
+    states: 40,
+    invariant: "NoDeadEnd",
+    fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+    additionalControls: [
+      {
+        name: "finished-publication",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = FALSE",
+        ],
+      },
+      {
+        name: "no-wait",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
+        alternativeWitnesses: [
+          ['pc = "refused"', 'why = "unnamed"', 'owner = "stopping"'],
+        ],
+      },
+      {
+        name: "ready-only",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pc = "refused"',
+          'why = "unnamed"',
+          'graph = "removed"',
+          "pub = TRUE",
+        ],
+      },
     ],
   },
   {
@@ -3142,6 +3904,146 @@ const contracts: readonly ModelContract[] = [
         invariant: "NoRestartOverLiveRun",
         fields: ["stoppedLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
       },
+      // HACK-2477: a plain `runtime down` refuses while a run is live; only
+      // `--force` stops the pool under it. Without the refusal the plain down
+      // stops the pool under a ready run.
+      {
+        name: "down-no-refusal",
+        negative: true,
+        invariant: "NoDownOverLiveRun",
+        fields: ["downOverLive = TRUE", 'pool = "stopped"', 'run = "ready"'],
+      },
+      // HACK-2715 (seen on a real VM): a native-authored project shares the pool.
+      // After `runtime down --force` (or a crash) each project comes back by its
+      // own commands (`CanComeUp`, `NativeCanComeUp`). Each control is `next`
+      // before the fix for one part: admission refused the native run of the
+      // ended boot, so the Compose start was refused for good; the native
+      // recovery accepted only its own boot; its down --recover did not start a
+      // stopped pool. The review of HACK-2715 adds a native start in progress
+      // (`preparing`), a run with boot-bound state that is refused by name
+      // (`NativeStranded`), and an owner that outlives the pool (seen on a real
+      // VM). Its controls: a start caught mid-way refused by admission and
+      // recovery; the live owner's stop same-boot only; `hack down` starting a
+      // stopped pool without checking the receipt first.
+      { name: "two-projects", negative: false, states: 12_290 },
+      {
+        name: "admission-ended-boot",
+        negative: true,
+        invariant: "CanComeUp",
+        fields: ['nrun = "preparing"', "nrunBoot = 1"],
+        alternativeWitnesses: [
+          ['nrun = "ready"', "nrunBoot = 1"],
+          ['nrun = "preparing"', "nrunBoot = 2"],
+          ['nrun = "ready"', "nrunBoot = 2"],
+        ],
+      },
+      {
+        name: "native-same-boot",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "running"', 'nrun = "preparing"', 'nowner = "dead"'],
+        alternativeWitnesses: [
+          ['pool = "running"', 'nrun = "ready"', 'nowner = "dead"'],
+        ],
+      },
+      {
+        name: "native-stopped-pool",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "stopped"', 'nrun = "preparing"', 'nowner = "dead"'],
+        alternativeWitnesses: [
+          ['pool = "stopped"', 'nrun = "ready"', 'nowner = "dead"'],
+          ['pool = "stopped"', 'nrun = "ready"', 'nowner = "live"'],
+        ],
+      },
+      {
+        name: "native-mid-start",
+        negative: true,
+        invariant: "CanComeUp",
+        fields: ['nrun = "preparing"', 'nowner = "dead"', "nbound = FALSE"],
+        alternativeWitnesses: [
+          ['nrun = "preparing"', 'nowner = "dead"', "nbound = TRUE"],
+        ],
+      },
+      {
+        name: "native-live-owner",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['pool = "running"', 'nrun = "ready"', 'nowner = "live"'],
+      },
+      {
+        name: "native-start-unchecked",
+        negative: true,
+        invariant: "NoWastedPoolStart",
+        fields: ["nwasted = TRUE", "nbound = TRUE", 'pool = "running"'],
+      },
+      // HACK-2715 review round 2: a boot-bound run of an ended boot is refused
+      // by name, but its live owner must still be asked to stop (that needs no
+      // pool). The old ordering refused before the stop on a stopped pool, so
+      // the owner and its publication stayed up: `NativeStranded` no longer
+      // accepts a live owner.
+      {
+        name: "native-bound-owner",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: [
+          'pool = "stopped"',
+          'nrun = "ready"',
+          'nowner = "live"',
+          "nbound = TRUE",
+        ],
+      },
+      // HACK-2715 review round 2 (real VM at c1dfac73): `hack down` started a
+      // stopped pool, then the live owner's stop did not confirm, and the run
+      // was left. The fix asks the owner to stop first, on the stopped pool,
+      // and settles the run by the dead-owner recovery in the same command.
+      {
+        name: "native-stop-after-start",
+        negative: true,
+        invariant: "DownConfirms",
+        fields: [
+          "nunconfirmed = TRUE",
+          'nowner = "dead"',
+          'nrun = "ready"',
+          'pool = "running"',
+        ],
+      },
+      // The same VM run: a native owner outlived `runtime down --force`. The fix
+      // makes the owner notice that its boot ended and exit, and `--force` waits.
+      {
+        name: "force-leaves-owner",
+        negative: true,
+        invariant: "NoOwnerLeftByForce",
+        fields: ["forcedOwner = TRUE", 'pool = "stopped"', 'nowner = "live"'],
+      },
+      // Codex P2 on #1257: a provider that died under the pool leaves its record
+      // `running`; only `hack native recover` moved such a pool on. The native
+      // `hack down` now runs `runtime recover` first, and owners count a provider
+      // proven gone as the end of their boot.
+      {
+        name: "native-down-on-crash",
+        negative: true,
+        invariant: "NativeDownActs",
+        fields: ['pool = "crashed"', 'nrun = "preparing"'],
+        alternativeWitnesses: [['pool = "crashed"', 'nrun = "ready"']],
+      },
+      // The real-VM regression at 3c88966f: an owner whose pool boot ended
+      // returned normally and released its admission lock, which the dead-owner
+      // recovery needs. It now ends as a crash would.
+      {
+        name: "owner-exits-released",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['nowner = "gone"', 'nrun = "ready"'],
+      },
+      // Review round 4 (High): a project with lifecycle hooks took the hook path
+      // once its pool boot ended and released the admission lock the same way.
+      {
+        name: "hook-owner-exits-released",
+        negative: true,
+        invariant: "NativeCanComeUp",
+        fields: ['nowner = "gone"', 'nrun = "ready"', "nhooks = TRUE"],
+      },
     ],
   },
   {
@@ -3186,6 +4088,248 @@ const contracts: readonly ModelContract[] = [
           "grace = 2",
           "graph = 3",
           "stopped = 3",
+        ],
+      },
+    ],
+  },
+  {
+    // HACK-2096: a foreground start outlives its lost VM by at most the check
+    // and the grace, and never ends as a lost VM once its graph has stopped.
+    // The negative control is the old unwatched foreground; armed-finishing
+    // keeps the watch armed while the start finishes after its graph stopped.
+    name: "foreground-pool-watch",
+    module: "ForegroundPoolWatch",
+    states: 117,
+    invariant: "BoundedExit",
+    fields: ['phase = "Serving"', "live = FALSE", "watching = FALSE", "t = 4"],
+    alternativeWitnesses: [
+      ['phase = "Starting"', "live = FALSE", "watching = FALSE", "t = 4"],
+      ['phase = "Stopping"', "live = FALSE", "watching = FALSE", "t = 4"],
+    ],
+    additionalControls: [
+      {
+        name: "armed-finishing",
+        negative: true,
+        invariant: "NoExitAfterGraphStopped",
+        fields: ['phase = "Exited"', "graphStopped = TRUE", "watching = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-2096: after a foreground up or restart loses its VM, every command
+    // its message names is accepted in order, and it withholds a command only
+    // where none works, whether the pool watch or the start's own error ends
+    // the start. The negative control is PR #1253 at cd0ebff10 (restart named
+    // by intent everywhere, lock left held, intent kept, generic error text,
+    // brought-back containers unrepaired); keep-intent, leak-lock,
+    // intent-message, generic-error and keep-leftover each restore one old
+    // rule, and withhold-preparing is a6c4cba (no command before ready).
+    // pinned-relay (HACK-2711), no-cross-boot (HACK-2714), failed-only
+    // (01ab67fa: only a `failed-retained` lost start) and withhold-requested
+    // (#1253's message on the fixed runtime) restore one rule of the runtime or
+    // message before the VM-loss recovery fix. live-relay (HACK-2731) is
+    // #1273's message once ready, which ignored an unsettled relay startup.
+    // no-cross-boot-stop (HACK-2746) is the runtime and message before a stop
+    // interrupted at `cleanup-intent` was finished across the boot, and
+    // old-stop-advice (HACK-2757) is that runtime with the message before.
+    // restart-recovers is the reachability witness of a recovered restart.
+    name: "foreground-loss-recovery",
+    module: "ForegroundLossRecovery",
+    states: 752,
+    invariant: "NoRefusedAdvice",
+    fields: ['outcome = "refused"', 'lostAt = "Preparing"'],
+    alternativeWitnesses: [['outcome = "refused"', 'lostAt = "Requested"']],
+    additionalControls: [
+      {
+        // a8705a39 on a real VM: the start's error wins the race with its
+        // own text, and `hack up` (image preparation's advice) refuses.
+        name: "generic-error",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'endedBy = "error"',
+          'msg = "genericUp"',
+          'lostAt = "Preparing"',
+        ],
+      },
+      {
+        // 38347515 (round-4 review): a lost-provider code alone counts as a
+        // lost VM, so an ordinary failure on a healthy VM gets lost-VM advice.
+        name: "code-without-veto",
+        negative: true,
+        invariant: "NoFalseLoss",
+        fields: ['endedBy = "ordinary"', 'lostAt = "Preparing"'],
+      },
+      {
+        // c624229e (round-5 review): only a running record's pid was read and
+        // any record naming the boot vetoed, so a provider that died with the
+        // record stuck mid-stop got the start error's own text.
+        name: "transitional-veto",
+        negative: true,
+        invariant: "NoMissedLoss",
+        fields: ['endedBy = "error"', "stale = TRUE", 'lostAt = "Preparing"'],
+      },
+      {
+        // Real-VM row 8: containers a lost VM brought back are not removed,
+        // so `hack down --recover` cannot confirm the cleanup.
+        name: "keep-leftover",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "leftover = TRUE",
+          'msg = "downUp"',
+          'lostAt = "Preparing"',
+        ],
+      },
+      {
+        name: "keep-intent",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        ...pendingRestartRefused("FALSE"),
+      },
+      {
+        name: "leak-lock",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        ...pendingRestartRefused("TRUE"),
+      },
+      {
+        // Only the intent rule differs, and only once ready: the restart lost
+        // at GraphReady is told `hack restart`, which refuses after down
+        // --recover retired its intent.
+        name: "intent-message",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'kind = "restart"',
+          'msg = "downRestart"',
+          'lostAt = "GraphReady"',
+          'intent = "none"',
+        ],
+      },
+      {
+        name: "withhold-preparing",
+        negative: true,
+        invariant: "NoNeedlessWithholding",
+        fields: ['msg = "inspect"', 'lostAt = "Preparing"'],
+      },
+      {
+        // HACK-2711 (real VM): a run with no published port proves its dead
+        // owner's relay only by a still-published endpoint, which the owner's
+        // unwind removed, so `hack down --recover` refuses
+        // (`relay_owner_refused`) once the run was requested.
+        name: "pinned-relay",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "ports = FALSE",
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+        alternativeWitnesses: [
+          [
+            'outcome = "refused"',
+            "ports = FALSE",
+            'msg = "downUp"',
+            'lostAt = "GraphReady"',
+          ],
+        ],
+      },
+      {
+        // HACK-2731 (#1273 review): the message once ready names
+        // `hack down --recover` for a run with no published port whose relay
+        // startup had not settled; the runtime refuses it
+        // (`relay_owner_refused`), since its no-route proof needs a settled
+        // relay.
+        name: "live-relay",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "ports = FALSE",
+          "settled = FALSE",
+          'msg = "downUp"',
+          'lostAt = "GraphReady"',
+        ],
+      },
+      {
+        // HACK-2746 (real VM, 3 of 3): Ctrl-C, then the VM lost while the
+        // receipt read `cleanup-intent`. The message named
+        // `hack down --recover`, which kept `runtime_not_running`, and
+        // `hack up` refused: no command got the run back.
+        name: "no-cross-boot-stop",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'msg = "downUp"',
+          'lostAt = "Stopping"',
+        ],
+      },
+      {
+        // HACK-2757 (review of #1290): the runtime that finishes an interrupted
+        // stop across the boot, with the message that always named the down.
+        // A stop whose dead relay owner cannot be proved (no persisted route
+        // and an unsettled relay startup) is then told `hack down --recover`,
+        // which the recovery refuses.
+        name: "old-stop-advice",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'msg = "downUp"',
+          'lostAt = "Stopping"',
+          "ports = FALSE",
+          "settled = FALSE",
+        ],
+      },
+      {
+        // HACK-2714 (real VM, row 2): no cross-boot retirement of a start lost
+        // before ready, so the down keeps `runtime_not_running`.
+        name: "no-cross-boot",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          "recorded = TRUE",
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+      },
+      {
+        // 01ab67fa (review of #1273): an owner killed mid-restore without its
+        // unwind leaves `restoring`, which that runtime did not admit, so the
+        // down --recover the message names is refused.
+        name: "failed-only",
+        negative: true,
+        invariant: "NoRefusedAdvice",
+        fields: [
+          'outcome = "refused"',
+          'left = "restoring"',
+          'msg = "downUp"',
+          'lostAt = "Requested"',
+        ],
+      },
+      {
+        // PR #1253's Requested message once the runtime retires that run: a
+        // recorded run is told no command though down --recover works.
+        name: "withhold-requested",
+        negative: true,
+        invariant: "NoNeedlessWithholding",
+        fields: ['msg = "inspect"', 'lostAt = "Requested"', "recorded = TRUE"],
+      },
+      {
+        name: "restart-recovers",
+        negative: true,
+        invariant: "NoRestartRecovery",
+        fields: ['kind = "restart"', 'outcome = "ok"', 'lostAt = "Preparing"'],
+        alternativeWitnesses: [
+          ['kind = "restart"', 'outcome = "ok"', 'lostAt = "GraphReady"'],
+          ['kind = "restart"', 'outcome = "ok"', 'lostAt = "Serving"'],
         ],
       },
     ],
@@ -3511,6 +4655,14 @@ const contracts: readonly ModelContract[] = [
           'recorded = "expired"',
           'chose = "recorded"',
         ],
+      },
+      {
+        // HACK-2534. Restores the separate digest pass a cached archive took
+        // before import; import's validation already hashes every byte.
+        name: "early-digest",
+        negative: true,
+        invariant: "CachedSingleRead",
+        fields: ['source = "cached"', "reads = 2"],
       },
       {
         name: "eviction",

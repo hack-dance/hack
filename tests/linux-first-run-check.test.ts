@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,8 +13,167 @@ import {
   parseCheckArgs,
   pathWithoutHack,
   renderStepTable,
+  runProcess,
 } from "../scripts/linux-first-run-check.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+
+const FIXTURE_SECRETS = [
+  "fixture-env-value",
+  "fixture-header-value",
+  "fixture-bearer-value",
+  "ghp_fixtureOnly",
+  "gho_fixtureOnly",
+  "github_pat_fixtureOnly",
+  "sk-fixtureOnly",
+  `AKIA${"1".repeat(16)}`,
+  `ASIA${"2".repeat(16)}`,
+  "fixture password with spaces",
+  "fixture-assigned-token",
+  "fixture-assigned-secret",
+] as const;
+
+test.skipIf(process.platform !== "linux").each([
+  ["initial install", false],
+  ["bind-address retry", true],
+] as const)(
+  "reports a failed %s with redacted tails and the real error (HACK-2798)",
+  async (_scenario, retry) => {
+    const dir = await mkdtemp(join(tmpdir(), "first-run-failure-"));
+    try {
+      const bin = join(dir, "bin");
+      const hack = join(dir, "hack-stub");
+      const scratch = join(dir, "check");
+      await mkdir(bin);
+      await writeFile(
+        join(bin, "docker"),
+        '#!/bin/sh\ncase "$1" in info) echo fixture;; network) exit 1;; esac\n',
+        { mode: 0o700 }
+      );
+      await writeFile(
+        hack,
+        `#!/bin/sh
+case "$*" in
+  --version) echo fixture;;
+  "global install --plan --json") echo '{}'; exit 3;;
+  "global install")
+    if ! docker compose version; then
+      echo 'E_DOCKER_UNAVAILABLE: Docker Compose v2 plugin missing' >&2
+      exit 1
+    fi
+    if [ -e "$HOME/bound" ]; then
+      echo '{"error":{"code":"E_FIXTURE_RETRY","message":"failed again"}}'
+      echo 'Error: later retry stderr' >&2
+      exit 8
+    fi
+    echo 'gum not installed (optional)'
+    i=1
+    while [ "$i" -le 90 ]; do
+      echo "stdout-line-$i"
+      echo "stderr-line-$i" >&2
+      i=$((i+1))
+    done
+    echo 'env value = ${FIXTURE_SECRETS[0]}'
+    echo 'Authorization: token ${FIXTURE_SECRETS[1]}'
+    echo 'Bearer ${FIXTURE_SECRETS[2]}'
+    echo '${FIXTURE_SECRETS.slice(3, 9).join(" ")}' >&2
+    echo 'password="${FIXTURE_SECRETS[9]}" token=${FIXTURE_SECRETS[10]} secret=${FIXTURE_SECRETS[11]}' >&2
+    printf '\\033[31mError: proxy pull denied\\033[0m\\n' >&2
+    echo 'optional check failed (optional)' >&2
+    echo '⠹ checking after error' >&2
+    echo '::error::fixture workflow command'
+    ${retry ? "echo 'try proxy.bind_address for a port conflict' >&2" : ""}
+    exit 7;;
+  "config set --global proxy.bind_address 127.0.0.1") touch "$HOME/bound";;
+  "daemon start") ${retry ? 'kill -TERM "$$"' : ":"};;
+  "daemon status --json") echo '{}';;
+  "update --check --json --observe") echo '{}';;
+  "native setup --json") echo '{"error":{"code":"E_UNSUPPORTED_PLATFORM"}}'; exit 1;;
+esac
+`,
+        { mode: 0o700 }
+      );
+      const result = spawnSyncBounded(
+        [
+          process.execPath,
+          join(import.meta.dir, "../scripts/linux-first-run-check.ts"),
+          "--hack",
+          hack,
+          "--scratch",
+          scratch,
+          "--reuse-global-stack",
+        ],
+        {
+          env: {
+            PATH: `${bin}:/usr/bin:/bin`,
+            FIRST_RUN_TEST_TOKEN: FIXTURE_SECRETS[0],
+          },
+          timeout: 10_000,
+        }
+      );
+      const stdout = result.stdout.toString();
+      const stderr = result.stderr.toString();
+      const report = await Bun.file(join(scratch, "report.md")).text();
+      expect(result.exitCode).toBe(1);
+      const installResult = retry ? "info" : "fail";
+      expect(stderr).toContain(
+        `${installResult.toUpperCase()} 2 global install (exit 7,`
+      );
+      expect(stdout).toContain(
+        `| ${installResult} | Error: proxy pull denied |`
+      );
+      if (retry) {
+        expect(stderr).toMatch(
+          /FAIL 2 global install \(after bind_address\) \(exit 8, .*\) E_FIXTURE_RETRY/
+        );
+        expect(stdout).toContain("| fail | E_FIXTURE_RETRY |");
+        expect(report).toContain("Exit code: 8 (reason: code)");
+        expect(report).toContain("Error: later retry stderr");
+        expect(report).toContain("Exit code: 143 (reason: signal SIGTERM)");
+      } else {
+        expect(report).not.toContain("after bind_address");
+      }
+      expect(report).toContain("<details>");
+      expect(stderr).toContain("\n| ::error::fixture workflow command\n");
+      expect(stdout).not.toContain("stdout-line-90");
+      for (const output of [stderr, report]) {
+        expect(output).toContain("Exit code: 7 (reason: code)");
+        expect(output).toContain("stdout:");
+        expect(output).toContain("stderr:");
+        expect(output).toContain("[earlier output omitted]");
+        expect(output).not.toMatch(/(?:stdout|stderr)-line-1\b/);
+        expect(output).toContain("stdout-line-90");
+        expect(output).toContain("stderr-line-90");
+        expect(output).toContain("[REDACTED]");
+        expect(output).not.toContain(String.fromCharCode(27));
+      }
+      for (const value of FIXTURE_SECRETS) {
+        expect(
+          [stdout, stderr, report].every((output) => !output.includes(value))
+        ).toBe(true);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15_000
+);
+
+test("distinguishes a process signal from its step limit", async () => {
+  const run = (command: string, timeoutMs: number) =>
+    runProcess({
+      argv: ["/bin/sh", "-c", command],
+      cwd: "/",
+      env: { PATH: "/usr/bin:/bin" },
+      timeoutMs,
+    });
+  const signaled = await run("kill -TERM $$", 1000);
+  expect(signaled.signal).toBe("SIGTERM");
+  expect(signaled.killedAtLimitMs).toBeNull();
+  const limited = await run("echo waiting; exec sleep 20", 100);
+  expect(limited.signal).toBe("SIGKILL");
+  expect(limited.killedAtLimitMs).toBe(100);
+  expect(limited.stdout).toBe("waiting\n");
+});
 
 test("the no-Compose docker wrapper rejects only compose and runs the real CLI otherwise (HACK-2673)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "first-run-no-compose-"));

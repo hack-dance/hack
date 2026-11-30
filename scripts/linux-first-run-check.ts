@@ -10,7 +10,7 @@
  * checks, routed HTTPS against Hack's CA, env and a secret (never printed),
  * host exec, a branch instance, foreground `up` with Ctrl-C in a pty, the
  * daemon, the update check and `native setup`. It prints one Markdown table
- * (step, command, exit, seconds, result) and writes it to `<scratch>/report.md`.
+ * and redacted failure details, and writes both to `<scratch>/report.md`.
  *
  * Usage:
  *   bun scripts/linux-first-run-check.ts --hack /abs/dist/hack --scratch /abs/new/dir \
@@ -46,6 +46,8 @@ import { randomBytes } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { chmod, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
+import { isRecord } from "../src/lib/guards.ts";
 import { LINUX_INSTALLED_NOTE } from "./installer/bootstrap.ts";
 
 export type StepResult = "pass" | "fail" | "info";
@@ -231,6 +233,7 @@ export function renderStepTable(steps: readonly StepRecord[]): string {
 
 type Ran = {
   readonly exit: number | null;
+  readonly signal: NodeJS.Signals | number | null;
   readonly stdout: string;
   readonly stderr: string;
   readonly seconds: number;
@@ -238,7 +241,7 @@ type Ran = {
   readonly killedAtLimitMs: number | null;
 };
 
-async function runProcess(opts: {
+export async function runProcess(opts: {
   readonly argv: readonly string[];
   readonly env: Record<string, string>;
   readonly cwd: string;
@@ -255,24 +258,35 @@ async function runProcess(opts: {
         : new TextEncoder().encode(opts.stdin),
     stdout: "pipe",
     stderr: "pipe",
-    timeout: opts.timeoutMs,
+    detached: true,
   });
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  const exit = await proc.exited;
-  const elapsedMs = performance.now() - started;
-  // Bun kills the command with a signal when `timeout` expires.
-  const killedAtLimit =
-    proc.signalCode !== null && elapsedMs >= opts.timeoutMs - 1000;
-  return {
-    exit,
-    stdout,
-    stderr,
-    seconds: elapsedMs / 1000,
-    killedAtLimitMs: killedAtLimit ? opts.timeoutMs : null,
-  };
+  let killedAtLimitMs: number | null = null;
+  const timer = setTimeout(() => {
+    try {
+      // Descendants may still hold the output pipes after the direct child exits.
+      process.kill(-proc.pid, "SIGKILL");
+      killedAtLimitMs = opts.timeoutMs;
+    } catch {
+      // The command group has already exited.
+    }
+  }, opts.timeoutMs);
+  try {
+    const [stdout, stderr, exit] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return {
+      exit,
+      signal: proc.signalCode,
+      stdout,
+      stderr,
+      seconds: (performance.now() - started) / 1000,
+      killedAtLimitMs,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -334,14 +348,83 @@ export function groupWritableAncestors(path: string): string[] {
   }
 }
 
-const ANSI = /\x1b\[[0-9;?]*[a-zA-Z]/g;
-
 function plain(text: string): string {
-  return text.replace(ANSI, "");
+  return stripVTControlCharacters(text);
 }
+
+const SENSITIVE_ENV = /TOKEN|SECRET|KEY|PASSWORD/i;
+const REDACTED = "[REDACTED]";
+const AUTH_HEADER =
+  /(["']?\b(?:proxy-)?authorization["']?\s*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]*)/gi;
+const BEARER = /(\bbearer[ \t]+)[^\s"'<>]+/gi;
+const CREDENTIAL_FIELD =
+  /(["']?\b[\w-]*(?:password|token|secret|api[-_]?key|access[-_]?key)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"'<>]+)/gi;
+const CREDENTIAL_TOKEN =
+  /\b(?:gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+|sk-[a-z0-9_-]+|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)/gi;
+const URL_CREDENTIALS = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/gi;
+
+function redact(text: string, values: ReadonlySet<string>): string {
+  let safe = plain(text);
+  // Match full values before splitting lines or applying the credential patterns.
+  for (const value of [...values].sort((a, b) => b.length - a.length)) {
+    safe = safe.replaceAll(value, REDACTED);
+  }
+  return safe
+    .replace(AUTH_HEADER, `$1${REDACTED}`)
+    .replace(BEARER, `$1${REDACTED}`)
+    .replace(CREDENTIAL_FIELD, `$1${REDACTED}`)
+    .replace(CREDENTIAL_TOKEN, REDACTED)
+    .replace(URL_CREDENTIALS, `$1${REDACTED}@`)
+    .replace(/\r\n?/g, "\n");
+}
+
+function addSecret(values: Set<string>, value: string): void {
+  const stripped = plain(value);
+  if (stripped !== "") {
+    values.add(stripped);
+    values.add(JSON.stringify(stripped).slice(1, -1));
+  }
+}
+
+function environmentSecrets(
+  env: NodeJS.ProcessEnv,
+  values = new Set<string>()
+): Set<string> {
+  for (const [name, value] of Object.entries(env)) {
+    if (value && SENSITIVE_ENV.test(name)) {
+      addSecret(values, value);
+    }
+  }
+  return values;
+}
+
+const OUTPUT_TAIL_LINES = 80;
+const OUTPUT_TAIL_CHARS = 16_000;
+
+function outputTail(text: string): string {
+  const lines = text.trimEnd().split("\n");
+  const tail = lines.slice(-OUTPUT_TAIL_LINES).join("\n");
+  const truncated =
+    lines.length > OUTPUT_TAIL_LINES || tail.length > OUTPUT_TAIL_CHARS;
+  return `${truncated ? "[earlier output omitted]\n" : ""}${tail.slice(-OUTPUT_TAIL_CHARS) || "(empty)"}`;
+}
+
+function processExitReason(ran: Ran): string {
+  if (ran.killedAtLimitMs !== null) {
+    return `killed by the step limit (${ran.killedAtLimitMs / 1000}s)`;
+  }
+  return ran.signal === null ? "code" : `signal ${ran.signal}`;
+}
+
+type StepVerdict = {
+  readonly ok: boolean | "info";
+  readonly note: string;
+};
 
 class FirstRun {
   readonly steps: StepRecord[] = [];
+  readonly failures: string[] = [];
+  private readonly secretValues = environmentSecrets(process.env);
   readonly home: string;
   readonly project: string;
   readonly repo: string;
@@ -384,14 +467,69 @@ class FirstRun {
     };
   }
 
+  rememberSecret(value: string): void {
+    addSecret(this.secretValues, value);
+  }
+
   record(
     step: Omit<StepRecord, "seconds"> & { readonly seconds?: number }
   ): void {
-    const full = { ...step, seconds: step.seconds ?? 0 };
+    const full = {
+      ...step,
+      step: redact(step.step, this.secretValues),
+      command: redact(step.command, this.secretValues),
+      note: redact(step.note, this.secretValues)
+        .replaceAll("\n", " ")
+        .slice(0, 160),
+      seconds: step.seconds ?? 0,
+    };
     this.steps.push(full);
     process.stderr.write(
       `${full.result.toUpperCase()} ${full.step} (exit ${full.exit ?? "-"}, ${full.seconds.toFixed(1)}s) ${full.note}\n`
     );
+  }
+
+  recordProcess(
+    step: string,
+    command: string,
+    ran: Ran,
+    verdict: StepVerdict,
+    showFailure = false
+  ): void {
+    const interrupted = ran.killedAtLimitMs !== null || ran.signal !== null;
+    const failed = interrupted || verdict.ok === false;
+    const result = failed ? "fail" : verdict.ok === "info" ? "info" : "pass";
+    let note = verdict.note;
+    if (failed || showFailure) {
+      const stdout = redact(ran.stdout, this.secretValues);
+      const stderr = redact(ran.stderr, this.secretValues);
+      const reason = processExitReason(ran);
+      const error = errorCode(ran);
+      note = interrupted
+        ? reason
+        : (error ??
+          lastErrorLine({ stdout, stderr }) ??
+          (note || "no error message"));
+      const details = [
+        redact(`${step} (${command})`, this.secretValues),
+        `Exit code: ${ran.exit ?? "none"} (reason: ${reason})`,
+        "stdout:",
+        outputTail(stdout),
+        "stderr:",
+        outputTail(stderr),
+      ].join("\n");
+      this.failures.push(details);
+      // Prefix every line so subprocess text cannot become a CI workflow command.
+      process.stderr.write(`${prefixLines(details, "| ")}\n`);
+    }
+    this.record({
+      step,
+      command,
+      exit: ran.exit,
+      seconds: ran.seconds,
+      result,
+      note,
+    });
   }
 
   async hack(
@@ -402,6 +540,9 @@ class FirstRun {
       readonly env?: Record<string, string>;
     }
   ): Promise<Ran> {
+    if (opts?.env !== undefined) {
+      environmentSecrets(opts.env, this.secretValues);
+    }
     return await runProcess({
       argv: [this.opts.hack, ...args],
       env: { ...this.env, ...opts?.env },
@@ -424,28 +565,23 @@ class FirstRun {
   async step(
     name: string,
     args: readonly string[],
-    check: (ran: Ran) => {
-      readonly ok: boolean | "info";
-      readonly note: string;
-    },
-    opts?: { readonly stdin?: string; readonly display?: string }
+    check: (ran: Ran) => StepVerdict,
+    opts?: {
+      readonly stdin?: string;
+      readonly display?: string;
+      readonly showFailure?: boolean;
+    }
   ): Promise<Ran> {
     const ran = await this.hack(args, { stdin: opts?.stdin });
-    const verdict =
-      ran.killedAtLimitMs === null
-        ? check(ran)
-        : {
-            ok: false,
-            note: `killed by the check's ${Math.round(ran.killedAtLimitMs / 60_000)}-minute command limit, not a Hack result`,
-          };
-    this.record({
-      step: name,
-      command: opts?.display ?? `hack ${args.join(" ")}`,
-      exit: ran.exit,
-      seconds: ran.seconds,
-      result: verdict.ok === "info" ? "info" : verdict.ok ? "pass" : "fail",
-      note: verdict.note,
-    });
+    this.recordProcess(
+      name,
+      opts?.display ?? `hack ${args.join(" ")}`,
+      ran,
+      ran.killedAtLimitMs !== null || ran.signal !== null
+        ? { ok: false, note: "" }
+        : check(ran),
+      opts?.showFailure === true && ran.exit !== 0
+    );
     return ran;
   }
 }
@@ -462,7 +598,7 @@ function oneJson(
     };
   }
   if (ran.exit !== 0) {
-    return { ok: false, note: `one JSON value; ${firstError(ran)}` };
+    return { ok: false, note: "one JSON value with an unsuccessful exit" };
   }
   const problem = extra?.(JSON.parse(ran.stdout)) ?? null;
   return problem === null
@@ -470,20 +606,66 @@ function oneJson(
     : { ok: false, note: problem };
 }
 
-function firstError(ran: Ran): string {
+function jsonErrorCode(text: string): string | null {
   try {
-    const value = JSON.parse(ran.stdout) as { error?: { code?: string } };
-    if (value.error?.code) {
-      return value.error.code;
+    const value: unknown = JSON.parse(text);
+    if (isRecord(value)) {
+      const error = value.error;
+      if (
+        isRecord(error) &&
+        typeof error.code === "string" &&
+        error.code.trim() !== ""
+      ) {
+        return error.code;
+      }
     }
   } catch {
-    // Not JSON.
+    // Mixed output can have a JSON error on its own line.
   }
-  const line = plain(`${ran.stdout}\n${ran.stderr}`)
+  return null;
+}
+
+function errorCode(ran: Pick<Ran, "stdout" | "stderr">): string | null {
+  const stdout = plain(ran.stdout);
+  const stderr = plain(ran.stderr);
+  for (const candidate of [
+    stdout,
+    stderr,
+    ...`${stdout}\n${stderr}`.split(/\r?\n/).reverse(),
+  ]) {
+    if (!candidate.trimStart().startsWith("{")) {
+      continue;
+    }
+    const code = jsonErrorCode(candidate);
+    if (code !== null) {
+      return code;
+    }
+  }
+  return null;
+}
+
+const ERROR_LINE = /\b(?:error|failed|denied|timeout)\b|\bE_[A-Z_]+\b/i;
+const SPINNER_LINE = /^[⠁-⣿]/u;
+
+function lastErrorLine(ran: Pick<Ran, "stdout" | "stderr">): string | null {
+  const lines = `${ran.stdout}\n${ran.stderr}`.split(/\r\n?|\n/);
+  for (const raw of lines.reverse()) {
+    const line = raw.replace(/^[│■▲◆●◇\s]+/, "").trim();
+    if (
+      !(SPINNER_LINE.test(line) || line.toLowerCase().includes("(optional)")) &&
+      ERROR_LINE.test(line)
+    ) {
+      return line;
+    }
+  }
+  return null;
+}
+
+function prefixLines(text: string, prefix: string): string {
+  return text
     .split("\n")
-    .map((l) => l.replace(/^[│■▲◆●◇\s]+/, "").trim())
-    .find((l) => l.length > 0);
-  return line ? line.slice(0, 160) : "no output";
+    .map((line) => prefix + line)
+    .join("\n");
 }
 
 const LOGGING_PROJECT = "hack-logging";
@@ -797,7 +979,7 @@ export function noComposeInstallVerdict(ran: {
     ? { ok: true, note: "E_DOCKER_UNAVAILABLE names the Compose plugin" }
     : {
         ok: false,
-        note: `did not name the plugin: ${firstError({ ...ran, seconds: 0, killedAtLimitMs: null })}`,
+        note: "did not name the plugin",
       };
 }
 
@@ -833,18 +1015,7 @@ async function composePluginMissingStep(run: FirstRun): Promise<void> {
       env: { PATH: `${bin}:${run.env.PATH}` },
       timeoutMs: 300_000,
     });
-    const verdict =
-      ran.killedAtLimitMs === null
-        ? noComposeInstallVerdict(ran)
-        : { ok: false, note: "killed by the step's command limit" };
-    run.record({
-      step: name,
-      command,
-      exit: ran.exit,
-      seconds: ran.seconds,
-      result: verdict.ok ? "pass" : "fail",
-      note: verdict.note,
-    });
+    run.recordProcess(name, command, ran, noComposeInstallVerdict(ran));
   } finally {
     await rm(bin, { recursive: true, force: true });
   }
@@ -853,7 +1024,7 @@ async function composePluginMissingStep(run: FirstRun): Promise<void> {
 async function globalSetup(run: FirstRun): Promise<boolean> {
   await run.step("2 doctor (fresh)", ["doctor"], (r) => ({
     ok: "info",
-    note: `exit ${r.exit}: ${firstError(r)}`,
+    note: `exit ${r.exit}`,
   }));
   await run.step(
     "2 global install --plan --json",
@@ -870,20 +1041,13 @@ async function globalSetup(run: FirstRun): Promise<boolean> {
     "2 global install",
     ["global", "install"],
     (r) => ({
-      ok: "info",
-      note:
-        r.exit === 0
-          ? "proxy started"
-          : plain(r.stdout + r.stderr).includes("proxy.bind_address")
-            ? "proxy could not publish 80/443; the error names proxy.bind_address"
-            : firstError(r),
-    })
+      ok: r.exit === 0 ? true : hasBindHint(r) ? "info" : false,
+      note: r.exit === 0 ? "proxy started" : "",
+    }),
+    { showFailure: true }
   );
   let ok = install.exit === 0;
-  if (
-    !ok &&
-    plain(install.stdout + install.stderr).includes("proxy.bind_address")
-  ) {
+  if (!ok && hasBindHint(install)) {
     await run.step(
       "2 config set proxy.bind_address 127.0.0.1",
       ["config", "set", "--global", "proxy.bind_address", "127.0.0.1"],
@@ -894,15 +1058,10 @@ async function globalSetup(run: FirstRun): Promise<boolean> {
       ["global", "install"],
       (r) => ({
         ok: r.exit === 0,
-        note: r.exit === 0 ? "proxy started on loopback" : firstError(r),
+        note: r.exit === 0 ? "proxy started on loopback" : "",
       })
     );
     ok = retry.exit === 0;
-  } else if (!ok) {
-    const last = run.steps.pop();
-    if (last) {
-      run.steps.push({ ...last, result: "fail" });
-    }
   }
   const caddy = await run.sh([
     "docker",
@@ -943,6 +1102,14 @@ async function globalSetup(run: FirstRun): Promise<boolean> {
     return { ok: "info", note: `root step not run; Hack reports code=${code}` };
   });
   return ok;
+}
+
+function hasBindHint(ran: Ran): boolean {
+  return (
+    ran.signal === null &&
+    ran.killedAtLimitMs === null &&
+    plain(`${ran.stdout}\n${ran.stderr}`).includes("proxy.bind_address")
+  );
 }
 
 async function checkGlobalContainers(
@@ -1015,7 +1182,7 @@ async function loggingFlow(run: FirstRun): Promise<void> {
     ["config", "set", "--global", "proxy.bind_address", "127.0.0.1"],
     (r) => ({
       ok: r.exit === 0,
-      note: r.exit === 0 ? "loopback before logging" : firstError(r),
+      note: r.exit === 0 ? "loopback before logging" : "",
     })
   );
   if (bound.exit !== 0) {
@@ -1027,7 +1194,7 @@ async function loggingFlow(run: FirstRun): Promise<void> {
     ["global", "install"],
     (r) => ({
       ok: r.exit === 0,
-      note: r.exit === 0 ? "proxy restarted on loopback" : firstError(r),
+      note: r.exit === 0 ? "proxy restarted on loopback" : "",
     })
   );
   if (installed.exit !== 0 || !(await proxyOnLoopback(run, "before logging"))) {
@@ -1037,7 +1204,7 @@ async function loggingFlow(run: FirstRun): Promise<void> {
     const flag = logging === "on" ? "--logging" : "--no-logging";
     await run.step(`7 global up ${flag}`, ["global", "up", flag], (r) => ({
       ok: r.exit === 0,
-      note: r.exit === 0 ? `logging turned ${logging}` : firstError(r),
+      note: r.exit === 0 ? `logging turned ${logging}` : "",
     }));
     await checkGlobalContainers(run, {
       step: `7 global containers, logging ${logging}`,
@@ -1053,7 +1220,7 @@ async function projectFlow(run: FirstRun, ca: string): Promise<void> {
     ["init", "--path", run.repo, "--auto", "--manual", "--name", run.project],
     (r) => ({
       ok: r.exit === 0,
-      note: r.exit === 0 ? ".hack/ written" : firstError(r),
+      note: r.exit === 0 ? ".hack/ written" : "",
     }),
     { display: "hack init --path <fixture> --auto --manual --name lq-<id>" }
   );
@@ -1143,6 +1310,7 @@ async function envFlow(run: FirstRun): Promise<void> {
     (r) => ({ ok: r.exit === 0, note: "" })
   );
   const secret = `s-${randomBytes(12).toString("hex")}`;
+  run.rememberSecret(secret);
   // Kept in a private file so no later command carries it in argv.
   const expectedFile = join(run.opts.scratch, "tmp", "expected-secret");
   await writeFile(expectedFile, secret, { mode: 0o600 });
@@ -1208,17 +1376,12 @@ async function branchFlow(run: FirstRun, ca: string): Promise<void> {
     (r) => oneJson(r)
   );
   const mainRan = await main;
-  run.record({
-    step: "5 up -d --json (main, concurrent)",
-    command: "hack up -d --json",
-    exit: mainRan.exit,
-    seconds: mainRan.seconds,
-    result: oneJson(mainRan).ok ? "pass" : "fail",
-    note:
-      mainRan.killedAtLimitMs === null
-        ? oneJson(mainRan).note
-        : `killed by the check's ${Math.round(mainRan.killedAtLimitMs / 60_000)}-minute command limit, not a Hack result`,
-  });
+  run.recordProcess(
+    "5 up -d --json (main, concurrent)",
+    "hack up -d --json",
+    mainRan,
+    oneJson(mainRan)
+  );
   for (const host of [
     `${run.project}.hack.local`,
     `b1.${run.project}.hack.local`,
@@ -1231,7 +1394,7 @@ async function branchFlow(run: FirstRun, ca: string): Promise<void> {
       exit: r.exit,
       seconds: r.seconds,
       result: r.stdout.trim().endsWith("200") && greeting ? "pass" : "fail",
-      note: greeting ? "200, env reached web" : r.stdout.trim().slice(-60),
+      note: greeting ? "200, env reached web" : r.stdout.trim(),
     });
   }
   await run.step(
@@ -1254,14 +1417,16 @@ async function foregroundInterrupt(run: FirstRun): Promise<void> {
     return;
   }
   const started = performance.now();
-  const log = join(run.opts.scratch, "fg-up.log");
-  const proc = Bun.spawn(["script", "-qfec", `${run.opts.hack} up`, log], {
-    cwd: run.repo,
-    env: run.env,
-    stdin: "pipe",
-    stdout: "ignore",
-    stderr: "ignore",
-  });
+  const proc = Bun.spawn(
+    ["script", "-qfec", `${run.opts.hack} up`, "/dev/null"],
+    {
+      cwd: run.repo,
+      env: run.env,
+      stdin: "pipe",
+      stdout: "ignore",
+      stderr: "ignore",
+    }
+  );
   const worker = `${run.project}-worker-1`;
   const deadline = Date.now() + (run.opts.oneShotSeconds + 180) * 1000;
   let state = "";
@@ -1343,15 +1508,7 @@ async function installerStep(
     cwd: run.opts.scratch,
     timeoutMs: 1_800_000,
   });
-  const verdict = opts.check(ran);
-  run.record({
-    step: opts.step,
-    command: opts.display,
-    exit: ran.exit,
-    seconds: ran.seconds,
-    result: verdict.ok ? "pass" : "fail",
-    note: verdict.note,
-  });
+  run.recordProcess(opts.step, opts.display, ran, opts.check(ran));
   return ran;
 }
 
@@ -1420,7 +1577,7 @@ async function installFlow(
         note:
           r.exit === 0
             ? `installed under ~/.hack-next without sudo; ${noted ? "says the native backend is macOS only" : "does NOT say the native backend is macOS only"}`
-            : firstError(r),
+            : "",
       };
     },
   });
@@ -1474,7 +1631,7 @@ async function managerFlow(run: FirstRun): Promise<void> {
       note:
         selectedVersion(r.stdout) === null
           ? "no candidate selected; bundle kept"
-          : firstError(r),
+          : "candidate still selected",
     }),
   });
   await installerStep(run, {
@@ -1483,7 +1640,7 @@ async function managerFlow(run: FirstRun): Promise<void> {
     argv: [run.opts.hack, "--version"],
     check: (r) => ({
       ok: r.exit !== 0 && r.stderr.includes("No candidate selected"),
-      note: r.exit === 0 ? "ran a deselected candidate" : firstError(r),
+      note: r.exit === 0 ? "ran a deselected candidate" : "launcher refused",
     }),
   });
   await installerStep(run, {
@@ -1495,7 +1652,7 @@ async function managerFlow(run: FirstRun): Promise<void> {
       note:
         selectedVersion(r.stdout) === before
           ? `selected ${String(before)} again`
-          : firstError(r),
+          : "previous candidate was not selected",
     }),
   });
   await installerStep(run, {
@@ -1516,7 +1673,7 @@ async function managerFlow(run: FirstRun): Promise<void> {
     argv: manager(["uninstall", "--apply"]),
     check: (r) => ({
       ok: r.exit === 0 && r.stdout.includes('"applied":true'),
-      note: r.exit === 0 ? "channel moved aside" : firstError(r),
+      note: r.exit === 0 ? "channel moved aside" : "",
     }),
   });
   const left = (await readdir(run.home).catch(() => [])).filter((name) =>
@@ -1541,7 +1698,7 @@ async function managerFlow(run: FirstRun): Promise<void> {
 async function daemonFlow(run: FirstRun): Promise<void> {
   await run.step("6 daemon start", ["daemon", "start"], (r) => ({
     ok: r.exit === 0,
-    note: r.exit === 0 ? "started" : firstError(r),
+    note: r.exit === 0 ? "started" : "",
   }));
   await run.step(
     "6 daemon status --json",
@@ -1676,22 +1833,30 @@ export async function main(argv: readonly string[]): Promise<number> {
   await chmod(run.home, 0o700);
   await mkdir(join(opts.scratch, "tmp"), { mode: 0o700 });
   await mkdir(run.repo, { mode: 0o700 });
-  let cleaned = false;
+  let passedPreflight = false;
   const installed =
     opts.installer === undefined
       ? true
       : await installFlow(run, opts.installer).catch(() => false);
   const version = await run.hack(["--version"]).catch(() => null);
-  run.record({
-    step: "1 version",
-    command: `${opts.installer === undefined ? "hack" : "hack-next"} --version`,
-    exit: version?.exit ?? null,
-    seconds: version?.seconds,
-    result: version?.exit === 0 ? "info" : "fail",
-    note: version?.stdout.trim() ?? "not runnable",
-  });
+  const versionCommand = `${opts.installer === undefined ? "hack" : "hack-next"} --version`;
+  if (version === null) {
+    run.record({
+      step: "1 version",
+      command: versionCommand,
+      exit: null,
+      result: "fail",
+      note: "not runnable",
+    });
+  } else {
+    run.recordProcess("1 version", versionCommand, version, {
+      ok: version.exit === 0 ? "info" : false,
+      note: version.exit === 0 ? version.stdout.trim() : "",
+    });
+  }
   try {
-    if (version?.exit === 0 && (await preflight(run))) {
+    passedPreflight = version?.exit === 0 && (await preflight(run));
+    if (passedPreflight) {
       await writeFixture(run);
       if (await globalSetup(run)) {
         const ca = (await run.hack(["global", "ca"])).stdout.trim();
@@ -1705,11 +1870,8 @@ export async function main(argv: readonly string[]): Promise<number> {
       await closingFlow(run);
     }
   } finally {
-    if (
-      run.steps.some((s) => s.step === "0 preflight" && s.result !== "fail")
-    ) {
+    if (passedPreflight) {
       await cleanup(run);
-      cleaned = true;
     }
     // Last: the uninstall moves the channel, and with it the CLI under test.
     if (opts.installer !== undefined && installed && version?.exit === 0) {
@@ -1717,15 +1879,37 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     // As before installer mode existed, a run that failed preflight keeps
     // its scratch; installer mode has installed into it by then, so it clears.
-    if (!opts.keep && (cleaned || opts.installer !== undefined)) {
+    if (!opts.keep && (passedPreflight || opts.installer !== undefined)) {
       await rm(run.home, { recursive: true, force: true });
       await rm(run.repo, { recursive: true, force: true });
     }
   }
+  return await writeReport(run);
+}
+
+async function writeReport(run: FirstRun): Promise<number> {
   const table = renderStepTable(run.steps);
   const failed = run.steps.filter((s) => s.result === "fail").length;
   const summary = `${failed === 0 ? "PASS" : "FAIL"}: ${run.steps.length} steps, ${failed} failed. Root steps (Linux DNS, system trust) were not run.`;
-  await writeFile(join(opts.scratch, "report.md"), `${summary}\n\n${table}\n`);
+  const appendix =
+    run.failures.length === 0
+      ? ""
+      : [
+          "",
+          "## Command failure details",
+          "",
+          "<details>",
+          "<summary>Redacted stdout, stderr and exit reasons</summary>",
+          "",
+          prefixLines(run.failures.join("\n\n"), "    "),
+          "",
+          "</details>",
+          "",
+        ].join("\n");
+  await writeFile(
+    join(run.opts.scratch, "report.md"),
+    `${summary}\n\n${table}\n${appendix}`
+  );
   process.stdout.write(`${table}\n\n${summary}\n`);
   return failed === 0 ? 0 : 1;
 }
@@ -1734,9 +1918,9 @@ if (import.meta.main) {
   try {
     process.exit(await main(Bun.argv.slice(2)));
   } catch (error) {
-    process.stderr.write(
-      `${error instanceof Error ? error.message : String(error)}\n`
-    );
+    const message = error instanceof Error ? error.message : String(error);
+    const safe = redact(message, environmentSecrets(process.env));
+    process.stderr.write(`${prefixLines(safe, "first-run check: ")}\n`);
     process.exit(2);
   }
 }

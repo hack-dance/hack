@@ -21,6 +21,22 @@ const create = [
 const absent = { exitCode: 1, stdout: "", stderr: "network not found" };
 const conflict = { exitCode: 1, stdout: "", stderr: "pool overlaps" };
 
+test("uses an already present ingress network without trying to create it", async () => {
+  const calls: (readonly string[])[] = [];
+  const result = await ensureGlobalDockerNetwork(ingress, (argv) => {
+    calls.push(argv);
+    return Promise.resolve({
+      exitCode: 0,
+      stdout: JSON.stringify([
+        { IPAM: { Config: [{ Subnet: ingress.subnet }] } },
+      ]),
+      stderr: "",
+    });
+  });
+  expect(result).toEqual({ hasSubnet: true });
+  expect(calls).toEqual([inspect]);
+});
+
 test.each([
   [ingress.subnet, true],
   ["172.31.0.0/24", false],

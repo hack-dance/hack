@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -30,6 +30,8 @@ const FIXTURE_SECRETS = [
   "fixture password with spaces",
   "fixture-assigned-token",
   "fixture-assigned-secret",
+  "fixture-url-userinfo",
+  "fixture-docker-auth",
 ] as const;
 
 test.skipIf(process.platform !== "linux").each([
@@ -73,10 +75,13 @@ case "$*" in
       i=$((i+1))
     done
     echo 'env value = ${FIXTURE_SECRETS[0]}'
+    echo 'status code 1, keymap us, short=x7'
+    echo 'https://${FIXTURE_SECRETS[12]}@registry.example/v2/'
     echo 'Authorization: token ${FIXTURE_SECRETS[1]}'
     echo 'Bearer ${FIXTURE_SECRETS[2]}'
     echo '${FIXTURE_SECRETS.slice(3, 9).join(" ")}' >&2
     echo 'password="${FIXTURE_SECRETS[9]}" token=${FIXTURE_SECRETS[10]} secret=${FIXTURE_SECRETS[11]}' >&2
+    echo '{"auth":"${FIXTURE_SECRETS[13]}"}' >&2
     printf '\\033[31mError: proxy pull denied\\033[0m\\n' >&2
     echo 'optional check failed (optional)' >&2
     echo '⠹ checking after error' >&2
@@ -85,7 +90,7 @@ case "$*" in
     exit 7;;
   "config set --global proxy.bind_address 127.0.0.1") touch "$HOME/bound";;
   "daemon start") ${retry ? 'kill -TERM "$$"' : ":"};;
-  "daemon status --json") echo '{}';;
+  "daemon status --json") printf '{}\\n{}\\n'; echo 'Error: old status message' >&2;;
   "update --check --json --observe") echo '{}';;
   "native setup --json") echo '{"error":{"code":"E_UNSUPPORTED_PLATFORM"}}'; exit 1;;
 esac
@@ -106,6 +111,9 @@ esac
           env: {
             PATH: `${bin}:/usr/bin:/bin`,
             FIRST_RUN_TEST_TOKEN: FIXTURE_SECRETS[0],
+            FIRST_RUN_SHORT_SECRET: "x7",
+            KEYTIMEOUT: "1",
+            KEYMAP: "us",
           },
           timeout: 10_000,
         }
@@ -133,6 +141,11 @@ esac
         expect(report).not.toContain("after bind_address");
       }
       expect(report).toContain("<details>");
+      expect(stdout).toContain("| 1 version |");
+      expect(stdout).toMatch(
+        /\| 6 daemon status --json \| .* \| 0 \| .* \| fail \| not one JSON value \|/
+      );
+      expect(stderr).toContain("Error: old status message");
       expect(stderr).toContain("\n| ::error::fixture workflow command\n");
       expect(stdout).not.toContain("stdout-line-90");
       for (const output of [stderr, report]) {
@@ -143,6 +156,9 @@ esac
         expect(output).not.toMatch(/(?:stdout|stderr)-line-1\b/);
         expect(output).toContain("stdout-line-90");
         expect(output).toContain("stderr-line-90");
+        expect(output).toContain(
+          "status code [REDACTED], keymap [REDACTED], short=[REDACTED]"
+        );
         expect(output).toContain("[REDACTED]");
         expect(output).not.toContain(String.fromCharCode(27));
       }
@@ -174,6 +190,150 @@ test("distinguishes a process signal from its step limit", async () => {
   expect(limited.killedAtLimitMs).toBe(100);
   expect(limited.stdout).toBe("waiting\n");
 });
+
+test.skipIf(process.platform !== "linux")(
+  "keeps a mismatched secret out of diagnostics and reports a failed PTY command",
+  async () => {
+    const unexpected = "fixture-unexpected-env-get-value";
+    const dir = await mkdtemp(join(tmpdir(), "first-run-sensitive-"));
+    try {
+      const bin = join(dir, "bin");
+      const hack = join(dir, "hack-stub");
+      const scratch = join(dir, "check");
+      await mkdir(bin);
+      await writeFile(
+        join(bin, "docker"),
+        `#!/bin/sh
+case "$1 $2" in
+  "info --format") echo fixture;;
+  "network inspect") exit 1;;
+  "inspect hack-dev-proxy-caddy-1") echo 'hack-dev=172.30.0.2';;
+esac
+`,
+        { mode: 0o700 }
+      );
+      await writeFile(
+        join(bin, "curl"),
+        '#!/bin/sh\nprintf \'{"greeting": "hello"}\\n200\\n\'\n',
+        { mode: 0o700 }
+      );
+      await writeFile(
+        join(bin, "script"),
+        "#!/bin/sh\necho 'Error: foreground fixture failed token=pty-fixture-value'\nexit 9\n",
+        { mode: 0o700 }
+      );
+      await writeFile(
+        hack,
+        `#!/bin/sh
+case "$*" in
+  "global install")
+    docker compose version && exit 0
+    echo 'E_DOCKER_UNAVAILABLE: Docker Compose v2 plugin missing' >&2
+    exit 1;;
+  "init "*) mkdir .hack;;
+  "env get LQ_TOKEN") echo '${unexpected}';;
+  "native setup --json") echo '{"error":{"code":"E_UNSUPPORTED_PLATFORM"}}'; exit 1;;
+  *) echo '{}';;
+esac
+`,
+        { mode: 0o700 }
+      );
+      const result = spawnSyncBounded(
+        [
+          process.execPath,
+          join(import.meta.dir, "../scripts/linux-first-run-check.ts"),
+          "--hack",
+          hack,
+          "--scratch",
+          scratch,
+          "--reuse-global-stack",
+        ],
+        { env: { PATH: `${bin}:/usr/bin:/bin` }, timeout: 12_000 }
+      );
+      expect(result.exitCode).toBe(1);
+      const report = await Bun.file(join(scratch, "report.md")).text();
+      const stdout = result.stdout.toString();
+      const stderr = result.stderr.toString();
+      expect(stdout).toContain("| fail | MISMATCH |");
+      for (const output of [stderr, report]) {
+        expect(output).toContain("(withheld: may contain a secret value)");
+        expect(output).toContain("Exit code: 9 (reason: code)");
+        expect(output).toContain(
+          "Error: foreground fixture failed token=[REDACTED]"
+        );
+      }
+      expect(
+        [stdout, stderr, report].every(
+          (output) =>
+            !(
+              output.includes(unexpected) ||
+              output.includes("pty-fixture-value")
+            )
+        )
+      ).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15_000
+);
+
+test.skipIf(process.platform !== "linux")(
+  "terminating the check stops its detached command group",
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), "first-run-interrupt-"));
+    const hack = join(dir, "hack-stub");
+    const scratch = join(dir, "check");
+    const marker = join(scratch, "home", "child.pid");
+    try {
+      await writeFile(
+        hack,
+        '#!/bin/sh\ntrap "" TERM\necho "$$" > "$HOME/.child.pid"\nmv "$HOME/.child.pid" "$HOME/child.pid"\nexec sleep 5\n',
+        { mode: 0o700 }
+      );
+      const check = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "../scripts/linux-first-run-check.ts"),
+          "--hack",
+          hack,
+          "--scratch",
+          scratch,
+        ],
+        {
+          env: { PATH: "/usr/bin:/bin" },
+          stdout: "ignore",
+          stderr: "ignore",
+          timeout: 4500,
+        }
+      );
+      try {
+        let pid = 0;
+        for (let attempt = 0; attempt < 100 && !(pid > 1); attempt++) {
+          pid = Number.parseInt(
+            await readFile(marker, "utf8").catch(() => ""),
+            10
+          );
+          if (!(pid > 1)) {
+            await Bun.sleep(10);
+          }
+        }
+        expect(pid).toBeGreaterThan(1);
+        check.kill("SIGTERM");
+        expect(await check.exited).toBe(143);
+        expect(() => process.kill(pid, 0)).toThrow();
+      } finally {
+        if (check.exitCode === null && check.signalCode === null) {
+          check.kill("SIGTERM");
+          await check.exited;
+        }
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  6000
+);
 
 test("the no-Compose docker wrapper rejects only compose and runs the real CLI otherwise (HACK-2673)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "first-run-no-compose-"));

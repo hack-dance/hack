@@ -241,6 +241,34 @@ type Ran = {
   readonly killedAtLimitMs: number | null;
 };
 
+const commandGroups = new Set<number>();
+let interrupted = false;
+
+function signalGroup(pid: number, signal: NodeJS.Signals): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function interruptCheck(signal: "SIGINT" | "SIGTERM"): void {
+  if (interrupted) {
+    return;
+  }
+  interrupted = true;
+  for (const pid of commandGroups) {
+    signalGroup(pid, signal);
+  }
+  setTimeout(() => {
+    for (const pid of commandGroups) {
+      signalGroup(pid, "SIGKILL");
+    }
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  }, 1000);
+}
+
 export async function runProcess(opts: {
   readonly argv: readonly string[];
   readonly env: Record<string, string>;
@@ -248,6 +276,9 @@ export async function runProcess(opts: {
   readonly timeoutMs: number;
   readonly stdin?: string;
 }): Promise<Ran> {
+  if (interrupted) {
+    throw new Error("check interrupted");
+  }
   const started = performance.now();
   const proc = Bun.spawn([...opts.argv], {
     cwd: opts.cwd,
@@ -260,14 +291,12 @@ export async function runProcess(opts: {
     stderr: "pipe",
     detached: true,
   });
+  commandGroups.add(proc.pid);
   let killedAtLimitMs: number | null = null;
   const timer = setTimeout(() => {
-    try {
-      // Descendants may still hold the output pipes after the direct child exits.
-      process.kill(-proc.pid, "SIGKILL");
+    // Descendants may still hold the output pipes after the direct child exits.
+    if (signalGroup(proc.pid, "SIGKILL")) {
       killedAtLimitMs = opts.timeoutMs;
-    } catch {
-      // The command group has already exited.
     }
   }, opts.timeoutMs);
   try {
@@ -286,6 +315,12 @@ export async function runProcess(opts: {
     };
   } finally {
     clearTimeout(timer);
+    if (proc.exitCode === null && proc.signalCode === null) {
+      signalGroup(proc.pid, "SIGKILL");
+    }
+    if (!interrupted) {
+      commandGroups.delete(proc.pid);
+    }
   }
 }
 
@@ -358,16 +393,27 @@ const AUTH_HEADER =
   /(["']?\b(?:proxy-)?authorization["']?\s*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n]*)/gi;
 const BEARER = /(\bbearer[ \t]+)[^\s"'<>]+/gi;
 const CREDENTIAL_FIELD =
-  /(["']?\b[\w-]*(?:password|token|secret|api[-_]?key|access[-_]?key)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"'<>]+)/gi;
+  /(["']?\b[\w-]*(?:password|passwd|token|secret|auth|credentials?|api[-_]?key|access[-_]?key|private[-_]?key)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&"'<>]+)/gi;
 const CREDENTIAL_TOKEN =
   /\b(?:gh[pousr]_[a-z0-9]+|github_pat_[a-z0-9_]+|sk-[a-z0-9_-]+|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)/gi;
-const URL_CREDENTIALS = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+:[^\s/@]+@/gi;
+const URL_CREDENTIALS = /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
 
 function redact(text: string, values: ReadonlySet<string>): string {
   let safe = plain(text);
   // Match full values before splitting lines or applying the credential patterns.
   for (const value of [...values].sort((a, b) => b.length - a.length)) {
-    safe = safe.replaceAll(value, REDACTED);
+    // Short values are still masked as standalone tokens, without corrupting
+    // unrelated words that happen to contain them (e.g. KEYMAP=us in "status").
+    safe =
+      value.length < 8
+        ? safe.replace(
+            new RegExp(
+              `(?<![\\p{L}\\p{N}_])${escapeRegExp(value)}(?![\\p{L}\\p{N}_])`,
+              "gu"
+            ),
+            REDACTED
+          )
+        : safe.replaceAll(value, REDACTED);
   }
   return safe
     .replace(AUTH_HEADER, `$1${REDACTED}`)
@@ -476,8 +522,7 @@ class FirstRun {
   ): void {
     const full = {
       ...step,
-      step: redact(step.step, this.secretValues),
-      command: redact(step.command, this.secretValues),
+      // The check supplies the step and command labels, never subprocess data.
       note: redact(step.note, this.secretValues)
         .replaceAll("\n", " ")
         .slice(0, 160),
@@ -504,14 +549,16 @@ class FirstRun {
       const stdout = redact(ran.stdout, this.secretValues);
       const stderr = redact(ran.stderr, this.secretValues);
       const reason = processExitReason(ran);
-      const error = errorCode(ran);
-      note = interrupted
-        ? reason
-        : (error ??
+      if (interrupted) {
+        note = reason;
+      } else if (ran.exit !== 0 || note === "") {
+        note =
+          errorCode(ran) ??
           lastErrorLine({ stdout, stderr }) ??
-          (note || "no error message"));
+          (note || "no error message");
+      }
       const details = [
-        redact(`${step} (${command})`, this.secretValues),
+        `${step} (${command})`,
         `Exit code: ${ran.exit ?? "none"} (reason: ${reason})`,
         "stdout:",
         outputTail(stdout),
@@ -570,13 +617,16 @@ class FirstRun {
       readonly stdin?: string;
       readonly display?: string;
       readonly showFailure?: boolean;
+      readonly sensitiveStdout?: boolean;
     }
   ): Promise<Ran> {
     const ran = await this.hack(args, { stdin: opts?.stdin });
     this.recordProcess(
       name,
       opts?.display ?? `hack ${args.join(" ")}`,
-      ran,
+      opts?.sensitiveStdout === true
+        ? { ...ran, stdout: "(withheld: may contain a secret value)" }
+        : ran,
       ran.killedAtLimitMs !== null || ran.signal !== null
         ? { ok: false, note: "" }
         : check(ran),
@@ -1328,10 +1378,16 @@ async function envFlow(run: FirstRun): Promise<void> {
       return row ? null : "LQ_TOKEN missing";
     })
   );
-  await run.step("4 env get SECRET", ["env", "get", "LQ_TOKEN"], (r) => ({
-    ok: r.exit === 0 && r.stdout === secret,
-    note: r.stdout === secret ? "matches (compared, not printed)" : "MISMATCH",
-  }));
+  await run.step(
+    "4 env get SECRET",
+    ["env", "get", "LQ_TOKEN"],
+    (r) => ({
+      ok: r.exit === 0 && r.stdout === secret,
+      note:
+        r.stdout === secret ? "matches (compared, not printed)" : "MISMATCH",
+    }),
+    { sensitiveStdout: true }
+  );
   const leaked = await run.sh([
     "grep",
     "-rlF",
@@ -1406,7 +1462,8 @@ async function branchFlow(run: FirstRun, ca: string): Promise<void> {
 }
 
 async function foregroundInterrupt(run: FirstRun): Promise<void> {
-  if (Bun.which("script") === null) {
+  const script = Bun.which("script", { PATH: run.env.PATH });
+  if (script === null) {
     run.record({
       step: "6 foreground up + Ctrl-C",
       command: "script",
@@ -1416,39 +1473,7 @@ async function foregroundInterrupt(run: FirstRun): Promise<void> {
     });
     return;
   }
-  const started = performance.now();
-  const proc = Bun.spawn(
-    ["script", "-qfec", `${run.opts.hack} up`, "/dev/null"],
-    {
-      cwd: run.repo,
-      env: run.env,
-      stdin: "pipe",
-      stdout: "ignore",
-      stderr: "ignore",
-    }
-  );
-  const worker = `${run.project}-worker-1`;
-  const deadline = Date.now() + (run.opts.oneShotSeconds + 180) * 1000;
-  let state = "";
-  while (Date.now() < deadline) {
-    state = (
-      await run.sh(["docker", "inspect", "-f", "{{.State.Status}}", worker])
-    ).stdout.trim();
-    if (state === "running") {
-      break;
-    }
-    await Bun.sleep(1000);
-  }
-  await Bun.sleep(3000);
-  proc.stdin.write("\u0003");
-  await proc.stdin.flush();
-  const exit = await Promise.race([
-    proc.exited,
-    Bun.sleep(60_000).then(() => null),
-  ]);
-  if (exit === null) {
-    proc.kill("SIGKILL");
-  }
+  const { state, ran } = await runForeground(run, script);
   // `hack-next up` is a launcher, its manager and the bundle's CLI: all three
   // run from the channel root, so any process naming it is a leftover.
   const leftover = await run.sh([
@@ -1468,20 +1493,83 @@ async function foregroundInterrupt(run: FirstRun): Promise<void> {
       `label=com.docker.compose.project=${run.project}`,
     ])
   ).stdout.trim();
-  run.record({
-    step: "6 foreground up + Ctrl-C",
-    command: "hack up (pty), then ^C",
-    exit,
-    seconds: (performance.now() - started) / 1000,
-    result:
+  run.recordProcess("6 foreground up + Ctrl-C", "hack up (pty), then ^C", ran, {
+    ok:
       state === "running" &&
-      exit === 130 &&
+      ran.exit === 130 &&
       leftover.exit === 1 &&
-      running === ""
-        ? "pass"
-        : "fail",
+      running === "",
     note: `worker reached ${state || "nothing"}; ${leftover.exit === 1 ? "no hack process left" : "hack process left"}; ${running === "" ? "containers stopped" : "containers still running"}`,
   });
+}
+
+/** The PTY transcript is captured through stdout so it can be redacted before use. */
+async function runForeground(
+  run: FirstRun,
+  script: string
+): Promise<{ state: string; ran: Ran }> {
+  const started = performance.now();
+  const proc = Bun.spawn(
+    [script, "-qfec", `${run.opts.hack} up`, "/dev/null"],
+    {
+      cwd: run.repo,
+      env: run.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+    }
+  );
+  commandGroups.add(proc.pid);
+  const output = Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const running = () => proc.exitCode === null && proc.signalCode === null;
+  try {
+    const worker = `${run.project}-worker-1`;
+    const deadline = Date.now() + (run.opts.oneShotSeconds + 180) * 1000;
+    let state = "";
+    while (running() && Date.now() < deadline) {
+      state = (
+        await run.sh(["docker", "inspect", "-f", "{{.State.Status}}", worker])
+      ).stdout.trim();
+      if (state === "running") {
+        await Bun.sleep(3000);
+        break;
+      }
+      await Bun.sleep(1000);
+    }
+    if (running()) {
+      proc.stdin.write("\u0003");
+      await proc.stdin.flush();
+    }
+    const limitMs = 60_000;
+    const exited = await Promise.race([
+      proc.exited,
+      Bun.sleep(limitMs).then(() => null),
+    ]);
+    const killed = exited === null && signalGroup(proc.pid, "SIGKILL");
+    const [stdout, stderr] = await output;
+    return {
+      state,
+      ran: {
+        exit: exited ?? (await proc.exited),
+        signal: proc.signalCode,
+        seconds: (performance.now() - started) / 1000,
+        killedAtLimitMs: killed ? limitMs : null,
+        stdout,
+        stderr,
+      },
+    };
+  } finally {
+    if (running()) {
+      signalGroup(proc.pid, "SIGKILL");
+    }
+    if (!interrupted) {
+      commandGroups.delete(proc.pid);
+    }
+  }
 }
 
 function escapeRegExp(text: string): string {
@@ -1915,12 +2003,19 @@ async function writeReport(run: FirstRun): Promise<number> {
 }
 
 if (import.meta.main) {
+  process.on("SIGINT", () => interruptCheck("SIGINT"));
+  process.on("SIGTERM", () => interruptCheck("SIGTERM"));
   try {
-    process.exit(await main(Bun.argv.slice(2)));
+    const code = await main(Bun.argv.slice(2));
+    if (!interrupted) {
+      process.exit(code);
+    }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const safe = redact(message, environmentSecrets(process.env));
-    process.stderr.write(`${prefixLines(safe, "first-run check: ")}\n`);
-    process.exit(2);
+    if (!interrupted) {
+      const message = error instanceof Error ? error.message : String(error);
+      const safe = redact(message, environmentSecrets(process.env));
+      process.stderr.write(`${prefixLines(safe, "first-run check: ")}\n`);
+      process.exit(2);
+    }
   }
 }

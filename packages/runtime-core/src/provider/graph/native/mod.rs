@@ -15,7 +15,7 @@ mod runtime;
 pub(super) use log_follow::follow_logs;
 pub mod selection;
 mod source;
-pub use journal::{Phase, Receipt};
+pub use journal::{BootCheck, Phase, Receipt, boot_check};
 pub use persistent_data::engine::StorageTool;
 pub(super) use runtime::reservations;
 pub(super) use runtime::reservations_except;
@@ -183,6 +183,7 @@ fn configuration_with_source(
             key: key.clone(),
             name: format!("hkn-{}-network-{index}", review.scope().run),
             id: None,
+            cleanup_observed_create: false,
             image: None,
             phase: "reserved".into(),
             amd64_emulation: None,
@@ -214,6 +215,7 @@ fn configuration_with_source(
             key: name.clone(),
             name: format!("hkn-{}-container-{index}", review.scope().run),
             id: None,
+            cleanup_observed_create: false,
             image: Some(workload.image.clone()),
             phase: "reserved".into(),
             amd64_emulation: None,

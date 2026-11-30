@@ -22,6 +22,7 @@ import {
 import {
   type NativeAuthoredLiveStopRecovery,
   readNativeAuthoredLiveStopRecovery,
+  waitForNativeAuthoredLostFrontendOwner,
 } from "./native-authored-live-stop.ts";
 import {
   assertNativeAuthoredProcessQuiescent,
@@ -42,6 +43,7 @@ import {
   parseNativeAuthoredRecoveryResult,
   parseNativeAuthoredRecoverySelection,
 } from "./native-authored-recovery-protocol.ts";
+import { NativeAuthoredStopOwnerStillStoppingError } from "./native-authored-stop-errors.ts";
 import {
   invokeNativeRuntime,
   type NativeRuntimeSelection,
@@ -761,7 +763,68 @@ type RecoveryOptions = {
   readonly signal?: AbortSignal;
   /** Exact public native-request seam for isolated owner tests. */
   readonly request?: typeof invokeNativeRuntime;
+  /**
+   * Announces the bounded wait for a graph owner that is stopping its run by
+   * itself because its frontend was lost (HACK-2775). Advisory only.
+   */
+  readonly onOwnerStopping?: () => void;
+  /** Test seam for that wait; the CLI always uses the real one. */
+  readonly awaitLostFrontendOwner?: typeof waitForNativeAuthoredLostFrontendOwner;
 };
+
+/**
+ * Before a recovery of a ready run takes any lock or starts its own budget
+ * (HACK-2775): when the frontend that recorded its graph owner is gone, that
+ * owner stops the run with data retained by itself and then exits. Wait,
+ * bounded, for that exit, so the recovery that follows finds a dead owner
+ * instead of refusing a live one. Read-only; every selection is made again
+ * under the recovery's locks, and a record that cannot be read here (none
+ * saved, a recovery already in progress, a hook project) is left to them.
+ */
+async function awaitLostFrontendOwner(opts: RecoveryOptions): Promise<void> {
+  const original = await withNativeAuthoredProjectRecoveryStorage(
+    opts.scope,
+    async (store) => {
+      try {
+        if (
+          (await readIntent(store)) ||
+          (await absent(store.ready)) ||
+          (await absent(store.liveStop))
+        ) {
+          return;
+        }
+        const ready = await store.readReady();
+        const run = ready.record.receipt.review.provenance.run;
+        return (
+          await readNativeAuthoredLiveStopRecovery({
+            scope: store.scope,
+            path: store.liveStop,
+            ready: store.ready,
+            start: store.start,
+            source: store.sourcePath(run),
+            run,
+          })
+        ).original;
+      } catch {
+        return;
+      }
+    }
+  );
+  if (!original) {
+    return;
+  }
+  const found = await (
+    opts.awaitLostFrontendOwner ?? waitForNativeAuthoredLostFrontendOwner
+  )({
+    original,
+    signal: opts.signal,
+    onWaiting: opts.onOwnerStopping,
+  });
+  if (found === "running") {
+    // An interrupted wait ends here too; the caller reports the interruption.
+    throw new NativeAuthoredStopOwnerStillStoppingError();
+  }
+}
 async function selectInitialIntent(opts: {
   readonly store: Store;
   readonly held?: NativeComposeMutationLease;
@@ -858,6 +921,10 @@ async function selectInitialIntent(opts: {
 export async function recoverNativeAuthoredProject(
   opts: RecoveryOptions
 ): Promise<NativeAuthoredRecoveryResult> {
+  if (opts.signal?.aborted) {
+    return refused();
+  }
+  await awaitLostFrontendOwner(opts);
   return await recoverUsing(opts);
 }
 async function recoverUsing(
@@ -1021,8 +1088,10 @@ async function recoverUsing(
             await bindings(store, saved.record, remaining, held);
             await both();
             const selected = saved.record.native;
+            // Known only when this attempt ran the runtime cleanup (HACK-2715).
+            let sameBoot: boolean | null = null;
             if (saved.record.phase === "prepared") {
-              parseNativeAuthoredRecoveryResult({
+              ({ same_boot: sameBoot } = parseNativeAuthoredRecoveryResult({
                 expected: selected,
                 value: await request({
                   runtime,
@@ -1043,7 +1112,7 @@ async function recoverUsing(
                   signal,
                   boundNativeAuthoredRecoveryDrain: "cleanup",
                 }),
-              });
+              }));
               await both();
               await bindings(store, saved.record, remaining, held);
               await both();
@@ -1109,7 +1178,7 @@ async function recoverUsing(
               version: 1,
               kind: "native-graph-live-owner-recovered",
               run: selected.run,
-              same_boot: true,
+              same_boot: sameBoot,
               publication_retired: true,
               receipt: removed,
             };

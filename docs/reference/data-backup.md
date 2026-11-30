@@ -1,10 +1,8 @@
 # Data backup (`hack data export`)
 
 `hack data export` writes a verified, file-level backup of a project's Compose
-named volumes. It is the first step of moving data between the Compose and
-native backends. It does not move or restore data yet: a later
-`hack data import` will restore these backups, so the format below is fixed
-for that.
+named volumes. The backup contains tar files plus a manifest with sizes and
+digests. Export reads from the Compose engine and leaves native storage alone.
 
 ```sh
 hack down                      # the project must be stopped

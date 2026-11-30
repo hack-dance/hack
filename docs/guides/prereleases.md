@@ -1,34 +1,14 @@
 # V5 prerelease channel
 
-V5 native prereleases use a separate release and installation channel. Stable
-Homebrew `hack` keeps its existing executable and state. A candidate is selected
-explicitly through `hack-next`; installing one does not migrate a project, start a
-VM, install DNS or trust, or replace stable Hack.
+Compose is the default backend for v5 stable. Native is opt-in on macOS arm64
+and ships through the separate `hack-next` channel. Choosing that channel on
+Apple Silicon selects native by default. Use `HACK_RUNTIME_BACKEND=compose`
+to try the same project on Compose first. Linux candidates run Compose.
 
-Keep stable installed while trying the separate prerelease on Compose first, make
-native testing optional, and upgrade the stable channel only after v5 is released.
-
-```mermaid
----
-title: Channel adoption phases
----
-timeline
-  Today : Stable v4 remains
-  Prerelease trial : Separate hack-next
-                   : Compose first
-                   : Native optional
-  After v5 release : Upgrade stable
-```
-
-These are adoption phases, not release dates or a promised schedule; each native
-trial still needs the platform, provider and project prerequisites below.
-
-The first supported package is for Apple Silicon macOS. Since `5.0.0-next.23`,
-a release also carries a Compose-only package for Linux on x86_64 and arm64; it
-has no native backend. Provider installation,
-native project adaptations and host routing remain explicit prerequisites in the
-[native candidate guide](native-candidate.md). A packaged candidate is not a claim
-of full Compose parity, lower resource use, or compatibility with every project.
+Installing a candidate leaves the stable executable in place. Installation
+does not start a VM, migrate project data or install DNS or certificate trust.
+For a Compose trial with existing v4 state, follow the
+[side-by-side procedure](candidate-install.md#stop-stable-hackd-before-a-compose-run).
 
 ## Supported platforms and capabilities
 
@@ -96,16 +76,29 @@ These limits still apply to a packaged candidate:
 
 ### Known issues
 
-- **Native command output can lose its end (HACK-2766); fixed.** 5.0.0-next.29 and
-  earlier pin a provider whose output streams can close before the output ends: exec
-  streams (native `hack exec`, and a `docker exec` sent to the native engine) from a few
-  hundred KB upward in about 1 in 4 runs, attach streams (`hack run`, Compose-backed
-  `hack run` and `docker run`) when the Mac reads slowly. The first prerelease after
-  5.0.0-next.29 pins Hack's provider build SmolVM 1.35.4-hack.1 with the fix. An existing
-  native home moves to it on its first `hack up` or `hack native setup`, after download
-  consent; an idle native pool is stopped for it, one with a running project is not. On earlier releases, redirect large output to
-  a file in the container and copy the file out with `docker cp`. See
-  [known issues](native-candidate.md#known-issues).
+- **Large command output through next.29 (HACK-2766).** The provider in those
+  bundles could close a native exec or attach stream while output was still queued.
+  For an affected bundle, write the output in the container and retrieve it with
+  `docker cp`. After next.29, `next` pins SmolVM `1.35.4-hack.1`, a patched
+  build published by Hack that drains the queue before closing. An existing
+  native home updates on its first setup or start after download consent.
+  Stop running projects before changing providers. See the
+  [provider patch and measurements](../../packages/runtime-core/provider-patches/README.md).
+- **Large shared checkouts.** When shared folders exceed 100,000 entries in
+  total, the default native setup disables file-change notifications. Edits can
+  take up to five seconds to appear and guest file watchers miss them. Keep
+  installed dependencies off the shared checkout if you need hot reload.
+  See [shared-source limits](../native/limits.md#other-limits).
+- **Concurrent projects.** Published ports and routes share the pool's bridge
+  sockets. A second project can pass the initial capacity check and fail at
+  graph start with `bridge_capacity_exhausted` if other runs hold the slots
+  it needs. See [shared pool capacity](../reference/native-compose-commands.md#shared-pool-socket-capacity).
+- **Lost owner during shutdown (HACK-2763).** If the owner dies during a stop
+  and its provider VM stays alive, the ended-boot recovery cannot retire that
+  run. Preserve the state for diagnosis. See [native recovery](native-candidate.md).
+- **Removing directories on shared source.** Bulk removal in the guest can
+  leave entries behind with “Directory not empty”. Retry or remove the affected
+  directory from the host. See [shared-source limits](../native/limits.md#other-limits).
 
 ## Versions and artifacts
 

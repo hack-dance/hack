@@ -1,10 +1,10 @@
 # V5 release path and staged dogfooding
 
-This is a readiness contract, not permission to publish or switch active projects.
-Stable Hack remains the default while a candidate is qualified beside it. Reuse
-[prerelease installation](candidate-install.md),
-[dogfooding alongside v4](v5-dogfooding.md) and the
-[native candidate contract](native-candidate.md); there is no forced migration.
+Qualify **Compose as the default backend for v5 stable** on both macOS and
+Linux, including the upgrade from v4 with existing volumes and worktrees.
+Native is an opt-in macOS arm64 prerelease through `hack-next`. Record native
+VM results against that bundle and its provider pin. See [prerelease installation](candidate-install.md),
+[side-by-side qualification](v5-dogfooding.md) and the [native candidate contract](native-candidate.md).
 
 ## Version, channel and exact source
 
@@ -16,8 +16,7 @@ version is not the latest published stable version.
 The next proposed prerelease is the next unused `5.0.0-next.N`, channel
 **prerelease**. A number is not reserved or approved for publication until the
 release workflow runs.
-An exact integration candidate/artifact has not been selected: reviewed local
-follow-ups and held draft PRs are not an integrated release. Record the immutable
+For each candidate, record the immutable
 source SHA, all included changes, build/tool versions, platform, artifact digests,
 provenance, manager version and exact-head checks before requesting publication.
 
@@ -47,6 +46,16 @@ plugin guidance (HACK-1132),
 MCP workflows (HACK-1133) and
 agent cost (HACK-1141).
 Linear is canonical; this document supplies the reproducible gate structure.
+
+## Qualify Compose data retention
+
+On a disposable v4.3.1 project, write distinct markers to named volumes in
+both the base and a branch instance. Stop them, switch to the v5 stable
+candidate, and verify each marker through the application after a retaining
+start, stop and restart. With the project stopped, run `hack data export` for
+each instance and check the manifest and marker in each tar. Pass the original
+`--env` when overlays exist. Keep the v4 baseline and backup until the
+application and rollback checks pass.
 
 ## Qualify linked-worktree HTTPS on macOS
 

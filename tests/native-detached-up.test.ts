@@ -3,7 +3,10 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-notice.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
-import { NATIVE_PROVIDER_PIN_MESSAGE } from "../src/backends/native-runtime-client.ts";
+import {
+  NATIVE_IDLE_POOL_NOTE,
+  NATIVE_PROVIDER_PIN_MESSAGE,
+} from "../src/backends/native-runtime-client.ts";
 import {
   NATIVE_HOOK_OUTPUT_TERMINAL_ONLY,
   nativeDetachedOwnerArgs,
@@ -125,6 +128,8 @@ for (const mode of [
   "branch-dropped",
   "hot-reload-off",
   "hot-reload-unsafe",
+  "superseded-failure",
+  "superseded-failure-unsafe",
   "restart-action",
   "shell-names",
   "shell-names-empty",
@@ -179,13 +184,15 @@ for (const mode of [
               ? "Branch feature-a: service web label caddy drops 2 sites outside this project's route namespaces; they stay with the base instance.\n"
               : mode === "hot-reload-off"
                 ? `${renderNativeHotReloadNotice({ state: "off", reason: "large_share", limit: 100_000 })}\n`
-                : mode === "shell-names"
-                  ? "Forwarding shell variables: A_TOKEN, Z_TOKEN.\n"
-                  : mode === "shell-names-empty"
-                    ? "Forwarding shell variables: (none).\n"
-                    : mode === "shell-names-root-dotenv"
-                      ? `Forwarding shell variables: (none).\n${NATIVE_ROOT_DOTENV_IGNORED_NOTICE}\n`
-                      : ""
+                : mode === "superseded-failure"
+                  ? "The last start failed after up returned: api (and 1 more) not ready at 1970-01-01T00:00:01.000Z. Starting again.\n"
+                  : mode === "shell-names"
+                    ? "Forwarding shell variables: A_TOKEN, Z_TOKEN.\n"
+                    : mode === "shell-names-empty"
+                      ? "Forwarding shell variables: (none).\n"
+                      : mode === "shell-names-root-dotenv"
+                        ? `Forwarding shell variables: (none).\n${NATIVE_ROOT_DOTENV_IGNORED_NOTICE}\n`
+                        : ""
       );
       if (
         [
@@ -195,6 +202,8 @@ for (const mode of [
           "branch-dropped",
           "hot-reload-off",
           "hot-reload-unsafe",
+          "superseded-failure",
+          "superseded-failure-unsafe",
           "restart-action",
           "shell-names",
           "shell-names-empty",
@@ -296,6 +305,8 @@ for (const mode of [
             "branch-dropped",
             "hot-reload-off",
             "hot-reload-unsafe",
+            "superseded-failure",
+            "superseded-failure-unsafe",
             "restart-action",
             "shell-names",
             "shell-names-root-dotenv",
@@ -462,6 +473,176 @@ test("detached failure names the services that failed during startup and how to 
     expect(stdout + stderr).not.toContain("synthetic-private-value");
     expect(stdout + stderr).not.toContain("synthetic private value");
     expect(stdout + stderr).not.toContain("break");
+    expect(stderr).toBe("");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
+test("HACK-2724: a start that waited on a project stop prints one progress line, then names the holder and a plain retry", async () => {
+  const root = await fixtureRoot("native-detached-lease-busy-");
+  const launcher = Bun.spawn(
+    [process.execPath, fixture, "launcher", root, "lease-busy"],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    expect(stderr).toBe(
+      "Waiting for the native runtime lock, held by a project stop. This start continues once it is released (up to 35 s).\n"
+    );
+    const error = JSON.parse(stdout).error;
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message.split("\n")).toEqual([
+      "Native startup could not acquire the native runtime lock (provider_busy); nothing was started.",
+      "Holder: project stop.",
+      "Retry hack up -d once that project stop finishes.",
+    ]);
+    // Neither hack ps nor a pool stop is the next step for a lock someone else holds.
+    expect(error.message).not.toContain("hack ps");
+    expect(error.message).not.toContain("runtime down");
+    expect(stdout + stderr).not.toContain("synthetic-private-value");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
+test("HACK-2724: a provider_busy another failure wraps keeps the general report, not the start-lease retry", async () => {
+  const root = await fixtureRoot("native-detached-wrapped-busy-");
+  const launcher = Bun.spawn(
+    [process.execPath, fixture, "launcher", root, "wrapped-lease-busy"],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    const message = JSON.parse(stdout).error.message as string;
+    expect(message).toContain("Native detached startup failed (provider_busy)");
+    expect(message).not.toContain("nothing was started");
+    expect(message).not.toContain("Retry hack up -d");
+    expect(stdout).not.toContain("synthetic-private-value");
+  } finally {
+    if (launcher.exitCode === null) {
+      launcher.kill("SIGTERM");
+      await launcher.exited;
+    }
+    await removeFixture(root);
+  }
+});
+
+for (const { mode, exitCode, phrase } of [
+  {
+    mode: "exited-service",
+    exitCode: 1,
+    phrase: "exited with code 1 during startup",
+  },
+  {
+    mode: "exited-service-zero",
+    exitCode: 0,
+    phrase: "exited with code 0 before it was ready",
+  },
+]) {
+  test(`detached failure reports a service that exits ${exitCode} as E_SERVICE_EXITED with its exit code`, async () => {
+    const root = await fixtureRoot("native-detached-exited-service-");
+    const launcher = Bun.spawn(
+      [process.execPath, fixture, "launcher", root, mode],
+      {
+        env: fixtureEnv(root),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        launcher.exited,
+        new Response(launcher.stdout).text(),
+        new Response(launcher.stderr).text(),
+      ]);
+      expect(code).toBe(1);
+      const error = JSON.parse(stdout).error;
+      expect(error.code).toBe("E_SERVICE_EXITED");
+      expect(error.detail).toEqual({
+        reason: "service_exited",
+        services: [{ name: "web", exitCode }],
+        alsoFailed: ["api"],
+        nativeCode: "engine_rejected",
+      });
+      expect(error.message).toBe(
+        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${NATIVE_IDLE_POOL_NOTE}`
+      );
+      expect(stdout).not.toContain("retained owners");
+      expect(stdout + stderr).not.toContain("synthetic-private-value");
+      expect(stderr).toBe("");
+    } finally {
+      if (launcher.exitCode === null) {
+        launcher.kill("SIGTERM");
+        await launcher.exited;
+      }
+      await removeFixture(root);
+    }
+  });
+}
+
+test("a service-exited report that cannot cross IPC falls back to the runtime failure it replaced", async () => {
+  const root = await fixtureRoot("native-detached-exited-inadmissible-");
+  const launcher = Bun.spawn(
+    [
+      process.execPath,
+      fixture,
+      "launcher",
+      root,
+      "exited-service-inadmissible",
+    ],
+    {
+      env: fixtureEnv(root),
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      launcher.exited,
+      new Response(launcher.stdout).text(),
+      new Response(launcher.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    const error = JSON.parse(stdout).error;
+    // A validated failure, not an unconfirmed start.
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.message).toContain(
+      "Native detached startup failed (engine_rejected)"
+    );
+    expect(error.message).toContain("Failed during startup: web.");
+    expect(stdout + stderr).not.toContain("synthetic-private-value");
+    expect(stdout + stderr).not.toContain("Not A Code");
     expect(stderr).toBe("");
   } finally {
     if (launcher.exitCode === null) {

@@ -122,6 +122,12 @@ pub trait Driver {
     }
     fn start(&mut self, service: &str) -> Result<(), CandidateError>;
     fn observe(&mut self, service: &str) -> Result<Observation, CandidateError>;
+    /// The attempt is about to return `graph_timeout`: `services`, in execution
+    /// order, are every service still below its own readiness goal (not started,
+    /// or its latest observation does not meet it). Called at most once, never
+    /// for any other outcome. Diagnostic only: it cannot fail the attempt. The
+    /// default ignores it.
+    fn below_goal_at_deadline(&mut self, _services: &[&str]) {}
 
     /// Add reviewed readiness context to an observed failure, without copying
     /// application output or private configuration into the error.
@@ -373,7 +379,28 @@ pub fn run(
     run_with_wait(graph, driver, timeout, std::thread::sleep)
 }
 
-fn run_with_wait(
+/// Extend a graph using existing services only as dependency witnesses.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn run_seeded(
+    graph: &Graph,
+    driver: &mut impl Driver,
+    timeout: Duration,
+    existing: &BTreeSet<String>,
+) -> Result<(), CandidateError> {
+    run_with_clock_seeded(
+        graph,
+        driver,
+        timeout,
+        std::thread::sleep,
+        Instant::now,
+        existing,
+    )
+}
+
+/// [`run`] with the wait between passes supplied by the caller: it is called with
+/// the remaining pass interval and may return early when something changed (see
+/// `provider::engine::changes`). Every pass observes afresh either way.
+pub(crate) fn run_with_wait(
     graph: &Graph,
     driver: &mut impl Driver,
     timeout: Duration,
@@ -386,8 +413,19 @@ fn run_with_clock(
     graph: &Graph,
     driver: &mut impl Driver,
     timeout: Duration,
+    wait: impl FnMut(Duration),
+    now: impl FnMut() -> Instant,
+) -> Result<(), CandidateError> {
+    run_with_clock_seeded(graph, driver, timeout, wait, now, &BTreeSet::new())
+}
+
+fn run_with_clock_seeded(
+    graph: &Graph,
+    driver: &mut impl Driver,
+    timeout: Duration,
     mut wait: impl FnMut(Duration),
     mut now: impl FnMut() -> Instant,
+    existing: &BTreeSet<String>,
 ) -> Result<(), CandidateError> {
     let order = graph.execution_order()?;
     if timeout.is_zero() || timeout > Duration::from_secs(600) {
@@ -400,9 +438,9 @@ fn run_with_clock(
     use crate::timings::{self, Outcome, Step};
     let mut started_timing = timings::start(Step::ContainersStarted, None);
     let all_ready = timings::start(Step::ServicesReady, None);
-    let mut started = BTreeSet::<String>::new();
+    let mut started = existing.clone();
     let mut seen = Seen::default();
-    loop {
+    let result = (|| loop {
         before_deadline(deadline, now())?;
         driver.check_cancelled()?;
         // This pass's observations. A dependency edge whose dependency was already
@@ -412,7 +450,7 @@ fn run_with_clock(
         let mut pass = BTreeMap::new();
         // Every started service is observed on every pass, so its own goal is
         // reported while siblings are still starting.
-        for name in &started {
+        for name in started.difference(existing) {
             let goal = graph.services[name].ready;
             observe_started(driver, name, goal, &mut seen, &mut pass, deadline, &mut now)?;
         }
@@ -436,9 +474,19 @@ fn run_with_clock(
                     ready = false;
                     break;
                 }
-                let state = observe_started(
-                    driver, dependency, goal, &mut seen, &mut pass, deadline, &mut now,
-                )?;
+                let state = if existing.contains(dependency) {
+                    let observation = driver.observe(dependency)?;
+                    before_deadline(deadline, now())?;
+                    pass.insert(dependency.clone(), observation);
+                    if observation.failed() {
+                        return Err(driver.service_failure(dependency, observation));
+                    }
+                    observation
+                } else {
+                    observe_started(
+                        driver, dependency, goal, &mut seen, &mut pass, deadline, &mut now,
+                    )?
+                };
                 if !state.satisfies(*condition) {
                     ready = false;
                     break;
@@ -472,6 +520,9 @@ fn run_with_clock(
             let mut ready = true;
             let mut all_started = true;
             for (name, service) in &graph.services {
+                if existing.contains(name) {
+                    continue;
+                }
                 let state = observe_started(
                     driver,
                     name,
@@ -506,7 +557,33 @@ fn run_with_clock(
             }
         }
         wait(Duration::from_millis(100).min(deadline.saturating_duration_since(now())));
+    })();
+    let Err(failure) = result else {
+        return Ok(());
+    };
+    if failure.code != "graph_timeout" {
+        return Err(failure);
     }
+    // A targeted start's existing services (`run_seeded`) are never inspected
+    // here, only observed as dependencies: they are not the blockers.
+    let below: Vec<&str> = order
+        .iter()
+        .filter(|name| !existing.contains(**name))
+        .filter(|name| {
+            !started.contains(**name)
+                || !seen
+                    .observations
+                    .get(**name)
+                    .is_some_and(|state| state.satisfies(graph.services[**name].ready))
+        })
+        .map(|name| name.as_str())
+        .collect();
+    driver.below_goal_at_deadline(&below);
+    // The deadline error names the first service still below its goal.
+    Err(match below.first() {
+        Some(first) if failure.service.is_none() => failure.with_service(first),
+        _ => failure,
+    })
 }
 
 #[cfg(all(test, feature = "native-http-probe"))]
@@ -547,6 +624,58 @@ mod tests {
         fn observe(&mut self, service: &str) -> Result<Observation, CandidateError> {
             Ok(self.states[service])
         }
+    }
+
+    #[test]
+    fn targeted_scheduler_observes_existing_dependencies_without_starting_or_publishing_them() {
+        let started = |dependencies| Service {
+            dependencies,
+            ready: Condition::Started,
+        };
+        let graph = Graph::from_services(BTreeMap::from([
+            ("web".into(), started(BTreeMap::new())),
+            (
+                "cache".into(),
+                started(BTreeMap::from([("web".into(), Condition::Healthy)])),
+            ),
+            (
+                "redis".into(),
+                started(BTreeMap::from([("cache".into(), Condition::Started)])),
+            ),
+        ]))
+        .unwrap();
+        let mut fake = Fake {
+            states: BTreeMap::from([
+                (
+                    "web".into(),
+                    Observation::Running {
+                        health: Health::Healthy,
+                    },
+                ),
+                (
+                    "cache".into(),
+                    Observation::Running {
+                        health: Health::None,
+                    },
+                ),
+                (
+                    "redis".into(),
+                    Observation::Running {
+                        health: Health::None,
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        run_seeded(
+            &graph,
+            &mut fake,
+            Duration::from_secs(1),
+            &BTreeSet::from(["web".into()]),
+        )
+        .unwrap();
+        assert_eq!(fake.starts, ["cache", "redis"]);
+        assert!(fake.events.iter().all(|event| !event.contains("web")));
     }
     struct CancelledDriver<'a> {
         inner: Fake,
@@ -1542,5 +1671,127 @@ mod stop_during_publication_tests {
         assert!(driver.published);
         assert!(driver.stopped_after_publication.get());
         assert_eq!(driver.starts, ["web"]);
+    }
+}
+
+#[cfg(test)]
+mod below_goal_tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc};
+    /// Fixed observations; the deadline passes at the first wait.
+    struct Fixed {
+        states: BTreeMap<String, Observation>,
+        below: Option<Vec<String>>,
+    }
+    impl Driver for Fixed {
+        fn record(&mut self, _: Event<'_>) -> Result<(), CandidateError> {
+            Ok(())
+        }
+        fn start(&mut self, _: &str) -> Result<(), CandidateError> {
+            Ok(())
+        }
+        fn observe(&mut self, service: &str) -> Result<Observation, CandidateError> {
+            Ok(self.states[service])
+        }
+        fn below_goal_at_deadline(&mut self, services: &[&str]) {
+            assert!(self.below.is_none(), "reported once");
+            self.below = Some(services.iter().map(|&s| s.to_owned()).collect());
+        }
+    }
+    const HEALTHY: Observation = Observation::Running {
+        health: Health::Healthy,
+    };
+    const STARTING: Observation = Observation::Running {
+        health: Health::Starting,
+    };
+    fn healthy_goal(dependencies: &[&str]) -> Service {
+        Service {
+            dependencies: dependencies
+                .iter()
+                .map(|&d| (d.to_owned(), Condition::Healthy))
+                .collect(),
+            ready: Condition::Healthy,
+        }
+    }
+    fn attempt(
+        services: &[(&str, Service, Observation)],
+    ) -> (Result<(), CandidateError>, Option<Vec<String>>) {
+        attempt_seeded(services, &[])
+    }
+    fn attempt_seeded(
+        services: &[(&str, Service, Observation)],
+        existing: &[&str],
+    ) -> (Result<(), CandidateError>, Option<Vec<String>>) {
+        let graph = Graph::from_services(
+            services
+                .iter()
+                .map(|(name, service, _)| ((*name).to_owned(), service.clone()))
+                .collect(),
+        )
+        .unwrap();
+        let mut driver = Fixed {
+            states: (services.iter())
+                .map(|(name, _, state)| ((*name).to_owned(), *state))
+                .collect(),
+            below: None,
+        };
+        let start = Instant::now();
+        let late = Rc::new(Cell::new(false));
+        let waited = Rc::clone(&late);
+        let outcome = run_with_clock_seeded(
+            &graph,
+            &mut driver,
+            Duration::from_secs(1),
+            move |_| waited.set(true),
+            move || start + Duration::from_secs(if late.get() { 2 } else { 0 }),
+            &existing.iter().map(|&name| name.to_owned()).collect(),
+        );
+        (outcome, driver.below)
+    }
+    #[test]
+    fn a_deadline_names_the_service_still_starting_not_the_healthy_one() {
+        let (outcome, below) = attempt(&[
+            ("api", healthy_goal(&[]), STARTING),
+            ("web", healthy_goal(&[]), HEALTHY),
+        ]);
+        let error = outcome.unwrap_err();
+        assert_eq!(error.code, "graph_timeout");
+        assert_eq!(error.service.as_deref(), Some("api"));
+        assert_eq!(below.unwrap(), ["api"]);
+    }
+    #[test]
+    fn a_deadline_names_every_blocker_in_execution_order() {
+        let (outcome, below) = attempt(&[
+            ("worker", healthy_goal(&["api"]), HEALTHY),
+            ("web", healthy_goal(&[]), HEALTHY),
+            ("db", healthy_goal(&[]), STARTING),
+            ("api", healthy_goal(&[]), STARTING),
+        ]);
+        assert_eq!(outcome.unwrap_err().service.as_deref(), Some("api"));
+        // `worker` never started: its dependency stayed below its goal.
+        assert_eq!(below.unwrap(), ["api", "db", "worker"]);
+    }
+    #[test]
+    fn a_targeted_start_deadline_names_the_new_service_not_its_running_dependency() {
+        // `db` is already running (a targeted start of `worker`): it is observed
+        // only as a dependency, so it must not be named as the blocker.
+        let (outcome, below) = attempt_seeded(
+            &[
+                ("db", healthy_goal(&[]), HEALTHY),
+                ("worker", healthy_goal(&["db"]), STARTING),
+            ],
+            &["db"],
+        );
+        assert_eq!(outcome.unwrap_err().service.as_deref(), Some("worker"));
+        assert_eq!(below.unwrap(), ["worker"]);
+    }
+    #[test]
+    fn any_other_failure_reports_no_deadline_list() {
+        let (outcome, below) = attempt(&[
+            ("api", healthy_goal(&[]), Observation::Exited { code: 2 }),
+            ("web", healthy_goal(&[]), STARTING),
+        ]);
+        assert_eq!(outcome.unwrap_err().code, "graph_service_failed");
+        assert!(below.is_none());
     }
 }

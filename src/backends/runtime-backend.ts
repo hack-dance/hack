@@ -21,7 +21,8 @@ import {
 import { withDependencyStartupProgress } from "../lib/dependency-startup-progress.ts";
 import { reportLifecycleProgress } from "../lib/lifecycle-progress.ts";
 import { childStdoutTarget } from "../lib/machine-stdout.ts";
-import { exec, run } from "../lib/shell.ts";
+import type { OutputSink } from "../lib/output-sink.ts";
+import { exec, type RunOptions, run } from "../lib/shell.ts";
 import { readLinesFromStream } from "../ui/lines.ts";
 import { createStructuredLogGrouper } from "../ui/log-group.ts";
 import {
@@ -69,6 +70,23 @@ export interface RuntimeUpOptions extends RuntimeBaseOptions {
     readonly services: readonly string[];
   };
   readonly detach: boolean;
+  /**
+   * Detached only: receives the Compose client's stdout and stderr for the
+   * images and start phases instead of the terminal. Their stdin is then
+   * closed, so a client question reads end-of-input instead of waiting
+   * unseen: Compose either fails or goes on with its default answer. The
+   * caller reports progress from its own observations, quotes what the sink
+   * kept when the start fails, and repeats its warnings and unanswered
+   * questions when it succeeds.
+   */
+  readonly clientOutput?: OutputSink;
+  /**
+   * Detached only: receives each line Hack itself prints to stderr while a
+   * Compose phase runs (dependency cache progress, startup notices), so a
+   * caller that shows a transient wait can clear it first. Absent: the line
+   * goes straight to stderr.
+   */
+  readonly onStartupNotice?: (line: string) => void;
   /** Detached `start` phase budget (container start and dependency wait). */
   readonly startupTimeoutMs?: number;
   /** Detached `images` phase budget (image build/pull and container creation). */
@@ -98,6 +116,12 @@ export interface RuntimeUpOptions extends RuntimeBaseOptions {
    * Unattended starts also invoke it before preparation can create containers.
    */
   readonly beforeStart?: () => Promise<void>;
+  /** Recheck ownership before detached Compose can create or replace containers. */
+  readonly beforeCreate?: () => Promise<void>;
+  /** A Compose process that can create containers was spawned. */
+  readonly onCreateDispatched?: () => void;
+  /** Cancels admission, including while asynchronous startup checks are running. */
+  readonly signal?: AbortSignal;
   readonly services?: readonly string[];
   readonly noDeps?: boolean;
   readonly forceRecreate?: boolean;
@@ -130,6 +154,7 @@ export interface RuntimeDownOptions extends RuntimeBaseOptions {
 
 export interface RuntimePsOptions extends RuntimeBaseOptions {
   readonly all?: boolean;
+  readonly noTrunc?: boolean;
 }
 
 export interface RuntimeRunOptions extends RuntimeBaseOptions {
@@ -322,8 +347,9 @@ async function runComposeStartPhase(input: {
       startupCeilingMs: options.startupCeilingMs,
       env: input.budgetEnv,
     });
-    process.stderr.write(
-      `Some Compose extends chains could not be resolved, so one-shot progress is unknown; this start may run up to its ${ceilingMs} ms ceiling.\n`
+    startupNotice(
+      options,
+      `Some Compose extends chains could not be resolved, so one-shot progress is unknown; this start may run up to its ${ceilingMs} ms ceiling.`
     );
     const code = await input.runPhase(input.cmd, ceilingMs);
     if (code === 124) {
@@ -345,14 +371,17 @@ async function runComposeStartPhase(input: {
   });
   const watchdog = new AbortController();
   let done = false;
+  options.signal?.throwIfAborted();
   const finished = run(input.cmd, {
     cwd: options.cwd,
     env: options.env,
-    stdout: childStdoutTarget(options.routeStdoutToStderr),
+    ...composeClientStdio(options),
     timeoutMs: ceilingMs,
     forwardSignals: true,
     settleProcessGroupOnCancel: true,
-    signal: watchdog.signal,
+    signal: options.signal
+      ? AbortSignal.any([watchdog.signal, options.signal])
+      : watchdog.signal,
   }).finally(() => {
     done = true;
   });
@@ -507,9 +536,11 @@ async function watchStartProgress(input: {
 export const composeRuntimeBackend: RuntimeBackend = {
   name: "compose",
   async up(opts) {
+    opts.signal?.throwIfAborted();
     if (!opts.unattended) {
       await warnComposeBuildPrivacy({ ...opts, argv: buildComposeArgs(opts) });
     }
+    opts.signal?.throwIfAborted();
     if (opts.unattended && !opts.detach) {
       throw new HackCliError({
         code: "E_PERMISSION",
@@ -536,15 +567,23 @@ export const composeRuntimeBackend: RuntimeBackend = {
         ...(opts.noDeps ? ["--no-deps"] : []),
         ...(opts.services ?? []),
       ];
-      const runPhase = (cmd: readonly string[], timeoutMs: number) =>
-        run(cmd, {
+      const runPhase = (
+        cmd: readonly string[],
+        timeoutMs: number,
+        onSpawn?: () => void
+      ) => {
+        opts.signal?.throwIfAborted();
+        return run(cmd, {
           cwd: opts.cwd,
           env: opts.env,
-          stdout: childStdoutTarget(opts.routeStdoutToStderr),
+          ...composeClientStdio(opts),
           timeoutMs,
           forwardSignals: true,
           settleProcessGroupOnCancel: true,
+          signal: opts.signal,
+          onSpawn: onSpawn ? async () => onSpawn() : undefined,
         });
+      };
       // Image build/pull can take far longer than starting containers, so it
       // runs (with container creation/recreation) under its own budget. The
       // start invocation then only starts the prepared containers and waits on
@@ -559,6 +598,7 @@ export const composeRuntimeBackend: RuntimeBackend = {
           return inputs.exitCode;
         }
         opts.onStartupPhase?.("images");
+        await opts.beforeCreate?.();
         const prepared = await runPhase(
           [
             ...composeArgs,
@@ -568,7 +608,8 @@ export const composeRuntimeBackend: RuntimeBackend = {
             ...(opts.forceRecreate ? ["--force-recreate"] : []),
             ...scope,
           ],
-          imageTimeoutMs
+          imageTimeoutMs,
+          opts.onCreateDispatched
         );
         if (prepared !== 0) {
           return prepared;
@@ -618,12 +659,13 @@ export const composeRuntimeBackend: RuntimeBackend = {
         cwd: opts.cwd,
         env: opts.env,
         onPhase: (service, phase) => {
-          process.stderr.write(`Dependency cache ${service}: ${phase}\n`);
+          startupNotice(opts, `Dependency cache ${service}: ${phase}`);
           reportLifecycleProgress({ service, phase });
         },
         onUnavailable: () => {
-          process.stderr.write(
-            "Dependency progress unavailable; Compose startup continues. Inspect hack ps and hack logs for status.\n"
+          startupNotice(
+            opts,
+            "Dependency progress unavailable; Compose startup continues. Inspect hack ps and hack logs for status."
           );
         },
         run: launch,
@@ -639,6 +681,7 @@ export const composeRuntimeBackend: RuntimeBackend = {
       ...(opts.services ?? []),
     ];
     const env = mergeSpawnEnv(opts.env);
+    opts.signal?.throwIfAborted();
     const proc = Bun.spawn(cmd, {
       cwd: opts.cwd,
       env: childEnvironment(env),
@@ -649,6 +692,7 @@ export const composeRuntimeBackend: RuntimeBackend = {
       // forwards each interrupt once, including a second one during shutdown.
       detached: true,
     });
+    opts.onCreateDispatched?.();
 
     let interrupted: number | null = null;
     const forwardInterrupt = (): void => {
@@ -726,6 +770,7 @@ export const composeRuntimeBackend: RuntimeBackend = {
       ...buildComposeArgs(opts),
       "ps",
       ...(opts.all ? ["--all"] : []),
+      ...(opts.noTrunc ? ["--no-trunc"] : []),
       "--format",
       "json",
     ];
@@ -773,6 +818,24 @@ function mergeSpawnEnv(
   override: Record<string, string> | undefined
 ): Record<string, string> {
   return childEnvironment(process.env, override);
+}
+
+/** One line of Hack's own during a detached phase; see `onStartupNotice`. */
+function startupNotice(opts: RuntimeUpOptions, line: string): void {
+  if (opts.onStartupNotice) {
+    opts.onStartupNotice(line);
+    return;
+  }
+  process.stderr.write(`${line}\n`);
+}
+
+/** Where a detached Compose phase's client stdio goes. */
+function composeClientStdio(
+  opts: RuntimeUpOptions
+): Pick<RunOptions, "stdin" | "stdout" | "outputSink"> {
+  return opts.clientOutput === undefined
+    ? { stdout: childStdoutTarget(opts.routeStdoutToStderr) }
+    : { stdin: "ignore", outputSink: opts.clientOutput };
 }
 
 /** `--wait` for `docker compose up -d`, only when asked. */

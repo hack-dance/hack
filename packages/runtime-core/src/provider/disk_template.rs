@@ -7,8 +7,9 @@
 //! digest-checked by `lifecycle::prepare_rootfs`), and later first starts reuse them. The
 //! compressed inputs were verified, but the expanded files that SmolVM actually clones were
 //! not, so a corrupt, stale or replaced template would have been copied silently into new
-//! disks. This module verifies the expanded content against digests derived from the pinned
-//! SmolVM archive ([`super::artifact::ARCHIVE_SHA256`]).
+//! disks. This module verifies the expanded content against digests derived from the
+//! upstream SmolVM archive ([`super::artifact::UPSTREAM_ARCHIVE_SHA256`]), whose templates
+//! Hack's provider build carries unchanged.
 //!
 //! Contract:
 //! - Integrity comes only from [`content_digest`], a SHA-256 over file content. Holes and
@@ -45,7 +46,8 @@ pub(super) struct Template<'a> {
     pub content_sha256: &'a str,
 }
 
-/// Expanded templates of SmolVM 1.35.4 (`ARCHIVE_SHA256` 4ad2b02b…).
+/// Expanded templates of SmolVM 1.35.4 (`UPSTREAM_ARCHIVE_SHA256` 4ad2b02b…). Hack's build
+/// (`ARCHIVE_SHA256`) replaces only `lib/libkrun.dylib`, so its templates are these.
 ///
 /// Derivation: the archive's `storage-template.ext4.zst` (SHA-256 2444c7d3…) and
 /// `overlay-template.ext4.zst` (25d60ee2…) were decoded with an independent zstd decoder
@@ -53,8 +55,8 @@ pub(super) struct Template<'a> {
 /// definition, which reproduces the previous pin's values from the 1.14.3 archive.
 /// SmolVM's own expansion of the same inputs must produce the same values; that is checked
 /// on an Apple Silicon Mac (`pinned_expansion_matches`, run manually, and the provider pin
-/// qualification script). Re-derive these values whenever the SmolVM archive pin changes;
-/// `pinned_templates_track_the_smolvm_archive_pin` fails until then.
+/// qualification script). Re-derive these values whenever the upstream SmolVM release
+/// changes; `pinned_templates_track_the_smolvm_archive_pin` fails until then.
 pub(super) const PINNED: [Template<'static>; 2] = [
     Template {
         name: "storage-template.ext4",
@@ -653,11 +655,13 @@ mod tests {
     #[test]
     fn pinned_templates_track_the_smolvm_archive_pin() {
         // The archive `PINNED` was derived from. A stale pin would refuse every create; fail
-        // here instead, where the fix is named.
+        // here instead, where the fix is named. Hack's build of the same release keeps the
+        // upstream templates byte for byte (`scripts/build-provider-archive.ts` refuses any
+        // other changed file).
         assert_eq!(
             "4ad2b02be848219a9d88632ca9e6dc881d6e97343626aab9c11ac4a184929d9e",
-            super::super::artifact::ARCHIVE_SHA256,
-            "SmolVM archive pin changed: re-derive disk_template::PINNED"
+            super::super::artifact::UPSTREAM_ARCHIVE_SHA256,
+            "SmolVM upstream release changed: re-derive disk_template::PINNED"
         );
     }
 

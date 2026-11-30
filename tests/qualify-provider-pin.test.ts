@@ -447,7 +447,10 @@ describe("provider pin qualification", () => {
       )
     );
     const parsed = sourceTemplatePins(source);
-    expect(parsed?.archive).toBe(pins.smolvm.archive_sha256);
+    // Templates are derived from the upstream archive Hack's build is made from.
+    expect(parsed?.archive).toBe(
+      pins.smolvm.upstream?.archive_sha256 ?? pins.smolvm.archive_sha256
+    );
     expect(Object.keys(parsed?.templates ?? {}).sort()).toEqual([
       "overlay-template.ext4",
       "storage-template.ext4",
@@ -1122,6 +1125,56 @@ esac
       ]);
       expect(auxiliaryBooted).toBe(false);
       expect(run.recorded.stopped_after_network).toBeDefined();
+    } finally {
+      done();
+    }
+  });
+
+  test("HACK-2477: the emergency stop forces each pool down; the measured stop stays plain", () => {
+    const { root, run, done } = fixture();
+    try {
+      const calls: string[][] = [];
+      run.exec = (_name, argv) => {
+        calls.push(argv);
+        return { code: 0, stdout: "{}", stderr: "", seconds: 0 };
+      };
+      for (const home of run.homes()) {
+        mkdirSync(join(home, ".hack-local/run/smolvm"), { recursive: true });
+        writeFileSync(join(home, ".hack-local/run/smolvm/owner.json"), "{}");
+      }
+      run.stopAll("cleanup");
+      expect(calls[0]).toEqual([
+        join(root, "bin", "hack"),
+        "down",
+        "--path",
+        run.project,
+      ]);
+      expect(calls.slice(1)).toEqual(
+        run
+          .homes()
+          .map((home) => [
+            "/bin/true",
+            "--candidate-root",
+            home,
+            "runtime",
+            "down",
+            "--force",
+            "--json",
+          ])
+      );
+      calls.length = 0;
+      run.status = () => ({ process_alive: false });
+      run.stopMainPool("network");
+      expect(calls).toEqual([
+        [
+          "/bin/true",
+          "--candidate-root",
+          run.main,
+          "runtime",
+          "down",
+          "--json",
+        ],
+      ]);
     } finally {
       done();
     }

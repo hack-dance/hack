@@ -99,19 +99,40 @@ pub struct HostRelayRuntime {
     selected_run: Option<String>,
     control_generation: String,
     startup_cancelled: Option<fn() -> bool>,
+    /// HACK-2759: a Compose one-off's output, attached right before its start.
+    output_capture: OutputCapture,
     /// The foreground owner's requests served while the start loop runs.
     startup_requests: Option<std::cell::RefCell<Box<dyn StartupRequests>>>,
     /// `graph serve --report-started`: print the `graph_foreground_started` line
     /// when every service has started.
     report_started: bool,
+    /// `--returned-at-started`: `up` returns at the started line, so a later failure
+    /// is recorded as a failure after started (see
+    /// [`super::Driver::returned_at_started`]). Never set without `report_started`.
+    returned_at_started: bool,
+    /// The started line was printed: from then on each service that becomes
+    /// ready (goal met, publication done) gets its own `graph_foreground_service_ready` line.
+    started_announced: bool,
     #[cfg(target_os = "macos")]
     pub(in crate::provider::graph) early_publications:
         Option<crate::provider::graph::foreground::publishers::EarlyPublications>,
+    #[cfg(target_os = "macos")]
+    pub(in crate::provider::graph) extension_input: Option<super::super::extend::Input>,
     /// Sticky: a dependency rebind wrote its journal and did not complete. Its
     /// effects are unconfirmed, so automatic refresh must never try again.
     rebind_unconfirmed: bool,
     // Dropped after the managed listeners: only verified cleanup releases capacity.
     dependency_reservation: Option<super::super::dependency_slots::Reservation>,
+}
+/// A Compose one-off's output capture (HACK-2759): requested before the job's
+/// start, attached right before it, and read on its own thread until the job exits.
+pub(in crate::provider::graph) enum OutputCapture {
+    None,
+    Requested {
+        service: String,
+        deadline: std::time::Instant,
+    },
+    Attached(std::thread::JoinHandle<Result<crate::provider::engine::Capture, ()>>),
 }
 fn refused() -> CandidateError {
     error(
@@ -472,6 +493,7 @@ impl HostRelayRuntime {
             dependencies,
             None,
             false,
+            None,
         )
     }
     /// Run-scoped foreground owner identity. The selected run is validated before
@@ -483,16 +505,14 @@ impl HostRelayRuntime {
         dependencies: Vec<Dependency>,
         run: &str,
     ) -> Result<Self, CandidateError> {
-        if !hex(run, 32) {
-            return Err(refused());
-        }
-        Self::new_scoped(
+        Self::new_for_run_in_boot(
             candidate,
             artifact,
             expected_sha256,
             dependencies,
-            Some(run),
+            run,
             false,
+            None,
         )
     }
     /// Allocate physical dependency transports pool-wide. Selection slots remain
@@ -504,6 +524,28 @@ impl HostRelayRuntime {
         dependencies: Vec<Dependency>,
         run: &str,
     ) -> Result<Self, CandidateError> {
+        Self::new_for_run_in_boot(
+            candidate,
+            artifact,
+            expected_sha256,
+            dependencies,
+            run,
+            true,
+            None,
+        )
+    }
+    /// A supervised foreground graph can bind admission to the boot selected by
+    /// its frontend. Reject a replacement under the provider lease before making
+    /// a control directory or reserving dependency slots.
+    pub fn new_for_run_in_boot(
+        candidate: &Candidate,
+        artifact: &Path,
+        expected_sha256: &str,
+        dependencies: Vec<Dependency>,
+        run: &str,
+        automatic_slots: bool,
+        expected_boot: Option<&str>,
+    ) -> Result<Self, CandidateError> {
         if !hex(run, 32) {
             return Err(refused());
         }
@@ -513,7 +555,8 @@ impl HostRelayRuntime {
             expected_sha256,
             dependencies,
             Some(run),
-            true,
+            automatic_slots,
+            expected_boot,
         )
     }
     fn new_scoped(
@@ -523,6 +566,7 @@ impl HostRelayRuntime {
         dependencies: Vec<Dependency>,
         selected_run: Option<&str>,
         automatic_slots: bool,
+        expected_boot: Option<&str>,
     ) -> Result<Self, CandidateError> {
         if !hex(expected_sha256, 64)
             || dependencies.len() > crate::provider::relay_auth::MAX_LOGICAL_BINDINGS
@@ -543,6 +587,9 @@ impl HostRelayRuntime {
         require_relay_admission(candidate, selected_run)?;
         let owner = state::Owner::load(candidate)?;
         engine.guest().verify()?;
+        if expected_boot.is_some_and(|boot| boot != engine.guest().boot_id()) {
+            return Err(stage_refused("graph_startup_pool_boot"));
+        }
         let context = host_relay::context(engine.guest().incarnation(), engine.guest().boot_id())?;
         let capacity = if dependencies.is_empty() {
             0
@@ -589,9 +636,8 @@ impl HostRelayRuntime {
         // The native owner incarnation also lets pre-admission recovery locate
         // its directory before a Startup receipt exists. A replacement process
         // has a different birth time even when its PID was reused.
-        let control_generation = process_control_generation(&crate::provider::identity::observe(
-            std::process::id() as i32,
-        )?)?;
+        let process = crate::provider::identity::observe(std::process::id() as i32)?;
+        let control_generation = process_control_generation(&process)?;
         let control_root = control_root_generation(
             &candidate.state_root,
             &owner.token,
@@ -599,7 +645,23 @@ impl HostRelayRuntime {
             selected_run,
             Some(&control_generation),
         )?;
-        state::private_directory(&control_root)?;
+        let created = match fs::DirBuilder::new().mode(0o700).create(&control_root) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(state::io(error)),
+        };
+        state::check_private_directory(&control_root)?;
+        if created && let (Some(run), Some(boot)) = (selected_run, owner.guest_boot_id.as_deref()) {
+            // A failed inventory write grants no later cleanup authority.
+            let _ = super::super::host_root_retirement::record_relay(
+                candidate,
+                run,
+                &control_root,
+                &owner.token,
+                boot,
+                &process,
+            );
+        }
         let mut dependency_reservation = if let Some(run) = selected_run {
             super::super::dependency_slots::Reservation::reserve(
                 candidate,
@@ -668,10 +730,15 @@ impl HostRelayRuntime {
             selected_run: selected_run.map(str::to_owned),
             control_generation,
             startup_cancelled: None,
+            output_capture: OutputCapture::None,
             startup_requests: None,
             report_started: false,
+            returned_at_started: false,
+            started_announced: false,
             #[cfg(target_os = "macos")]
             early_publications: None,
+            #[cfg(target_os = "macos")]
+            extension_input: None,
             rebind_unconfirmed: false,
             dependency_reservation,
         })
@@ -680,6 +747,19 @@ impl HostRelayRuntime {
     /// phase (`--report-started`), for this owner's first start only.
     pub fn report_started(&mut self, enabled: bool) {
         self.report_started = enabled;
+    }
+    /// `--returned-at-started` (only with `--report-started`): `up` returned at the
+    /// started line, so a failure after it is recorded as one after started.
+    pub fn returned_at_started(&mut self, enabled: bool) {
+        self.returned_at_started = enabled;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::provider::graph) fn remember_extensions(
+        &mut self,
+        configs: BTreeMap<String, Value>,
+    ) {
+        self.templates.extend(configs);
     }
     /// Serve the owner's transport between the start loop's operations (see
     /// [`StartupRequests`]); `None` once the attempt has returned.
@@ -690,6 +770,26 @@ impl HostRelayRuntime {
         self.startup_requests = requests.map(std::cell::RefCell::new);
     }
     /// Armed only while the foreground initial startup runs, never during cleanup.
+    /// Attach to `service`'s output right before its start (a Compose one-off).
+    pub(in crate::provider::graph) fn capture_output_of(
+        &mut self,
+        service: &str,
+        deadline: std::time::Instant,
+    ) {
+        self.output_capture = OutputCapture::Requested {
+            service: service.to_owned(),
+            deadline,
+        };
+    }
+    /// The reader of the attached output, if the attach was opened.
+    pub(in crate::provider::graph) fn take_output(
+        &mut self,
+    ) -> Option<std::thread::JoinHandle<Result<crate::provider::engine::Capture, ()>>> {
+        match std::mem::replace(&mut self.output_capture, OutputCapture::None) {
+            OutputCapture::Attached(reader) => Some(reader),
+            _ => None,
+        }
+    }
     pub(in crate::provider::graph) fn set_startup_cancellation(
         &mut self,
         check: Option<fn() -> bool>,
@@ -765,6 +865,8 @@ impl HostRelayRuntime {
         if self.candidate != candidate.checkout {
             return Err(refused());
         }
+        // Another project's start waiting on this stop names it (HACK-2724).
+        let _stop = crate::provider::state::RecordProjectStop::begin();
         let run = self.run.clone().ok_or_else(refused)?;
         if crate::provider::graph::directory(candidate, &run)?
             .join("one-off.json")
@@ -970,6 +1072,24 @@ fn report_all_started(
         .map_err(|_| refused())
 }
 
+/// One service met its readiness goal after the started line (its publication, if
+/// any, is done): `graph_foreground_service_ready`, newline-terminated and flushed.
+fn report_service_ready(
+    out: &mut impl std::io::Write,
+    run: &str,
+    service: &str,
+) -> Result<(), CandidateError> {
+    let line = serde_json::json!({
+        "kind": "graph_foreground_service_ready",
+        "run": run,
+        "service": service,
+    });
+    serde_json::to_writer(&mut *out, &line).map_err(|_| refused())?;
+    writeln!(out)
+        .and_then(|()| out.flush())
+        .map_err(|_| refused())
+}
+
 /// Requests the foreground owner answers while its start loop runs: the loop calls
 /// [`StartupRequests::serve`] wherever it checks cancellation, between engine
 /// operations and never inside one. Final verification serves them too, between its
@@ -1002,6 +1122,16 @@ fn startup_cancelled(
     Ok(())
 }
 
+/// Whether a service that met its goal gets its `graph_foreground_service_ready`
+/// line: only after this owner printed the started line, and only while the run
+/// is in `started-observed`, the window between that line and ready. A later
+/// targeted start (`ready-observed`) or an in-owner restore (`restoring`)
+/// through the same runtime prints none. Not `verify`: it runs on every pass.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reports_service_ready(started_announced: bool, phase: &str) -> bool {
+    started_announced && phase == super::super::STARTED_OBSERVED
+}
+
 /// Print the started line once per owner: the flag is cleared after the first
 /// print, so a later start through the same driver (a redelivery restore after
 /// ready) neither records `started-observed` nor prints the line again.
@@ -1014,6 +1144,39 @@ fn announce_started(
 }
 
 impl Driver for HostRelayRuntime {
+    fn before_start(
+        &mut self,
+        engine: &Engine<'_>,
+        service: &str,
+        id: &str,
+    ) -> Result<(), CandidateError> {
+        if let OutputCapture::Requested {
+            service: wanted,
+            deadline,
+        } = &self.output_capture
+        {
+            if wanted == service {
+                let deadline = *deadline;
+                // Opening the attach is bounded on its own and watches the start
+                // loop's cancellation; `deadline` only bounds the output reader.
+                let (check, requests) = (self.startup_cancelled, self.startup_requests.as_ref());
+                let reader = engine
+                    .attach_output(id, deadline, &|| {
+                        startup_cancelled(check, requests).is_err()
+                    })
+                    .map_err(|error| startup_cancelled(check, requests).err().unwrap_or(error))?;
+                self.output_capture = OutputCapture::Attached(reader);
+            }
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn resume_publications(&mut self, receipt: &Receipt, services: &BTreeSet<String>) {
+        if let Some(publications) = &mut self.early_publications {
+            publications.resume(receipt, services);
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn service_ready_leased(
         &mut self,
@@ -1023,7 +1186,15 @@ impl Driver for HostRelayRuntime {
         container_id: &str,
     ) -> Result<(), CandidateError> {
         if let Some(publications) = &mut self.early_publications {
-            publications.publish(engine, receipt, service, container_id)?;
+            let (check, requests) = (self.startup_cancelled, self.startup_requests.as_ref());
+            publications.publish(engine, receipt, service, container_id, || {
+                startup_cancelled(check, requests)
+            })?;
+        }
+        if reports_service_ready(self.started_announced, &receipt.phase) {
+            // Best effort, like the routes-added notice: the frontend may be gone,
+            // and the line is progress only, so a failed write never fails the start.
+            let _ = report_service_ready(&mut std::io::stdout().lock(), &receipt.run, service);
         }
         Ok(())
     }
@@ -1034,8 +1205,14 @@ impl Driver for HostRelayRuntime {
     fn reports_started(&self) -> bool {
         self.report_started
     }
+    fn returned_at_started(&self) -> bool {
+        self.returned_at_started
+    }
     fn all_started(&mut self, run: &str) -> Result<(), CandidateError> {
-        announce_started(&mut self.report_started, &mut std::io::stdout().lock(), run)
+        let armed = self.report_started;
+        announce_started(&mut self.report_started, &mut std::io::stdout().lock(), run)?;
+        self.started_announced |= armed;
+        Ok(())
     }
 
     fn process_services(&self) -> std::collections::BTreeSet<String> {
@@ -1917,6 +2094,29 @@ mod all_started_tests {
             line,
             json!({"kind": "graph_foreground_started", "run": run, "phase": "started-observed"})
         );
+    }
+    #[test]
+    fn a_service_ready_after_started_is_one_line_naming_the_service() {
+        let run = "a".repeat(32);
+        let mut out = Vec::new();
+        report_service_ready(&mut out, &run, "slow").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with('\n') && text.matches('\n').count() == 1);
+        let line: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(
+            line,
+            json!({"kind": "graph_foreground_service_ready", "run": run, "service": "slow"})
+        );
+    }
+    #[test]
+    fn service_ready_lines_belong_to_the_started_window_only() {
+        assert!(reports_service_ready(true, "started-observed"));
+        // Without --report-started, or before the started line.
+        assert!(!reports_service_ready(false, "started-observed"));
+        assert!(!reports_service_ready(false, "preparing"));
+        // After ready: a targeted start, or an in-owner restore.
+        assert!(!reports_service_ready(true, "ready-observed"));
+        assert!(!reports_service_ready(true, "restoring"));
     }
     #[test]
     fn a_redelivery_restore_after_ready_neither_reports_nor_prints_again() {

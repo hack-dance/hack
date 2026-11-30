@@ -55,7 +55,8 @@ candidate, and verify each marker through the application after a retaining
 start, stop and restart. With the project stopped, run `hack data export` for
 each instance and check the manifest and marker in each tar. Pass the original
 `--env` when overlays exist. Keep the v4 baseline and backup until the
-application and rollback checks pass.
+application and rollback checks pass. For a `hack-next` trial on Apple
+Silicon, run the lifecycle and export commands with `HACK_RUNTIME_BACKEND=compose`.
 
 ## Qualify linked-worktree HTTPS on macOS
 

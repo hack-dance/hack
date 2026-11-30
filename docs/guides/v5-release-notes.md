@@ -104,8 +104,9 @@ outcome is uncertain. See [native commands and limits](../native/limits.md).
 After next.29, the runtime on `next` pins SmolVM `1.35.4-hack.1`, a patched
 build published by Hack. It drains queued output before closing the connection.
 This fixes lost tails from `docker exec` on the native engine and from native
-exec and attach streams (HACK-2766). An existing native home takes the new
-provider on its first setup or start with download consent. See
+exec and attach streams (HACK-2766). Managed `hack-next` versions have separate native homes. If a manual bundle
+reuses a home with the older pin, setup or start offers the provider update.
+A live project, pending recovery or open session blocks the in-place update. See
 [provider versions and the workaround for older bundles](prereleases.md#known-issues).
 
 ### Validate and preview experimental project configuration
@@ -158,7 +159,8 @@ See [env migration](upgrade-to-v5.md#preview-resume-and-undo-env-migration).
 for a single plaintext value. `hack env hydrate` accepts a file or piped stdin,
 and `hack env protect` encrypts selected plaintext entries. Managed dollar
 signs now reach the service literally. Review values that relied on a second
-round of Compose interpolation or used `$$` to escape a dollar sign.
+round of Compose interpolation or used `$` to escape a dollar sign. The
+next `hack up` recreates containers whose delivered values change.
 See [env and secrets](../env.md).
 
 ### Name and inspect env overlays
@@ -193,7 +195,8 @@ See [installation recovery](upgrading-from-v4.md#download-and-installation-recov
 
 The client can install the skills-only `hack` plugin and the separate
 `hack-mcp` integration. `hack setup migrate` previews the move from standalone
-files. `hack project target` inspects a command's destination and
+files. The old `hack setup sync` and `hack agent prime` commands now print a
+retirement notice. `hack project target` inspects a command's destination and
 `hack project task list` lists reviewed task recipes without running them.
 Hosted accounts, the dashboard, Hack Tickets and the built-in GitHub and
 Linear integrations are retired. See [agent integrations](../integrations.md).
@@ -204,17 +207,19 @@ Linear integrations are retired. See [agent integrations](../integrations.md).
 
 Run `hack down`, then `hack data export`. If the checkout has env overlays
 and no recorded selection remains, pass the original `--env <name>` or
-`--env base`. Hack writes one verified tar per owned volume and a manifest
+`--env base`. For a `hack-next` Compose trial on macOS arm64, set
+`HACK_RUNTIME_BACKEND=compose` for both commands. Hack writes one verified tar per owned volume and a manifest
 with sizes and digests. External, foreign and absent volumes are reported as
-skipped. Bind mounts and anonymous volumes are outside the backup. Switching
-backends or prerelease versions does not move data. See [data backup](../reference/data-backup.md).
+skipped. Bind mounts and anonymous volumes are outside the backup. Hack provides export only. Keep your existing restore procedure.
+Switching backends or prerelease versions does not move data. See [data backup](../reference/data-backup.md).
 
 ## CLI output
 
 ### Put Hack options before the command tail
 
 For `exec`, `run`, `host exec` and `env exec`, arguments after the start of
-the child command belong to that command. For example,
+the child command belong to that command. An undeclared Hack option before
+the tail returns `E_USAGE`. For example,
 `hack exec --workdir /tmp web -- pwd` sets the container working directory.
 See [option parsing](../cli.md#option-parsing).
 
@@ -233,7 +238,9 @@ See [lifecycle progress](../reference/lifecycle-progress.md) and [timings](../re
 and global status, update checks and administrator plans expose versioned
 results. The daemon's project list can wait for a changed state token.
 For service-level measurements use `hack usage --path . --by-service --json`.
-Check each command's format before parsing it. See [machine-readable output](../reference/machine-readable-output.md).
+For versioned success envelopes, read `data.schema` before using the payload.
+For a failure, check `ok` and `error.code`. Several older JSON commands keep
+their original shape. See [machine-readable output](../reference/machine-readable-output.md).
 
 ### Follow service and background-command output
 
@@ -261,9 +268,10 @@ See [Linux DNS setup](linux-setup.md) and [local CA trust](../reference/local-ca
 
 ### Manage the daemon as a user service
 
-`hack daemon install` can register a systemd user unit. Status identifies the
-service and whether its executable matches the CLI. Follow the reported
-repair when a unit still points at a different installation. See
+`hack daemon install` can register a systemd user unit. `hack daemon status` identifies the
+service and reports daemon compatibility. If `hack daemon restart` finds an
+incompatible service whose unit points to another existing executable, it
+refuses and names `hack daemon install` as the repair. See
 [the daemon after an upgrade](upgrade-to-v5.md#the-daemon-after-an-upgrade).
 
 For commit-level changes and earlier prerelease migration details, see the

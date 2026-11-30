@@ -159,6 +159,6 @@ confirm the move. A store that an available key opens is refused. See
 
 After replacing the stable CLI, run `hack daemon status`. An unmanaged v4
 daemon can still be running. Use `hack daemon restart` to replace it. On
-Linux, check the systemd user service too. If its unit points to another
-existing executable, follow the reported `hack daemon install` step so future
-starts use the intended CLI. See [daemon upgrade cases](../versions/v5/guides/upgrade-from-v4.md).
+Linux, `hack daemon status` also identifies the systemd user service. If
+`hack daemon restart` finds an incompatible service configured to run another
+existing executable, it refuses and prints the `hack daemon install` repair. See [daemon upgrade cases](../versions/v5/guides/upgrade-from-v4.md).

@@ -1025,9 +1025,9 @@ pub struct LifecycleResult {
     #[serde(
         default,
         deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
+        skip_serializing_if = "<[StartupTiming]>::is_empty"
     )]
-    pub timings: Vec<StartupTiming>,
+    pub timings: Box<[StartupTiming]>,
 }
 
 /// One successful Docker stop and the execution observed before shutdown.
@@ -1245,7 +1245,7 @@ mod tests {
             ..fork.clone()
         };
         let run = LifecycleResult {
-            timings: vec![fork, containers, root],
+            timings: Box::new([fork, containers, root]),
             ..Default::default()
         };
         assert_eq!(

@@ -204,6 +204,7 @@ import {
 import {
   checkNativeLoopbackPorts,
   nativeBridgeSocketCount,
+  nativeClosingPortAddresses,
   nativePortPublicationCount,
   reviewedNativeLoopbackPorts,
 } from "./native-project-ports.ts";
@@ -3574,7 +3575,7 @@ async function extendNativeProjectGraph({
         readiness: "ready",
         warming: [],
       },
-      []
+      nativeClosingPortAddresses(review.report.plan)
     );
     progress({ phase: "ready", services, run, endpoints: [] });
     return 0;
@@ -4868,19 +4869,13 @@ async function startNativeProjectAttempt(
                     : routeHosts.flatMap(({ hosts }) =>
                         nativeReadyRouteUrls(hosts, httpsPort)
                       );
-                const observed = isRecord(mapped?.inspected)
-                  ? mapped.inspected.startup_observed_ports
-                  : undefined;
-                for (const port of reviewedNativeLoopbackPorts(
-                  review.report.plan
-                )) {
-                  if (
-                    !returnAtStarted ||
-                    (Array.isArray(observed) && observed.includes(port))
-                  ) {
-                    endpoints.push(`127.0.0.1:${port}`);
-                  }
-                }
+                const observed =
+                  returnAtStarted && isRecord(mapped?.inspected)
+                    ? mapped.inspected.startup_observed_ports
+                    : undefined;
+                endpoints.push(
+                  ...nativeClosingPortAddresses(review.report.plan, observed)
+                );
                 const summary = returnAtStarted
                   ? startedEnvelope(
                       startedServiceSummary(readinessArgs, mapped?.inspected),

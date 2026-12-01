@@ -964,6 +964,9 @@ if (role === "channel-holder") {
           branch: null,
           composeProject: "fixture",
           address: process.env.FIXTURE_READY_ADDRESS,
+          ...(process.env.FIXTURE_READINESS === "warming"
+            ? { readiness: "warming" as const }
+            : {}),
           started: ["web"],
           completed: ["seed"],
         });

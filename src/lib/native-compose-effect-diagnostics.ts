@@ -14,7 +14,7 @@ import {
   nativeComposeReadTimeout,
 } from "./native-compose-read-timeout.ts";
 
-/** Fixed first failing owner boundary, never execution/recovery authority or an error-text channel. */
+/** Fixed first failing owner boundary. Read facts, when available, are added at lookup. */
 export type NativeComposeEffectRefusal = {
   readonly stage:
     | "effect-boundary"
@@ -190,7 +190,7 @@ const registry = createClosedRefusalRegistry<
   label: "Native Compose effect diagnostic",
 });
 
-/** Ignores error properties, getters, prototypes and copied public detail. */
+/** Look up the issued boundary and any recorded readiness read timeout by error identity. */
 export function nativeComposeEffectRefusal(
   error: unknown
 ):

@@ -1,6 +1,6 @@
 import { writeSync } from "node:fs";
 
-/** Public facts from one timed-out Docker read. Never include argv, resource names or output. */
+/** Public facts from one timed-out Docker read. Inspect targets use short IDs or matchable volume-name fingerprints. */
 export type NativeComposeReadTimeout = {
   readonly read: `${"container" | "network" | "volume"} ${"ls" | "inspect"}`;
   readonly targets?: readonly string[];

@@ -65,11 +65,14 @@ refuses another generation while a current anchor exists. The adapter requires
 the exact saved document and explicit `up`/`restart` for input changes.
 
 An original `runEffect` refusal can carry `detail.native_compose_effect_refusal`
-in the CLI error. This contains only fixed stage and reason enums issued by the
-owner that caught it. The first issued boundary survives the existing uncertainty
-translation; a later storage-retention failure cannot replace that diagnostic.
-Raw error text, inspect replies, arguments, paths, resource identities and values
-are never diagnostic fields. Copied error properties do not acquire provenance.
+in the CLI error. The owner that caught the refusal issues its fixed `stage` and
+`reason`. The first issued boundary survives uncertainty translation and any
+later storage-retention failure. When a Docker read times out at
+`compose-readiness` with reason `probe-timeout`, the refusal also reports
+`read`, `duration_ms`, `remaining_ms` and `attempt`. An inspect read adds
+`target_count` and up to eight `targets` as short Docker IDs or volume-name
+fingerprints. Raw error text, inspect replies, command lines, paths and resource
+names stay private. Copied error properties do not acquire provenance.
 The diagnostic does not grant recovery, clear intent or change the original error
 code, checks, child lifetime or deadline. Missing detail leaves the cause unknown;
 returned incomplete outcomes retain their existing reporting contract. Historical

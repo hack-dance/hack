@@ -722,6 +722,29 @@ test("project reports hide credential-bearing JSON keys and keep ordinary settin
   ).toBe(true);
 });
 
+test("Config show withholds YAML source for credential-bearing anchors and aliases", async () => {
+  const f = await fixture();
+  const credential = `ghp_${"FixtureOnly".repeat(4)}`;
+  for (const name of ["shared", credential]) {
+    const composeText = `x-template: &${name} {image: alpine}\nservices:\n  web: *${name}\n`;
+    const envText = env(`  global:\n    LOG_LEVEL: &${name} info`);
+    await writeFile(join(f.project, "docker-compose.yml"), composeText);
+    await writeFile(join(f.project, "hack.env.default.yaml"), envText);
+
+    const report = await show(f.root, f.main);
+    const composeLayer = report.layers.find((layer) => layer.id === "2");
+    const envLayer = report.layers.find((layer) => layer.id === "3");
+    if (name === "shared") {
+      expect(composeLayer?.source).toBe(composeText);
+      expect(envLayer?.source).toContain("LOG_LEVEL: &shared info");
+    } else {
+      expect(JSON.stringify(report).includes(credential)).toBe(false);
+      expect(composeLayer).toMatchObject({ hidden: true, source: null });
+      expect(envLayer).toMatchObject({ hidden: true, source: null });
+    }
+  }
+});
+
 test("show omits credential-bearing map keys from legacy project data and env previews", async () => {
   const f = await fixture();
   const marker = "fixture-local-map-key-sentinel";

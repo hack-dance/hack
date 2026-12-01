@@ -2,6 +2,7 @@ import { type Node, type ParseError, parseTree } from "jsonc-parser";
 import {
   isAlias,
   isMap,
+  isNode,
   isPair,
   isScalar,
   isSeq,
@@ -315,13 +316,15 @@ function yamlSecretRanges(
   let hiddenSource = false;
   // Check even nodes underneath a private parent which the masking pass skips.
   visit(doc, (index, node) => {
-    if (isAlias(node)) {
-      aliases = true;
+    if (!isNode(node)) {
+      return;
     }
+    const alias = isAlias(node);
+    aliases ||= alias;
     if (
+      isConfigSecret("", alias ? node.source : node.anchor) ||
       (index === "key" && isScalar(node) && isConfigSecret("", node.value)) ||
-      ((isAlias(node) || isMap(node) || isScalar(node) || isSeq(node)) &&
-        privateYamlComment(node))
+      privateYamlComment(node)
     ) {
       hiddenSource = true;
       return visit.BREAK;

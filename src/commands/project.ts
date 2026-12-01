@@ -162,9 +162,10 @@ import {
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
 } from "../backends/native-project-run.ts";
-import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
+import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import {
   nativeAdaptationCandidates,
+  nativeShareGrantGuidance,
   resolveNativeAdaptationSelection,
   resolveNativeHostSettings,
   resolveNativeStatusHttpsPort,
@@ -7513,6 +7514,13 @@ async function handleNativeUp({
     projectName,
     projectRoot: project.projectRoot,
   });
+  if (!host.sharedSource) {
+    const command = restart ? "restart" : "up";
+    throw new HackCliError({
+      code: "E_PERMISSION",
+      message: `Native ${command} requires HACK_NATIVE_SHARED_SOURCE=1 or a project share grant. ${nativeShareGrantGuidance({ env: process.env, projectName })}`,
+    });
+  }
   const composeProject = resolveLifecycleComposeProjectName({
     projectName,
     branch,
@@ -7778,13 +7786,6 @@ async function handleNativeUp({
     } finally {
       await envFingerprints.release();
     }
-  }
-  if (!startup.sharedSource) {
-    throw new HackCliError({
-      code: "E_PERMISSION",
-      message:
-        "Native restart requires HACK_NATIVE_SHARED_SOURCE=1 or sharedSource in the native machine settings before cleanup; nothing was stopped. Grant the project share and run the command again.",
-    });
   }
   try {
     return await restartNativeImageProject({
@@ -11618,7 +11619,7 @@ async function handleDownUnlocked({
         unchanged: result.status === "not_started",
       });
       if (result.runtimeStarted) {
-        logger.info({ message: NATIVE_RECOVERY_RUNTIME_STARTED_NOTE });
+        logger.info({ message: nativeRecoveryRuntimeStartedNote() });
       }
     }
     return 0;

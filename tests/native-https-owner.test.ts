@@ -456,6 +456,57 @@ esac
   expect(calls.at(-1)).toContain(`--expect-plan ${identity.planId}`);
 });
 
+// HACK-2813 (seen on a real VM): main and a `--branch` instance shared one
+// owner when the VM died. Main's recovery archived that dead owner with both
+// leases and started a new owner. The branch instance's lease now names the
+// archived generation, so its recovery asks the runtime for its release from
+// that archive instead of refusing on the new owner's generation.
+test("HACK-2813: a lease of an archived owner generation asks the runtime for its release beside a new owner", async () => {
+  const f = await fixture();
+  const owner = await ensureNativeHttpsOwner({
+    binding: f.binding,
+    spawnOwner: async () => {},
+  });
+  const identity = {
+    ...nativeHttpsLeaseIdentity(owner, lease("b")),
+    ownerGeneration: "9".repeat(32),
+  };
+  const selectedBinary = join(f.home, "selected-native");
+  const callsPath = join(f.home, "native-calls");
+  await writeFile(
+    selectedBinary,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${callsPath}'
+case "$4" in
+  status) printf '%s\\n' '${JSON.stringify({ phase: "running", process_alive: true, guest_boot_id: f.binding.pool.bootId })}' ;;
+  archive-previous-boot-shared-https) printf '%s\\n' '${JSON.stringify({ archived: true, run: identity.run, owner_generation: identity.ownerGeneration, lease_id: identity.leaseId, data_retained: true, processes_signaled: 0 })}' ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o700 }
+  );
+  const runtime = { home: f.home, binary: selectedBinary };
+  // Only the explicit dead-frontend recovery may ask.
+  await expect(
+    recoverNativeHttpsLease({ runtime, identity })
+  ).rejects.toThrow();
+  await recoverNativeHttpsLease({
+    runtime,
+    identity,
+    archivePreviousBoot: true,
+  });
+  const calls = (await readFile(callsPath, "utf8")).trim().split("\n");
+  expect(calls.at(-1)).toContain("archive-previous-boot-shared-https");
+  expect(calls.at(-1)).toContain(
+    `--expect-owner-generation ${identity.ownerGeneration}`
+  );
+  expect(calls.at(-1)).toContain(`--expect-lease-id ${identity.leaseId}`);
+  // The new owner's own configuration is unchanged.
+  expect(await readNativeHttpsOwnerConfiguration(f.binding.runtime)).toEqual(
+    owner
+  );
+});
+
 test("historical HTTPS release refuses a same-generation runtime mismatch before graph verification", async () => {
   const f = await historicalReleaseFixture(true);
   const before = await f.snapshot();

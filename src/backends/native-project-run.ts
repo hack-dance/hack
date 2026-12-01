@@ -15,6 +15,10 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import {
+  NativeRunStoreLockTimeoutError,
+  nativeRunStoreIgnore,
+} from "../lib/native-run-store-ignore.ts";
 import { nativeHomeProcesses } from "./native-home-processes.ts";
 import {
   inspectNativeProjectFinalizationLifetime,
@@ -482,18 +486,26 @@ async function paths(
     await directory(path);
   }
   const ignore = join(root, ".gitignore");
-  if (create) {
-    try {
-      await write(ignore, "*\n");
-    } catch (error) {
-      if (!isRecord(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-    }
-  }
   try {
-    await verifyIgnore(ignore);
-  } catch {
+    await nativeRunStoreIgnore({
+      path: ignore,
+      create,
+      read: () => verifyIgnore(ignore),
+      initialize: async () => {
+        try {
+          await write(ignore, "*\n");
+        } catch (error) {
+          if (!isRecord(error) || error.code !== "EEXIST") {
+            throw error;
+          }
+        }
+        await verifyIgnore(ignore);
+      },
+    });
+  } catch (error) {
+    if (error instanceof NativeRunStoreLockTimeoutError) {
+      throw error;
+    }
     throw refused();
   }
   const key = createHash("sha256")

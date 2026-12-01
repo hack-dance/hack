@@ -112,7 +112,15 @@ test("CI and the release build use the same pins, build and installed-archive ac
 test("the rehearsal qualifies all publishing hosts and retains packages without release access", async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(".github/workflows/release-rehearsal.yml").text()
-  ) as { permissions: Record<string, string>; jobs: Record<string, Job> };
+  ) as {
+    on: { pull_request: { paths: string[] } };
+    permissions: Record<string, string>;
+    jobs: Record<string, Job>;
+  };
+  expect(workflow.on.pull_request.paths).toContain("scripts/build-release.ts");
+  expect(workflow.on.pull_request.paths).toContain(
+    "scripts/update-homebrew-tap.ts"
+  );
   const rehearsal = await job("release-rehearsal.yml", "build");
   const release = await job("release.yml", "build");
   const include = rehearsal.strategy?.matrix?.include as readonly {

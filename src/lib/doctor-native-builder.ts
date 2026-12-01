@@ -33,6 +33,7 @@ import type {
 import {
   inspectNativeSetup,
   type NativeSetupBuilderState,
+  type NativeSetupInspection,
 } from "../backends/native-runtime-setup.ts";
 import type { CandidateLauncher } from "./candidate-launcher.ts";
 import { isRecord } from "./guards.ts";
@@ -161,6 +162,7 @@ export async function checkNativeImageBuilder(opts: {
   /** The parsed Compose document; anything unreadable counts as no builds. */
   readonly compose: unknown;
   readonly invoke?: typeof invokeNativeRuntime;
+  readonly inspect?: () => Promise<NativeSetupInspection | undefined>;
   readonly launcher?: CandidateLauncher;
   readonly homeDir?: string;
   /** Whether native builds are on (default: `nativeBuildsEnabled()`). */
@@ -176,12 +178,15 @@ export async function checkNativeImageBuilder(opts: {
       buildsEnabled,
     });
   }
-  const reported = await inspectNativeSetup({
-    runtime: opts.runtime,
-    cwd: opts.cwd,
-    invoke: opts.invoke,
-  }).then(
-    (inspection) => inspection.builder,
+  const reported = await (
+    opts.inspect?.() ??
+    inspectNativeSetup({
+      runtime: opts.runtime,
+      cwd: opts.cwd,
+      invoke: opts.invoke,
+    })
+  ).then(
+    (inspection) => inspection?.builder,
     () => undefined
   );
   return nativeBuilderCheckResult({

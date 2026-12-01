@@ -3,6 +3,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { noteActivityFailedServices } from "../lib/activity-log.ts";
 import type { BranchDroppedSites } from "../lib/branch-hosts.ts";
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { beginUpTiming } from "../lib/command-timings.ts";
 import {
@@ -268,9 +269,9 @@ import {
   invokeNativeRuntime,
   isNativeRuntimeStopError,
   NATIVE_BUILD_RETENTION_TIMEOUT_MS,
-  NATIVE_IDLE_POOL_NOTE,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeIdlePoolNote,
   retainNativeRuntimeFailure,
 } from "./native-runtime-client.ts";
 import {
@@ -1491,6 +1492,10 @@ function nativeReadyRouteUrls(
   return hosts.map((host) => `https://${host}${suffix}`);
 }
 
+function missingNativeHttpsNotice(): string {
+  return `Routes are not served on this host: the native HTTPS frontend is not selected. Run ${currentLauncherCommand(["native", "setup", "--accept-downloads"])} to install pinned Caddy, then restart the project.`;
+}
+
 /**
  * What a ready foreground graph serves on this host, from the reviewed plan
  * only: each routed service's reviewed hostnames as HTTPS URLs when the
@@ -1512,9 +1517,7 @@ export function nativeReadySummary(opts: {
             `  ${service}: ${nativeReadyRouteUrls(hosts, port).join(" ")}`
         );
   if (port === null && routes.length > 0) {
-    lines.push(
-      "  Routes are not served on this host: the native HTTPS frontend is not selected (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256 and HACK_NATIVE_HTTPS_PORT)."
-    );
+    lines.push(`  ${missingNativeHttpsNotice()}`);
   }
   const ports = reviewedNativeLoopbackPorts(opts.plan);
   if (ports.length > 0) {
@@ -1844,7 +1847,7 @@ function finalInspectionFailure(opts: {
   return {
     error: retainNativeRuntimeFailure({
       error: new ClosedCliError(
-        `Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed.${startupDiagnostic(opts.serveFailure)}${refusedProcesses(opts.processRefusals)} ${NATIVE_IDLE_POOL_NOTE}`
+        `Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed.${startupDiagnostic(opts.serveFailure)}${refusedProcesses(opts.processRefusals)} ${nativeIdlePoolNote()}`
       ),
       original: opts.serveFailure,
     }),
@@ -4855,25 +4858,49 @@ async function startNativeProjectAttempt(
                 requireActiveStartup(controller.signal);
                 const httpsPort = servedHttpsPort(https, opts.https);
                 finalizeTiming?.();
-                await opts.onReady?.(
-                  returnAtStarted
-                    ? startedEnvelope(
-                        startedServiceSummary(readinessArgs, mapped?.inspected),
-                        routes.services
-                      )
-                    : {
-                        ...readyServiceSummary(readinessArgs),
-                        readiness: "ready",
-                        warming: [],
-                      },
+                const routeHosts = nativeReadyRouteHosts({
+                  plan: review.report.plan,
+                  routed: routes.services,
+                });
+                const endpoints =
                   httpsPort === null
                     ? []
-                    : nativeReadyRouteHosts({
-                        plan: review.report.plan,
-                        routed: routes.services,
-                      }).flatMap(({ hosts }) =>
+                    : routeHosts.flatMap(({ hosts }) =>
                         nativeReadyRouteUrls(hosts, httpsPort)
-                      )
+                      );
+                const observed = isRecord(mapped?.inspected)
+                  ? mapped.inspected.startup_observed_ports
+                  : undefined;
+                for (const port of reviewedNativeLoopbackPorts(
+                  review.report.plan
+                )) {
+                  if (
+                    !returnAtStarted ||
+                    (Array.isArray(observed) && observed.includes(port))
+                  ) {
+                    endpoints.push(`127.0.0.1:${port}`);
+                  }
+                }
+                const summary = returnAtStarted
+                  ? startedEnvelope(
+                      startedServiceSummary(readinessArgs, mapped?.inspected),
+                      routes.services
+                    )
+                  : {
+                      ...readyServiceSummary(readinessArgs),
+                      readiness: "ready" as const,
+                      warming: [],
+                    };
+                await opts.onReady?.(
+                  {
+                    ...summary,
+                    ...(isNativeDetachedOwnerProcess() &&
+                    !opts.https &&
+                    routeHosts.length > 0
+                      ? { warnings: [missingNativeHttpsNotice()] }
+                      : {}),
+                  },
+                  endpoints
                 );
                 progress({
                   ...readyProgress({

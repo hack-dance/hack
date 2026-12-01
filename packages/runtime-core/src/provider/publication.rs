@@ -1047,11 +1047,19 @@ pub fn inspect_claims(c: &Candidate) -> Result<serde_json::Value, CandidateError
     Ok(serde_json::json!({"scope":"durable-ownership-only","claims":claims}))
 }
 
-/// Caller holds the provider operation lease. A prior-boot HTTPS archive may
-/// proceed only when no graph (including a sibling) retains publication.
+/// Caller holds the provider operation lease. No publication of `run` remains
+/// under `owner`. A prior-boot HTTPS archive required this for every graph of
+/// the owner, siblings included; with a `--branch` instance beside main, the
+/// first instance's archive then refused until the other one recovered
+/// (HACK-2813). A sibling's publications are its own host relays, which the
+/// archive does not move or use, and the sibling's recovery retires them.
 #[cfg(target_os = "macos")]
-pub(crate) fn require_no_claims_locked(c: &Candidate, owner: &str) -> Result<(), CandidateError> {
-    if !load(c, owner)?.is_empty() {
+pub(crate) fn require_no_run_claims_locked(
+    c: &Candidate,
+    owner: &str,
+    run: &str,
+) -> Result<(), CandidateError> {
+    if load(c, owner)?.values().any(|entry| entry.run == run) {
         return Err(error());
     }
     Ok(())

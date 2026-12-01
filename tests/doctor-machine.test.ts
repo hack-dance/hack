@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { MACHINE_SCHEMAS } from "../src/lib/machine-output.ts";
+import { nativeSetupInspection } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const cli = resolve(import.meta.dir, "../index.ts");
@@ -35,7 +36,15 @@ async function fixture() {
   ]) {
     await Bun.write(
       join(tools, name),
-      `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(${JSON.stringify(calls)}, (await Bun.file(${JSON.stringify(calls)}).text().catch(()=>""))+${JSON.stringify(name)}+" "+args.join(" ")+"\\n");\nconst allowed=${JSON.stringify(name)} === "docker" && (["info","ps","inspect","version"].includes(args[0]) || args.slice(0, 2).join(" ") === "compose version" || args[0] === "network" && args[1] === "inspect");\nconst readOnlyService=${JSON.stringify(name)} === "systemctl" && args.join(" ") === "is-active systemd-resolved";\nconst readOnlyStatus=${JSON.stringify(name)} === "native-runtime" && args.slice(2).join(" ") === "runtime status --json";\nif(!(allowed || readOnlyService || readOnlyStatus)) await Bun.write(${JSON.stringify(forbidden)},"unexpected-effect");\nprocess.exit(1);\n`
+      `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(${JSON.stringify(calls)}, (await Bun.file(${JSON.stringify(calls)}).text().catch(()=>""))+${JSON.stringify(name)}+" "+args.join(" ")+"\\n");\nconst allowed=${JSON.stringify(name)} === "docker" && (["info","ps","inspect","version"].includes(args[0]) || args.slice(0, 2).join(" ") === "compose version" || args[0] === "network" && args[1] === "inspect");\nconst readOnlyService=${JSON.stringify(name)} === "systemctl" && args.join(" ") === "is-active systemd-resolved";\nconst nativeHome = ${JSON.stringify(name)} === "native-runtime" && args[0] === "--candidate-root" && args[1] === ${JSON.stringify(join(root, "native-home"))};
+const command = JSON.stringify(args.slice(2));
+if (nativeHome && command === JSON.stringify(["runtime", "setup", "inspect", "--json"])) {
+  console.log(${JSON.stringify(JSON.stringify(nativeSetupInspection("not_set_up")))});
+  process.exit(0);
+}
+const readOnlyStatus = nativeHome && command === JSON.stringify(["runtime", "status", "--json"]);
+if (!(allowed || readOnlyService || readOnlyStatus)) await Bun.write(${JSON.stringify(forbidden)}, "unexpected-effect");
+process.exit(1);\n`
     );
     await chmod(join(tools, name), 0o700);
   }
@@ -131,6 +140,13 @@ for (const native of [false, true]) {
         "hack.project.json",
       ]);
       if (native) {
+        expect(
+          checks.find((check) => check.id === "native runtime setup")
+        ).toMatchObject({
+          status: "warn",
+          scope: "machine",
+          detail: "Native runtime is not set up; run hack native setup.",
+        });
         // The pool belongs to the native home, so the machine audit reads its
         // status (read-only); the failed stub warns that observation is unknown.
         expect(

@@ -10,6 +10,7 @@ import {
   NativeRuntimeRequestError,
   nativeCodesReportRuntimeNotRunning,
   nativeFailureDetail,
+  nativeFailureMessage,
   resolveNativeRuntimeSelection,
   takeLeaseWaitLines,
 } from "../src/backends/native-runtime-client.ts";
@@ -2153,5 +2154,26 @@ bunTest(
     expect((error as NativeRuntimeRequestError).nativeCode).toBe(
       "image_tag_download_busy"
     );
+  }
+);
+
+bunTest(
+  "a project larger than this pool gets a fresh-home command while other bridge conflicts keep their own diagnostic",
+  () => {
+    const message = nativeFailureMessage({
+      code: "bridge_conflict",
+      message:
+        "Existing pool has insufficient bridge capacity. No resize or replacement was attempted.",
+    });
+    expect(message).toContain(
+      'export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")"'
+    );
+    expect(message).toContain("then hack native setup and hack up -d");
+    expect(
+      nativeFailureMessage({
+        code: "bridge_conflict",
+        message: "Bridge ownership changed before the operation lock.",
+      })
+    ).not.toContain("fresh volumes");
   }
 );

@@ -3,6 +3,7 @@
 //! publishes the complete provider set; interrupted staging can be discarded and rebuilt.
 //! The image builder is added afterwards by its own manual entrypoint, so a home that is
 //! already complete gains it without its published provider set being touched.
+mod caddy;
 mod download;
 mod inspection;
 pub use inspection::{
@@ -56,12 +57,14 @@ struct Pins {
     docker: FilePin,
     network_tools: Vec<FilePin>,
     buildx: FilePin,
+    caddy: caddy::Pin,
 }
 
 /// Every pinned file setup may download, in the order it is displayed for consent: the
 /// provider set, then the image builder.
 pub fn pins() -> Result<Vec<FilePin>, CandidateError> {
     let (mut files, builder) = pin_set()?;
+    files.push(caddy::pin()?.archive);
     files.push(builder);
     Ok(files)
 }
@@ -212,6 +215,19 @@ impl Installation {
         self
     }
 
+    fn with_caddy(
+        mut self,
+        candidate: &Candidate,
+        source: BuilderSource<'_>,
+    ) -> Result<Self, CandidateError> {
+        if matches!(source, BuilderSource::Download)
+            && let Some(file) = caddy::install(candidate)?
+        {
+            self.files.push(file);
+        }
+        Ok(self)
+    }
+
     fn with_probe(self, probe: impl Serialize) -> serde_json::Value {
         serde_json::json!({"status": self.status, "builder": self.builder, "files": self.files, "probe": probe})
     }
@@ -306,8 +322,9 @@ pub fn reuse_existing(
     if !observe_existing(candidate, &verified_install, (!offline).then_some(&files))? {
         return Ok(None);
     }
-    let installation =
-        Installation::reused().with_builder(ensure_pinned_builder(candidate, builder)?);
+    let installation = Installation::reused()
+        .with_builder(ensure_pinned_builder(candidate, builder)?)
+        .with_caddy(candidate, builder)?;
     Ok(Some(installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,
@@ -345,7 +362,8 @@ pub fn run(
         verified_install,
         download::client,
     )?
-    .with_builder(ensure_pinned_builder(candidate, builder)?);
+    .with_builder(ensure_pinned_builder(candidate, builder)?)
+    .with_caddy(candidate, builder)?;
     Ok(installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,
@@ -398,7 +416,8 @@ fn upgrade(
         (upgrade, result)
     };
     let installation = Installation::new("upgraded", vec![result])
-        .with_builder(ensure_pinned_builder(candidate, builder)?);
+        .with_builder(ensure_pinned_builder(candidate, builder)?)
+        .with_caddy(candidate, builder)?;
     let mut value = installation.with_probe(super::probe_with_profile(
         candidate,
         super::Profile::Development,

@@ -1,5 +1,6 @@
 import { HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import { formatNativeSourceBytes } from "./native-project-source-size.ts";
 import {
   invokeNativeRuntime,
   resolveNativeSetupSelection,
@@ -77,5 +78,5 @@ export function describeNativeDiskBytes(usage: {
   readonly allocatedBytes: number;
   readonly logicalBytes: number;
 }): string {
-  return `${usage.allocatedBytes} B allocated · ${usage.logicalBytes} B logical`;
+  return `${formatNativeSourceBytes(usage.allocatedBytes)} allocated · ${formatNativeSourceBytes(usage.logicalBytes)} logical`;
 }

@@ -58,6 +58,7 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
   expect(result.code).toBe(0);
   const envelope: unknown = JSON.parse(result.stdout);
   const checks: Record<string, unknown>[] = [
+    { id: "native runtime setup", status: "warn", scope: "machine" },
     { id: "native https owner", status: "warn" },
     { id: "native root trust", status: "warn" },
   ];

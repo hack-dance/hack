@@ -521,6 +521,9 @@ test("portable MCP preserves selection and rejects ambiguous transports", () => 
 test("release preparation updates both manifests and rendered guidance after bumping the version", async () => {
   tempDir = await mkdtemp(join(tmpdir(), "hack-plugin-release-"));
   await cp(join(repoRoot, "src"), join(tempDir, "src"), { recursive: true });
+  // The generator loads the CLI command registry, including native setup.
+  const pins = "packages/runtime-core/provider-pins.json";
+  await cp(join(repoRoot, pins), join(tempDir, pins));
   await cp(join(repoRoot, "plugins"), join(tempDir, "plugins"), {
     recursive: true,
   });

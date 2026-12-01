@@ -70,6 +70,13 @@ If native shutdown was interrupted during guest relay removal, repeat the same
 shutdown or recovery command. An empty relay allocation can be removed on retry
 when its recorded slot generation is stopped or discarded and its socket is gone.
 
+After the native VM dies under two HTTPS-routed instances (for example main and
+a `--branch` instance), run `hack up -d` or `hack down` for each instance, in
+either order. The first one archives the dead shared HTTPS owner with both
+leases; the other one then releases its own lease from that archive. Data is kept.
+In releases through 5.0.0-next.32 both instances refused with
+`shared_https_previous_boot_recovery` (HACK-2813).
+
 When recovery archives a previous-boot shared HTTPS owner, it checks the frontend
 invocation for this Hack home. Other users' processes and different executables
 do not need readable arguments. If a possible owner still has unreadable

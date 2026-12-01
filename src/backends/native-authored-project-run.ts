@@ -23,6 +23,10 @@ import {
 } from "../lib/native-env-plan-protocol.ts";
 import { isNativeEnvironmentNameError } from "../lib/native-environment-name-error.ts";
 import {
+  NativeRunStoreLockTimeoutError,
+  nativeRunStoreIgnore,
+} from "../lib/native-run-store-ignore.ts";
+import {
   type NativeAuthoredArtifactPhase,
   nativeAuthoredArtifactError,
 } from "./native-authored-artifact-error.ts";
@@ -444,7 +448,13 @@ async function storage<T>(
     if (!root) {
       return refused();
     }
-    await privateIgnore(join(root.path, ".gitignore"), create);
+    const ignore = join(root.path, ".gitignore");
+    await nativeRunStoreIgnore({
+      path: ignore,
+      create,
+      read: () => privateIgnore(ignore, false),
+      initialize: () => privateIgnore(ignore, true),
+    });
     const key = digest(JSON.stringify(opts.branch));
     const file = join(root.path, `${key}.json`);
     const check = () => recheckDirectories(held);
@@ -481,6 +491,7 @@ async function storage<T>(
     // The still-stopping hint names the wait for a lost frontend's owner
     // (HACK-2775); the recovery raises it before any lock.
     if (
+      error instanceof NativeRunStoreLockTimeoutError ||
       error instanceof NativeAuthoredStopUnavailableError ||
       error instanceof NativeAuthoredStopOwnerExitedError ||
       error instanceof NativeAuthoredStopOwnerStillStoppingError ||

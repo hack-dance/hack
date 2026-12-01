@@ -586,12 +586,70 @@ impl<'a> HttpsArchiveGuard<'a> {
         Ok(guard)
     }
 
+    /// The same leases and proof of this run's own recovered earlier-boot
+    /// graph, for an instance whose lease was archived with another instance's
+    /// dead owner (HACK-2813). It changes no shared state, so it does not require
+    /// the home's hostname authority and the pool owner's publications to be
+    /// gone: another instance may already have started again beside it.
+    pub(in crate::provider) fn acquire_member(
+        candidate: &'a Candidate,
+        run: &str,
+        owner: &str,
+        namespace: &str,
+        plan: &str,
+        old_boot: &str,
+    ) -> Result<Self, CandidateError> {
+        let retired =
+            foreground::transport::Retired::acquire(candidate, run)?.ok_or_else(refused)?;
+        let engine = Engine::connect_cleanup_wait(candidate)?;
+        let guard = Self {
+            retired,
+            engine,
+            run: run.into(),
+            owner: owner.into(),
+            namespace: namespace.into(),
+            plan: plan.into(),
+            old_boot: old_boot.into(),
+        };
+        guard.verify_run(candidate)?;
+        // Its own run's publications are retired, as for an archive; a
+        // sibling's are its own.
+        let (receipt, _) = load(candidate, &guard.engine, &guard.run)?;
+        super::super::publication::require_no_run_claims_locked(
+            candidate,
+            &receipt.owner,
+            &guard.run,
+        )?;
+        guard.engine.guest().verify()?;
+        Ok(guard)
+    }
+
     pub(in crate::provider) fn current_boot(&self) -> &str {
         self.engine.guest().boot_id()
     }
 
     /// Recheck under both held leases immediately before each archive effect.
     pub(in crate::provider) fn verify(&self, candidate: &Candidate) -> Result<(), CandidateError> {
+        self.verify_run(candidate)?;
+        let (receipt, _) = load(candidate, &self.engine, &self.run)?;
+        // HACK-2813: only this run's publications must be retired. Another
+        // instance of the same pool owner keeps its own until it recovers; the
+        // archive does not touch them.
+        super::super::publication::require_no_run_claims_locked(
+            candidate,
+            &receipt.owner,
+            &self.run,
+        )?;
+        let authority = super::super::hostname_authority::managed::inspect(candidate)?;
+        if authority["authority"]["present"] != false {
+            return Err(refused());
+        }
+        self.engine.guest().verify()
+    }
+
+    /// This run's own recovered earlier-boot graph, unchanged: its receipt,
+    /// cleanup intent, retained data, publisher retirement and bridges.
+    fn verify_run(&self, candidate: &Candidate) -> Result<(), CandidateError> {
         self.retired.verify()?;
         let (receipt, root) = load(candidate, &self.engine, &self.run)?;
         no_pending(&root)?;
@@ -685,12 +743,7 @@ impl<'a> HttpsArchiveGuard<'a> {
                 bridges,
             )?;
         }
-        super::super::publication::require_no_claims_locked(candidate, &receipt.owner)?;
-        let authority = super::super::hostname_authority::managed::inspect(candidate)?;
-        if authority["authority"]["present"] != false {
-            return Err(refused());
-        }
-        self.engine.guest().verify()
+        Ok(())
     }
 }
 

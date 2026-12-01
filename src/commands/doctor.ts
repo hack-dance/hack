@@ -30,6 +30,10 @@ import {
   resolveNativeRuntimeSelection,
   resolveNativeSetupSelection,
 } from "../backends/native-runtime-client.ts";
+import {
+  inspectNativeSetup,
+  nativeSetupGuidance,
+} from "../backends/native-runtime-setup.ts";
 import { inspectTempAliases } from "../backends/native-temp-aliases.ts";
 import type { CommandHandlerFor } from "../cli/command.ts";
 import {
@@ -642,6 +646,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "caddy local ca",
       "host tls trust",
       SUPERSEDED_ROOTS_CHECK,
+      "native runtime setup",
       "native https owner",
       "native root trust",
       "native ca repair",
@@ -1632,7 +1637,26 @@ async function handleNativeDoctor(opts: {
   }
   const results: TimedCheckResult[] = [];
   const progress = createDoctorProgress({ json: opts.json });
-  progress.start("Checking the active native HTTPS root...");
+  progress.start("Checking the native runtime...");
+  const setup = inspectNativeSetup({
+    runtime: opts.runtime,
+    cwd: opts.startDir,
+  }).catch(() => undefined);
+  results.push(
+    await runCheck(
+      progress,
+      "native runtime setup",
+      async () => {
+        const inspection = await setup;
+        return {
+          name: "native runtime setup",
+          status: inspection?.state === "ready" ? "ok" : "warn",
+          message: nativeSetupGuidance(inspection ?? { state: "unavailable" }),
+        };
+      },
+      { timeoutMs: 35_000 }
+    )
+  );
   const hostname = opts.browser.url
     ? new URL(opts.browser.url).hostname
     : undefined;
@@ -1833,6 +1857,7 @@ async function handleNativeDoctor(opts: {
           await checkNativeImageBuilder({
             runtime: opts.runtime,
             cwd: nativeProject.projectRoot,
+            inspect: () => setup,
             compose: await readNativeComposeDocument(nativeProject.composeFile),
           }),
         { timeoutMs: 35_000 }

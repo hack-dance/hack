@@ -63,7 +63,7 @@ import {
 } from "../backends/native-authored-unreserved-start.ts";
 import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
 import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
-import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
+import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
   isNativeRuntimeNotRunning,
@@ -824,7 +824,7 @@ async function noteStartedPoolOnFailure<T>(
     return await action();
   } catch (error) {
     if (started) {
-      logger.info({ message: NATIVE_RECOVERY_RUNTIME_STARTED_NOTE });
+      logger.info({ message: nativeRecoveryRuntimeStartedNote() });
     }
     throw error;
   }

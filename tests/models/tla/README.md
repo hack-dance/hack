@@ -518,7 +518,6 @@ unchanged model, not weaker invariants.
 | `ArchiveOwner` / `ArchiveSocket` | Journaled no-signal, same-filesystem moves preserve selected owner/lease and socket inodes; each effect rechecks the selected state |
 | `Crash` / `Resume` / `ChangeInputs` | Durable admission barrier and intent survive interruption; exact dead recovery ownership and unchanged inputs are required to resume |
 | `Commit` / `Finalize` | Completed archive proof remains distinct from ordinary lease-release acknowledgement; explicit v3 frontend recovery consumes only its exact selected proof |
-
 | `AcquireStartup` / `Publish` | Normal shared-owner admission prevents a new owner during incomplete archival |
 
 Validated graph, process, filesystem and boot observations are summarized by one
@@ -576,7 +575,7 @@ before: every run of the pool owner had to have retired its publications.
 | --- | --- |
 | `RecoverRun` | The instance's dead-owner graph cleanup to `stopped-data-retained`, which `HttpsArchiveGuard` proves for its own run |
 | `Archive` | `shared_https_recovery::archive`: `read_other_leases` pins every other lease in the journal's `other_leases`; the guard requires only this run's publications retired (`require_no_run_claims_locked`) |
-| `Member` | `archive_member`: a completed archive whose journal pins this lease, the unchanged archived owner (`archived_evidence`) and `HttpsArchiveGuard::acquire_member` (this run's proof, without the home-wide authority and publication checks), then a `.member.json` record |
+| `Member` | `archive_member`: a completed archive whose journal pins this lease, the unchanged archived owner (`archived_evidence`) and `HttpsArchiveGuard::acquire_member` (this run's proof and its own publications retired, without the home-wide authority check), then a `.member.json` record. It has no unit test; the real-VM scenario of main and a `--branch` instance covers it |
 | `StartOwner` / `Up` | A new shared owner's admission once the dead one is archived; `recoverNativeHttpsLease` asks for the release of a lease whose generation is no longer the current owner's |
 
 ## Missing publication lock retirement

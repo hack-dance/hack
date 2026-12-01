@@ -86,7 +86,7 @@ test("only containers whose Compose working dir is this checkout are stopped", a
   expect(owned.map((entry) => entry.id)).toEqual(["a", "b"]);
 });
 
-test("observed result: complete only when nothing of the project may still run", async () => {
+test("observed result: owned containers must be removed, and other project containers must be stopped", async () => {
   const { root, projectDir } = await checkout();
   const observe = (containers: InstanceContainer[]) =>
     classifyDownObservation({
@@ -94,14 +94,14 @@ test("observed result: complete only when nothing of the project may still run",
       projectDir,
     });
   expect(observe([])).toEqual({ complete: true });
-  // created, exited and dead do not run; they do not make the down incomplete.
+  // Owned terminal containers still need removal. An unlabelled dead container does not.
   expect(
     observe([
       container({ id: "x", state: "exited", workingDir: projectDir }),
       container({ id: "y", state: "created", workingDir: projectDir }),
       container({ id: "z", state: "dead", workingDir: null }),
     ])
-  ).toEqual({ complete: true });
+  ).toEqual({ complete: false, running: [], unremoved: ["web"], foreign: [] });
   const other = join(root, "worktree", ".hack");
   expect(
     observe([

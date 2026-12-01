@@ -45,7 +45,9 @@ Explicit `hack down` uses the same command-before-wrapper order
 after interrupting its owned lifecycle panes. On Docker Compose it stops every
 service the instance started, profiled ones included, removes any container of
 the instance Compose left behind, and fails with `E_DOWN_INCOMPLETE` (exit 1) if
-one may still run afterwards, if a container of another checkout with the same
+an owned service container remains. In JSON, `error.detail.running` names services
+that may still run and `error.detail.unremoved` names owned services whose containers
+are created, exited or dead. Down also fails if a container of another checkout with the same
 Compose project still runs (`error.detail.foreign`, never stopped from here), or if
 the containers could not be listed (`error.detail.unknown`).
 Commands that finish their TERM handler sooner do not wait out the grace period.

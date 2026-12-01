@@ -68,11 +68,11 @@ export const downProfilesScenario: Scenario = {
         networks: { default: { internal: true } },
       })
     );
-    const containersOf = async (project: string) =>
+    const containersOf = async (project: string, runningOnly = false) =>
       (
         await docker([
           "ps",
-          "-a",
+          ...(runningOnly ? [] : ["--all"]),
           "--filter",
           `label=com.docker.compose.project=${project}`,
           "--format",
@@ -150,9 +150,13 @@ export const downProfilesScenario: Scenario = {
         });
         expect({
           that:
-            JSON.stringify(await containersOf(instance.project)) ===
+            JSON.stringify(await containersOf(instance.project, true)) ===
             JSON.stringify(["web", "worker"]),
           message: `${instance.label}: up starts the profiled worker`,
+        });
+        expect({
+          that: (await networksOf(instance.project)).length === 1,
+          message: `${instance.label}: up creates the instance network`,
         });
         // The env no longer selects the profile: the recorded selection
         // still has to stop the worker.

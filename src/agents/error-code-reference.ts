@@ -212,7 +212,7 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
   },
   E_DOWN_INCOMPLETE: {
     meaning:
-      "After down, a container of the instance may still run. `error.detail.running` names this checkout's services, `error.detail.foreign` another checkout's containers and their working dir (stop them from there), and `error.detail.unknown` means the containers could not be listed.",
+      "Hack could not confirm teardown. On Compose, `error.detail.running` names services that may still run and `error.detail.unremoved` names owned services with non-running containers still present. `error.detail.foreign` names containers to stop from another checkout. `error.detail.unknown` means Hack could not list the containers.",
     readFirst: "`hack ps --json`",
   },
   E_DEPENDENCY_BOOTSTRAP_FAILED: {

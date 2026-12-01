@@ -12069,6 +12069,9 @@ async function runDownCommand({
           message,
           detail: {
             running: [...stopObservation.running],
+            ...(stopObservation.unremoved
+              ? { unremoved: stopObservation.unremoved }
+              : {}),
             foreign: stopObservation.foreign.map((entry) => ({
               service: entry.service,
               workingDir: entry.workingDir,

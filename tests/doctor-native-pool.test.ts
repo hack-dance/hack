@@ -96,6 +96,21 @@ test("a pool in use or stopped is ok; unproven status warns without claiming idl
   });
 });
 
+test("doctor names the pool stop command after down retains a graph and no run is live", () => {
+  const retained = { graph_runs: 1, pool_idle: false };
+  const check = (live_runs: unknown) =>
+    nativePoolIdleCheck({
+      status: status({ ...retained, live_runs }),
+      runtime,
+    });
+  const stop = nativePoolStopCommand(runtime);
+  expect(check([]).message).toContain(stop);
+  expect(check([]).message).toContain("No project graph is running");
+  for (const live of [["running-project"], undefined, null]) {
+    expect(check(live).message).not.toContain(stop);
+  }
+});
+
 test("without a provider memory reading the guest reservation is named", () => {
   const check = nativePoolIdleCheck({
     status: status({ provider_memory: null }),

@@ -402,7 +402,14 @@ from orphan generation files by this recovery path.
 
 A readiness read timeout that leaves engine intent pending reports
 `E_RECOVERY_REQUIRED`, with `compose-readiness` and `probe-timeout` under
-`error.detail.native_compose_effect_refusal` in JSON. Inspect with
+`error.detail.native_compose_effect_refusal` in JSON. When a Docker read stalls,
+`read` names the command (for example, `container inspect`), `duration_ms` measures
+the read through its timeout, and `remaining_ms` is the time left in the start
+budget at that instant. `attempt` is 0 before the retry and 1 after it. Inspect
+reads include `target_count` and the first eight `targets` as 12-character Docker
+IDs or SHA-256 prefixes of volume names. You can match a known volume name by
+hashing it and comparing the prefix. A retried read writes the same fields to
+stderr even when startup succeeds. Inspect with
 `hack ps --json` or run `hack down --recover` before trying another start.
 When Docker responds and workloads remain unready through the deadline,
 startup reports `E_STARTUP_INCOMPLETE`. A standalone ownership read timeout

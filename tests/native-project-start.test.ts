@@ -1877,6 +1877,55 @@ test("a startup failure before readiness prints no ready or stopped line", async
   expect(progress).not.toContain("stopped");
 });
 
+test("a started return reports the published loopback address before publisher observations arrive", async () => {
+  const { opts } = await fixture(false);
+  const listener = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(),
+  });
+  const published = listener.port!;
+  await listener.stop(true);
+  const review = opts.dependencies.review!;
+  opts.dependencies.review = (request) =>
+    review({
+      ...request,
+      run: (reviewed) =>
+        request.run({
+          ...reviewed,
+          report: {
+            plan: {
+              enrollment_compatible: true,
+              services: {
+                web: {
+                  active: true,
+                  ports: [
+                    {
+                      protocol: "tcp",
+                      proposed_host_ip: "127.0.0.1",
+                      published,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+    });
+  let closingAddresses: readonly string[] = [];
+  expect(
+    await startNativeProject({
+      ...opts,
+      waitForReady: false,
+      onReady: (services, addresses) => {
+        expect(services.readiness).toBe("warming");
+        closingAddresses = addresses;
+      },
+    })
+  ).toBe(0);
+  expect(closingAddresses).toEqual([`127.0.0.1:${published}`]);
+});
+
 test("projects without managed values omit the private environment envelope", async () => {
   const { opts, events } = await fixture(false);
   expect(await startNativeProject(opts)).toBe(0);

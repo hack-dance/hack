@@ -1132,6 +1132,45 @@ for (const json of [false, true]) {
   }, 30_000);
 }
 
+test("detached restart prints the candidate launcher for all follow-up commands", async () => {
+  for (const readiness of ["warming", "ready"]) {
+    const root = await fixtureRoot("native-restart-guidance-");
+    try {
+      const launcher = Bun.spawn(
+        [process.execPath, fixture, "launcher", root, "restart-action"],
+        {
+          env: {
+            ...fixtureEnv(root),
+            HACK_CANDIDATE_ENTRYPOINT: "hack-next",
+            FIXTURE_TEXT_OUTPUT: "1",
+            FIXTURE_READINESS: readiness,
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 8000,
+        }
+      );
+      const [code, stdout] = await Promise.all([
+        launcher.exited,
+        new Response(launcher.stdout).text(),
+        new Response(launcher.stderr).text(),
+      ]);
+      expect(code).toBe(0);
+      const command = "~/.hack-next/bin/hack-next";
+      const status =
+        readiness === "warming"
+          ? "Project restarted; services and routes warm up now."
+          : "Project restarted and is ready.";
+      expect(stdout).toContain(
+        `${status} Use ${command} ps, ${command} logs SERVICE --no-follow, and ${command} down.`
+      );
+    } finally {
+      await stop(root);
+      await removeFixture(root);
+    }
+  }
+}, 20_000);
+
 test("detached native up closes with its served URL, published port or no address", async () => {
   for (const address of [
     "https://sample.hack.local:8443",

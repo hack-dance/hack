@@ -1,12 +1,27 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { prepareNativeAuthoredProjectRunStorage } from "../src/backends/native-authored-project-run.ts";
 import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-notice.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
   NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
 } from "../src/backends/native-runtime-client.ts";
+import {
+  retireNativeOwnerStderr,
+  saveNativeOwnerStderr,
+} from "../src/lib/native-detached-stderr.ts";
 import {
   NATIVE_HOOK_OUTPUT_TERMINAL_ONLY,
   nativeDetachedOwnerArgs,
@@ -16,6 +31,8 @@ import { NATIVE_ROOT_DOTENV_IGNORED_NOTICE } from "../src/lib/native-environment
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const fixture = join(import.meta.dir, "fixtures", "native-detached-owner.ts");
+
+const SERVICE_PROGRESS = "Service web: started\nService seed: started\n";
 
 const fixtureProcesses = new Map<number, string>();
 const fixtureRoots = new Set<string>();
@@ -176,7 +193,7 @@ for (const mode of [
       const code = await launcher.exited;
       const stdout = await new Response(launcher.stdout).text();
       const stderr = await new Response(launcher.stderr).text();
-      expect(stderr).toBe(
+      const notices =
         mode === "profile-notice"
           ? "Not starting 1 service whose Compose profiles are not selected: jobs. Selected profiles: none (from no --profile or COMPOSE_PROFILES). Select others with --profile or COMPOSE_PROFILES.\n"
           : mode === "pool-restart-notice"
@@ -193,8 +210,9 @@ for (const mode of [
                       ? "Forwarding shell variables: (none).\n"
                       : mode === "shell-names-root-dotenv"
                         ? `Forwarding shell variables: (none).\n${NATIVE_ROOT_DOTENV_IGNORED_NOTICE}\n`
-                        : ""
-      );
+                        : "";
+      const settled = code === 0 || mode === "cancel-at-accept";
+      expect(stderr).toBe(notices + (settled ? SERVICE_PROGRESS : ""));
       if (
         [
           "ready",
@@ -798,44 +816,202 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
   }
 }, 30_000);
 
-test.each([
-  true,
-  false,
-])("detached build names stay on the text progress stream (json=%s)", async (json) => {
-  const root = await fixtureRoot("native-detached-builds-");
-  const launcher = Bun.spawn(
-    [process.execPath, fixture, "launcher", root, "build-progress"],
-    {
-      env: {
-        ...fixtureEnv(root),
-        ...(json ? {} : { FIXTURE_TEXT_OUTPUT: "1" }),
-      },
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 8000,
-    }
-  );
+test("overlapping failures keep the latest three run directories across the project", async () => {
+  const root = await fixtureRoot("native-stderr-cap-");
   try {
-    const [code, stdout, stderr] = await Promise.all([
-      launcher.exited,
-      new Response(launcher.stdout).text(),
-      new Response(launcher.stderr).text(),
-    ]);
-    expect(code).toBe(1);
-    expect(stdout + stderr).not.toContain("private-build-line");
-    if (json) {
-      expect(stderr).toBe("");
-      expect(JSON.parse(stdout).error.message).toContain("native_build_failed");
-    } else {
-      expect(stderr).toMatch(
-        /^Build worker: failed in 1.5s\nBuild web: cancelled in 2.0s\n/
+    const projectDir = join(root, ".hack");
+    await mkdir(projectDir, { mode: 0o700 });
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      nativeHome: root,
+      branch: null,
+    };
+    await prepareNativeAuthoredProjectRunStorage(scope);
+    const paths = await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        saveNativeOwnerStderr(
+          { ...scope, branch: `branch-${i}`, authored: i % 2 === 0 },
+          Buffer.from(`attempt-${i}`)
+        )
+      )
+    );
+    const attempts = paths
+      .flatMap((path, i) =>
+        path ? [{ path, i, name: basename(dirname(path)) }] : []
+      )
+      .sort((a, b) => b.name.localeCompare(a.name));
+    expect(attempts.length).toBeGreaterThanOrEqual(3);
+    for (const [index, attempt] of attempts.entries()) {
+      if (index < 3) {
+        expect(await Bun.file(attempt.path).text()).toBe(
+          `attempt-${attempt.i}`
+        );
+      } else {
+        await expect(stat(dirname(attempt.path))).rejects.toHaveProperty(
+          "code",
+          "ENOENT"
+        );
+      }
+    }
+
+    // Model a late writer whose trim sees three newer UUIDv7 attempts. It
+    // cannot offer a path to the file its own trim just removed.
+    const internal = join(projectDir, ".internal");
+    for (const [i, attempt] of attempts.slice(0, 3).entries()) {
+      const directory = dirname(attempt.path);
+      await rename(
+        directory,
+        join(
+          dirname(directory),
+          `failed-start-ffffffff-ffff-7000-8000-00000000000${i}`
+        )
       );
-      expect(stderr).toContain("native_build_failed");
+    }
+    expect(
+      await saveNativeOwnerStderr(scope, Buffer.from("late"))
+    ).toBeUndefined();
+    const storeRoots = ["native-runs", "native-authored-runs"].map((name) =>
+      join(internal, name)
+    );
+    const files = (
+      await Promise.all(storeRoots.map((root) => readdir(root)))
+    ).flat();
+    expect(files.filter((name) => name !== ".gitignore")).toHaveLength(3);
+    const legacy = `${"0".repeat(64)}.json.${"1".repeat(64)}.${crypto.randomUUID()}.owner-stderr`;
+    await writeFile(join(internal, "native-authored-runs", legacy), "old", {
+      mode: 0o600,
+    });
+    await retireNativeOwnerStderr(scope);
+    for (const store of ["native-runs", "native-authored-runs"]) {
+      expect(await readdir(join(internal, store))).toEqual([".gitignore"]);
     }
   } finally {
     await removeFixture(root);
   }
 });
+
+for (const json of [false, true]) {
+  test(`first start, failed build and warm retry produce the detached output contract (json=${json})`, async () => {
+    const root = await fixtureRoot("native-up-output-");
+    const run = async (mode: string) => {
+      const launcher = Bun.spawn(
+        [process.execPath, fixture, "launcher", root, mode],
+        {
+          env: {
+            ...fixtureEnv(root),
+            HACK_LOGGER: "console",
+            ...(json ? {} : { FIXTURE_TEXT_OUTPUT: "1" }),
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 8000,
+        }
+      );
+      const [code, stdout, stderr] = await Promise.all([
+        launcher.exited,
+        new Response(launcher.stdout).text(),
+        new Response(launcher.stderr).text(),
+      ]);
+      expect(stdout + stderr).not.toContain("private-build-line");
+      expect(stdout + stderr).not.toContain("private-fixture-tail");
+      expect(stdout + stderr).not.toContain("private-post-cancel-tail");
+      expect(stdout + stderr).not.toContain("synthetic hook output");
+      return { code, stdout, stderr };
+    };
+    try {
+      let diagnostic: string | undefined;
+      for (const mode of ["first-build", "build-progress", "warm-build"]) {
+        const result = await run(mode);
+        if (mode === "build-progress") {
+          expect(result.code).toBe(1);
+          const progress =
+            "Pool: ready\nBuild worker: failed in 1.5s\nBuild web: cancelled in 2.0s\n";
+          const message = `Build failed for worker (stage: build). Native detached startup failed (native_build_failed); inspect hack ps before retrying; retained owners and recovery evidence are preserved. ${NATIVE_IDLE_POOL_NOTE}`;
+          const pathSource = json
+            ? JSON.parse(result.stdout).error.message
+            : result.stderr.trimEnd();
+          diagnostic = pathSource.split("\nOwner stderr: ")[1];
+          if (!diagnostic) {
+            throw new Error("Missing detached owner diagnostic");
+          }
+          expect(diagnostic).toStartWith(
+            `${join(root, ".hack", ".internal", "native-runs")}/`
+          );
+          const info = await stat(diagnostic);
+          expect(info.mode & 0o777).toBe(0o600);
+          expect(info.size).toBe(64 * 1024);
+          const tail = await readFile(diagnostic, "utf8");
+          expect(tail).toEndWith(
+            "private-fixture-tail\nprivate-post-cancel-tail\n"
+          );
+          expect(tail).not.toContain("discard-prefix");
+          const fullMessage = `${message}\nOwner stderr: ${diagnostic}`;
+          if (json) {
+            expect(result.stderr).toBe(progress);
+            expect(JSON.parse(result.stdout)).toEqual({
+              ok: false,
+              error: {
+                code: "E_STARTUP_INCOMPLETE",
+                message: fullMessage,
+                detail: {
+                  stage: "build",
+                  service: "worker",
+                  failedServices: ["worker"],
+                },
+              },
+            });
+          } else {
+            expect(result.stdout).toBe("");
+            expect(result.stderr).toBe(
+              `${progress}ERROR: E_STARTUP_INCOMPLETE: ${fullMessage}\n`
+            );
+          }
+          continue;
+        }
+        expect(result.code).toBe(0);
+        const build =
+          mode === "first-build" ? "built in 2.4s" : "reused in 0.1s";
+        expect(result.stderr).toBe(
+          `Pool: ready\nBuild web: ${build}\nImage sample/cache:1: ready\n${SERVICE_PROGRESS}`
+        );
+        if (json) {
+          expect(JSON.parse(result.stdout)).toEqual({
+            ok: true,
+            data: {
+              action: "up",
+              project: "fixture",
+              branch: null,
+              composeProject: "fixture",
+              services: {
+                started: ["web"],
+                completed: ["seed"],
+                warming: [],
+                stopped: [],
+                failed: [],
+              },
+              readiness: "ready",
+              durationMs: expect.any(Number),
+            },
+          });
+        } else {
+          expect(result.stdout).toMatch(
+            /^no address {2}up in \d+\.\ds · native\n$/
+          );
+        }
+        if (diagnostic) {
+          expect(await Bun.file(diagnostic).exists()).toBe(false);
+        }
+        await stop(root);
+        await waitForFile(join(root, "stopped"));
+        await rm(join(root, "stopped"));
+      }
+    } finally {
+      await stop(root);
+      await removeFixture(root);
+    }
+  }, 30_000);
+}
 
 test("detached native up closes with its served address or no address", async () => {
   for (const address of ["https://sample.hack.local:8443", ""]) {
@@ -860,7 +1036,7 @@ test("detached native up closes with its served address or no address", async ()
         new Response(launcher.stderr).text(),
       ]);
       expect(code).toBe(0);
-      expect(stderr).toBe("");
+      expect(stderr).toBe(SERVICE_PROGRESS);
       expect(stdout).toStartWith(`${address || "no address"}  up in `);
       expect(stdout).toMatch(/\d+\.\ds · native\n$/);
       await stop(root);
@@ -1104,7 +1280,7 @@ for (const [index, step] of ["containers.started", "services.ready"].entries()) 
   );
   try {
     const stdout = await new Response(child.stdout).text();
-    expect(await new Response(child.stderr).text()).toBe("");
+    expect(await new Response(child.stderr).text()).toBe(SERVICE_PROGRESS);
     expect(await child.exited).toBe(0);
     const records = JSON.parse(stdout).data.timings;
     expect(records.map((r: { step: string }) => r.step)).toEqual(

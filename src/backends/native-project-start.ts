@@ -18,6 +18,7 @@ import {
 import { nativeAppendNotices } from "../lib/native-append-notices.ts";
 import {
   isNativeDetachedOwnerProcess,
+  nativeDetachedUnitFinished,
   nativeDetachedUpAppendCancelled,
   nativeDetachedUpBranchDropped,
   nativeDetachedUpFailedServices,
@@ -1105,7 +1106,14 @@ async function pinNativeImageBatch(
         failures.push(batchImageFailure(job.reference, result.Err, job.names));
         continue;
       }
-      report(`${job.reference} · image verified in guest · ${elapsed} ms`);
+      if (isNativeDetachedOwnerProcess()) {
+        nativeDetachedUnitFinished({
+          kind: "image-ready",
+          reference: job.reference,
+        });
+      } else {
+        report(`${job.reference} · image verified in guest · ${elapsed} ms`);
+      }
       const notice = offlineTagNotice(image);
       if (notice && !reportNativeImageNotice(notice)) {
         report(notice);
@@ -1230,6 +1238,7 @@ async function pinNativeProjectImages(opts: {
       }
       throw error;
     });
+    nativeDetachedUnitFinished({ kind: "image-ready", reference });
     confirmed.add(reference);
     if (ensured.offline) {
       offlineReferences.add(reference);
@@ -4070,6 +4079,7 @@ async function startNativeProjectAttempt(
               onLeaseWait: reportNativeStartLeaseWait,
             }),
         });
+    nativeDetachedUnitFinished({ kind: "pool-ready" });
     emitNativeHotReloadNotice(pool, deps.warn);
     requireActiveStartup(controller.signal);
     // An append delegates to the existing graph owner and its cancellation protocol.
@@ -4093,7 +4103,7 @@ async function startNativeProjectAttempt(
     // The run this start takes over failed after `up` returned: say so once,
     // from the start itself. Its finalization admission is exclusive, so of two
     // racing `up` commands only the one that takes the run over says it.
-    // A detached owner's stderr is discarded: its launcher prints the notice.
+    // A detached owner's stderr stays private: its launcher prints the notice.
     const superseded = nativeFailureAfterStarted(resumed?.snapshot);
     if (
       superseded &&
@@ -4721,6 +4731,10 @@ async function startNativeProjectAttempt(
                 void allReady();
               },
               onServiceReady: (service) => {
+                nativeDetachedUnitFinished({
+                  kind: "service-started",
+                  service,
+                });
                 progress({
                   phase: "service-ready",
                   service,
@@ -4771,6 +4785,12 @@ async function startNativeProjectAttempt(
               },
               // Under --wait: every service started, so the mapping is saved now.
               onStarted: async () => {
+                for (const service of services) {
+                  nativeDetachedUnitFinished({
+                    kind: "service-started",
+                    service,
+                  });
+                }
                 await ensureMapping();
               },
               onReady: async () => {

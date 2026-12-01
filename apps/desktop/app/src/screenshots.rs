@@ -95,7 +95,7 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                                 if f.name() == "resources-unavailable" {
                                     app.simulate_daemon_unavailable(false);
                                 }
-                                app.show_resources(cx);
+                                app.show_resources_fixture(f.name(), cx);
                                 if matches!(
                                     f.name(),
                                     "resources-inventory"

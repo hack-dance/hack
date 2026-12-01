@@ -726,10 +726,14 @@ async function archivePreviousBootSharedHttps(opts: {
   ) {
     throw nativeHttpsOwnerRefused();
   }
+  // HACK-2813: with two routed instances, the first one recovered archives
+  // the dead owner with both leases and may start a new owner. The other
+  // instance's lease then belongs to an archived generation: the runtime
+  // admits its release only from that archive and refuses anything else.
   if (
     !configuration ||
-    (configuration.ownerGeneration === opts.identity.ownerGeneration &&
-      configuration.binding.pool.bootId !== status.guest_boot_id)
+    configuration.ownerGeneration !== opts.identity.ownerGeneration ||
+    configuration.binding.pool.bootId !== status.guest_boot_id
   ) {
     const archived = await invokeNativeRuntime({
       runtime: opts.runtime,

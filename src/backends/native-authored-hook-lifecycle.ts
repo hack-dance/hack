@@ -1,4 +1,5 @@
 import { deepFreeze } from "../lib/guards.ts";
+import { isNativeDetachedOwnerProcess } from "../lib/native-detached-up.ts";
 import type { acquireNativeExecutionInputs } from "../lib/native-execution-inputs.ts";
 import {
   type NativeFiniteHooks,
@@ -213,6 +214,7 @@ export async function publishAuthoredReady(
     record: {
       version: 2,
       kind: "native-authored-project-run",
+      ...(isNativeDetachedOwnerProcess() ? { detached: true as const } : {}),
       receipt,
     },
     assertReady: () => {

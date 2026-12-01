@@ -2711,6 +2711,7 @@ function selectedMapping(opts: {
 }): NativeProjectRun {
   return {
     ...opts.ready,
+    ...(isNativeDetachedOwnerProcess() ? { detached: true as const } : {}),
     effectiveEnvName: opts.effectiveEnvName,
     profiles: opts.profiles,
     aws: opts.aws

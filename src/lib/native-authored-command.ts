@@ -25,6 +25,7 @@ import {
   restartNativeAuthoredProject,
 } from "../backends/native-authored-project-restart.ts";
 import {
+  loadNativeAuthoredProjectRun,
   type NativeAuthoredProjectRunScope,
   nativeAuthoredProjectNothingToRecover,
   nativeAuthoredSelectedRun,
@@ -84,7 +85,9 @@ import type { NativeComposeSelection } from "./native-compose-selection.ts";
 import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
+  nativeDetachedOwnerArgs,
   nativeDetachedUpReady,
+  startNativeDetachedUp,
 } from "./native-detached-up.ts";
 import {
   createNativeEnvFingerprintEntry,
@@ -1348,6 +1351,33 @@ export async function tryNativeAuthoredCommand(
   }
   if (!runtime) {
     return unsupported();
+  }
+  if (mode === "restart" && !isNativeDetachedOwnerProcess()) {
+    const projectRoot = await realpath(opts.selected.projectRoot);
+    const scope = {
+      projectRoot,
+      projectDir: join(projectRoot, ".hack"),
+      nativeHome: runtime.home,
+      branch: options.instance ?? null,
+      authored: true,
+    };
+    if ((await loadNativeAuthoredProjectRun(scope))?.record.detached) {
+      return await startNativeDetachedUp({
+        action: "restart",
+        cwd: options.cwd,
+        args: nativeDetachedOwnerArgs({
+          action: "restart",
+          options: {
+            path: projectRoot,
+            branch: options.instance,
+            profile: options.profiles?.join(","),
+            env: options.overlay ?? undefined,
+          },
+        }),
+        json: false,
+        diagnosticScope: scope,
+      });
+    }
   }
   return await RUNNERS[mode]({
     options,

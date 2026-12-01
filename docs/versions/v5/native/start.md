@@ -136,7 +136,12 @@ start. An unknown service returns `E_SERVICE_NOT_FOUND`.
 A later plain `hack up` starts the other active services. An already-owned
 stopped service starts again. Running services keep the settings they started
 with. Hack reports a warning if a selected running service's Compose declaration
-changed. On native, use `hack restart` to apply those changes. If the owner is
+changed. On native, use `hack restart` to apply those changes. An instance started
+with `up -d` restarts in the background. For Compose-file projects the command
+returns once the containers have started, while HTTPS routes finish warming. Use
+`restart --wait` to wait for readiness. A foreground instance restarts in the
+terminal. Older releases did not record a launch mode, so their saved runs
+restart in the foreground. If the owner is
 still warming or starting another selection, a second targeted start returns
 `E_NATIVE_STILL_STARTING` through the owner. Use `hack ps` to check its progress
 and retry.

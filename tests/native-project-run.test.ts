@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { nativeRestartWasDetached } from "../src/backends/native-project-restart.ts";
 import {
   clearNativeLostRemoval,
   loadNativeProjectRun as load,
@@ -51,6 +52,16 @@ async function fixture() {
   await mkdir(nativeHome);
   return { projectRoot, projectDir, nativeHome, branch: null };
 }
+test("restart keeps the selected instance's foreground or detached owner", async () => {
+  const scope = await fixture();
+  const selection = { ...run, effectiveEnvName: null, aws: null, profiles: [] };
+  await save({ ...scope, run: selection });
+  const other = { ...scope, branch: "other" };
+  await save({ ...other, run: { ...selection, detached: true } });
+  expect(await nativeRestartWasDetached(scope)).toBe(false);
+  expect(await nativeRestartWasDetached(other)).toBe(true);
+});
+
 // HACK-2731 (#1279 review): the lost-removal marker names exactly one run, and
 // removing that run's mapping removes it, with a temporary file an interrupted
 // record left beside it. Other files in the folder stay.

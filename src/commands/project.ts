@@ -149,7 +149,10 @@ import {
   retireNativeRecoveredPublisher,
   verifyNativeFrontendRecovery,
 } from "../backends/native-project-recovery.ts";
-import { restartNativeProject } from "../backends/native-project-restart.ts";
+import {
+  nativeRestartWasDetached,
+  restartNativeProject,
+} from "../backends/native-project-restart.ts";
 import {
   nativeRestartSelection,
   preflightNativeRestart,
@@ -13363,48 +13366,40 @@ async function handleRestart({
       "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart."
     );
   }
-  if (native && args.options.json === true && !recover) {
-    // `--json` wants one result envelope once the services are back, as on
-    // Compose. The native restart owns the services for as long as they run,
-    // so run it in a detached owner and report its readiness (HACK native
-    // CLI gaps, item 2); without --json the restart stays in the foreground.
+  if (native && !recover && !isNativeDetachedOwnerProcess()) {
     refuseUnsupportedNativeUpOptions({
       restart: true,
       target: args.options.target,
       services: args.positionals.services,
     });
-    // The child's own refusal cannot cross IPC: a run mapping another native
-    // home owns is refused here, with its code and release command, as plain
-    // restart and `up --detach` do (HACK-2339), and an unconfirmed start is
-    // explained by that mapping afterwards.
-    // Likewise a mistyped hot-reload setting or admission reuse bound: the
-    // owner would refuse it before stopping anything, but its message would
-    // not reach this launcher.
-    nativeHotReloadEnvironment(["runtime", "up"], process.env);
-    nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
     const scope = await resolveNativeDetachedLaunchScope({ ctx, args, native });
-    const foreign = await nativeForeignHomeRefusal(scope);
-    if (foreign) {
-      throw foreign;
-    }
-    // The detached owner's output is not shown: refuse or report here.
-    await reportNativeLocalDirectoriesBeforeLaunch({
-      ctx,
-      path: args.options.path,
-      project: args.options.project,
-      json: true,
-      track: { branch: scope?.branch ?? null, mode: "restart" },
-    });
-    return await launchNativeDetachedUp({
-      cwd: ctx.cwd,
-      args: nativeDetachedOwnerArgs({
+    const json = args.options.json === true;
+    if (json || (await nativeRestartWasDetached(scope))) {
+      nativeHotReloadEnvironment(["runtime", "up"], process.env);
+      nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
+      const foreign = await nativeForeignHomeRefusal(scope);
+      if (foreign) {
+        throw foreign;
+      }
+      // The detached owner's output is not shown: refuse or report here.
+      await reportNativeLocalDirectoriesBeforeLaunch({
+        ctx,
+        path: args.options.path,
+        project: args.options.project,
+        json,
+        track: { branch: scope?.branch ?? null, mode: "restart" },
+      });
+      return await launchNativeDetachedUp({
+        cwd: ctx.cwd,
+        args: nativeDetachedOwnerArgs({
+          action: "restart",
+          options: args.options,
+        }),
+        json,
         action: "restart",
-        options: args.options,
-      }),
-      json: true,
-      action: "restart",
-      scope,
-    });
+        scope,
+      });
+    }
   }
   if (native) {
     return await handleNativeUp({

@@ -2,7 +2,7 @@
 //! They never carry source bytes and never fall back to periodic tree polling.
 use super::{problem, source};
 use crate::CandidateError;
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, RecommendedWatcher, Watcher};
 use std::path::Path;
 use std::sync::{
     Arc,
@@ -23,11 +23,11 @@ pub struct Change {
 }
 
 fn signal_change(
-    event: notify::Result<Event>,
+    event: &notify::Result<Event>,
     watched_root: &Path,
     fault: &AtomicBool,
     sender: &SyncSender<()>,
-) {
+) -> bool {
     let relevant = match event {
         Ok(event) => {
             if event.need_rescan() {
@@ -48,10 +48,54 @@ fn signal_change(
         // A full slot already promises a fresh inventory; coalescing does not lose paths.
         let _ = sender.try_send(());
     }
+    relevant
+}
+
+// Register the root and its parent in one FSEvents stream, and require the
+// backend to confirm stream startup before the caller can mutate the tree.
+#[cfg(target_os = "macos")]
+fn register_paths(watcher: &mut RecommendedWatcher, root: &Path) -> Result<(), CandidateError> {
+    let mut paths = vec![notify::PathOp::watch_recursive(root)];
+    if let Some(parent) = root.parent() {
+        paths.push(notify::PathOp::watch_non_recursive(parent));
+    }
+    watcher.update_paths(paths).map_err(|_| {
+        problem(
+            "source_watch",
+            "Cannot start the native source watch stream.",
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn register_paths(watcher: &mut RecommendedWatcher, root: &Path) -> Result<(), CandidateError> {
+    watcher
+        .watch(root, notify::RecursiveMode::Recursive)
+        .map_err(|_| {
+            problem(
+                "source_watch",
+                "Cannot establish the native source watcher.",
+            )
+        })?;
+    if let Some(parent) = root.parent() {
+        watcher
+            .watch(parent, notify::RecursiveMode::NonRecursive)
+            .map_err(|_| problem("source_watch", "Cannot observe source-root replacement."))?;
+    }
+    Ok(())
 }
 
 impl SourceWatcher {
     pub fn new(project: &Path) -> Result<Self, CandidateError> {
+        Self::with_observer(project, |_, _| {})
+    }
+
+    /// Observe the backend's translated events and whether each woke (or coalesced
+    /// into a pending wake for) the consumer. The normal watch keeps no event log.
+    pub fn with_observer(
+        project: &Path,
+        mut observe: impl FnMut(&notify::Result<Event>, bool) + Send + 'static,
+    ) -> Result<Self, CandidateError> {
         let root = project
             .canonicalize()
             .map_err(|_| problem("source_watch", "Cannot resolve the source watch root."))?;
@@ -60,7 +104,8 @@ impl SourceWatcher {
         let fault = must_reconcile.clone();
         let watched_root = root.clone();
         let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-            signal_change(event, &watched_root, &fault, &sender);
+            let relevant = signal_change(&event, &watched_root, &fault, &sender);
+            observe(&event, relevant);
         })
         .map_err(|_| {
             problem(
@@ -68,20 +113,7 @@ impl SourceWatcher {
                 "Native filesystem notification setup failed.",
             )
         })?;
-        watcher
-            .watch(&root, RecursiveMode::Recursive)
-            .map_err(|_| {
-                problem(
-                    "source_watch",
-                    "Cannot establish the native source watcher.",
-                )
-            })?;
-        // Watching the parent makes root rename/removal observable as well.
-        if let Some(parent) = root.parent() {
-            watcher
-                .watch(parent, RecursiveMode::NonRecursive)
-                .map_err(|_| problem("source_watch", "Cannot observe source-root replacement."))?;
-        }
+        register_paths(&mut watcher, &root)?;
         Ok(Self {
             _watcher: watcher,
             changes,
@@ -133,17 +165,48 @@ mod tests {
     use notify::{EventKind, event::Flag};
 
     #[test]
+    fn fsevents_ancestor_drop_wakes_idle_and_pending_inventories() {
+        let root = Path::new("/source");
+        for info in [
+            None,
+            Some("rescan: user dropped"),
+            Some("rescan: kernel dropped"),
+        ] {
+            // notify translates MustScanSubDirs into Rescan and attaches the drop cause.
+            // FSEvents may report this at an ancestor outside the watched subtree.
+            let mut drop = Event::new(EventKind::Other)
+                .set_flag(Flag::Rescan)
+                .add_path(Path::new("/").to_path_buf());
+            if let Some(info) = info {
+                drop = drop.set_info(info);
+            }
+            let drop = Ok(drop);
+            for pending in [false, true] {
+                let (sender, changes) = mpsc::sync_channel(1);
+                let fault = AtomicBool::new(false);
+                if pending {
+                    let edit = Event::new(EventKind::Any).add_path(root.join("changed.txt"));
+                    signal_change(&Ok(edit), root, &fault, &sender);
+                }
+                assert!(signal_change(&drop, root, &fault, &sender));
+                changes.try_recv().unwrap();
+                assert!(fault.load(Ordering::Acquire));
+            }
+        }
+    }
+
+    #[test]
     fn overflow_and_errors_survive_a_full_notification_slot() {
         let root = Path::new("/source");
         let (sender, changes) = mpsc::sync_channel(1);
         let fault = AtomicBool::new(false);
         let event = || Event::new(EventKind::Any).add_path(root.join("changed.txt"));
         for _ in 0..100_000 {
-            signal_change(Ok(event()), root, &fault, &sender);
+            signal_change(&Ok(event()), root, &fault, &sender);
         }
         assert!(!fault.load(Ordering::Acquire));
         signal_change(
-            Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
             root,
             &fault,
             &sender,
@@ -151,9 +214,9 @@ mod tests {
         assert!(fault.swap(false, Ordering::AcqRel));
         changes.try_recv().unwrap();
         assert!(matches!(changes.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        signal_change(Ok(event()), root, &fault, &sender);
+        signal_change(&Ok(event()), root, &fault, &sender);
         signal_change(
-            Err(notify::Error::generic("injected watcher error")),
+            &Err(notify::Error::generic("injected watcher error")),
             root,
             &fault,
             &sender,
@@ -173,7 +236,7 @@ mod tests {
             Path::new("/other/file").into(),
         ] {
             signal_change(
-                Ok(Event::new(EventKind::Any).add_path(path)),
+                &Ok(Event::new(EventKind::Any).add_path(path)),
                 root,
                 &fault,
                 &sender,
@@ -181,7 +244,7 @@ mod tests {
         }
         assert!(matches!(changes.try_recv(), Err(mpsc::TryRecvError::Empty)));
         signal_change(
-            Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+            &Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
             root,
             &fault,
             &sender,

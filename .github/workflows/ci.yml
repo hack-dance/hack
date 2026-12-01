@@ -748,7 +748,7 @@ jobs:
         run: bash scripts/portable-container-smoke.sh hack-runtime-ci:slim linux/amd64
 
   compose-upgrade-trial:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.compose_upgrade_trial }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.compose_upgrade_trial) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

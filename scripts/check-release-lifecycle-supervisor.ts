@@ -38,6 +38,13 @@ try {
     root,
   ]);
   const bundle = join(root, `hack-${version}-release`);
+  for (const binary of ["hack", "hack-config-compiler", name]) {
+    const info = await lstat(join(bundle, binary));
+    assert(
+      info.isFile() && (info.mode & 0o777) === 0o755,
+      `archive mode: ${binary}`
+    );
+  }
   const bytes = await Bun.file(join(bundle, name)).bytes();
   const hash = createHash("sha256").update(bytes).digest("hex");
   assert(

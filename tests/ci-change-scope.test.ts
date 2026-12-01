@@ -333,10 +333,10 @@ describe("pull request diff", () => {
 });
 
 describe("CI workflow wiring", () => {
-  test("only dispatches enable the Compose upgrade trial", async () => {
+  test("stable pushes and opted-in dispatches run the Compose upgrade trial", async () => {
     const { jobs } = await ciWorkflow();
     expect(jobs["compose-upgrade-trial"]?.if).toBe(
-      "${{ github.event_name == 'workflow_dispatch' && inputs.compose_upgrade_trial }}"
+      "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.compose_upgrade_trial) }}"
     );
   });
 

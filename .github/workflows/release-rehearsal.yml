@@ -12,6 +12,8 @@ on:
     branches: [next]
     paths:
       - ".github/workflows/release-rehearsal.yml"
+      - "scripts/build-release.ts"
+      - "scripts/update-homebrew-tap.ts"
 
 permissions:
   contents: read

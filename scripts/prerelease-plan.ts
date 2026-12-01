@@ -346,7 +346,7 @@ export const PRERELEASE_CI_JOBS = [
   "Config compiler (macos-15-intel)",
 ] as const;
 
-// ci.yml's compose-upgrade-trial `if:` requires workflow_dispatch and inputs.compose_upgrade_trial.
+// Main pushes run this trial. On next it is enabled only by an explicit dispatch.
 const PRERELEASE_OPT_IN_CI_JOBS = ["compose-upgrade-trial"] as const;
 
 /** Markers are executed steps of the existing fan-in, not inferred from a run's color. */

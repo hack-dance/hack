@@ -44,7 +44,11 @@ type Pin = {
 export type NativeAuthoredLiveStop = {
   readonly retire: (cleaned: NativeAuthoredReceipt) => Promise<void>;
   readonly close: (force?: boolean) => Promise<void>;
-  readonly settled: () => Promise<void>;
+  /**
+   * Proves the original group absent and records it, within `remaining`
+   * (HACK-2797: the census takes as long as the host needs, inside that budget).
+   */
+  readonly settled: (remaining: () => number) => Promise<void>;
 };
 type Store = {
   readonly scope: string;
@@ -272,7 +276,7 @@ export async function publishNativeAuthoredLiveStop(input: {
     await assertFresh();
     return Object.freeze({
       close: endpoint.close,
-      async settled() {
+      async settled(remaining: () => number) {
         if (!(original && selected)) {
           return;
         }
@@ -280,7 +284,10 @@ export async function publishNativeAuthoredLiveStop(input: {
           return refused();
         }
         settlementAttempted = true;
-        await assertNativeAuthoredOriginalGroupAbsent(capturedOriginal);
+        await assertNativeAuthoredOriginalGroupAbsent(
+          capturedOriginal,
+          remaining
+        );
         await assertFresh();
         const text = JSON.stringify({
           version: 1,
@@ -347,20 +354,19 @@ export async function publishNativeAuthoredLiveStop(input: {
   }
 }
 
-/** How long a requester waits for a stop owner to exit after its stop failed. */
-export const NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS = 15_000;
-
 /**
  * Whether the stop owner process (`pid`, the recorded original's parent) has
- * exited, polled for at most {@link NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS}
- * within the stop's own budget. Observation only: the recovery that follows
- * proves the owner's absence again before any effect.
+ * exited. A no-host owner whose dispatched stop failed exits on its own, so
+ * the requester waits for that while the owner is still present, within the
+ * stop's own budget (and `waitMs`, for tests only). HACK-2797: a fixed 15 s
+ * wait refused a slow but healthy owner on a loaded host. Observation only:
+ * the recovery that follows proves the owner's absence again before any effect.
  */
 export async function waitForNativeAuthoredStopOwnerExit(
   pid: number,
   remaining: () => number,
   signal: AbortSignal | undefined,
-  waitMs = NATIVE_AUTHORED_STOP_OWNER_EXIT_WAIT_MS
+  waitMs = Number.POSITIVE_INFINITY
 ): Promise<boolean> {
   if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) {
     return false;
@@ -386,23 +392,16 @@ export async function waitForNativeAuthoredStopOwnerExit(
 }
 
 /**
- * How long a recovery waits for a graph owner that is stopping its run on its
- * own because its frontend was lost (HACK-2775). An answered `hack down` waits
- * for the same cleanup. The wait has its own bound; the recovery's budget
- * starts after it.
- */
-export const NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS = 60_000;
-
-/**
  * The recorded owner's current row, matched by PID, birth and UID so a reused
  * PID is never taken for it; null when it is gone. A census that cannot be
  * read is `unknown`.
  */
 async function ownerRow(
-  original: NativeAuthoredProcessIncarnation
+  original: NativeAuthoredProcessIncarnation,
+  timeoutMs: number
 ): Promise<NativeAuthoredProcessRow | null | "unknown"> {
   try {
-    const rows = await readNativeAuthoredProcessCensus(3000, {
+    const rows = await readNativeAuthoredProcessCensus(timeoutMs, {
       interest: original,
     });
     return (
@@ -439,7 +438,9 @@ export type NativeAuthoredLostFrontendOwner =
  * to an earlier host boot), or `unknown` (nothing could be told). Read-only.
  */
 export async function nativeAuthoredOwnerFrontendState(
-  original: NativeAuthoredProcessIncarnation
+  original: NativeAuthoredProcessIncarnation,
+  /** The caller's budget for the census (HACK-2797), in milliseconds. */
+  timeoutMs: number
 ): Promise<"frontend-present" | "lost" | "exited" | "unknown"> {
   try {
     if (original.boot !== (await readNativeComposeHostBootId())) {
@@ -448,7 +449,7 @@ export async function nativeAuthoredOwnerFrontendState(
   } catch {
     return "unknown";
   }
-  const row = await ownerRow(original);
+  const row = await ownerRow(original, timeoutMs);
   if (row === "unknown") {
     return "unknown";
   }
@@ -466,33 +467,54 @@ export async function nativeAuthoredOwnerFrontendState(
  * also holds while the dead frontend is an unreaped zombie. The owner is
  * matched by boot, PID, birth and UID, never by a bare PID. Observation only:
  * the recovery proves the exact incarnation absent again before any effect.
+ *
+ * HACK-2797: the wait is bounded by `waitMs`, the caller's own budget, not a
+ * fixed time, and each census takes as long as the host needs within it. A
+ * census that cannot be read is no answer: before the owner is seen, the wait
+ * reads again, at most {@link UNREAD_OWNER_READS} times in all, then decides
+ * nothing (`frontend-present`), so a census that keeps refusing never stalls
+ * the command.
  */
+/** How many unreadable censuses a wait accepts before it has seen the owner. */
+const UNREAD_OWNER_READS = 3;
 export async function waitForNativeAuthoredLostFrontendOwner(opts: {
   readonly original: NativeAuthoredProcessIncarnation;
   readonly signal?: AbortSignal;
-  readonly waitMs?: number;
+  readonly waitMs: number;
   /** Called once, when the wait starts. */
   readonly onWaiting?: () => void;
 }): Promise<NativeAuthoredLostFrontendOwner> {
-  const original = opts.original;
-  const first = await nativeAuthoredOwnerFrontendState(original);
-  if (first === "unknown" || first === "frontend-present") {
+  if (!Number.isSafeInteger(opts.waitMs) || opts.waitMs < 1) {
     return "frontend-present";
   }
-  if (first === "exited") {
-    return "exited";
-  }
-  opts.onWaiting?.();
-  const deadline =
-    performance.now() +
-    (opts.waitMs ?? NATIVE_AUTHORED_LOST_FRONTEND_OWNER_WAIT_MS);
-  while (!opts.signal?.aborted && performance.now() < deadline) {
-    await Bun.sleep(250);
-    if ((await ownerRow(original)) === null) {
+  const deadline = performance.now() + opts.waitMs;
+  const left = () => Math.ceil(deadline - performance.now());
+  let waiting = false;
+  let unread = 0;
+  while (true) {
+    const state =
+      left() < 1
+        ? "unknown"
+        : await nativeAuthoredOwnerFrontendState(opts.original, left());
+    if (state === "exited") {
       return "exited";
     }
+    if (
+      !waiting &&
+      (state === "frontend-present" ||
+        (state === "unknown" && ++unread >= UNREAD_OWNER_READS))
+    ) {
+      return "frontend-present";
+    }
+    if (!waiting && state === "lost") {
+      waiting = true;
+      opts.onWaiting?.();
+    }
+    if (opts.signal?.aborted || left() < 1) {
+      return waiting ? "running" : "frontend-present";
+    }
+    await Bun.sleep(250);
   }
-  return "running";
 }
 
 /** Returns false only for a missing new-format record, allowing the unchanged

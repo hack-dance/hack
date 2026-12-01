@@ -911,6 +911,13 @@ async function publish<T>(
   }
 }
 
+/** Validated, excluded run mapping location for adjacent per-attempt diagnostics. */
+export async function nativeAuthoredRunMappingPath(
+  scope: NativeAuthoredProjectRunScope,
+  create: boolean
+) {
+  return await storage(scope, create, async (store) => store?.file);
+}
 /** Prepare excluded native-only storage before reviewing source; never a Compose v1 mapping. */
 export async function prepareNativeAuthoredProjectRunStorage(
   opts: NativeAuthoredProjectRunScope

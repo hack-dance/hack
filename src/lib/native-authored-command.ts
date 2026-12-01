@@ -81,7 +81,11 @@ import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
-import { nativeDetachedUpReady } from "./native-detached-up.ts";
+import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
+import {
+  isNativeDetachedOwnerProcess,
+  nativeDetachedUpReady,
+} from "./native-detached-up.ts";
 import {
   createNativeEnvFingerprintEntry,
   createNativeEnvFingerprintSession,
@@ -728,7 +732,8 @@ async function runStatus(input: LifecycleInput): Promise<number> {
   const result =
     observed.status === "observed" &&
     (await (input.seams.frontendLost ?? nativeAuthoredFrontendLost)(
-      input.scope
+      input.scope,
+      input.startupTimeoutMs
     ))
       ? { ...observed, frontend: "lost" as const }
       : observed;
@@ -1159,14 +1164,18 @@ async function runAuthoredLifecycle(
   process.on("SIGHUP", hangup);
   try {
     const root = await realpath(input.projectRoot);
+    const scope = {
+      projectRoot: root,
+      projectDir: join(root, ".hack"),
+      nativeHome: input.runtime.home,
+      branch: input.options.instance ?? null,
+    };
+    if (mode !== "status" && !isNativeDetachedOwnerProcess()) {
+      await retireNativeOwnerStderr({ ...scope, authored: true });
+    }
     return await action({
       ...input,
-      scope: {
-        projectRoot: root,
-        projectDir: join(root, ".hack"),
-        nativeHome: input.runtime.home,
-        branch: input.options.instance ?? null,
-      },
+      scope,
       startupTimeoutMs,
       signal: controller.signal,
       forceSignal: forceController.signal,

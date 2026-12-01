@@ -518,13 +518,11 @@ async function serveGraphProcess(
       return;
     }
     child.kill("SIGTERM");
-    // Native cleanup permits a 120-second control request, including graceful stops.
-    // Keep the owner alive through that budget before last-resort termination.
     killTimer ??= setTimeout(() => {
       if (child.exitCode === null) {
         child.kill("SIGKILL");
       }
-    }, 130_000);
+    }, NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS);
   };
   const stopFailure = () => {
     try {
@@ -698,6 +696,14 @@ function interruptedStartup(
     nativeService: failure?.service,
   });
 }
+
+/**
+ * How long a graph owner's graceful stop may take before last-resort
+ * termination: native cleanup permits a 120-second control request, including
+ * graceful stops, and the owner is kept alive through that budget. Its frontend
+ * settles the stopped owner within the same allowance (HACK-2797).
+ */
+export const NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS = 130_000;
 
 /** An attached finite-hook owner must not retire while its captured detached group is present.
  * Unknown permission or lifetime is a refusal, never a signal to a later/reused group.

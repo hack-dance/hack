@@ -130,6 +130,7 @@ async function lostFrontend(
             ? await captureNativeAuthoredProcessIncarnation({
                 pid: graph.pid,
                 selected: "/bin/sleep",
+                remaining: () => 30_000,
               })
             : undefined
         );
@@ -292,6 +293,7 @@ test("HACK-2780: the frontend's graph child refuses an incarnation that is not t
     const original = await captureNativeAuthoredProcessIncarnation({
       pid: other.pid,
       selected: "/bin/sleep",
+      remaining: () => 30_000,
     });
     await withNativeAuthoredProjectAdmission(scope, async (admission) => {
       const owner = await admission.createHooks({

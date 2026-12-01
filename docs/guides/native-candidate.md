@@ -1050,6 +1050,30 @@ a run whose `hack up` has exited. When the receipts cannot be read it refuses wi
 crashed before its first save; `runtime status` then counts it in `graph_runs` and omits
 `live_runs`. `runtime down --force` stops the pool in that case too.
 
+A plain `runtime down` also refuses while a project run has an unfinished recovery
+(HACK-2823), for example after a `hack down` that was recovering a lost foreground run
+was killed part way, by a closed terminal or `kill`. It refuses with
+`runtime_down_pending_recovery`, lists the run ids in `pending_recovery_runs`, and its
+stderr line names each run's project (and `--branch`) and the command that finishes it:
+`hack-next down --recover` in that project (when the runtime does not know its
+launcher, `hack down --recover`, or `hack-next down --recover` through the channel).
+Only a recovery of the boot that runs is unfinished: after a VM crash or a host reboot
+the pool has already stopped, and a plain `runtime down` stays allowed. A recovery is
+unfinished when the run's receipt belongs to this boot and the run's directory holds a
+native recovery journal that has not recorded its completion or a staging file of one,
+when a Compose run holds a live-owner cleanup of this boot without its completion
+digest, or when the native-authored project its inventory owner names holds the CLI's
+own recovery intent for that run and instance (`<key>.json.recovery.json` under
+`.internal/native-authored-runs/`). A project that cannot be read counts as finished,
+so a moved or deleted checkout never blocks `runtime down`. `runtime down --force` stops the pool anyway: its
+JSON lists those runs in `interrupted_recoveries`, its stderr line names their
+projects, and the data and the recovery are kept. `hack down --recover` in each project
+then starts the pool and finishes the recovery, as it does after a crash, also when the
+run's receipt already reads `removed` because its graph owner had removed the run
+before the `hack down` was cut off. A run that no cleanup from an ended boot admits
+(persistent data, a live source, a custom network or a managed environment) gets the
+same named refusal as after a crash, with its data kept, and no pool start.
+
 Only a pool that really runs is refused: its record says `running` and its recorded
 provider is alive. A stopped pool is never refused, and nor are retained runs, which
 hold no containers. A pool whose provider died under it (`process-exited`, below) and

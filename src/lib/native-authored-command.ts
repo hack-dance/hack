@@ -18,6 +18,7 @@ import { nativeAuthoredProjectRun } from "../backends/native-authored-project-on
 import {
   type NativeAuthoredStopTakeover,
   nativeAuthoredFrontendLost,
+  nativeAuthoredRecoveryPending,
   recoverNativeAuthoredProject,
 } from "../backends/native-authored-project-recovery.ts";
 import {
@@ -77,6 +78,7 @@ import { display } from "../ui/display.ts";
 import { writeLifecycleStopped } from "../ui/lifecycle-closing.ts";
 import { logger } from "../ui/logger.ts";
 import { psServiceState, renderPs } from "../ui/ps-output.ts";
+import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
@@ -607,10 +609,33 @@ function lostFrontendRefusal(
   return undefined;
 }
 
+/**
+ * The catch-all refusal of a stop or a recovery. HACK-2823: a `hack down` cut off
+ * mid-recovery (a closed terminal, a kill) leaves its recovery intent, and the
+ * next plain `down` may refuse once; the message then names `down --recover`,
+ * which resumes it, with the launcher the user actually has.
+ */
+export function stopOrRecoveryRefusal(
+  mode: "stop" | "recovery",
+  recoveryPending = false
+): string {
+  const ps = currentLauncherCommand(["ps"]);
+  const recover = currentLauncherCommand(["down", "--recover"]);
+  if (mode === "recovery") {
+    return `Native project recovery is incomplete or its ownership changed; selected state is retained. Run ${ps} to inspect it. Values omitted.`;
+  }
+  if (recoveryPending) {
+    return `Native project stop refused: an earlier ${currentLauncherCommand(["down"])} was cut off while it recovered this project, and its recovery is retained with the project's data. Run ${recover} to finish it. Values omitted. No request was replayed.`;
+  }
+  return `Native project stop is unconfirmed or its ownership changed; selected state is retained. Run ${ps} to inspect it. Values omitted. No request was replayed. If its owner was still exiting, run ${currentLauncherCommand(["down"])} again; if a recovery of this project was cut off, run ${recover}.`;
+}
+
 function commandFailure(options: {
   readonly error: unknown;
   readonly mode: Mode;
   readonly signal: AbortSignal;
+  /** A stop refused while this project holds an interrupted recovery (HACK-2823). */
+  readonly recoveryPending?: boolean;
 }): number {
   if (options.mode === "status") {
     if (options.signal.aborted) {
@@ -649,10 +674,7 @@ function commandFailure(options: {
     }
     throw new HackCliError({
       code: "E_LIFECYCLE_FAILED",
-      message:
-        options.mode === "stop"
-          ? "Native project stop is unconfirmed or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted. No request was replayed. If its owner was still exiting, run hack down again."
-          : "Native project recovery is incomplete or its ownership changed; selected state is retained. Run hack ps to inspect it. Values omitted.",
+      message: stopOrRecoveryRefusal(options.mode, options.recoveryPending),
     });
   }
   // A closed terminal (SIGHUP) asks for the same retaining stop as Ctrl-C and
@@ -761,6 +783,8 @@ async function startPoolForEndedBoot(input: LifecycleInput): Promise<boolean> {
     projectRoot: input.scope.projectRoot,
     run: () => nativeAuthoredSelectedRun(input.scope),
     signal: input.signal,
+    // HACK-2823: a recovery that was cut off keeps needing the pool.
+    recoveryPending: () => nativeAuthoredRecoveryPending(input.scope),
   });
 }
 
@@ -938,6 +962,8 @@ async function runStop(input: LifecycleInput): Promise<number> {
     projectRoot: input.scope.projectRoot,
     run: () => nativeAuthoredSelectedRun(input.scope),
     signal: input.signal,
+    // HACK-2823: a recovery that was cut off keeps needing the pool.
+    recoveryPending: () => nativeAuthoredRecoveryPending(input.scope),
   });
   try {
     await (input.seams.stop ?? stopNativeAuthoredProject)({
@@ -1165,6 +1191,7 @@ async function runAuthoredLifecycle(
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
   process.on("SIGHUP", hangup);
+  let selected: NativeAuthoredProjectRunScope | undefined;
   try {
     const root = await realpath(input.projectRoot);
     const scope = {
@@ -1173,6 +1200,7 @@ async function runAuthoredLifecycle(
       nativeHome: input.runtime.home,
       branch: input.options.instance ?? null,
     };
+    selected = scope;
     if (mode !== "status" && !isNativeDetachedOwnerProcess()) {
       await retireNativeOwnerStderr({ ...scope, authored: true });
     }
@@ -1184,7 +1212,19 @@ async function runAuthoredLifecycle(
       forceSignal: forceController.signal,
     });
   } catch (error: unknown) {
-    return commandFailure({ error, mode, signal: controller.signal });
+    // HACK-2823: a stop that refuses over an interrupted recovery names the
+    // command that resumes it.
+    const recoveryPending =
+      mode === "stop" &&
+      selected !== undefined &&
+      !controller.signal.aborted &&
+      (await nativeAuthoredRecoveryPending(selected));
+    return commandFailure({
+      error,
+      mode,
+      signal: controller.signal,
+      recoveryPending,
+    });
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);

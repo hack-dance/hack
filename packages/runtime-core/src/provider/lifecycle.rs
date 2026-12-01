@@ -111,6 +111,13 @@ pub struct RuntimeStatus {
     pub interrupted_runs: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub interrupted_runs_unknown: bool,
+    /// Only from `runtime down --force` of a running pool (a plain `runtime down`
+    /// refuses instead, HACK-2823): graph runs whose recovery was unfinished when it
+    /// stopped the pool, sorted. Their data and recovery are kept; `hack down
+    /// --recover` in each project starts the pool and finishes it. Absent when there
+    /// were none or they could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interrupted_recoveries: Option<Vec<String>>,
     /// Only from `runtime down --force` (HACK-2715 review round 2): the interrupted
     /// native-authored runs whose foreground owner was running when the pool stopped,
     /// by what it did within the wait. Each owner notices that its pool boot ended and
@@ -1319,6 +1326,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
             disk_handle_scan: disk_handles::method_within(disk_handles::STATUS_METHOD_WAIT),
             repaired_sockets: None,
             interrupted_runs: None,
+            interrupted_recoveries: None,
             interrupted_runs_unknown: false,
             interrupted_owners: None,
             live_runs: None,
@@ -1397,6 +1405,7 @@ pub fn status(candidate: &Candidate) -> Result<RuntimeStatus, CandidateError> {
         persistent_disks_identified: owner.storage.is_some(),
         repaired_sockets: socket_repairs::report(&root(candidate), owner.process.as_ref()),
         interrupted_runs: None,
+        interrupted_recoveries: None,
         interrupted_runs_unknown: false,
         interrupted_owners: None,
         live_runs: pool_users::live_graph_runs(&candidate.state_root),
@@ -3117,6 +3126,15 @@ fn provider_running(owner: &Owner) -> Result<bool, CandidateError> {
 
 pub use pool_users::AfterForcedStop;
 
+/// The project root and branch a graph run's inventory owner names, so a refused or
+/// forced `runtime down` can say where to finish its recovery (HACK-2823). Read-only.
+pub fn run_project(
+    candidate: &Candidate,
+    run: &str,
+) -> Option<(std::path::PathBuf, Option<String>)> {
+    pool_users::run_project(&candidate.state_root, run)
+}
+
 /// What brings `run` back after `runtime down --force` (or a crash) stopped the pool
 /// under it, so a refusal or the forced stop's report names only a command that works
 /// for that run (HACK-2715). Read-only and lock-free, from the run's receipt.
@@ -3254,6 +3272,8 @@ fn down_observed(
     // receipt's own boot and the engine's persisted stopped containers are the evidence
     // that recovery re-proves. `after_forced_stop` names what applies to each run.
     let live = pool_users::live_graph_runs(&candidate.state_root);
+    let recoveries =
+        pool_users::pending_recovery_runs(&candidate.state_root).filter(|runs| !runs.is_empty());
     let peak = read_memory_peak(&candidate.state_root, &owner, |script, args, deadline| {
         agent::exec_until(
             &socket(candidate, &owner, "agent.sock")?,
@@ -3286,6 +3306,9 @@ fn down_observed(
     if let Ok(status) = &mut result {
         status.interrupted_runs_unknown = live.is_none();
         status.interrupted_runs = live;
+        if idle.is_none() {
+            status.interrupted_recoveries = recoveries;
+        }
     }
     stop_sample.settle(&root(candidate), &lock, &admission::opening::System);
     result

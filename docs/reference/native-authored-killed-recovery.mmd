@@ -1,0 +1,44 @@
+---
+title: KilledRecovery · down cut off
+---
+stateDiagram-v2
+    direction TB
+    classDef live stroke-width:1.6px
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+    classDef idle stroke-width:1.6px
+
+    [*] --> recovering : Begin [hack down]
+    recovering --> done : Finish [pool running]
+    recovering --> pending : Kill [terminal closed]
+    pending --> refused : Down [plain hack down]
+    refused --> recovering : Follow, down --recover
+    pending --> recovering : DownRecover [pool running]
+    pending --> pending : PoolDown [refused]
+    pending --> stopped : PoolForce, --force
+    recovering --> stopped : Crash [VM died]
+    stopped --> recovering : DownRecover [starts pool]
+    stopped --> unsupported : DownRecover [data run]
+    unsupported --> [*]
+    done --> [*]
+
+    note right of pending
+        The recovery intent stays,
+        with the project's data.
+    end note
+    note left of refused
+        INV NoDeadEnd: the refusal
+        names down --recover.
+    end note
+    note right of stopped
+        INV NoPlainStopUnderRecovery:
+        only --force or a crash.
+    end note
+
+    class recovering live
+    class pending wait
+    class refused wait
+    class stopped fail
+    class done ok
+    class unsupported idle

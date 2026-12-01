@@ -504,6 +504,14 @@ async function paths(
   };
 }
 
+/** Validated, excluded run mapping location for adjacent per-attempt diagnostics. */
+export async function nativeRunMappingPath(
+  scope: NativeProjectRunScope,
+  create: boolean
+) {
+  return (await paths(scope, create)).file;
+}
+
 export type NativeRestartIntent = {
   readonly phase: "prepared" | "cleaned";
   readonly run: NativeProjectRun;

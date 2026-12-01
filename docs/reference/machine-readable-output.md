@@ -32,6 +32,20 @@ startup, `E_SERVICE_EXITED` (exit 1) sets `error.detail.reason` to
 startup failure first, adds `error.detail.alsoFailed` for other failed services
 without an exit code, and keeps the runtime's own code in
 `error.detail.nativeCode` when it reported one.
+When a native detached build fails, `error.detail.stage` is `build`,
+`error.detail.service` names the first service on the failed build, and
+`error.detail.failedServices` lists the services sharing that build. A sibling
+build cancelled after the failure is excluded. For example:
+
+```json
+{"stage":"build","service":"api","failedServices":["api","worker"]}
+```
+
+The failure message includes the private owner stderr file’s path when Hack
+can save it. Only the path appears in the envelope. The next native `up` or
+`down` for the project removes the diagnostic directory. Pool, build, image and
+service progress goes to stderr.
+
 Unknown/offline state in an observation is still a successful observation;
 it is not a claim that the runtime is healthy.
 

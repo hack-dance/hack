@@ -3811,12 +3811,32 @@ const contracts: readonly ModelContract[] = [
     // (a takeover resume without the cleanup mark).
     name: "native-authored-lost-frontend",
     module: "AuthoredLostFrontend",
-    states: 112,
+    states: 224,
     invariant: "NoDeadEnd",
     fields: ['pc = "refused"', 'why = "unnamed"', 'owner = "running"'],
     additionalControls: [
-      { name: "positive-no-hooks", negative: false, states: 115 },
-      { name: "old-owner", negative: false, states: 61 },
+      { name: "positive-no-hooks", negative: false, states: 230 },
+      { name: "old-owner", negative: false, states: 122 },
+      {
+        // HACK-2797: a fixed 3 s census on a loaded host: the wait's expired
+        // first census read as a present frontend, and the recovery ran
+        // against an owner still running.
+        name: "census-fixed",
+        negative: true,
+        invariant: "NoLiveRecovery",
+        fields: ['pc = "recover"', "slow = TRUE", 'owner = "running"'],
+        alternativeWitnesses: [
+          ['pc = "recover"', "slow = TRUE", 'owner = "stopping"'],
+        ],
+      },
+      {
+        // HACK-2797: the same host past the wait: forty censuses outran the
+        // recovery's fixed 90 s budget, a refusal whose rerun refused again.
+        name: "census-fixed-budget",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['pc = "refused"', 'why = "unnamed"', "slow = TRUE"],
+      },
       {
         // HACK-2780 review: a resume that ignored the takeover mark retired
         // the records of an owner that kept its publication.
@@ -4725,6 +4745,13 @@ const contracts: readonly ModelContract[] = [
         ...statKeyedHits({ withCtime: true, stale: false }),
       },
     ],
+  },
+  {
+    name: "native-image-archive-budget",
+    module: "ArchiveBudget",
+    states: 168,
+    invariant: "Safe",
+    fields: ['phase = "Retired"', "retired = 1", "reading = TRUE"],
   },
   {
     name: "native-image-batch",

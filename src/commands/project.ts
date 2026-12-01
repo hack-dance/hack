@@ -491,6 +491,10 @@ import {
 import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
 import {
+  type NativeOwnerDiagnosticScope,
+  retireNativeOwnerStderr,
+} from "../lib/native-detached-stderr.ts";
+import {
   isNativeDetachedOwnerProcess,
   nativeBuildProgressLine,
   nativeDetachedOwnerArgs,
@@ -1342,6 +1346,8 @@ export async function resolveEffectiveBranchIdentityForCommand(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly branchOption: string | undefined;
   readonly lockedCopy?: ComposeCheckoutCopy;
+  /** A diagnostic lookup must not repeat the command’s worktree notice. */
+  readonly quiet?: boolean;
   readonly noticeToStderr?: boolean;
   readonly warnOnRetarget?: boolean;
 }): Promise<{ readonly branch: string | null; readonly name: string | null }> {
@@ -1373,7 +1379,7 @@ export async function resolveEffectiveBranchIdentityForCommand(opts: {
       "Detached linked worktree cannot auto-select an isolated instance. Pass --branch <name>, or set worktree.auto_branch=false to target the base instance explicitly."
     );
   }
-  if (resolved.source === "worktree" && resolved.branch) {
+  if (resolved.source === "worktree" && resolved.branch && !opts.quiet) {
     const message = `Linked worktree detected → using branch instance "${resolved.branch}" (override with --branch <name>, disable with worktree.auto_branch=false)`;
     if (opts.noticeToStderr === true) {
       process.stderr.write(`${message}\n`);
@@ -7416,6 +7422,14 @@ async function handleNativeUp({
     projectOpt: args.options.project,
     touchRegistration: false,
   });
+  if (!isNativeDetachedOwnerProcess()) {
+    await retireNativeOwnerStderr({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      nativeHome: native.home,
+      branch: null,
+    });
+  }
   if (targets) {
     const available = await readComposeServiceNames(project.composeFile);
     const unknown = targets.find((target) => !available.includes(target));
@@ -8294,6 +8308,7 @@ async function launchNativeDetachedUp(opts: {
   readonly json: boolean;
   readonly targeted?: boolean;
   readonly action?: "up" | "restart";
+  readonly diagnosticScope?: NativeOwnerDiagnosticScope;
   readonly scope: Parameters<
     typeof explainUnconfirmedNativeDetachedStart
   >[0]["scope"];
@@ -8305,6 +8320,7 @@ async function launchNativeDetachedUp(opts: {
       json: opts.json,
       targeted: opts.targeted,
       action: opts.action,
+      diagnosticScope: opts.diagnosticScope ?? opts.scope ?? undefined,
     });
   } catch (error) {
     throw await explainUnconfirmedNativeDetachedStart({
@@ -8314,10 +8330,11 @@ async function launchNativeDetachedUp(opts: {
   }
 }
 
-/** The instance a detached `restart --json` will restart. */
-async function resolveNativeRestartLaunchScope(opts: {
+/** The Compose-file project and instance this detached command selects. */
+async function resolveNativeDetachedLaunchScope(opts: {
   readonly ctx: CliContext;
-  readonly args: RestartArgs;
+  readonly quiet?: boolean;
+  readonly args: RestartArgs | UpArgs;
   readonly native: NonNullable<
     ReturnType<typeof resolveNativeRuntimeSelection>
   >;
@@ -8332,6 +8349,7 @@ async function resolveNativeRestartLaunchScope(opts: {
     project,
     branchOption: opts.args.options.branch,
     noticeToStderr: true,
+    quiet: opts.quiet,
   });
   return {
     projectRoot: project.projectRoot,
@@ -8420,6 +8438,12 @@ async function handleUpUnlocked({
         args: [...childArgs, "--", ...args.positionals.services],
         json: args.options.json === true,
         targeted: true,
+        diagnosticScope: await resolveNativeDetachedLaunchScope({
+          ctx,
+          args,
+          native,
+          quiet: true,
+        }).catch(() => undefined),
         scope: null,
       });
     }
@@ -8427,12 +8451,13 @@ async function handleUpUnlocked({
     let launchScope: Parameters<
       typeof explainUnconfirmedNativeDetachedStart
     >[0]["scope"] = null;
+    let authoredScope: NativeOwnerDiagnosticScope | undefined;
     let launchBranch: string | null = null;
     const alreadyRunning = await answerNativeAlreadyRunning({
       native,
       json: args.options.json === true,
-      resolveAuthored: () =>
-        selectNativeAuthoredUp({
+      resolveAuthored: async () => {
+        const authored = await selectNativeAuthoredUp({
           cwd: ctx.cwd,
           path: args.options.path,
           project: args.options.project,
@@ -8441,7 +8466,18 @@ async function handleUpUnlocked({
             args.options.profile === undefined
               ? undefined
               : parseCsvList(args.options.profile),
-        }),
+        });
+        if (authored) {
+          authoredScope = {
+            authored: true,
+            projectRoot: authored.projectRoot,
+            projectDir: resolve(authored.projectRoot, ".hack"),
+            nativeHome: native.home,
+            branch: authored.branch,
+          };
+        }
+        return authored;
+      },
       selection: {
         path: args.options.path,
         project: args.options.project,
@@ -8517,6 +8553,10 @@ async function handleUpUnlocked({
       },
     });
     if (alreadyRunning !== null) {
+      const scope = authoredScope ?? launchScope;
+      if (scope) {
+        await retireNativeOwnerStderr(scope);
+      }
       return alreadyRunning;
     }
     const ownerTiming = beginUpTiming("cli.owner.prepare");
@@ -8536,6 +8576,7 @@ async function handleUpUnlocked({
       args: childArgs,
       json: args.options.json === true,
       scope: launchScope,
+      diagnosticScope: authoredScope,
     });
   }
   const authored = await tryNativeComposeCommand({
@@ -11545,6 +11586,7 @@ async function handleDownUnlocked({
       nativeHome: native.home,
       branch,
     };
+    await retireNativeOwnerStderr(scope);
     if (args.options.removeData) {
       // Removal never stops compute or runs hooks; a running project refuses.
       return await runNativeDownRemoveData({
@@ -13341,7 +13383,7 @@ async function handleRestart({
     // not reach this launcher.
     nativeHotReloadEnvironment(["runtime", "up"], process.env);
     nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
-    const scope = await resolveNativeRestartLaunchScope({ ctx, args, native });
+    const scope = await resolveNativeDetachedLaunchScope({ ctx, args, native });
     const foreign = await nativeForeignHomeRefusal(scope);
     if (foreign) {
       throw foreign;

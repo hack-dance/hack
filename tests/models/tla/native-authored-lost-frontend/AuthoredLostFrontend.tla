@@ -48,16 +48,26 @@
 \*                 cleanup, removed when the intent is committed) resumes
 \*                 (MarkGate = FALSE: any)
 \*   Rerun         the user follows a named refusal
+\*   Load, Unload  HACK-2797: the host becomes loaded (`slow`) or idle again,
+\*                 never forced. On a loaded host one process census takes
+\*                 one to seven seconds. With CensusBudget the census, the
+\*                 waits and the recovery's steps are bounded by the caller's
+\*                 budget and by progress, so a loaded host only makes them
+\*                 slower. CensusBudget = FALSE is the code before: a fixed
+\*                 3 s census, so the wait's first census expired and was read
+\*                 as a present frontend (the recovery ran against a live
+\*                 owner), and a recovery's forty censuses outran its fixed
+\*                 90 s budget (a refusal whose rerun refuses again).
 EXTENDS Naturals, TLC
 CONSTANTS Watch, Keep, Wait, AdmitRemoved, Hup, MaxPolls,
           Hooks, Takeover, SelfStopHooks, Replay, HostsFirst, AfterGate,
-          MarkGate
+          MarkGate, CensusBudget
 VARIABLES frontend, owner, graph, pub, records, pc, polls, why,
           before, after, hosts, beforeRuns, stoppedBy, crashed, marked,
-          flaked
+          flaked, slow
 vars == <<frontend, owner, graph, pub, records, pc, polls, why,
           before, after, hosts, beforeRuns, stoppedBy, crashed, marked,
-          flaked>>
+          flaked, slow>>
 downVars == <<pc, polls, why, crashed, marked, flaked>>
 hookVars == <<before, after, hosts, beforeRuns>>
 
@@ -74,7 +84,7 @@ TypeOK == /\ frontend \in Frontends /\ owner \in Owners /\ graph \in Graphs
           /\ before \in {"none", "ok", "failed"} /\ after \in {"none", "done"}
           /\ hosts \in {"running", "stopped"} /\ beforeRuns \in 0..2
           /\ stoppedBy \in Stoppers /\ crashed \in BOOLEAN
-          /\ marked \in BOOLEAN /\ flaked \in BOOLEAN
+          /\ marked \in BOOLEAN /\ flaked \in BOOLEAN /\ slow \in BOOLEAN
 
 Init == /\ frontend = "present" /\ owner = "running" /\ graph = "ready"
         /\ pub = TRUE /\ records = TRUE
@@ -82,7 +92,7 @@ Init == /\ frontend = "present" /\ owner = "running" /\ graph = "ready"
         /\ before = "none" /\ after = "none"
         /\ hosts = IF Hooks THEN "running" ELSE "stopped"
         /\ beforeRuns = 0 /\ stoppedBy = "none" /\ crashed = FALSE
-        /\ marked = FALSE /\ flaked = FALSE
+        /\ marked = FALSE /\ flaked = FALSE /\ slow = FALSE
 
 \* ---- the frontend and the owner -------------------------------------------
 Kill == /\ frontend = "present" /\ frontend' = "gone"
@@ -131,9 +141,13 @@ Down == /\ pc = "idle" /\ frontend = "gone" /\ records
         /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
         /\ UNCHANGED hookVars
 \* No-hook owners are waited for; a hook project's owner is taken over at once.
+\* Before HACK-2797 a loaded host's expired first census read as a present
+\* frontend, so the recovery ran at once.
 WaitOwner ==
     /\ pc = "wait"
-    /\ IF owner = "exited"
+    /\ IF slow /\ ~CensusBudget /\ polls = 0 /\ owner # "exited"
+       THEN pc' = "recover" /\ UNCHANGED <<polls, why, crashed, marked, flaked>>
+       ELSE IF owner = "exited"
        THEN pc' = "recover" /\ UNCHANGED <<polls, why, crashed, marked, flaked>>
        ELSE IF Hooks
             THEN IF Takeover
@@ -151,7 +165,10 @@ WaitOwner ==
 \* Without one, a removed run resumes the takeover that removed it.
 Recover ==
     /\ pc = "recover"
-    /\ IF pub /\ (graph = "ready" \/ (graph = "removed" /\ AdmitRemoved))
+    /\ IF slow /\ ~CensusBudget
+       THEN /\ Refuse("unnamed")
+            /\ UNCHANGED <<graph, pub, records, hosts, stoppedBy>>
+       ELSE IF pub /\ (graph = "ready" \/ (graph = "removed" /\ AdmitRemoved))
        THEN /\ graph' = "removed" /\ pub' = FALSE /\ records' = FALSE
             /\ hosts' = "stopped" /\ pc' = "done" /\ marked' = FALSE
             /\ UNCHANGED <<why, crashed, flaked>>
@@ -228,24 +245,44 @@ Rerun == /\ pc = "refused" /\ why \in {"stopping", "vetoed"}
          /\ UNCHANGED <<frontend, owner, graph, pub, records, stoppedBy>>
          /\ UNCHANGED hookVars
 
+\* HACK-2797: host load comes and goes, never forced.
+Load == /\ ~slow /\ slow' = TRUE
+        /\ UNCHANGED <<frontend, owner, graph, pub, records, pc, polls, why,
+                       before, after, hosts, beforeRuns, stoppedBy, crashed,
+                       marked, flaked>>
+Unload == /\ slow /\ slow' = FALSE
+          /\ UNCHANGED <<frontend, owner, graph, pub, records, pc, polls, why,
+                         before, after, hosts, beforeRuns, stoppedBy, crashed,
+                         marked, flaked>>
+
 OwnerNext == Kill \/ Hangup \/ BeginStop \/ FinishStop \/ Exit \/ Die \/ Retire
 TakeoverNext == BeforeOk \/ BeforeFail \/ Cleanup \/ CleanupUnanswered
                 \/ StopHosts \/ After
                 \/ RetireRecords \/ DownCrash
 DownNext == Down \/ WaitOwner \/ Recover \/ RecoverFlake \/ TakeoverNext \/ Rerun
-Next == OwnerNext \/ DownNext
+\* Every other step leaves the host's load as it was; fairness is for those
+\* steps, never for a change of load.
+Next == ((OwnerNext \/ DownNext) /\ UNCHANGED slow) \/ Load \/ Unload
 Spec == Init /\ [][Next]_vars
 \* The owner finishes a stop it can take, the frontend its own retirement,
 \* and the user runs `hack down` and follows its named reruns. Kill, Hangup,
 \* Die, a failing down.before and a crashing `hack down` (at most once) are
 \* never forced.
 FairSpec == /\ Spec
-            /\ WF_vars(BeginStop) /\ WF_vars(FinishStop) /\ WF_vars(Exit)
-            /\ WF_vars(Retire)
-            /\ WF_vars(Down) /\ WF_vars(WaitOwner) /\ WF_vars(Recover)
-            /\ WF_vars(BeforeOk) /\ WF_vars(Cleanup)
-            /\ WF_vars(CleanupUnanswered) /\ WF_vars(StopHosts)
-            /\ WF_vars(After) /\ WF_vars(RetireRecords) /\ WF_vars(Rerun)
+            /\ WF_vars(BeginStop /\ UNCHANGED slow)
+            /\ WF_vars(FinishStop /\ UNCHANGED slow)
+            /\ WF_vars(Exit /\ UNCHANGED slow)
+            /\ WF_vars(Retire /\ UNCHANGED slow)
+            /\ WF_vars(Down /\ UNCHANGED slow)
+            /\ WF_vars(WaitOwner /\ UNCHANGED slow)
+            /\ WF_vars(Recover /\ UNCHANGED slow)
+            /\ WF_vars(BeforeOk /\ UNCHANGED slow)
+            /\ WF_vars(Cleanup /\ UNCHANGED slow)
+            /\ WF_vars(CleanupUnanswered /\ UNCHANGED slow)
+            /\ WF_vars(StopHosts /\ UNCHANGED slow)
+            /\ WF_vars(After /\ UNCHANGED slow)
+            /\ WF_vars(RetireRecords /\ UNCHANGED slow)
+            /\ WF_vars(Rerun /\ UNCHANGED slow)
 
 \* Success means the run is removed with its data and nothing is left behind.
 DoneIsStopped == pc = "done" =>

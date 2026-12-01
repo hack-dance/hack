@@ -2703,8 +2703,8 @@ Sizes are bounded by an explicit, configurable budget instead of a fixed cap:
 | Decoded content per image | 5 times the archive budget | follows the archive budget | none | none |
 | Image cache total | 16 GiB | 16 MiB to 256 GiB, at least one image budget | `--image-cache-mib N` | `HACK_NATIVE_IMAGE_CACHE_MIB` |
 
-The manifest states every layer size, so an image larger than the archive budget
-or the cache's remaining budget refuses before any layer transfer or disk write.
+The manifest states every layer size, so an image larger than the per-image budget
+refuses before layer transfer. Cache admission uses the verified archive's actual size.
 `load-image` applies the same flags. The whole acquisition has a 360-second
 deadline; each layer request allows at least 1 MiB/s. Native `hack up` gives one
 `ensure-image` request 10 minutes for acquisition and import, and a completed
@@ -3457,8 +3457,12 @@ archive cache, and imports through the existing content-ID-checked loader. Tags
 are resolved on each call; a warm explicit digest needs no registry request.
 It accepts the [image policy flags](#registry-image-acquisition-without-docker).
 The cache holds at most 64 archives within its configured budget (16 GiB by
-default); an incomplete or conflicting entry requires inspection, and the command
-never prunes existing data. Lowering a budget keeps existing entries readable, but
+default). When publishing a verified archive would exceed either limit, the cache
+evicts the least recently used unreferenced archives until it fits. Recorded runs,
+retained graphs and active archive readers protect their entries. If they leave
+too little room, `image_archive_cache_budget` reports the incoming and protected
+byte counts. Incomplete or conflicting entries require inspection.
+Lowering a budget keeps existing entries readable, but
 the loader refuses an archive larger than the current per-image budget. This command
 is a startup building block, not evidence of complete normal `hack up` support.
 

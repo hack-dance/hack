@@ -70,6 +70,15 @@ If native shutdown was interrupted during guest relay removal, repeat the same
 shutdown or recovery command. An empty relay allocation can be removed on retry
 when its recorded slot generation is stopped or discarded and its socket is gone.
 
+If a `hack down` was cut off while it recovered a project (its terminal closed, or it
+was killed), the next `hack down` refuses once and names `hack down --recover`, which
+finishes the recovery with the data kept. A plain `runtime down` refuses while such a
+recovery is unfinished and names the project; `runtime down --force` stops the pool
+anyway, and `hack down --recover` then starts it and finishes the recovery. In releases
+through 5.0.0-next.33 the refusal said "run hack down again", and a plain `runtime down`
+stopped the pool, after which `down`, `down --recover`, `ps` and `up -d` all refused
+(HACK-2823).
+
 After the native VM dies under two HTTPS-routed instances (for example main and
 a `--branch` instance), run `hack up -d` or `hack down` for each instance, in
 either order. The first one archives the dead shared HTTPS owner with both

@@ -3866,6 +3866,46 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2823: a lost-foreground `hack down` killed mid-recovery, then a
+    // plain or forced `runtime down`. `negative` and `name-again` are the
+    // refusal that said "run hack down again"; `no-start` the recovery that got
+    // no pool start once its run read removed; `plain-stop` the unguarded stop.
+    name: "native-authored-killed-recovery",
+    module: "KilledRecovery",
+    states: 12,
+    invariant: "NoDeadEnd",
+    fields: ['cli = "refused"', 'why = "again"', 'intent = "pending"'],
+    additionalControls: [
+      {
+        name: "name-again",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['cli = "refused"', 'why = "again"', 'intent = "pending"'],
+      },
+      {
+        name: "no-start",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pool = "stopped"',
+          'cli = "refused"',
+          'intent = "pending"',
+          'stoppedBy = "force"',
+        ],
+      },
+      {
+        name: "plain-stop",
+        negative: true,
+        invariant: "NoPlainStopUnderRecovery",
+        fields: [
+          'pool = "stopped"',
+          'stoppedBy = "plain"',
+          'intent = "pending"',
+        ],
+      },
+    ],
+  },
+  {
     // HACK-2775, HACK-2780: a native authored foreground `hack up` whose
     // frontend is killed (or whose terminal closes) while its detached graph
     // owner runs a ready graph, then `hack down`. `positive` is a project with

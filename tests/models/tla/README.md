@@ -2125,6 +2125,31 @@ selection's own dispatch, owner internals, the runtime's proofs and the real VM
 are outside the model; see `native-publisher-stop` and
 `native-frontend-recovery`.
 
+## A lost-foreground recovery cut off, then the pool stopped
+
+`native-authored-killed-recovery/KilledRecovery.tla` (HACK-2823) starts with a
+native-authored project whose foreground `hack up` was lost. The user's `hack down`
+writes the recovery intent and begins the recovery (`Begin`), and may be killed once
+(`Kill`), which leaves the intent. The user may then run `hack down` (`Down`),
+`hack down --recover` (`DownRecover`), a plain `runtime down` (`PoolDown`) or
+`runtime down --force` (`PoolForce`), and follows each refusal's named command
+(`Follow`). `GuardPending` is the plain `runtime down` refusal over an unfinished
+recovery, `StartForPending` the pool start for a recovery whose run reads `removed`, and
+`NameRecover` a refusal that names `down --recover`.
+
+The positive configuration explores 12 states and checks `TypeOK`, `NoDeadEnd` (every
+refusal names `down --recover`, and that command works on a stopped pool),
+`NoPlainStopUnderRecovery` and `Recovers` (`intent = "pending" ~> intent = "done"`)
+under weak fairness of the recovery, of a `hack down` after the kill, and of following
+its refusal.
+
+| Control | Required failure |
+| --- | --- |
+| `negative` | `NoDeadEnd`: the code before, whose refusal said "run hack down again" |
+| `name-again` | `NoDeadEnd`: the same refusal with the other two fixes in place |
+| `no-start` | `NoDeadEnd`: after `--force`, `down --recover` gets no pool start and refuses |
+| `plain-stop` | `NoPlainStopUnderRecovery`: an unguarded plain `runtime down` stops the pool under the recovery |
+
 ## Down after a lost authored foreground
 
 `native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775, HACK-2780)

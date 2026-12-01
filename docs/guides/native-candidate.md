@@ -3671,7 +3671,15 @@ The operation holds shared HTTPS admission, retired-publisher protection and the
 provider cleanup lease while checking the immediate boot transition, original
 executable hashes, owner/lease files, CA and exclusive port availability. It
 archives original owner and lease files by same-filesystem rename and signals no
-process. A present control socket and parent must match their selected identities
+process. When several routed instances (for example main and a `--branch`
+instance) held leases in the same dead owner, the first instance's archive pins
+every other lease and moves them with the owner (HACK-2813). Each other instance
+then proves its own recovered run with the same command for its own lease, and
+the runtime records its release from that completed archive
+(`previous-boot-shared-owner-GENERATION-LEASE.member.json`) without changing any
+shared state, even beside a newer owner that the first instance started.
+The archive requires only the requesting run's publications to be retired; the
+other instances keep theirs until they recover. A present control socket and parent must match their selected identities
 and be inactive; the socket is renamed within its unchanged parent. If both
 socket and parent are absent,
 that absence must remain true throughout archival, alongside the independent

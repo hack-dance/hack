@@ -281,3 +281,34 @@ fn lease_holder_probe() {
     assert!(unsafe { libc::poll(&mut poll, 1, 10_000) } > 0);
     std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
 }
+
+// HACK-2813: the shared HTTPS archive needs only the recovering run's own
+// publications retired. Another instance of the same pool owner, such as a
+// `--branch` beside main, keeps its own until its own recovery retires them.
+#[test]
+fn a_run_claim_check_ignores_another_runs_publications_of_the_same_owner() {
+    let fixture = Fixture::new();
+    let entry = &fixture.entry;
+    let mut other = entry.clone();
+    other.run = "e".repeat(32);
+    other.reservation = "f".repeat(32);
+    other.slot = 1;
+    other.port = 3001;
+    other.process.executable = directory(&other).join("publisher");
+    save(
+        &fixture.candidate,
+        &BTreeMap::from([(other.reservation.clone(), other.clone())]),
+    )
+    .unwrap();
+    require_no_run_claims_locked(&fixture.candidate, &entry.owner, &entry.run).unwrap();
+    assert!(require_no_run_claims_locked(&fixture.candidate, &entry.owner, &other.run).is_err());
+    save(
+        &fixture.candidate,
+        &BTreeMap::from([
+            (entry.reservation.clone(), entry.clone()),
+            (other.reservation.clone(), other),
+        ]),
+    )
+    .unwrap();
+    assert!(require_no_run_claims_locked(&fixture.candidate, &entry.owner, &entry.run).is_err());
+}

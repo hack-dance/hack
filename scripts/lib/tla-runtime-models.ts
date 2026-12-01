@@ -1787,7 +1787,9 @@ const contracts: readonly ModelContract[] = [
   {
     // HACK-2813: two routed instances of one dead shared HTTPS owner. The
     // single-lease archive (`negative`, the code before) and an archive-only
-    // release for the second instance (`no-member`) both leave a dead end.
+    // release for the second instance (`no-member`) both leave a dead end;
+    // the owner-wide publication check (`global-claims`) makes one instance
+    // wait for the other.
     name: "shared-https-instances",
     module: "ArchiveInstances",
     states: 26,
@@ -1810,6 +1812,27 @@ const contracts: readonly ModelContract[] = [
         ],
         alternativeWitnesses: [
           ['owner = "archived"', 'pinned = {"main"}', 'released = {"branch"}'],
+        ],
+      },
+      {
+        // The guard before: every run of the pool owner had to have retired
+        // its publications, so the first instance waited for the other one.
+        name: "global-claims",
+        negative: true,
+        invariant: "EachProceeds",
+        fields: [
+          'owner = "dead"',
+          'leases = {"main", "branch"}',
+          'recovered = {"main"}',
+          "released = {}",
+        ],
+        alternativeWitnesses: [
+          [
+            'owner = "dead"',
+            'leases = {"main", "branch"}',
+            'recovered = {"branch"}',
+            "released = {}",
+          ],
         ],
       },
       {

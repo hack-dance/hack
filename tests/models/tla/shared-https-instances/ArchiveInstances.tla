@@ -16,9 +16,12 @@
 \*                  for an archive of an owner that was already moved)
 \*   StartOwner     a new shared owner starts once the dead one is archived
 \*   Up(i)          the instance starts again on the new owner
+\* ScopedClaims = FALSE is the guard before: an archive required every run of
+\* the pool owner, siblings included, to have retired its publications, so the
+\* first instance's `up -d` refused until the other one had recovered.
 \* CheckProof = FALSE releases a member without proving its run.
 EXTENDS TLC, FiniteSets
-CONSTANTS MultiLease, MemberRelease, CheckProof
+CONSTANTS MultiLease, MemberRelease, CheckProof, ScopedClaims
 Instances == {"main", "branch"}
 VARIABLES owner, leases, pinned, recovered, released, newOwner, up
 vars == <<owner, leases, pinned, recovered, released, newOwner, up>>
@@ -30,6 +33,7 @@ RecoverRun(i) == /\ i \notin recovered /\ recovered' = recovered \cup {i}
                  /\ UNCHANGED <<owner, leases, pinned, released, newOwner, up>>
 Archive(i) == /\ owner = "dead" /\ i \in recovered /\ i \in leases
               /\ ~newOwner /\ (MultiLease \/ leases = {i})
+              /\ (ScopedClaims \/ recovered = Instances)
               /\ owner' = "archived" /\ pinned' = leases \ {i} /\ leases' = {}
               /\ released' = released \cup {i}
               /\ UNCHANGED <<recovered, newOwner, up>>
@@ -60,6 +64,10 @@ TypeOK == /\ owner \in {"dead", "archived"}
 AllUp == up = Instances
 \* No reachable state is stuck: something can still happen, or both are up.
 NoDeadEnd == AllUp \/ ENABLED Next
+\* Each instance gets out by its own commands alone: until it is up, one of its
+\* own steps (or the new owner's start) is enabled, whatever the other does.
+OwnStep(i) == RecoverRun(i) \/ Archive(i) \/ Member(i) \/ Up(i) \/ StartOwner
+EachProceeds == \A i \in Instances : i \in up \/ ENABLED OwnStep(i)
 \* A lease is released only for an instance whose own run was proven.
 NoUnprovedRelease == released \subseteq recovered
 \* Until its release, each lease is in the dead owner or pinned in its archive.

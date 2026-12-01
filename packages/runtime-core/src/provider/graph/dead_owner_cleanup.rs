@@ -612,6 +612,14 @@ impl<'a> HttpsArchiveGuard<'a> {
             old_boot: old_boot.into(),
         };
         guard.verify_run(candidate)?;
+        // Its own run's publications are retired, as for an archive; a
+        // sibling's are its own.
+        let (receipt, _) = load(candidate, &guard.engine, &guard.run)?;
+        super::super::publication::require_no_run_claims_locked(
+            candidate,
+            &receipt.owner,
+            &guard.run,
+        )?;
         guard.engine.guest().verify()?;
         Ok(guard)
     }

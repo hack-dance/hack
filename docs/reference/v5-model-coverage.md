@@ -152,7 +152,7 @@ liveness/reachability controls have their own documented assumptions.
 | [missing-publication-lock](../../tests/models/tla/missing-publication-lock/MissingLock.tla) | 96 | 7 |
 | [shared-https-lifetime](../../tests/models/tla/shared-https-lifetime/SharedHttps.tla) | 64 | 2 |
 | [previous-boot-shared-https](../../tests/models/tla/previous-boot-shared-https/ArchiveHttps.tla) | 92 | 4 |
-| [shared-https-instances](../../tests/models/tla/shared-https-instances/ArchiveInstances.tla) | 26 | 3 |
+| [shared-https-instances](../../tests/models/tla/shared-https-instances/ArchiveInstances.tla) | 26 | 4 |
 | [native-startup-owner](../../tests/models/tla/native-startup-owner/COVERAGE.md) | 1720 | 13 |
 | [native-restart-intent](../../tests/models/tla/native-restart-intent/RestartIntent.tla) | 40 | 4 |
 | [stopped-pool-startup](../../tests/models/tla/stopped-pool-startup/Resume.tla) | 71 | 3 |

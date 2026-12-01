@@ -991,6 +991,11 @@ pub fn archive(
             if !fresh || !absent(&paths.complete)? || !absent(&paths.archive)? {
                 return Err(refused());
             }
+            // Another instance may have completed its archive of this lease's
+            // owner after the check above and before this admission.
+            if let Some(value) = archive_member(candidate, home, &selection)? {
+                return Ok(value);
+            }
             let root = dir(&paths.source)?;
             exact_entries(
                 &paths.source,

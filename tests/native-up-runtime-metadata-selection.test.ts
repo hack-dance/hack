@@ -44,6 +44,9 @@ const branchesMock = await registerScopedModuleMock({
 const { upCommand } = await import("../src/commands/project.ts");
 
 const ENV_KEYS = [
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "HACK_NATIVE_SHARED_SOURCE",
   "HACK_HOME",
   "HACK_RUNTIME_BACKEND",
   "HACK_NATIVE_BINARY",
@@ -76,9 +79,10 @@ afterAll(() => {
 });
 
 async function nativeProject(config: Record<string, unknown>) {
-  const root = await mkdtemp(join(tmpdir(), "native-up-metadata-"));
-  roots.push(root);
-  await mkdir(join(root, ".hack"));
+  const fixture = await mkdtemp(join(tmpdir(), "native-up-metadata-"));
+  roots.push(fixture);
+  const root = join(fixture, "project");
+  await mkdir(join(root, ".hack"), { recursive: true });
   await writeFile(
     join(root, ".hack", PROJECT_COMPOSE_FILENAME),
     "name: metadata-compose\nservices:\n  web:\n    image: alpine:3.20\n"
@@ -90,7 +94,12 @@ async function nativeProject(config: Record<string, unknown>) {
   for (const key of ENV_KEYS) {
     Reflect.deleteProperty(process.env, key);
   }
-  process.env.HACK_HOME = join(root, ".global-hack");
+  const home = join(fixture, "home");
+  await mkdir(home, { mode: 0o700 });
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = join(home, ".config");
+  process.env.HACK_NATIVE_SHARED_SOURCE = "1";
+  process.env.HACK_HOME = join(home, ".hack");
   process.env.HACK_RUNTIME_BACKEND = "native";
   process.env.HACK_NATIVE_BINARY = join(root, "hack-local");
   await writeFile(

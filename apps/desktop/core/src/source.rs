@@ -464,6 +464,10 @@ pub trait Source: Send + Sync {
         Err(RunError::NotFound.into())
     }
 
+    fn native_disk_usage(&self) -> Result<crate::resources::NativeDiskUsage, &'static str> {
+        Err("Native disk usage is unavailable.")
+    }
+
     fn config_read(
         &self,
         _root: Option<&Path>,
@@ -2029,6 +2033,10 @@ impl Source for LiveSource {
                 RunError::Cli(error) => error.message,
                 _ => "Resource removal could not be confirmed. Refresh the inventory.".into(),
             })
+    }
+
+    fn native_disk_usage(&self) -> Result<crate::resources::NativeDiskUsage, &'static str> {
+        crate::resources::NativeDiskUsage::read(&self.runner.fixed())
     }
 
     fn config_read(

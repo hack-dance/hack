@@ -6,6 +6,7 @@ use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::{
@@ -17,6 +18,9 @@ use std::{
 
 const HEX32: usize = 32;
 const MAX_FILE: u64 = 16_384;
+/// The most leases one dead owner's archive accepts (HACK-2813). Each routed
+/// instance holds one; a home with more is refused rather than read unbounded.
+const MAX_LEASES: usize = 64;
 fn refused() -> CandidateError {
     CandidateError::new(
         "shared_https_previous_boot_recovery",
@@ -209,6 +213,13 @@ struct Journal {
     lease: FilePin,
     socket: SocketEvidence,
     ca: FilePin,
+    /// HACK-2813: the other instances' leases of the same dead owner, by lease
+    /// id. The archive moves the whole owner, so each is pinned here; each of
+    /// those instances later proves its own run and records its own release
+    /// (`member`). Absent (and not written) for a single-lease owner, so a
+    /// journal of an earlier release reads and re-serializes unchanged.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_leases: BTreeMap<String, FilePin>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
@@ -235,6 +246,7 @@ struct Paths {
     archive: PathBuf,
     intent: PathBuf,
     complete: PathBuf,
+    member: PathBuf,
     admission: PathBuf,
 }
 impl Paths {
@@ -246,6 +258,7 @@ impl Paths {
             archive: storage.join(format!("archived-previous-boot-shared-owner-{stem}")),
             intent: storage.join(format!("previous-boot-shared-owner-{stem}.intent.json")),
             complete: storage.join(format!("previous-boot-shared-owner-{stem}.complete.json")),
+            member: storage.join(format!("previous-boot-shared-owner-{stem}.member.json")),
             admission: storage.join("shared-owner-admission.lock"),
             storage,
         }
@@ -390,6 +403,86 @@ fn validate_config(
     }
     Ok(())
 }
+/// The lease file names a dead owner's `leases` directory must hold exactly: the
+/// requesting lease and every pinned other lease.
+fn lease_names(lease_id: &str, others: &BTreeMap<String, FilePin>) -> Vec<String> {
+    std::iter::once(lease_id)
+        .chain(others.keys().map(String::as_str))
+        .map(|id| format!("{id}.json"))
+        .collect()
+}
+/// Another instance's lease of the same dead owner (HACK-2813): it must belong
+/// to this owner generation and pool owner, and its id must be the one its own
+/// fields derive. Its run is proven only when that instance recovers.
+fn validate_other(config: &Configuration, id: &str, lease: &Lease) -> Result<(), CandidateError> {
+    if lease.version != 1
+        || lease.lease_id != id
+        || lease.owner_generation != config.owner_generation
+        || lease.owner != config.binding.pool.owner
+        || lease_id(config, lease)? != id
+        || !hex(&lease.run, HEX32)
+        || !hex(&lease.attempt, HEX32)
+        || !hex(&lease.owner, HEX32)
+        || !hex(&lease.namespace, 64)
+        || !hex(&lease.plan_id, 64)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+/// Every lease other than `lease_id` in a dead owner's `leases` directory, read
+/// and validated once, before the archive's intent is written.
+fn read_other_leases(
+    leases_path: &Path,
+    lease_id: &str,
+    config: &Configuration,
+) -> Result<BTreeMap<String, FilePin>, CandidateError> {
+    let mut others = BTreeMap::new();
+    let mut requester = false;
+    for entry in fs::read_dir(leases_path).map_err(|_| refused())? {
+        let name = entry
+            .map_err(|_| refused())?
+            .file_name()
+            .into_string()
+            .map_err(|_| refused())?;
+        let id = name.strip_suffix(".json").ok_or_else(refused)?;
+        if !hex(id, HEX32) {
+            return Err(refused());
+        }
+        if id == lease_id {
+            requester = true;
+            continue;
+        }
+        if others.len() + 1 >= MAX_LEASES {
+            return Err(refused());
+        }
+        let (bytes, pin) = read_file(&leases_path.join(&name), MAX_FILE, true)?;
+        let lease: Lease = serde_json::from_slice(&bytes).map_err(|_| refused())?;
+        validate_other(config, id, &lease)?;
+        others.insert(id.to_owned(), pin);
+    }
+    if !requester {
+        return Err(refused());
+    }
+    Ok(others)
+}
+/// The pinned other leases, unchanged in the selected owner directory.
+fn verify_other_leases(
+    leases_path: &Path,
+    config: &Configuration,
+    others: &BTreeMap<String, FilePin>,
+) -> Result<(), CandidateError> {
+    for (id, pin) in others {
+        let lease: Lease = serde_json::from_slice(&pinned_file(
+            &leases_path.join(format!("{id}.json")),
+            pin,
+            true,
+        )?)
+        .map_err(|_| refused())?;
+        validate_other(config, id, &lease)?;
+    }
+    Ok(())
+}
 fn selected_evidence(
     paths: &Paths,
     journal: &Journal,
@@ -399,9 +492,10 @@ fn selected_evidence(
     if dir(&root.join("leases"))? != journal.leases {
         return Err(refused());
     }
+    let names = lease_names(&journal.lease_id, &journal.other_leases);
     exact_entries(
         &root.join("leases"),
-        &[&format!("{}.json", journal.lease_id)],
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
     )?;
     let config: Configuration = serde_json::from_slice(&pinned_file(
         &root.join("configuration.json"),
@@ -409,6 +503,7 @@ fn selected_evidence(
         true,
     )?)
     .map_err(|_| refused())?;
+    verify_other_leases(&root.join("leases"), &config, &journal.other_leases)?;
     let lease: Lease = serde_json::from_slice(&pinned_file(
         &root
             .join("leases")
@@ -667,6 +762,171 @@ fn verify_journal_admission(
     Ok(())
 }
 
+/// The completed archive of this generation's dead owner that pinned `lease_id`
+/// as another instance's lease, if any (HACK-2813). More than one refuses.
+fn member_journal(
+    storage: &Path,
+    home: &Path,
+    generation: &str,
+    lease_id: &str,
+) -> Result<Option<(Paths, Journal, Vec<u8>)>, CandidateError> {
+    let prefix = format!("previous-boot-shared-owner-{generation}-");
+    let mut found = None;
+    for entry in fs::read_dir(storage).map_err(|_| refused())? {
+        let name = entry
+            .map_err(|_| refused())?
+            .file_name()
+            .into_string()
+            .map_err(|_| refused())?;
+        let Some(owner_lease) = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".complete.json"))
+        else {
+            continue;
+        };
+        if !hex(owner_lease, HEX32) || owner_lease == lease_id {
+            continue;
+        }
+        let paths = Paths::new(home, generation, owner_lease);
+        let (bytes, _) = read_file(&paths.intent, MAX_FILE, true)?;
+        let journal: Journal = serde_json::from_slice(&bytes).map_err(|_| refused())?;
+        if journal.version != 1
+            || journal.owner_generation != generation
+            || journal.lease_id != owner_lease
+            || !journal.other_leases.contains_key(lease_id)
+        {
+            continue;
+        }
+        let (complete, _) = read_file(&paths.complete, MAX_FILE, true)?;
+        let value: serde_json::Value = serde_json::from_slice(&complete).map_err(|_| refused())?;
+        if value
+            != serde_json::json!({"version":1,"intent_sha256":digest(&bytes),"run":journal.run,
+            "owner_generation":journal.owner_generation,"lease_id":journal.lease_id,
+            "old_boot":journal.old_boot,"current_boot":journal.current_boot})
+            || found.is_some()
+        {
+            return Err(refused());
+        }
+        found = Some((paths, journal, bytes));
+    }
+    Ok(found)
+}
+
+/// The archived owner directory, unchanged since its archive: the exact files
+/// and pins its journal recorded.
+fn archived_evidence(paths: &Paths, journal: &Journal) -> Result<Configuration, CandidateError> {
+    if dir(&paths.archive)? != journal.root {
+        return Err(refused());
+    }
+    exact_entries(
+        &paths.archive,
+        &["configuration.json", "endpoint.json", "leases"],
+    )?;
+    let leases = paths.archive.join("leases");
+    if dir(&leases)? != journal.leases {
+        return Err(refused());
+    }
+    let names = lease_names(&journal.lease_id, &journal.other_leases);
+    exact_entries(
+        &leases,
+        &names.iter().map(String::as_str).collect::<Vec<_>>(),
+    )?;
+    let config: Configuration = serde_json::from_slice(&pinned_file(
+        &paths.archive.join("configuration.json"),
+        &journal.configuration,
+        true,
+    )?)
+    .map_err(|_| refused())?;
+    pinned_file(
+        &paths.archive.join("endpoint.json"),
+        &journal.endpoint,
+        true,
+    )?;
+    pinned_file(
+        &leases.join(format!("{}.json", journal.lease_id)),
+        &journal.lease,
+        true,
+    )?;
+    verify_other_leases(&leases, &config, &journal.other_leases)?;
+    Ok(config)
+}
+
+/// HACK-2813: an instance whose lease was archived with another instance's dead
+/// owner. Once that archive completed (its owner was proven quiescent then; a
+/// dead process does not return), this instance proves only its own recovered
+/// earlier-boot run and records its release (`member`). Nothing shared changes
+/// and no process is signaled, so it needs neither the admission barrier nor an
+/// absent new owner: another instance may already have started beside it.
+fn archive_member(
+    candidate: &Candidate,
+    home: &Path,
+    selection: &ArchiveSelection<'_>,
+) -> Result<Option<serde_json::Value>, CandidateError> {
+    let storage = home.join("native-https");
+    let storage_id = dir(&storage)?;
+    let Some((paths, journal, intent)) = member_journal(
+        &storage,
+        home,
+        selection.owner_generation,
+        selection.lease_id,
+    )?
+    else {
+        return Ok(None);
+    };
+    let config = archived_evidence(&paths, &journal)?;
+    let lease: Lease = serde_json::from_slice(&pinned_file(
+        &paths
+            .archive
+            .join("leases")
+            .join(format!("{}.json", selection.lease_id)),
+        journal
+            .other_leases
+            .get(selection.lease_id)
+            .ok_or_else(refused)?,
+        true,
+    )?)
+    .map_err(|_| refused())?;
+    if config.binding.runtime.home != home
+        || lease.run != selection.run
+        || lease.attempt != selection.attempt
+        || lease.owner != selection.owner
+        || lease.namespace != selection.namespace
+        || lease.plan_id != selection.plan
+        || lease.owner != config.binding.pool.owner
+        || journal.old_boot != config.binding.pool.boot_id
+    {
+        return Err(refused());
+    }
+    let graph = HttpsArchiveGuard::acquire_member(
+        candidate,
+        selection.run,
+        &lease.owner,
+        &lease.namespace,
+        &lease.plan_id,
+        &journal.old_boot,
+    )?;
+    let record = serde_json::json!({"version":1,"run":selection.run,
+        "owner_generation":selection.owner_generation,"lease_id":selection.lease_id,
+        "archive_lease_id":journal.lease_id,"intent_sha256":digest(&intent),
+        "old_boot":journal.old_boot});
+    let member = Paths::new(home, selection.owner_generation, selection.lease_id).member;
+    if absent(&member)? {
+        archived_evidence(&paths, &journal)?;
+        write_new(&member, &record, storage_id)?;
+    }
+    let (bytes, _) = read_file(&member, MAX_FILE, true)?;
+    if serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| refused())? != record {
+        return Err(refused());
+    }
+    archived_evidence(&paths, &journal)?;
+    drop(graph);
+    Ok(Some(
+        serde_json::json!({"archived":true,"run":selection.run,
+        "owner_generation":selection.owner_generation,"lease_id":selection.lease_id,
+        "data_retained":true,"processes_signaled":0}),
+    ))
+}
+
 /// An explicit current-branch native operation. A stale helper is never signaled,
 /// its exact socket is retired by same-filesystem rename, and CA data is not changed.
 pub fn archive(
@@ -696,6 +956,12 @@ pub fn archive(
     let home = &candidate.checkout;
     let paths = Paths::new(home, generation, lease_id);
     let storage_id = dir(&paths.storage)?;
+    // HACK-2813: this lease's owner was archived by another instance's recovery.
+    if absent(&paths.intent)? {
+        if let Some(value) = archive_member(candidate, home, &selection)? {
+            return Ok(value);
+        }
+    }
     let (fresh, admission_id, admission_lock, lock_id) = acquire_admission(&paths)?;
     verify_admission(&paths, admission_id, lock_id, &admission_lock)?;
     let mut intent_written = !absent(&paths.intent)?;
@@ -736,7 +1002,9 @@ pub fn archive(
                 serde_json::from_slice(&config_bytes).map_err(|_| refused())?;
             let leases_path = paths.source.join("leases");
             let leases = dir(&leases_path)?;
-            exact_entries(&leases_path, &[&format!("{lease_id}.json")])?;
+            // HACK-2813: every routed instance of the dead owner holds a lease
+            // here; the others are pinned and moved with the owner.
+            let other_leases = read_other_leases(&leases_path, lease_id, &config)?;
             let (lease_bytes, lease_pin) = read_file(
                 &leases_path.join(format!("{lease_id}.json")),
                 MAX_FILE,
@@ -776,6 +1044,7 @@ pub fn archive(
                 lease: lease_pin,
                 socket,
                 ca,
+                other_leases,
             }
         };
         let (config, lease, _, socket) = selected_evidence(&paths, &journal)?;

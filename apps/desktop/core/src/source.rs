@@ -464,6 +464,10 @@ pub trait Source: Send + Sync {
         Err(RunError::NotFound.into())
     }
 
+    fn native_disk_usage(&self) -> Result<crate::resources::NativeDiskUsage, &'static str> {
+        Err("Native disk usage is unavailable.")
+    }
+
     fn config_read(
         &self,
         _root: Option<&Path>,
@@ -758,6 +762,13 @@ pub trait Source: Send + Sync {
     /// Fresh setup checks (DESIGN.md section 2). Fixtures stay offline.
     fn setup(&self) -> crate::setup::Report {
         crate::setup::fixture(self.snapshot(), &self.doctor_runs(&[]))
+    }
+
+    /// Refresh only the cards needed by a wizard screen.
+    fn setup_for(&self, scope: crate::setup::CheckScope) -> crate::setup::Report {
+        let mut report = self.setup();
+        report.cards.retain(|card| scope.includes(&card.id));
+        report
     }
 
     /// Run one fixed, non-admin setup action against the checked report,
@@ -2031,6 +2042,10 @@ impl Source for LiveSource {
             })
     }
 
+    fn native_disk_usage(&self) -> Result<crate::resources::NativeDiskUsage, &'static str> {
+        crate::resources::NativeDiskUsage::read(&self.runner.fixed())
+    }
+
     fn config_read(
         &self,
         root: Option<&Path>,
@@ -2327,6 +2342,10 @@ impl Source for LiveSource {
     }
     fn setup(&self) -> crate::setup::Report {
         self.read_setup()
+    }
+
+    fn setup_for(&self, scope: crate::setup::CheckScope) -> crate::setup::Report {
+        self.read_setup_for(scope)
     }
 
     fn setup_action(

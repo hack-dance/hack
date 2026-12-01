@@ -184,6 +184,7 @@ pub(crate) fn render(app: &HackApp, ui: &Ui, cx: &mut Context<HackApp>) -> impl 
         .gap(space::S5)
         .type_step(text::BODY)
         .child(title)
+        .child(crate::resources_view::disk_usage(app, ui, cx))
         .children(pane.notice.as_ref().map(|line| div().child(line.clone())))
         .children((busy && report.is_none()).then_some("Reading resource inventory…"))
         .children(confirm.map(|(_, plan)| {

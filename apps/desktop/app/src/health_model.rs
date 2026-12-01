@@ -398,6 +398,7 @@ mod tests {
                 .ok(),
             routing_targets: None,
             force_cli_gate: false,
+            project_registry_read: false,
         }
     }
 

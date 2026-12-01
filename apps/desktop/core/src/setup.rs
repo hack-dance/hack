@@ -15,7 +15,10 @@ pub enum Status {
     NeedsAttention,
     Unknown,
     /// A prerequisite did not pass, so this step could not run.
+    #[serde(rename = "blocked")]
     Blocked,
+    #[serde(rename = "version-mismatch")]
+    VersionMismatch,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SafeAction {
@@ -55,6 +58,36 @@ pub struct Card {
     pub remedy: Remedy,
     pub checks: Vec<Check>,
 }
+/// Read scope for an arrival check. The CLI and service evidence are
+/// refreshed whenever a step depends on them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CheckScope {
+    #[default]
+    Full,
+    Cli,
+    Daemon,
+    Docker,
+    Network,
+    Login,
+}
+
+impl CheckScope {
+    pub fn includes(self, id: &str) -> bool {
+        self == Self::Full
+            || id == "cli"
+            || (id == "daemon" && self != Self::Cli)
+            // Both scopes run machine Doctor and retain all its setup findings.
+            || (matches!(self, Self::Docker | Self::Network)
+                && matches!(id, "docker" | "routing" | "trust"))
+            || match self {
+                Self::Docker => id.starts_with("native:"),
+                Self::Network => id.starts_with("dns:") || id.starts_with("trust:"),
+                Self::Login => id == "login",
+                _ => false,
+            }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     /// Projects behind the routing cards. This identity is local to the desktop.
@@ -64,6 +97,9 @@ pub struct Report {
     pub cli_program: Option<String>,
     pub context: Option<crate::execution::ExecutionContext>,
     pub force_cli_gate: bool,
+    /// A successful registry read can confirm that a previous project was removed.
+    #[serde(skip)]
+    pub project_registry_read: bool,
 }
 // Compose checks also depend on the project host suffix.
 fn routing_targets(projects: &ProjectsPayload) -> Vec<crate::doctor::TargetKey> {
@@ -94,6 +130,36 @@ impl Report {
     pub fn needed(&self) -> bool {
         self.cards.is_empty() || self.cards.iter().any(|c| c.status != Status::Passed)
     }
+    fn same_cli(&self, prior: &Self) -> bool {
+        self.cli_ready()
+            && self.cards.first() == prior.cards.first()
+            && self.cli_program == prior.cli_program
+            && self.context == prior.context
+    }
+
+    /// Keep observations from the same CLI and execution context. If a
+    /// registry read failed, keep previously known project checks unresolved.
+    pub fn with_prior(mut self, prior: &Self, scope: CheckScope) -> Self {
+        if self.same_cli(prior) {
+            self.cards.extend(prior.cards.iter().filter_map(|card| {
+                if !scope.includes(&card.id) {
+                    return Some(card.clone());
+                }
+                let project_card = ["native:", "dns:", "trust:"]
+                    .iter()
+                    .any(|prefix| card.id.starts_with(prefix));
+                if !self.project_registry_read && project_card {
+                    let mut unchecked = card.clone();
+                    unchecked.status = Status::Unknown;
+                    unchecked.detail = "The project registry could not be checked.".into();
+                    return Some(unchecked);
+                }
+                None
+            }));
+        }
+        self
+    }
+
     /// Bind authored argv to the executable and non-secret context actually checked.
     pub fn command(&self, args: Vec<String>) -> Result<crate::terminal::CommandSpec, String> {
         if !self.cli_ready() {
@@ -152,8 +218,8 @@ pub struct Pane {
     pub skipped: std::collections::BTreeSet<String>,
     generation: u64,
     started_at: Option<std::time::Instant>,
-    /// Start time of the accepted report, used to order it against Doctor.
-    pub observed_at: Option<std::time::Instant>,
+    /// Start time of the check that observed routing for these targets.
+    pub routing_observed_at: Option<std::time::Instant>,
     pub checked_at: Option<std::time::Instant>,
     /// Bumped when the app switches CLI: an action started under the
     /// previous one compares it on completion and is dropped.
@@ -173,10 +239,40 @@ impl Pane {
         if generation == self.generation {
             self.report = report;
             self.loading = false;
-            self.observed_at = self.started_at;
+            self.routing_observed_at = self.started_at;
             self.checked_at = Some(std::time::Instant::now());
         }
     }
+    /// A later CLI, daemon or login check can carry earlier DNS observations
+    /// forward, but it cannot renew their age or change their project identity.
+    pub fn finish_scoped(&mut self, generation: u64, report: Report, scope: CheckScope) {
+        if !self.is_current(generation) {
+            return;
+        }
+        let keep_routing = !scope.includes("routing") && report.same_cli(&self.report);
+        let old_start = self.routing_observed_at;
+        let mut report = report.with_prior(&self.report, scope);
+        if keep_routing {
+            report
+                .routing_targets
+                .clone_from(&self.report.routing_targets);
+        }
+        // Docker reads machine Doctor, but skips per-project DNS. Its
+        // combined routing result is authoritative only for Compose alone.
+        if scope == CheckScope::Docker
+            && report
+                .cards
+                .iter()
+                .any(|card| card.id.starts_with("native:") || card.id.starts_with("dns:"))
+        {
+            report.routing_targets = None;
+        }
+        self.finish(generation, report);
+        if keep_routing {
+            self.routing_observed_at = old_start;
+        }
+    }
+
     /// The app switched CLI: the report, its bound commands and anything
     /// in flight belong to the previous install. A check still running is
     /// dropped by the generation; an action by [`Self::source_epoch`].
@@ -515,6 +611,7 @@ pub fn derive(
             .map(|_| "/usr/local/bin/hack".into()),
         context: None,
         force_cli_gate: false,
+        project_registry_read: projects.is_some(),
     }
 }
 fn routing(
@@ -701,6 +798,38 @@ pub(crate) fn daemon_running(d: &serde_json::Value) -> Option<bool> {
 mod routing_tests {
     use super::*;
     use crate::models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload};
+
+    #[test]
+    fn cli_only_recheck_preserves_the_original_dns_observation() {
+        let mut pane = Pane::default();
+        let ready = crate::setup_fixtures::load("ready").unwrap();
+        let generation = pane.begin();
+        pane.finish(generation, ready.clone());
+        let old = std::time::Instant::now() - RECHECK_EVERY;
+        pane.routing_observed_at = Some(old);
+        let mut cli = ready.clone();
+        cli.cards.retain(|card| card.id == "cli");
+        cli.routing_targets = None;
+        let generation = pane.begin();
+        pane.finish_scoped(generation, cli, CheckScope::Cli);
+        assert_eq!(pane.routing_observed_at, Some(old));
+        assert_eq!(pane.report.routing_targets, ready.routing_targets);
+        assert_eq!(pane.report.cards, ready.cards);
+    }
+
+    #[test]
+    fn docker_only_check_cannot_confirm_dns_for_a_new_native_project() {
+        let mut pane = Pane::default();
+        let mut report = crate::setup_fixtures::load("native-unknown").unwrap();
+        assert!(report.routing_targets.is_some());
+        report
+            .cards
+            .retain(|card| CheckScope::Docker.includes(&card.id));
+        assert!(report.cards.iter().all(|card| !card.id.starts_with("dns:")));
+        let generation = pane.begin();
+        pane.finish_scoped(generation, report, CheckScope::Docker);
+        assert!(pane.report.routing_targets.is_none());
+    }
 
     #[test]
     fn cached_routing_requires_the_same_registered_projects() {

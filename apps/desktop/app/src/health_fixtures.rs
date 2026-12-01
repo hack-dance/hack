@@ -163,6 +163,7 @@ fn report() -> Report {
         context: ExecutionContext::from_values(&[("HOME".into(), "/home/test-user".into())]).ok(),
         routing_targets: None,
         force_cli_gate: false,
+        project_registry_read: false,
     }
 }
 

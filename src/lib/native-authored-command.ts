@@ -732,7 +732,8 @@ async function runStatus(input: LifecycleInput): Promise<number> {
   const result =
     observed.status === "observed" &&
     (await (input.seams.frontendLost ?? nativeAuthoredFrontendLost)(
-      input.scope
+      input.scope,
+      input.startupTimeoutMs
     ))
       ? { ...observed, frontend: "lost" as const }
       : observed;

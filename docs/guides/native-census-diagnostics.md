@@ -26,7 +26,16 @@ decides nothing, but nothing about it is accepted on trust either:
 A superseded attempt is discarded whole. It leaves no denial fact, and it needs
 two new complete observations within the same budget. A census without rows of
 interest still refuses every change. Diagnostics do not authorize retry, extend
-the three-second budget, or establish runtime acceptance.
+the census budget, or establish runtime acceptance.
+
+The census has no clock of its own (HACK-2797). Its budget is its caller's: the
+command's remaining budget for `hack down` and its recovery, the startup budget
+for the capture at startup, and the graph owner's stop allowance (130 s) for a
+stop owner's settlement. Each observation takes as long as the host needs
+within that one deadline, which is never renewed. The proof comes from the
+bracketing pair, not from speed, so a slow census accepts nothing a fast one
+would refuse. A fixed three-second budget refused healthy stops on a loaded
+host, where one `ps` listing took over a second.
 
 Heavy short-lived process churn can still exhaust the budget. A whole
 short-lived process tree that exits before its SIDs are read, or a short-lived

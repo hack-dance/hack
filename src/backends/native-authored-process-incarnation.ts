@@ -62,6 +62,21 @@ function refused(): never {
     "Native original process identity is unknown or occupied; values omitted."
   );
 }
+/**
+ * The largest budget a process census accepts: the largest command budget
+ * (`HACK_COMPOSE_STARTUP_TIMEOUT_MS`). A census has no clock of its own
+ * (HACK-2797). Its two bracketing `ps` observations, and any fresh pair after
+ * proven churn, take as long as the host needs to complete them, within one
+ * monotonic deadline set by the caller's budget and never renewed. Its proof
+ * comes from the bracketing, not from speed: a slower census accepts nothing
+ * a fast one refuses. A fixed three-second budget refused healthy stops on a
+ * loaded host, where one observation took over a second.
+ */
+export const NATIVE_PROCESS_CENSUS_MAX_MS = 3_600_000;
+/** The caller's remaining budget for one census, at most the census maximum. */
+function censusBudget(remaining: () => number): number {
+  return Math.min(NATIVE_PROCESS_CENSUS_MAX_MS, remaining());
+}
 function classify(token: string): NativeAuthoredProcessRow["state"] {
   if (token.startsWith("Z")) {
     return "zombie";
@@ -207,7 +222,11 @@ async function readRows(
   readonly session: number;
 }> {
   const timeoutMs = Math.ceil(end - performance.now());
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3000) {
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > NATIVE_PROCESS_CENSUS_MAX_MS
+  ) {
     return refused();
   }
   const sessions = { darwin: "sess", linux: "sid" };
@@ -732,13 +751,17 @@ function discardable(opts: {
  * Otherwise unknown or changed membership refuses immediately.
  * No saved PID signals. */
 export async function readNativeAuthoredProcessCensus(
-  timeoutMs = 3000,
+  timeoutMs: number,
   opts?: {
     readonly diagnostics?: NativeProcessCensusDiagnostics;
     readonly interest?: NativeAuthoredCensusInterest;
   }
 ): Promise<readonly NativeAuthoredProcessRow[]> {
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 3000) {
+  if (
+    !Number.isSafeInteger(timeoutMs) ||
+    timeoutMs < 1 ||
+    timeoutMs > NATIVE_PROCESS_CENSUS_MAX_MS
+  ) {
     return refused();
   }
   const end = performance.now() + timeoutMs;
@@ -796,8 +819,11 @@ export async function readNativeAuthoredProcessCensus(
 /** One complete census per observation. Absence refuses at once; a transient
  * row of interest is re-observed within the same monotonic budget and refuses
  * if it never settles. Foreign rows, transient or not, decide nothing here. */
-async function originalRow(pid: number): Promise<NativeAuthoredProcessRow> {
-  const end = performance.now() + 3000;
+async function originalRow(
+  pid: number,
+  remaining: () => number
+): Promise<NativeAuthoredProcessRow> {
+  const end = performance.now() + censusBudget(remaining);
   while (performance.now() < end) {
     const { rows } = await readRows(end);
     const row = rows.find((item) => item.pid === pid) ?? refused();
@@ -849,9 +875,11 @@ async function image(path: string): Promise<Executable> {
 export async function captureNativeAuthoredProcessIncarnation(opts: {
   readonly pid: number;
   readonly selected: string;
+  /** The caller's own budget (HACK-2797); throws once it has run out. */
+  readonly remaining: () => number;
 }): Promise<NativeAuthoredProcessIncarnation> {
   const boot = await readNativeComposeHostBootId();
-  const row = await originalRow(opts.pid);
+  const row = await originalRow(opts.pid, opts.remaining);
   if (
     row.parent !== process.pid ||
     row.group !== row.pid ||
@@ -865,7 +893,7 @@ export async function captureNativeAuthoredProcessIncarnation(opts: {
       : row.executable
   );
   const selected = await image(opts.selected);
-  const again = await originalRow(opts.pid);
+  const again = await originalRow(opts.pid, opts.remaining);
   if (
     JSON.stringify(again) !== JSON.stringify(row) ||
     boot !== (await readNativeComposeHostBootId())
@@ -921,10 +949,10 @@ export async function assertNativeAuthoredProcessQuiescent(
   ) {
     return refused();
   }
-  const rows = await readNativeAuthoredProcessCensus(
-    Math.min(3000, remaining()),
-    { diagnostics: opts?.diagnostics, interest: value }
-  );
+  const rows = await readNativeAuthoredProcessCensus(censusBudget(remaining), {
+    diagnostics: opts?.diagnostics,
+    interest: value,
+  });
   requireNativeAuthoredProcessQuiescent(value, rows);
   remaining();
   return Object.freeze({
@@ -939,7 +967,8 @@ export async function assertNativeAuthoredProcessQuiescent(
  * absence or recovery eligibility. The original captured owner separately waits
  * for its child/streams and verifies its retained group before invoking it. */
 export async function assertNativeAuthoredOriginalGroupAbsent(
-  original: NativeAuthoredProcessIncarnation
+  original: NativeAuthoredProcessIncarnation,
+  remaining: () => number
 ): Promise<void> {
   const value = parseNativeAuthoredProcessIncarnation(original);
   if (
@@ -948,7 +977,7 @@ export async function assertNativeAuthoredOriginalGroupAbsent(
   ) {
     return refused();
   }
-  const { rows } = await readRows(performance.now() + 3000);
+  const { rows } = await readRows(performance.now() + censusBudget(remaining));
   if (rows.some((row) => row.pid === value.pid || row.group === value.group)) {
     return refused();
   }

@@ -445,8 +445,8 @@ pub(super) mod tests {
             assert_eq!(inspection.state, InstallationState::Ready);
             assert_eq!(inspection.installation_state, InstallationState::Ready);
             assert_eq!(inspection.code, "native_setup_ready");
-            assert_eq!(inspection.pins.len(), 7);
-            assert_eq!(inspection.pins[6].name().unwrap(), builder_file);
+            assert_eq!(inspection.pins.len(), 8);
+            assert_eq!(inspection.pins[7].name().unwrap(), builder_file);
             assert_eq!(
                 serde_json::to_value(&inspection).unwrap()["builder"],
                 serde_json::json!({

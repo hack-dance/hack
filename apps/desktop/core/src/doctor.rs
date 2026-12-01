@@ -139,6 +139,7 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "native hack.local repair"
         | "native root trust"
         | "native ca repair"
+        | "native runtime setup"
         | "native https owner"
         | "native https route"
         | "native disk usage"
@@ -2115,6 +2116,7 @@ mod tests {
             ("prerequisites", Area::ProjectFiles, Scope::Project),
             ("prerequisite example", Area::ProjectFiles, Scope::Project),
             ("lifecycle supervisor", Area::ProjectFiles, Scope::Project),
+            ("native runtime setup", Area::Native, Scope::Machine),
             ("native temporary aliases", Area::Native, Scope::Machine),
             ("native pool idle", Area::Native, Scope::Machine),
             ("native image builder", Area::Native, Scope::Project),

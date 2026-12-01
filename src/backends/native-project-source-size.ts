@@ -144,6 +144,9 @@ function oneDecimal(value: number): string {
 
 /** `237.4 MiB`, `512 KiB` or `12 B`. */
 export function formatNativeSourceBytes(bytes: number): string {
+  if (bytes >= 1024 * MIB) {
+    return `${oneDecimal(bytes / (1024 * MIB))} GiB`;
+  }
   if (bytes >= MIB) {
     return `${oneDecimal(bytes / MIB)} MiB`;
   }

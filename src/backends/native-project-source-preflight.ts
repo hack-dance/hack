@@ -1,3 +1,4 @@
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { ClosedCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { reportNativeImageNotice } from "../lib/native-detached-up.ts";
@@ -216,9 +217,10 @@ async function inUseReason(opts: {
 }
 
 function runningPoolShareRefusal(reason: string): ClosedCliError {
+  const down = currentLauncherCommand(["down"]);
+  const up = currentLauncherCommand(["up", "-d"]);
   return new ClosedCliError(
     `The running native pool does not share this project root, and ${reason}, so it was not restarted to add it: a running pool's mounts never change. ` +
-      "Stop the native projects that use this pool (`down` in each), then run `up` here again: " +
-      "the pool restarts once to add this root. Startup hooks were not run."
+      `Run \`${down}\` in each running project, then \`${up}\` here to add this root. Run \`${up}\` in the first project again; the pool now shares both folders. Startup hooks were not run.`
   );
 }

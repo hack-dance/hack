@@ -21,8 +21,8 @@ import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-n
 import { nativeRunMappingPath } from "../src/backends/native-project-run.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
-  NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
+  nativeIdlePoolNote,
 } from "../src/backends/native-runtime-client.ts";
 import {
   retireNativeOwnerStderr,
@@ -631,7 +631,7 @@ for (const { mode, exitCode, phrase } of [
         nativeCode: "engine_rejected",
       });
       expect(error.message).toBe(
-        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${NATIVE_IDLE_POOL_NOTE}`
+        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${nativeIdlePoolNote()}`
       );
       expect(stdout).not.toContain("retained owners");
       expect(stdout + stderr).not.toContain("synthetic-private-value");
@@ -1043,7 +1043,7 @@ for (const json of [false, true]) {
           expect(result.code).toBe(1);
           const progress =
             "Pool: ready\nBuild worker: failed in 1.5s\nBuild web: cancelled in 2.0s\n";
-          const message = `Build failed for worker (stage: build). Native detached startup failed (native_build_failed); inspect hack ps before retrying; retained owners and recovery evidence are preserved. ${NATIVE_IDLE_POOL_NOTE}`;
+          const message = `Build failed for worker (stage: build). Native detached startup failed (native_build_failed); inspect hack ps before retrying; retained owners and recovery evidence are preserved. ${nativeIdlePoolNote()}`;
           const pathSource = json
             ? JSON.parse(result.stdout).error.message
             : result.stderr.trimEnd();
@@ -1129,8 +1129,12 @@ for (const json of [false, true]) {
   }, 30_000);
 }
 
-test("detached native up closes with its served address or no address", async () => {
-  for (const address of ["https://sample.hack.local:8443", ""]) {
+test("detached native up closes with its served URL, published port or no address", async () => {
+  for (const address of [
+    "https://sample.hack.local:8443",
+    "127.0.0.1:18080",
+    "",
+  ]) {
     const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, "ready"],

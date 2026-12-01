@@ -801,7 +801,7 @@ test(
     // that refusal, not "not confirmed", is the detached result.
     expectOneClosedLine(
       result,
-      "E_PERMISSION: Native foreground up requires HACK_NATIVE_SHARED_SOURCE=1 or sharedSource in the native machine settings to share this exact project, including ignored files. Grant that share and run the command again."
+      `E_PERMISSION: Native up requires HACK_NATIVE_SHARED_SOURCE=1 or a project share grant. Set "sharedSource": true and include this checkout's absolute path in "projectRoots" in "${join(f.root, "user-home/.config/hack/native/backend-fixture/settings.json")}" (version 1, file mode 0600, directory mode 0700). For one command, set HACK_NATIVE_SHARED_SOURCE=1. The share includes ignored files.`
     );
     expect(await f.calls()).toEqual([]);
   },

@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
+import pins from "../../packages/runtime-core/provider-pins.json";
 import { HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { sanitizeProjectSlug } from "../lib/project.ts";
@@ -28,6 +29,7 @@ import {
   type NativeHttpsSelection,
   parseNativeHttpsSelection,
 } from "./native-project-start.ts";
+import { resolveNativeHome } from "./native-runtime-client.ts";
 
 /**
  * Native image-project settings from three places, resolved once per command.
@@ -48,7 +50,12 @@ import {
  * writes no state, so cancellation needs no cleanup. A file that is present but invalid
  * refuses with one closed `E_CONFIG_INVALID` line; there is no fallback.
  */
-export type NativeSettingOrigin = "env" | "machine" | "project" | "unset";
+export type NativeSettingOrigin =
+  | "env"
+  | "machine"
+  | "project"
+  | "setup"
+  | "unset";
 
 /** The settings `hack doctor` reports, in a fixed order. */
 export const NATIVE_SETTING_KEYS = [
@@ -306,6 +313,17 @@ export function nativeMachineSettingsDirectory(opts: {
   return configHome === undefined
     ? undefined
     : join(configHome, "hack", "native", sanitizeProjectSlug(opts.projectName));
+}
+
+export function nativeShareGrantGuidance(opts: {
+  env: Environment;
+  projectName: string;
+}): string {
+  const directory = nativeMachineSettingsDirectory(opts);
+  const file = directory
+    ? JSON.stringify(join(directory, MACHINE_FILENAME))
+    : "the project's native settings.json";
+  return `Set "sharedSource": true and include this checkout's absolute path in "projectRoots" in ${file} (version 1, file mode 0600, directory mode 0700). For one command, set HACK_NATIVE_SHARED_SOURCE=1. The share includes ignored files.`;
 }
 
 function safeHomedir(): string | undefined {
@@ -631,11 +649,11 @@ function pick<T>(opts: {
   return { value: opts.machine, origin: opts.machineSet ? "machine" : "unset" };
 }
 
-function nativeHttpsSetting(
+async function nativeHttpsSetting(
   env: Environment,
   machine: NativeHttpsSelection | undefined
 ) {
-  return pick({
+  const selected = pick({
     envSet:
       set(env, "HACK_NATIVE_CADDY_BINARY") ||
       set(env, "HACK_NATIVE_CADDY_SHA256") ||
@@ -644,6 +662,31 @@ function nativeHttpsSetting(
     machineSet: machine !== undefined,
     machine,
   });
+  if (selected.origin !== "unset") {
+    return selected;
+  }
+  const caddyBinary = join(
+    resolveNativeHome(env),
+    ".hack-local",
+    "providers",
+    `caddy-${pins.caddy.version}`
+  );
+  try {
+    await lstat(caddyBinary);
+  } catch (error) {
+    if (isRecord(error) && error.code === "ENOENT") {
+      return selected;
+    }
+    throw machineRefused("cannot inspect the setup Caddy executable");
+  }
+  return {
+    origin: "setup" as const,
+    value: {
+      caddyBinary,
+      caddySha256: pins.caddy.binary_sha256,
+      httpsPort: 18_443,
+    },
+  };
 }
 
 /** Resolve the HTTPS display port without consulting startup-only settings. */
@@ -661,7 +704,7 @@ export async function resolveNativeStatusHttpsPort(opts: {
   }
   const https =
     machine && isRecord(machine.value) ? machine.value.https : undefined;
-  const selected = nativeHttpsSetting(
+  const selected = await nativeHttpsSetting(
     opts.env,
     https === undefined ? undefined : machineHttps(https)
   );
@@ -728,7 +771,7 @@ export async function resolveNativeHostSettings(opts: {
     machineSet: values.preparedBaseSet,
     machine: values.preparedBase,
   });
-  const https = nativeHttpsSetting(env, values.https);
+  const https = await nativeHttpsSetting(env, values.https);
   const aws = pick<NativeHostSettings["aws"]>({
     envSet: nonEmpty(env, "HACK_NATIVE_AWS_PROFILE"),
     fromEnv: () => envAws(env),

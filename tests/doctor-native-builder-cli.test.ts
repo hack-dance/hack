@@ -35,6 +35,7 @@ afterEach(async () => {
 
 async function doctor(opts: {
   readonly compose: Record<string, unknown>;
+  readonly setupState?: "ready" | "not_set_up";
   readonly builder: "prepared" | "not_prepared";
 }) {
   const root = await realpath(
@@ -57,7 +58,7 @@ async function doctor(opts: {
   );
   await writeFile(join(runtimeDir, "hack-relay-guest"), "synthetic relay");
   const inspection = {
-    ...nativeSetupInspection(),
+    ...nativeSetupInspection(opts.setupState),
     pins: [
       ...nativeSetupInspection().pins,
       {
@@ -155,7 +156,7 @@ test(
 );
 
 test(
-  "native doctor is ok when the builder is prepared, and asks nothing for a project without build services",
+  "native doctor reports a prepared builder and an unprepared runtime even without build services",
   async () => {
     const prepared = await doctor({ compose: builds, builder: "prepared" });
     expect(prepared.check).toMatchObject({
@@ -168,10 +169,10 @@ test(
       prepared.requests.filter((request) => request.includes("setup"))
     ).toEqual([INSPECT]);
 
-    // No build service: no finding, and the runtime is not asked about its builder
-    // even though this home has none.
+    // No build services need a builder, but the runtime still needs setup.
     const imagesOnly = await doctor({
       compose: { services: { web: { image: IMAGE } } },
+      setupState: "not_set_up",
       builder: "not_prepared",
     });
     expect(imagesOnly.check).toMatchObject({
@@ -182,7 +183,14 @@ test(
     });
     expect(
       imagesOnly.requests.filter((request) => request.includes("setup"))
-    ).toEqual([]);
+    ).toEqual([INSPECT]);
+    expect(imagesOnly.envelope.data.checks).toContainEqual(
+      expect.objectContaining({
+        id: "native runtime setup",
+        status: "warn",
+        detail: "Native runtime is not set up; run hack native setup.",
+      })
+    );
   },
   SPAWN_TIMEOUT_MS * 2
 );

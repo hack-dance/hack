@@ -205,7 +205,8 @@ test("a running pool in use names the projects that use it, or says why it canno
     expect(error).toBeInstanceOf(ClosedCliError);
     expect(String(error)).toContain(says);
     expect(String(error)).toContain("mounts never change");
-    expect(String(error)).toContain("`down` in each");
+    expect(String(error)).toContain("`hack down` in each running project");
+    expect(String(error)).toContain("`hack up -d` in the first project again");
     expect(String(error)).toContain("Startup hooks were not run");
     expect(described).toEqual(liveRuns?.length ? [liveRuns] : []);
     expect(lines).toEqual([]);

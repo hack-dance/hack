@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { expectExit } from "./e2e/harness.ts";
 import { fixture, invoke, state } from "./helpers/native-compose-command.ts";
 
 /**
@@ -67,10 +68,10 @@ for (const mode of ["once", "always"] as const) {
       noHooks: true,
       onDocker: `
         const stalls=root+"/stalled-readiness-reads";
-        if (args[0]==="container" && args[1]==="inspect" &&
+        if (args[0]===${JSON.stringify(mode === "once" ? "network" : "container")} && args[1]===${JSON.stringify(mode === "once" ? "ls" : "inspect")} &&
             await Bun.file(engine).exists() && await Bun.file(root+"/stall-readiness").exists() &&
             (${mode === "always"} || !await Bun.file(stalls).exists())) {
-          await appendFile(stalls,"inspect\\n");
+          await appendFile(stalls,args[1]+"\\n");
           // Hold the fake read until the CLI times it out and reaps it.
           await Bun.sleep(60_000);
         }
@@ -81,13 +82,37 @@ for (const mode of ["once", "always"] as const) {
     const args = ["up", "--detach", "--json"];
     const result = await invoke(root, args, 6000, 25_000);
     const stalls = await Bun.file(join(root, "stalled-readiness-reads")).text();
+    const retry = result.stderr
+      .split("\n")
+      .find((line) => line.startsWith("Native Compose readiness retry: "));
+    expect(retry).toBeDefined();
+    const initial = JSON.parse(
+      retry?.slice("Native Compose readiness retry: ".length) ?? "null"
+    );
+    expect(initial).toEqual({
+      ...(mode === "once"
+        ? { read: "network ls" }
+        : {
+            read: "container inspect",
+            targets: ["c".repeat(12)],
+            target_count: 1,
+          }),
+      duration_ms: expect.any(Number),
+      remaining_ms: expect.any(Number),
+      attempt: 0,
+    });
+    expect(initial.duration_ms).toBeGreaterThan(0);
+    expect(initial.remaining_ms).toBeGreaterThan(0);
+    expect(initial.duration_ms + initial.remaining_ms).toBeLessThanOrEqual(
+      6000
+    );
     if (mode === "once") {
       expect(result.code, result.stderr + result.stdout).toBe(0);
       expect(JSON.parse(result.stdout)).toMatchObject({
         ok: true,
         data: { status: "ready" },
       });
-      expect(stalls).toBe("inspect\n");
+      expect(stalls).toBe("ls\n");
       expect(await state(root)).toMatchObject({
         pending: false,
         stopped: false,
@@ -102,10 +127,35 @@ for (const mode of ["once", "always"] as const) {
             native_compose_effect_refusal: {
               stage: "compose-readiness",
               reason: "probe-timeout",
+              read: "container inspect",
+              targets: ["c".repeat(12)],
+              target_count: 1,
+              attempt: 1,
             },
           },
         },
       });
+      const refusal = JSON.parse(result.stdout).error.detail
+        .native_compose_effect_refusal;
+      expect(refusal.duration_ms).toBeGreaterThan(0);
+      // The retry takes the rest of the 6 s startup budget.
+      expect(refusal.remaining_ms).toBeGreaterThanOrEqual(0);
+      expect(refusal.remaining_ms).toBeLessThan(initial.remaining_ms);
+      // Exercise the same formatter that reports a failed fresh profile start in CI.
+      expect(() =>
+        expectExit({
+          result: {
+            ...result,
+            exitCode: result.code,
+            command: "hack up",
+            timedOut: false,
+            durationMs: 0,
+            combined: result.stdout + result.stderr,
+          },
+          codes: [0],
+          message: "Profile startup 1/50",
+        })
+      ).toThrow(result.stdout.trim());
       expect(stalls).toBe("inspect\ninspect\n");
       const replay = await invoke(root, args, 6000);
       expect(replay.code, replay.stderr + replay.stdout).toBe(1);

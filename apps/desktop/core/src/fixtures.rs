@@ -51,6 +51,8 @@ pub enum Fixture {
     ImageRefused,
     BuildBaseRefused,
     BuildCopyRefused,
+    StartupReady,
+    StartupPartial,
     NeedsAttention,
     /// The selected project's base instance is stopped while two branch
     /// instances (`hack up --branch <name>`) run.
@@ -62,6 +64,7 @@ pub enum Fixture {
     ConfigError,
     ConfigLoading,
     ResourcesUnavailable,
+    ResourcesLoading,
     ResourcesEmpty,
     ResourcesReady,
     ResourcesInventory,
@@ -151,6 +154,8 @@ impl Fixture {
         Self::ImageRefused,
         Self::BuildBaseRefused,
         Self::BuildCopyRefused,
+        Self::StartupReady,
+        Self::StartupPartial,
         Self::NeedsAttention,
         Self::Branches,
         Self::ConfigProject,
@@ -160,6 +165,7 @@ impl Fixture {
         Self::ConfigError,
         Self::ConfigLoading,
         Self::ResourcesUnavailable,
+        Self::ResourcesLoading,
         Self::ResourcesEmpty,
         Self::ResourcesReady,
         Self::ResourcesInventory,
@@ -236,6 +242,8 @@ impl Fixture {
             Self::ImageRefused => "image-refused",
             Self::BuildBaseRefused => "build-base-refused",
             Self::BuildCopyRefused => "build-copy-refused",
+            Self::StartupReady => "startup-ready",
+            Self::StartupPartial => "startup-partial",
             Self::NeedsAttention => "needs-attention",
             Self::Branches => "branches",
             Self::ConfigProject => "config-project",
@@ -245,6 +253,7 @@ impl Fixture {
             Self::ConfigError => "config-error",
             Self::ConfigLoading => "config-loading",
             Self::ResourcesUnavailable => "resources-unavailable",
+            Self::ResourcesLoading => "resources-loading",
             Self::ResourcesEmpty => "resources-empty",
             Self::ResourcesReady => "resources-ready",
             Self::ResourcesInventory => "resources-inventory",
@@ -546,6 +555,9 @@ fn others() -> Vec<ProjectRow> {
 pub fn project(f: Fixture) -> ProjectsPayload {
     let main = match f {
         Fixture::Stopped | Fixture::Starting => storefront(vec![], "stopped"),
+        Fixture::StartupReady | Fixture::StartupPartial => {
+            simple("storefront", "running", "native", false)
+        }
         Fixture::ImageRefused | Fixture::BuildBaseRefused | Fixture::BuildCopyRefused => {
             simple("storefront", "stopped", "native", false)
         }
@@ -710,6 +722,27 @@ pub fn project(f: Fixture) -> ProjectsPayload {
 #[must_use]
 pub fn selected(_f: Fixture) -> &'static str {
     "storefront"
+}
+
+/// Native disk usage for the Resources fixtures.
+#[must_use]
+pub fn native_disk_usage(
+    name: &str,
+) -> Option<Result<crate::resources::NativeDiskUsage, &'static str>> {
+    match name {
+            "resources-loading" => None,
+            "resources-unavailable" => Some(Err("Could not read disk usage. Check `hack native disk-usage` in a terminal.")),
+            name => Some(Ok(serde_json::from_value(serde_json::json!({
+                "scope": "native-home-host-files",
+                "complete": name != "resources-empty",
+                "allocatedBytes": 2684354560_u64,
+                "logicalBytes": 6442450944_u64,
+                "categories": [
+                    {"label":"Artifacts","allocatedBytes":536870912,"logicalBytes":1073741824},
+                    {"label":"Runtime state and VM disks","allocatedBytes":2147483648_u64,"logicalBytes":5368709120_u64}
+                ]
+            })).expect("native disk fixture"))),
+    }
 }
 
 /// Synthetic examples of refusals returned by the CLI result envelope.

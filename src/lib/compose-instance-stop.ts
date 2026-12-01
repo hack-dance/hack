@@ -362,6 +362,8 @@ export type DownObservation =
       readonly complete: false;
       /** Services of this checkout (or of unknown ownership) that may run. */
       readonly running: readonly string[];
+      /** Owned services whose non-running container still exists. */
+      readonly unremoved?: readonly string[];
       /** Containers of another checkout under the same project that may run. */
       readonly foreign: readonly {
         readonly service: string;
@@ -376,11 +378,10 @@ export type DownObservation =
     };
 
 /**
- * Complete only when nothing labelled with the instance's project may still
- * run and (when checked) no project network remains. A container of another
- * checkout is never stopped here, but it is not hidden either: it makes the
- * down incomplete and is named. An unknown listing is incomplete, never
- * "none left".
+ * Complete only when owned service containers are gone, nothing else counted
+ * for the project may still run, and (when checked) no project network remains.
+ * A running container of another checkout is reported for its owner to stop.
+ * An unknown listing is incomplete.
  */
 export function classifyDownObservation(opts: {
   readonly listing: InstanceContainerListing;
@@ -411,6 +412,14 @@ export function classifyDownObservation(opts: {
       container.oneOff !== true &&
       (opts.includeStopped === true || !NOT_RUNNING_STATES.has(container.state))
   );
+  const unremoved = new Set(
+    selectOwnedInstanceContainers({
+      containers: opts.listing.containers.filter((container) =>
+        NOT_RUNNING_STATES.has(container.state)
+      ),
+      projectDir: opts.projectDir,
+    }).map((container) => container.service || container.id)
+  );
   const networkHeldByAllowed = opts.listing.containers.some(
     (container) =>
       container.oneOff === true ||
@@ -420,6 +429,7 @@ export function classifyDownObservation(opts: {
   const countedNetworks = networkHeldByAllowed ? [] : net.names;
   if (
     mayRun.length === 0 &&
+    unremoved.size === 0 &&
     countedNetworks.length === 0 &&
     net.unknownReason === undefined
   ) {
@@ -445,6 +455,7 @@ export function classifyDownObservation(opts: {
     complete: false,
     running: [...running].sort((a, b) => a.localeCompare(b)),
     foreign,
+    ...(unremoved.size > 0 ? { unremoved: [...unremoved].sort() } : {}),
     ...(countedNetworks.length > 0 ? { networks: countedNetworks } : {}),
     ...(net.unknownReason === undefined
       ? {}
@@ -465,6 +476,11 @@ export function downIncompleteMessage(opts: {
   if (observation.running.length > 0) {
     parts.push(
       `${observation.running.length === 1 ? "a container" : "containers"} of this instance still running (${observation.running.join(", ")}); run \`hack ps --json\` to inspect, then \`hack down\` again`
+    );
+  }
+  if (observation.unremoved) {
+    parts.push(
+      `stopped containers of this instance still present (${observation.unremoved.join(", ")}); run \`hack down\` again to remove them`
     );
   }
   if (observation.foreign.length > 0) {

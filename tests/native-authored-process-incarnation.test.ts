@@ -179,13 +179,14 @@ test("original capture uses its live session and group-only settlement does not 
     const value = await captureNativeAuthoredProcessIncarnation({
       pid: child.pid,
       selected: "/bin/sleep",
+      remaining: () => 3000,
     });
     await expect(
       assertNativeAuthoredProcessQuiescent(value, () => 3000)
     ).rejects.toThrow();
     child.kill("SIGKILL");
     expect(await child.exited).toBeGreaterThan(0);
-    await assertNativeAuthoredOriginalGroupAbsent(value);
+    await assertNativeAuthoredOriginalGroupAbsent(value, () => 3000);
     const observation = await assertNativeAuthoredProcessQuiescent(
       value,
       () => 3000
@@ -285,6 +286,7 @@ macTest(
           const value = await captureNativeAuthoredProcessIncarnation({
             pid: child.pid,
             selected: "/bin/sleep",
+            remaining: () => 3000,
           });
           expect(calls()).toBe(4);
           expect(isCapturedNativeAuthoredProcess(value)).toBe(true);
@@ -324,6 +326,7 @@ macTest(
             await captureNativeAuthoredProcessIncarnation({
               pid: child.pid,
               selected: "/bin/sleep",
+              remaining: () => 3000,
             });
           } catch (error) {
             failure = error;
@@ -340,6 +343,7 @@ macTest(
             captureNativeAuthoredProcessIncarnation({
               pid: child.pid,
               selected: "/bin/sleep",
+              remaining: () => 3000,
             })
           ).rejects.toThrow();
           expect(calls()).toBe(1);

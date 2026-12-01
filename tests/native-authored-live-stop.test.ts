@@ -505,6 +505,7 @@ for (const outcome of [
         const original = await captureNativeAuthoredProcessIncarnation({
           pid: child.pid,
           selected: "/bin/sleep",
+          remaining: () => 30_000,
         });
         let retireArmed = false,
           proofRead = false,
@@ -551,17 +552,17 @@ for (const outcome of [
         }
         owner = await value.admission.publishLiveStop(publication);
         if (outcome === "live") {
-          await expect(owner.settled()).rejects.toThrow();
+          await expect(owner.settled(() => 30_000)).rejects.toThrow();
         }
         child.kill("SIGKILL");
         expect(await child.exited).toBeGreaterThan(0);
         if (outcome === "live") {
-          await expect(owner.settled()).rejects.toThrow();
+          await expect(owner.settled(() => 30_000)).rejects.toThrow();
           expect(await Bun.file(`${value.path}.settled`).exists()).toBe(false);
           expect(await Bun.file(value.path).exists()).toBe(true);
           return;
         }
-        await owner.settled();
+        await owner.settled(() => 30_000);
         const record = await Bun.file(value.path).json();
         expect(record.version).toBe(2);
         expect(record.original).toEqual(original);
@@ -574,7 +575,7 @@ for (const outcome of [
           run: "a".repeat(32),
         });
         expect(observation.settled).not.toBeNull();
-        await expect(owner.settled()).rejects.toThrow();
+        await expect(owner.settled(() => 30_000)).rejects.toThrow();
         if (outcome === "proof-drift") {
           await writeFile(`${value.path}.settled`, "{}", { mode: 0o600 });
           await expect(owner.retire(cleaned())).rejects.toThrow();

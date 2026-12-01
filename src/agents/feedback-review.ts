@@ -8,6 +8,10 @@ import {
   resolveCommand,
 } from "../cli/command.ts";
 import { HACK_ERROR_CODES } from "../lib/cli-result.ts";
+import {
+  JWT_CREDENTIAL,
+  PROVIDER_CREDENTIAL,
+} from "../lib/credential-patterns.ts";
 
 /**
  * Privacy-reviewed Hack feedback drafts (HACK-1138).
@@ -767,8 +771,7 @@ const VALUE_RULES: readonly ValueRule[] = [
   },
   {
     kind: "secret",
-    pattern:
-      /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{30,}|AGE-SECRET-KEY-[A-Z0-9]{20,})\b/g,
+    pattern: new RegExp(PROVIDER_CREDENTIAL, "g"),
     replace: () => redactionPlaceholder("secret"),
   },
   {
@@ -783,7 +786,7 @@ const VALUE_RULES: readonly ValueRule[] = [
   },
   {
     kind: "secret",
-    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+    pattern: new RegExp(JWT_CREDENTIAL, "g"),
     replace: () => redactionPlaceholder("secret"),
   },
   {

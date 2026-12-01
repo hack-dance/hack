@@ -997,6 +997,59 @@ test("show masks plaintext GitHub tokens in local env cells and Source", async (
   expect((await readFile(path, "utf8")) === text).toBe(true);
 });
 
+test.each([
+  [
+    "JWT",
+    [
+      Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url"),
+      Buffer.from(JSON.stringify({})).toString("base64url"),
+      "fixture-signature",
+    ].join("."),
+  ],
+  ["PAT", `ghp_${"FixtureOnly".repeat(4)}`],
+  ["cloud key", `AKIA${"FIXTURE9".repeat(2)}`],
+  ["temporary cloud key", `ASIA${"FIXTURE9".repeat(2)}`],
+])("Config masks a %s under neutral names in project, Compose and local env reports", async (_kind, value) => {
+  const f = await fixture();
+  const ordinary = "release.2026.preview";
+  await Promise.all([
+    writeFile(
+      join(f.project, "hack.config.json"),
+      JSON.stringify({ name: "storefront", SESSION: value, channel: ordinary })
+    ),
+    writeFile(
+      join(f.project, "docker-compose.yml"),
+      `services:\n  web:\n    image: ${value}\n    environment:\n      SESSION: ${value}\n      CHANNEL: ${ordinary}\n`
+    ),
+    writeFile(
+      join(f.project, "hack.env.local.yaml"),
+      env(`  global:\n    SESSION: ${value}\n    CHANNEL: ${ordinary}`)
+    ),
+  ]);
+
+  const report = await show(f.root, f.main);
+  expect(JSON.stringify(report).includes(value)).toBe(false);
+  expect(report.state).toBe("ready");
+  expect(report.project).toMatchObject({
+    SESSION: "[redacted:1]",
+    channel: ordinary,
+  });
+  expect(
+    report.services.find((service) => service.name === "web")?.image
+  ).toBeNull();
+  expect(report.env.find((row) => row.key === "SESSION")?.values).toEqual([
+    { layer: "5", secret: true },
+  ]);
+  expect(report.env.find((row) => row.key === "CHANNEL")?.values).toEqual([
+    { layer: "5", secret: false, value: ordinary },
+  ]);
+  for (const id of ["1", "2", "5"]) {
+    const layer = report.layers.find((item) => item.id === id);
+    expect(layer?.hidden).toBe(true);
+    expect(layer?.source).toContain(ordinary);
+  }
+});
+
 test("Config hides credential-shaped env keys and scopes from local reports", async () => {
   const f = await fixture();
   const privateKey = `AKIA${"FIXTURE9".repeat(2)}`;

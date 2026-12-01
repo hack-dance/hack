@@ -268,7 +268,9 @@ through `6`. Named env overlays use IDs such as `3:qa`, `4:qa` and
 Env rows identify the stored scope. To resolve a service, use layers in
 the reported order and apply global before the service within each layer.
 Explicit unsets remove earlier values. The host scope applies only to host
-commands. Secure entries are emitted as markers. Source can be redacted
+commands. Secure entries are emitted as markers. Config also masks JWTs,
+personal access tokens, and recognized cloud access key IDs in values, even
+under names such as `SESSION`. Source can be redacted
 or withheld. A YAML layer with a recognized credential in a node tag or tag
 directive returns `source: null`. Use the Env layers grid or the existing
 env writer to edit env values.

@@ -1583,7 +1583,7 @@ function platformInput(): BundlePlatform | undefined {
   return platform;
 }
 
-function workflowReleaseClient() {
+function workflowReleaseClient(deadline?: AbortSignal) {
   if (
     env("GITHUB_ACTIONS") !== "true" ||
     env("GITHUB_REPOSITORY") !== "hack-dance/hack" ||
@@ -1593,11 +1593,41 @@ function workflowReleaseClient() {
       "Publish verification requires this repository's GitHub workflow token"
     );
   }
-  return releaseClient({ token: env("GH_TOKEN") });
+  return releaseClient({ token: env("GH_TOKEN"), deadline });
 }
 
 export function githubApi(): Api {
   return workflowReleaseClient().get;
+}
+
+async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
+  if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
+    throw new Error(
+      "Publishing requires explicit publish=true and a fresh workflow run"
+    );
+  }
+  const publication = workflowReleaseClient(
+    publish ? AbortSignal.timeout(20 * 60_000) : undefined
+  );
+  await verifyPublishGate({
+    plan,
+    api: publication.get,
+    runId: env("GITHUB_RUN_ID"),
+    approved: publish,
+  });
+  if (publish) {
+    const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
+    await verifyReleaseAssets({ plan, output, linux: true });
+    await publishDraft({
+      api: publication,
+      tag: plan.tag,
+      sha: plan.source_revision,
+      title: `Hack ${plan.version}`,
+      notes: prereleaseNotes(plan),
+      names: releaseAssets(plan),
+      output,
+    });
+  }
 }
 
 async function main() {
@@ -1673,30 +1703,7 @@ async function main() {
       `Qualified release-full CI run ${String(run.id)} at ${sourceRevision}\n`
     );
   } else if (mode === "verify" || mode === "publish") {
-    if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
-      throw new Error(
-        "Publishing requires explicit publish=true and a fresh workflow run"
-      );
-    }
-    await verifyPublishGate({
-      plan,
-      api: githubApi(),
-      runId: env("GITHUB_RUN_ID"),
-      approved: mode === "publish",
-    });
-    if (mode === "publish") {
-      const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
-      await verifyReleaseAssets({ plan, output, linux: true });
-      await publishDraft({
-        api: workflowReleaseClient(),
-        tag: plan.tag,
-        sha: plan.source_revision,
-        title: `Hack ${plan.version}`,
-        notes: prereleaseNotes(plan),
-        names: releaseAssets(plan),
-        output,
-      });
-    }
+    await verifyOrPublish(plan, mode === "publish");
   } else if (mode !== "plan") {
     throw new Error(
       "Expected plan, metadata, package, package-linux, rehearsal-installer, verify-ci, verify, publish, or stable"

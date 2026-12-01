@@ -213,19 +213,21 @@ tag exists, even at the approved SHA, the workflow stops for inspection.
 
 The workflow uploads the missing files to the draft. Before making it public,
 and again on read-back, it compares the asset names, sizes and SHA-256 digests
-with the local release set. An acknowledged file that is missing from the listing,
-is still uploading or has a null digest gets up to five five-second settling
-checks. A size or digest mismatch fails immediately.
+with the local release set. The run shares five five-second waits across draft discovery, asset settling and
+post-publication read-back. A size or digest mismatch, including an empty
+`starter` asset left by a failed upload, stops publication and names the file.
 
 After a timeout or GitHub 5xx, the workflow backs off and checks the tag, the
 release by tag, and the authenticated release list when the tag lookup finds
 nothing. A marker in the release notes identifies this invocation's draft if the
-create response was lost. The workflow verifies the tag, target SHA, title,
+create response was lost. If the first lookup misses it, the workflow waits and
+checks again before retrying creation. The workflow verifies the tag ref's
+target SHA, the release tag, title,
 prerelease flag and assets before accepting a published release. Each write stage
-allows up to four attempts. If verification or publication fails, inspect the
+allows up to four attempts within the publish command's 20-minute deadline. If verification or publication fails, inspect the
 tag and any draft. Use a new version for a fresh run.
 
-![Prerelease publication: where the release set is checked](prerelease-publication.svg)
+![Prerelease publication from tag reservation through draft recovery and verified read-back](prerelease-publication.svg)
 
 Diagram [source](prerelease-publication.mmd); rendered with Pele 1.9.0.
 

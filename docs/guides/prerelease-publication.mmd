@@ -5,7 +5,7 @@ stateDiagram-v2
   direction TB
   [*] --> Approved : build and gates pass
   Approved --> Reserved : exclusive tag created
-  Approved --> Inspect : tag claim uncertain
+  Approved --> Inspect : claim refused or uncertain
   Reserved --> ReadBack : check tag and release
   ReadBack --> Draft : create if absent
   Draft --> ReadBack : upload missing assets

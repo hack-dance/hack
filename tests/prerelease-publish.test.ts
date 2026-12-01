@@ -121,10 +121,11 @@ class Server {
     });
   }
 
-  run(output: string) {
+  run(output: string, deadline?: AbortSignal) {
     return publishDraft({
       api: releaseClient({
         token: "fixture",
+        deadline,
         sleep: this.sleep,
         transport: this.transport,
       }),
@@ -221,6 +222,67 @@ describe("prerelease publication against a mocked GitHub API", () => {
     await server.run(output);
     expect(server.effects).toEqual([claim, create, upload, upload, publish]);
     expect(server.reads.slice(-3)).toEqual([byTag, byTag, assetList]);
+  });
+
+  test("a normalized target_commitish uses the immutable git ref to verify the target", async () => {
+    server.after.set(
+      create,
+      once((s) => {
+        Object.assign(s.release ?? {}, { target_commitish: "next" });
+        return undefined;
+      })
+    );
+    await server.run(output);
+    expect(server.release?.draft).toBe(false);
+  });
+
+  test("a delayed draft listing after an ambiguous create receives a settling read before another POST", async () => {
+    server.after.set(
+      create,
+      once((s) => {
+        s.before.set(
+          "GET releases",
+          once(() => Response.json([]))
+        );
+        return status(504);
+      })
+    );
+    await server.run(output);
+    expect(server.delays).toEqual([1000, 5000]);
+    expect(server.effects).toEqual([claim, create, upload, upload, publish]);
+  });
+
+  test("a publication deadline aborting a PATCH stops further requests with inspection guidance", async () => {
+    const deadline = new AbortController();
+    server.before.set(publish, () => {
+      deadline.abort();
+      throw new DOMException("Timed out", "TimeoutError");
+    });
+    await expect(server.run(output, deadline.signal)).rejects.toThrow(
+      "Publication deadline reached. Inspect the tag and release"
+    );
+    expect(server.release?.draft).toBe(true);
+    expect(server.effects).toEqual([claim, create, upload, upload, publish]);
+  });
+
+  test("an interrupted upload that leaves an empty starter names the stuck file and keeps the draft", async () => {
+    server.before.set(
+      upload,
+      once((s) => {
+        s.assets.push({
+          name: names[0],
+          size: 0,
+          digest: null,
+          state: "starter",
+        });
+        return status(502);
+      })
+    );
+    await expect(server.run(output)).rejects.toThrow(
+      "retained an empty starter asset: bundle.tgz"
+    );
+    expect(server.release?.draft).toBe(true);
+    expect(server.effects).toEqual([claim, create, upload]);
   });
 
   test("a lost upload response resumes with only the missing file", async () => {
@@ -345,7 +407,6 @@ describe("prerelease publication against a mocked GitHub API", () => {
   test.each([
     "name",
     "tag_name",
-    "target_commitish",
     "prerelease",
     "id",
     "body",
@@ -406,7 +467,7 @@ describe("prerelease publication against a mocked GitHub API", () => {
       })
     );
     await expect(server.run(output)).rejects.toThrow(
-      "Could not confirm settle"
+      `Could not confirm settle for ${tag} (SHA256SUMS)`
     );
     expect(server.delays).toEqual([1000, ...new Array(5).fill(5000)]);
     expect(server.effects).toEqual([claim, create, upload, upload, publish]);

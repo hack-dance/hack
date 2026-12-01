@@ -273,7 +273,8 @@ jobs:
     needs: [plan, build]
     # The native installer verifies signatures using macOS codesign.
     runs-on: macos-15
-    timeout-minutes: 10
+    # Allow setup, the 20-minute publish deadline and time to report its outcome.
+    timeout-minutes: 30
     # The plan checks that this already exists with real required-reviewer protection.
     environment: v5-prerelease
     permissions:

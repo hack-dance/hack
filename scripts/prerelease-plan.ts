@@ -50,6 +50,8 @@ import {
   requireReleasePlatforms,
 } from "./installer/release-platforms.ts";
 
+import { publishDraft, releaseClient } from "./prerelease-publish.ts";
+
 export const PRERELEASE_ENVIRONMENT = "v5-prerelease";
 /**
  * Top-level files in the order `scripts/build-native-candidate.sh` checksums them
@@ -1562,169 +1564,6 @@ async function run(
   }
 }
 
-async function releaseApi(
-  args: string[],
-  env?: NodeJS.ProcessEnv
-): Promise<unknown> {
-  const child = Bun.spawn(["gh", "api", ...args], {
-    env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "inherit",
-    timeout: 60_000,
-  });
-  const [json, status] = await Promise.all([
-    new Response(child.stdout).text(),
-    child.exited,
-  ]);
-  if (status !== 0) {
-    throw new Error("Could not read back the published prerelease");
-  }
-  return JSON.parse(json);
-}
-
-async function pendingReleaseAssets({
-  repository,
-  releaseId,
-  expected,
-  env,
-}: {
-  repository: string;
-  releaseId: number;
-  expected: ReadonlyMap<string, { size: number; digest: string }>;
-  env?: NodeJS.ProcessEnv;
-}): Promise<string[]> {
-  const pages = array(
-    await releaseApi(
-      [
-        "--paginate",
-        "--slurp",
-        `${repository}/releases/${releaseId}/assets?per_page=100`,
-      ],
-      env
-    )
-  );
-  const remaining = new Map(expected);
-  const pending: string[] = [];
-  for (const raw of pages.flatMap(array)) {
-    const asset = object(raw);
-    const local =
-      typeof asset.name === "string" ? remaining.get(asset.name) : undefined;
-    if (!local || typeof asset.name !== "string") {
-      throw new Error(
-        "Published prerelease contains an unexpected or duplicate asset"
-      );
-    }
-    if (
-      asset.size !== local.size ||
-      (asset.digest !== null && asset.digest !== local.digest)
-    ) {
-      throw new Error(
-        `Published prerelease asset does not match the local set: ${asset.name}`
-      );
-    }
-    remaining.delete(asset.name);
-    if (asset.state !== "uploaded" || asset.digest === null) {
-      pending.push(asset.name);
-    }
-  }
-  return [...pending, ...remaining.keys()];
-}
-
-/** Post-create verification reports failures without deleting or replacing the release. */
-export async function createAndVerifyPrerelease({
-  plan,
-  output,
-  env,
-  sleep = Bun.sleep,
-}: {
-  readonly plan: PrereleasePlan;
-  readonly output: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly sleep?: (milliseconds: number) => Promise<void>;
-}) {
-  const names = releaseAssets(plan);
-  const expected = new Map<string, { size: number; digest: string }>();
-  for (const name of names) {
-    const path = join(output, name);
-    const size = (await lstat(path)).size;
-    expected.set(name, { size, digest: `sha256:${digest(path)}` });
-  }
-  // Exclusive reference creation refuses a tag created since gate verification.
-  // Failure retains this tag for inspection; reruns must never replace it.
-  await run(
-    [
-      "gh",
-      "api",
-      "--method",
-      "POST",
-      "repos/hack-dance/hack/git/refs",
-      "--raw-field",
-      `ref=refs/tags/${plan.tag}`,
-      "--raw-field",
-      `sha=${plan.source_revision}`,
-    ],
-    { env }
-  );
-  await run(
-    [
-      "gh",
-      "release",
-      "create",
-      plan.tag,
-      ...names.map((name) => join(output, name)),
-      "--repo",
-      "hack-dance/hack",
-      "--target",
-      plan.source_revision,
-      "--verify-tag",
-      "--prerelease",
-      "--latest=false",
-      "--title",
-      `Hack ${plan.version}`,
-      "--notes",
-      prereleaseNotes(plan),
-    ],
-    { env }
-  );
-  try {
-    const repository = "repos/hack-dance/hack";
-    const release = object(
-      await releaseApi([`${repository}/releases/tags/${plan.tag}`], env)
-    );
-    if (
-      release.tag_name !== plan.tag ||
-      !Number.isSafeInteger(release.id) ||
-      Number(release.id) <= 0
-    ) {
-      throw new Error("Read-back did not identify the published prerelease");
-    }
-    for (let retry = 0; ; retry++) {
-      const pending = await pendingReleaseAssets({
-        repository,
-        releaseId: Number(release.id),
-        expected,
-        env,
-      });
-      if (pending.length === 0) {
-        return;
-      }
-      if (retry === 5) {
-        throw new Error(
-          `Published prerelease assets are missing or still settling: ${pending.join(", ")}`
-        );
-      }
-      await sleep(5000);
-    }
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new Error(
-      `${reason}. The release exists at ${plan.tag}. Inspect it and do not re-dispatch the same version.`,
-      { cause: error }
-    );
-  }
-}
-
 function env(name: string): string {
   return process.env[name] ?? "";
 }
@@ -1744,7 +1583,7 @@ function platformInput(): BundlePlatform | undefined {
   return platform;
 }
 
-export function githubApi(): Api {
+function workflowReleaseClient(deadline?: AbortSignal) {
   if (
     env("GITHUB_ACTIONS") !== "true" ||
     env("GITHUB_REPOSITORY") !== "hack-dance/hack" ||
@@ -1754,28 +1593,41 @@ export function githubApi(): Api {
       "Publish verification requires this repository's GitHub workflow token"
     );
   }
-  return async (path, allowMissing = false) => {
-    const response = await fetch(
-      `https://api.github.com/repos/hack-dance/hack/${path}`,
-      {
-        headers: {
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${env("GH_TOKEN")}`,
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        signal: AbortSignal.timeout(30_000),
-      }
+  return releaseClient({ token: env("GH_TOKEN"), deadline });
+}
+
+export function githubApi(): Api {
+  return workflowReleaseClient().get;
+}
+
+async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
+  if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
+    throw new Error(
+      "Publishing requires explicit publish=true and a fresh workflow run"
     );
-    if (allowMissing && response.status === 404) {
-      return null;
-    }
-    if (!response.ok) {
-      throw new Error(
-        `GitHub verification failed (${response.status}): ${path}`
-      );
-    }
-    return response.json();
-  };
+  }
+  const publication = workflowReleaseClient(
+    publish ? AbortSignal.timeout(20 * 60_000) : undefined
+  );
+  await verifyPublishGate({
+    plan,
+    api: publication.get,
+    runId: env("GITHUB_RUN_ID"),
+    approved: publish,
+  });
+  if (publish) {
+    const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
+    await verifyReleaseAssets({ plan, output, linux: true });
+    await publishDraft({
+      api: publication,
+      tag: plan.tag,
+      sha: plan.source_revision,
+      title: `Hack ${plan.version}`,
+      notes: prereleaseNotes(plan),
+      names: releaseAssets(plan),
+      output,
+    });
+  }
 }
 
 async function main() {
@@ -1851,22 +1703,7 @@ async function main() {
       `Qualified release-full CI run ${String(run.id)} at ${sourceRevision}\n`
     );
   } else if (mode === "verify" || mode === "publish") {
-    if (!plan.publish || env("GITHUB_RUN_ATTEMPT") !== "1") {
-      throw new Error(
-        "Publishing requires explicit publish=true and a fresh workflow run"
-      );
-    }
-    await verifyPublishGate({
-      plan,
-      api: githubApi(),
-      runId: env("GITHUB_RUN_ID"),
-      approved: mode === "publish",
-    });
-    if (mode === "publish") {
-      const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
-      await verifyReleaseAssets({ plan, output, linux: true });
-      await createAndVerifyPrerelease({ plan, output });
-    }
+    await verifyOrPublish(plan, mode === "publish");
   } else if (mode !== "plan") {
     throw new Error(
       "Expected plan, metadata, package, package-linux, rehearsal-installer, verify-ci, verify, publish, or stable"

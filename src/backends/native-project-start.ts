@@ -269,9 +269,9 @@ import {
   invokeNativeRuntime,
   isNativeRuntimeStopError,
   NATIVE_BUILD_RETENTION_TIMEOUT_MS,
-  NATIVE_IDLE_POOL_NOTE,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeIdlePoolNote,
   retainNativeRuntimeFailure,
 } from "./native-runtime-client.ts";
 import {
@@ -1847,7 +1847,7 @@ function finalInspectionFailure(opts: {
   return {
     error: retainNativeRuntimeFailure({
       error: new ClosedCliError(
-        `Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed.${startupDiagnostic(opts.serveFailure)}${refusedProcesses(opts.processRefusals)} ${NATIVE_IDLE_POOL_NOTE}`
+        `Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed.${startupDiagnostic(opts.serveFailure)}${refusedProcesses(opts.processRefusals)} ${nativeIdlePoolNote()}`
       ),
       original: opts.serveFailure,
     }),

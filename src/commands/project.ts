@@ -159,7 +159,7 @@ import {
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
 } from "../backends/native-project-run.ts";
-import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
+import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import {
   nativeAdaptationCandidates,
   nativeShareGrantGuidance,
@@ -11616,7 +11616,7 @@ async function handleDownUnlocked({
         unchanged: result.status === "not_started",
       });
       if (result.runtimeStarted) {
-        logger.info({ message: NATIVE_RECOVERY_RUNTIME_STARTED_NOTE });
+        logger.info({ message: nativeRecoveryRuntimeStartedNote() });
       }
     }
     return 0;

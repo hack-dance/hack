@@ -317,7 +317,7 @@ macTest(
     const selected = await fixture();
     const options = { ...selected.options, operation: "down" as const };
     const { logger } = await import("../src/ui/logger.ts");
-    const { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } = await import(
+    const { nativeRecoveryRuntimeStartedNote } = await import(
       "../src/backends/native-project-runtime-up.ts"
     );
     const { NativeAuthoredStopOwnerExitedError } = await import(
@@ -367,7 +367,7 @@ macTest(
     try {
       const notes = () =>
         info.mock.calls.filter(
-          ([input]) => input.message === NATIVE_RECOVERY_RUNTIME_STARTED_NOTE
+          ([input]) => input.message === nativeRecoveryRuntimeStartedNote()
         ).length;
       const found = `found:${selected.root}`;
       // Seen on a real VM: the live owner outlives a forced stop. Its stop is
@@ -454,7 +454,7 @@ macTest(
       "../src/backends/native-authored-stop-errors.ts"
     );
     const { logger } = await import("../src/ui/logger.ts");
-    const { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } = await import(
+    const { nativeRecoveryRuntimeStartedNote } = await import(
       "../src/backends/native-project-runtime-up.ts"
     );
     const check = {
@@ -598,7 +598,7 @@ macTest(
       ]);
       expect(
         info.mock.calls.filter(
-          ([input]) => input.message === NATIVE_RECOVERY_RUNTIME_STARTED_NOTE
+          ([input]) => input.message === nativeRecoveryRuntimeStartedNote()
         )
       ).toEqual([]);
     } finally {

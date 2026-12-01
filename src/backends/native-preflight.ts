@@ -480,7 +480,9 @@ const RUNTIME_FINDINGS: Readonly<Record<string, Explanation>> = {
   route_binding_required: {
     message:
       "The service declares a route, but no native HTTPS frontend is selected, so the service starts and the route is not served.",
-    fix: `Run ${currentLauncherCommand(["native", "setup", "--accept-downloads"])} to install pinned Caddy, or set https.caddyBinary, https.caddySha256 and https.port in the native machine settings.`,
+    get fix() {
+      return `Run ${currentLauncherCommand(["native", "setup", "--accept-downloads"])} to install pinned Caddy, or set https.caddyBinary, https.caddySha256 and https.port in the native machine settings.`;
+    },
   },
   candidate_project_namespace: {
     message:

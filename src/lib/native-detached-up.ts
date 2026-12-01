@@ -24,9 +24,9 @@ import {
   nativeFailureRetryNotice,
 } from "../backends/native-project-observe.ts";
 import {
-  NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
   nativeBridgeCapacityGuidance,
+  nativeIdlePoolNote,
 } from "../backends/native-runtime-client.ts";
 import {
   isNativeStartLeaseRefusal,
@@ -669,7 +669,7 @@ function serviceExitedError(
     ...(failure.causeCode ? { nativeCode: failure.causeCode } : {}),
     detached: true,
     // As every other detached startup failure says: the pool outlives it.
-    note: NATIVE_IDLE_POOL_NOTE,
+    note: nativeIdlePoolNote(),
   });
 }
 
@@ -697,7 +697,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     // the foreground refusal, setup and doctor print.
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
-      message: `${nativeBuilderMissingDetachedRefusal()} ${NATIVE_IDLE_POOL_NOTE}`,
+      message: `${nativeBuilderMissingDetachedRefusal()} ${nativeIdlePoolNote()}`,
     });
   }
   if (failure.code === NATIVE_START_LEASE_BUSY) {
@@ -749,7 +749,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
       code === "graph_starting"
         ? "E_NATIVE_STILL_STARTING"
         : "E_STARTUP_INCOMPLETE",
-    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${bridgeGuidance ? `${bridgeGuidance} ` : ""}${NATIVE_IDLE_POOL_NOTE}`,
+    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${bridgeGuidance ? `${bridgeGuidance} ` : ""}${nativeIdlePoolNote()}`,
   });
 }
 

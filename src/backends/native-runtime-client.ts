@@ -215,7 +215,9 @@ export function nativeProviderLine(
 }
 
 /** The native VM pool outlives a failed start; say how to stop it. */
-export const NATIVE_IDLE_POOL_NOTE = `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
+export function nativeIdlePoolNote(): string {
+  return `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
+}
 
 /** The source check distinguishes occupied slots from a pool too small even when idle. */
 export function nativeBridgeCapacityGuidance(failure: {

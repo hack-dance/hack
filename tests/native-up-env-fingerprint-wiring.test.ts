@@ -184,6 +184,8 @@ async function nativeProject(): Promise<{
     { mode: 0o700 }
   );
   process.env.HACK_NATIVE_HOME = join(root, "native-home");
+  // Setup reports ready above. Restart reads the prepared home's identity before down.
+  await mkdir(process.env.HACK_NATIVE_HOME, { mode: 0o700 });
   process.env.HACK_NATIVE_SHARED_SOURCE = "1";
   return {
     root,

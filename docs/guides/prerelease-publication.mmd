@@ -1,37 +1,29 @@
 ---
-title: Prerelease publication · where the release set is checked
+title: Prerelease publication
 ---
 stateDiagram-v2
   direction TB
-  [*] --> Planned
-  Planned --> LinuxBuilt : CI and Linux jobs pass
-  LinuxBuilt --> NativeBuilt : native bundle built
-  NativeBuilt --> packageCheck : package
-  state packageCheck <<choice>>
-  packageCheck --> Packaged : [set matches metadata]
-  packageCheck --> Refused : [mismatch]
-  Packaged --> Approved : approval and head recheck
-  Packaged --> Refused : upgrade gate fails
-  Packaged --> [*] : prepare only
-  Approved --> Refused : publish gate fails
-  Approved --> publishCheck : verify assets
-  state publishCheck <<choice>>
-  publishCheck --> Tagged : [set matches metadata]
-  publishCheck --> Refused : [mismatch]
-  Tagged --> Published : twelve assets uploaded
-  Tagged --> Refused : upload failed (tag kept)
-  Published --> [*]
-  Refused --> [*]
-  note right of Packaged
-    INV a packaged set lists exactly
-    the platforms whose files it holds.
+  [*] --> Approved : build and gates pass
+  Approved --> Reserved : exclusive tag created
+  Approved --> Inspect : claim refused or uncertain
+  Reserved --> ReadBack : check tag and release
+  ReadBack --> Draft : create if absent
+  Draft --> ReadBack : upload missing assets
+  Draft --> ReadBack : publish verified set
+  ReadBack --> Draft : matching draft
+  ReadBack --> Published : public set verified
+  ReadBack --> Inspect : conflict or exhausted
+  note right of ReadBack
+    Back off on a timeout or 5xx.
+    Read the tag, release and assets
+    before the next write.
   end note
-  note right of Tagged
-    INV publish creates no tag for a set whose
-    platform list differs from its files.
+  note right of Inspect
+    Keep the tag and any draft.
+    A fresh run needs a new version.
   end note
-  class Planned idle
-  class LinuxBuilt,NativeBuilt,Packaged live
   class Approved wait
-  class Tagged,Published ok
-  class Refused fail
+  class Reserved,Draft live
+  class ReadBack wait
+  class Published ok
+  class Inspect fail

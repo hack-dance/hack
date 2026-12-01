@@ -6,7 +6,21 @@ stop them with v4 before switching. Back up the stopped state, env keys and
 application data. See the [v4 stop procedure](../versions/v5/guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed).
 
 Once 5.0.0 is published, upgrade the stable CLI using the same installation
-method. For an earlier trial, follow the [side-by-side Compose procedure](upgrade-to-v5.md#upgrade-path)
+method. If you use Homebrew and v4 hackd is running, run these commands in
+your login shell. Stop if any command fails.
+
+```sh
+hack daemon stop && brew upgrade hack-dance/tap/hack && hack daemon start --json
+hack daemon status --json
+```
+
+Verify that the running daemon reports the new CLI version. If hackd was
+stopped, run only the Homebrew upgrade. If you already upgraded with hackd
+running, `hack daemon start --json` checks the old daemon's ownership before
+replacing it. Homebrew installs the binaries in its sandbox and leaves daemon
+management to your login session.
+
+For an earlier trial, follow the [side-by-side Compose procedure](upgrade-to-v5.md#upgrade-path)
 and substitute `hack-next` for `hack`. Start with the v5 CLI's
 `hack upgrade check`, then review each checkout before applying env changes.
 

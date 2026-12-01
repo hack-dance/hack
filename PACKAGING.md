@@ -30,18 +30,12 @@ Shows whether the current `hack` is a dev wrapper or a compiled binary.
 
 ## Release workflow (semantic-release)
 
-```bash
-bun install
-bun run release:prepare
-git push --follow-tags
-```
-
-What this does:
-- Computes the next version from Conventional Commits.
-- Updates `CHANGELOG.md` and `package.json`.
-- Creates a `chore(release): <version>` commit and `v<version>` tag.
-- Pushing the tag triggers the GitHub Release workflow, which builds artifacts and publishes the
-  GitHub Release.
+After a push to `main`, Release Prepare verifies the successful CI run on that
+exact commit, including all eight test shards and the Compose upgrade trial.
+It runs semantic-release to compute the version from Conventional Commits,
+update the changelog and package versions, and create the release commit and
+tag. The stable tag triggers Release to build and upload the packages and
+update the Homebrew tap.
 
 Notes:
 - Use `bun run commit` for a Commitizen prompt (commitlint enforces Conventional Commits).
@@ -55,9 +49,10 @@ Notes:
 bun run build:release
 ```
 
-Outputs two artifacts:
+Each host writes its archive and the standard and slim download installers:
 - `dist/release/hack-<version>-<platform>-<arch>.tar.gz`
-- `dist/release/hack-install.sh` (also writes `hack-<version>-install.sh`)
+- `dist/release/hack-install.sh` and `hack-<version>-install.sh`
+- `dist/release/hack-codex-install.sh` and `hack-<version>-codex-install.sh`
 
 Flags:
 - `--out=<dir>`: custom output dir (default: `dist/release`)
@@ -74,7 +69,7 @@ SHA-256 digests, and source revision as Actions artifacts. Use those artifacts
 to qualify a release candidate before tagging it.
 
 To qualify the Homebrew formula on a disposable Mac with Homebrew installed,
-collect the macOS arm64, macOS x64, and Linux x64 archives from the same rehearsal
+collect all four platform archives from the same rehearsal
 into one directory. Set `archive_dir` to the absolute path of that directory
 and set `version` to the packaged version.
 
@@ -98,6 +93,8 @@ Its test checks the installed CLI version, the compiler handshake and
 ```
 hack-<version>-release/
   hack
+  hack-config-compiler
+  hack-lifecycle-supervisor
   install.sh
   assets/
     gifs/

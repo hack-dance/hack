@@ -88,6 +88,7 @@ async function main({ args }: { readonly args: Args }): Promise<number> {
       `hack-${version}-darwin-arm64.tar.gz`,
       `hack-${version}-darwin-x86_64.tar.gz`,
       `hack-${version}-linux-x86_64.tar.gz`,
+      `hack-${version}-linux-arm64.tar.gz`,
     ] as const;
     const archiveDir = args.archiveDir;
     if (archiveDir && !STABLE_VERSION.test(version)) {
@@ -98,13 +99,14 @@ async function main({ args }: { readonly args: Args }): Promise<number> {
           fileNames.map((name) => localAsset({ archiveDir, name }))
         )
       : await publishedAssets({ repo: args.repo, tag });
-    const [armName, intelName, linuxName] = fileNames;
+    const [armName, intelName, linuxName, linuxArmName] = fileNames;
     formula = renderFormula({
       repo: args.repo,
       tag,
       version,
       darwinArm64: requireAsset({ assets, fileName: armName }),
       darwinX64: requireAsset({ assets, fileName: intelName }),
+      linuxArm64: requireAsset({ assets, fileName: linuxArmName }),
       linuxX64: requireAsset({ assets, fileName: linuxName }),
     });
   } catch (error) {
@@ -294,6 +296,7 @@ export function renderFormula({
   version,
   darwinArm64,
   darwinX64,
+  linuxArm64,
   linuxX64,
 }: {
   readonly repo: string;
@@ -301,6 +304,7 @@ export function renderFormula({
   readonly version: string;
   readonly darwinArm64: ReleaseAssetInfo;
   readonly darwinX64: ReleaseAssetInfo;
+  readonly linuxArm64: ReleaseAssetInfo;
   readonly linuxX64: ReleaseAssetInfo;
 }): string {
   const assetUrl = (asset: ReleaseAssetInfo) =>
@@ -324,8 +328,13 @@ export function renderFormula({
     "  end",
     "",
     "  on_linux do",
-    `    url "${assetUrl(linuxX64)}"`,
-    `    sha256 "${linuxX64.sha256}"`,
+    "    if Hardware::CPU.arm?",
+    `      url "${assetUrl(linuxArm64)}"`,
+    `      sha256 "${linuxArm64.sha256}"`,
+    "    else",
+    `      url "${assetUrl(linuxX64)}"`,
+    `      sha256 "${linuxX64.sha256}"`,
+    "    end",
     "  end",
     "",
     "  def install",
@@ -335,6 +344,14 @@ export function renderFormula({
     '    (libexec/"assets").install Dir["assets/*"] if (buildpath/"assets").directory?',
     '    (libexec/"assets/binaries").install Dir["binaries/*"] if (buildpath/"binaries").directory?',
     '    (bin/"hack").write_env_script libexec/"hack", HACK_ASSETS_DIR: libexec/"assets"',
+    "  end",
+    "",
+    "  def caveats",
+    "    <<~EOS",
+    "      If hackd was running before the upgrade, run:",
+    "        hack daemon start --json",
+    "        hack daemon status --json",
+    "    EOS",
     "  end",
     "",
     "  test do",

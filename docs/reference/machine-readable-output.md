@@ -256,7 +256,9 @@ A branch name matching a linked worktree selects that checkout. A branch
 instance without its own worktree resolves against the requested checkout.
 The `checkout` field reports the canonical path, including when `--path` names
 a symlink. Selecting the same checkout through a symlink gives the same layer
-revisions.
+revisions. A credential-shaped branch is displayed as `[redacted]`. Credential-bearing
+components of the checkout and layer file paths use the same marker. Branch
+selection and layer revisions still use the original values.
 
 The payload contains `project`, `services`, `env`, `layers`, `issues` and
 `state` (`ready`, `invalid` or `missing`). Every layer has an `id`, path,

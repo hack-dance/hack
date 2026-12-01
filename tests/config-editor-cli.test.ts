@@ -182,6 +182,12 @@ test("show resolves the selected linked checkout, route namespaces, env layers a
   });
   expect(report.layers.find((layer) => layer.id === "6")).toMatchObject({
     ownership: "generated",
+    file: join(
+      await realpath(f.linked),
+      ".hack",
+      ".branch",
+      "compose.feature-search.override.yml"
+    ),
     writable: false,
   });
   expect(
@@ -222,6 +228,33 @@ test("show resolves the selected linked checkout, route namespaces, env layers a
   );
   const optedOut = await show(f.root, f.linked);
   expect(optedOut.layers.some((layer) => layer.id === "4")).toBe(false);
+});
+
+test("Config show redacts a PAT-shaped branch while reading its generated layer", async () => {
+  const f = await fixture();
+  const branch = `glpat-${"fixture".repeat(4)}`;
+  const checkout = join(f.root, branch);
+  git(f.main, "worktree", "move", f.linked, checkout);
+  git(checkout, "branch", "-m", branch);
+  const generated = join(checkout, ".hack", ".branch");
+  await mkdir(generated, { recursive: true });
+  const source = "services: {web: {image: example:test}}\n";
+  await writeFile(join(generated, `compose.${branch}.override.yml`), source);
+
+  const publicCheckout = join(await realpath(f.root), "[redacted]");
+  for (const report of [
+    await show(f.root, f.main, "--branch", branch),
+    await show(f.root, checkout),
+  ]) {
+    expect(JSON.stringify(report).includes(branch)).toBe(false);
+    expect(report.branch).toBe("[redacted]");
+    expect(report.checkout).toBe(publicCheckout);
+    expect(report.layers.find((layer) => layer.id === "6")).toMatchObject({
+      exists: true,
+      source,
+      file: join(publicCheckout, ".hack", ".branch", "[redacted]"),
+    });
+  }
 });
 
 test("repeated config validation can read an empty patch pipe", async () => {

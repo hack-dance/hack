@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { access, lstat, open, realpath, stat } from "node:fs/promises";
-import { basename, dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve, sep } from "node:path";
 import { PROJECT_CONFIG_LEGACY_FILENAME } from "../constants.ts";
 import { autoWorktreeBranch, resolveEffectiveBranch } from "./branches.ts";
 import { HackCliError } from "./cli-result.ts";
@@ -12,6 +12,7 @@ import {
   isPrivateOverlayValue,
   jsonConfigTree,
   privateProjectOverlayNames,
+  redactConfigPath,
   safeJsonProject,
   safeJsonSource,
   safeYamlSource,
@@ -693,6 +694,10 @@ function scrubLegacyProject(
   );
 }
 
+function publicFilePath(path: string): string {
+  return redactConfigPath(path.split(sep)).join(sep);
+}
+
 function publicLayer(
   layer: LayerSnapshot,
   privateKeys: ReadonlySet<string>,
@@ -712,6 +717,7 @@ function publicLayer(
   }
   return {
     ...rest,
+    file: publicFilePath(layer.file),
     ...source,
     exists: text !== null,
     writable: layer.writable && !legacy,
@@ -853,11 +859,13 @@ export function showConfigEditor(snapshot: ConfigSnapshot | null) {
         )
       )
     ),
-    branch: snapshot?.branch ?? null,
+    branch: isConfigSecret("", snapshot?.branch)
+      ? "[redacted]"
+      : (snapshot?.branch ?? null),
     overlay: snapshot?.overlay ?? null,
     default_overlay: snapshot?.defaultOverlay ?? null,
     overlays: snapshot?.overlays ?? [],
-    checkout: snapshot?.project.projectRoot ?? null,
+    checkout: snapshot ? publicFilePath(snapshot.project.projectRoot) : null,
     writable: layers.some((layer) => layer.writable),
   };
 }

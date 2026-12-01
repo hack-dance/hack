@@ -541,8 +541,27 @@ async function selectLiveStop(opts: {
     return refused();
   }
   await assertNativeAuthoredProcessRuntime(selected.original, runtime.binary);
-  await assertNativeAuthoredProcessQuiescent(selected.original, remaining);
+  await quiescent(selected.original, remaining);
   return selected;
+}
+
+/**
+ * HACK-2797: the recovery's budget bounds a stall, not the whole recovery.
+ * Every completed step (a native request, a quiescence census through
+ * `quiescent`, a down hook, a nested recovery phase) starts the budget again, so a slow but progressing recovery on a loaded
+ * host completes. On a host with about 2,300 processes at load 110 each of
+ * its forty or so censuses took one to seven seconds, and a fixed 90 s
+ * refused a healthy stop. A step that makes no progress within the budget
+ * still refuses. Owner-state reads (the takeover's selection and its wait for
+ * the owner to exit) never restart it, so every wait loop stays bounded.
+ */
+const progressOf = new WeakMap<() => number, () => void>();
+async function quiescent(
+  original: NativeAuthoredProcessIncarnation,
+  remaining: () => number
+): Promise<void> {
+  await assertNativeAuthoredProcessQuiescent(original, remaining);
+  progressOf.get(remaining)?.();
 }
 
 async function stopBindings(
@@ -551,10 +570,7 @@ async function stopBindings(
   remaining: () => number
 ): Promise<void> {
   if (record.version === 2) {
-    await assertNativeAuthoredProcessQuiescent(
-      record.live_stop.original,
-      remaining
-    );
+    await quiescent(record.live_stop.original, remaining);
     if (record.live_stop_retired) {
       if (
         !(
@@ -849,9 +865,6 @@ export type NativeAuthoredStopTakeover = {
   readonly onDownAfterFailed?: () => void;
 };
 
-/** How long a takeover waits for the owner to exit after it answered its cleanup. */
-const TAKEOVER_OWNER_EXIT_MS = 15_000;
-
 function hookSucceeded(result: NativeHookResult): boolean {
   return (
     result.outcome === "complete" &&
@@ -918,7 +931,10 @@ async function selectLostOwner(opts: {
     state,
   });
   if (original) {
-    const state = await nativeAuthoredOwnerFrontendState(original);
+    const state = await nativeAuthoredOwnerFrontendState(
+      original,
+      opts.remaining()
+    );
     if (state === "lost" || state === "exited") {
       return lost(state);
     }
@@ -963,17 +979,27 @@ async function selectLostOwner(opts: {
   }
   return lost("lost");
 }
-async function waitForOwnerGone(owner: LostOwner): Promise<boolean> {
-  const deadline = performance.now() + TAKEOVER_OWNER_EXIT_MS;
+/**
+ * Wait for the owner that answered its cleanup to exit, within the takeover's
+ * own budget (HACK-2797: a fixed 15 s refused a slow but healthy owner).
+ */
+async function waitForOwnerGone(
+  owner: LostOwner,
+  remaining: () => number
+): Promise<boolean> {
   for (;;) {
+    let left: number;
+    try {
+      left = remaining();
+    } catch {
+      return false;
+    }
     const gone = owner.original
-      ? (await nativeAuthoredOwnerFrontendState(owner.original)) === "exited"
+      ? (await nativeAuthoredOwnerFrontendState(owner.original, left)) ===
+        "exited"
       : !groupPresent(owner.group ?? refused());
     if (gone && !(owner.group !== null && groupPresent(owner.group))) {
       return true;
-    }
-    if (performance.now() >= deadline) {
-      return false;
     }
     await Bun.sleep(250);
   }
@@ -1163,17 +1189,26 @@ async function requestOwnerCleanup(
     }
     // An owner that answered with a refusal still runs: the stop is
     // unconfirmed and the same command asks it again. One still stopping
-    // or gone: the rerun waits for it or recovers it as a dead owner.
+    // or gone: the rerun waits for it or recovers it as a dead owner. A
+    // request that outlasted the budget (HACK-2797 review) is one still
+    // stopping, as far as this command can tell.
+    let left: number | undefined;
+    try {
+      left = opts.remaining();
+    } catch {
+      left = undefined;
+    }
     if (
       error instanceof NativeRuntimeRequestError &&
       owner.original &&
-      (await nativeAuthoredOwnerFrontendState(owner.original)) === "lost"
+      left !== undefined &&
+      (await nativeAuthoredOwnerFrontendState(owner.original, left)) === "lost"
     ) {
       throw error;
     }
     throw new NativeAuthoredStopOwnerStillStoppingError();
   }
-  if (!(await waitForOwnerGone(owner))) {
+  if (!(await waitForOwnerGone(owner, opts.remaining))) {
     throw new NativeAuthoredStopOwnerStillStoppingError();
   }
   return receipt;
@@ -1342,6 +1377,8 @@ async function awaitLostFrontendOwner(opts: RecoveryOptions): Promise<void> {
   )({
     original,
     signal: opts.signal,
+    // HACK-2797: as long as the recovery's own budget, which starts after it.
+    waitMs: opts.timeoutMs,
     onWaiting: opts.onOwnerStopping,
   });
   if (found === "running" && !(opts.takeover && !opts.signal?.aborted)) {
@@ -1512,7 +1549,9 @@ async function selectInitialIntent(opts: {
  * frontend PID is gone and the owner's process group is present.
  */
 export async function nativeAuthoredFrontendLost(
-  scope: NativeAuthoredProjectRunScope
+  scope: NativeAuthoredProjectRunScope,
+  /** The `ps` command's budget for the census (HACK-2797). */
+  timeoutMs: number
 ): Promise<boolean> {
   try {
     return await withNativeAuthoredProjectRecoveryStorage(
@@ -1536,7 +1575,10 @@ export async function nativeAuthoredFrontendLost(
         const journal = liveStop ? null : await store.lostHookJournal(run);
         const original = liveStop?.original ?? journal?.graph?.original ?? null;
         if (original) {
-          return (await nativeAuthoredOwnerFrontendState(original)) === "lost";
+          return (
+            (await nativeAuthoredOwnerFrontendState(original, timeoutMs)) ===
+            "lost"
+          );
         }
         if (!(journal?.graph && groupPresent(journal.graph.group))) {
           return false;
@@ -1570,7 +1612,7 @@ async function recoverUsing(
   const runtime = { ...opts.runtime };
   const timeoutMs = opts.timeoutMs;
   const signal = opts.signal;
-  const request = opts.request ?? invokeNativeRuntime;
+  const invoke = opts.request ?? invokeNativeRuntime;
   if (
     !Number.isSafeInteger(timeoutMs) ||
     timeoutMs < 1 ||
@@ -1589,9 +1631,16 @@ async function recoverUsing(
     return value;
   };
   // A takeover's down hooks have no duration ceiling (HACK-2780); the rest of
-  // the recovery gets its whole budget after each hook.
+  // the recovery gets its whole budget after each hook, and (HACK-2797) after
+  // each completed native request and census: see `progressOf`.
   const restartBudget = () => {
     deadline = performance.now() + timeoutMs;
+  };
+  progressOf.set(remaining, restartBudget);
+  const request: typeof invokeNativeRuntime = async (input) => {
+    const value = await invoke(input);
+    restartBudget();
+    return value;
   };
   return await withNativeAuthoredProjectRecoveryStorage(
     opts.scope,
@@ -1626,12 +1675,14 @@ async function recoverUsing(
               }
             },
           },
-          async (lease) =>
-            await recoverUsing({ ...opts, timeoutMs: remaining() }, lease)
+          // HACK-2797: each phase gets the whole stall budget; a completed
+          // phase is progress for this one.
+          async (lease) => await recoverUsing({ ...opts, timeoutMs }, lease)
         );
+        restartBudget();
         // The release marker permits absence only after the actual held lease
         // has gone. Resume the same intent to commit completion under its locks.
-        return await recoverUsing({ ...opts, timeoutMs: remaining() });
+        return await recoverUsing({ ...opts, timeoutMs });
       }
       if (saved?.record.version === 1 && !(await absent(store.liveStop))) {
         return refused();
@@ -1684,10 +1735,7 @@ async function recoverUsing(
                 saved.record.live_stop.original,
                 runtime.binary
               );
-              await assertNativeAuthoredProcessQuiescent(
-                saved.record.live_stop.original,
-                remaining
-              );
+              await quiescent(saved.record.live_stop.original, remaining);
               remaining();
               await check();
               await mutationLease.assertHeld();

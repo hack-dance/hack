@@ -252,6 +252,17 @@ async function cli(opts: {
 }
 
 /** The refusal is the whole report: one `ERROR:` line, no stack, no help. */
+/** A detached refusal names an actual file under this fixture’s run store. */
+async function ownerDiagnostic(message: string, f: Fixture): Promise<string> {
+  const diagnostic = message.split("\nOwner stderr: ")[1];
+  if (!diagnostic) {
+    throw new Error("Missing owner stderr file");
+  }
+  expect(diagnostic).toStartWith(`${f.projectDir}/.internal/native-runs/`);
+  expect(await Bun.file(diagnostic).exists()).toBe(true);
+  return diagnostic;
+}
+
 function expectOneClosedLine(
   result: Awaited<ReturnType<typeof cli>>,
   line: string
@@ -667,11 +678,13 @@ test(
       env: SHARED,
     });
     expect(result.code).toBe(1);
-    expect(JSON.parse(result.stdout)).toMatchObject({
+    const envelope = JSON.parse(result.stdout);
+    const diagnostic = await ownerDiagnostic(envelope.error.message, f);
+    expect(envelope).toMatchObject({
       ok: false,
       error: {
         code: "E_SERVICE_NOT_FOUND",
-        message: "Unknown Compose service: missing.",
+        message: `Unknown Compose service: missing.\nOwner stderr: ${diagnostic}`,
       },
     });
     expect(await f.calls()).toEqual([]);
@@ -865,6 +878,10 @@ test(
     expect(result.output).not.toContain(
       "retained owners and recovery evidence"
     );
+    const diagnostic = await ownerDiagnostic(
+      JSON.parse(result.stdout).error.message,
+      f
+    );
     const calls = await f.calls();
     expect(calls.filter((call) => call === "project plan")).toHaveLength(2);
     expect(
@@ -876,6 +893,13 @@ test(
         ].includes(call)
       )
     ).toBe(true);
+    const down = await cli({
+      fixture: f,
+      args: ["down", "--json"],
+      env: SHARED,
+    });
+    expect(down.code).toBe(0);
+    expect(await Bun.file(diagnostic).exists()).toBe(false);
   },
   SPAWN_TIMEOUT_MS
 );
@@ -1475,6 +1499,42 @@ const BUILD_COMPOSE = JSON.stringify({
     tools: { build: { context: "..", target: "tools" } },
   },
 });
+test(
+  "a detached CLI build failure names the service and stage from the real build scheduler",
+  async () => {
+    const f = await fixture(
+      JSON.stringify({
+        services: { worker: { build: { context: "..", target: "worker" } } },
+      })
+    );
+    await scriptUpThroughReview(f);
+    await f.reply("runtime up", { profile: "development" });
+    await f.fail("runtime build-image", {
+      code: "native_build_failed",
+      message: "The image build failed.",
+    });
+    const result = await cli({
+      fixture: f,
+      args: ["up", "--detach", "--json"],
+      env: SHARED,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("Pool: ready\n");
+    expect(result.stderr).toContain("Build worker: failed in ");
+    const error = JSON.parse(result.stdout).error;
+    expect(error.code).toBe("E_STARTUP_INCOMPLETE");
+    expect(error.detail).toMatchObject({
+      stage: "build",
+      service: "worker",
+      failedServices: ["worker"],
+    });
+    expect(error.message).toContain("Build failed for worker (stage: build).");
+    expect(error.message).toContain("native_build_failed");
+    expect(await f.calls()).toContain("runtime build-image");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
 test.each(["fetch", "graph", "hook", "build"] as const)(
   "Ctrl-C during native startup %s reports one interruption and exits 130",
   async (stage) => {
@@ -1682,9 +1742,14 @@ test(
     ]) {
       const result = await cli({ fixture: f, args, env });
       expect(result.code).toBe(1);
-      expect(JSON.parse(result.stdout)).toMatchObject({
+      const envelope = JSON.parse(result.stdout);
+      const message =
+        args[0] === "up"
+          ? `${refusal}\nOwner stderr: ${await ownerDiagnostic(envelope.error.message, f)}`
+          : refusal;
+      expect(envelope).toMatchObject({
         ok: false,
-        error: { code: "E_CONFIG_INVALID", message: refusal },
+        error: { code: "E_CONFIG_INVALID", message },
       });
     }
     expect(await f.calls()).toEqual([]);
@@ -2007,9 +2072,14 @@ async function expectSameRefusalDetachedAndForeground(opts: {
     const result = await cli({ fixture: opts.f, args, env: SHARED });
     expect(result.code).toBe(1);
     // stdout is exactly the envelope.
-    expect(JSON.parse(result.stdout)).toMatchObject({
+    const envelope = JSON.parse(result.stdout);
+    const diagnostic = await ownerDiagnostic(envelope.error.message, opts.f);
+    expect(envelope).toMatchObject({
       ok: false,
-      error: { code: opts.code, message: opts.message },
+      error: {
+        code: opts.code,
+        message: `${opts.message}\nOwner stderr: ${diagnostic}`,
+      },
     });
     // On native, `up --json` is always detached.
     expectHookLines(result, opts.hookLines, { detached: true, json: true });

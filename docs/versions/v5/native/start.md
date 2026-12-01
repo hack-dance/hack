@@ -220,8 +220,15 @@ If the VM provider exits unexpectedly, run `hack up -d` again to recover the
 project with its data retained. The new start owns the replacement boot and
 keeps its HTTPS routes and loopback ports served after recovery.
 
-Text output reports each build as it finishes, including its service names,
-outcome and elapsed time. Build output stays with foreground `hack up`.
+During a detached start, stderr reports when the pool and each image are ready,
+which builds finished or reused an image, and which services started. These
+lines also appear with `--json`. A one-shot service gets one started line;
+its completion appears in the final result on stdout. A build
+failure names its service and stage. The failure message gives the path to
+the last 64 KiB of owner stderr in the failed attempt’s private run directory.
+This file can contain environment values. The next native `up` or `down` for the
+project retires previous failed attempts, even when there is no live owner to stop.
+When starts overlap, Hack keeps at most the three latest failed attempts per project.
 See [native command forms and startup limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md) for the
 separate detached and graph readiness limits. If detached startup times out,
 run `down` next. It waits up to two minutes for a pending owner and stops what
@@ -239,7 +246,8 @@ while its services run, run `"$CANDIDATE" down --recover --path /absolute/projec
 then `"$CANDIDATE" up` to start it again. The graph owner notices that its
 frontend went and stops the services on its own, with data retained. `down
 --recover` stops an owner that is still running through its own cleanup,
-waits up to 15 s for one that is finishing its own stop, accepts the stop the
+waits for one that is finishing its own stop (within the command's budget,
+`HACK_COMPOSE_STARTUP_TIMEOUT_MS`, 90 s by default), accepts the stop the
 owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.

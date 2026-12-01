@@ -196,11 +196,11 @@ async function fixture(
           `const {installFixtureProcessCensus}=await import(${JSON.stringify(join(import.meta.dir, "helpers/fixture-process-census.ts"))});`,
           "installFixtureProcessCensus(()=>[process.pid,native.pid]);",
           "await Bun.write(scope.projectRoot+'/native-pid',String(native.pid));",
-          "phase='capture';const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep'});",
+          "phase='capture';const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep',remaining:()=>30000});",
           "phase='endpoint';const live=await admission.publishLiveStop({expectedStart:start,expectedRun:ready,source,original,assertFresh:async()=>undefined,stop:async()=>false});",
           orphanOriginal
             ? "void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();"
-            : `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled();" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
+            : `void (async()=>{while(!(await Bun.file(scope.projectRoot+'/stop-original').exists()))await Bun.sleep(10);if(native.exitCode===null)native.kill('SIGKILL');await native.exited;${settledBeforeExit ? "await live.settled(()=>30000);" : ""}await Bun.write(scope.projectRoot+'/native-settled','yes');process.exit(77)})();`,
         ]
       : []),
     ...(preReady === "released"
@@ -780,6 +780,59 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
     ).nlink
   ).toBe(1);
 });
+
+// HACK-2797 (seen on a real VM at load 110 to 370): every step of a recovery
+// completed, yet together they outran its fixed budget and a healthy
+// `hack down` refused. The budget now bounds a stall: each completed native
+// request starts it again. A step that stalls past it still refuses.
+test("HACK-2797: a slow but progressing recovery completes; a stalled step still refuses and retains its state", async () => {
+  const slow = await fixture();
+  await slow.kill();
+  // The first three native requests take 2.5 s each: 7.5 s in all, beyond
+  // the 6 s budget, while each one fits it.
+  let requests = 0;
+  const result = await recoverNativeAuthoredProject({
+    ...slow.options,
+    timeoutMs: 6000,
+    request: async (opts) => {
+      requests++;
+      if (requests <= 3) {
+        expect(opts.timeoutMs).toBeGreaterThan(2500);
+        await Bun.sleep(2500);
+      }
+      return await slow.request(opts);
+    },
+  });
+  expect(result.receipt.phase).toBe("removed");
+  expect(requests).toBeGreaterThanOrEqual(3);
+  expect(slow.cleanupCalls()).toBe(1);
+
+  const stalled = await fixture();
+  await stalled.kill();
+  const before = (await readdir(stalled.paths.dir)).sort();
+  await expect(
+    recoverNativeAuthoredProject({
+      ...stalled.options,
+      timeoutMs: 2000,
+      // A request outlasting its timeout fails, as the runtime client's does.
+      request: async (opts) => {
+        const timeoutMs = opts.timeoutMs ?? 0;
+        await Bun.sleep(Math.min(2500, timeoutMs));
+        if (timeoutMs < 2500) {
+          throw new Error("Native request timed out; values omitted.");
+        }
+        return await stalled.request(opts);
+      },
+    })
+  ).rejects.toThrow();
+  // Nothing was removed; the next run of the same command recovers it.
+  expect(stalled.cleanupCalls()).toBe(0);
+  expect((await readdir(stalled.paths.dir)).length).toBeGreaterThanOrEqual(
+    before.length
+  );
+  const again = await recoverNativeAuthoredProject(stalled.options);
+  expect(again.receipt.phase).toBe("removed");
+}, 60_000);
 
 test("frontend recovery preserves UUID selection through complete retry without changing Ready or control versions", async () => {
   const current = await fixture(true);
@@ -1462,10 +1515,17 @@ originalCase(
       // The owner removed its run, then exits while the next command waits.
       current.selection.receipt = removed();
       setTimeout(() => process.kill(native, "SIGKILL"), 300);
+      let bound: number | undefined;
       const result = await recoverNativeAuthoredProject({
         ...current.options,
         onOwnerStopping: () => announced++,
+        // HACK-2797: the wait is as long as the recovery's own budget.
+        awaitLostFrontendOwner: (opts) => {
+          bound = opts.waitMs;
+          return waitForNativeAuthoredLostFrontendOwner(opts);
+        },
       });
+      expect(bound).toBe(current.options.timeoutMs);
       expect(announced).toBe(2);
       expect(result.receipt.phase).toBe("removed");
       expect(current.cleanupCalls()).toBe(1);
@@ -1616,7 +1676,7 @@ async function hookFixture() {
     "native=Bun.spawn(['/bin/sleep','120'],{detached:true,stdin:'ignore',stdout:'ignore',stderr:'ignore'});",
     "installFixtureProcessCensus(()=>[process.pid,native.pid]);",
     "await Bun.write(scope.projectRoot+'/native-pid',String(native.pid));",
-    "const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep'});",
+    "const original=await captureNativeAuthoredProcessIncarnation({pid:native.pid,selected:'/bin/sleep',remaining:()=>30000});",
     "await owner.graphChild(native.pid, original);",
     `await owner.phase({phase:'up.after',assertFresh:admission.assertHeld,beforeSpawn:()=>undefined,prepare:${ok}});`,
     "const source=await admission.prepareSource({run:receipt.review.provenance.run,metadata:{metadata_version:1,overlay:null,overlay_exists:true,workloads:{web:{TOKEN:{scope:'global',secret:true}}},inactive_scopes:[]}});",

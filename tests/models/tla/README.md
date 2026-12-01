@@ -2111,10 +2111,12 @@ veto), the owner's own authenticated `Cleanup` (or `CleanupUnanswered` when it
 died first), `StopHosts`, `After` and `RetireRecords`. `DownCrash` stops that
 `hack down` once between steps; `Recover` resumes a removed run that has no
 publication left. `Rerun` follows a named refusal; after a veto it is the forced
-stop without hooks.
+stop without hooks. `Load` and `Unload` (HACK-2797) make the host loaded or idle
+again, never forced; with `CensusBudget` a loaded host only slows the census,
+the wait and the recovery, whose budgets come from the caller and from progress.
 
-The three positive configurations explore 112 (`positive`, hooks), 115
-(`positive-no-hooks`) and 61 (`old-owner`) states and check `TypeOK`,
+The three positive configurations explore 224 (`positive`, hooks), 230
+(`positive-no-hooks`) and 122 (`old-owner`) states and check `TypeOK`,
 `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery`, `BeforeGatesStop`,
 `HooksAtMostOnce`, `AfterOnlyAfterRemoved`, `HostsBeforeRetire` and `Recovers`
 (`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
@@ -2128,7 +2130,13 @@ violates `BeforeGatesStop`, `replay-before` `HooksAtMostOnce`,
 `AfterOnlyAfterRemoved` and `unmarked-resume` (a resume that ignores the
 takeover mark, `MarkGate = FALSE`) `DoneIsStopped`: `RecoverFlake` refuses the
 dead-owner recovery once though the publication is there, and only a run that
-carries the mark written once the owner answered its `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
+carries the mark written once the owner answered its `Cleanup` may resume.
+`census-fixed` (`CensusBudget = FALSE`, the fixed 3 s census before HACK-2797)
+violates `NoLiveRecovery`: on a loaded host the wait's expired first census read
+as a present frontend and the recovery ran against a running owner;
+`census-fixed-budget` checks only `NoDeadEnd` and shows the other failure, a
+recovery that outran its fixed budget with a refusal whose rerun refused again.
+A crash inside a hook (its completion unknown), an owner
 killed during its own stop, the runtime's proofs and the real VM are outside the
 model.
 

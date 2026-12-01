@@ -64,7 +64,6 @@ tar = { version = "=0.4.46", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 caseless = "=0.2.2"
 unicode-normalization = "=0.1.25"
-notify = "=8.2.0"
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 ruzstd = "=0.8.2"
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time"] }
@@ -72,6 +71,17 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "tim
 # The detection `sha2` itself uses, to report which SHA-256 backend a process runs.
 [target.'cfg(any(target_arch = "aarch64", target_arch = "x86_64"))'.dependencies]
 cpufeatures = "0.3"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify = "=8.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Delivers ancestor MustScanSubDirs events (notify-rs/notify#1021). The final
+# 9.0 release requires Rust 1.91; rc.7 supports this crate's Rust 1.88.
+notify = "=9.0.0-rc.7"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+log = "0.4"
 
 [build-dependencies]
 sha2 = "=0.11.1"

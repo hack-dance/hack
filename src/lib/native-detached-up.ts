@@ -26,6 +26,7 @@ import {
 import {
   NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
+  nativeBridgeCapacityGuidance,
 } from "../backends/native-runtime-client.ts";
 import {
   isNativeStartLeaseRefusal,
@@ -729,6 +730,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     ? ` Failed during startup: ${failure.failedServices.join(", ")}. A detached start does not keep service output; run hack up without -d in a terminal to see each failed service's last lines (managed values redacted, not saved).`
     : "";
   const code = failure.causeCode ?? failure.code;
+  const bridgeGuidance = nativeBridgeCapacityGuidance(failure);
   const recovery =
     code === "native_build_copy_private"
       ? `\n${NATIVE_BUILD_COPY_PRIVATE_RECOVERY}\n`
@@ -747,7 +749,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
       code === "graph_starting"
         ? "E_NATIVE_STILL_STARTING"
         : "E_STARTUP_INCOMPLETE",
-    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${NATIVE_IDLE_POOL_NOTE}`,
+    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${bridgeGuidance ? `${bridgeGuidance} ` : ""}${NATIVE_IDLE_POOL_NOTE}`,
   });
 }
 
@@ -1335,7 +1337,13 @@ export function nativeDetachedOwnerArgs(opts: {
   return args;
 }
 
+const LOOPBACK_ADDRESS = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
 function nativeReadyAddress(address: unknown): string | undefined {
+  const loopback =
+    typeof address === "string" ? LOOPBACK_ADDRESS.exec(address) : null;
+  if (loopback && Number(loopback[1]) <= 65_535) {
+    return loopback[0];
+  }
   const url = typeof address === "string" ? URL.parse(address) : null;
   return url?.protocol === "https:" && !url.username && !url.password
     ? url.origin

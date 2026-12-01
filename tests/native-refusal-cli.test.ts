@@ -746,6 +746,9 @@ test(
     });
     expect(early.code).toBe(1);
     expect(early.stdout).toContain("bridge_capacity_exhausted");
+    expect(early.stdout).toContain(
+      "Run hack down in a project using the bridge sockets"
+    );
     const preflight = (await f.argv()).find((line) =>
       line.includes(" --bridge-demand ")
     );
@@ -2282,7 +2285,7 @@ test(
       /✓ services {2}stopped · data retained · \d+\.\ds/
     );
     expect(result.output).toContain(
-      "The native runtime was started to recover this run and is still running; run `runtime down` to stop it."
+      "The native runtime was started to recover this run and is still running. Run hack doctor for its state and the idle pool stop command."
     );
     const calls = await f.calls();
     expect(calls.filter((call) => call === "runtime up")).toHaveLength(1);

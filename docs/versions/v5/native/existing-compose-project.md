@@ -30,6 +30,8 @@ finding names its fix. The steps below are the fixes most projects need.
 
 ## 2. Create the project's machine settings
 
+Run `native setup` in this project in a terminal to grant its folder, including ignored files. If the project has no machine settings yet, setup offers to create the root-bound grant.
+
 Each opt-in is one field in one file per project and machine. Nothing in it is
 committed, and it holds no secret values.
 
@@ -157,8 +159,9 @@ and `.hack/.env.state.json`, and remove the `env_file` entry or mark it
 
 ## 4. Serve routes over HTTPS beside the Compose proxy
 
-Native serves routes through its own Caddy process on the host. It can run at the
-same time as the Compose proxy if it uses another port:
+Online `native setup --accept-downloads` prepares a pinned Caddy for the native
+home. Routes use port 18443 by default. An older or offline home can run that
+command to add Caddy. To use your own binary or port, set:
 
 ```json
 "https": {"caddyBinary": "/absolute/path/to/caddy", "caddySha256": "<sha256 of that file>", "port": 18443}

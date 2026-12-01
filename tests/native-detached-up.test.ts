@@ -1013,8 +1013,12 @@ for (const json of [false, true]) {
   }, 30_000);
 }
 
-test("detached native up closes with its served address or no address", async () => {
-  for (const address of ["https://sample.hack.local:8443", ""]) {
+test("detached native up closes with its served URL, published port or no address", async () => {
+  for (const address of [
+    "https://sample.hack.local:8443",
+    "127.0.0.1:18080",
+    "",
+  ]) {
     const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, "ready"],

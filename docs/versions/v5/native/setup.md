@@ -15,9 +15,9 @@ unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
 
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
 destinations before asking once for consent. It downloads and verifies the
-provider, engine, guest network tools and [image builder](#the-image-builder).
+provider, engine, guest network tools, [image builder](#the-image-builder) and Caddy.
 It prepares the first three in staging and publishes them together, then adds
-the image builder, and ends with the development-profile probe. Noninteractive
+the image builder and Caddy, and ends with the development-profile probe. Noninteractive
 `up` refuses until setup is complete. Interactive `up` can offer the same
 consent and continue after success.
 Setup needs no administrator password or keychain access and ignores proxy
@@ -39,6 +39,24 @@ Interrupted downloads can be resumed or restarted by rerunning setup. A
 exact offline inputs or a reviewed newer release. Setup does not upgrade a
 home's provider pin in place.
 
+## HTTPS routes and source sharing
+
+Online setup with download consent installs Caddy for Apple Silicon alongside
+the provider. Setup verifies the release archive and the extracted executable.
+Native Compose-file projects use it on port 18443 unless their machine settings
+or environment select a different HTTPS frontend. Offline setup keeps its
+existing input set. Run `native setup --accept-downloads` to add Caddy later.
+
+Run setup from a Compose project in a terminal to grant its directory to the VM.
+Setup asks separately before creating the first machine settings file. A source
+share includes ignored files. For a second folder, stop the projects using the
+pool, start the second project, then start the first again. Both roots are then
+mounted on the same boot. If the two projects need more bridge sockets than the
+pool has free, stop a project using those sockets with `down`. Stopping a
+project releases its slots. It cannot increase the total number of sockets the
+pool was created with. A project that exceeds that total needs fewer routes or
+published ports, or a fresh native home with its own volumes.
+
 ## The image builder
 
 Native `up` builds a Compose `build:` service with a pinned build client, the
@@ -55,7 +73,7 @@ add it, give the download consent:
 "$CANDIDATE" native setup --accept-downloads
 ```
 
-On such a home this downloads the image builder only. The provider, engine and
+On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
 network tools are verified and left in place, so a running native runtime is not
 disturbed. Offline, use `--builder` as shown below.
 

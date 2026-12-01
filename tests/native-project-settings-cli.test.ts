@@ -11,8 +11,8 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { NATIVE_SHARED_SOURCE_REFUSAL } from "../src/backends/native-project-start.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
+import { offerNativeProjectShare } from "../src/lib/native-project-share-consent.ts";
 import { nativeSetupShellReply } from "./helpers/native-setup-inspection.ts";
 import { nativeSourceSizeReceipt } from "./helpers/native-source-size.ts";
 import { privateCliEnv, privateCliHome } from "./helpers/private-cli-env.ts";
@@ -258,7 +258,7 @@ test(
     const f = await fixture({ services: { web: { image: IMAGE } } });
     const refused = await cli(f, ["up"]);
     expect(errorLines(refused.output)).toEqual([
-      `ERROR: E_PERMISSION: ${NATIVE_SHARED_SOURCE_REFUSAL}`,
+      `ERROR: E_PERMISSION: Native up requires HACK_NATIVE_SHARED_SOURCE=1 or a project share grant. Set "sharedSource": true and include this checkout's absolute path in "projectRoots" in ${JSON.stringify(join(privateCliHome(f.root), ".config", "hack", "native", PROJECT, "settings.json"))} (version 1, file mode 0600, directory mode 0700). For one command, set HACK_NATIVE_SHARED_SOURCE=1. The share includes ignored files.`,
     ]);
     expect(await f.calls()).toEqual([]);
     await f.machine({ version: 1, sharedSource: true });
@@ -268,7 +268,7 @@ test(
     // An explicit variable still wins over the machine grant.
     const revoked = await cli(f, ["up"], { HACK_NATIVE_SHARED_SOURCE: "0" });
     expect(errorLines(revoked.output)).toEqual([
-      `ERROR: E_PERMISSION: ${NATIVE_SHARED_SOURCE_REFUSAL}`,
+      `ERROR: E_PERMISSION: Native up requires HACK_NATIVE_SHARED_SOURCE=1 or a project share grant. Set "sharedSource": true and include this checkout's absolute path in "projectRoots" in ${JSON.stringify(join(privateCliHome(f.root), ".config", "hack", "native", PROJECT, "settings.json"))} (version 1, file mode 0600, directory mode 0700). For one command, set HACK_NATIVE_SHARED_SOURCE=1. The share includes ignored files.`,
     ]);
   },
   SPAWN_TIMEOUT_MS
@@ -495,3 +495,45 @@ test(
   },
   SPAWN_TIMEOUT_MS
 );
+
+test("interactive share consent binds one checkout and preserves an existing settings file", async () => {
+  const f = await fixture({ services: { web: { image: IMAGE } } });
+  const env = f.env({});
+  const settings = join(
+    privateCliHome(f.root),
+    ".config",
+    "hack",
+    "native",
+    PROJECT,
+    "settings.json"
+  );
+  await offerNativeProjectShare(f.project, {
+    env,
+    confirm: async (prompt) => {
+      expect(prompt.initialValue).toBe(false);
+      expect(prompt.message).toContain(f.project);
+      expect(prompt.message).toContain("including ignored files");
+      return false;
+    },
+  });
+  expect(await Bun.file(settings).exists()).toBe(false);
+  await offerNativeProjectShare(f.project, { env, confirm: async () => true });
+  expect(await Bun.file(settings).json()).toEqual({
+    version: 1,
+    projectRoots: [f.project],
+    sharedSource: true,
+  });
+  const existing = JSON.stringify({
+    version: 1,
+    projectRoots: [f.project],
+    sharedSource: false,
+  });
+  await writeFile(settings, existing);
+  await offerNativeProjectShare(f.project, {
+    env,
+    confirm: async () => {
+      throw new Error("unexpected prompt");
+    },
+  });
+  expect(await readFile(settings, "utf8")).toBe(existing);
+});

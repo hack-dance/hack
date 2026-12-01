@@ -193,6 +193,14 @@ export function homeRelativeLauncherCommand(opts: {
   return [shown, ...opts.args.map((word) => quoteShellWord(word))].join(" ");
 }
 
+/** A copyable command for the running stable or candidate installation. */
+export function currentLauncherCommand(args: readonly string[]): string {
+  return homeRelativeLauncherCommand({
+    launcher: currentCandidateLauncher(),
+    args,
+  });
+}
+
 /**
  * The command that sets up a fresh native home. A custom `HACK_NATIVE_HOME`
  * needs the bundle's `hack-v5`: `hack-next` refuses one, because it keeps its

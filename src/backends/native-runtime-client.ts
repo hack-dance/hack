@@ -1,6 +1,11 @@
 import { accessSync, constants } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import {
+  currentCandidateLauncher,
+  currentLauncherCommand,
+  homeRelativeLauncherCommand,
+} from "../lib/candidate-launcher.ts";
 import { childEnvironment } from "../lib/child-environment.ts";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { startupTimingSpawn } from "../lib/command-timings.ts";
@@ -210,8 +215,38 @@ export function nativeProviderLine(
 }
 
 /** The native VM pool outlives a failed start; say how to stop it. */
-export const NATIVE_IDLE_POOL_NOTE =
-  "The native VM pool may still be running; when no other native project uses it, stop it with runtime down --json on this native home.";
+export const NATIVE_IDLE_POOL_NOTE = `The native VM pool may still be running. Run ${currentLauncherCommand(["doctor"])} for its state and the idle pool stop command.`;
+
+/** The source check distinguishes occupied slots from a pool too small even when idle. */
+export function nativeBridgeCapacityGuidance(failure: {
+  readonly code: string;
+  readonly causeCode?: string;
+  readonly message?: string;
+}): string | undefined {
+  const code = failure.causeCode ?? failure.code;
+  if (code === "bridge_capacity_exhausted") {
+    return `Run ${currentLauncherCommand(["down"])} in a project using the bridge sockets, then retry this command. Its data is retained.`;
+  }
+  if (
+    code === "bridge_conflict" &&
+    failure.message?.startsWith(
+      "Existing pool has insufficient bridge capacity."
+    )
+  ) {
+    const current = currentCandidateLauncher();
+    const launcher =
+      current.kind === "hack-next"
+        ? { kind: "bundle" as const, command: current.bundle }
+        : current;
+    const setup = homeRelativeLauncherCommand({
+      launcher,
+      args: ["native", "setup"],
+    });
+    const up = homeRelativeLauncherCommand({ launcher, args: ["up", "-d"] });
+    return `Stopping a project cannot increase total capacity. To start with fresh volumes, open a new shell in this project and run export HACK_NATIVE_HOME="$(mktemp -d "$HOME/hack-native-XXXXXX")", then ${setup} and ${up}. Keep the original home for its data.`;
+  }
+  return undefined;
+}
 
 /** A state path relative to the native state root, or one final name; never absolute. */
 const STATE_COMPONENT =
@@ -1141,7 +1176,7 @@ function validNativeAuthoredRecoveryDrainSelection(
 }
 
 export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, stop its native pool (runtime down --json) and run hack native setup to upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, run hack native setup to stop the idle native pool and upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
 
 /**
  * The whole line for an exec that brought fresh values to a service container
@@ -1166,7 +1201,8 @@ export function nativeFailureMessage(
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
     : "";
   const guidance = failure
-    ? nativePlanChangeGuidance(failure.code, failure.planChange)
+    ? (nativeBridgeCapacityGuidance(failure) ??
+      nativePlanChangeGuidance(failure.code, failure.planChange))
     : undefined;
   return `Native runtime request failed${code}; ${guidance ?? "inspect owned state before retrying."}${failure ? nativeFailureNote(failure) : ""}${nativeStopFailureSummary(failure?.stopFailures)}`;
 }

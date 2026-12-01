@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { DEFAULT_CADDY_IP } from "../constants.ts";
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import {
@@ -479,7 +480,7 @@ const RUNTIME_FINDINGS: Readonly<Record<string, Explanation>> = {
   route_binding_required: {
     message:
       "The service declares a route, but no native HTTPS frontend is selected, so the service starts and the route is not served.",
-    fix: "Set https.caddyBinary, https.caddySha256 and https.port in the native machine settings (or HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256 and HACK_NATIVE_HTTPS_PORT).",
+    fix: `Run ${currentLauncherCommand(["native", "setup", "--accept-downloads"])} to install pinned Caddy, or set https.caddyBinary, https.caddySha256 and https.port in the native machine settings.`,
   },
   candidate_project_namespace: {
     message:

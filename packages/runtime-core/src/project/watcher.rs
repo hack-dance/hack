@@ -1,25 +1,61 @@
 //! Native filesystem notifications coalesce into one bounded rescan signal.
-//! They never carry source bytes and never fall back to periodic tree polling.
+//! On macOS a silent FSEvents stream also wakes the bounded inventory path.
 use super::{problem, source};
 use crate::CandidateError;
 use notify::{Event, RecommendedWatcher, Watcher};
-use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
 };
 use std::time::{Duration, Instant};
+use std::{cell::Cell, path::Path};
 
 pub struct SourceWatcher {
     _watcher: RecommendedWatcher,
+    pending: PendingChanges,
+}
+
+/// Maximum idle wait for the macOS source inventory. Native events still wake immediately.
+pub const FSEVENTS_SILENCE_INTERVAL: Duration = Duration::from_secs(15);
+
+struct PendingChanges {
     changes: Receiver<()>,
     must_reconcile: Arc<AtomicBool>,
+    silence: Option<SilenceTimer>,
+}
+
+struct SilenceTimer {
+    interval: Duration,
+    deadline: Cell<Option<Instant>>,
+}
+
+impl SilenceTimer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            deadline: Cell::new(Some(Instant::now() + interval)),
+        }
+    }
+
+    fn remaining(&self) -> Duration {
+        let now = Instant::now();
+        // After a wake, allow a full idle interval when the consumer resumes.
+        // A slow scan must not immediately trigger another scan. Short caller
+        // timeouts, however, must not postpone reconciliation indefinitely.
+        let deadline = self.deadline.get().unwrap_or_else(|| {
+            let deadline = now + self.interval;
+            self.deadline.set(Some(deadline));
+            deadline
+        });
+        deadline.saturating_duration_since(now)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Change {
     pub reconcile_required: bool,
+    pub after_silence: bool,
 }
 
 fn signal_change(
@@ -116,14 +152,29 @@ impl SourceWatcher {
         register_paths(&mut watcher, &root)?;
         Ok(Self {
             _watcher: watcher,
-            changes,
-            must_reconcile,
+            pending: PendingChanges {
+                changes,
+                must_reconcile,
+                silence: cfg!(target_os = "macos")
+                    .then(|| SilenceTimer::new(FSEVENTS_SILENCE_INTERVAL)),
+            },
         })
     }
 
     pub fn wait(&self, timeout: Duration) -> Result<Option<Change>, CandidateError> {
-        match self.changes.recv_timeout(timeout) {
-            Ok(()) => {}
+        self.pending.wait(timeout)
+    }
+}
+
+impl PendingChanges {
+    fn wait(&self, timeout: Duration) -> Result<Option<Change>, CandidateError> {
+        let silence_in = self.silence.as_ref().map(SilenceTimer::remaining);
+        let wait = silence_in.map_or(timeout, |idle| idle.min(timeout));
+        let after_silence = match self.changes.recv_timeout(wait) {
+            Ok(()) => false,
+            Err(RecvTimeoutError::Timeout) if silence_in.is_some_and(|idle| idle <= timeout) => {
+                true
+            }
             Err(RecvTimeoutError::Timeout) => return Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(problem(
@@ -131,6 +182,16 @@ impl SourceWatcher {
                     "Native source watcher disconnected.",
                 ));
             }
+        };
+        if let Some(timer) = &self.silence {
+            timer.deadline.set(None);
+        }
+        if after_silence {
+            // Leave any raced native fault and its queued wake intact.
+            return Ok(Some(Change {
+                reconcile_required: true,
+                after_silence,
+            }));
         }
         // Settle editor rename/write bursts, bounded even under a continuously busy producer.
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -154,6 +215,7 @@ impl SourceWatcher {
             }
         }
         Ok(Some(Change {
+            after_silence,
             reconcile_required: self.must_reconcile.swap(false, Ordering::AcqRel),
         }))
     }
@@ -163,6 +225,72 @@ impl SourceWatcher {
 mod tests {
     use super::*;
     use notify::{EventKind, event::Flag};
+
+    #[test]
+    fn registered_silent_stream_delivers_changed_inventory() {
+        use crate::project::snapshot;
+        use std::fs;
+        let root = crate::test_root::private_test_root(&std::env::temp_dir(), "silent-stream");
+        let capture = || {
+            let envs = Default::default();
+            let selection = source::inventory(&root, &envs, &mut vec![]).unwrap();
+            snapshot::capture(&root, &envs, &selection.metadata_sha256).unwrap()
+        };
+        let before = capture();
+        // Keep the registered producer alive but deliver no callback at all.
+        let (stream, changes) = mpsc::sync_channel(1);
+        let pending = PendingChanges {
+            changes,
+            must_reconcile: Arc::new(AtomicBool::new(false)),
+            silence: Some(SilenceTimer::new(Duration::from_millis(10))),
+        };
+        fs::write(root.join("missed.txt"), b"new bytes").unwrap();
+        let wake = pending
+            .wait(Duration::from_secs(1))
+            .unwrap()
+            .expect("silence must wake capture");
+        assert!(wake.after_silence && wake.reconcile_required);
+        let recovered = capture();
+        assert_ne!(before.receipt().revision, recovered.receipt().revision);
+        assert!(
+            recovered
+                .files()
+                .any(|(entry, bytes)| entry.path == "missed.txt" && bytes == b"new bytes")
+        );
+        drop(stream);
+        assert_eq!(
+            pending.wait(Duration::ZERO).unwrap_err().code,
+            "source_watch"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn short_waits_preserve_the_idle_deadline_and_a_queued_edit_wins() {
+        let (stream, changes) = mpsc::sync_channel(1);
+        let timer = SilenceTimer::new(Duration::from_secs(3600));
+        let initial = timer.deadline.get();
+        let pending = PendingChanges {
+            changes,
+            must_reconcile: Arc::new(AtomicBool::new(false)),
+            silence: Some(timer),
+        };
+        let timer = pending.silence.as_ref().unwrap();
+        assert!(pending.wait(Duration::ZERO).unwrap().is_none());
+        assert_eq!(timer.deadline.get(), initial);
+        timer.deadline.set(Some(Instant::now()));
+        stream.send(()).unwrap();
+        let edit = pending.wait(Duration::ZERO).unwrap().unwrap();
+        assert!(!edit.after_silence && !edit.reconcile_required);
+        // Resuming the wait arms a fresh interval after a delivered inventory.
+        assert!(pending.wait(Duration::ZERO).unwrap().is_none());
+        assert!(timer.deadline.get().unwrap() > initial.unwrap());
+        for _ in 0..2 {
+            timer.deadline.set(Some(Instant::now()));
+            assert!(pending.wait(Duration::ZERO).unwrap().unwrap().after_silence);
+            assert!(pending.wait(Duration::ZERO).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn fsevents_ancestor_drop_wakes_idle_and_pending_inventories() {

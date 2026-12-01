@@ -496,6 +496,11 @@ For an explicit relocatable Apple Silicon bundle alongside the supported CLI, se
 [opt-in native candidate installation](../../docs/guides/native-candidate.md).
 The default checkout launcher retains its existing identity and state boundary.
 
+On macOS, `hack-local project sync-source --watch` wakes on native source changes.
+If FSEvents stays quiet for 15 seconds, the watcher requests one bounded source
+inventory through the same review and capture path. An unchanged revision produces
+no new sync acknowledgement. The next idle interval starts when waiting resumes.
+
 Build with `./scripts/build-hack-local.sh`, then run `./hack-local info` and
 `./hack-local runtime probe`. The development guide (local `_docs/docs/plans/v5/development.md`) describes
 pinned package preparation, ownership, resource admission, lifecycle commands, and manual tests.

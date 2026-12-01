@@ -890,8 +890,8 @@ test("JSON Config reports mask opaque OAuth values and retain object routing set
     [marker, masked],
     [[marker], masked],
     [
-      { enabled: true, tld: "oauth.hack", token: marker },
-      { enabled: true, tld: "oauth.hack", token: masked },
+      { enabled: true, tld: "oauth-test", token: marker },
+      { enabled: true, tld: "oauth-test", token: masked },
     ],
   ] as const) {
     const original = JSON.stringify({ name: "storefront", oauth });
@@ -956,8 +956,8 @@ test("legacy OAuth reports redact scalar credentials and preserve routing settin
   for (const [oauth, expected] of [
     [`oauth = "${credential}"\n`, "[redacted]"],
     [
-      `[oauth]\nenabled = true\ntld = "oauth.hack"\ntoken = "${credential}"\n`,
-      { enabled: true, tld: "oauth.hack", token: "[redacted]" },
+      `[oauth]\nenabled = true\ntld = "oauth-test"\ntoken = "${credential}"\n`,
+      { enabled: true, tld: "oauth-test", token: "[redacted]" },
     ],
   ] as const) {
     const text = `name = "storefront"\n${oauth}`;
@@ -1263,6 +1263,49 @@ test("the local overlay cannot alias the private base layer, while a tracked loc
   expect(legacy.layers.find((layer) => layer.id === "5")?.file).toEndWith(
     "/hack.env.default.local.yaml"
   );
+});
+
+test("OAuth suffix edits require a single label in both the form and Source", async () => {
+  const f = await fixture();
+  const file = join(f.project, "hack.config.json");
+  const original = await readFile(file, "utf8");
+  const project = JSON.parse(original);
+  const base = bases(await show(f.root, f.main));
+  const args = { root: f.root, cwd: f.main };
+  const oauth = { enabled: true, tld: "dev.example" };
+  const form = {
+    kind: "project",
+    layer: "1",
+    path: "oauth.tld",
+    value: oauth.tld,
+  };
+  const source = {
+    kind: "source",
+    layer: "1",
+    text: JSON.stringify({ ...project, oauth }),
+  };
+  for (const change of [form, source]) {
+    const patch = { base, changes: [change] };
+    const validation = await cli({ ...args, args: ["validate"], patch });
+    expect(validation.payload.data.valid).toBe(false);
+    const failure = await cli({ ...args, args: ["apply"], patch });
+    expect(failure.payload.error.code).toBe("E_CONFIG_INVALID");
+    for (const issues of [
+      validation.payload.data.issues,
+      failure.payload.error.detail.issues,
+    ]) {
+      expect(issues).toContainEqual(
+        expect.objectContaining({ layer: "1", path: ["oauth", "tld"] })
+      );
+    }
+    expect(await readFile(file, "utf8")).toBe(original);
+  }
+  const patch = { base, changes: [{ ...form, value: "dev-test" }] };
+  const validation = await cli({ ...args, args: ["validate"], patch });
+  expect(validation.payload.data.valid).toBe(true);
+  const applied = await cli({ ...args, args: ["apply"], patch });
+  expect(applied.payload.ok).toBe(true);
+  expect(JSON.parse(await readFile(file, "utf8")).oauth.tld).toBe("dev-test");
 });
 
 test("form and Source validation reject invalid Compose ports, services and hostnames", async () => {

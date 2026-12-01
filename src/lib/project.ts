@@ -555,14 +555,20 @@ export function resolveWorktreeAutoBranch(
   return cfg?.worktree?.autoBranch !== false;
 }
 
+const OAUTH_TLD_LABEL = /^[a-z0-9][a-z0-9-]*$/;
+
+export function parseOauthTld(raw: string | undefined): string | null {
+  const label = raw?.trim().toLowerCase();
+  return label && OAUTH_TLD_LABEL.test(label) ? label : null;
+}
+
 export function resolveProjectOauthTld(
   cfg: ProjectOauthConfig | undefined
 ): string | null {
   if (!cfg?.enabled) {
     return null;
   }
-  const tld = cfg.tld?.trim().toLowerCase();
-  return tld && tld.length > 0 ? tld : DEFAULT_OAUTH_ALIAS_TLD;
+  return parseOauthTld(cfg.tld) ?? DEFAULT_OAUTH_ALIAS_TLD;
 }
 
 /**

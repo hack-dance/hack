@@ -66,6 +66,7 @@ import {
   ENV_BASE_SELECTION_ALIASES,
   ENV_CONFIG_NAME_MAX_LENGTH,
   parseEnvConfigSelection,
+  parseOauthTld,
   parseProjectConfigRecord,
 } from "./project.ts";
 import {
@@ -203,8 +204,13 @@ function projectFieldError(path: string, value: unknown): string | null {
   if (!PROJECT_STRINGS.has(path) || typeof value !== "string") {
     return "This field is edited in Source.";
   }
-  if (path === "dev_host" || path === "oauth.tld") {
-    return validHost(value) && (path === "oauth.tld" || value.includes("."))
+  if (path === "oauth.tld") {
+    return validHost(value) && parseOauthTld(value) !== null
+      ? null
+      : "Use a single DNS label, such as gy.";
+  }
+  if (path === "dev_host") {
+    return validHost(value) && value.includes(".")
       ? null
       : "Use letters, digits, dots and dashes, such as storefront.hack.";
   }

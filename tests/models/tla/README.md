@@ -1177,6 +1177,42 @@ The model omits image selection, the registry and Docker's own platform handling
 those are covered by `registry_image`, `image_ensure` and graph admission unit tests.
 Actual Rosetta execution in the guest needs host evidence.
 
+## Bridge slots across project runs
+
+`bridge-slots/BridgeSlots.tla` checks how two project runs share one running pool's
+application bridge slots (U13). The pool has `Capacity` slots and is never resized.
+Each run asks for 1..`MaxNeed` slots for its routes and published ports. A start first
+passes `Check`, the advisory read of the slot registry. Project source admission
+makes this check before hooks and for targeted appends. A minimum request to
+`runtime up` rechecks under the startup lease (`graph/bridges.rs` `require_free_slots`). Then it
+takes `Reserve`, the graph-start reservation under the provider mutation lock
+(`reserve_publications`), which takes every slot or none. A stopped or failed run
+releases all its slots (`release_run`). Bounds: two runs, `Capacity` 4, `MaxNeed` 3.
+
+The positive control explores 674 distinct states and checks `Safe`:
+
+- `NothingHeldWithoutStart`: a run that is idle, checked, refused or failed holds no slot.
+- `NoSteal`: no reservation takes a slot another run holds.
+- `RunningHoldsNeed`: a running run holds exactly the slots it asked for.
+- `LateFailureOnlyOnRace`: a start that passed the early check fails at reservation
+  only when another run reserved slots after that check. The check is advisory: it is
+  never wrong on its own, and the reservation stays the authority.
+
+Controls, each required to fail in a `Reserve` state:
+
+- `negative` (`EnforceFreeCheck = FALSE`, the check before U13 compared the request
+  with the pool's total): `LateFailureOnlyOnRace`, with one run running, the other
+  failed and neither raced.
+- `partial` (`EnforceAtomic = FALSE`): `NothingHeldWithoutStart`, a failed run keeping
+  the slots it got.
+- `trust-check` (`EnforceReserveCheck = FALSE`): `NoSteal`.
+- `both-running` checks `NeverBothRunning` and must fail: two projects do run together.
+
+**Uncovered:** a retained run restoring its own slots (the `own_run` exemption is a Rust
+regression, `bridges::tests::a_start_counts_only_the_slots_other_runs_hold`), dependency
+sockets, the pool's initial sizing, crashes between steps (the bridge-batch model covers
+one graph's batch and its crashes), and the live two-project run on a host VM.
+
 ## Native probe readiness
 
 `probe-readiness/ProbeReadiness.tla` checks how the host reads one native HTTP probe
@@ -1644,6 +1680,7 @@ have canonical copies and were not duplicated.
 | publication-journal | 50 | Recovery cannot adopt a live writer's pending entry; unsafe recovery violates that condition | `publication.rs` journal recovery |
 | publication | 16 | A live native publication retains its intent, directory and guest; early retirement breaks ownership | `publication.rs`, `publication_stage.rs` |
 | bridge-batch | 14674 | One provider lease starts a batch of route and port bridges and a cleanup releases them: no relay without its durable intent, no listener launched without its own fence admitting the reserved, healthy target, no relay stopped under a live listener, a finished release leaves nothing, `ready` means everything is published. Negative controls: relays before intent (`negative`), child without fence (`child-fence`), relays stopped before listeners (`release-order`); reachability of ready, release, release after ready and a mid-batch stale stop. See [COVERAGE.md](bridge-batch/COVERAGE.md) | `graph/bridges.rs` (`reserve_publications`, `start_selected`, `publish_bridge`, `release_selected`), `graph/relay.rs`, `publication.rs`, `graph/foreground/publishers.rs` |
+| bridge-slots | 674 | Two project runs share one running pool's bridge slots: a refused or failed start holds none, no slot is taken from another run, a running run holds exactly what it asked for, and a start that passed the early free-slot check fails at reservation only when another run reserved in between. Negative controls: the early check counts only total capacity (`negative`), a reservation keeps a partial grant (`partial`), a reservation trusts the early check (`trust-check`); reachability of both projects running (`both-running`). See [Bridge slots across project runs](#bridge-slots-across-project-runs) | `graph/bridges.rs` (`require_free_slots`, `reserve_publications`, `release_run`), `lifecycle/running_start.rs` |
 | loopback-port-publication | 1008 | One listener per published host port, forwarding only to the pinned container incarnation, recovery only for a dead owner, and no listener after acknowledged stop. Negative controls: recovery without the dead-owner check (`negative`), no loopback probe (`no-probe`), no endpoint identity check (`stale-target`), acknowledging stop before closing the listener (`ack-before-close`) | `publication.rs` (`require_loopback_port_free`, `release`), `graph/bridges.rs` loopback bridges, `graph/foreground/publishers.rs` |
 | fence-first | 24 | First recovery needs terminal prior state, no occupied slot, and complete evidence; ignoring occupancy fails | `graph/relay-fence.sh` initial recovery |
 | fence-pending | 7 | Recover only permitted pending transitions; accepting launching-to-stopped leaves a live process | `graph/relay-fence.sh` pending recovery |
@@ -1982,7 +2019,8 @@ restricted to steps from states that still satisfy the invariant, and are listed
 
 The model does not cover provider behavior: that the pinned provider mounts an
 updated record at the next boot, virtio-fs device limits, or live multi-project
-graphs on a host VM. Cleanup is abstracted to one run's own resources.
+graphs on a host VM. Bridge slots shared across graphs are modeled separately in
+[Bridge slots across project runs](#bridge-slots-across-project-runs). Cleanup is abstracted to one run's own resources.
 
 ## Native image build retention
 
@@ -2056,33 +2094,43 @@ are outside the model; see `native-publisher-stop` and
 
 ## Down after a lost authored foreground
 
-`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775) starts
-with a native authored project's foreground `hack up` Ready and its graph owner
-running in its own process group. The frontend may be killed (`Kill`, SIGKILL to
-its group) or its terminal closed (`Hangup`, SIGHUP). With `Hup`, SIGHUP asks for
-the same retaining stop as Ctrl-C: the owner stops, finishes its publication for
-the present frontend, and the frontend retires its own records (`Retire`) and
-exits 129. Without a frontend, the owner, which watches its frontend once Ready
-(`Watch`), stops the run itself (`BeginStop`, `FinishStop`) and exits keeping its
-publication (`Exit`, `Keep`). It may also be killed while running (`Die`). The
-user's `hack down` (`Down`) finds the frontend's stop endpoint gone and runs the
-dead-owner recovery, which first waits while the owner still runs (`WaitOwner`,
-`Wait`, at most `MaxPolls` polls, then the "still stopping" refusal that
-`Rerun` follows), then recovers (`Recover`): a ready receipt through
-`recover-live-owner`, a removed one only with `AdmitRemoved`, and never without
-the owner's publication. The positive configuration explores 40 states and checks
-`TypeOK`, `DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery` and `Recovers`
+`native-authored-lost-frontend/AuthoredLostFrontend.tla` (HACK-2775, HACK-2780)
+starts with a native authored project's foreground `hack up` Ready and its graph
+owner running in its own process group. The frontend may be killed (`Kill`) or
+its terminal closed (`Hangup`; with `Hup` the frontend runs its own stop, hooks
+included, and retires its records, exit 129). Without hooks the owner watches its
+frontend once Ready (`Watch`), stops the run itself (`BeginStop`, `FinishStop`)
+and exits keeping its publication (`Exit`, `Keep`); `hack down` (`Down`) waits
+for it (`WaitOwner`, at most `MaxPolls` polls) and recovers it (`Recover`, which
+needs that publication and admits a removed receipt only with `AdmitRemoved`).
+With `Hooks` the owner never stops by itself (`SelfStopHooks` is the rejected
+design), and with `Takeover` plain `hack down` takes over the lost frontend's
+stop, as it also does for a no-hook owner still running when the wait ends (an
+owner from an earlier release, `Watch = FALSE`): `BeforeOk` or `BeforeFail` (a
+veto), the owner's own authenticated `Cleanup` (or `CleanupUnanswered` when it
+died first), `StopHosts`, `After` and `RetireRecords`. `DownCrash` stops that
+`hack down` once between steps; `Recover` resumes a removed run that has no
+publication left. `Rerun` follows a named refusal; after a veto it is the forced
+stop without hooks.
+
+The three positive configurations explore 112 (`positive`, hooks), 115
+(`positive-no-hooks`) and 61 (`old-owner`) states and check `TypeOK`,
+`DoneIsStopped`, `NoDeadEnd`, `NoLiveRecovery`, `BeforeGatesStop`,
+`HooksAtMostOnce`, `AfterOnlyAfterRemoved`, `HostsBeforeRetire` and `Recovers`
 (`frontend # "present" ~> Stopped`) under weak fairness of the owner's stop, the
-frontend's retirement, the down's steps and the rerun; `Kill`, `Hangup` and
-`Die` are never forced. `negative` (every constant `FALSE`, the code before),
-`finished-publication` (`Keep = FALSE`), `no-wait` (`Wait = FALSE`) and
-`ready-only` (`AdmitRemoved = FALSE`) must each violate `NoDeadEnd` with an
-unnamed refusal. With `Watch = FALSE` alone (an owner started by an earlier
-release) the refusal stays named but `Recovers` fails: the owner never exits, so
-the rerun never succeeds; the runner checks invariant controls only, so this
-case is a documented manual check. An owner killed during its own stop, a
-frontend killed during the stop it requested, hook projects and the runtime's
-proofs are outside the model.
+frontend's retirement, the down's and takeover's steps and the rerun; `Kill`,
+`Hangup`, `Die`, a failing `down.before` and a crash are never forced. Failing
+controls: `negative` (the code before #1298), `finished-publication`, `no-wait`
+and `ready-only` (its rejected variants) and `no-takeover` (the hook path before
+HACK-2780) violate `NoDeadEnd` with an unnamed refusal; `self-stop-hooks`
+violates `BeforeGatesStop`, `replay-before` `HooksAtMostOnce`,
+`retire-before-hosts` `HostsBeforeRetire`, `after-without-before`
+`AfterOnlyAfterRemoved` and `unmarked-resume` (a resume that ignores the
+takeover mark, `MarkGate = FALSE`) `DoneIsStopped`: `RecoverFlake` refuses the
+dead-owner recovery once though the publication is there, and only a run that
+carries the mark written once the owner answered its `Cleanup` may resume. A crash inside a hook (its completion unknown), an owner
+killed during its own stop, the runtime's proofs and the real VM are outside the
+model.
 
 ## Foreground port publisher shutdown
 

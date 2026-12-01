@@ -1,7 +1,7 @@
 //! Live adapter exercised with fake hack only, isolated homes and no socket.
 use hack_desktop_core::{
     runner::CliRunner,
-    setup::{SafeAction, Status},
+    setup::{CheckScope, SafeAction, Status},
     source::{LiveSource, Source},
 };
 use std::os::unix::fs::PermissionsExt;
@@ -78,6 +78,41 @@ esac
         daemon: None,
         cache: Default::default(),
     };
+    for (scope, expected_cards, expected_calls) in [
+        (CheckScope::Cli, &["cli"][..], &["version --json"][..]),
+        (
+            CheckScope::Daemon,
+            &["cli", "daemon"][..],
+            &["version --json", "daemon status --json"][..],
+        ),
+        (
+            CheckScope::Login,
+            &["cli", "daemon", "login"][..],
+            &["version --json", "daemon status --json"][..],
+        ),
+        (
+            CheckScope::Network,
+            &["cli", "daemon", "docker", "routing", "trust"][..],
+            &["version --json", "daemon status --json", "doctor --json"][..],
+        ),
+    ] {
+        std::fs::write(&calls, "").unwrap();
+        let report = source.setup_for(scope);
+        assert!(report.cli_ready());
+        let cards = report
+            .cards
+            .iter()
+            .map(|card| card.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(cards, expected_cards, "{scope:?}");
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        let commands = calls
+            .lines()
+            .map(|call| call.split_once(" backend=").unwrap().0)
+            .collect::<Vec<_>>();
+        assert_eq!(commands, expected_calls, "{scope:?}");
+    }
+    std::fs::write(&calls, "").unwrap();
     let r = source.setup();
     assert_eq!(
         r.cards.iter().find(|c| c.id == "daemon").unwrap().status,
@@ -126,6 +161,10 @@ esac
         r.cards.iter().find(|c| c.id == "daemon").unwrap().status,
         Status::NeedsAttention
     );
+    assert!(matches!(
+        source.listing(),
+        Err(hack_desktop_core::source::SourceError::DaemonUnavailable { daemon: None, .. })
+    ));
     source.setup_action(SafeAction::InstallDaemon, &r);
     let calls = std::fs::read_to_string(calls).unwrap();
     assert!(!calls.contains("daemon install --no-interactive"));
@@ -420,8 +459,97 @@ fn version_timeout_is_unknown_without_forcing_a_missing_cli_gate() {
     assert!(!report.cli_ready());
     assert!(!report.force_cli_gate);
     assert!(report.cards[0].detail.contains("did not answer"));
+    assert!(
+        report.cards[1..]
+            .iter()
+            .all(|card| card.status == Status::Blocked)
+    );
     assert_eq!(
         std::fs::read_to_string(t.0.join("calls")).unwrap(),
         "version --json"
     );
+}
+
+#[test]
+fn legacy_cli_version_blocks_following_checks_before_any_daemon_reads() {
+    for rejects_json in [false, true] {
+        let t = Tree::new();
+        let program = t.0.join("hack");
+        let version_json = if rejects_json {
+            r#"printf '%s\n' '{"ok":false,"error":{"code":"E_USAGE","message":"Option(s) not valid for \"version\": --json"}}'; exit 1"#
+        } else {
+            "printf 'hack v4.3.1\n'"
+        };
+        std::fs::write(
+            &program,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$*" in
+'version --json') {version_json};;
+version) printf 'hack v4.3.1\n';;
+*) exit 98;;
+esac
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        warm_version(&program, &t.0);
+        std::fs::remove_file(t.0.join("calls")).unwrap();
+        let source = LiveSource::new(
+            CliRunner::new(program)
+                .with_env("HOME", t.0.to_str().unwrap())
+                .with_env("HACK_HOME", t.0.join(".hack").to_str().unwrap()),
+            None,
+        );
+        let report = source.setup();
+        assert!(report.force_cli_gate);
+        assert!(!report.cli_ready());
+        assert_eq!(report.cards[0].status, Status::NeedsAttention);
+        assert_eq!(
+            report.cards[0].detail,
+            "Hack 4.3.1 is installed. This app needs Hack 5."
+        );
+        assert_eq!(
+            report.cards[1..]
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            ["daemon", "docker", "routing", "trust", "login"]
+        );
+        assert!(report.cards[1..].iter().all(|card| {
+            card.status == Status::Blocked
+                && card.remedy == hack_desktop_core::setup::Remedy::None
+                && card.checks.is_empty()
+        }));
+        assert!(
+            matches!(source.listing(), Err(hack_desktop_core::source::SourceError::CliUnsupported { version }) if version == "4.3.1")
+        );
+        let expected = if rejects_json {
+            "version --json\nversion\nversion --json\nversion\n"
+        } else {
+            "version --json\nversion --json\n"
+        };
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("calls")).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn unreadable_daemon_status_is_not_a_confirmed_stop() {
+    let t = Tree::new();
+    let source = service_source(&t, serde_json::Value::Null, false, false);
+    let report = source.setup();
+    let daemon = report.cards.iter().find(|c| c.id == "daemon").unwrap();
+    assert_eq!(daemon.status, Status::Unknown);
+    assert_eq!(daemon.remedy, hack_desktop_core::setup::Remedy::None);
+    let login = report.cards.iter().find(|c| c.id == "login").unwrap();
+    assert_eq!(login.detail, "Couldn't check the login service.");
+    assert!(matches!(
+        source.listing(),
+        Err(hack_desktop_core::source::SourceError::DaemonUnreadable)
+    ));
 }

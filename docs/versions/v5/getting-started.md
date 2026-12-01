@@ -92,7 +92,10 @@ readiness has yet to be checked. The command makes no HTTP request to warm the
 routes. A detached native start reports its primary served HTTPS address and
 startup time once it is ready, or `no address` if native HTTPS is not serving
 a route for that project. A successful `hack down` ends with a stopped line
-and the elapsed time. Native stops report when they retain data.
+and the elapsed time. On Compose, down reuses the profiles selected at startup.
+If an owned service container remains, `hack down --json` exits 1 with
+`E_DOWN_INCOMPLETE`, even when the container has already exited.
+Native stops report when they retain data.
 
 If `hack up` stops before the project is ready, look for the `!` line. It
 names the blocker and shows the command to run next.

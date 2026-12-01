@@ -74,7 +74,7 @@ hack down
 
 ## Exploring v5
 
-v5 keeps these commands. Stable `hack` uses Compose. The current `hack-next`
-prerelease defaults to native on Apple Silicon macOS and uses Compose on supported
-Linux. Native is the planned default for stable v5. Read
+v5 keeps these commands and defaults to Compose on the stable channel.
+On Apple Silicon macOS, opt into native with `hack-next`. On supported Linux,
+the prerelease uses Compose. Read
 [Upgrade to v5](upgrade-to-v5.md), then [install a prerelease](candidate-install.md).

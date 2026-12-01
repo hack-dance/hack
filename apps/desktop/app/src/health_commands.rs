@@ -625,6 +625,7 @@ mod tests {
                     } else {
                         Remedy::Admin(vec!["global".into(), command.into()])
                     },
+                    checks: Vec::new(),
                 }
             };
             Report {
@@ -634,6 +635,7 @@ mod tests {
                     self.home.to_string_lossy().into_owned(),
                 )])
                 .ok(),
+                routing_targets: None,
                 force_cli_gate: false,
                 cards: vec![
                     Card {
@@ -642,10 +644,12 @@ mod tests {
                         status: Status::Passed,
                         detail: "Hack 5".into(),
                         remedy: Remedy::Doc(String::new()),
+                        checks: Vec::new(),
                     },
                     checked("routing", "install"),
                     checked("trust", "trust"),
                 ],
+                project_registry_read: false,
             }
         }
     }

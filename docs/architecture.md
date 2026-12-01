@@ -55,10 +55,10 @@ native backend has its own explicitly prepared routing path, described below.
 
 ## Backends
 
-The CLI reads the same `.hack/` project on either backend. Stable `hack` uses
-Docker Compose. The current `hack-next` prerelease defaults to native on Apple
-Silicon macOS and uses Compose on supported Linux. Native is the planned default
-for stable v5. The native beta runs prepared projects inside a Linux VM pool with
+The CLI reads the same `.hack/` project on either backend. Compose is the
+default for stable v5. On Apple Silicon macOS, choosing `hack-next` opts into
+native. On supported Linux, `hack-next` uses Compose. The native beta runs
+prepared projects inside a Linux VM pool with
 its own routing and a bounded command set.
 
 ```mermaid

@@ -485,6 +485,49 @@ test("source pool mismatch refuses before hooks and storage preparation", async 
   expect(events).toEqual([]);
 });
 
+test("insufficient bridge slots refuse the active services before hooks or storage", async () => {
+  const { opts, events } = await fixture(false);
+  const prepare = opts.dependencies.prepare!;
+  opts.dependencies.prepare = async (request) => ({
+    ...(await prepare(request)),
+    normalizedComposeJson: JSON.stringify({
+      services: {
+        web: {
+          image: `sha256:${"e".repeat(64)}`,
+          ports: ["18101:80", "18102:80"],
+        },
+        later: {
+          image: `sha256:${"e".repeat(64)}`,
+          ports: ["18103:80"],
+          profiles: ["later"],
+        },
+      },
+    }),
+  });
+  opts.dependencies.prepareStorage = async () => {
+    events.push("storage");
+  };
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (request.args[1] === "check-project-share") {
+      const flag = request.args.indexOf("--bridge-demand");
+      expect(flag).toBeGreaterThan(0);
+      expect(JSON.parse(request.args[flag + 1]!)).toEqual({
+        services: { web: 2 },
+      });
+      throw new NativeRuntimeRequestError({
+        nativeCode: "bridge_capacity_exhausted",
+        message: "insufficient free bridge slots",
+      });
+    }
+    return await invoke(request);
+  };
+  await expect(startNativeProject(opts)).rejects.toThrow(
+    "insufficient free bridge slots"
+  );
+  expect(events).toEqual([]);
+});
+
 const OVERSIZED = 140 * 1024 * 1024;
 
 test("oversized captured source refuses before hooks, image and runtime work", async () => {

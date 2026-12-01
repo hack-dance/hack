@@ -982,12 +982,18 @@ macTest(
         expect(failed).toBeInstanceOf(HackCliError);
         expect(failed).toHaveProperty("code", "E_LIFECYCLE_FAILED");
         const message = String((failed as HackCliError).message);
-        expect(message).toContain("still stopping the project");
-        expect(message).toMatch(
-          recover
-            ? /run hack down --recover again\.$/
-            : /run hack down again\.$/
-        );
+        // HACK-2780: `down --recover` never takes over a live owner, so it
+        // names plain `hack down`, which does (an owner that never stops by
+        // itself included); plain `down` was itself the takeover.
+        if (recover) {
+          expect(message).toContain("its graph owner still runs");
+          expect(message).toMatch(
+            /Run hack down, which stops it with data retained\.$/
+          );
+        } else {
+          expect(message).toContain("still stopping the project");
+          expect(message).toMatch(/run hack down again\.$/);
+        }
       }
       expect(
         info.mock.calls.filter(
@@ -1728,5 +1734,142 @@ macTest(
     expect(result).toBe(0);
     expect(calls).toBe(0);
     expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+  }
+);
+
+// HACK-2780: a hook project's stop after a closed terminal completes
+// normally (its frontend ran the down hooks), and still exits 129.
+macTest(
+  "HACK-2780: a foreground up whose stop after SIGHUP completes normally exits 129",
+  async () =>
+    withOwnedProcessListeners("SIGHUP", async () => {
+      const selected = await fixture();
+      const entered = Promise.withResolvers<void>();
+      const result = tryNativeAuthoredCommand({
+        ...selected,
+        serve: (startup) =>
+          new Promise((resolve) => {
+            startup.signal?.addEventListener("abort", () => resolve(0), {
+              once: true,
+            });
+            entered.resolve();
+          }),
+      }).catch((error: unknown) => error);
+      await entered.promise;
+      process.emit("SIGHUP");
+      expect(await result).toBe(129);
+    })
+);
+
+macTest(
+  "HACK-2780: only plain down takes over a lost frontend's stop, and each refusal names the command that works",
+  async () => {
+    const selected = await fixture();
+    const {
+      NativeAuthoredDownBeforeFailedError,
+      NativeAuthoredTakeoverRequiredError,
+    } = await import("../src/backends/native-authored-stop-errors.ts");
+    const takeovers: boolean[] = [];
+    const run = (recover: boolean, failure: Error) =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        options: {
+          ...selected.options,
+          operation: "down",
+          ...(recover ? { recover: true } : {}),
+        },
+        serve: () => {
+          throw new Error("A stop cannot invoke startup.");
+        },
+        unreservedSelected: () => Promise.resolve(false),
+        nothingToRecover: () => Promise.resolve(false),
+        stoppedPoolRun: () => Promise.resolve("none"),
+        startStoppedPool: () => Promise.resolve(false),
+        stop: () => Promise.reject(new NativeAuthoredStopUnavailableError()),
+        recover: (value) => {
+          takeovers.push(value.takeover !== undefined);
+          return Promise.reject(failure);
+        },
+      }).catch((error: unknown) => error);
+    const required = await run(true, new NativeAuthoredTakeoverRequiredError());
+    expect(required).toHaveProperty("code", "E_LIFECYCLE_FAILED");
+    expect(String((required as HackCliError).message)).toContain(
+      "Run hack down (without --recover)"
+    );
+    const vetoed = await run(false, new NativeAuthoredDownBeforeFailedError());
+    expect(vetoed).toHaveProperty("code", "E_LIFECYCLE_FAILED");
+    const message = String((vetoed as HackCliError).message);
+    expect(message).toContain("nothing was stopped");
+    expect(message).toContain(
+      "Run hack down again to stop it without its down hooks"
+    );
+    expect(takeovers).toEqual([false, true]);
+  }
+);
+
+macTest(
+  "HACK-2780: ps names a lost foreground with the line and field, and only for an observed run",
+  async () => {
+    const selected = await fixture();
+    const { NATIVE_AUTHORED_FRONTEND_LOST_NOTE } = await import(
+      "../src/lib/native-authored-command.ts"
+    );
+    const { logger } = await import("../src/ui/logger.ts");
+    const observed = {
+      backend: "native",
+      status: "observed",
+      run: "a".repeat(32),
+      phase: "ready-observed",
+      items: [],
+    } as const;
+    const info = spyOn(logger, "info");
+    const written: string[] = [];
+    const write = spyOn(process.stdout, "write").mockImplementation(
+      (chunk: string | Uint8Array) => {
+        written.push(String(chunk));
+        return true;
+      }
+    );
+    try {
+      for (const [status, lost] of [
+        ["observed", true],
+        ["observed", false],
+        ["not_started", true],
+      ] as const) {
+        written.length = 0;
+        info.mockClear();
+        const code = await tryNativeAuthoredCommand({
+          ...selected,
+          options: { ...selected.options, operation: "ps", json: true },
+          observe: () =>
+            Promise.resolve(
+              status === "observed"
+                ? observed
+                : { ...observed, status, run: null, phase: null }
+            ),
+          frontendLost: () => Promise.resolve(lost),
+        });
+        expect(code).toBe(0);
+        const data = JSON.parse(written.join("")).data;
+        expect(data.frontend).toBe(
+          status === "observed" && lost ? "lost" : undefined
+        );
+      }
+      info.mockClear();
+      await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation: "ps" },
+        observe: () => Promise.resolve(observed),
+        frontendLost: () => Promise.resolve(true),
+      });
+      expect(
+        info.mock.calls.some(
+          ([input]) => input.message === NATIVE_AUTHORED_FRONTEND_LOST_NOTE
+        )
+      ).toBe(true);
+    } finally {
+      write.mockRestore();
+      info.mockRestore();
+    }
   }
 );

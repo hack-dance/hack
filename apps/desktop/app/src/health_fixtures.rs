@@ -122,6 +122,7 @@ fn report() -> Report {
         status,
         detail: detail.into(),
         remedy,
+        checks: Vec::new(),
     };
     let doc = |url: &str| Remedy::Doc(url.into());
     Report {
@@ -160,7 +161,9 @@ fn report() -> Report {
         ],
         cli_program: Some("/usr/bin/hack".into()),
         context: ExecutionContext::from_values(&[("HOME".into(), "/home/test-user".into())]).ok(),
+        routing_targets: None,
         force_cli_gate: false,
+        project_registry_read: false,
     }
 }
 

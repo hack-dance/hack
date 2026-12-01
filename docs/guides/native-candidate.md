@@ -639,7 +639,15 @@ bridge to the container's target port, after the graph is ready. The rules:
   `graph_port_publication` before VM boot, including detached `up`; keep those
   projects on the Compose backend.
 - One graph publishes at most 16 ports. Routes and published ports share the
-  pool's 32 application bridge sockets.
+  pool's application bridge sockets across every project. A fresh development
+  project pool normally has 16 application and eight dependency sockets, with
+  a combined maximum of 32. If spare sockets would exceed the boot command-line
+  budget, the pool uses the requested counts. A running pool keeps its count.
+  A selection above the pool's application capacity gets `bridge_conflict`.
+  When other assignments leave too few free, `hack up` returns
+  `bridge_capacity_exhausted` before startup hooks, image acquisition or graph
+  start. A targeted append can reuse its selected services' slots. Running
+  projects keep serving. Stop a project using the sockets or select fewer services.
 - Two active services, two graphs in the same pool, or a graph and any other
   host process cannot hold the same host port. Before graph admission, and again
   under the provider lease just before binding, native refuses a host port that
@@ -5207,15 +5215,43 @@ exit, then run the same command again. Closing the terminal (SIGHUP to the
 foreground group) is not a lost frontend: like Compose `hack up`, the frontend
 asks for the same retaining stop as Ctrl-C, waits for it and exits 129, and the
 project is stopped, not left running detached. An owner started by an earlier
-release does not watch its frontend; after its frontend is lost it keeps
-running, and `hack down` reports it as still stopping until it exits. A project
-with lifecycle hooks or host processes is not covered yet: its frontend runs the
-down hooks and owns the host processes, so its owner keeps serving after a lost
-frontend as before. The
-sequence is checked as the TLA+ model
+release does not watch its frontend and keeps running after its frontend is
+lost; when the wait ends, plain `hack down` takes over its stop as below
+(HACK-2780), and `hack down --recover` names plain `hack down`.
+
+A project with lifecycle hooks (`host.down.before`, `host.down.after`) or host
+processes keeps running after its foreground `hack up` is lost: `down.before`
+must succeed before native shutdown starts, and only a frontend may run it, so
+the owner never stops by itself (HACK-2780). `hack ps` shows its services as
+they are, with one line, "The foreground hack up of this project is gone; run
+hack down to stop it.", and `--json` adds `frontend: "lost"`. Plain `hack down`
+then takes over the lost frontend's stop, in the frontend's order. It proves the
+frontend gone (the owner was reparented away from it, or, for an owner started
+before this change, the frontend's admission lock is held by a dead process and
+the owner answers its authenticated status for this run) and holds the
+recovery locks. It runs `down.before` with the run's own inputs and hook
+selection, through the frontend's hook journal. A failed `down.before` vetoes
+the stop: nothing is stopped, and the refusal says the next `hack down` stops
+the project without its down hooks, as a second Ctrl-C would. Otherwise it asks
+the owner to stop with its own authenticated cleanup, stops the host processes
+through the same token-bound tmux adoption as the frontend, runs `down.after`
+and retires the frontend's records, so plain `hack up` starts again. Each hook
+runs at most once; a `hack down` that is interrupted resumes without running a
+hook again. A Ctrl-C during `down.before` cancels it, as a second Ctrl-C does in
+the frontend's own stop: nothing is stopped, the command says so, and the next
+`hack down` stops the project without its down hooks. If the project's hooks
+or project file changed since the run started, `down.before` is not run (the
+edited hooks never stand in for the run's own) and the refusal is the same as
+for a failed one; if they cannot be read at all, nothing runs or stops until
+they can. A down hook whose outcome is unknown, because an earlier
+`hack down` was interrupted while it ran, blocks the stop and keeps its evidence:
+Hack does not run it twice or guess its outcome. `hack down --recover` never takes over a live owner: its refusal
+names plain `hack down`. The sequence is checked as the TLA+ model
 `tests/models/tla/native-authored-lost-frontend`.
 
 ![down after a lost authored foreground](../reference/native-authored-lost-frontend.svg)
+
+![hack down takes over a lost hook project's stop](../reference/native-authored-hook-takeover.svg)
 
 If the runtime still cannot prove a same-boot recovery
 (`graph_live_owner_recovery`), the refusal keeps data and evidence and names the

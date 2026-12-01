@@ -55,9 +55,10 @@ usecase-beta
 These are example goals, not exclusive permissions or a hosted CI integration.
 
 v5 retired automatic instruction injection. Hack no longer writes `AGENTS.md` or
-`CLAUDE.md` sections, Cursor rules, session hooks or global skill copies, and
-`hack setup sync`, `hack setup cursor|claude|agents` and `hack agent prime` refuse
-with a retirement notice. Existing customized files are left alone. Ordinary
+`CLAUDE.md` sections, Cursor rules, session hooks or global skill copies.
+`hack agent prime` prints a retirement notice and exits 0. The retired `hack setup`
+subcommands `sync`, `cursor`, `claude` and `agents` return `E_USAGE` and exit 1.
+Existing customized files are left alone. Ordinary
 commands, `hack update` and `hack doctor --fix` never write agent files.
 
 Also gone: Hack Tickets, the built-in GitHub and Linear integrations, hosted

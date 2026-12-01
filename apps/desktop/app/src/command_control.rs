@@ -63,6 +63,16 @@ impl Drawer {
         self.visible
     }
 
+    /// Return the active control and whether its password prompt is visible.
+    pub(crate) fn running_control(&self) -> Option<(&str, bool)> {
+        self.last.as_ref().filter(|run| run.running()).map(|run| {
+            (
+                run.props.id.as_str(),
+                self.visible && run.waiting_for_password,
+            )
+        })
+    }
+
     pub(crate) fn waiting_for_password(&self, control_id: &str) -> bool {
         self.last
             .as_ref()
@@ -758,7 +768,7 @@ pub(crate) fn render_with_run(
                 .px(px(8.))
                 .rounded(radius::PANEL)
                 .hairline(p.border)
-                .when(running, |r| r.bg(p.surface_1))
+                .when(running, |r| r.bg(p.attention))
                 .child(command)
         })
         .child(run)
@@ -1128,7 +1138,7 @@ fn command_menu(
         .shadow_lg()
         .rounded(radius::PANEL)
         .hairline(p.border)
-        .bg(p.surface_1)
+        .bg(p.raised)
         .type_step(text::SMALL)
         .on_mouse_down_out(cx.listener(|app, _, _, cx| {
             if app.panels.command.menu {
@@ -1174,7 +1184,7 @@ fn command_menu(
 
 #[cfg(feature = "screenshots")]
 #[path = "command_screenshots.rs"]
-mod screenshots;
+pub(crate) mod screenshots;
 #[cfg(feature = "screenshots")]
 pub(crate) use screenshots::capture;
 

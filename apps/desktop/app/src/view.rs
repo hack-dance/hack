@@ -15,6 +15,8 @@ use gpui_kit::component::{
     ActiveTheme, Sizable as _,
     input::{Input, InputEvent, InputState},
 };
+#[cfg(all(test, feature = "screenshots", hack_terminal))]
+use gpui_kit::test::TestSupportExt as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, IntoElement, KeyBinding, ParentElement,
     Render, Styled, Task, Window, div, prelude::*, px,
@@ -26,6 +28,7 @@ use hack_desktop_core::source::{
 };
 
 use crate::doctor_view::Pane;
+use crate::setup_view::{evidence_status, routing_evidence};
 use hack_desktop_core::doctor::DoctorState as DoctorStateView;
 
 use hack_desktop_core::source::target_keys;
@@ -191,8 +194,12 @@ pub struct HackApp {
     pub(crate) hackd_evidence_seen: String,
     /// Setup checks (DESIGN.md section 2; `setup_view`).
     pub(crate) setup: hack_desktop_core::setup::Pane,
+    pub(crate) setup_flow: crate::setup_flow::Flow,
     #[cfg(hack_terminal)]
-    pub(crate) setup_command_check: Option<(crate::command_control::CommandRunId, String)>,
+    pub(crate) setup_command_check: Option<(
+        crate::command_control::CommandRunId,
+        crate::setup_flow::Step,
+    )>,
     /// The launch check has not reported yet: when it finds something to
     /// do, setup opens.
     pub(crate) setup_on_launch: bool,
@@ -291,6 +298,7 @@ impl HackApp {
             action_progress: std::collections::HashMap::new(),
             startup_timelines: std::collections::HashMap::new(),
             setup: Default::default(),
+            setup_flow: Default::default(),
             #[cfg(hack_terminal)]
             setup_command_check: None,
             setup_on_launch: live,
@@ -1223,8 +1231,7 @@ impl HackApp {
     }
 
     /// The status bar, naming the Hack CLI the app runs (`hack-next
-    /// 5.0.0-next.19 · prerelease`) and offering another install when one
-    /// was found (HACK-2283).
+    /// 5.0.0-next.19 · prerelease`) and offering another compatible install.
     fn status_bar_with_cli(
         &self,
         list: &ListView,
@@ -1233,19 +1240,36 @@ impl HackApp {
     ) -> gpui_kit::Div {
         let choice = self.source.cli_choice();
         let version = self.cli_label_for(list);
-        let other = choice.as_ref().and_then(|c| c.others().next().cloned());
+        let other = choice
+            .as_ref()
+            .and_then(|c| c.compatible_alternatives().next().cloned());
         let p = ui.p;
-        status_bar(self.status_items(list), version, ui).children(other.map(|o| {
-            let label = format!("Use {} ({})", o.name, o.channel.label());
+        let disconnected = disconnected_status(list);
+        let setup = (self.pane != Pane::Setup && disconnected.is_some()).then(|| {
             div()
-                .id("use-other-cli")
+                .id("status-setup")
                 .ml(space::S5)
                 .cursor_pointer()
-                .text_color(p.accent)
+                .text_color(p.text_primary)
                 .hover(|d| d.underline())
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.use_cli(&o.path, window, cx)))
-        }))
+                .child("Set up")
+                .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx)))
+        });
+        status_bar(self.status_items(list, disconnected), version, ui)
+            .children(setup)
+            .children(other.map(|o| {
+                let label = format!("Use {} ({})", o.name, o.channel.label());
+                div()
+                    .id("use-other-cli")
+                    .ml(space::S5)
+                    .cursor_pointer()
+                    .text_color(p.text_primary)
+                    .hover(|d| d.underline())
+                    .child(label)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.use_cli(&o.path, window, cx)),
+                    )
+            }))
     }
 
     /// The status bar's CLI label: `hack-next 5.0.0-next.19 · prerelease`.
@@ -1322,7 +1346,11 @@ impl HackApp {
             self.health = Default::default();
             // Setup's report and bound commands were the previous CLI's.
             self.setup.source_changed();
+            self.setup_flow = Default::default();
             if self.pane == Pane::Setup {
+                self.setup_flow.enter(crate::setup_flow::Screen::Step(
+                    crate::setup_flow::Step::Cli,
+                ));
                 self.load_setup(cx);
             } else if self.pane == Pane::Doctor {
                 self.load_doctor(cx);
@@ -1360,7 +1388,7 @@ impl HackApp {
         let p = ui.p;
         gpui_kit::component::TitleBar::new()
             .h(size::TITLE_BAR)
-            .bg(p.chrome)
+            .bg(p.title_bar())
             .border_color(p.border)
             .child(
                 div()
@@ -1375,26 +1403,28 @@ impl HackApp {
                             .child("Hack"),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("search")
-                            .w(size::SEARCH_W)
-                            .h(px(24.))
-                            .rounded(radius::CONTROL)
-                            .bg(p.surface)
-                            .hairline(p.border_strong)
-                            .child(
-                                Input::new(&self.search)
-                                    .appearance(false)
-                                    .small()
-                                    .cleanable(true)
-                                    .prefix(hack_desktop_ui::components::icon(
-                                        Glyph::Search,
-                                        size::ICON,
-                                        p.text_muted,
-                                    )),
-                            ),
-                    )
+                    .when(self.pane != Pane::Setup, |d| {
+                        d.child(
+                            div()
+                                .id("search")
+                                .w(size::SEARCH_W)
+                                .h(px(24.))
+                                .rounded(radius::CONTROL)
+                                .bg(p.surface)
+                                .hairline(p.border_strong)
+                                .child(
+                                    Input::new(&self.search)
+                                        .appearance(false)
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(hack_desktop_ui::components::icon(
+                                            Glyph::Search,
+                                            size::ICON,
+                                            p.text_muted,
+                                        )),
+                                ),
+                        )
+                    })
                     .child(div().w(space::S6)),
             )
     }
@@ -1430,8 +1460,13 @@ impl HackApp {
             Phase::Ready => {
                 projects = projects.child(self.project_tree(list, ui, cx));
             }
-            Phase::Empty | Phase::CliMissing | Phase::Error { .. } => {}
+            Phase::Empty
+            | Phase::CliMissing
+            | Phase::CliUnsupported { .. }
+            | Phase::Error { .. } => {}
         }
+        let routing = self.routing_status();
+        let hackd = self.hackd_sidebar_status();
         let machine = div()
             .flex_none()
             .flex()
@@ -1444,29 +1479,31 @@ impl HackApp {
                     "routing",
                     Glyph::Globe,
                     "Routing and DNS",
-                    dot(self.routing_status().unwrap_or(Status::Unknown), ui),
+                    dot(routing, ui),
                     ui,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.open_doctor(None, cx))),
+                .aria_label(format!(
+                    "Routing and DNS: {}",
+                    machine_status_label(routing)
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.open_doctor(None, cx)))
+                .map(|row| {
+                    #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                    let row = row.test_support();
+                    row
+                }),
             )
-            .child({
-                let tone = self
-                    .hackd_card()
-                    .map(|c| c.tone)
-                    .or_else(|| self.hackd_tone_from_snapshot());
-                machine_row(
-                    "hackd",
-                    Glyph::Power,
-                    "hackd",
-                    dot(
-                        tone.map_or(Status::Unknown, crate::machine_view::status_of),
-                        ui,
-                    ),
-                    ui,
-                )
-                .when(self.pane == Pane::Hackd, |d| d.bg(p.surface_1))
-                .on_click(cx.listener(|this, _, _, cx| this.open_hackd(cx)))
-            })
+            .child(
+                machine_row("hackd", Glyph::Power, "hackd", dot(hackd, ui), ui)
+                    .aria_label(format!("hackd: {}", machine_status_label(hackd)))
+                    .when(self.pane == Pane::Hackd, |d| d.bg(p.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.open_hackd(cx)))
+                    .map(|row| {
+                        #[cfg(all(test, feature = "screenshots", hack_terminal))]
+                        let row = row.test_support();
+                        row
+                    }),
+            )
             .child(
                 machine_row(
                     "upgrade",
@@ -1475,7 +1512,7 @@ impl HackApp {
                     dot(self.upgrade_status(), ui),
                     ui,
                 )
-                .when(self.pane == Pane::Upgrade, |d| d.bg(p.surface_1))
+                .when(self.pane == Pane::Upgrade, |d| d.bg(p.selection))
                 .on_click(cx.listener(|this, _, _, cx| this.open_upgrade(cx))),
             )
             .child(
@@ -1498,7 +1535,7 @@ impl HackApp {
                     self.doctor_trailing(list, ui),
                     ui,
                 )
-                .when(self.pane == Pane::Doctor, |d| d.bg(p.surface_1))
+                .when(self.pane == Pane::Doctor, |d| d.bg(p.selection))
                 .on_click(cx.listener(|this, _, _, cx| this.open_doctor(None, cx))),
             );
         div()
@@ -1566,17 +1603,70 @@ impl HackApp {
         self.resource_disk = hack_desktop_core::fixtures::native_disk_usage(name);
     }
 
-    /// Routing and DNS: from the last completed Doctor run when there is
-    /// one, else from Doctor checks in the snapshot. `None` (a ring) until
-    /// either has reported.
-    fn routing_status(&self) -> Option<Status> {
-        if let DoctorStateView::Loaded(v) = &self.doctor.result {
-            return routing_from_doctor(v);
+    fn hackd_sidebar_status(&self) -> Status {
+        if self.pane == Pane::Setup
+            && let Some(card) = self
+                .setup
+                .report
+                .cards
+                .iter()
+                .find(|card| card.id == "daemon")
+        {
+            return evidence_status(card.status).0;
         }
-        let checks = &self.model.snapshot()?.doctor.as_ref()?.checks;
-        hack_desktop_ui::window::routing_status(
-            checks.iter().map(|c| (c.id.as_str(), c.status.as_str())),
-        )
+        self.hackd_card()
+            .map(|card| card.tone)
+            .or_else(|| self.hackd_tone_from_snapshot())
+            .map_or(Status::Unknown, crate::machine_view::status_of)
+    }
+
+    /// Setup owns its visible cards and dots. Elsewhere use the newest
+    /// current report, ordered by read start so a slow older Doctor run
+    /// cannot replace a post-command Setup check.
+    fn routing_status(&self) -> Status {
+        let setup = routing_evidence(&self.setup.report).map(|s| evidence_status(s).0);
+        if self.pane == Pane::Setup
+            && let Some(status) = setup
+        {
+            return status;
+        }
+
+        let now = Instant::now();
+        let setup = setup
+            .zip(self.setup.routing_observed_at)
+            .filter(|&(_, at)| {
+                self.model.project_list_readable()
+                    && now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
+                    && self.model.snapshot().is_some_and(|snapshot| {
+                        self.setup.report.routing_matches(&snapshot.projects)
+                    })
+            });
+        let doctor = self.doctor.fresh_observation(now);
+        if let Some((status, start)) = setup
+            && doctor.is_none_or(|other| start >= other)
+        {
+            return status;
+        }
+        if doctor.is_some() {
+            return match &self.doctor.result {
+                DoctorStateView::Loaded(view) => routing_from_doctor(view),
+                _ => None,
+            }
+            .unwrap_or(Status::Unknown);
+        }
+        self.model
+            .snapshot()
+            .filter(|_| self.model.project_list_readable())
+            .and_then(|snapshot| snapshot.doctor.as_ref())
+            .and_then(|report| {
+                hack_desktop_ui::window::routing_status(
+                    report
+                        .checks
+                        .iter()
+                        .map(|c| (c.id.as_str(), c.status.as_str())),
+                )
+            })
+            .unwrap_or(Status::Unknown)
     }
 
     /// The Doctor row's trailing mark (see [`doctor_mark`]).
@@ -2173,9 +2263,16 @@ impl HackApp {
         })
     }
 
-    fn status_items(&self, list: &ListView) -> Vec<(Option<Status>, String)> {
-        if list.cli_version.is_none() {
-            return vec![(None, "not connected".into())];
+    fn status_items(
+        &self,
+        list: &ListView,
+        disconnected: Option<(Status, String)>,
+    ) -> Vec<(Option<Status>, String)> {
+        if let Some((status, detail)) = disconnected {
+            return vec![(Some(status), detail)];
+        }
+        if matches!(list.phase, Phase::Loading) {
+            return vec![(None, "Checking Hack…".into())];
         }
         let c = list.counts;
         let always_on = list
@@ -2203,16 +2300,53 @@ impl HackApp {
             (Status::Running, "engine ok")
         };
         items.push((Some(engine.0), engine.1.into()));
-        if banners.iter().any(|b| matches!(b, Banner::DaemonOff)) {
-            items.push((Some(Status::Stopped), "hackd off".into()));
-        } else if banners
-            .iter()
-            .any(|b| matches!(b, Banner::DaemonMismatch { .. }))
-        {
-            items.push((Some(Status::Degraded), "hackd mismatch".into()));
-        }
         items
     }
+}
+
+fn machine_status_label(status: Status) -> &'static str {
+    match status {
+        Status::Running => "Passed",
+        Status::Degraded => "Needs attention",
+        Status::Failed => "Failed",
+        Status::Unknown => "Unknown",
+        Status::Busy => "In progress",
+        Status::Stopped => "Off",
+    }
+}
+
+fn disconnected_status(list: &ListView) -> Option<(Status, String)> {
+    let cause = match &list.phase {
+        Phase::CliMissing => (Status::Unknown, "Hack CLI not found".into()),
+        Phase::CliUnsupported { version } => {
+            (Status::Degraded, format!("Hack {version} · needs Hack 5"))
+        }
+        _ => {
+            if let Some(cause) = list.banners.iter().find_map(|banner| match banner {
+                Banner::DaemonOff => Some((Status::Stopped, "hackd not running")),
+                Banner::DaemonUnreadable => Some((Status::Unknown, "Couldn't check hackd")),
+                Banner::DaemonMismatch { .. } => Some((Status::Degraded, "hackd version mismatch")),
+                Banner::DaemonReadFailed { .. } => {
+                    Some((Status::Unknown, "Couldn't read projects from hackd"))
+                }
+                Banner::SharedHome { .. } => {
+                    Some((Status::Degraded, "hackd belongs to another Hack install"))
+                }
+                _ => None,
+            }) {
+                return Some((cause.0, cause.1.into()));
+            }
+            match &list.phase {
+                Phase::Error { code, .. } if code == "E_APP_CONTEXT" => (
+                    Status::Unknown,
+                    "Couldn't check the Hack CLI environment".into(),
+                ),
+                Phase::Error { .. } => (Status::Unknown, "Couldn't check the Hack CLI".into()),
+                _ => return None,
+            }
+        }
+    };
+    Some(cause)
 }
 
 impl HackApp {
@@ -2307,7 +2441,9 @@ impl Render for HackApp {
         let list = self.model.list();
         let mut ui = self.ui(cx);
         let projects_open = self.pane == Pane::Project && list.phase == Phase::Ready;
-        if projects_open {
+        if self.pane == Pane::Setup {
+            ui.p = Palette::setup(ui.p.mode);
+        } else if projects_open {
             ui.p = Palette::projects(ui.p.mode);
         }
         if self.model.selected_service().is_none() || self.pane != Pane::Project {
@@ -2317,6 +2453,27 @@ impl Render for HackApp {
         self.sync_service_logs(cx);
         #[cfg(hack_terminal)]
         self.reconcile_selected_service_panel(window, cx);
+        let root = div()
+            .id("hack-window")
+            .key_context("HackWindow")
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .map(|root| self.service_handlers(root, cx))
+            .map(|root| self.terminal_handlers(root, cx))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(if projects_open { p.chrome } else { p.window })
+            .text_color(p.text_primary)
+            .font_family(ui.font.clone())
+            .child(self.title_bar(&ui));
+
+        // Setup renders independently of the project list phase.
+        if self.pane == Pane::Setup {
+            crate::follow_up_view::reconcile(self, &list);
+            return root.child(crate::setup_screen::render(self, &ui, window, cx));
+        }
         let follow_up = if self.pane == Pane::Project {
             crate::follow_up_view::render(self, &list, &ui, cx)
         } else {
@@ -2329,8 +2486,6 @@ impl Render for HackApp {
             _ if self.pane == Pane::ErrorsSheet => {
                 crate::health_fixtures::errors(self, &ui, window, cx)
             }
-            // Setup applies whatever the project list shows, a missing CLI
-            // included.
             _ if self.pane == Pane::Resources
                 && (self.live || self.resource_inventory.report.is_some()) =>
             {
@@ -2339,16 +2494,16 @@ impl Render for HackApp {
             _ if self.pane == Pane::Resources => crate::resources_view::render(self, &ui, cx),
             _ if self.pane == Pane::Hackd => crate::machine_view::render(self, &ui, cx),
             _ if self.pane == Pane::Upgrade => crate::upgrade_view::render(self, &ui, cx),
-            _ if self.pane == Pane::Setup => crate::setup_view::render(self, &ui, cx),
             // Machine checks matter most before any project exists, so the
             // Doctor pane renders for an empty registry too.
             // Diagnostics are most useful when the project list fails.
             _ if self.pane == Pane::Doctor => crate::doctor_view::render(self, &ui, window, cx),
-            Phase::CliMissing => empty_pane(
+            Phase::CliMissing => crate::setup_screen::not_connected(&ui, cx),
+            Phase::CliUnsupported { version } => empty_pane(
                 Glyph::CircleAlert,
-                "Hack CLI not found",
-                "The app runs the hack command for everything. Install it, then reopen the app.",
-                Some("brew install hack-dance/tap/hack"),
+                "Hack 5 required",
+                hack_desktop_core::setup::unsupported_cli_detail(version),
+                None,
                 &ui,
             )
             .into_any_element(),
@@ -2356,9 +2511,7 @@ impl Render for HackApp {
                 Glyph::CircleAlert,
                 "Could not read projects",
                 format!("{message} ({code})"),
-                self.model
-                    .daemon_recovery()
-                    .is_none()
+                (self.model.daemon_recovery().is_none() && code != "E_APP_DAEMON_UNREADABLE")
                     .then_some("hack projects --json"),
                 &ui,
             )
@@ -2430,32 +2583,17 @@ impl Render for HackApp {
                     .child(main),
             )
             .children(command_drawer);
-        div()
-            .id("hack-window")
-            .key_context("HackWindow")
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.search.update(cx, |s, cx| s.focus(window, cx));
-            }))
-            .map(|root| self.service_handlers(root, cx))
-            .map(|root| self.terminal_handlers(root, cx))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(if projects_open { p.chrome } else { p.surface })
-            .text_color(p.text_primary)
-            .font_family(ui.font.clone())
-            .child(self.title_bar(&ui))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when(!sheet, |d| d.child(self.sidebar(&list, &ui, cx)))
-                    .child(right_pane),
-            )
-            .when(!sheet, |d| {
-                d.child(self.status_bar_with_cli(&list, &ui, cx))
-            })
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .when(!sheet, |d| d.child(self.sidebar(&list, &ui, cx)))
+                .child(right_pane),
+        )
+        .when(!sheet, |d| {
+            d.child(self.status_bar_with_cli(&list, &ui, cx))
+        })
     }
 }
 
@@ -2642,6 +2780,23 @@ mod tests {
     }
 
     #[test]
+    fn footer_distinguishes_missing_unsupported_and_unreachable() {
+        let label = |list: &ListView| disconnected_status(list).unwrap().1;
+        assert_eq!(label(&list(Fixture::CliMissing)), "Hack CLI not found");
+
+        let mut model = AppModel::new();
+        model.apply(Event::Refreshed(Err(SourceError::CliUnsupported {
+            version: "4.3.1".into(),
+        })));
+        assert_eq!(label(&model.list()), "Hack 4.3.1 · needs Hack 5");
+
+        model.apply(Event::Refreshed(Err(SourceError::DaemonUnreadable)));
+        assert_eq!(label(&model.list()), "Couldn't check hackd");
+        assert_eq!(model.daemon_recovery(), None);
+        assert_eq!(label(&list(Fixture::DaemonDown)), "hackd not running");
+    }
+
+    #[test]
     fn routing_follows_the_completed_doctor_run() {
         let DoctorStateView::Loaded(v) = &loaded(Fixture::Doctor).result else {
             panic!("doctor fixture loads");
@@ -2681,6 +2836,152 @@ mod tests {
         assert_eq!(
             doctor_mark(&never, &m.list()),
             DoctorMark::Dot(Status::Unknown)
+        );
+    }
+}
+
+#[cfg(all(test, feature = "screenshots", hack_terminal))]
+mod machine_status_render_tests {
+    use super::*;
+    use crate::command_control::screenshots::tests::{assert_rendered_status, open};
+    use hack_desktop_core::models::{DoctorCheck, DoctorReport};
+    use hack_desktop_core::{
+        doctor::{DoctorRun, Finish},
+        setup::Status,
+    };
+
+    #[test]
+    fn sidebar_drops_cached_setup_dns_after_a_project_is_registered() {
+        let (mut cx, window, app) = open(1);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.show_project();
+                cx.notify();
+            })
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            "routing",
+            "Routing and DNS: Needs attention",
+            None,
+        );
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut snapshot = app.model.snapshot().unwrap().clone();
+                snapshot.doctor = None;
+                snapshot
+                    .projects
+                    .projects
+                    .push(hack_desktop_core::models::ProjectRow {
+                        name: "new-project".into(),
+                        backend: Some("native".into()),
+                        repo_root: Some("/work/new-project".into()),
+                        ..Default::default()
+                    });
+                app.model.apply(Event::Refreshed(Ok(snapshot)));
+                cx.notify();
+            })
+        });
+        assert_rendered_status(&mut cx, window, "routing", "Routing and DNS: Unknown", None);
+    }
+
+    #[test]
+    fn rendered_dns_tracks_a_fresh_setup_check_and_rejects_older_and_stale_reads() {
+        let (mut cx, window, app) = open(1);
+        assert_rendered_status(
+            &mut cx,
+            window,
+            ("setup-progress", crate::setup_flow::Step::Domains.index()),
+            "Local domains: Needs attention",
+            Some("Local domains need attention."),
+        );
+        let warn = DoctorRun::machine(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                native_pool: None,
+                id: "resolver:hack".into(),
+                status: "warn".into(),
+                detail: "Resolver missing".into(),
+                fix: None,
+            }],
+            ..Default::default()
+        }));
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let older_doctor = a.doctor.begin(Some(&[]));
+                let stale_setup = a.setup.begin();
+                let generation = a.setup.begin();
+                let before = a.setup.report.clone();
+                let mut after = before.clone();
+                after
+                    .cards
+                    .iter_mut()
+                    .find(|card| card.id == "routing")
+                    .unwrap()
+                    .status = Status::Passed;
+                a.setup_checked(generation, after, cx);
+                a.setup_checked(stale_setup, before, cx);
+                assert_eq!(
+                    a.doctor.finish(
+                        older_doctor,
+                        std::slice::from_ref(&warn),
+                        Some(&[]),
+                        Instant::now()
+                    ),
+                    Finish::Applied
+                );
+            })
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            ("setup-progress", crate::setup_flow::Step::Domains.index()),
+            "Local domains: Passed",
+            Some("Local domains are set up."),
+        );
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.show_project();
+                cx.notify();
+            })
+        });
+        assert_rendered_status(&mut cx, window, "routing", "Routing and DNS: Passed", None);
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let newer_doctor = a.doctor.begin(None);
+                assert_eq!(
+                    a.doctor.finish(
+                        newer_doctor,
+                        std::slice::from_ref(&warn),
+                        Some(&[]),
+                        Instant::now()
+                    ),
+                    Finish::AppliedStale
+                );
+                cx.notify();
+            })
+        });
+        assert_rendered_status(&mut cx, window, "routing", "Routing and DNS: Passed", None);
+
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let newer_doctor = a.doctor.begin(Some(&[]));
+                assert_eq!(
+                    a.doctor
+                        .finish(newer_doctor, &[warn], Some(&[]), Instant::now()),
+                    Finish::Applied
+                );
+                cx.notify();
+            })
+        });
+        assert_rendered_status(
+            &mut cx,
+            window,
+            "routing",
+            "Routing and DNS: Needs attention",
+            None,
         );
     }
 }

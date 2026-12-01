@@ -1,6 +1,6 @@
 //! Setup I/O, separate from the pure evidence model. No observer starts a service.
 use crate::{
-    setup::{self, Report, SafeAction},
+    setup::{self, CheckScope, Report, SafeAction},
     source::{DoctorTarget, LiveSource},
 };
 use std::time::{Duration, Instant};
@@ -8,11 +8,21 @@ use std::time::{Duration, Instant};
 impl LiveSource {
     /// One bounded setup refresh, including native observations and doctor.
     pub fn read_setup(&self) -> Report {
-        self.read_setup_within(Duration::from_secs(120))
+        self.read_setup_for(CheckScope::Full)
+    }
+
+    pub fn read_setup_for(&self, scope: CheckScope) -> Report {
+        let mut report = self.read_setup_scoped(scope, Duration::from_secs(120));
+        report.cards.retain(|card| scope.includes(&card.id));
+        report
     }
 
     /// Budget seam for bounded adapter tests; live callers use `read_setup`.
     pub fn read_setup_within(&self, budget: Duration) -> Report {
+        self.read_setup_scoped(CheckScope::Full, budget)
+    }
+
+    fn read_setup_scoped(&self, scope: CheckScope, budget: Duration) -> Report {
         let deadline = Instant::now() + budget;
         let left = || {
             deadline
@@ -54,22 +64,37 @@ impl LiveSource {
         } else {
             runner.version(Duration::from_secs(5).min(left()))
         };
-        // Missing CLI is decisive; no reason to attempt other subprocesses.
-        if cli.is_err() {
-            let reason = cli
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let mut report = setup::derive(
-                Err(&reason),
-                None,
-                None,
-                None,
-                &[],
-                setup::Platform::current(),
-            );
-            report.force_cli_gate = matches!(cli, Err(crate::runner::RunError::NotFound));
+        // Only a confirmed compatible CLI may read any subsequent checks.
+        let cli = match cli {
+            Ok(version) if setup::supported_cli(&version) => version,
+            Ok(version) => {
+                return setup::derive(
+                    Ok(&version),
+                    None,
+                    None,
+                    None,
+                    &[],
+                    setup::Platform::current(),
+                );
+            }
+            Err(error) => {
+                let mut report = setup::derive(
+                    Err(&error.to_string()),
+                    None,
+                    None,
+                    None,
+                    &[],
+                    setup::Platform::current(),
+                );
+                report.force_cli_gate = matches!(error, crate::runner::RunError::NotFound);
+                return report;
+            }
+        };
+        if scope == CheckScope::Cli {
+            let mut report =
+                setup::derive(Ok(&cli), None, None, None, &[], setup::Platform::current());
+            report.cli_program = selected.ok();
+            report.context = context.ok();
             return report;
         }
         let daemon = if left().is_zero() {
@@ -81,11 +106,18 @@ impl LiveSource {
         // only a matching daemon snapshot is allowed, including during setup.
         let client = self.effective_daemon(daemon.as_ref());
         let socket = client.as_ref().and_then(|d| d.status().ok());
+        let check_projects = matches!(
+            scope,
+            CheckScope::Full | CheckScope::Docker | CheckScope::Network
+        );
         let mut projects = socket
             .as_ref()
             .filter(|s| {
+                if !check_projects {
+                    return false;
+                }
                 // Equal versions, or ones the CLI reports as compatible.
-                cli.as_ref().is_ok_and(|v| v == &s.version)
+                cli == s.version
                     || daemon
                         .as_ref()
                         .and_then(|d| d.get("api_compatible"))
@@ -94,7 +126,9 @@ impl LiveSource {
             })
             .and(client.as_ref())
             .and_then(|d| d.projects().ok());
-        if let Some(p) = &mut projects {
+        if matches!(scope, CheckScope::Full | CheckScope::Docker)
+            && let Some(p) = &mut projects
+        {
             for row in p.projects.iter_mut().filter(|p| p.is_native()) {
                 if row.status != "missing"
                     && let Some(root) = &row.repo_root
@@ -112,23 +146,32 @@ impl LiveSource {
                 }
             }
         }
-        let targets = projects
-            .as_ref()
-            .map(DoctorTarget::from_projects)
-            .unwrap_or_default();
-        // These machine routing/trust cards describe Compose exclusively;
-        // project observers below still choose each project's own backend.
-        let observer = LiveSource::new(
-            runner.clone().with_env("HACK_RUNTIME_BACKEND", "compose"),
-            None,
-        );
-        let runs = observer.doctor_runs_within(
-            &targets,
-            Duration::from_secs(90).min(left()),
-            Duration::from_secs(60),
-        );
+        let runs = if check_projects {
+            let mut targets = projects
+                .as_ref()
+                .map(DoctorTarget::from_projects)
+                .unwrap_or_default();
+            match scope {
+                CheckScope::Docker => targets.clear(),
+                CheckScope::Network => targets.retain(|target| target.native),
+                _ => {}
+            }
+            // Machine routing/trust describe Compose. Project observers choose
+            // their own backend when the scope needs their Doctor evidence.
+            let observer = LiveSource::new(
+                runner.clone().with_env("HACK_RUNTIME_BACKEND", "compose"),
+                None,
+            );
+            observer.doctor_runs_within(
+                &targets,
+                Duration::from_secs(90).min(left()),
+                Duration::from_secs(60),
+            )
+        } else {
+            Vec::new()
+        };
         let mut report = setup::derive(
-            cli.as_deref().map_err(|_| "CLI unavailable"),
+            Ok(&cli),
             projects.as_ref(),
             socket.as_ref().map(|d| d.version.as_str()),
             daemon.as_ref(),
@@ -141,11 +184,11 @@ impl LiveSource {
         // A hackd at another version that another install's CLI also uses
         // (they share this home): never offer to restart it, which would
         // replace that install's daemon. Same rule as the project list.
-        if let (Ok(cli_version), Some(running), Some(client)) = (&cli, &socket, &client)
-            && running.version != *cli_version
+        if let (Some(running), Some(client)) = (&socket, &client)
+            && running.version != cli
             && let Some(other) = self.install_sharing(&runner, client.socket())
         {
-            setup::mark_shared_home(&mut report, &running.version, cli_version, &other);
+            setup::mark_shared_home(&mut report, &running.version, &cli, &other);
         }
         // Copy commands run the checked CLI with its checked context, never
         // whichever `hack` the user's terminal finds first.

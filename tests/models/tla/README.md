@@ -2133,7 +2133,7 @@ writes the recovery intent and begins the recovery (`Begin`), and may be killed 
 (`Kill`), which leaves the intent. The user may then run `hack down` (`Down`),
 `hack down --recover` (`DownRecover`), a plain `runtime down` (`PoolDown`) or
 `runtime down --force` (`PoolForce`), and follows each refusal's named command
-(`Follow`). The VM may also crash or the host sleep (`Crash`), which stops the pool
+(`Follow`). The VM may also crash or the host reboot (`Crash`), which stops the pool
 without any guard. `kind` is `plain`, or `data` for a run that no cleanup from an ended
 boot admits; on a stopped pool its `down --recover` gives the named `unsupported`
 refusal and starts no pool. `GuardPending` is the plain `runtime down` refusal over an unfinished

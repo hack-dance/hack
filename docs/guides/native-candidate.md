@@ -1057,7 +1057,7 @@ was killed part way, by a closed terminal or `kill`. It refuses with
 stderr line names each run's project (and `--branch`) and the command that finishes it:
 `hack-next down --recover` in that project (when the runtime does not know its
 launcher, `hack down --recover`, or `hack-next down --recover` through the channel).
-Only a recovery of the boot that runs is unfinished: after a VM crash or a host sleep
+Only a recovery of the boot that runs is unfinished: after a VM crash or a host reboot
 the pool has already stopped, and a plain `runtime down` stays allowed. A recovery is
 unfinished when the run's receipt belongs to this boot and the run's directory holds a
 native recovery journal that has not recorded its completion or a staging file of one,

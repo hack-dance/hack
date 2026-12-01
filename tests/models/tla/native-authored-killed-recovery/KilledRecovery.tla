@@ -23,7 +23,7 @@
 \*                (nativeAuthoredStoppedPoolRun with recoveryPending); before,
 \*                a run whose receipt already read `removed` got no pool start
 \*                and the recovery refused, naming nothing that worked
-\*   Crash        the VM dies or the host sleeps; the pool stops and its boot
+\*   Crash        the VM dies or the host reboots; the pool stops and its boot
 \*                ends, never forced. A plain `runtime down` refuses only for a
 \*                recovery of the boot that runs (`pending_recovery_runs`), so
 \*                after a crash nothing guards and nothing needs to

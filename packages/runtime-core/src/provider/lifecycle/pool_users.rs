@@ -488,6 +488,37 @@ fn authored_intent_paths(project_dir: &Path, branch: &serde_json::Value) -> Opti
     ])
 }
 
+/// The CLI's own bounds on its recovery intent (`LIMIT` in
+/// native-authored-project-recovery.ts).
+const AUTHORED_INTENT_LIMIT: u64 = 64 * 1024;
+
+/// Read the CLI's recovery intent from the user's project without following a
+/// symlink or waiting on a FIFO, and never past its size bound, so a special or large
+/// file there cannot hold `runtime down` under its lease. Its link count and mode are
+/// not checked: during a recovery the CLI keeps a hard-linked archive of it (two
+/// links), and this read only observes. `None` for anything else.
+fn read_authored_intent(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > AUTHORED_INTENT_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(AUTHORED_INTENT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > AUTHORED_INTENT_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// Whether the native-authored project instance of this run holds the CLI's own
 /// recovery intent for this run (HACK-2823). Best effort and fail-open: the project
 /// directory belongs to the user, not to this home, so a run with no inventory
@@ -506,14 +537,13 @@ fn authored_recovery_pending(run_dir: &Path, run: &str) -> bool {
     if present(&staging) == Some(true) {
         return true;
     }
-    let Ok(bytes) = fs::read(&intent) else {
+    let Some(value) = read_authored_intent(&intent) else {
         return false;
     };
     // The intent names its run once it has selected one; before that it is this
     // instance's only recovery.
-    serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|value| value["record"]["native"]["run"].as_str().map(str::to_owned))
+    value["record"]["native"]["run"]
+        .as_str()
         .is_none_or(|named| named == run)
 }
 
@@ -618,7 +648,8 @@ pub(super) const POOL_IN_USE: &str = "project_share_pool_in_use";
 /// Refuse unless nothing uses the running pool live, so stopping it loses nothing but
 /// a boot (HACK-2535): no graph run whose receipt is live (`live_graph_runs`: running,
 /// starting, restoring, restarting, stopping, or a failed start that kept its services), no
-/// pending dead-owner recovery, and no interactive exec session. Retained and removed
+/// pending dead-owner recovery, no unfinished recovery of the boot that runs
+/// (`pending_recovery_runs`, HACK-2823), and no interactive exec session. Retained and removed
 /// runs hold no containers and do not count. Anything unreadable refuses. An active
 /// image build is checked by `runtime down` itself, under the same lease.
 pub(super) fn require_idle(state_root: &Path) -> Result<(), CandidateError> {
@@ -1170,6 +1201,26 @@ mod tests {
         // Before it selects a run, the intent is this instance's only recovery.
         fs::write(&intent, b"{}").unwrap();
         assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        // The CLI keeps a hard-linked archive of its intent while it recovers: two
+        // links still count.
+        let archive = intent.with_extension("archive");
+        fs::hard_link(&intent, &archive).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::remove_file(&archive).unwrap();
+        fs::remove_file(&intent).unwrap();
+        // A FIFO, a symlink or an oversized file there is not read (and never waited
+        // on): it counts as none, as an unreadable project does.
+        let path = std::ffi::CString::new(intent.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&intent).unwrap();
+        let target = project.join("elsewhere.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &intent).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&intent).unwrap();
+        fs::write(&intent, vec![b' '; 64 * 1024 + 1]).unwrap();
+        refuse_live_runs(&home.0).unwrap();
         fs::remove_file(&intent).unwrap();
         fs::write(&staging, b"{}").unwrap();
         assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));

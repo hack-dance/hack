@@ -1715,7 +1715,7 @@ fn report_interrupted_runs(candidate: &Candidate, result: &RuntimeStatus) {
     }
     if let Some(line) = interrupted_recoveries_line(
         result.interrupted_recoveries.as_deref(),
-        launcher(),
+        &recover_command(),
         |run| hack_runtime_core::provider::run_project(candidate, run),
     ) {
         eprintln!("{line}");

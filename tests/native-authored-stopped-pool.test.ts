@@ -348,6 +348,22 @@ test("HACK-2823: a removed run of an ended boot with an interrupted recovery get
       started ? [NATIVE_AUTHORED_STOPPED_POOL_NOTICE] : []
     );
   }
+  // A run no cleanup from an ended boot admits gets the named refusal and no
+  // pool start, as a run that is not removed does.
+  {
+    const { calls, invoke } = invoker(stopped, () =>
+      boot({ phase: "removed", ended_boot_recoverable: false })
+    );
+    const refusal = await startStoppedPoolForAuthoredRecovery({
+      runtime,
+      projectRoot,
+      run: () => Promise.resolve(RUN),
+      invoke,
+      recoveryPending: () => Promise.resolve(true),
+    }).catch((error: unknown) => error);
+    expect(isNativeAuthoredEndedBootRefusal(refusal)).toBe(true);
+    expect(calls).toEqual([["runtime", "status", "--json"], BOOT]);
+  }
   // A run of the current boot is never started for, pending or not, and the
   // intent is not even read.
   const { calls, invoke } = invoker(stopped, () =>

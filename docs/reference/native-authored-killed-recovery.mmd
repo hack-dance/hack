@@ -7,6 +7,7 @@ stateDiagram-v2
     classDef ok stroke-width:1.6px
     classDef wait stroke-width:1.6px
     classDef fail stroke-width:1.6px
+    classDef idle stroke-width:1.6px
 
     [*] --> recovering : Begin [hack down]
     recovering --> done : Finish [pool running]
@@ -16,7 +17,10 @@ stateDiagram-v2
     pending --> recovering : DownRecover [pool running]
     pending --> pending : PoolDown [refused]
     pending --> stopped : PoolForce, --force
+    recovering --> stopped : Crash [VM died]
     stopped --> recovering : DownRecover [starts pool]
+    stopped --> unsupported : DownRecover [data run]
+    unsupported --> [*]
     done --> [*]
 
     note right of pending
@@ -29,7 +33,7 @@ stateDiagram-v2
     end note
     note right of stopped
         INV NoPlainStopUnderRecovery:
-        only --force stops the pool.
+        only --force or a crash.
     end note
 
     class recovering live
@@ -37,3 +41,4 @@ stateDiagram-v2
     class refused wait
     class stopped fail
     class done ok
+    class unsupported idle

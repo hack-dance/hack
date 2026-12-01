@@ -1563,7 +1563,7 @@ fn runtime_down(candidate: &Candidate, live: LiveRuns) -> Result<RuntimeStatus, 
         }) {
             eprintln!("{line}");
         }
-        if let Some(line) = pending_recovery_refusal_line(error, launcher(), |run| {
+        if let Some(line) = pending_recovery_refusal_line(error, &recover_command(), |run| {
             hack_runtime_core::provider::run_project(candidate, run)
         }) {
             eprintln!("{line}");
@@ -1571,13 +1571,18 @@ fn runtime_down(candidate: &Candidate, live: LiveRuns) -> Result<RuntimeStatus, 
     })
 }
 
-/// The command a user runs Hack with, for lines that name one (HACK-2823): the
-/// launcher a candidate entrypoint records, otherwise `hack`.
-fn launcher() -> &'static str {
-    match std::env::var("HACK_CANDIDATE_ENTRYPOINT").as_deref() {
-        Ok("hack-next") => "hack-next",
-        Ok("hack-v5") => "hack-v5",
-        _ => "hack",
+/// The `down --recover` command to name (HACK-2823), with the launcher a candidate
+/// entrypoint records. This executor is usually run directly, without one; then both
+/// the stable and the channel launcher are named, since `hack` alone is the stable
+/// CLI for a candidate user.
+fn recover_command() -> String {
+    recover_command_for(std::env::var("HACK_CANDIDATE_ENTRYPOINT").ok().as_deref())
+}
+fn recover_command_for(entrypoint: Option<&str>) -> String {
+    match entrypoint {
+        Some(launcher @ ("hack-next" | "hack-v5")) => format!("{launcher} down --recover"),
+        _ => "hack down --recover (hack-next down --recover through the hack-next channel)"
+            .to_owned(),
     }
 }
 
@@ -1603,7 +1608,7 @@ fn recovery_projects(
 /// (HACK-2823); `None` for any other error.
 fn pending_recovery_refusal_line(
     error: &CandidateError,
-    launcher: &str,
+    recover: &str,
     project: impl Fn(&str) -> Option<(std::path::PathBuf, Option<String>)>,
 ) -> Option<String> {
     if error.code != "runtime_down_pending_recovery" {
@@ -1615,7 +1620,7 @@ fn pending_recovery_refusal_line(
         .map(|refusals| refusals.pending_recovery_runs.clone())
         .unwrap_or_default();
     Some(format!(
-        "Did not stop the native runtime: a project recovery is unfinished ({}). Run {launcher} down --recover in that project first; it finishes the recovery with the data kept. runtime down --force stops the runtime anyway: the data and the recovery are kept, and {launcher} down --recover then starts the runtime and finishes it.",
+        "Did not stop the native runtime: a project recovery is unfinished ({}). Run {recover} in that project first; it finishes the recovery with the data kept. runtime down --force stops the runtime anyway: the data and the recovery are kept, and the same command then starts the runtime and finishes it.",
         recovery_projects(&runs, project)
     ))
 }
@@ -1720,12 +1725,12 @@ fn report_interrupted_runs(candidate: &Candidate, result: &RuntimeStatus) {
 /// What a forced `runtime down` left of unfinished recoveries (HACK-2823).
 fn interrupted_recoveries_line(
     runs: Option<&[String]>,
-    launcher: &str,
+    recover: &str,
     project: impl Fn(&str) -> Option<(std::path::PathBuf, Option<String>)>,
 ) -> Option<String> {
     let runs = runs.filter(|runs| !runs.is_empty())?;
     Some(format!(
-        "Stopped the native runtime with {} project recovery(s) unfinished: {}. Their data and recovery are kept; {launcher} down --recover in each project starts the runtime and finishes it.",
+        "Stopped the native runtime with {} project recovery(s) unfinished: {}. Their data and recovery are kept; {recover} in each project starts the runtime and finishes it.",
         runs.len(),
         recovery_projects(runs, project)
     ))
@@ -2517,7 +2522,8 @@ mod usage_tests {
         };
         let refused = CandidateError::new("runtime_down_pending_recovery", "x")
             .with_pending_recovery_runs(vec![run.clone(), "b".repeat(32)]);
-        let line = pending_recovery_refusal_line(&refused, "hack-next", project).unwrap();
+        let line =
+            pending_recovery_refusal_line(&refused, "hack-next down --recover", project).unwrap();
         assert!(line.contains(&format!("{run} in /p/app (--branch feat)")));
         assert!(line.contains(&format!("{} (project unknown)", "b".repeat(32))));
         assert!(line.contains("Run hack-next down --recover in that project first"));
@@ -2525,15 +2531,25 @@ mod usage_tests {
         assert!(
             pending_recovery_refusal_line(
                 &CandidateError::new("runtime_down_live_runs", "x"),
-                "hack",
+                "hack down --recover",
                 project
             )
             .is_none()
         );
-        assert!(interrupted_recoveries_line(None, "hack", project).is_none());
-        assert!(interrupted_recoveries_line(Some(&[]), "hack", project).is_none());
-        let line =
-            interrupted_recoveries_line(Some(std::slice::from_ref(&run)), "hack", project).unwrap();
+        assert_eq!(
+            super::recover_command_for(Some("hack-next")),
+            "hack-next down --recover"
+        );
+        for entrypoint in [None, Some("other")] {
+            let named = super::recover_command_for(entrypoint);
+            assert!(named.starts_with("hack down --recover"), "{named}");
+            assert!(named.contains("hack-next down --recover"), "{named}");
+        }
+        let recover = "hack down --recover";
+        assert!(interrupted_recoveries_line(None, recover, project).is_none());
+        assert!(interrupted_recoveries_line(Some(&[]), recover, project).is_none());
+        let line = interrupted_recoveries_line(Some(std::slice::from_ref(&run)), recover, project)
+            .unwrap();
         assert!(line.contains("1 project recovery(s) unfinished"));
         assert!(line.contains("hack down --recover in each project"));
     }

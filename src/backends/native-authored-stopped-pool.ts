@@ -193,10 +193,17 @@ export async function nativeAuthoredStoppedPoolRun(
   if (check?.endedBoot !== true) {
     return "none";
   }
-  return check.phase !== "removed" ||
-    (await (opts.recoveryPending ?? (async () => false))())
-    ? "recoverable"
-    : "none";
+  if (check.phase !== "removed") {
+    return "recoverable";
+  }
+  if (!(await (opts.recoveryPending ?? (async () => false))())) {
+    return "none";
+  }
+  // HACK-2823: a removed run with an interrupted recovery still needs the pool,
+  // unless no cleanup from an ended boot admits its run (persistent data, a live
+  // source, a custom network or a managed environment): then the named refusal,
+  // and no pool start.
+  return check.endedBootRecoverable ? "recoverable" : "bound";
 }
 
 /**

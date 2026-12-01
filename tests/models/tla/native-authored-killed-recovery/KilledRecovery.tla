@@ -23,14 +23,22 @@
 \*                (nativeAuthoredStoppedPoolRun with recoveryPending); before,
 \*                a run whose receipt already read `removed` got no pool start
 \*                and the recovery refused, naming nothing that worked
+\*   Crash        the VM dies or the host sleeps; the pool stops and its boot
+\*                ends, never forced. A plain `runtime down` refuses only for a
+\*                recovery of the boot that runs (`pending_recovery_runs`), so
+\*                after a crash nothing guards and nothing needs to
+\*   kind         "plain", or "data" for a run that no cleanup from an ended boot
+\*                admits (persistent data, a live source, a custom network or a
+\*                managed environment): on a stopped pool `down --recover` gives
+\*                that run the named refusal and starts no pool
 \*   Follow       the user runs the command the refusal names
 EXTENDS TLC
 CONSTANTS GuardPending, StartForPending, NameRecover
-VARIABLES pool, intent, cli, why, killed, stoppedBy
-vars == <<pool, intent, cli, why, killed, stoppedBy>>
+VARIABLES pool, intent, cli, why, killed, stoppedBy, kind
+vars == <<pool, intent, cli, why, killed, stoppedBy, kind>>
 
 Init == /\ pool = "running" /\ intent = "none" /\ cli = "idle" /\ why = "none"
-        /\ killed = FALSE /\ stoppedBy = "none"
+        /\ killed = FALSE /\ stoppedBy = "none" /\ kind \in {"plain", "data"}
 
 \* The lost-foreground recovery begins on the running pool it was started in.
 Begin == /\ cli = "idle" /\ intent = "none" /\ pool = "running"
@@ -57,6 +65,8 @@ DownRecover ==
     /\ UNCHANGED <<killed, stoppedBy>>
     /\ IF pool = "running"
        THEN cli' = "recovering" /\ why' = "none" /\ UNCHANGED <<pool, intent>>
+       ELSE IF kind = "data"
+            THEN /\ cli' = "refused" /\ why' = "unsupported" /\ UNCHANGED <<pool, intent>>
        ELSE IF StartForPending
             THEN /\ pool' = "running" /\ cli' = "recovering" /\ why' = "none"
                  /\ UNCHANGED intent
@@ -67,29 +77,40 @@ Follow == /\ cli = "refused"
           /\ \/ why = "recover" /\ DownRecover
              \/ why = "again" /\ UNCHANGED vars
 
-Next == Begin \/ Kill \/ Finish \/ PoolDown \/ PoolForce \/ Down \/ DownRecover
-        \/ Follow
+Crash == /\ pool = "running" /\ stoppedBy = "none"
+         /\ pool' = "stopped" /\ stoppedBy' = "crash"
+         /\ cli' = IF cli = "recovering" THEN "idle" ELSE cli
+         /\ UNCHANGED <<intent, why, killed>>
+
+Next == /\ (Begin \/ Kill \/ Finish \/ PoolDown \/ PoolForce \/ Down \/ DownRecover
+           \/ Follow \/ Crash)
+        /\ UNCHANGED kind
 Spec == Init /\ [][Next]_vars
-\* Kill, PoolDown, PoolForce and DownRecover are never forced. The user runs
+\* Kill, PoolDown, PoolForce, DownRecover and Crash are never forced. The user runs
 \* `hack down` again after a kill, follows its refusal, and a recovery that runs
 \* goes to its end.
-FairSpec == /\ Spec /\ WF_vars(Begin) /\ WF_vars(Finish) /\ WF_vars(Down)
-            /\ WF_vars(Follow)
+FairSpec == /\ Spec /\ WF_vars(Begin /\ UNCHANGED kind)
+            /\ WF_vars(Finish /\ UNCHANGED kind) /\ WF_vars(Down /\ UNCHANGED kind)
+            /\ WF_vars(Follow /\ UNCHANGED kind)
 
 TypeOK == /\ pool \in {"running", "stopped"}
           /\ intent \in {"none", "pending", "done"}
           /\ cli \in {"idle", "recovering", "refused", "done"}
-          /\ why \in {"none", "recover", "again", "unnamed"}
+          /\ why \in {"none", "recover", "again", "unnamed", "unsupported"}
           /\ killed \in BOOLEAN
-          /\ stoppedBy \in {"none", "plain", "force"}
+          /\ stoppedBy \in {"none", "plain", "force", "crash"}
+          /\ kind \in {"plain", "data"}
 \* Every refusal names a command that works: `down --recover` resumes the
-\* intent whatever the pool's state. Its own refusal names nothing (unnamed).
+\* intent whatever the pool's state. The one exception is the named refusal of a
+\* run that no cleanup from an ended boot admits, which says why and keeps the
+\* data; "unnamed" and "again" are refusals that named nothing that worked.
 NoDeadEnd == cli = "refused" =>
-    /\ why = "recover"
-    /\ (pool = "stopped" => StartForPending)
+    \/ why = "recover" /\ (pool = "stopped" /\ kind = "plain" => StartForPending)
+    \/ why = "unsupported" /\ kind = "data" /\ pool = "stopped"
 \* A plain `runtime down` never stops the pool under an unfinished recovery;
-\* only `--force` does, and it says so.
+\* only `--force` or a crash does, and `--force` says so.
 NoPlainStopUnderRecovery ==
-    (pool = "stopped" /\ intent = "pending") => stoppedBy = "force"
-Recovers == (intent = "pending") ~> (intent = "done")
+    (pool = "stopped" /\ intent = "pending") => stoppedBy \in {"force", "crash"}
+\* A recovery whose run an ended boot's cleanup admits always finishes.
+Recovers == (intent = "pending" /\ kind = "plain") ~> (intent = "done")
 =============================================================================

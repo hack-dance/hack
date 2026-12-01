@@ -194,8 +194,12 @@ pub struct HackApp {
     pub(crate) hackd_evidence_seen: String,
     /// Setup checks (DESIGN.md section 2; `setup_view`).
     pub(crate) setup: hack_desktop_core::setup::Pane,
+    pub(crate) setup_flow: crate::setup_flow::Flow,
     #[cfg(hack_terminal)]
-    pub(crate) setup_command_check: Option<(crate::command_control::CommandRunId, String)>,
+    pub(crate) setup_command_check: Option<(
+        crate::command_control::CommandRunId,
+        crate::setup_flow::Step,
+    )>,
     /// The launch check has not reported yet: when it finds something to
     /// do, setup opens.
     pub(crate) setup_on_launch: bool,
@@ -291,6 +295,7 @@ impl HackApp {
             action_started: std::collections::HashMap::new(),
             action_progress: std::collections::HashMap::new(),
             setup: Default::default(),
+            setup_flow: Default::default(),
             #[cfg(hack_terminal)]
             setup_command_check: None,
             setup_on_launch: live,
@@ -1313,7 +1318,11 @@ impl HackApp {
             self.health = Default::default();
             // Setup's report and bound commands were the previous CLI's.
             self.setup.source_changed();
+            self.setup_flow = Default::default();
             if self.pane == Pane::Setup {
+                self.setup_flow.enter(crate::setup_flow::Screen::Step(
+                    crate::setup_flow::Step::Cli,
+                ));
                 self.load_setup(cx);
             } else if self.pane == Pane::Doctor {
                 self.load_doctor(cx);
@@ -1366,26 +1375,28 @@ impl HackApp {
                             .child("Hack"),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("search")
-                            .w(size::SEARCH_W)
-                            .h(px(24.))
-                            .rounded(radius::CONTROL)
-                            .bg(p.surface)
-                            .hairline(p.border_strong)
-                            .child(
-                                Input::new(&self.search)
-                                    .appearance(false)
-                                    .small()
-                                    .cleanable(true)
-                                    .prefix(hack_desktop_ui::components::icon(
-                                        Glyph::Search,
-                                        size::ICON,
-                                        p.text_muted,
-                                    )),
-                            ),
-                    )
+                    .when(self.pane != Pane::Setup, |d| {
+                        d.child(
+                            div()
+                                .id("search")
+                                .w(size::SEARCH_W)
+                                .h(px(24.))
+                                .rounded(radius::CONTROL)
+                                .bg(p.surface)
+                                .hairline(p.border_strong)
+                                .child(
+                                    Input::new(&self.search)
+                                        .appearance(false)
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(hack_desktop_ui::components::icon(
+                                            Glyph::Search,
+                                            size::ICON,
+                                            p.text_muted,
+                                        )),
+                                ),
+                        )
+                    })
                     .child(div().w(space::S6)),
             )
     }
@@ -1593,16 +1604,15 @@ impl HackApp {
         }
 
         let now = Instant::now();
-        let setup = setup.zip(self.setup.observed_at).filter(|_| {
-            self.model.project_list_readable()
-                && self.setup.checked_at.is_some_and(|at| {
-                    now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
-                })
-                && self
-                    .model
-                    .snapshot()
-                    .is_some_and(|snapshot| self.setup.report.routing_matches(&snapshot.projects))
-        });
+        let setup = setup
+            .zip(self.setup.routing_observed_at)
+            .filter(|&(_, at)| {
+                self.model.project_list_readable()
+                    && now.saturating_duration_since(at) < hack_desktop_core::setup::RECHECK_EVERY
+                    && self.model.snapshot().is_some_and(|snapshot| {
+                        self.setup.report.routing_matches(&snapshot.projects)
+                    })
+            });
         let doctor = self.doctor.fresh_observation(now);
         if let Some((status, start)) = setup
             && doctor.is_none_or(|other| start >= other)
@@ -2385,7 +2395,9 @@ impl Render for HackApp {
         let list = self.model.list();
         let mut ui = self.ui(cx);
         let projects_open = self.pane == Pane::Project && list.phase == Phase::Ready;
-        if projects_open {
+        if self.pane == Pane::Setup {
+            ui.p = Palette::setup(ui.p.mode);
+        } else if projects_open {
             ui.p = Palette::projects(ui.p.mode);
         }
         if self.model.selected_service().is_none() || self.pane != Pane::Project {
@@ -2395,6 +2407,27 @@ impl Render for HackApp {
         self.sync_service_logs(cx);
         #[cfg(hack_terminal)]
         self.reconcile_selected_service_panel(window, cx);
+        let root = div()
+            .id("hack-window")
+            .key_context("HackWindow")
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            .map(|root| self.service_handlers(root, cx))
+            .map(|root| self.terminal_handlers(root, cx))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(if projects_open { p.chrome } else { p.window })
+            .text_color(p.text_primary)
+            .font_family(ui.font.clone())
+            .child(self.title_bar(&ui));
+
+        // Setup renders independently of the project list phase.
+        if self.pane == Pane::Setup {
+            crate::follow_up_view::reconcile(self, &list);
+            return root.child(crate::setup_screen::render(self, &ui, window, cx));
+        }
         let follow_up = if self.pane == Pane::Project {
             crate::follow_up_view::render(self, &list, &ui, cx)
         } else {
@@ -2407,8 +2440,6 @@ impl Render for HackApp {
             _ if self.pane == Pane::ErrorsSheet => {
                 crate::health_fixtures::errors(self, &ui, window, cx)
             }
-            // Setup applies whatever the project list shows, a missing CLI
-            // included.
             _ if self.pane == Pane::Resources
                 && (self.live || self.resource_inventory.report.is_some()) =>
             {
@@ -2417,23 +2448,11 @@ impl Render for HackApp {
             _ if self.pane == Pane::Resources => crate::resources_view::render(self, &ui, cx),
             _ if self.pane == Pane::Hackd => crate::machine_view::render(self, &ui, cx),
             _ if self.pane == Pane::Upgrade => crate::upgrade_view::render(self, &ui, cx),
-            _ if self.pane == Pane::Setup => crate::setup_view::render(self, &ui, cx),
             // Machine checks matter most before any project exists, so the
             // Doctor pane renders for an empty registry too.
             // Diagnostics are most useful when the project list fails.
             _ if self.pane == Pane::Doctor => crate::doctor_view::render(self, &ui, window, cx),
-            Phase::CliMissing => empty_pane(
-                Glyph::CircleAlert,
-                "Hack isn't connected",
-                "The app can't find a Hack 5 CLI on this machine.",
-                None,
-                &ui,
-            )
-            .child(
-                primary_button("missing-cli-setup", Glyph::Stethoscope, "Set up Hack", &ui)
-                    .on_click(cx.listener(|this, _, _, cx| this.open_setup(cx))),
-            )
-            .into_any_element(),
+            Phase::CliMissing => crate::setup_screen::not_connected(&ui, cx),
             Phase::CliUnsupported { version } => empty_pane(
                 Glyph::CircleAlert,
                 "Hack 5 required",
@@ -2518,32 +2537,17 @@ impl Render for HackApp {
                     .child(main),
             )
             .children(command_drawer);
-        div()
-            .id("hack-window")
-            .key_context("HackWindow")
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.search.update(cx, |s, cx| s.focus(window, cx));
-            }))
-            .map(|root| self.service_handlers(root, cx))
-            .map(|root| self.terminal_handlers(root, cx))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(if projects_open { p.chrome } else { p.window })
-            .text_color(p.text_primary)
-            .font_family(ui.font.clone())
-            .child(self.title_bar(&ui))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .when(!sheet, |d| d.child(self.sidebar(&list, &ui, cx)))
-                    .child(right_pane),
-            )
-            .when(!sheet, |d| {
-                d.child(self.status_bar_with_cli(&list, &ui, cx))
-            })
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .when(!sheet, |d| d.child(self.sidebar(&list, &ui, cx)))
+                .child(right_pane),
+        )
+        .when(!sheet, |d| {
+            d.child(self.status_bar_with_cli(&list, &ui, cx))
+        })
     }
 }
 
@@ -2842,9 +2846,9 @@ mod machine_status_render_tests {
         assert_rendered_status(
             &mut cx,
             window,
-            "routing",
-            "Routing and DNS: Needs attention",
-            Some("Needs attention"),
+            ("setup-progress", crate::setup_flow::Step::Domains.index()),
+            "Local domains: Needs attention",
+            Some("Local domains need attention."),
         );
         let warn = DoctorRun::machine(Ok(DoctorReport {
             checks: vec![DoctorCheck {
@@ -2863,7 +2867,12 @@ mod machine_status_render_tests {
                 let generation = a.setup.begin();
                 let before = a.setup.report.clone();
                 let mut after = before.clone();
-                after.cards[1].status = Status::Passed;
+                after
+                    .cards
+                    .iter_mut()
+                    .find(|card| card.id == "routing")
+                    .unwrap()
+                    .status = Status::Passed;
                 a.setup_checked(generation, after, cx);
                 a.setup_checked(stale_setup, before, cx);
                 assert_eq!(
@@ -2880,9 +2889,9 @@ mod machine_status_render_tests {
         assert_rendered_status(
             &mut cx,
             window,
-            "routing",
-            "Routing and DNS: Passed",
-            Some("Passed"),
+            ("setup-progress", crate::setup_flow::Step::Domains.index()),
+            "Local domains: Passed",
+            Some("Local domains are set up."),
         );
 
         cx.update(|cx| {

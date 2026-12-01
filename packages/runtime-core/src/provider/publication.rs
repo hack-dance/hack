@@ -1050,8 +1050,15 @@ pub fn inspect_claims(c: &Candidate) -> Result<serde_json::Value, CandidateError
 /// Caller holds the provider operation lease. A prior-boot HTTPS archive may
 /// proceed only when no graph (including a sibling) retains publication.
 #[cfg(target_os = "macos")]
-pub(crate) fn require_no_claims_locked(c: &Candidate, owner: &str) -> Result<(), CandidateError> {
-    if !load(c, owner)?.is_empty() {
+/// No publication of `run` remains under `owner` (HACK-2813). Another run of the
+/// same pool owner, such as a `--branch` instance beside main, keeps its own
+/// publications until its own recovery retires them.
+pub(crate) fn require_no_run_claims_locked(
+    c: &Candidate,
+    owner: &str,
+    run: &str,
+) -> Result<(), CandidateError> {
+    if load(c, owner)?.values().any(|entry| entry.run == run) {
         return Err(error());
     }
     Ok(())

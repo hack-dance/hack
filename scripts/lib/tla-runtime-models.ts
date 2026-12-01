@@ -1785,6 +1785,53 @@ const contracts: readonly ModelContract[] = [
     fields: ['mode = "closed"', "leases = {2}", "unsafeShutdown = TRUE"],
   },
   {
+    // HACK-2813: two routed instances of one dead shared HTTPS owner. The
+    // single-lease archive (`negative`, the code before) and an archive-only
+    // release for the second instance (`no-member`) both leave a dead end.
+    name: "shared-https-instances",
+    module: "ArchiveInstances",
+    states: 26,
+    invariant: "NoDeadEnd",
+    fields: [
+      'owner = "dead"',
+      'leases = {"main", "branch"}',
+      'recovered = {"main", "branch"}',
+      "released = {}",
+    ],
+    additionalControls: [
+      {
+        name: "no-member",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'owner = "archived"',
+          'pinned = {"branch"}',
+          'released = {"main"}',
+        ],
+        alternativeWitnesses: [
+          ['owner = "archived"', 'pinned = {"main"}', 'released = {"branch"}'],
+        ],
+      },
+      {
+        name: "unproved-member",
+        negative: true,
+        invariant: "NoUnprovedRelease",
+        fields: [
+          'pinned = {"branch"}',
+          'recovered = {"main"}',
+          'released = {"main", "branch"}',
+        ],
+        alternativeWitnesses: [
+          [
+            'pinned = {"main"}',
+            'recovered = {"branch"}',
+            'released = {"main", "branch"}',
+          ],
+        ],
+      },
+    ],
+  },
+  {
     name: "previous-boot-shared-https",
     module: "ArchiveHttps",
     states: 92,

@@ -624,7 +624,14 @@ impl<'a> HttpsArchiveGuard<'a> {
     pub(in crate::provider) fn verify(&self, candidate: &Candidate) -> Result<(), CandidateError> {
         self.verify_run(candidate)?;
         let (receipt, _) = load(candidate, &self.engine, &self.run)?;
-        super::super::publication::require_no_claims_locked(candidate, &receipt.owner)?;
+        // HACK-2813: only this run's publications must be retired. Another
+        // instance of the same pool owner keeps its own until it recovers; the
+        // archive does not touch them.
+        super::super::publication::require_no_run_claims_locked(
+            candidate,
+            &receipt.owner,
+            &self.run,
+        )?;
         let authority = super::super::hostname_authority::managed::inspect(candidate)?;
         if authority["authority"]["present"] != false {
             return Err(refused());

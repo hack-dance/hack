@@ -2168,6 +2168,10 @@ fn sync_source_command(
             }
             continue;
         };
+        // A silent-stream probe has no observed edit to acknowledge at shutdown.
+        if change.after_silence && deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok(());
+        }
         let started = Instant::now();
         let completed = source_watch_retry::run(deadline, || {
             let report = make_plan()?;
@@ -2197,7 +2201,7 @@ fn sync_source_command(
             &receipt,
             true,
             started.elapsed().as_millis(),
-            change.reconcile_required,
+            change.reconcile_required && !change.after_silence,
         )?;
     }
 }

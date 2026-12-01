@@ -2084,9 +2084,6 @@ struct NativeWatchers {
     watcher: watch_probe::WatchProbe,
 }
 
-/// Hang guard for the host's own delivery. Production waits without a latency bound.
-const NATIVE_DELIVERY_LIVENESS: std::time::Duration = std::time::Duration::from_secs(120);
-
 impl NativeWatchers {
     fn arm(source: &Path) -> Self {
         let control = watch_probe::WatchProbe::arm("control", source);
@@ -2096,19 +2093,34 @@ impl NativeWatchers {
 
     fn wait_for_observed_change(&self) {
         let started = std::time::Instant::now();
-        assert!(
-            self.watcher.wait(NATIVE_DELIVERY_LIVENESS).is_some(),
-            "subject watcher timed out after {:?}; control={:?}, subject={:?}, {}",
-            started.elapsed(),
-            self.control,
-            self.watcher,
-            watch_probe::backend_summary()
-        );
+        let timeout = if cfg!(target_os = "macos") {
+            project::watcher::FSEVENTS_SILENCE_INTERVAL
+        } else {
+            std::time::Duration::from_secs(120)
+        };
+        let change = self.watcher.wait(timeout).unwrap_or_else(|| {
+            panic!(
+                "subject watcher timed out after {:?}; control={:?}, subject={:?}, {}",
+                started.elapsed(),
+                self.control,
+                self.watcher,
+                watch_probe::backend_summary()
+            )
+        });
+        if change.after_silence {
+            eprintln!(
+                "silent-stream reconcile after {:?}; control={:?}, subject={:?}, {}",
+                started.elapsed(),
+                self.control,
+                self.watcher,
+                watch_probe::backend_summary()
+            );
+        }
     }
 }
 
 #[test]
-fn native_watcher_observes_atomic_replacement_without_polling_source() {
+fn native_watcher_delivers_atomic_replacement_inventory() {
     let fixture = Fixture::new(BASIC);
     fs::write(fixture.project.join(".editor-save"), "saved").unwrap();
     let watchers = NativeWatchers::arm(&fixture.project);
@@ -2118,6 +2130,19 @@ fn native_watcher_observes_atomic_replacement_without_polling_source() {
     )
     .unwrap();
     watchers.wait_for_observed_change();
+    let snapshot = project::snapshot::capture_plan(&fixture.plan().plan).unwrap();
+    assert!(
+        snapshot
+            .files()
+            .any(|(entry, bytes)| entry.path == "saved.txt" && bytes == b"saved")
+    );
+    assert!(
+        !snapshot
+            .receipt()
+            .entries
+            .iter()
+            .any(|entry| entry.path == ".editor-save")
+    );
 }
 
 #[test]

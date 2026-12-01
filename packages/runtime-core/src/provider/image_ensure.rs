@@ -20,15 +20,13 @@ use std::{
 };
 /// Content-addressed archives one candidate's cache may hold.
 const MAX_ARCHIVES: usize = 64;
-/// A new slot needs at least this much remaining cache budget.
-const MIN_SLOT: u64 = 1024 * 1024;
 const IMAGE_WORKERS: usize = 3;
 
 #[derive(Default)]
 struct CacheState {
     lease: Option<state::Lock>,
     users: usize,
-    reservations: BTreeMap<String, u64>,
+    staging_reserved: u64,
     disk_reserved: u64,
 }
 
@@ -79,6 +77,10 @@ impl ImageCache {
                     || state::Lock::acquire(root),
                 )?
             };
+            // Recover a clean crash remnant eagerly. An unknown retired file
+            // cannot affect active entries. Only an eviction needs this path
+            // cleared, and it repeats the check before renaming any victim.
+            let _ = remove_retired_archive(&root.with_file_name(".image-archive-retired"));
             let staging = root.with_file_name("image-staging");
             if staging.try_exists().map_err(state::io)? {
                 clean_staging(&staging, 0)?;
@@ -205,7 +207,7 @@ fn create_staging(root: &Path, reference: &str) -> Result<PathBuf, CandidateErro
 
 struct Reservation<'a> {
     cache: &'a ImageCache,
-    key: String,
+    bytes: u64,
     path: PathBuf,
 }
 
@@ -215,12 +217,7 @@ impl Drop for Reservation<'_> {
         if let Some(key_dir) = self.path.parent() {
             let _ = fs::remove_dir(key_dir);
         }
-        self.cache
-            .state
-            .lock()
-            .unwrap()
-            .reservations
-            .remove(&self.key);
+        self.cache.state.lock().unwrap().staging_reserved -= self.bytes;
         self.cache.changed.notify_all();
     }
 }
@@ -301,6 +298,15 @@ fn open_receipt(path: &Path) -> Result<fs::File, CandidateError> {
     {
         return Err(refused("Unsafe image cache receipt."));
     }
+    Ok(file)
+}
+
+/// Pin this exact platform entry under the cache lease and worker mutex, before
+/// either can admit an evictor. Import may then take the provider lease without
+/// holding the cache lease in reverse order to build retention.
+fn lock_archive_for_load(dir: &Path) -> Result<fs::File, CandidateError> {
+    let file = open_receipt(&dir.join("receipt.json"))?;
+    state::flock(&file, libc::LOCK_SH | libc::LOCK_NB).map_err(state::io)?;
     Ok(file)
 }
 
@@ -405,18 +411,24 @@ fn usage(candidate: &Candidate, root: &Path) -> Result<(usize, u64), CandidateEr
     }
     Ok((count, bytes))
 }
-/// Evict one verified cache entry at the slot limit, under both the cache lease
-/// and the graph inventory lease. The rename leaves a complete active inventory
-/// even if the process stops before unlinking the retired archive.
-fn free_archive_slot(
+/// The caller owns the process-wide cache lease and the worker mutex through
+/// publication. Only a verified, fully staged archive can displace old entries.
+/// Take the graph inventory lease across reference discovery and all renames:
+/// a run cannot acquire a victim between the scan and its removal.
+fn make_archive_room(
     candidate: &Candidate,
     root: &Path,
-    coordinator: &ImageCache,
-) -> Result<u64, CandidateError> {
+    incoming: u64,
+    budget: u64,
+) -> Result<(), CandidateError> {
+    let (mut count, mut bytes) = usage(candidate, root)?;
+    if count < MAX_ARCHIVES && bytes + incoming <= budget {
+        return Ok(());
+    }
     let _graph_lease = lifecycle::graph_inventory_lease(candidate)?;
     let referenced = super::image_build::reclaim::referenced_images(candidate)?;
-    let pins = coordinator.pins.lock().unwrap();
-    let mut oldest = None;
+    let mut eligible = Vec::new();
+    let mut referenced_bytes = 0;
     for entry in fs::read_dir(root).map_err(state::io)? {
         let entry = entry.map_err(state::io)?;
         if entry.file_name() == "operation.lock" {
@@ -426,40 +438,58 @@ fn free_archive_slot(
         let receipt_path = dir.join("receipt.json");
         let receipt = read_receipt(&receipt_path)?;
         let (_, pin) = registry_image::pinned_syntax(&receipt.reference)?;
-        // A worker can validate or import with the coordinator state unlocked.
-        // A new worker cannot enter that state until this eviction finishes.
-        if referenced.contains(&receipt.image_id)
-            || referenced.contains(pin.as_str())
-            || pins
-                .get(&receipt.reference)
-                .is_some_and(|held| held.try_lock().is_err())
-        {
+        if referenced.contains(&receipt.image_id) || referenced.contains(pin.as_str()) {
+            referenced_bytes += receipt.archive_bytes;
             continue;
         }
-        let modified = fs::metadata(&receipt_path)
-            .and_then(|metadata| metadata.modified())
-            .map_err(state::io)?;
-        let key = (modified, dir, receipt.archive_bytes);
-        if oldest.as_ref().is_none_or(|prior| &key < prior) {
-            oldest = Some(key);
+        // An importer may have released the cache lease to take the provider
+        // lease. Its shared receipt lock survives that handoff across processes.
+        // No new reader can pin this inode until we release the cache lease.
+        let file = open_receipt(&receipt_path)?;
+        match state::flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                referenced_bytes += receipt.archive_bytes;
+                continue;
+            }
+            Err(err) => return Err(state::io(err)),
         }
+        let modified = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(state::io)?;
+        eligible.push((modified, dir, receipt.archive_bytes));
     }
-    let (_, victim, bytes) = oldest.ok_or_else(|| {
-        refused(
-            "Image cache has 64 archives and every archive is referenced by retained graph state or in use.",
-        )
-    })?;
+    if referenced_bytes + incoming > budget || (count == MAX_ARCHIVES && eligible.is_empty()) {
+        return Err(CandidateError::new(
+            "image_archive_cache_budget",
+            format!(
+                "New archive needs {incoming} bytes and one slot; {referenced_bytes} bytes are referenced or in use. Cache limits: {budget} bytes and {MAX_ARCHIVES} archives."
+            ),
+        ));
+    }
+    eligible.sort_unstable();
     let parent = root
         .parent()
         .ok_or_else(|| refused("Archive cache parent is missing."))?;
-    let retired = parent.join(".image-archive-retired");
+    let retired = root.with_file_name(".image-archive-retired");
     remove_retired_archive(&retired)?;
-    fs::rename(victim, &retired).map_err(state::io)?;
-    sync_directory(root)?;
-    sync_directory(parent)?;
-    remove_retired_archive(&retired)?;
-    sync_directory(parent)?;
-    Ok(bytes)
+    for (_, victim, size) in eligible {
+        if count < MAX_ARCHIVES && bytes + incoming <= budget {
+            break;
+        }
+        // Renaming the directory removes archive and receipt from the active
+        // inventory together. If unlink stops halfway, the next lease holder
+        // finishes the retired directory and recomputes usage from active entries.
+        fs::rename(victim, &retired).map_err(state::io)?;
+        sync_directory(root)?;
+        sync_directory(parent)?;
+        remove_retired_archive(&retired)?;
+        sync_directory(parent)?;
+        bytes -= size;
+        count -= 1;
+    }
+    Ok(())
 }
 
 fn sync_directory(path: &Path) -> Result<(), CandidateError> {
@@ -1130,8 +1160,7 @@ fn ensure_pinned_coordinated(
     let _pin = pin.lock().unwrap();
     let lease = coordinator.enter(&root, policy)?;
     let mut state = lease.lock(&root)?;
-    let inventory = || measure(Step::ImageCacheInventory, None, |_| usage(candidate, &root));
-    let mut occupied = inventory()?;
+    measure(Step::ImageCacheInventory, None, |_| usage(candidate, &root))?;
     // A cached entry is reused only for the platform the pinned image itself selects under
     // the policy. The first preference is published whenever its entry exists. A later
     // preference's entry (amd64 under `PreferNative`, perhaps left by an explicit `Amd64`
@@ -1160,42 +1189,23 @@ fn ensure_pinned_coordinated(
         break;
     }
     let reused = existing.is_some();
-    let (dir, receipt) = if let Some((dir, entry_platform)) = existing {
+    let (dir, receipt, reader) = if let Some((dir, entry_platform)) = existing {
         let receipt = inspect_entry(candidate, &dir, &reference, entry_platform)?;
+        let reader = lock_archive_for_load(&dir)?;
         drop(state);
-        (dir, receipt)
+        (dir, receipt, reader)
     } else {
-        let limit = loop {
-            let (mut count, mut bytes) = occupied;
-            let remaining = policy.cache_limit.saturating_sub(bytes);
-            if remaining.min(policy.archive_limit) < MIN_SLOT
-                || (count == MAX_ARCHIVES && policy.tag_mode == ImageTagMode::Offline)
-            {
-                return Err(refused(
-                    "Image cache admission requires a free slot within 64 archives and the configured cache budget.",
-                ));
-            }
-            if count == MAX_ARCHIVES {
-                bytes -= free_archive_slot(candidate, &root, coordinator)?;
-                count -= 1;
-            }
-            let limit = policy
-                .archive_limit
-                .min(policy.cache_limit.saturating_sub(bytes));
-            let reserved: u64 = state.reservations.values().sum();
-            if count + state.reservations.len() < MAX_ARCHIVES
-                && policy.cache_limit.saturating_sub(bytes + reserved) >= limit
-            {
-                break limit;
-            }
+        // Bound concurrently staged downloads independently of committed
+        // inventory. Their final sizes are known only after verification.
+        let limit = policy.archive_limit.min(policy.cache_limit);
+        while policy.cache_limit.saturating_sub(state.staging_reserved) < limit {
             state = coordinator.changed.wait(state).unwrap();
-            occupied = inventory()?;
-        };
+        }
         let staging = create_staging(&root, &reference)?;
-        state.reservations.insert(reference.clone(), limit);
+        state.staging_reserved += limit;
         let reservation = Reservation {
             cache: coordinator,
-            key: reference.clone(),
+            bytes: limit,
             path: staging,
         };
         drop(state);
@@ -1234,22 +1244,22 @@ fn ensure_pinned_coordinated(
                 "Conflicting image cache entry; no entry was adopted or removed.",
             ));
         }
+        make_archive_room(candidate, &root, receipt.archive_bytes, policy.cache_limit)?;
         fs::rename(dir, &target).map_err(state::io)?;
         fs::File::open(&root)
             .and_then(|dir| dir.sync_all())
             .map_err(state::io)?;
+        let reader = lock_archive_for_load(&target)?;
         drop(state);
         drop(reservation);
-        (target, receipt)
+        (target, receipt, reader)
     };
     drop(lease);
-    // Keep the import lease and the loader’s own live recheck unchanged.
     let _import = coordinator.importer.lock().unwrap();
     load(candidate, &dir.join("image.tar"), &receipt, reused)?;
-    // The reference pin and cache lease still protect this receipt.
-    // Recency is advisory once the requested archive has been verified.
-    if reused && let Ok(file) = open_receipt(&dir.join("receipt.json")) {
-        let _ = file.set_modified(std::time::SystemTime::now());
+    // Make a successful cache hit recent before releasing its shared lock.
+    if reused {
+        let _ = reader.set_modified(std::time::SystemTime::now());
     }
     Ok(EnsuredImage {
         pinned_reference: reference,
@@ -1688,8 +1698,7 @@ mod tests {
         let receipt = archived.join("state.json");
         fs::write(&receipt, pin(0)).unwrap();
         assert!(cache(2).unwrap().archive_reused);
-        let importing = coordinator.pins.lock().unwrap()[&pin(1)].clone();
-        let active_import = importing.lock().unwrap();
+        let active_import = lock_archive_for_load(&slot(1)).unwrap();
         cache(99).unwrap();
         assert!(slot(0).exists());
         assert!(slot(1).exists());
@@ -1704,112 +1713,201 @@ mod tests {
             .unwrap()
             .image_id;
         fs::write(&receipt, id).unwrap();
-        assert!(
-            cache(100)
-                .unwrap_err()
-                .message
-                .contains("every archive is referenced")
-        );
+        let error = cache(100).unwrap_err();
+        assert_eq!(error.code, "image_archive_cache_budget");
+        assert!(error.message.contains("448 bytes are referenced"));
         assert!(!slot(100).exists());
         assert_eq!(usage(&f.1, &root).unwrap(), (64, 448));
     }
-    #[test]
-    fn aggregate_byte_budget_bounds_each_acquisition_and_refuses_a_full_cache_without_pruning() {
-        let f = Fixture::new();
-        let slot = 4 * MIN_SLOT;
-        let policy = ImagePolicy {
-            archive_limit: slot,
-            cache_limit: 2 * slot + MIN_SLOT / 2,
-            ..ImagePolicy::default()
-        };
-        let mut limits = Vec::new();
-        for n in 0..2 {
-            let reference = pin(n);
-            ensure_pinned(
-                &f.1,
-                &reference,
-                &policy,
-                PlatformPolicy::Native,
-                |reference, path, platform, limit| {
-                    limits.push(limit);
-                    acquire(reference, path, platform, limit)
-                },
-                |_, _, _, _, _| Ok(()),
-            )
-            .unwrap();
-            let dir =
-                f.1.state_root
-                    .join("artifacts/images")
-                    .join(key(&reference));
-            fs::OpenOptions::new()
-                .write(true)
-                .open(dir.join("image.tar"))
-                .unwrap()
-                .set_len(slot)
-                .unwrap();
-            let mut receipt = read_receipt(&dir.join("receipt.json")).unwrap();
-            receipt.archive_bytes = slot;
-            state::write(&dir.join("receipt.json"), &receipt).unwrap();
-        }
-        // Each acquisition is offered the per-image budget or the cache's remainder.
-        assert_eq!(limits, [slot, slot]);
-        assert_eq!(
-            usage(&f.1, &f.1.state_root.join("artifacts/images")).unwrap(),
-            (2, 2 * slot)
-        );
-        assert!(
-            ensure_pinned(
-                &f.1,
-                &pin(99),
-                &policy,
-                PlatformPolicy::Native,
-                |_, _, _, _| panic!("budget refuses fetch"),
-                |_, _, _, _, _| panic!("no load")
-            )
-            .is_err()
-        );
-        // Budgets below the recorded entries keep them readable: cache admission does not
-        // reject them, and the loader applies its own per-image budget on import.
-        let lowered = ImagePolicy {
-            archive_limit: 2 * MIN_SLOT,
-            cache_limit: 2 * MIN_SLOT,
-            ..ImagePolicy::default()
-        };
-        assert!(
-            ensure_pinned(
-                &f.1,
-                &pin(0),
-                &lowered,
-                PlatformPolicy::Native,
-                |_, _, _, _| panic!("reuse"),
-                |_, _, _, _, _| Ok(())
-            )
-            .unwrap()
-            .archive_reused
-        );
-        // A larger cache budget offers only its remainder, and an acquisition that
-        // reports more than it was offered is refused rather than recorded;
-        // its unreceipted slot is left for explicit inspection.
-        let wider = ImagePolicy {
-            cache_limit: 2 * slot + 2 * MIN_SLOT,
-            ..policy.clone()
-        };
-        let error = ensure_pinned(
-            &f.1,
-            &pin(98),
-            &wider,
+    fn sized_image(
+        candidate: &Candidate,
+        n: usize,
+        size: u64,
+        budget: u64,
+    ) -> Result<EnsuredImage, CandidateError> {
+        ensure_pinned(
+            candidate,
+            &pin(n),
+            &ImagePolicy {
+                archive_limit: budget,
+                cache_limit: budget,
+                ..ImagePolicy::default()
+            },
             PlatformPolicy::Native,
             |reference, path, platform, limit| {
-                assert_eq!(limit, 2 * MIN_SLOT);
-                let mut acquired = acquire(reference, path, platform, limit)?;
-                acquired.archive_bytes = limit + 1;
-                Ok(acquired)
+                assert_eq!(limit, budget);
+                let mut image = acquire(reference, path, platform, limit)?;
+                let bytes = vec![n as u8; size as usize];
+                fs::write(path, &bytes).unwrap();
+                image.archive_bytes = size;
+                image.archive_sha256 = format!("{:x}", crate::Hex(Sha256::digest(&bytes)));
+                Ok(image)
             },
-            |_, _, _, _, _| panic!("no load"),
+            |_, _, _, _, _| Ok(()),
         )
-        .unwrap_err();
-        assert_eq!(error.code, "image_cache");
     }
+
+    #[test]
+    fn exact_byte_admission_evicts_only_the_needed_lru_prefix_and_keeps_run_references() {
+        let f = Fixture::new();
+        let root = f.1.state_root.join("artifacts/images");
+        let dir = |n| root.join(key(&pin(n)));
+        for n in 0..6 {
+            sized_image(&f.1, n, 7, 42).unwrap();
+            open_receipt(&dir(n).join("receipt.json"))
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n as u64))
+                .unwrap();
+        }
+        for (tree, n) in [("run/native-graphs", 0), ("run/native-graph-archive", 1)] {
+            let run = f.1.state_root.join(tree).join("fixture");
+            state::private_directory(&run).unwrap();
+            fs::write(run.join("state.json"), pin(n)).unwrap();
+        }
+        assert!(sized_image(&f.1, 2, 7, 42).unwrap().archive_reused);
+
+        // A failed acquisition at capacity must not displace a usable archive.
+        assert_eq!(
+            sized_image(&f.1, 99, 43, 42).unwrap_err().code,
+            "image_cache"
+        );
+        assert_eq!(usage(&f.1, &root).unwrap(), (6, 42));
+        sized_image(&f.1, 99, 14, 42).unwrap();
+        for n in [0, 1, 2, 5, 99] {
+            assert!(dir(n).is_dir(), "{n}");
+        }
+        assert!(!dir(3).exists() && !dir(4).exists());
+        assert_eq!(usage(&f.1, &root).unwrap(), (5, 42));
+        // Budget changes apply at publication. Existing entries remain readable.
+        assert!(sized_image(&f.1, 1, 7, 7).unwrap().archive_reused);
+    }
+
+    #[test]
+    fn byte_refusal_reports_incoming_and_protected_bytes_and_preserves_eligible_entries() {
+        let f = Fixture::new();
+        let root = f.1.state_root.join("artifacts/images");
+        sized_image(&f.1, 1, 9, 16).unwrap();
+        sized_image(&f.1, 2, 7, 16).unwrap();
+        let graph = f.1.state_root.join("run/graphs/fixture");
+        state::private_directory(&graph).unwrap();
+        for (references, protected) in [(pin(1), 9), (format!("{} {}", pin(1), pin(2)), 16)] {
+            fs::write(graph.join("state.json"), references).unwrap();
+            let err = sized_image(&f.1, 3, 8, 16).unwrap_err();
+            assert_eq!(err.code, "image_archive_cache_budget");
+            assert!(err.message.contains("needs 8 bytes"));
+            assert!(
+                err.message
+                    .contains(&format!("{protected} bytes are referenced"))
+            );
+            assert_eq!(usage(&f.1, &root).unwrap(), (2, 16));
+            assert!(root.join(key(&pin(2))).exists());
+            assert!(!root.join(key(&pin(3))).exists());
+        }
+    }
+
+    fn archive_child(f: &Fixture, mode: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "provider::image_ensure::tests::archive_process_fixture",
+            ])
+            .env("HACK_TEST_ARCHIVE_ROOT", &f.0)
+            .env("HACK_TEST_ARCHIVE_MODE", mode)
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture"]
+    fn archive_process_fixture() {
+        let base = PathBuf::from(std::env::var_os("HACK_TEST_ARCHIVE_ROOT").unwrap());
+        let candidate = Candidate::discover(&base).unwrap();
+        let root = candidate.state_root.join("artifacts/images");
+        match std::env::var("HACK_TEST_ARCHIVE_MODE").unwrap().as_str() {
+            "load" => {
+                // Fail immediately if the importing parent kept the coarse cache lease.
+                drop(state::Lock::acquire(&root).unwrap());
+                sized_image(&candidate, 2, 7, 14).unwrap();
+            }
+            "crash" => {
+                let _lease = state::Lock::acquire(&root).unwrap();
+                let retired = root.with_file_name(".image-archive-retired");
+                fs::rename(root.join(key(&pin(0))), &retired).unwrap();
+                fs::remove_file(retired.join("image.tar")).unwrap();
+                // Exit after unlink and before the retired receipt or directory is cleared.
+                std::process::exit(74);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn concurrent_process_load_keeps_readers_archive_and_evicts_an_idle_one() {
+        let f = Fixture::new();
+        sized_image(&f.1, 0, 7, 14).unwrap();
+        sized_image(&f.1, 1, 7, 14).unwrap();
+        let root = f.1.state_root.join("artifacts/images");
+        open_receipt(&root.join(key(&pin(0))).join("receipt.json"))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        ensure_pinned(
+            &f.1,
+            &pin(0),
+            &ImagePolicy::default(),
+            PlatformPolicy::Native,
+            |_, _, _, _| panic!("warm load"),
+            |_, archive, _, _, _| {
+                assert!(archive_child(&f, "load").success());
+                assert_eq!(fs::read(archive).unwrap(), vec![0; 7]);
+                assert!(!root.join(key(&pin(1))).exists());
+                assert!(root.join(key(&pin(2))).exists());
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_retired_files_block_only_eviction_and_preserve_the_victims() {
+        let f = Fixture::new();
+        sized_image(&f.1, 1, 7, 14).unwrap();
+        let root = f.1.state_root.join("artifacts/images");
+        let retired = root.with_file_name(".image-archive-retired");
+        state::private_directory(&retired).unwrap();
+        fs::write(retired.join("unknown"), b"preserve").unwrap();
+        assert!(sized_image(&f.1, 1, 7, 14).unwrap().archive_reused);
+        sized_image(&f.1, 2, 7, 14).unwrap();
+        let error = sized_image(&f.1, 3, 7, 14).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Unknown retired archive cache files")
+        );
+        assert_eq!(fs::read(retired.join("unknown")).unwrap(), b"preserve");
+        assert_eq!(usage(&f.1, &root).unwrap(), (2, 14));
+        assert!(root.join(key(&pin(1))).exists());
+        assert!(root.join(key(&pin(2))).exists());
+    }
+
+    #[test]
+    fn next_load_finishes_a_partly_unlinked_retirement_before_admission() {
+        let f = Fixture::new();
+        sized_image(&f.1, 0, 7, 14).unwrap();
+        sized_image(&f.1, 1, 7, 14).unwrap();
+        let root = f.1.state_root.join("artifacts/images");
+        let retired = root.with_file_name(".image-archive-retired");
+        assert_eq!(archive_child(&f, "crash").code(), Some(74));
+        assert!(retired.join("receipt.json").exists());
+        assert!(!retired.join("image.tar").exists());
+        sized_image(&f.1, 2, 7, 14).unwrap();
+        assert!(!retired.exists());
+        assert_eq!(usage(&f.1, &root).unwrap(), (2, 14));
+        assert!(root.join(key(&pin(1))).exists());
+        assert!(root.join(key(&pin(2))).exists());
+    }
+
     #[test]
     fn conflicting_and_unreceipted_cache_entries_refuse_before_load() {
         let f = Fixture::new();

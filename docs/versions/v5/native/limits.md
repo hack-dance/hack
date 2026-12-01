@@ -30,10 +30,12 @@ when a new run needs the room. Runs that keep their data are never archived; whe
 64 of them fill the home, `hack up` refuses with `graph_retention_budget` until you
 remove the data of a project you no longer use.
 
-The host image cache keeps up to 64 verified registry archives. An online
-acquisition at the slot limit can discard the least recently used archive that retained
-graph state does not reference. Images already loaded in the pool stay loaded.
-If every archive is referenced, the acquisition refuses.
+The host image cache keeps up to 64 verified registry archives and defaults to
+16 GiB. When a new archive would exceed either limit, Hack evicts the least
+recently used archives until it fits. Recorded runs, retained graphs and active
+loads keep their archives. If they leave too little room, Hack reports
+`image_archive_cache_budget` with the new archive size and the number of bytes
+in use. Images already loaded in the pool stay loaded.
 
 ## Native startup limits
 

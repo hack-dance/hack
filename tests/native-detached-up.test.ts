@@ -894,6 +894,44 @@ for (const authored of [false, true]) {
   });
 }
 
+test("a stalled diagnostic store initializer reports a lock timeout and preserves the marker", async () => {
+  const root = await fixtureRoot("native-stderr-stall-");
+  const projectDir = join(root, ".hack");
+  try {
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      nativeHome: root,
+      branch: null,
+    };
+    await Promise.all(
+      (
+        [
+          [nativeRunMappingPath, "native-runs", true],
+          [nativeAuthoredRunMappingPath, "native-authored-runs", false],
+        ] as const
+      ).map(async ([mappingPath, name, create]) => {
+        const store = join(projectDir, ".internal", name);
+        await mkdir(store, { recursive: true, mode: 0o700 });
+        const marker = join(store, ".gitignore");
+        await writeFile(marker, "", { mode: 0o600 });
+        await writeFile(`${marker}.init.lock`, `${process.pid}\n`, {
+          mode: 0o600,
+        });
+        await expect(mappingPath(scope, create)).rejects.toMatchObject({
+          code: "E_LOCKED",
+          message: expect.stringContaining(
+            "Retry when the other command finishes"
+          ),
+        });
+        expect(await readFile(marker, "utf8")).toBe("");
+      })
+    );
+  } finally {
+    await removeFixture(root);
+  }
+}, 25_000);
+
 test("overlapping failures keep the latest three run directories across the project", async () => {
   const root = await fixtureRoot("native-stderr-cap-");
   try {

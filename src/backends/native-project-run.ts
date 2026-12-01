@@ -15,8 +15,10 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
-import { nativeRunStoreIgnore } from "../lib/native-run-store-ignore.ts";
-import { ProjectsRegistryLockTimeoutError } from "../lib/projects-registry-lock.ts";
+import {
+  NativeRunStoreLockTimeoutError,
+  nativeRunStoreIgnore,
+} from "../lib/native-run-store-ignore.ts";
 import { nativeHomeProcesses } from "./native-home-processes.ts";
 import {
   inspectNativeProjectFinalizationLifetime,
@@ -497,7 +499,7 @@ async function paths(
       },
     });
   } catch (error) {
-    if (error instanceof ProjectsRegistryLockTimeoutError) {
+    if (error instanceof NativeRunStoreLockTimeoutError) {
       throw error;
     }
     throw refused();

@@ -22,8 +22,10 @@ import {
   parseNativeEnvMetadata,
 } from "../lib/native-env-plan-protocol.ts";
 import { isNativeEnvironmentNameError } from "../lib/native-environment-name-error.ts";
-import { nativeRunStoreIgnore } from "../lib/native-run-store-ignore.ts";
-import { ProjectsRegistryLockTimeoutError } from "../lib/projects-registry-lock.ts";
+import {
+  NativeRunStoreLockTimeoutError,
+  nativeRunStoreIgnore,
+} from "../lib/native-run-store-ignore.ts";
 import {
   type NativeAuthoredArtifactPhase,
   nativeAuthoredArtifactError,
@@ -478,7 +480,7 @@ async function storage<T>(
     // The still-stopping hint names the wait for a lost frontend's owner
     // (HACK-2775); the recovery raises it before any lock.
     if (
-      error instanceof ProjectsRegistryLockTimeoutError ||
+      error instanceof NativeRunStoreLockTimeoutError ||
       error instanceof NativeAuthoredStopUnavailableError ||
       error instanceof NativeAuthoredStopOwnerExitedError ||
       error instanceof NativeAuthoredStopOwnerStillStoppingError ||

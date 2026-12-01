@@ -47,6 +47,13 @@ fn fixture(present_socket: bool) -> Fixture {
     fixture_with(present_socket, Binaries::default())
 }
 fn fixture_with(present_socket: bool, binaries: Binaries) -> Fixture {
+    fixture_leases(present_socket, binaries, 0)
+}
+/// The other routed instances' runs, one per extra lease (HACK-2813).
+fn other_run(index: usize) -> String {
+    format!("{:032x}", 0x5000 + index)
+}
+fn fixture_leases(present_socket: bool, binaries: Binaries, extra: usize) -> Fixture {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -126,6 +133,24 @@ fn fixture_with(present_socket: bool, binaries: Binaries) -> Fixture {
             .join(format!("{}.json", lease.lease_id)),
         serde_json::to_string(&lease).unwrap().as_bytes(),
     );
+    let mut other_leases = BTreeMap::new();
+    for index in 0..extra {
+        let mut other = Lease {
+            run: other_run(index),
+            attempt: format!("{:032x}", 0x6000 + index),
+            namespace: format!("{:064x}", 0x7000 + index),
+            ..lease.clone()
+        };
+        other.lease_id = lease_id(&config, &other).unwrap();
+        let path = source
+            .join("leases")
+            .join(format!("{}.json", other.lease_id));
+        private_file(&path, serde_json::to_string(&other).unwrap().as_bytes());
+        other_leases.insert(
+            other.lease_id.clone(),
+            read_file(&path, MAX_FILE, true).unwrap().1,
+        );
+    }
     let socket_path = socket_parent.join("control.sock");
     let socket = if present_socket {
         private_dir(&socket_parent);
@@ -193,6 +218,7 @@ fn fixture_with(present_socket: bool, binaries: Binaries) -> Fixture {
         .1,
         socket,
         ca: read_file(&ca_path, MAX_FILE, false).unwrap().1,
+        other_leases,
     };
     write_new(&paths.intent, &journal, dir(&paths.storage).unwrap()).unwrap();
     Fixture {
@@ -632,4 +658,111 @@ fn socket_evidence_is_captured_after_a_retiring_owner_removes_it() {
     assert!(closing.join().unwrap().success());
     assert!(matches!(evidence, SocketEvidence::Absent { .. }));
     prove_quiescence(&config, &f.home, None).unwrap();
+}
+
+// HACK-2813 (seen on a real VM): a branch instance beside main holds a second
+// lease of the same shared owner. The archive of that dead owner refused any
+// leases directory but one, so neither instance could start or stop again.
+#[test]
+fn a_dead_owner_with_two_instances_is_archived_with_both_leases_pinned() {
+    for present_socket in [false, true] {
+        let f = fixture_leases(present_socket, Binaries::default(), 1);
+        let (other, pin) = f.journal.other_leases.iter().next().unwrap();
+        let config: Configuration =
+            serde_json::from_slice(&fs::read(f.paths.source.join("configuration.json")).unwrap())
+                .unwrap();
+        // The fresh selection finds exactly the other lease, pinned as written.
+        let found = read_other_leases(&f.paths.source.join("leases"), &f.journal.lease_id, &config)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found.get(other), Some(pin));
+        run_archive(
+            &f.paths,
+            &f.home,
+            &f.journal,
+            dir(&f.paths.storage).unwrap(),
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert!(absent(&f.paths.source).unwrap());
+        assert!(
+            f.paths
+                .archive
+                .join("leases")
+                .join(format!("{other}.json"))
+                .is_file()
+        );
+        selected_evidence(&f.paths, &f.journal).unwrap();
+        archived_evidence(&f.paths, &f.journal).unwrap();
+        // The other instance finds the completed archive that holds its lease.
+        let (paths, journal, _) = member_journal(
+            &f.paths.storage,
+            &f.home,
+            &f.journal.owner_generation,
+            other,
+        )
+        .unwrap()
+        .expect("the archive names the other lease");
+        assert_eq!(paths.archive, f.paths.archive);
+        assert_eq!(journal.lease_id, f.journal.lease_id);
+        // The requester's own lease is not a member of its own archive, and an
+        // unknown lease finds nothing.
+        assert!(
+            member_journal(
+                &f.paths.storage,
+                &f.home,
+                &f.journal.owner_generation,
+                &f.journal.lease_id
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            member_journal(
+                &f.paths.storage,
+                &f.home,
+                &f.journal.owner_generation,
+                &"9".repeat(32)
+            )
+            .unwrap()
+            .is_none()
+        );
+    }
+}
+
+#[test]
+fn another_instances_lease_must_be_exact_pinned_and_of_the_same_owner() {
+    let f = fixture_leases(false, Binaries::default(), 1);
+    let (other, _) = f.journal.other_leases.iter().next().unwrap();
+    let leases = f.paths.source.join("leases");
+    let config: Configuration =
+        serde_json::from_slice(&fs::read(f.paths.source.join("configuration.json")).unwrap())
+            .unwrap();
+    // The requester's lease must be there.
+    assert!(read_other_leases(&leases, &"9".repeat(32), &config).is_err());
+    // An unpinned extra lease file refuses the selected evidence.
+    let extra = leases.join(format!("{}.json", "8".repeat(32)));
+    private_file(&extra, b"{}");
+    assert!(selected_evidence(&f.paths, &f.journal).is_err());
+    assert!(read_other_leases(&leases, &f.journal.lease_id, &config).is_err());
+    fs::remove_file(&extra).unwrap();
+    selected_evidence(&f.paths, &f.journal).unwrap();
+    // A changed other lease (another owner's) refuses, before and after its pin.
+    let path = leases.join(format!("{other}.json"));
+    let mut lease: Lease = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    lease.owner = "0".repeat(32);
+    fs::remove_file(&path).unwrap();
+    private_file(&path, serde_json::to_string(&lease).unwrap().as_bytes());
+    assert!(selected_evidence(&f.paths, &f.journal).is_err());
+    assert!(read_other_leases(&leases, &f.journal.lease_id, &config).is_err());
+}
+
+#[test]
+fn a_journal_without_other_leases_reads_and_writes_as_before() {
+    let f = fixture(false);
+    let bytes = fs::read(&f.paths.intent).unwrap();
+    assert!(!String::from_utf8_lossy(&bytes).contains("other_leases"));
+    let parsed: Journal = serde_json::from_slice(&bytes).unwrap();
+    assert!(parsed.other_leases.is_empty());
+    assert_eq!(serde_json::to_vec(&parsed).unwrap(), bytes);
 }

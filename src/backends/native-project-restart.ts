@@ -90,6 +90,15 @@ const DEFAULTS = {
   wait: waitNativeProjectFinalization,
 };
 
+/** A cleaned retry still has the old owner's mode in its restart intent. */
+export async function nativeRestartWasDetached(
+  scope: NativeProjectRunScope
+): Promise<boolean> {
+  const pending = await loadNativeRestartIntent(scope);
+  const selected = pending?.run ?? (await loadNativeProjectRun(scope));
+  return selected?.detached === true;
+}
+
 /** Replace an unchanged graph only after both backend and frontend owners finish cleanup. */
 export async function restartNativeProject(opts: {
   readonly scope: NativeProjectRunScope;

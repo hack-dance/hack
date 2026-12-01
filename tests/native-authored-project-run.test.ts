@@ -150,6 +150,15 @@ async function file(opts: Awaited<ReturnType<typeof fixture>>) {
   return join(root, name);
 }
 
+test("authored ready records preserve the launch mode for restart", async () => {
+  const scope = await fixture();
+  await save({ ...scope, record: record() });
+  const other = { ...scope, branch: "other" };
+  await save({ ...other, record: { ...record(), detached: true } });
+  expect((await load(scope))?.record.detached).toBeUndefined();
+  expect((await load(other))?.record.detached).toBe(true);
+});
+
 test("missing Ready reaches the stop caller as an unavailable owner through real storage", async () => {
   const scope = await fixture();
   await prepare(scope);

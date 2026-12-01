@@ -1311,7 +1311,7 @@ export function nativeDetachedOwnerArgs(opts: {
     readonly path?: string;
     readonly project?: string;
     readonly branch?: string;
-    readonly env?: string;
+    readonly env?: string | null;
     readonly profile?: string;
     readonly refreshImages?: boolean;
     readonly offline?: boolean;
@@ -1322,7 +1322,7 @@ export function nativeDetachedOwnerArgs(opts: {
   for (const name of ["path", "project", "branch", "env", "profile"] as const) {
     const value = opts.options[name];
     if (value !== undefined) {
-      args.push(`--${name}=${value}`);
+      args.push(`--${name}=${value ?? "base"}`);
     }
   }
   if (opts.options.refreshImages) {

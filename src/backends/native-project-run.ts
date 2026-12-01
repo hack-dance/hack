@@ -45,6 +45,8 @@ const AWS_PROFILE = /^[A-Za-z0-9_+=,.@-]{1,128}$/;
 const AWS_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d+$/;
 const CONTROL = /[\x00-\x1f\x7f]/;
 export type NativeProjectRun = {
+  /** Absent on foreground and legacy runs. */
+  readonly detached?: true;
   readonly run: string;
   readonly owner: string;
   readonly namespace: string;
@@ -310,6 +312,7 @@ const LEGACY_KEY_SETS = [
 const SELECTED_KEYS =
   "aws,effectiveEnvName,namespace,owner,planId,profiles,run";
 const OPTIONAL_KEYS = new Set([
+  "detached",
   "baseOnlyEnvironment",
   "gcloud",
   "runtimeMetadata",
@@ -336,6 +339,7 @@ function valid(value: unknown): value is NativeProjectRun {
   return (
     isRecord(value) &&
     validKeys(value) &&
+    (!Object.hasOwn(value, "detached") || value.detached === true) &&
     (!Object.hasOwn(value, "gcloud") || validGcloud(value.gcloud)) &&
     (!Object.hasOwn(value, "runtimeMetadata") ||
       value.runtimeMetadata === true) &&

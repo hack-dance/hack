@@ -100,6 +100,7 @@ export function nativeAuthoredProjectNamespace(
   return hash.digest("hex");
 }
 export type NativeAuthoredProjectRun = {
+  readonly detached?: true;
   readonly version: 2;
   readonly kind: "native-authored-project-run";
   readonly receipt: NativeAuthoredReceipt;
@@ -189,7 +190,12 @@ function refused(): never {
 }
 function selected(value: unknown): NativeAuthoredProjectRun {
   if (
-    !(isRecord(value) && keys(value, "kind,receipt,version")) ||
+    !(
+      isRecord(value) &&
+      (keys(value, "kind,receipt,version") ||
+        (keys(value, "detached,kind,receipt,version") &&
+          value.detached === true))
+    ) ||
     value.version !== 2 ||
     value.kind !== "native-authored-project-run"
   ) {
@@ -203,7 +209,12 @@ function selected(value: unknown): NativeAuthoredProjectRun {
   ) {
     return refused();
   }
-  return { version: 2, kind: "native-authored-project-run", receipt };
+  return {
+    version: 2,
+    kind: "native-authored-project-run",
+    receipt,
+    ...(value.detached === true ? { detached: true as const } : {}),
+  };
 }
 function digest(text: string): string {
   return createHash("sha256").update(text).digest("hex");

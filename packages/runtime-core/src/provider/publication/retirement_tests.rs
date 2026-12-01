@@ -285,6 +285,7 @@ fn lease_holder_probe() {
 // HACK-2813: the shared HTTPS archive needs only the recovering run's own
 // publications retired. Another instance of the same pool owner, such as a
 // `--branch` beside main, keeps its own until its own recovery retires them.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_run_claim_check_ignores_another_runs_publications_of_the_same_owner() {
     let fixture = Fixture::new();

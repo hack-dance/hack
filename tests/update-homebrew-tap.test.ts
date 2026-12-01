@@ -23,6 +23,10 @@ const formula = renderFormula({
     name: "hack-3.3.3-darwin-x86_64.tar.gz",
     sha256: "x64-sha",
   },
+  linuxArm64: {
+    name: "hack-3.3.3-linux-arm64.tar.gz",
+    sha256: "linux-arm64-sha",
+  },
   linuxX64: {
     name: "hack-3.3.3-linux-x86_64.tar.gz",
     sha256: "linux-sha",
@@ -39,6 +43,18 @@ function block(name: string): string[] {
 }
 
 describe("Homebrew formula", () => {
+  test("selects the Linux archive and checksum for the host CPU", () => {
+    expect(block("on_linux do")).toEqual([
+      "if Hardware::CPU.arm?",
+      'url "https://github.com/hack-dance/hack/releases/download/v3.3.3/hack-3.3.3-linux-arm64.tar.gz"',
+      'sha256 "linux-arm64-sha"',
+      "else",
+      'url "https://github.com/hack-dance/hack/releases/download/v3.3.3/hack-3.3.3-linux-x86_64.tar.gz"',
+      'sha256 "linux-sha"',
+      "end",
+    ]);
+  });
+
   test("installs the wrapper at bin/hack", () => {
     expect(formula).toContain(
       '(bin/"hack").write_env_script libexec/"hack", HACK_ASSETS_DIR: libexec/"assets"'
@@ -125,7 +141,12 @@ describe("Homebrew formula", () => {
 test("renders a temporary formula from local archives and fails on a missing archive", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hack formula rehearsal-"));
   try {
-    const targets = ["darwin-arm64", "darwin-x86_64", "linux-x86_64"];
+    const targets = [
+      "darwin-arm64",
+      "darwin-x86_64",
+      "linux-arm64",
+      "linux-x86_64",
+    ];
     const formulaPath = join(directory, "Formula", "hack.rb");
     const args = [
       process.execPath,
@@ -137,7 +158,7 @@ test("renders a temporary formula from local archives and fails on a missing arc
       "--archive-dir",
       directory,
     ];
-    for (const target of targets.slice(0, 2)) {
+    for (const target of targets.slice(0, -1)) {
       await Bun.write(join(directory, `hack-5.0.0-${target}.tar.gz`), target);
     }
 

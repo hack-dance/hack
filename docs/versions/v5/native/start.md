@@ -212,7 +212,8 @@ the closing line counts the routes still warming, and `--json` says
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
 A service that fails after `up` returned stops the run with its data retained;
 `hack ps` names it and why, and `ps --json` lists it in `failed`.
-A loopback port can accept connections as soon as its own service is ready.
+The detached summary shows a served HTTPS address or a published loopback address.
+It prefers a confirmed port when available. While ports are warming, it shows where the first reviewed port will listen.
 During startup, `hack ps` shows verified loopback publications, and
 `hack open <service>` can open a service with one verified loopback address.
 Other services can still be starting. If the start fails or is cancelled,

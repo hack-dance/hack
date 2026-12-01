@@ -4,6 +4,7 @@ import {
   checkNativeLoopbackPorts,
   loopbackPortAccepts,
   nativeBridgeSocketCount,
+  nativeClosingPortAddresses,
   nativePortPublicationCount,
   reviewedNativeLoopbackPorts,
 } from "../src/backends/native-project-ports.ts";
@@ -65,6 +66,13 @@ test("only active reviewed IPv4 loopback TCP publications are preflighted", () =
   };
   expect(reviewedNativeLoopbackPorts(plan)).toEqual([8080, 8787]);
   expect(reviewedNativeLoopbackPorts(undefined)).toEqual([]);
+  expect(nativeClosingPortAddresses(plan, [8787, 8108])).toEqual([
+    "127.0.0.1:8787",
+  ]);
+  expect(nativeClosingPortAddresses(plan, [])).toEqual([
+    "127.0.0.1:8080",
+    "127.0.0.1:8787",
+  ]);
 });
 
 test("an occupied published port is a coded refusal that leaves the listener alone", async () => {

@@ -2,7 +2,10 @@ import type { Writable } from "node:stream";
 import { resolveNativeStartTimeoutSeconds } from "../backends/native-graph-start-budget.ts";
 import { assertAutostartHostCommandsAllowed } from "../lib/autostart-refusal.ts";
 import { resolveAutostartTrustedTlsBinds } from "../lib/autostart-trust-mounts.ts";
-import { currentCandidateLauncher } from "../lib/candidate-launcher.ts";
+import {
+  currentCandidateLauncher,
+  currentLauncherCommand,
+} from "../lib/candidate-launcher.ts";
 import { beginUpTiming, withCommandTimings } from "../lib/command-timings.ts";
 import { reportLooseEnvLayerModes } from "../lib/env-layer-modes.ts";
 import {
@@ -7249,7 +7252,7 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
     case "ready":
       logger.success({
         message: [
-          `Project is ready (${event.services.join(", ")}; run ${event.run}). Use hack ps and hack logs from another terminal; press Ctrl-C to stop.`,
+          `Project is ready (${event.services.join(", ")}; run ${event.run}). Use ${currentLauncherCommand(["ps"])} and ${currentLauncherCommand(["logs"])} from another terminal; press Ctrl-C to stop.`,
           ...event.endpoints,
         ].join("\n"),
       });
@@ -7257,7 +7260,7 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
     case "started":
       logger.success({
         message: [
-          `Project started (${event.services.join(", ")}; run ${event.run}); services and routes warm up now. Use hack ps and hack logs from another terminal; press Ctrl-C to stop.`,
+          `Project started (${event.services.join(", ")}; run ${event.run}); services and routes warm up now. Use ${currentLauncherCommand(["ps"])} and ${currentLauncherCommand(["logs"])} from another terminal; press Ctrl-C to stop.`,
           ...event.endpoints,
         ].join("\n"),
       });

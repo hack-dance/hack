@@ -146,6 +146,20 @@ type Store = Parameters<
   Parameters<typeof withNativeAuthoredProjectRecoveryStorage>[1]
 >[0];
 type Saved = { readonly record: Intent; readonly identity: Identity };
+/**
+ * Completed history: the recovery finished and released both locks it held. The
+ * intent stays until a later startup archives it, and nothing is left to recover.
+ * Mirrored by `authored_recovery_pending` in the runtime's `pool_users.rs`.
+ */
+function recoveryCompleted(record: Intent): boolean {
+  return (
+    record.phase === "complete" &&
+    record.lease_releasing &&
+    record.mutation_releasing &&
+    record.next_lease === null &&
+    record.next_mutation === null
+  );
+}
 function refused(): never {
   throw new Error(
     "Native frontend recovery is retained or changed; run hack ps to inspect the selected attempt. Values omitted. No startup was replayed."
@@ -1544,8 +1558,9 @@ async function selectInitialIntent(opts: {
 /**
  * Whether this selection holds a recovery intent that an interrupted recovery
  * left (HACK-2823): a `hack down` killed mid-recovery, for example by a closed
- * terminal. Read-only and lock-free; an unreadable intent counts as pending,
- * and any other failure as not. `hack down --recover` resumes such an intent,
+ * terminal. A completed recovery's retained intent (`recoveryCompleted`) is
+ * history, not pending. Read-only and lock-free; an unreadable intent counts as
+ * pending, and any other failure as not. `hack down --recover` resumes such an intent,
  * starting a stopped pool for it first.
  */
 export async function nativeAuthoredRecoveryPending(
@@ -1556,7 +1571,8 @@ export async function nativeAuthoredRecoveryPending(
       scope,
       async (store) => {
         try {
-          return (await readIntent(store)) !== null;
+          const saved = await readIntent(store);
+          return saved !== null && !recoveryCompleted(saved.record);
         } catch {
           return true;
         }
@@ -2014,13 +2030,7 @@ export async function nativeAuthoredCompletedRecoveryIsEmpty(
       if (!saved) {
         return false;
       }
-      if (
-        saved.record.phase !== "complete" ||
-        !saved.record.lease_releasing ||
-        !saved.record.mutation_releasing ||
-        saved.record.next_lease !== null ||
-        saved.record.next_mutation !== null
-      ) {
+      if (!recoveryCompleted(saved.record)) {
         return false;
       }
       await store.check();
@@ -2061,13 +2071,7 @@ export async function archiveCompletedNativeAuthoredRecovery(opts: {
     if (!saved) {
       return;
     }
-    if (
-      saved.record.phase !== "complete" ||
-      !saved.record.lease_releasing ||
-      !saved.record.mutation_releasing ||
-      saved.record.next_lease !== null ||
-      saved.record.next_mutation !== null
-    ) {
+    if (!recoveryCompleted(saved.record)) {
       return refused();
     }
     const mutation = lock(store, store.mutation, `${store.mutation}.recovery`);

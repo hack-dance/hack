@@ -540,11 +540,21 @@ fn authored_recovery_pending(run_dir: &Path, run: &str) -> bool {
     let Some(value) = read_authored_intent(&intent) else {
         return false;
     };
+    let record = &value["record"];
+    // A finished recovery keeps its intent, with both locks released, until a later
+    // startup archives it (`recoveryCompleted` in native-authored-project-recovery.ts):
+    // history, not a pending recovery.
+    let completed = record["phase"] == "complete"
+        && record["lease_releasing"] == true
+        && record["mutation_releasing"] == true
+        && record["next_lease"].is_null()
+        && record["next_mutation"].is_null();
     // The intent names its run once it has selected one; before that it is this
     // instance's only recovery.
-    value["record"]["native"]["run"]
-        .as_str()
-        .is_none_or(|named| named == run)
+    !completed
+        && record["native"]["run"]
+            .as_str()
+            .is_none_or(|named| named == run)
 }
 
 /// Whether a run directory holds an unfinished recovery that belongs to the boot that
@@ -1198,6 +1208,22 @@ mod tests {
             run_project(&home.0, &run),
             Some((project.clone(), Some("feat".to_owned())))
         );
+        // A completed recovery keeps its intent with both locks released: history.
+        let completed = |lease: bool, next: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({ "record": {
+                "phase": "complete", "native": { "run": run },
+                "lease_releasing": lease, "mutation_releasing": true,
+                "next_lease": next, "next_mutation": null,
+            } }))
+            .unwrap()
+        };
+        fs::write(&intent, completed(true, serde_json::Value::Null)).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        // Until both releases are recorded it is still pending.
+        fs::write(&intent, completed(false, serde_json::Value::Null)).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::write(&intent, completed(true, serde_json::json!({}))).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
         // Before it selects a run, the intent is this instance's only recovery.
         fs::write(&intent, b"{}").unwrap();
         assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));

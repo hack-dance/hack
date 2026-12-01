@@ -173,7 +173,7 @@ test("show resolves the selected linked checkout, route namespaces, env layers a
     "--env",
     "qa"
   );
-  expect(report.checkout).toBe(f.linked);
+  expect(report.checkout).toBe(await realpath(f.linked));
   expect(report.branch).toBe("feature-search");
   expect(report.overlay).toBe("qa");
   expect(report.layers.find((layer) => layer.id === "4")).toMatchObject({
@@ -222,6 +222,45 @@ test("show resolves the selected linked checkout, route namespaces, env layers a
   );
   const optedOut = await show(f.root, f.linked);
   expect(optedOut.layers.some((layer) => layer.id === "4")).toBe(false);
+});
+
+test("repeated config validation can read an empty patch pipe", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-config-empty-pipe-"));
+  scratch.push(root);
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      "--no-env-file",
+      "-e",
+      `import { readConfigPatchStdin } from "./src/commands/config-editor.ts";
+       console.log(JSON.stringify([await readConfigPatchStdin(), await readConfigPatchStdin()]));`,
+    ],
+    {
+      cwd: resolve(import.meta.dir, ".."),
+      env: privateCliEnv({ root }),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  child.stdin.end();
+  const [out, err, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  expect(code, err).toBe(0);
+  expect(JSON.parse(out)).toEqual([null, null]);
+});
+
+test("selecting a checkout through a symlink reports its canonical path and revisions", async () => {
+  const f = await fixture();
+  const alias = join(f.root, "checkout-alias");
+  await symlink(f.linked, alias, "dir");
+  const direct = await show(f.root, f.linked);
+  const selected = await show(f.root, f.main, "--path", alias);
+  expect(selected.checkout).toBe(await realpath(f.linked));
+  expect(bases(selected)).toEqual(bases(direct));
 });
 
 test("validate is nonmutating and apply publishes one revision per file, retaining Compose comments and order", async () => {

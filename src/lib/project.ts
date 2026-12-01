@@ -79,7 +79,7 @@ export async function findProjectContextAtRoot(opts: {
     : null;
 }
 
-function buildProjectContext(
+export function buildProjectContext(
   projectRoot: string,
   dirName: ProjectDirName
 ): ProjectContext {

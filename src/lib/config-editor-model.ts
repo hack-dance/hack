@@ -25,6 +25,7 @@ import { listGitWorktrees } from "./git-worktree.ts";
 import { isRecord } from "./guards.ts";
 import { MACHINE_SCHEMAS } from "./machine-output.ts";
 import {
+  buildProjectContext,
   defaultProjectDevHost,
   findProjectContext,
   findProjectContextAtRoot,
@@ -487,10 +488,17 @@ export async function readConfigEditor(opts: {
   readonly branch: string | undefined;
   readonly overlay: string | null | undefined;
 }) {
-  const { project, explicit } = await selectedProject(opts.start, opts.branch);
-  if (!project) {
+  const { project: selected, explicit } = await selectedProject(
+    opts.start,
+    opts.branch
+  );
+  if (!selected) {
     return null;
   }
+  const project = buildProjectContext(
+    await realpath(selected.projectRoot),
+    selected.projectDirName
+  );
   return await captureConfigEditor({
     project,
     projectLayer: await readProjectLayer(project),

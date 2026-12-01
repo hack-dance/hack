@@ -240,6 +240,9 @@ reads one Compose checkout and overlay without starting a runtime. Omit
 `--env` to use the configured default. Use `--env default` for base layers.
 A branch name matching a linked worktree selects that checkout. A branch
 instance without its own worktree resolves against the requested checkout.
+The `checkout` field reports the canonical path, including when `--path` names
+a symlink. Selecting the same checkout through a symlink gives the same layer
+revisions.
 
 The payload contains `project`, `services`, `env`, `layers`, `issues` and
 `state` (`ready`, `invalid` or `missing`). Every layer has an `id`, path,

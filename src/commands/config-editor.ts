@@ -135,20 +135,24 @@ export async function readConfigPatchStdin(): Promise<string | null> {
   let size = 0;
   let input = "";
   const reader = Bun.stdin.stream().getReader();
-  for (;;) {
-    const { done, value: chunk } = await reader.read();
-    if (done) {
-      break;
+  try {
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+      if (done) {
+        break;
+      }
+      size += chunk.byteLength;
+      if (size > MAX_PATCH_BYTES) {
+        await reader.cancel();
+        throw new HackCliError({
+          code: "E_USAGE",
+          message: "Config patch exceeds the 2 MiB limit.",
+        });
+      }
+      input += decoder.decode(chunk, { stream: true });
     }
-    size += chunk.byteLength;
-    if (size > MAX_PATCH_BYTES) {
-      await reader.cancel();
-      throw new HackCliError({
-        code: "E_USAGE",
-        message: "Config patch exceeds the 2 MiB limit.",
-      });
-    }
-    input += decoder.decode(chunk, { stream: true });
+  } finally {
+    reader.releaseLock();
   }
   return (input + decoder.decode()).trim() || null;
 }

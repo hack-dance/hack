@@ -3723,10 +3723,11 @@ export async function setProjectEnvValue(
 export async function unsetProjectEnvValue(
   opts: ProjectEnvLayerTarget & { readonly scope: string; readonly key: string }
 ): Promise<{ readonly changed: boolean; readonly filePath: string }> {
-  return await mutateProjectEnvLayer({
+  const { changed, filePath } = await mutateProjectEnvLayer({
     ...opts,
     changes: [{ op: "unset", scope: opts.scope, key: opts.key }],
   });
+  return { changed, filePath };
 }
 
 /** Publish all changes to one layer with the same lock and writer as env add/unset. */

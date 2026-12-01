@@ -42,6 +42,7 @@ import {
   suppressActivityRecording,
 } from "./activity-log.ts";
 import type { BranchDroppedSites } from "./branch-hosts.ts";
+import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { hackReexecEnvironment } from "./child-environment.ts";
 import {
   ClosedCliError,
@@ -1747,10 +1748,12 @@ export async function startNativeDetachedUp(opts: {
         warming: data.warming?.length ?? 0,
       });
     } else {
-      process.stdout.write(
+      const status =
         data.readiness === "warming"
-          ? "Project restarted; services and routes warm up now. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
-          : "Project restarted and is ready. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
+          ? "Project restarted; services and routes warm up now."
+          : "Project restarted and is ready.";
+      process.stdout.write(
+        `${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
       );
     }
     return 0;

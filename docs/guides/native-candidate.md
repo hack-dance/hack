@@ -1765,7 +1765,8 @@ retirement validation. The count is `null` when the inventory cannot be read.
 Its `pool_idle` field is `true` only when the
 pool runs with a live provider and records no graph, environment allocation or exec
 session, and `null` when that cannot be established. The `native pool idle` machine
-check warns about an idle pool only for `pool_idle: true`, and gives the stop command.
+check warns about an idle pool only for `pool_idle: true`, and gives the stop command. It also prints that command when the running pool reports
+an empty `live_runs` list, including when `down` retained a project graph.
 Unavailable runtime status or unknown pool state produces an observation warning,
 with `nativePool.state: "unknown"`, instead of an all-clear or a stop suggestion;
 it never stops the pool itself, and `--fix` does not either.

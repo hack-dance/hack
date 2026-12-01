@@ -441,6 +441,8 @@ const CLEANUP_STAGING: &str = "dead-owner-cleanup.pending";
 /// "complete"`), with their staging files.
 const LIVE_CLEANUP_INTENT: &str = "live-owner-cleanup.json";
 const LIVE_CLEANUP_STAGING: &str = "live-owner-cleanup.pending";
+/// The bound `live_owner_cleanup::save` retains its interrupted staging bytes under.
+const LIVE_CLEANUP_LIMIT: u64 = 2 * 1024 * 1024;
 const NATIVE_RECOVERY_INTENT: &str = "live-owner-recovery.json";
 const NATIVE_RECOVERY_STAGING: &str = "live-owner-recovery.pending";
 
@@ -587,14 +589,33 @@ fn current_boot_recovery_pending(
         }
         return Some(authored_recovery_pending(run_dir, run));
     }
+    // A Compose receipt records no boot; the cleanup intent does. Its staging file is
+    // an interrupted write of that intent, so it counts only when it (or, when its
+    // bytes are partial, the committed intent it was replacing) is of this boot. One
+    // left by an ended boot is history that `down --recover` cannot finish here.
+    let committed = if present(&run_dir.join(LIVE_CLEANUP_INTENT))? {
+        Some(state::read::<serde_json::Value>(&run_dir.join(LIVE_CLEANUP_INTENT)).ok()?)
+    } else {
+        None
+    };
+    let of_this_boot = |intent: &serde_json::Value| intent["boot"].as_str() == Some(boot);
     if present(&run_dir.join(LIVE_CLEANUP_STAGING))? {
-        return Some(true);
+        let staged = state::read_bounded::<serde_json::Value>(
+            &run_dir.join(LIVE_CLEANUP_STAGING),
+            LIVE_CLEANUP_LIMIT,
+        );
+        let this_boot = match &staged {
+            Ok(staged) => of_this_boot(staged),
+            Err(_) => committed.as_ref().is_some_and(of_this_boot),
+        };
+        if this_boot {
+            return Some(true);
+        }
     }
-    if !present(&run_dir.join(LIVE_CLEANUP_INTENT))? {
-        return Some(false);
-    }
-    let intent: serde_json::Value = state::read(&run_dir.join(LIVE_CLEANUP_INTENT)).ok()?;
-    Some(intent["boot"].as_str() == Some(boot) && !intent["complete_sha256"].is_string())
+    Some(
+        committed
+            .is_some_and(|intent| of_this_boot(&intent) && !intent["complete_sha256"].is_string()),
+    )
 }
 
 /// Graph runs, Compose and native-authored, with an unfinished recovery of the boot
@@ -1283,6 +1304,36 @@ mod tests {
         )
         .unwrap();
         refuse_live_runs(&home.0).unwrap();
+        // Its staging file counts only for a write of this boot: one an ended boot
+        // left (a VM crash mid-write) is history, as is partial staging over an
+        // intent of an ended boot. Partial staging over this boot's intent counts.
+        let staged = compose.join(LIVE_CLEANUP_STAGING);
+        let stage = |value: serde_json::Value| {
+            fs::write(&staged, serde_json::to_vec(&value).unwrap()).unwrap();
+            fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+        };
+        stage(serde_json::json!({ "boot": "earlier", "complete_sha256": null }));
+        refuse_live_runs(&home.0).unwrap();
+        stage(serde_json::json!({ "boot": boot, "complete_sha256": null }));
+        assert_eq!(
+            pending_recovery_runs(&home.0),
+            Some(vec![compose_run.clone()])
+        );
+        fs::write(&staged, b"partial").unwrap();
+        assert_eq!(
+            pending_recovery_runs(&home.0),
+            Some(vec![compose_run.clone()])
+        );
+        fs::remove_file(&staged).unwrap();
+        state::write(
+            &cleanup,
+            &serde_json::json!({ "boot": "earlier", "complete_sha256": "a".repeat(64) }),
+        )
+        .unwrap();
+        fs::write(&staged, b"partial").unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&staged).unwrap();
         // A stopped pool counts nothing.
         state::write(
             &pool.join("owner.json"),

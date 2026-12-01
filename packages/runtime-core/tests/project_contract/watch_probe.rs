@@ -148,3 +148,68 @@ pub(super) fn backend_summary() -> String {
         <notify::RecommendedWatcher as notify::Watcher>::kind()
     )
 }
+
+// Replace only the native callback in a fresh copy of the contract runner. The
+// real backend still schedules and starts its stream, and the normal burst test
+// checks the reviewed inventory and every surviving file through SourceWatcher.
+#[cfg(target_os = "macos")]
+#[test]
+fn registered_silent_fsevents_stream_delivers_burst_inventory() {
+    use std::{env, process::Command};
+
+    let fixture = super::Fixture::new(super::BASIC);
+    let library = fixture.root.join("fsevents-probe.dylib");
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/project_contract/fsevents_probe.c");
+    let build = Command::new("/usr/bin/clang")
+        .args([
+            "-dynamiclib",
+            "-framework",
+            "CoreServices",
+            "-framework",
+            "CoreFoundation",
+            "-o",
+        ])
+        .arg(&library)
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(env::current_exe().unwrap())
+        .env("DYLD_INSERT_LIBRARIES", library)
+        .env("HACK_TEST_SILENT_FSEVENTS", "1")
+        .args([
+            "--exact",
+            "native_watcher_coalesces_a_burst_into_a_complete_inventory",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{stderr}"
+    );
+    // Each of the control and subject must have used the interposed functions.
+    for evidence in [
+        "callback=suppressed",
+        "current=1 default_mode=1",
+        "FSEventStreamStart=1",
+    ] {
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.contains(evidence))
+                .count(),
+            2,
+            "{stderr}"
+        );
+    }
+    assert!(stderr.contains("silent-stream reconcile"), "{stderr}");
+}

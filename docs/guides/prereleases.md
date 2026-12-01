@@ -206,18 +206,28 @@ skip the rest, so a separate file is safe.
 
 The set is checked against this file twice on the way to a release: when the
 macOS job packages it, and again after approval, before the tag is created.
-The chart shows the other gates only as exits. A run that only prepares stops
-once the set is packaged, and a failed upload keeps its tag, which is never
-replaced.
+A prepare-only run stops after packaging. Publication reserves the tag with an
+exclusive create and creates a draft for that tag. Only the process that received
+confirmation of the tag creation may continue. If that response is lost and the
+tag exists, even at the approved SHA, the workflow stops for inspection.
 
-After upload, the workflow lists the release assets and compares their names,
-sizes, and SHA-256 digests with the local release set. If an asset is missing,
-still uploading, or has a null digest, the workflow checks again up to five
-times, five seconds apart. A size or digest mismatch fails immediately. If
-verification fails, inspect the existing release and do not re-dispatch the
-same version.
+The workflow uploads the missing files to the draft. Before making it public,
+and again on read-back, it compares the asset names, sizes and SHA-256 digests
+with the local release set. The run shares five five-second waits across draft discovery, asset settling and
+post-publication read-back. A size or digest mismatch, including an empty
+`starter` asset left by a failed upload, stops publication and names the file.
 
-![Prerelease publication: where the release set is checked](prerelease-publication.svg)
+After a timeout or GitHub 5xx, the workflow backs off and checks the tag, the
+release by tag, and the authenticated release list when the tag lookup finds
+nothing. A marker in the release notes identifies this invocation's draft if the
+create response was lost. If the first lookup misses it, the workflow waits and
+checks again before retrying creation. The workflow verifies the tag ref's
+target SHA, the release tag, title,
+prerelease flag and assets before accepting a published release. Each write stage
+allows up to four attempts within the publish command's 20-minute deadline. If verification or publication fails, inspect the
+tag and any draft. Use a new version for a fresh run.
+
+![Prerelease publication from tag reservation through draft recovery and verified read-back](prerelease-publication.svg)
 
 Diagram [source](prerelease-publication.mmd); rendered with Pele 1.9.0.
 

@@ -1144,6 +1144,7 @@ test("detached restart prints the candidate launcher for all follow-up commands"
             HACK_CANDIDATE_ENTRYPOINT: "hack-next",
             FIXTURE_TEXT_OUTPUT: "1",
             FIXTURE_READINESS: readiness,
+            FIXTURE_READY_ADDRESS: "https://web-postgres.hack.local:18443",
           },
           stdout: "pipe",
           stderr: "pipe",
@@ -1162,7 +1163,7 @@ test("detached restart prints the candidate launcher for all follow-up commands"
           ? "Project restarted; services and routes warm up now."
           : "Project restarted and is ready.";
       expect(stdout).toContain(
-        `${status} Use ${command} ps, ${command} logs SERVICE --no-follow, and ${command} down.`
+        `https://web-postgres.hack.local:18443  ${status} Use ${command} ps, ${command} logs SERVICE --no-follow, and ${command} down.`
       );
     } finally {
       await stop(root);
@@ -1172,11 +1173,12 @@ test("detached restart prints the candidate launcher for all follow-up commands"
 }, 20_000);
 
 test("detached native up closes with its served URL, published port or no address", async () => {
-  for (const address of [
-    "https://sample.hack.local:8443",
-    "127.0.0.1:18080",
-    "",
-  ]) {
+  for (const [address, warming] of [
+    ["https://web-postgres.hack.local:18443", true],
+    ["https://sample.hack.local:8443", false],
+    ["127.0.0.1:18080", false],
+    ["", false],
+  ] as const) {
     const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, "ready"],
@@ -1185,6 +1187,7 @@ test("detached native up closes with its served URL, published port or no addres
           ...fixtureEnv(root),
           FIXTURE_TEXT_OUTPUT: "1",
           FIXTURE_READY_ADDRESS: address,
+          FIXTURE_READINESS: warming ? "warming" : "ready",
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -1200,7 +1203,9 @@ test("detached native up closes with its served URL, published port or no addres
       expect(code).toBe(0);
       expect(stderr).toBe(SERVICE_PROGRESS);
       expect(stdout).toStartWith(`${address || "no address"}  up in `);
-      expect(stdout).toMatch(/\d+\.\ds · native\n$/);
+      expect(stdout).toMatch(
+        warming ? / · native · 1 route warming\n$/ : /\d+\.\ds · native\n$/
+      );
       await stop(root);
     } finally {
       await removeFixture(root);

@@ -107,6 +107,7 @@ export function nativePoolIdleCheck(opts: {
   readonly name: typeof NATIVE_POOL_IDLE_CHECK;
   readonly status: "ok" | "warn";
   readonly message: string;
+  readonly standaloneSummary?: true;
   readonly nativePool: NativePoolReport;
 } {
   const report = readNativePoolReport(opts.status);
@@ -117,6 +118,7 @@ export function nativePoolIdleCheck(opts: {
       return {
         name,
         status: "warn",
+        standaloneSummary: true,
         message: `The native VM pool is running and nothing uses it: no project graph, running or retained, and no exec session${memory ? `. It holds ${memory}` : ""}. Stop it with: ${nativePoolStopCommand(opts.runtime)}`,
         nativePool: report,
       };
@@ -132,6 +134,7 @@ export function nativePoolIdleCheck(opts: {
         return {
           name,
           status: "ok",
+          standaloneSummary: true,
           message: `No project graph is running. When you are finished using the pool, stop it with: ${nativePoolStopCommand(opts.runtime)}`,
           nativePool: report,
         };

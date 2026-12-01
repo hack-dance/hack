@@ -784,6 +784,37 @@ test("Config show withholds YAML source for credential-bearing anchors and alias
   }
 });
 
+test.each([
+  "node tag",
+  "directive prefix",
+  "directive handle",
+] as const)("Config show withholds YAML source for a credential-bearing %s", async (position) => {
+  const f = await fixture();
+  const credential = `ghp_${"FixtureOnly".repeat(4)}`;
+  for (const name of ["ordinary", credential]) {
+    const handle = position === "directive handle" ? name : "app";
+    const prefix = position === "directive prefix" ? name : "types";
+    const tag =
+      position === "node tag" ? `!<tag:example.test,2026:${name}>` : "!!str";
+    const directive = `%TAG !${handle}! tag:example.test,2026:${prefix}/\n---\n`;
+    const source = `${directive}services:\n  web:\n    image: ${tag} alpine\n`;
+    await writeFile(join(f.project, "docker-compose.yml"), source);
+
+    const report = await show(f.root, f.main);
+    const layer = report.layers.find((item) => item.id === "2");
+    if (name === "ordinary") {
+      expect(layer?.source).toBe(source);
+    } else {
+      expect(JSON.stringify(report).includes(credential)).toBe(false);
+      expect(layer).toMatchObject({
+        hidden: true,
+        source: null,
+        source_writable: false,
+      });
+    }
+  }
+});
+
 test("show omits credential-bearing map keys from legacy project data and env previews", async () => {
   const f = await fixture();
   const marker = "fixture-local-map-key-sentinel";

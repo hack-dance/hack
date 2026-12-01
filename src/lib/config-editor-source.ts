@@ -308,7 +308,12 @@ function yamlSecretRanges(
   privateKeys: ReadonlySet<string>
 ): Range[] | null {
   const doc = parseDocument(text, { prettyErrors: false });
-  if (doc.errors.length > 0 || privateYamlComment(doc)) {
+  // The preamble retains every authored directive, including unused tag handles.
+  if (
+    doc.errors.length > 0 ||
+    privateYamlComment(doc) ||
+    isConfigSecret("", text.slice(0, doc.range[0]))
+  ) {
     return null;
   }
   const ranges: Range[] = [];
@@ -322,6 +327,7 @@ function yamlSecretRanges(
     const alias = isAlias(node);
     aliases ||= alias;
     if (
+      isConfigSecret("", node.tag) ||
       isConfigSecret("", alias ? node.source : node.anchor) ||
       (index === "key" && isScalar(node) && isConfigSecret("", node.value)) ||
       privateYamlComment(node)

@@ -253,8 +253,9 @@ Env rows identify the stored scope. To resolve a service, use layers in
 the reported order and apply global before the service within each layer.
 Explicit unsets remove earlier values. The host scope applies only to host
 commands. Secure entries are emitted as markers. Source can be redacted
-or withheld. Use the Env layers grid or the existing env writer to edit
-env values.
+or withheld. A YAML layer with a recognized credential in a node tag or tag
+directive returns `source: null`. Use the Env layers grid or the existing
+env writer to edit env values.
 
 The default overlay uses the same names as `--env`. Use `default` to select
 base layers. `default_overlay` reports the resolved project default, including

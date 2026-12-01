@@ -3743,7 +3743,10 @@ test.each([
     https: httpsSelection,
     waitForReady,
     signal: controller.signal,
-    onReady: () => {
+    onReady: (summary, addresses) => {
+      expect(addresses).toEqual(["https://web.example.com:8443"]);
+      expect(summary.readiness).toBe(waitForReady ? "ready" : "warming");
+      expect(summary.warming).toEqual(waitForReady ? [] : ["web"]);
       events.push("release");
     },
     onProgress: (event) => {

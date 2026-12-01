@@ -4857,7 +4857,11 @@ async function startNativeProjectAttempt(
                 // detached launcher. A journal failure is still startup failure.
                 await stop?.owe(() => controller.signal.aborted);
                 requireActiveStartup(controller.signal);
-                const httpsPort = servedHttpsPort(https, opts.https);
+                // Started releases the launcher before the owner acquires HTTPS.
+                // The reviewed host and selected port already identify the warming route.
+                const httpsPort = returnAtStarted
+                  ? (opts.https?.httpsPort ?? null)
+                  : servedHttpsPort(https, opts.https);
                 finalizeTiming?.();
                 const routeHosts = nativeReadyRouteHosts({
                   plan: review.report.plan,

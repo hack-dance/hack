@@ -308,3 +308,61 @@ test("HACK-2715 review round 2: a canceled hack down never starts the stopped po
   expect(calls).toEqual([["runtime", "status", "--json"], BOOT]);
   expect(signals).toEqual([controller.signal, controller.signal]);
 });
+
+// HACK-2823 (seen on a real VM at next.33): a `hack down` killed mid-recovery,
+// then a pool stopped anyway. The graph owner had already removed its run, so
+// the receipt reads `removed`, but the project's recovery intent remains and
+// needs the pool. `down --recover` starts it for that recovery; a removed run
+// without one still starts nothing.
+test("HACK-2823: a removed run of an ended boot with an interrupted recovery gets its pool started", async () => {
+  const stopped = () => ({ phase: "stopped", process_alive: false });
+  for (const [pending, started] of [
+    [true, true],
+    [false, false],
+  ] as const) {
+    const { calls, invoke } = invoker(stopped, () =>
+      boot({ phase: "removed" })
+    );
+    const notices: string[] = [];
+    let asked = 0;
+    expect(
+      await startStoppedPoolForAuthoredRecovery({
+        runtime,
+        projectRoot,
+        run: () => Promise.resolve(RUN),
+        invoke,
+        notice: (line) => notices.push(line),
+        recoveryPending: () => {
+          asked++;
+          return Promise.resolve(pending);
+        },
+      })
+    ).toBe(started);
+    expect(asked).toBe(1);
+    expect(calls).toEqual(
+      started
+        ? [["runtime", "status", "--json"], BOOT, UP]
+        : [["runtime", "status", "--json"], BOOT]
+    );
+    expect(notices).toEqual(
+      started ? [NATIVE_AUTHORED_STOPPED_POOL_NOTICE] : []
+    );
+  }
+  // A run of the current boot is never started for, pending or not, and the
+  // intent is not even read.
+  const { calls, invoke } = invoker(stopped, () =>
+    boot({ phase: "removed", ended_boot: false })
+  );
+  expect(
+    await startStoppedPoolForAuthoredRecovery({
+      runtime,
+      projectRoot,
+      run: () => Promise.resolve(RUN),
+      invoke,
+      recoveryPending: () => {
+        throw new Error("not asked");
+      },
+    })
+  ).toBe(false);
+  expect(calls).toEqual([["runtime", "status", "--json"], BOOT]);
+});

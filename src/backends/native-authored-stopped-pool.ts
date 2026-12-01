@@ -83,6 +83,13 @@ type CheckOptions = {
   readonly notice?: (line: string) => void;
   /** The command's cancellation; every runtime request observes it. */
   readonly signal?: AbortSignal;
+  /**
+   * Whether an interrupted recovery of this project left its intent
+   * (HACK-2823). Its run's receipt may already read `removed`: the graph owner
+   * removed the run before the `hack down` that was recovering it was killed,
+   * and the pool was then stopped. That recovery still needs the pool.
+   */
+  readonly recoveryPending?: () => Promise<boolean>;
 };
 
 /** Refuse before a pool start once the command was canceled (Codex P2). */
@@ -183,7 +190,11 @@ export async function nativeAuthoredStoppedPoolRun(
   if (boundToEndedBoot(check)) {
     return "bound";
   }
-  return check?.endedBoot === true && check.phase !== "removed"
+  if (check?.endedBoot !== true) {
+    return "none";
+  }
+  return check.phase !== "removed" ||
+    (await (opts.recoveryPending ?? (async () => false))())
     ? "recoverable"
     : "none";
 }

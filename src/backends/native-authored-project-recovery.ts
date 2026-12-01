@@ -1542,6 +1542,32 @@ async function selectInitialIntent(opts: {
 }
 
 /**
+ * Whether this selection holds a recovery intent that an interrupted recovery
+ * left (HACK-2823): a `hack down` killed mid-recovery, for example by a closed
+ * terminal. Read-only and lock-free; an unreadable intent counts as pending,
+ * and any other failure as not. `hack down --recover` resumes such an intent,
+ * starting a stopped pool for it first.
+ */
+export async function nativeAuthoredRecoveryPending(
+  scope: NativeAuthoredProjectRunScope
+): Promise<boolean> {
+  try {
+    return await withNativeAuthoredProjectRecoveryStorage(
+      scope,
+      async (store) => {
+        try {
+          return (await readIntent(store)) !== null;
+        } catch {
+          return true;
+        }
+      }
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Whether a ready run's foreground frontend is gone while its graph owner
  * still runs (HACK-2780), for `ps`: read-only, and false whenever it cannot
  * tell. The owner is matched exactly where its record names it (a live-stop

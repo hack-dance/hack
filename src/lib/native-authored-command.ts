@@ -1371,7 +1371,7 @@ export async function tryNativeAuthoredCommand(
             path: projectRoot,
             branch: options.instance,
             profile: options.profiles?.join(","),
-            env: options.overlay ?? undefined,
+            env: options.overlay,
           },
         }),
         json: false,

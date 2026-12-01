@@ -469,6 +469,9 @@ test("the detached owner gets only the command and its selection options", () =>
     "--env=qa",
     "--profile=web,jobs",
   ]);
+  expect(
+    nativeDetachedOwnerArgs({ action: "restart", options: { env: null } })
+  ).toEqual(["restart", "--env=base"]);
   expect(nativeDetachedOwnerArgs({ action: "up", options: {} })).toEqual([
     "up",
   ]);

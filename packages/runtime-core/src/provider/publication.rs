@@ -1382,10 +1382,6 @@ fn stage_launch(
     save(c, &entries)?;
     file.write_all(bytes).map_err(state::io)?;
     file.sync_all().map_err(state::io)?;
-    File::open(&dir)
-        .map_err(state::io)?
-        .sync_all()
-        .map_err(state::io)?;
     drop(file);
     e.binary.as_mut().expect("recorded staged file").ready = true;
     entries.insert(e.reservation.clone(), e.clone());

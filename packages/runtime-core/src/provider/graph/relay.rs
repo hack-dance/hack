@@ -194,6 +194,11 @@ pub(super) fn operate_all(
     if selected.is_empty() || (action == "start") != input.is_some() {
         return Err(error("bridge_relay", "Unsupported batch relay action."));
     }
+    if selected.len() == 1 {
+        let (slot, assignment) = selected[0];
+        let _ = operate(engine, slot, assignment, action, input)?;
+        return Ok(());
+    }
     let mut args = Vec::with_capacity(2 + selected.len() * 11);
     // Every slot in a batch shares one run; tests select fault scripts by run.
     args.push(script(&selected[0].1.run, action));

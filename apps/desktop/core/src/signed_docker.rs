@@ -55,11 +55,74 @@ fn requirement(engine: Engine, bundle: bool) -> String {
     req
 }
 
+/// Launch Services consumes file-reference URLs, which keep pointing to the
+/// selected bundle across a rename. A volfs POSIX spelling loses the .app
+/// bundle semantics when passed to the codesign executable.
 #[cfg(target_os = "macos")]
-pub(crate) fn verify_installed_app(engine: Engine, bundle: &Path) -> Result<(), String> {
-    verifier()(bundle, &requirement(engine, true)).map_err(|why| {
+mod launch {
+    use super::*;
+    use core_foundation::{
+        base::TCFType,
+        url::{CFURL, CFURLCreateFileReferenceURL, CFURLRef},
+    };
+    use security_framework::os::macos::code_signing::{Flags, SecRequirement, SecStaticCode};
+    use std::ptr;
+
+    pub(super) fn reference(path: &Path) -> Result<CFURL, &'static str> {
+        let url = CFURL::from_path(path, true).ok_or("the application path is invalid")?;
+        // SAFETY: url stays live; a null allocator selects the default. On success
+        // the returned reference is owned, and CFURL releases it on drop.
+        let reference = unsafe {
+            CFURLCreateFileReferenceURL(ptr::null(), url.as_concrete_TypeRef(), ptr::null_mut())
+        };
+        if reference.is_null() {
+            return Err("the application could not be located");
+        }
+        Ok(unsafe { CFURL::wrap_under_create_rule(reference) })
+    }
+
+    pub(super) fn validate(reference: &CFURL, requirement: &str) -> Result<(), &'static str> {
+        let code = SecStaticCode::from_path(reference, Flags::NONE).map_err(|_| SIGNATURE)?;
+        let req: SecRequirement = requirement
+            .trim_start_matches('=')
+            .parse()
+            .map_err(|_| "the Developer ID requirement is invalid")?;
+        code.check_validity(
+            Flags::STRICT_VALIDATE | Flags::CHECK_ALL_ARCHITECTURES,
+            &req,
+        )
+        .map_err(|error| {
+            if error.code() == -67050 {
+                TEAM
+            } else {
+                SIGNATURE
+            }
+        }) // errSecCSReqFailed
+    }
+
+    pub(super) fn open(engine: Engine, path: &Path) -> Result<(), &'static str> {
+        #[link(name = "CoreServices", kind = "framework")]
+        unsafe extern "C" {
+            fn LSOpenCFURLRef(url: CFURLRef, launched: *mut CFURLRef) -> i32;
+        }
+        let reference = reference(path)?;
+        validate(&reference, &requirement(engine, true))?;
+        // SAFETY: Launch Services receives the same live reference as Security.
+        // No returned URL is requested.
+        let status = unsafe { LSOpenCFURLRef(reference.as_concrete_TypeRef(), ptr::null_mut()) };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err("Launch Services could not open the application")
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_installed_app(engine: Engine, path: &Path) -> Result<(), String> {
+    launch::open(engine, path).map_err(|why| {
         format!(
-            "Could not open {} because {why}. Reinstall it from the publisher and check again.",
+            "Could not open {} because {why}. Check the installation and try again.",
             engine.name()
         )
     })
@@ -349,10 +412,14 @@ mod tests {
                 .success()
         );
         assert_eq!(verifier()(&app, &req), Err(TEAM));
-        use std::os::unix::fs::MetadataExt;
-        let meta = app.metadata().unwrap();
-        let reference = format!("/.vol/{}/{}", meta.dev(), meta.ino());
-        assert_eq!(verifier()(Path::new(&reference), &req), Err(TEAM));
+        let reference = launch::reference(&app).unwrap();
+        fs::rename(&app, root.join("Moved.app")).unwrap();
+        fs::create_dir(&app).unwrap();
+        assert_eq!(
+            launch::validate(&reference, r#"identifier "dev.kdrag0n.MacVirt""#),
+            Ok(())
+        );
+        assert_eq!(launch::validate(&reference, &req), Err(TEAM));
         fs::remove_dir_all(root).unwrap();
     }
 

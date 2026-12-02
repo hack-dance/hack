@@ -59,31 +59,14 @@ impl Engine {
     pub fn open(self) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
             let bundle = Path::new("/Applications")
                 .join(self.app().ok_or("Use colima start in a terminal.")?);
-            let directory = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(bundle)
-                .map_err(|e| e.to_string())?;
-            let meta = directory.metadata().map_err(|e| e.to_string())?;
-            // Darwin's volfs path follows this inode across renames. Keep the file
-            // open through Launch Services' lookup so the inode cannot be recycled.
-            let reference = format!("/.vol/{}/{}", meta.dev(), meta.ino());
-            crate::signed_docker::verify_installed_app(self, Path::new(&reference))?;
-            let result = crate::runner::CliRunner::new("/usr/bin/open")
-                .with_clean_env()
-                .run_raw(&["-a", &reference], None, std::time::Duration::from_secs(8))
-                .map_err(|e| e.to_string())?;
-            if result.2 == Some(0) {
-                return Ok(());
-            }
+            crate::signed_docker::open_installed_app(self, &bundle)
         }
-        Err(format!(
-            "Could not open {}. Open it from Applications and check again.",
-            self.name()
-        ))
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err("Opening a Docker app bundle requires macOS.".into())
+        }
     }
 }
 

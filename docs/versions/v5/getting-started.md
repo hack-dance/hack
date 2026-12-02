@@ -54,6 +54,19 @@ match your app. Commit the `.hack/` configuration, but never the project key
 `.hack.secret.key` or local env layers. [Project setup](guides/init-project.md)
 explains discovery and custom domains.
 
+The desktop project's **Config** tab shows routes, service dependencies and
+which file supplies each setting. Choose **Viewing as** to inspect a checkout
+and **Env** to select an overlay. Save edits to the layer shown. Route changes
+offer a restart, and env-only changes apply the next time a service starts.
+The OAuth alias suffix defaults to `gy`. To use a custom suffix, set
+`oauth.tld` to one DNS label, such as `dev-test`.
+Use `hack config show --json` for the same Compose model from the CLI.
+Config omits recognized credentials from service and dependency diagnostics
+and hides env overlay names, keys and scopes that contain recognized credentials.
+Env cells and Source mask values under password and session credential keys,
+including `DB_PWD`, `SESSION_ID` and `COOKIE`. Config also masks recognized
+Stripe secret keys under ordinary names.
+
 ## Start and open
 
 ```sh

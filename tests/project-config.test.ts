@@ -238,6 +238,8 @@ test("resolveProjectOauthAliasHost only returns aliases Hack routes", () => {
     ["api.feature.demo.hack.local", "gy", "api.feature.demo.hack.gy"],
     ["demo.hack.local", "test", "demo.hack.test"],
     ["demo.hack", "test", "demo.hack.test"],
+    ["demo.hack", "dev.example", "demo.hack.gy"],
+    ["demo.hack", " DEV-TEST ", "demo.hack.dev-test"],
     ["demo.hack.local.example", "gy", null],
     ["demo.not-hack.local", "gy", null],
   ] as const) {

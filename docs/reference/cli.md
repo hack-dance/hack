@@ -2144,7 +2144,7 @@ hack resources remove <id> [options]
 
 ## `hack native`
 
-Set up or recover the opt-in native runtime
+Set up or recover the native runtime
 
 ### Usage
 
@@ -2205,7 +2205,7 @@ Recover this home's native runtime after an interrupted or failed start
 hack native recover [options]
 ```
 
-Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind, records the stopped state, and then a normal hack up starts again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
+Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind and records the stopped state so you can start the project again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
 
 ### Options
 

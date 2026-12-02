@@ -281,7 +281,7 @@ import {
   repairHackLocalRoute,
   reportHackLocalRoute,
 } from "../lib/native-hack-local-route.ts";
-import { createNativeHackLocalRouteDependencies } from "../lib/native-hack-local-route-host.ts";
+import { nativeDoctorHackLocalDependencies } from "../lib/native-hack-local-route-host.ts";
 import {
   NATIVE_PROCESS_CHECK,
   type NativeProcessReport,
@@ -1749,8 +1749,7 @@ async function handleNativeDoctor(opts: {
       ...(await checkNativeHackLocalRoute({
         progress,
         fix: opts.fix,
-        dependencies: () =>
-          createNativeHackLocalRouteDependencies({ runtime: opts.runtime }),
+        dependencies: () => nativeDoctorHackLocalDependencies(opts.runtime),
       }))
     );
   }
@@ -2102,12 +2101,16 @@ export async function repairNativeCaTrustCheck(opts: {
 export async function checkNativeHackLocalRoute(opts: {
   readonly progress: DoctorProgress;
   readonly fix: boolean;
-  readonly dependencies: () => Promise<HackLocalRouteDependencies>;
+  readonly dependencies: () => Promise<HackLocalRouteDependencies | null>;
 }): Promise<readonly TimedCheckResult[]> {
   const results: TimedCheckResult[] = [];
   let deps: HackLocalRouteDependencies;
   try {
-    deps = await opts.dependencies();
+    const dependencies = await opts.dependencies();
+    if (!dependencies) {
+      return [];
+    }
+    deps = dependencies;
   } catch (error) {
     return [
       {

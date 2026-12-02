@@ -977,6 +977,7 @@ export async function invokeNativeRuntime(opts: {
       code,
       timedOut,
       failure,
+      opts.args,
       opts.serviceExecResponse
     );
   } finally {
@@ -1177,8 +1178,10 @@ function validNativeAuthoredRecoveryDrainSelection(
   );
 }
 
-export const NATIVE_PROVIDER_PIN_MESSAGE =
-  "This native home was prepared with a different provider version than this build's pin. When hack native setup reports a provider upgrade for this home, run hack native setup to stop the idle native pool and upgrade it in place; volumes and project state are kept. Otherwise use the native executor from the release that started its pool to run runtime down --json on this home, preserve the home for its retained data and prepare a fresh home for this build; see docs/guides/native-candidate.md.";
+export function nativeProviderPinMessage(): string {
+  const setup = currentLauncherCommand(["native", "setup"]);
+  return `This native home was prepared with a different provider version than this build's pin. If ${setup} offers an in-place upgrade, use it once the pool is idle. It keeps volumes and project state. Otherwise, use the release that started its pool: stop its projects, run its doctor command, then use the pool-stop command doctor prints for this idle home. If that release predates the doctor hint, follow its native candidate guide to stop the pool. Keep this home for its data and prepare a fresh home for this build. See docs/guides/native-candidate.md.`;
+}
 
 /**
  * The whole line for an exec that brought fresh values to a service container
@@ -1191,10 +1194,11 @@ export const NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE =
 
 /** The line a failed runtime request prints; exported for its tests. */
 export function nativeFailureMessage(
-  failure: NativeFailure | undefined
+  failure: NativeFailure | undefined,
+  args: readonly string[] = []
 ): string {
   if (failure?.code === "provider_pin_changed") {
-    return `Native runtime request failed (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`;
+    return `Native runtime request failed (provider_pin_changed); ${nativeProviderPinMessage()}`;
   }
   if (failure?.code === "graph_service_exec_environment_changed") {
     return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
@@ -1202,6 +1206,15 @@ export function nativeFailureMessage(
   const code = failure
     ? ` (${failure.code}${failure.causeCode ? `: ${failure.causeCode}` : ""})`
     : "";
+  if (
+    (failure?.code === "process_identity_unavailable" ||
+      (failure?.code === "native_graph_foreground" &&
+        failure.causeCode === "process_identity_unavailable")) &&
+    ((args[0] === "graph" && args[1] === "status") ||
+      validNativeStatusDrainSelection(args))
+  ) {
+    return `Native runtime request failed${code}; service status is unknown. Run ${currentLauncherCommand(["doctor"])} to inspect the pool. If the VM exited, run ${currentLauncherCommand(["native", "recover"])}.`;
+  }
   const guidance = failure
     ? (nativeBridgeCapacityGuidance(failure) ??
       nativePlanChangeGuidance(failure.code, failure.planChange))
@@ -1214,6 +1227,7 @@ function completionResponse(
   code: number,
   timedOut: boolean,
   failure: NativeFailure | undefined,
+  args: readonly string[],
   serviceExecResponse?: boolean
 ): unknown {
   if (serviceExecResponse && !timedOut && !failure) {
@@ -1223,7 +1237,7 @@ function completionResponse(
     throw new NativeRuntimeRequestError({
       message: timedOut
         ? "Native runtime request timed out; inspect owned state before retrying."
-        : nativeFailureMessage(failure),
+        : nativeFailureMessage(failure, args),
       nativeCode: timedOut ? "native_request_timeout" : failure?.code,
       nativeCauseCode: timedOut ? undefined : failure?.causeCode,
       nativeMessage: timedOut ? undefined : failure?.message,
@@ -1344,6 +1358,7 @@ function nativeFailureCause(input: {
     (input.code === "native_graph_foreground" &&
       (input.cause === NATIVE_RUNTIME_NOT_RUNNING ||
         input.cause === "graph_status_changed" ||
+        input.cause === "process_identity_unavailable" ||
         // The authored owner's pre-effect wait refusals (HACK-2739, HACK-2742),
         // `NATIVE_OWNER_AUTHORED_*` in native-command-lease.ts.
         input.cause === "graph_authored_exec_lease_busy" ||

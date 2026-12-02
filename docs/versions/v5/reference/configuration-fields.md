@@ -8,11 +8,9 @@ For Linux host DNS and trust configuration, see
 [Linux host setup](../../guides/linux-setup.md) and
 [Linux certificate trust](../../guides/linux-certificate-trust.md).
 
-This field inventory was audited against the `5.0.0-next.5` source and has not been requalified against later prereleases. The [generated command reference](../../reference/cli.md) and the pinned runtime guides take precedence where they differ.
+Use [Environment and secrets](../../env.md) and [Lifecycle](../../lifecycle.md) for workflows. Fields below come from the project schema Hack generates (`renderProjectConfigSchemaJson` in [src/templates.ts](../../../src/templates.ts)) and its readers. The [generated command reference](../../reference/cli.md) wins where they differ.
 
-This reference describes v5 (next.5). Use [Environment and secrets](../../env.md) and [Lifecycle](../../lifecycle.md) for workflows. Fields below come from the version-pinned schema and readers, not a newer checkout.
-
-The published native launcher accepts a narrower authored project model. This legacy JSON/Compose reference does not establish native feature support. Start with [Native configuration import](../../reference/native-config-import.md) and the authored schemas linked from [Reference](overview.md).
+The native preview accepts a narrower authored project model. This JSON/Compose reference does not establish native feature support. Start with [Native configuration import](../../reference/native-config-import.md) and the authored schemas linked from [Reference](overview.md).
 
 The desktop preview's **Configuration** view edits selected project and global
 settings through `hack config get` and `hack config set`. It previews the
@@ -36,106 +34,143 @@ erDiagram
 
 This is a conceptual file map, not a database schema or a complete cardinality
 contract. Services live in Compose, env overlays in YAML, and routes in Caddy
-labels; host-only env scopes are omitted. The field audit below keeps its stated
-next.5 provenance, and this picture adds no new runtime capability.
+labels; host-only env scopes are omitted.
 
-The legacy project file is `.hack/hack.config.json`. Requiredness below is relative to the containing schema object or union variant. An optional parent does not become required because a child is required. Repeated paths describe different variants. The schema requires `name` and `dev_host`; the reader has compatibility fallbacks. A schema constraint is not proof the reader validates it. No schema default is declared for these fields.
+The project file is `.hack/hack.config.json`. Requiredness below is relative to the containing schema object or union variant. An optional parent does not become required because a child is required. Repeated paths describe different variants. The schema requires `name` and `dev_host`; the reader has compatibility fallbacks. A schema constraint is not proof the reader validates it. A `default` in the constraints column is a schema default; reader fallbacks are listed below.
 
-| Field | Type | Within this variant | Constraints | Schema location | Evidence |
-| --- | --- | --- | --- | --- | --- |
-| `$schema` | `string` | Optional | — | `#/properties/$schema` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `name` | `string` | Required | — | `#/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `dev_host` | `string` | Required | — | `#/properties/dev_host` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `defaultEnvConfig` | `string` | Optional | — | `#/properties/defaultEnvConfig` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `default_env_config` | `string` | Optional | — | `#/properties/default_env_config` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `logs` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/logs` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `logs.follow_backend` | `string` | Optional | `{"enum":["compose","loki"]}` | `#/properties/logs/properties/follow_backend` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `logs.snapshot_backend` | `string` | Optional | `{"enum":["compose","loki"]}` | `#/properties/logs/properties/snapshot_backend` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `logs.clear_on_down` | `boolean` | Optional | — | `#/properties/logs/properties/clear_on_down` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `logs.retention_period` | `string` | Optional | — | `#/properties/logs/properties/retention_period` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `internal` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/internal` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `internal.dns` | `boolean` | Optional | — | `#/properties/internal/properties/dns` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `internal.tls` | `boolean` | Optional | — | `#/properties/internal/properties/tls` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `internal.extra_hosts` | `object` | Optional | `{"additionalProperties":{"type":"string"}}` | `#/properties/internal/properties/extra_hosts` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `oauth` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/oauth` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `oauth.enabled` | `boolean` | Optional | — | `#/properties/oauth/properties/enabled` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `oauth.tld` | `string` | Optional | — | `#/properties/oauth/properties/tld` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `open` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/open` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `open.prefer` | `string` | Optional | `{"enum":["auto","alias","dev"]}` | `#/properties/open/properties/prefer` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `worktree` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/worktree` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `worktree.auto_branch` | `boolean` | Optional | — | `#/properties/worktree/properties/auto_branch` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `worktree.inherit_local` | `boolean` | Optional | — | `#/properties/worktree/properties/inherit_local` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `sessions` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/sessions` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `sessions.mux` | `string` | Optional | `{"enum":["auto","tmux","none"]}` | `#/properties/sessions/properties/mux` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup` | `array` | Optional | — | `#/properties/startup` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].name` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].run` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/run` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].command` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].cwd` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].persistent` | `boolean` | Optional | — | `#/properties/startup/items/anyOf/1/properties/persistent` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/startup/items/anyOf/1/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/startup/items/anyOf/1/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `startup[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/startup/items/anyOf/1/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before` | `array` | Optional | — | `#/properties/lifecycle/properties/up/properties/before` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].command` | `string` | Required | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/persistent` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.before[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after` | `array` | Optional | — | `#/properties/lifecycle/properties/up/properties/after` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].command` | `string` | Required | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/persistent` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.up.after[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before` | `array` | Optional | — | `#/properties/lifecycle/properties/down/properties/before` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].command` | `string` | Required | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/persistent` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.before[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after` | `array` | Optional | — | `#/properties/lifecycle/properties/down/properties/after` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].command` | `string` | Required | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/persistent` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.down.after[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes` | `array` | Optional | — | `#/properties/lifecycle/properties/processes` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].name` | `string` | Required | — | `#/properties/lifecycle/properties/processes/items/properties/name` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].command` | `string` | Required | — | `#/properties/lifecycle/properties/processes/items/properties/command` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/processes/items/properties/cwd` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/processes/items/properties/singleton` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/processes/items/properties/singleton/properties/ports` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `lifecycle.processes[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/processes/items/properties/singleton/properties/onConflict` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.tui` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/tui` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.tui.logs` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/tui/properties/logs` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.tui.logs.maxEntries` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/maxEntries` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.tui.logs.maxLines` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/maxLines` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.tui.logs.historyTailStep` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/historyTailStep` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.usage` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/usage` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.usage.watchIntervalMs` | `number` | Optional | — | `#/properties/controlPlane/properties/usage/properties/watchIntervalMs` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.usage.historySize` | `number` | Optional | — | `#/properties/controlPlane/properties/usage/properties/historySize` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.daemon` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/daemon` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
-| `controlPlane.daemon.autoStart` | `boolean` | Optional | — | `#/properties/controlPlane/properties/daemon/properties/autoStart` | [source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/templates.ts#L401) |
+| Field | Type | Within this variant | Constraints | Schema location |
+| --- | --- | --- | --- | --- |
+| `$schema` | `string` | Optional | — | `#/properties/$schema` |
+| `min_cli_version` | `string` | Optional | — | `#/properties/min_cli_version` |
+| `tools` | `object` | Optional | `{"additionalProperties":"object"}` | `#/properties/tools` |
+| `tools.{name}.bins` | `array` | Required | `{"minItems":1}` | `#/properties/tools/additionalProperties/properties/bins` |
+| `tools.{name}.version` | `string` | Optional | — | `#/properties/tools/additionalProperties/properties/version` |
+| `tools.{name}.install` | `string` | Optional | — | `#/properties/tools/additionalProperties/properties/install` |
+| `tools.{name}.optional` | `boolean` | Optional | — | `#/properties/tools/additionalProperties/properties/optional` |
+| `tools.{name}.lose` | `string` | Optional | — | `#/properties/tools/additionalProperties/properties/lose` |
+| `tools.{name}.always` | `boolean` | Optional | — | `#/properties/tools/additionalProperties/properties/always` |
+| `tools.{name}.os` | `object` | Optional | `{"additionalProperties":"object"}` | `#/properties/tools/additionalProperties/properties/os` |
+| `tools.{name}.os.{name}.bins` | `array` | Optional | `{"minItems":1}` | `#/properties/tools/additionalProperties/properties/os/additionalProperties/properties/bins` |
+| `tools.{name}.os.{name}.version` | `string` | Optional | — | `#/properties/tools/additionalProperties/properties/os/additionalProperties/properties/version` |
+| `tools.{name}.os.{name}.install` | `string` | Optional | — | `#/properties/tools/additionalProperties/properties/os/additionalProperties/properties/install` |
+| `requires` | `object` | Optional | `{"additionalProperties":"object"}` | `#/properties/requires` |
+| `requires.{name}.kind` | `string` | Optional | `{"enum":["aws-sso","gcloud-adc"]}` | `#/properties/requires/additionalProperties/properties/kind` |
+| `requires.{name}.profile` | `string` | Optional | — | `#/properties/requires/additionalProperties/properties/profile` |
+| `requires.{name}.tools` | `array` | Optional | — | `#/properties/requires/additionalProperties/properties/tools` |
+| `requires.{name}.check` | `array` | Optional | `{"minItems":1}` | `#/properties/requires/additionalProperties/properties/check` |
+| `requires.{name}.login` | `array` | Optional | `{"minItems":1}` | `#/properties/requires/additionalProperties/properties/login` |
+| `name` | `string` | Required | — | `#/properties/name` |
+| `dev_host` | `string` | Required | — | `#/properties/dev_host` |
+| `defaultEnvConfig` | `string` | Optional | — | `#/properties/defaultEnvConfig` |
+| `default_env_config` | `string` | Optional | — | `#/properties/default_env_config` |
+| `logs` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/logs` |
+| `logs.follow_backend` | `string` | Optional | `{"enum":["compose","loki"]}` | `#/properties/logs/properties/follow_backend` |
+| `logs.snapshot_backend` | `string` | Optional | `{"enum":["compose","loki"]}` | `#/properties/logs/properties/snapshot_backend` |
+| `logs.clear_on_down` | `boolean` | Optional | — | `#/properties/logs/properties/clear_on_down` |
+| `logs.retention_period` | `string` | Optional | — | `#/properties/logs/properties/retention_period` |
+| `compose` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/compose` |
+| `compose.startupTimeoutMs` | `integer` | Optional | `{"minimum":1000,"maximum":3600000}` | `#/properties/compose/properties/startupTimeoutMs` |
+| `compose.startupCeilingMs` | `integer` | Optional | `{"minimum":1000,"maximum":14400000}` | `#/properties/compose/properties/startupCeilingMs` |
+| `localDirectories` | `array` | Optional | `{"maxItems":32,"uniqueItems":true}` | `#/properties/localDirectories` |
+| `native` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/native` |
+| `native.sourceLimitMiB` | `integer` | Optional | `{"minimum":1,"maximum":512}` | `#/properties/native/properties/sourceLimitMiB` |
+| `native.startTimeoutSeconds` | `integer` | Optional | `{"minimum":60,"maximum":600}` | `#/properties/native/properties/startTimeoutSeconds` |
+| `internal` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/internal` |
+| `internal.dns` | `boolean` | Optional | — | `#/properties/internal/properties/dns` |
+| `internal.tls` | `boolean` | Optional | — | `#/properties/internal/properties/tls` |
+| `internal.extra_hosts` | `object` | Optional | `{"additionalProperties":{"type":"string"}}` | `#/properties/internal/properties/extra_hosts` |
+| `oauth` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/oauth` |
+| `oauth.enabled` | `boolean` | Optional | — | `#/properties/oauth/properties/enabled` |
+| `oauth.tld` | `string` | Optional | — | `#/properties/oauth/properties/tld` |
+| `open` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/open` |
+| `open.prefer` | `string` | Optional | `{"enum":["auto","alias","dev"]}` | `#/properties/open/properties/prefer` |
+| `worktree` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/worktree` |
+| `worktree.auto_branch` | `boolean` | Optional | — | `#/properties/worktree/properties/auto_branch` |
+| `worktree.inherit_local` | `boolean` | Optional | — | `#/properties/worktree/properties/inherit_local` |
+| `sessions` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/sessions` |
+| `sessions.mux` | `string` | Optional | `{"enum":["auto","tmux","none"]}` | `#/properties/sessions/properties/mux` |
+| `startup` | `array` | Optional | — | `#/properties/startup` |
+| `startup[].name` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/name` |
+| `startup[].run` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/run` |
+| `startup[].command` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/command` |
+| `startup[].cwd` | `string` | Optional | — | `#/properties/startup/items/anyOf/1/properties/cwd` |
+| `startup[].persistent` | `boolean` | Optional | — | `#/properties/startup/items/anyOf/1/properties/persistent` |
+| `startup[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/startup/items/anyOf/1/properties/singleton` |
+| `startup[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/startup/items/anyOf/1/properties/singleton/properties/ports` |
+| `startup[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/startup/items/anyOf/1/properties/singleton/properties/onConflict` |
+| `lifecycle` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle` |
+| `lifecycle.runner` | `string` | Optional | `{"enum":["mux","supervisor"],"default":"mux"}` | `#/properties/lifecycle/properties/runner` |
+| `lifecycle.up` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up` |
+| `lifecycle.up.before` | `array` | Optional | — | `#/properties/lifecycle/properties/up/properties/before` |
+| `lifecycle.up.before[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/name` |
+| `lifecycle.up.before[].command` | `string` | Required | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/command` |
+| `lifecycle.up.before[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/cwd` |
+| `lifecycle.up.before[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/persistent` |
+| `lifecycle.up.before[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton` |
+| `lifecycle.up.before[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton/properties/ports` |
+| `lifecycle.up.before[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/up/properties/before/items/anyOf/1/properties/singleton/properties/onConflict` |
+| `lifecycle.up.after` | `array` | Optional | — | `#/properties/lifecycle/properties/up/properties/after` |
+| `lifecycle.up.after[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/name` |
+| `lifecycle.up.after[].command` | `string` | Required | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/command` |
+| `lifecycle.up.after[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/cwd` |
+| `lifecycle.up.after[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/persistent` |
+| `lifecycle.up.after[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton` |
+| `lifecycle.up.after[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton/properties/ports` |
+| `lifecycle.up.after[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/up/properties/after/items/anyOf/1/properties/singleton/properties/onConflict` |
+| `lifecycle.down` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down` |
+| `lifecycle.down.before` | `array` | Optional | — | `#/properties/lifecycle/properties/down/properties/before` |
+| `lifecycle.down.before[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/name` |
+| `lifecycle.down.before[].command` | `string` | Required | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/command` |
+| `lifecycle.down.before[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/cwd` |
+| `lifecycle.down.before[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/persistent` |
+| `lifecycle.down.before[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton` |
+| `lifecycle.down.before[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton/properties/ports` |
+| `lifecycle.down.before[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/down/properties/before/items/anyOf/1/properties/singleton/properties/onConflict` |
+| `lifecycle.down.after` | `array` | Optional | — | `#/properties/lifecycle/properties/down/properties/after` |
+| `lifecycle.down.after[].name` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/name` |
+| `lifecycle.down.after[].command` | `string` | Required | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/command` |
+| `lifecycle.down.after[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/cwd` |
+| `lifecycle.down.after[].persistent` | `boolean` | Optional | — | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/persistent` |
+| `lifecycle.down.after[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton` |
+| `lifecycle.down.after[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton/properties/ports` |
+| `lifecycle.down.after[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/down/properties/after/items/anyOf/1/properties/singleton/properties/onConflict` |
+| `lifecycle.processes` | `array` | Optional | — | `#/properties/lifecycle/properties/processes` |
+| `lifecycle.processes[].name` | `string` | Required | — | `#/properties/lifecycle/properties/processes/items/properties/name` |
+| `lifecycle.processes[].command` | `string` | Required | — | `#/properties/lifecycle/properties/processes/items/properties/command` |
+| `lifecycle.processes[].cwd` | `string` | Optional | — | `#/properties/lifecycle/properties/processes/items/properties/cwd` |
+| `lifecycle.processes[].singleton` | `object` | Optional | `{"additionalProperties":false}` | `#/properties/lifecycle/properties/processes/items/properties/singleton` |
+| `lifecycle.processes[].singleton.ports` | `array` | Required | `{"minItems":1,"uniqueItems":true}` | `#/properties/lifecycle/properties/processes/items/properties/singleton/properties/ports` |
+| `lifecycle.processes[].singleton.onConflict` | `string` | Optional | `{"enum":["adopt","fail"]}` | `#/properties/lifecycle/properties/processes/items/properties/singleton/properties/onConflict` |
+| `lifecycle.sharedHelpers` | `array` | Optional | — | `#/properties/lifecycle/properties/sharedHelpers` |
+| `lifecycle.sharedHelpers[].name` | `string` | Required | `{"pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/name` |
+| `lifecycle.sharedHelpers[].enabled` | `boolean` | Optional | — | `#/properties/lifecycle/properties/sharedHelpers/items/properties/enabled` |
+| `lifecycle.sharedHelpers[].command` | `array` | Required | `{"minItems":1}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/command` |
+| `lifecycle.sharedHelpers[].cwd` | `string` | Optional | `{"minLength":1}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/cwd` |
+| `lifecycle.sharedHelpers[].port` | `integer` | Required | `{"minimum":1,"maximum":65535}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/port` |
+| `lifecycle.sharedHelpers[].identityPath` | `string` | Optional | `{"pattern":"^/"}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/identityPath` |
+| `lifecycle.sharedHelpers[].upstream` | `string` | Optional | `{"minLength":1}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/upstream` |
+| `lifecycle.sharedHelpers[].upstreamEnv` | `string` | Optional | `{"pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/upstreamEnv` |
+| `lifecycle.sharedHelpers[].env` | `array` | Optional | `{"uniqueItems":true}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/env` |
+| `lifecycle.sharedHelpers[].readyTimeoutMs` | `integer` | Optional | `{"minimum":1,"maximum":600000}` | `#/properties/lifecycle/properties/sharedHelpers/items/properties/readyTimeoutMs` |
+| `controlPlane` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane` |
+| `controlPlane.tui` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/tui` |
+| `controlPlane.tui.logs` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/tui/properties/logs` |
+| `controlPlane.tui.logs.maxEntries` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/maxEntries` |
+| `controlPlane.tui.logs.maxLines` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/maxLines` |
+| `controlPlane.tui.logs.historyTailStep` | `number` | Optional | — | `#/properties/controlPlane/properties/tui/properties/logs/properties/historyTailStep` |
+| `controlPlane.usage` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/usage` |
+| `controlPlane.usage.watchIntervalMs` | `number` | Optional | — | `#/properties/controlPlane/properties/usage/properties/watchIntervalMs` |
+| `controlPlane.usage.historySize` | `number` | Optional | — | `#/properties/controlPlane/properties/usage/properties/historySize` |
+| `controlPlane.daemon` | `object` | Optional | `{"additionalProperties":true}` | `#/properties/controlPlane/properties/daemon` |
+| `controlPlane.daemon.autoStart` | `boolean` | Optional | — | `#/properties/controlPlane/properties/daemon/properties/autoStart` |
+| `controlPlane.daemon.autostartEngineWaitMs` | `integer` | Optional | `{"minimum":1,"maximum":3600000,"default":600000}` | `#/properties/controlPlane/properties/daemon/properties/autostartEngineWaitMs` |
 
 
 ### Aliases and selection
 
 Prefer `env.defaultOverlay` for the default overlay. The reader checks `env.defaultOverlay` before `env.default_overlay`; nested env selection precedes legacy `defaultEnvConfig`, which in turn precedes `default_env_config`. These nested fields are read even though the legacy generated schema does not enumerate the `env` object. `worktree.autoBranch` is an alias of `worktree.auto_branch`; a non-null snake_case value is selected before the camelCase alias, then parsed as a boolean. Use one spelling rather than conflicting aliases.
 
-`worktree.inheritLocal` is also read as an alias of `worktree.inherit_local` in this version; the same non-null snake_case precedence applies. It controls eligible local configuration inheritance in the legacy linked-worktree path; it does not make every ignored file or native state inheritable.
+`worktree.inheritLocal` is also read as an alias of `worktree.inherit_local`; the same non-null snake_case precedence applies. It controls eligible local configuration inheritance in the legacy linked-worktree path; it does not make every ignored file or native state inheritable.
 
 ### Effective fallbacks
 
@@ -158,7 +193,7 @@ Log preferences are not forced backend selection. Follow mode prefers Compose; s
 
 ### Scope exclusions
 
-Retained gateway, cluster, supervisor, shared/broker ownership and extension-manager fields are not a supported hosted product API. Legacy secret-backend strategy fields are separate from the managed YAML format below. Neither permissive unknown keys nor a retained schema field makes a backend qualified. Internal daemon, guest and compiler transport types are not public API specifications.
+The schema also declares `remotes` and `controlPlane` `gateway`, `cluster`, `nodeId`, `supervisor`, `extensions` and `secrets` fields. They are omitted above: remote, gateway and cluster features are unsupported, and the others are retained internals, not a supported API. `controlPlane.secrets` is the legacy secret-backend strategy (see `hack env backend`), separate from the managed YAML format below. `remotes`, `requires` and `tools` each require `min_cli_version`. Neither permissive unknown keys nor a retained schema field makes a backend qualified. Internal daemon, guest and compiler transport types are not public API specifications.
 
 ## Managed environment YAML
 

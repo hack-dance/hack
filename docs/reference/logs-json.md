@@ -99,5 +99,4 @@ stdout for stream lines only: the same envelope, as one line, goes to stderr.
 ## Native exceptions
 
 Native `hack logs --json --no-follow` still prints one snapshot object, not
-this stream. Native-authored projects refuse `--json` logs. Both are planned
-follow-ups.
+this stream. Native-authored projects refuse `--json` logs.

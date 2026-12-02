@@ -476,25 +476,28 @@ impl TermPalette {
                 badge_fg: p.text_secondary,
             };
         }
+        // Light mode follows the light theme, like dark mode follows the
+        // dark one: a dark strip above a light log body read as a stray bar.
+        let p = Palette::light();
         Self {
-            bg: c(rgb(0x1C1C1A)),
-            fg: c(rgb(0xE8E6DC)),
-            dim: c(rgb(0x8B8A85)),
-            strip: c(rgb(0x2A2A28)),
-            strip_border: c(rgb(0x3A3A37)),
-            tab_fg: c(rgb(0xB4B2A9)),
-            green: c(rgb(0x5DCAA5)),
-            bright_green: c(rgb(0x97C459)),
-            blue: c(rgb(0x85B7EB)),
-            magenta: c(rgb(0xAFA9EC)),
-            yellow: c(rgb(0xEF9F27)),
-            red: c(rgb(0xF07B7A)),
-            cyan: c(rgb(0x6CCFD9)),
-            cursor: c(rgb(0xE8E6DC)),
-            badge_warn_bg: c(rgb(0x633806)),
-            badge_warn_fg: c(rgb(0xFAC775)),
-            badge_bg: c(rgb(0x3A3A37)),
-            badge_fg: c(rgb(0xD3D1C7)),
+            bg: p.surface,
+            fg: p.text_primary,
+            dim: p.text_muted,
+            strip: p.raised,
+            strip_border: p.border,
+            tab_fg: p.text_secondary,
+            green: p.states.running.fg,
+            bright_green: c(rgb(0x2DA44E)),
+            blue: c(rgb(0x0969DA)),
+            magenta: c(rgb(0x8250DF)),
+            yellow: p.states.degraded.fg,
+            red: p.states.failed.fg,
+            cyan: c(rgb(0x1B7C83)),
+            cursor: c(rgb(0x0969DA)),
+            badge_warn_bg: p.states.degraded.bg,
+            badge_warn_fg: p.states.degraded.fg,
+            badge_bg: p.surface_1,
+            badge_fg: p.text_secondary,
         }
     }
 }

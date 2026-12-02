@@ -51,28 +51,30 @@ them wait for another to stop.
 
 ## Install
 
+You need a running Docker-compatible engine with Docker Compose. Hack runs on
+macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64).
+
 [Download Hack Desktop for macOS or Linux](docs/versions/v5/guides/install-desktop.md).
 
 ```bash
-brew tap hack-dance/tap
 brew install hack-dance/tap/hack
 ```
 
 Or without Homebrew:
 
 ```bash
-curl -fsSL \
-  https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh \
-  | bash
+curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | bash
 ```
 
-This installs the stable v4 line. This README describes v5, which is in prerelease
-and installs beside v4; see [versions](#versions-and-backends). In v4, new projects
-get `https://myapp.hack` instead of `https://myapp.hack.local`, and a few things
-below arrive with v5: the separate `hack-mcp` plugin, the eight-skill `hack` plugin
-and the doctor's checks for slow settings. v4's plugin has two skills and bundles
-the MCP server, and v4's `hack setup` commands write `AGENTS.md` and `CLAUDE.md`
-sections and Cursor rules.
+Then set up the machine once (local DNS, trusted HTTPS and the shared proxy):
+
+```bash
+hack global install
+```
+
+Update with `brew upgrade hack-dance/tap/hack`, or `hack update` for the release
+installer. Coming from v4? Follow [Upgrade from v4](https://hack.foo/docs/v5/upgrade).
+See [Install](https://hack.foo/docs/v5/install) for details.
 
 ## Why it exists
 
@@ -165,12 +167,9 @@ The `hack` command reads the project's `.hack/` folder and starts its services
 through Docker Compose. One shared local proxy gives every instance its names and
 HTTPS, with local DNS helpers for the names and Caddy for the certificates. An
 optional daemon, `hackd`, caches project state so status commands answer quickly.
-Stable Hack runs services with Compose. See [versions and backends](#versions-and-backends)
-for prerelease backend selection.
+See [backends](#backends) for the native preview on Apple Silicon.
 
 ## First run
-
-You need a running Docker-compatible engine with Docker Compose.
 
 ```bash
 hack global install        # once per machine: DNS, TLS, proxy
@@ -192,7 +191,7 @@ until Ctrl-C, and `hack down` stops services while keeping data.
 
 If something looks wrong, run `hack doctor` and read what it reports. Then run
 `hack doctor --fix` to apply the repairs you accept.
-[Getting started](docs/guides/getting-started.md) walks through each step.
+[First project](https://hack.foo/docs/v5/getting-started) walks through each step.
 
 ## Core commands
 
@@ -225,7 +224,7 @@ open, test and read logs from without touching anyone else's.
 - Many commands accept `--json`. Newer outputs share one envelope with stable
   error codes; older ones keep their published shapes. `--no-interactive` avoids
   prompts. See [machine-readable output](docs/reference/machine-readable-output.md).
-- v5 does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules or global
+- Hack does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules or global
   skill copies on its own. Everything below is optional.
 - The `hack` plugin gives Codex, Claude Code and Cursor eight Hack skills through
   the client's own plugin manager. The separate `hack-mcp` plugin is for clients
@@ -243,26 +242,21 @@ claude plugin install hack@hack-dance
 When several people or agents share a machine, agree who starts and stops each
 instance. See [agent integrations](docs/integrations.md).
 
-## Versions and backends
+## Backends
 
-**Compose is the default backend for v5 stable.** Existing projects keep their
-`.hack/` folder and Docker volumes. Before 5.0.0 is published, try v5 beside
-stable with `hack-next`. Use the [release list](https://github.com/hack-dance/hack/releases)
-to find the latest published version. See [what changed since v4.3.1](docs/guides/v5-release-notes.md)
-and [upgrade to v5](docs/guides/upgrade-to-v5.md).
+**Compose is the default backend on every platform.** Hack drives Docker
+Compose; your project's `.hack/docker-compose.yml` is an ordinary Compose file.
 
-**Native is opt-in on Apple Silicon macOS.** It ships through the separate
-`hack-next` channel, which selects native by default on macOS arm64. Use
-`HACK_RUNTIME_BACKEND=compose` for a Compose trial there. Linux prereleases
-use Compose. Native runs supported projects in a Linux VM. The version on
-`next` pins Hack's patched SmolVM build `1.35.4-hack.1`, which fixes lost
-`docker exec` output tails on the native engine. See [prerelease installation
-and platform limits](docs/guides/prereleases.md).
+**Native is an opt-in preview on Apple Silicon macOS.** It runs supported
+projects in a Linux VM that Hack manages, without a Docker app. It ships through
+a separate `hack-next` channel that installs under `~/.hack-next` and leaves
+`hack` alone. Native and Compose keep separate data. See
+[Try native on Apple Silicon](https://hack.foo/docs/v5/native/start) and
+[native support and limits](docs/native/limits.md).
 
-Native and Compose keep separate data. To back up a stopped Compose project's
-owned named volumes, use `hack data export`. Restore the backup into a stopped
-Compose project with `hack data import <backup-dir>`. See [data backup](docs/reference/data-backup.md)
-and [native support and limits](docs/native/limits.md).
+To back up a stopped Compose project's named volumes, use `hack data export`;
+restore into a stopped Compose project with `hack data import <backup-dir>`. See
+[data backup](docs/reference/data-backup.md).
 
 **Single project file (experimental).** The compiler validates a supported
 subset of `.hack/hack.project.json`. You can run supported authored projects
@@ -275,7 +269,7 @@ needs whatever the project's host hooks and host processes call, such as a cloud
 CLI or a language runtime; Docker and Compose do not supply those. It gets the
 project's key as the environment variable `HACK_ENV_SECRET_KEY`, from its own
 secret settings. Hack adds no isolation there: it runs inside whatever machine
-you give it. [Another machine or a cloud agent sandbox](docs/versions/v5/guides/cloud-environments.md)
+you give it. [Another machine or a cloud agent sandbox](https://hack.foo/docs/v5/guides/cloud-environments)
 lists where this has been run and where it has not. For settings and host
 commands without containers, see
 [managed environments](docs/guides/codex-managed-environments.md); a slim
@@ -295,13 +289,15 @@ and is not part of a release yet.
 
 ## Documentation
 
-Start with [Getting started](docs/guides/getting-started.md) or the
+Start with [Install](https://hack.foo/docs/v5/install) and
+[First project](https://hack.foo/docs/v5/getting-started), or the
 [documentation index](docs/README.md). The public site is
 [hack.foo](https://hack.foo); its source lives in [`site/`](site/README.md).
 
 - [CLI overview](docs/cli.md) and the [generated command reference](docs/reference/cli.md)
 - [Env and secrets](docs/env.md) · [Lifecycle](docs/lifecycle.md) · [Sessions](docs/sessions.md)
 - [Agent integrations](docs/integrations.md) · [Agent-first setup](docs/guides/agent-first-setup.md)
+- [What's new in 5.0](https://hack.foo/docs/v5/release-notes) · [Upgrade from v4](https://hack.foo/docs/v5/upgrade) · [v4 docs](https://hack.foo/docs/v4)
 
 ## Contributing
 

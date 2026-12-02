@@ -10,8 +10,16 @@
 Hack's Compose runtime needs a Docker Engine the task can reach. Until a run
 shows one in a current Codex cloud task, treat this environment as unsupported
 for `hack up`. Env-only use (resolving values and running host commands without
-containers) is the intended workflow there, also not run yet; see
-[Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+containers) is the intended workflow there, also not run yet. It uses the slim
+installer, which installs `~/.hack/bin/hack` in slim mode (no proxy, DNS, TLS or
+logging stack):
+
+```sh
+curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-codex-install.sh | bash
+export PATH="$HOME/.hack/bin:$PATH"
+```
+
+See [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
 
 ## To test it
 

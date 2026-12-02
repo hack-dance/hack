@@ -34,6 +34,7 @@ pub mod setup;
 pub mod setup_fixtures;
 pub mod setup_io;
 mod setup_login;
+pub mod sidebar;
 pub mod source;
 pub mod state;
 pub mod stats;

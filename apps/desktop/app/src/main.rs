@@ -25,6 +25,8 @@ mod clipboard;
 mod command_control;
 mod config_view;
 mod copies_view;
+#[cfg(target_os = "macos")]
+pub(crate) mod dock_icon;
 mod doctor_view;
 #[cfg(hack_terminal)]
 mod drive;
@@ -307,6 +309,8 @@ fn main() {
                 health_fixtures::window_options(fixture)
             };
             let (window, app) = gpui_kit::open_window(options, cx, move |window, cx| {
+                #[cfg(target_os = "macos")]
+                dock_icon::set(window.appearance());
                 match theme {
                     Some(mode) => Theme::change(mode, Some(window), cx),
                     None => Theme::sync_system_appearance(Some(window), cx),

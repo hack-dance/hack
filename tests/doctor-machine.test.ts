@@ -145,6 +145,9 @@ for (const native of [false, true]) {
         "hack.config.json",
         "hack.project.json",
       ]);
+      expect(checks.some((check) => check.id === "docker daemon")).toBe(
+        !native
+      );
       if (native) {
         expect(
           checks.find((check) => check.id === "native runtime setup")

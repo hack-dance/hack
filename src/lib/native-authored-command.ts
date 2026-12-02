@@ -102,6 +102,7 @@ import {
   NativeAuthoredAttemptLimitError,
   nativeForegroundDetachRefusal,
 } from "./native-up-refusals.ts";
+import { scopedHackCommand } from "./printed-shell-command.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
@@ -488,6 +489,10 @@ function noteLostFrontend(result: NativeAuthoredProjectStatus): void {
 }
 
 async function showStatus(options: {
+  readonly selection: Pick<
+    NativeComposeCommandOptions,
+    "path" | "project" | "instance"
+  >;
   readonly result: NativeAuthoredProjectStatus;
   readonly json?: boolean;
   readonly psWide?: boolean;
@@ -503,7 +508,15 @@ async function showStatus(options: {
     return;
   }
   if (result.status !== "observed") {
-    logger.info({ message: STATUS_NOTES[result.status] });
+    let message = STATUS_NOTES[result.status];
+    if (result.recovery_pending) {
+      const { path, project, instance: branch } = options.selection;
+      const resume = scopedHackCommand("down", { path, project, branch }, [
+        "--recover",
+      ]);
+      message += ` This project has a pending recovery. Run ${resume} to resume it.`;
+    }
+    logger.info({ message });
   }
   if (options.psWide !== undefined) {
     renderPs({
@@ -765,6 +778,7 @@ async function runStatus(input: LifecycleInput): Promise<number> {
       ? { ...observed, frontend: "lost" as const }
       : observed;
   await showStatus({
+    selection: input.options,
     result,
     json: input.options.json,
     psWide: input.options.psWide,

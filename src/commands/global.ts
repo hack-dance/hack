@@ -113,6 +113,7 @@ import {
   ensureGlobalDockerNetwork,
   networkHasSubnet,
 } from "../lib/global-docker-network.ts";
+import { recordGlobalInstallVersion } from "../lib/global-install-version.ts";
 import {
   LOGGING_ENABLE_COMMAND,
   LOGGING_ENABLED_CONFIG_KEY,
@@ -1194,6 +1195,9 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     "Global install"
   );
 
+  if (hostBootstrapOk) {
+    await recordGlobalInstallVersion(paths.root);
+  }
   return hostBootstrapOk ? 0 : 1;
 }
 

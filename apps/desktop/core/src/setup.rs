@@ -38,8 +38,10 @@ pub enum Remedy {
     None,
     Copy(String),
     Admin(Vec<String>),
+    Review(Vec<String>),
     Run(SafeAction),
     Doc(String),
+    DockerEngines(Vec<crate::docker_engine::Engine>),
 }
 /// One DNS check, including passing and unobserved pieces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -74,11 +76,11 @@ pub enum CheckScope {
 impl CheckScope {
     pub fn includes(self, id: &str) -> bool {
         self == Self::Full
-            || id == "cli"
+            || id == "cli" || (id.starts_with("install-") && id != "install-backend")
             || (id == "daemon" && self != Self::Cli)
             // Both scopes run machine Doctor and retain all its setup findings.
             || (matches!(self, Self::Docker | Self::Network)
-                && matches!(id, "docker" | "routing" | "trust"))
+                && matches!(id, "docker" | "routing" | "trust" | "runtime-native" | "machine-doctor" | "install-backend"))
             || match self {
                 Self::Docker => id.starts_with("native:"),
                 Self::Network => id.starts_with("dns:") || id.starts_with("trust:"),
@@ -95,6 +97,8 @@ pub struct Report {
     pub routing_targets: Option<Vec<crate::doctor::TargetKey>>,
     pub cards: Vec<Card>,
     pub cli_program: Option<String>,
+    pub cli_version: Option<String>,
+    pub backend: Option<String>,
     pub context: Option<crate::execution::ExecutionContext>,
     pub force_cli_gate: bool,
     /// A successful registry read can confirm that a previous project was removed.
@@ -127,6 +131,15 @@ impl Report {
             .is_some_and(|checked| *checked == routing_targets(projects))
     }
 
+    pub fn selection_label(&self) -> Option<String> {
+        Some(format!(
+            "{} · Hack {} · backend: {}",
+            self.cli_program.as_deref()?,
+            self.cli_version.as_deref().unwrap_or("version unknown"),
+            self.backend.as_deref().unwrap_or("unreported")
+        ))
+    }
+
     pub fn needed(&self) -> bool {
         self.cards.is_empty() || self.cards.iter().any(|c| c.status != Status::Passed)
     }
@@ -134,6 +147,7 @@ impl Report {
         self.cli_ready()
             && self.cards.first() == prior.cards.first()
             && self.cli_program == prior.cli_program
+            && self.backend == prior.backend
             && self.context == prior.context
     }
 
@@ -248,6 +262,18 @@ impl Pane {
     pub fn finish_scoped(&mut self, generation: u64, report: Report, scope: CheckScope) {
         if !self.is_current(generation) {
             return;
+        }
+        let mut report = report;
+        // Older version reports omit backend. A daemon/login-only check never
+        // observed a new one, so keep the last selection for this exact CLI.
+        if matches!(scope, CheckScope::Daemon | CheckScope::Login)
+            && report.backend.is_none()
+            && report.cli_ready()
+            && report.cli_program == self.report.cli_program
+            && report.cli_version == self.report.cli_version
+            && report.context == self.report.context
+        {
+            report.backend.clone_from(&self.report.backend);
         }
         let keep_routing = !scope.includes("routing") && report.same_cli(&self.report);
         let old_start = self.routing_observed_at;
@@ -365,12 +391,18 @@ pub const SHARED_HOME_DOC: &str =
 /// runs another version than the app's CLI: the hackd card names it and
 /// offers no restart, which would replace that install's daemon.
 pub fn mark_shared_home(report: &mut Report, hackd: &str, cli: &str, other: &str) {
-    if let Some(card) = report.cards.iter_mut().find(|c| c.id == "daemon") {
-        card.status = Status::NeedsAttention;
-        card.detail = format!(
-            "hackd {hackd} here belongs to {other}, which shares this home with the app's CLI ({cli}). The app does not restart it: use {other} in the app, or give each install its own home."
-        );
-        card.remedy = Remedy::Doc(SHARED_HOME_DOC.into());
+    let detail = format!(
+        "hackd {hackd} here belongs to {other}, which shares this home with the app's CLI ({cli}). Use {other} in the app, or give each install its own home."
+    );
+    for card in &mut report.cards {
+        if matches!(
+            card.id.as_str(),
+            "daemon" | "install-shared-home" | "install-daemon-version"
+        ) {
+            card.status = Status::NeedsAttention;
+            card.detail.clone_from(&detail);
+            card.remedy = Remedy::Doc(SHARED_HOME_DOC.into());
+        }
     }
 }
 
@@ -384,23 +416,131 @@ pub(crate) fn card(id: &str, title: &str, evidence: (Status, String), remedy: Re
         checks: Vec::new(),
     }
 }
+/// Older CLIs identify their backend through the checks their machine Doctor actually ran.
+pub(crate) fn observed_backend(runs: &[DoctorRun]) -> Option<&'static str> {
+    let report = runs
+        .iter()
+        .find(|run| run.project.is_none())?
+        .result
+        .as_ref()
+        .ok()?;
+    let has = |id| report.checks.iter().any(|check| check.id == id);
+    match (has("native runtime setup"), has("docker daemon")) {
+        (true, false) => Some("native"),
+        (false, true) => Some("compose"),
+        _ => None,
+    }
+}
+
 /// Docker readiness for the engine Setup itself checks: the machine Doctor
 /// run's `docker daemon` check, which runs with the app's checked Docker
 /// selectors. A running hackd's `runtime_ok` is not used: it describes the
 /// engine selected by the daemon's own environment, which may differ.
 fn docker_evidence(runs: &[DoctorRun]) -> (Status, String) {
-    match check(runs, None, "docker daemon") {
-        (Status::Passed, _) => (Status::Passed, "Docker reachable".into()),
-        (Status::NeedsAttention, detail) => (
-            Status::NeedsAttention,
-            format!("Docker not reachable; Compose projects only. {detail}"),
-        ),
-        (_, _) => (
+    let mut checks = runs
+        .iter()
+        .filter(|r| r.project.is_none())
+        .filter_map(|r| r.result.as_ref().ok())
+        .flat_map(|r| &r.checks);
+    let mut engines = checks.clone().filter(|c| c.id == "docker daemon");
+    let engine = engines.next();
+    if engines.next().is_some() {
+        return (
             Status::Unknown,
-            "Could not confirm Docker for the selected engine".into(),
-        ),
+            "Doctor returned conflicting Docker engine checks. Check again.".into(),
+        );
     }
+    if let Some(c) = engine {
+        return match evidence(Some(c)) {
+            (Status::Passed, _) => (Status::Passed, "Docker reachable".into()),
+            (Status::NeedsAttention, detail) => (
+                Status::NeedsAttention,
+                format!("Docker not reachable; Compose projects only. {detail}"),
+            ),
+            other => other,
+        };
+    }
+    let reason = checks.find(|c| c.id == "desktop preflight" && c.detail.contains("Docker")).map(|c| c.detail.clone())
+        .unwrap_or_else(|| "Doctor returned no Docker engine evidence. Check the selected CLI and backend, then check again.".into());
+    (Status::Unknown, reason)
 }
+pub(crate) fn add_install_checks(
+    report: &mut Report,
+    observed: Result<crate::models::DoctorReport, String>,
+) {
+    let checks = match observed {
+        Ok(result) => result.checks,
+        Err(why) => {
+            report.cards.push(card(
+                "install-checks",
+                "Install checks",
+                (Status::Unknown, why),
+                Remedy::None,
+            ));
+            return;
+        }
+    };
+    let cards = [
+        (
+            "install-path",
+            "CLI on PATH",
+            &["doctor", "--fix", "--only", "install-path"][..],
+        ),
+        (
+            "install-capabilities",
+            "Desktop and CLI",
+            &["update", "--check", "--json", "--observe"][..],
+        ),
+        (
+            "install-shared-home",
+            "Shared Hack home",
+            &["doctor", "--fix", "--only", "install-shared-home"][..],
+        ),
+        (
+            "install-daemon-version",
+            "CLI and hackd versions",
+            &["doctor", "--fix", "--only", "install-daemon-version"][..],
+        ),
+        (
+            "install-home-version",
+            "Hack home version",
+            &["upgrade", "check", "--json"][..],
+        ),
+        (
+            "install-global-stack",
+            "Global stack version",
+            &["global", "install", "--plan", "--json"][..],
+        ),
+        (
+            "install-leftovers",
+            "Leftover daemon state",
+            &["doctor", "--fix", "--only", "install-leftovers"][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title, command)| {
+        let mut matches = checks.iter().filter(|check| check.id == id);
+        let found = matches.next();
+        let state = if matches.next().is_none() {
+            evidence(found)
+        } else {
+            (Status::Unknown, format!("Duplicate {id} evidence"))
+        };
+        let remedy = if state.0 == Status::NeedsAttention {
+            Remedy::Review(command.iter().map(|arg| (*arg).into()).collect())
+        } else {
+            Remedy::None
+        };
+        card(id, title, state, remedy)
+    });
+    let after_cli = report
+        .cards
+        .iter()
+        .position(|card| card.id == "cli")
+        .map_or(0, |index| index + 1);
+    report.cards.splice(after_cli..after_cli, cards);
+}
+
 pub(crate) fn boolean(value: Option<bool>, yes: &str, no: &str) -> (Status, String) {
     match value {
         Some(true) => (Status::Passed, yes.into()),
@@ -418,6 +558,26 @@ pub fn derive(
     daemon: Option<&serde_json::Value>,
     runs: &[DoctorRun],
     platform: Platform,
+) -> Report {
+    derive_for_backend(
+        cli,
+        projects,
+        socket_version,
+        daemon,
+        runs,
+        platform,
+        observed_backend(runs),
+    )
+}
+
+pub(crate) fn derive_for_backend(
+    cli: Result<&str, &str>,
+    projects: Option<&ProjectsPayload>,
+    socket_version: Option<&str>,
+    daemon: Option<&serde_json::Value>,
+    runs: &[DoctorRun],
+    platform: Platform,
+    machine_backend: Option<&str>,
 ) -> Report {
     const DAEMON: (&str, &str) = ("daemon", "hackd");
     const DOCKER: (&str, &str) = ("docker", "Docker · Compose");
@@ -463,10 +623,12 @@ pub fn derive(
         .flat_map(|p| &p.projects)
         .filter(|p| p.is_native())
         .collect();
-    // Empty registry still needs the Compose machine setup. A confirmed native-only
-    // registry must never offer global install/trust, which refuse native projects.
-    let compose =
-        projects.is_none_or(|p| p.projects.is_empty() || p.projects.iter().any(|p| !p.is_native()));
+    let native_machine = machine_backend == Some("native");
+    let compose = if native_machine {
+        projects.is_some_and(|p| p.projects.iter().any(|p| !p.is_native()))
+    } else {
+        projects.is_none_or(|p| p.projects.is_empty() || p.projects.iter().any(|p| !p.is_native()))
+    };
     let running = daemon.and_then(daemon_running);
     // The CLI's own answer for differing versions (`api_compatible`), as the
     // window uses it: compatible versions need nothing.
@@ -531,12 +693,86 @@ pub fn derive(
     };
     cards.push(card(DAEMON.0, DAEMON.1, (status, detail), remedy));
     if compose {
-        cards.push(card(
+        let mut docker = card(
             DOCKER.0,
             DOCKER.1,
             docker_evidence(runs),
             Remedy::Doc("https://docs.docker.com/engine/install/".into()),
+        );
+        for check in runs
+            .iter()
+            .filter(|r| r.project.is_none())
+            .filter_map(|r| r.result.as_ref().ok())
+            .flat_map(|r| &r.checks)
+            .filter(|c| {
+                matches!(c.id.as_str(), "docker" | "docker compose" | "docker daemon")
+                    || c.id.starts_with("docker plugin: ")
+            })
+        {
+            let (status, detail) = evidence(Some(check));
+            if check.id == "docker compose"
+                && docker.status == Status::Passed
+                && status != Status::Passed
+            {
+                docker.status = status;
+                docker.detail = format!("Docker reachable. Compose: {detail}");
+            }
+            docker.checks.push(Check {
+                id: check.id.clone(),
+                status,
+                detail,
+            });
+        }
+        cards.push(docker);
+    }
+    if native_machine && compose {
+        cards.push(card(
+            "install-backend",
+            "Setup backend",
+            (
+                Status::NeedsAttention,
+                "Compose projects need a Docker engine check, but the selected CLI returned native runtime checks even with Compose selected. Select a CLI that supports Compose and check again.".into(),
+            ),
+            Remedy::Doc("https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md".into()),
         ));
+    }
+    if native_machine && !compose {
+        let mut runtime = card(
+            "runtime-native",
+            "Native runtime",
+            check(runs, None, "native runtime setup"),
+            Remedy::Doc(NATIVE_DOC.into()),
+        );
+        if projects.is_none() {
+            let detail =
+                "Recheck after hackd can list projects to see whether any also need Docker.";
+            runtime.checks.push(Check {
+                id: "compose-projects".into(),
+                status: Status::Unknown,
+                detail: detail.into(),
+            });
+            if runtime.status == Status::Passed {
+                runtime.status = Status::Unknown;
+                runtime.detail = format!("Native runtime is ready. {detail}");
+                runtime.remedy = Remedy::None;
+            }
+        }
+        cards.push(runtime);
+        for (id, title, check_id) in [
+            (
+                "routing",
+                "Routing and DNS · Native",
+                "native hack.local route",
+            ),
+            ("trust", "Certificate trust · Native", "native root trust"),
+        ] {
+            cards.push(card(
+                id,
+                title,
+                check(runs, None, check_id),
+                Remedy::Doc(NATIVE_DOC.into()),
+            ));
+        }
     }
     for p in &native {
         let state = p
@@ -609,6 +845,8 @@ pub fn derive(
             .ok()
             .filter(|v| supported_cli(v))
             .map(|_| "/usr/local/bin/hack".into()),
+        cli_version: cli.ok().map(str::to_owned),
+        backend: machine_backend.map(str::to_owned),
         context: None,
         force_cli_gate: false,
         project_registry_read: projects.is_some(),
@@ -798,6 +1036,154 @@ pub(crate) fn daemon_running(d: &serde_json::Value) -> Option<bool> {
 mod routing_tests {
     use super::*;
     use crate::models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload};
+
+    #[test]
+    fn docker_details_only_use_machine_docker_evidence() {
+        let report = DoctorReport {
+            checks: vec![
+                DoctorCheck {
+                    id: "install-global-stack".into(),
+                    status: "warn".into(),
+                    detail: "old proxy".into(),
+                    ..Default::default()
+                },
+                DoctorCheck {
+                    id: "docker daemon".into(),
+                    status: "warn".into(),
+                    detail: "engine unreachable".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (status, detail) = docker_evidence(&[DoctorRun::machine(Ok(report))]);
+        assert_eq!(status, Status::NeedsAttention);
+        assert!(detail.contains("engine unreachable") && !detail.contains("old proxy"));
+        let (status, detail) = docker_evidence(&[DoctorRun::machine(Err("unknown flag".into()))]);
+        assert_eq!(status, Status::Unknown);
+        assert!(!detail.contains("unknown flag"));
+    }
+
+    #[test]
+    fn native_readiness_requires_known_project_coverage_before_setup_can_pass() {
+        let runs = [DoctorRun::machine(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "native runtime setup".into(),
+                status: "ok".into(),
+                detail: "runtime ready".into(),
+                ..DoctorCheck::default()
+            }],
+            ..DoctorReport::default()
+        }))];
+        let empty = ProjectsPayload::default();
+        for (registry, expected) in [(None, Status::Unknown), (Some(&empty), Status::Passed)] {
+            let report = derive(
+                Ok("5.0.0-next.30"),
+                registry,
+                None,
+                None,
+                &runs,
+                Platform::Mac,
+            );
+            let card = report
+                .cards
+                .iter()
+                .find(|c| c.id == "runtime-native")
+                .unwrap();
+            assert_eq!(card.status, expected);
+            assert_eq!(
+                card.checks
+                    .iter()
+                    .any(|c| c.id == "compose-projects" && c.status == Status::Unknown),
+                registry.is_none()
+            );
+            assert!(report.cards.iter().all(|c| c.id != "docker"));
+        }
+    }
+
+    #[test]
+    fn compose_project_with_native_machine_checks_names_the_backend_mismatch() {
+        let project = ProjectsPayload {
+            projects: vec![ProjectRow {
+                name: "web".into(),
+                backend: Some("compose".into()),
+                ..ProjectRow::default()
+            }],
+            ..ProjectsPayload::default()
+        };
+        let runs = [DoctorRun::machine(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "native runtime setup".into(),
+                status: "ok".into(),
+                ..DoctorCheck::default()
+            }],
+            ..DoctorReport::default()
+        }))];
+        let report = derive(
+            Ok("5.0.0"),
+            Some(&project),
+            None,
+            None,
+            &runs,
+            Platform::Mac,
+        );
+        let finding = report
+            .cards
+            .iter()
+            .find(|c| c.id == "install-backend")
+            .unwrap();
+        assert!(!CheckScope::Cli.includes(&finding.id));
+        assert!(CheckScope::Docker.includes(&finding.id));
+        assert_eq!(finding.status, Status::NeedsAttention);
+        assert!(finding.detail.contains("returned native runtime checks"));
+        assert!(matches!(finding.remedy, Remedy::Doc(_)));
+        assert_eq!(
+            report
+                .cards
+                .iter()
+                .find(|c| c.id == "docker")
+                .unwrap()
+                .status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn install_findings_keep_their_own_evidence_and_authored_preview() {
+        let ids = [
+            "install-path",
+            "install-capabilities",
+            "install-daemon-version",
+            "install-shared-home",
+            "install-home-version",
+            "install-global-stack",
+            "install-leftovers",
+        ];
+        let mut report = Report::default();
+        let checks = ids
+            .iter()
+            .map(|id| DoctorCheck {
+                id: (*id).into(),
+                status: "warn".into(),
+                detail: format!("{id} evidence"),
+                ..Default::default()
+            })
+            .collect();
+        add_install_checks(
+            &mut report,
+            Ok(DoctorReport {
+                checks,
+                ..Default::default()
+            }),
+        );
+        for id in ids {
+            let card = report.cards.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(card.status, Status::NeedsAttention);
+            assert_eq!(card.detail, format!("{id} evidence"));
+            assert!(matches!(card.remedy, Remedy::Review(_)));
+            assert!(CheckScope::Cli.includes(id));
+        }
+    }
 
     #[test]
     fn cli_only_recheck_preserves_the_original_dns_observation() {

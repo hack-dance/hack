@@ -1,3 +1,4 @@
+import { isRecord } from "../lib/guards.ts";
 import { parseNativeAuthoredControl } from "./native-authored-graph-protocol.ts";
 import {
   type NativeAuthoredProjectRunScope,
@@ -5,6 +6,7 @@ import {
   withNativeAuthoredProjectStatus,
 } from "./native-authored-project-run.ts";
 import { withPinnedRuntimeBinary } from "./native-authored-runtime-binary.ts";
+import { isNativeStoppedPoolPhase } from "./native-https-pool-boot.ts";
 import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
@@ -42,6 +44,7 @@ export type NativeAuthoredProjectStatus = {
     | "runtime_busy"
     | "runtime_not_running"
     | "observed";
+  readonly recovery_pending?: true;
   readonly run: string | null;
   readonly phase: string | null;
   readonly items: readonly Item[];
@@ -189,28 +192,64 @@ export async function nativeAuthoredProjectPs(input: {
       }
     );
   } catch (error) {
-    // HACK-2619: after `down --recover`, only the authenticated completed
-    // recovery record remains, and the saved-status owner refuses its path.
-    // That is history with nothing saved, so it reads as not started, as
-    // `recover` already treats it. A Ready run or any other evidence keeps
-    // the refusal: the history check requires all of it absent.
+    // Recovery owns these files, so the ordinary saved-status reader must refuse.
     active(signal);
+    const recovery = await import("./native-authored-project-recovery.ts");
     const isEmpty =
       input.completedRecoveryIsEmpty ??
-      (await import("./native-authored-project-recovery.ts"))
-        .nativeAuthoredCompletedRecoveryIsEmpty;
-    if (!(await isEmpty(scope).catch(() => false))) {
+      recovery.nativeAuthoredCompletedRecoveryIsEmpty;
+    if (await isEmpty(scope).catch(() => false)) {
+      active(signal);
+      return {
+        backend: "native",
+        status: "not_started",
+        run: null,
+        phase: null,
+        items: [],
+      };
+    }
+    const run = await recovery
+      .nativeAuthoredStoppedRecoveryRun(scope, () =>
+        withPinnedRuntimeBinary(
+          { binary: runtime.binary, signal, refused },
+          async (pin) => {
+            await pin.check();
+            const status = await invoke({
+              runtime,
+              cwd: scope.projectRoot,
+              args: ["runtime", "status", "--json"],
+              timeoutMs: 15_000,
+              signal,
+            });
+            await pin.check();
+            return stoppedPool(status);
+          }
+        )
+      )
+      .catch(() => null);
+    active(signal);
+    if (run === null) {
       throw error;
     }
-    active(signal);
     return {
       backend: "native",
-      status: "not_started",
-      run: null,
+      status: "runtime_not_running",
+      recovery_pending: true,
+      run,
       phase: null,
       items: [],
     };
   }
   active(signal);
   return result;
+}
+
+/** Transitional phases (including quiescing) and incomplete status replies prove nothing. */
+function stoppedPool(status: unknown): boolean {
+  return (
+    isRecord(status) &&
+    ((isNativeStoppedPoolPhase(status.phase) &&
+      (status.process_alive === null || status.process_alive === false)) ||
+      (status.phase === "process-exited" && status.process_alive === false))
+  );
 }

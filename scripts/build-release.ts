@@ -208,11 +208,17 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
   });
 
   const installScriptPath = resolve(releaseDir, "install.sh");
-  await Bun.write(installScriptPath, renderInstallScript());
+  await Bun.write(
+    installScriptPath,
+    renderInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: installScriptPath });
 
   const slimInstallScriptPath = resolve(releaseDir, "install-codex-slim.sh");
-  await Bun.write(slimInstallScriptPath, renderCodexSlimInstallScript());
+  await Bun.write(
+    slimInstallScriptPath,
+    renderCodexSlimInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: slimInstallScriptPath });
 
   if (args.nativeBundle) {
@@ -334,6 +340,7 @@ async function stageNativeRelease(opts: {
 }): Promise<void> {
   const nativeDir = resolve(opts.releaseDir, "assets/native");
   await ensureDir(nativeDir);
+  await chmod(nativeDir, 0o700);
   for (const name of [...NATIVE_RELEASE_EXECUTABLES, ...NATIVE_RELEASE_DATA]) {
     const to = resolve(nativeDir, name);
     await copyFile({ from: resolve(opts.bundle, name), to });
@@ -442,7 +449,9 @@ function installExecutableFunction(): readonly string[] {
   ];
 }
 
-export function renderInstallScript(): string {
+export function renderInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -463,6 +472,7 @@ export function renderInstallScript(): string {
     '  mkdir -p "$INSTALL_ASSETS"',
     '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
     "fi",
+    ...(opts.nativeBundle ? ['chmod 700 "$INSTALL_ASSETS/native"'] : []),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -571,7 +581,9 @@ export function renderInstallScript(): string {
   ].join("\n");
 }
 
-export function renderCodexSlimInstallScript(): string {
+export function renderCodexSlimInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -594,6 +606,7 @@ export function renderCodexSlimInstallScript(): string {
     '  mkdir -p "$INSTALL_ASSETS"',
     '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
     "fi",
+    ...(opts.nativeBundle ? ['chmod 700 "$INSTALL_ASSETS/native"'] : []),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',

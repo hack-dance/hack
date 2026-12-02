@@ -12,6 +12,7 @@ test "$(plutil -extract status raw "$release/notarization.json")" = Accepted
 for name in hack assets/native/hack-native hack-config-compiler hack-lifecycle-supervisor; do
   codesign --verify --strict "$release/$name"
 done
+test "$(stat -f %Lp "$release/assets/native")" = 700
 test -x "$release/assets/native/hack-relay-guest"
 test -x "$release/assets/native/hack-storage-root-witness"
 test -s "$release/assets/native/native-storage-tool.json"
@@ -32,6 +33,13 @@ bash "$release/install-codex-slim.sh"
 for name in hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json provider-pins.json native-provider.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
 done
+test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native")" = 700
+bun -e '
+  import { join } from "node:path";
+  import { resolveNativeAuthoredStorageTool } from "./src/backends/native-authored-storage-tool.ts";
+  const tool = await resolveNativeAuthoredStorageTool(join(process.env.HACK_INSTALL_ASSETS, "native/hack-native"));
+  await tool.close();
+'
 hack="$HACK_INSTALL_BIN/hack-real"
 "$hack" config get --global runtime.engine --json | jq -e \
   '.data.engine == "compose" and .data.engine_source == "default" and .data.native_available'

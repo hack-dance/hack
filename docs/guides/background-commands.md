@@ -8,10 +8,9 @@ available to MCP clients as `hack.project.command.start|read|inspect|cancel`
 (see the [MCP tool contract](../reference/mcp-tools.md#background-commands)).
 Both use one implementation and one journal.
 
-This is phase 1: `exec` and `run` only, for projects with Compose
-configuration (`.hack/docker-compose.yml`). `up`, `restart` and `down`, a
-project-wide event feed and service events are not part of it. Qualification
-in real MCP clients (Claude Code, Codex) is still open (HACK-2086).
+It covers `exec` and `run` only, for projects with Compose configuration
+(`.hack/docker-compose.yml`). `up`, `restart` and `down`, a project-wide event
+feed and service events are not part of it.
 
 `--detach` is refused, with `E_USAGE` and the reason, for:
 

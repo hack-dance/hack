@@ -1,14 +1,14 @@
 # Authored schema fields
 
-This field inventory was audited against the `5.0.0-next.5` source and has not been requalified against later prereleases. The [generated command reference](../../reference/cli.md) and the pinned runtime guides take precedence where they differ.
+The [generated command reference](../../reference/cli.md) and the runtime guides take precedence where they differ.
 
-The published next.5 authored schemas describe project and local override documents. They are distinct from [legacy configuration fields](configuration-fields.md). See [Native configuration import](../../reference/native-config-import.md) for the admitted import subset and [Authored commands](../../reference/native-authored-commands.md) for semantic validation.
+The authored schemas, published by the config compiler, describe project and local override documents. They are distinct from [legacy configuration fields](configuration-fields.md). See [Native configuration import](../../reference/native-config-import.md) for the admitted import subset and [Authored commands](../../reference/native-authored-commands.md) for semantic validation.
 
 A valid document shape does not establish runtime admission or provider availability. Defaults here are JSON-schema defaults, not promises of a running service. Requiredness is relative to the containing object or union variant: an optional parent remains optional. Dynamic maps are not a closed list of project-defined names. Definition names are authoring types, not internal transport APIs.
 
 ## Project document
 
-[Pinned machine schema](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/packages/config-compiler/generated/hack.project.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.
+[Machine schema](../../../packages/config-compiler/generated/hack.project.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.
 
 | Field / schema pointer | Type or reference | Required here | Default | Meaning / constraints |
 | --- | --- | --- | --- | --- |
@@ -231,7 +231,7 @@ The pull_policy variant restrictions constrain supplied values; they do not make
 
 ## Local override document
 
-[Pinned machine schema](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/packages/config-compiler/generated/hack.local.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.
+[Machine schema](../../../packages/config-compiler/generated/hack.local.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.
 
 | Field / schema pointer | Type or reference | Required here | Default | Meaning / constraints |
 | --- | --- | --- | --- | --- |

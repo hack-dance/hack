@@ -38,8 +38,8 @@ A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service. Branch instances let you run
 different versions of one project side by side.
 
-A **backend** runs the containers. Stable `hack` uses Compose behind shared
-local routing for HTTPS. Native is a beta on Apple Silicon macOS. On either
+A **backend** runs the containers. `hack` uses Compose behind shared
+local routing for HTTPS. Native is an opt-in preview on Apple Silicon macOS. On either
 backend, a fresh `hack init` uses `.hack.local` unless you set a global
 `default_domain` or supply `--dev-host`. Existing `.hack` names and custom
 domains keep working. Use `hack open` to find the URL for your instance rather than
@@ -116,9 +116,10 @@ Use the [CLI overview](cli.md) to choose a command and the
 
 ## Backends
 
-Compose is the default for stable v5 and for the examples on this page. On
-Apple Silicon macOS, opt into native through `hack-next`. Its launcher selects
-native unless you set `HACK_RUNTIME_BACKEND=compose`. On supported Linux it
-selects Compose. Native runs prepared projects without Docker Desktop or
-OrbStack. See [Upgrade to v5](guides/upgrade-to-v5.md)
-and [the native backend overview](native/README.md).
+The Compose backend is the default on every platform and runs the examples on this
+page. The native backend is an opt-in preview on Apple Silicon macOS, installed
+through the separate `hack-next` channel. Its launcher selects native
+(`HACK_RUNTIME_BACKEND=native`) unless you set `HACK_RUNTIME_BACKEND=compose`.
+Native runs prepared projects without Docker Desktop or OrbStack. See
+[the native backend overview](native/README.md). Coming from v4? See
+[Upgrade to v5](versions/v5/upgrade.md).

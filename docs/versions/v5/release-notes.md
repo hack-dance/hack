@@ -1,16 +1,9 @@
 # What's new in Hack 5.0
 
-> **Draft for the 5.0.0 release.** Until 5.0.0 is published, v5 ships as
-> `5.0.0-next.N` prereleases through `hack-next`, a separate channel that
-> installs beside stable. Stable is still v4. See [Install v5](install.md).
->
-> Everything on this page is in `5.0.0-next.24`. The migration wait, overlay
-> reuse, the slow-project checks, `hack env overlay` and the `--json` stdout rule
-> arrived in next.21; an installed next.20 or earlier does not have them.
-
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
 values, branch instances and lifecycle processes carry over. Compose is the
-default for stable v5. Native is opt-in through `hack-next` on Apple Silicon macOS.
+default backend on every platform. Native is an opt-in preview on Apple Silicon
+macOS, through the separate `hack-next` channel.
 
 In short:
 
@@ -20,22 +13,22 @@ In short:
   `exec` and `run` keep the overlay.
 - **New:** an upgrade assistant, single repairs in `hack doctor`, a history of
   starts and stops, and background commands.
-- **Optional:** the agent plugin. Native backend selection depends on the launcher and platform.
+- **Optional:** the agent plugin, and the native backend preview on Apple Silicon.
 - **Gone:** hosted accounts, the dashboard, Hack Tickets and zellij.
 
 ```mermaid
 ---
-title: Trying v5 beside v4
+title: Upgrading from v4
 ---
 flowchart LR
-  Backup["Back up, keep v4"] --> Stop["Stop and uninstall v4 daemon"]
-  Stop --> Install["Install hack-next"]
+  Prep["Stop zellij, back up"] --> Install["Upgrade hack"]
   Install --> Check["hack upgrade check"]
-  Check --> Try["Try one project on v5"]
+  Check --> Apply["snapshot and apply"]
+  Apply --> Try["Run each project"]
   Try --> Keep{"App works?"}
-  Keep -->|yes| Next["Next project"]
-  Keep -->|no| Back["Restore the backup"]
-  class Next ok
+  Keep -->|yes| Clean["Clean up later"]
+  Keep -->|no| Back["Roll back"]
+  class Clean ok
   class Back fail
 ```
 
@@ -43,7 +36,7 @@ flowchart LR
 
 | Change | What to do |
 | --- | --- |
-| **An old `hackd` keeps running after you upgrade the CLI in place.** `hack daemon status` reports it as incompatible. | Run `hack daemon restart`. For a prerelease trial beside v4, stop and uninstall the v4 daemon first instead: see [Upgrade from v4](upgrade.md). |
+| **An old `hackd` keeps running after you upgrade the CLI in place.** `hack daemon status` reports it as incompatible. | Run `hack daemon start --json` after the upgrade; it restarts the daemon on the new version. See [Upgrade from v4](upgrade.md#2-upgrade-the-cli). |
 | **`hack session` needs tmux.** Zellij is removed. | Install tmux. Stop any project that has saved zellij state with the v4 CLI first. |
 | **Hack options go before your command.** In `hack exec`, `hack run`, `hack host exec` and `hack env exec`, everything from the command's first word on belongs to that command, including `--json` and `--help`. v4 read Hack flags anywhere, so a tool's own flag after the command could be refused. v5 passes everything after the command to it. | Move Hack options in front of the command in your scripts. |
 | **Native `hack up` and `hack restart` return once every container has started, not once every service is ready.** Health checks and routes keep warming after it returns, and `up.after` hooks run at that point, as with Compose `up -d`. `hack exec` and `hack run` wait for ready on their own. | A script or hook that calls a project URL right after `up` should run `hack up --wait` (the old behaviour). `--json` results say `readiness: "warming"` or `"ready"`. |
@@ -54,26 +47,7 @@ flowchart LR
 | **The text columns of `hack env list` changed.** | Parse `hack env list --json`, not the text. |
 | **Hack no longer writes agent files.** `hack setup sync`, `hack setup cursor`, `hack setup claude` and `hack setup agents` refuse. `hack agent prime` only prints a retirement notice. | Install the optional plugin if you want agent guidance. |
 
-Follow [Upgrade from v4](upgrade.md). It is a backup-first procedure, and it
-says how to go back.
-
-### Native build receipts and downgrades
-
-New native build receipts record verified base image IDs for reclamation. After
-a downgrade to a runtime that rejects the new receipt field, build-image
-reclamation skips cleanup when it encounters those receipts. Upgrade to the
-newer runtime to reclaim the images.
-
-### Native run receipts and downgrades
-
-After this version, older prereleases cannot read run receipts. Run `hack down`
-before downgrading.
-
-### Native build contexts
-
-Native builds exclude machine-local `.hack/` state, including generated Compose
-env overrides, and the checkout's `.hack.secret.key`. Changes to that state no
-longer trigger rebuilds.
+Follow [Upgrade from v4](upgrade.md). It says how to go back.
 
 ## 2. What you will notice every day
 
@@ -84,7 +58,7 @@ Read one value with `hack env get <KEY>`. See
 **A first start no longer times out during migrations.** `hack up -d` keeps
 waiting while a one-shot service such as a migration runs, up to 30 minutes.
 Image builds and pulls have their own 30-minute limit. In v4, one 90-second
-limit covered all of it. See [First project on Compose](getting-started.md).
+limit covered all of it. See [First project](getting-started.md).
 
 **`hack exec` and `hack run` keep the running overlay.** After
 `hack up --env qa`, plain `hack exec api -- env` uses `qa`. You no longer repeat
@@ -135,12 +109,12 @@ through your agent's own plugin manager. An agent with a shell needs nothing:
 most commands have `--json`, and every command takes `--no-interactive`. See
 [Agent integrations](integrations.md).
 
-**The native backend (beta).** On an Apple Silicon Mac, prepared projects can
-run in a Linux virtual machine without a Docker app. The current `hack-next`
-and manual `hack-v5` launchers select native by default on Apple Silicon macOS.
-Use `HACK_RUNTIME_BACKEND=compose` for Compose. Supported Linux candidates
-are Compose-only. See [Try native](native/start.md) and
-[What works and known limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md).
+**The native backend preview.** On an Apple Silicon Mac, prepared projects can
+run in a Linux virtual machine without a Docker app. It ships only through the
+separate `hack-next` channel, which selects native by default on Apple Silicon;
+`HACK_RUNTIME_BACKEND=compose` selects Compose there. Native and Compose keep
+separate data. See [Try native](native/start.md) and
+[What works and known limits](native/limits.md).
 
 ## 6. What is gone
 
@@ -158,14 +132,11 @@ repository. They are unsupported.
 
 ## Platforms
 
-The v5 prerelease installs on Apple Silicon macOS and, with the Compose
-backend only, on Linux x86_64 and arm64 (`5.0.0-next.24` publishes both Linux
-archives). Stable v4 remains the release for Intel Macs. See
-[Install v5](install.md).
+Hack 5.0 runs on macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64)
+with the Compose backend. The native preview is Apple Silicon macOS only. See
+[Install](install.md).
 
 ## More detail
 
-The [per-prerelease notes](https://github.com/hack-dance/hack/blob/next/docs/guides/v5-release-notes.md)
-say what changed in each `5.0.0-next.N`, with the exact steps for each change.
 The [CHANGELOG](https://github.com/hack-dance/hack/blob/next/CHANGELOG.md) lists
 every commit.

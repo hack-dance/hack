@@ -113,8 +113,10 @@ success behavior stays covered by command-specific suites.
 | `hack commands read --json` | NDJSON events / terminal event, not a single envelope |
 | `hack commands show --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config adopt --json` | Legacy bare object (no `data` envelope) |
+| `hack config get --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config import --json` | Legacy bare object (no `data` envelope) |
 | `hack config plan --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
+| `hack config set --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config validate --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
 | `hack daemon install --json` | Envelope; versioned `data.schema`: `hack.daemon-install.v1` |
 | `hack daemon restart --json` | Envelope; versioned `data.schema`: `hack.daemon-restart.v1` |

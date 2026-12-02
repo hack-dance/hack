@@ -41,6 +41,7 @@ import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.
 
 const transpilerCache = sourceCliTranspilerCache();
 let root = "";
+let settleDesktopIntentCheck: (() => Promise<void>) | undefined;
 const cli = resolve("index.ts");
 // Fixture Docker selection inputs: the host's socket, plugins and ACLs never decide.
 const DOCKER_TRUST_PRELOAD = resolve(
@@ -64,6 +65,8 @@ beforeEach(async () => {
   await writeRegistry(true);
 });
 afterEach(async () => {
+  await settleDesktopIntentCheck?.();
+  settleDesktopIntentCheck = undefined;
   await rm(root, { recursive: true, force: true });
 });
 async function writeRegistry(paused: boolean) {
@@ -102,14 +105,14 @@ async function run(
   login = false,
   cwd = join(root, "project"),
   overrides: Readonly<Record<string, string>> = {},
-  extraPreload?: string
+  options?: { readonly preload?: string; readonly signal?: AbortSignal }
 ) {
   const child = Bun.spawn(
     [
       process.execPath,
       "--preload",
       DOCKER_TRUST_PRELOAD,
-      ...(extraPreload ? ["--preload", extraPreload] : []),
+      ...(options?.preload ? ["--preload", options.preload] : []),
       cli,
       "--no-interactive",
       ...args,
@@ -130,6 +133,7 @@ async function run(
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      signal: options?.signal,
     }
   );
   const [stdout, stderr, exitCode] = await Promise.all([
@@ -430,9 +434,9 @@ test("bound Files uses the legacy overlay saved by ordinary Start", async () => 
   }
 }, 40_000);
 
-test("desktop Stop and Start update Always on intent for an interpolated name", async () => {
+async function checkDesktopStopStartIntent(signal: AbortSignal) {
   await writeInterpolatedStack(join(root, "project"), "STACK_A");
-  await installComposeNameFixture();
+  await installComposeNameFixture({ startContainers: true });
   await writeRegistry(false);
   const bound = [
     "--target",
@@ -441,11 +445,44 @@ test("desktop Stop and Start update Always on intent for an interpolated name", 
     "sample",
     "--json",
   ];
-  await run(["down", ...bound]);
+  const invoke = async (args: string[]) => {
+    signal.throwIfAborted();
+    const result = await run(
+      [...args, ...bound],
+      false,
+      undefined,
+      {},
+      {
+        signal,
+      }
+    );
+    signal.throwIfAborted();
+    expect(result.exitCode, result.stderr || result.stdout).toBe(0);
+  };
+  await invoke(["down"]);
   expect((await marker()).paused).toBe(true);
-  await run(["up", "-d", ...bound]);
+  await invoke(["up", "-d"]);
   expect((await marker()).paused).toBe(false);
-});
+}
+
+// Two source CLI launches plus Compose probes can exceed 5s on macOS Intel.
+test("desktop Stop and Start update Always on intent for an interpolated name", async () => {
+  const cancellation = new AbortController();
+  // Bun can time out the test while the CLI promise is still pending. Keep
+  // teardown waiting for that work and consume any rejection after cancellation.
+  const outcome = checkDesktopStopStartIntent(cancellation.signal).then(
+    () => null,
+    (error: unknown) => ({ error })
+  );
+  settleDesktopIntentCheck = async () => {
+    cancellation.abort();
+    await outcome;
+  };
+  const failure = await outcome;
+  if (failure && !cancellation.signal.aborted) {
+    throw failure.error;
+  }
+}, 20_000);
 
 test("a failed Always on identity lookup stops the command before it can retry", async () => {
   await writeInterpolatedStack(join(root, "project"), "STACK_A");
@@ -3195,7 +3232,7 @@ keychain.set = keychain.delete = async () => { throw new Error("Unexpected fixtu
     ["down", "--json"],
   ]) {
     await Bun.write(trace, "");
-    const result = await run(command, false, project, env, preload);
+    const result = await run(command, false, project, env, { preload });
     expect(result.exitCode, result.stdout + result.stderr).toBe(0);
     expect(new Set((await Bun.file(trace).text()).trim().split("\n"))).toEqual(
       new Set(["hack-demo-team"])

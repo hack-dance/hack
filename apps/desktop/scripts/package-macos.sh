@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build input is scripts/build.sh --release on a native macOS runner.
+# Sign the files staged by the native macOS build on a fresh runner.
 set -euo pipefail
-cd -- "$(dirname -- "$0")/.."
+inputs="$RUNNER_TEMP/sign-inputs"
 work=$(mktemp -d "$RUNNER_TEMP/desktop-macos.XXXXXX")
 app="$work/image/Hack Desktop.app"
 contents="$app/Contents"
@@ -10,14 +10,14 @@ iconset="$work/Hack.iconset"
 out="$RUNNER_TEMP/desktop-assets"
 stem="hack-desktop-$RELEASE_VERSION-darwin-$DESKTOP_ARCH"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$iconset" "$out"
-install -m 755 target/release/hack-desktop "$binary"
+install -m 755 "$inputs/hack-desktop" "$binary"
 test "$(lipo -archs "$binary")" = "$DESKTOP_ARCH"
 for size in 16 32 128 256 512; do
   for scale in 1 2; do
     pixels=$((size * scale))
     suffix=""
     if [[ $scale == 2 ]]; then suffix=@2x; fi
-    sips -z "$pixels" "$pixels" app/assets/app-icon-dark.png \
+    sips -z "$pixels" "$pixels" "$inputs/app-icon-dark.png" \
       --out "$iconset/icon_${size}x${size}${suffix}.png" >/dev/null
   done
 done
@@ -39,9 +39,7 @@ cat > "$contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 plutil -lint "$contents/Info.plist"
-cp target/ghostty-inputs/nerd-fonts-symbols-*/{LICENSE,README.md} "$contents/Resources/"
-cp assets/licenses/LICENSE-GHOSTTY "$contents/Resources/"
-cp ../../LICENSE "$contents/Resources/LICENSE-Hack"
+cp "$inputs"/{LICENSE,README.md,LICENSE-GHOSTTY,LICENSE-Hack} "$contents/Resources/"
 
 # Import the CI identity into a run-local keychain. Restrict selection to the
 # requested team's Developer ID Application identity in that keychain.
@@ -76,9 +74,6 @@ xcrun stapler staple "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 spctl --assess --type execute --verbose=2 "$app"
 xcrun stapler validate "$app"
-mkdir "$work/test-home"
-HOME="$work/test-home" HACK_DAEMON_AUTOSTART_DISABLE=1 "$binary" --list-fixtures > "$work/fixtures"
-grep -qx loading "$work/fixtures"
 # ditto preserves the stapled bundle's extended attributes for direct download.
 ditto -c -k --sequesterRsrc --keepParent "$app" "$out/$stem.zip"
 ln -s /Applications "$work/image/Applications"

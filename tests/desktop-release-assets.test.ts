@@ -75,3 +75,39 @@ test("desktop publication waits for independent CLI qualification in both channe
     contents: "read",
   });
 });
+
+test("Apple credentials are confined to an isolated signing step on release runs", async () => {
+  type Step = { uses?: string; env?: Record<string, string>; run?: string };
+  const { jobs } = Bun.YAML.parse(
+    await Bun.file(".github/workflows/desktop-release.yml").text()
+  ) as {
+    jobs: Record<
+      string,
+      { if?: string; needs?: string | string[]; steps: Step[] }
+    >;
+  };
+  const signer = jobs["macos-sign"];
+  expect(signer?.needs).toBe("macos-build");
+  expect(signer?.if).toBe("github.event_name != 'pull_request'");
+  expect(jobs.assemble?.needs).toContain("macos-sign");
+  const credentialSteps = Object.entries(jobs).flatMap(([job, def]) =>
+    def.steps
+      .filter((step) => JSON.stringify(step).includes("secrets.APPLE_"))
+      .map((step) => [job, step.run])
+  );
+  expect(credentialSteps).toEqual([
+    ["macos-sign", "bash apps/desktop/scripts/package-macos.sh"],
+  ]);
+  expect(
+    signer?.steps.filter((step) => step.uses).map((step) => step.uses)
+  ).toEqual([
+    expect.stringMatching(/^actions\/checkout@[a-f0-9]{40}$/),
+    expect.stringMatching(/^actions\/download-artifact@[a-f0-9]{40}$/),
+    expect.stringMatching(/^actions\/upload-artifact@[a-f0-9]{40}$/),
+  ]);
+  expect(
+    jobs["macos-build"]?.steps.some((step) =>
+      step.run?.includes("--list-fixtures")
+    )
+  ).toBe(true);
+});

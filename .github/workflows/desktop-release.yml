@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/desktop-release.yml"
       - "apps/desktop/scripts/package-linux.sh"
+      - "apps/desktop/scripts/package-macos.sh"
   workflow_call:
     inputs:
       version:
@@ -44,7 +45,7 @@ jobs:
       RELEASE_VERSION: ${{ inputs.version || '5.0.0' }}
       DESKTOP_ARCH: ${{ matrix.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
@@ -57,7 +58,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libssl-dev libzstd-dev libvulkan-dev pkg-config dpkg-dev xz-utils
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
       - name: Build the native app with its terminal panel
         working-directory: apps/desktop
         env:
@@ -65,7 +66,7 @@ jobs:
         run: bash scripts/build.sh --release
       - name: Package and smoke-test the Linux downloads
         run: bash apps/desktop/scripts/package-linux.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-build-${{ matrix.os }}
           path: ${{ runner.temp }}/desktop-assets/
@@ -73,10 +74,59 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  macos:
-    if: github.event_name != 'pull_request'
+  macos-build:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    env:
+      RELEASE_VERSION: ${{ inputs.version || '5.0.0' }}
+      DESKTOP_ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - name: Validate release version
+        shell: bash
+        run: '[[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-next\.[0-9]+)?$ ]]'
+      - uses: dtolnay/rust-toolchain@01e2821fc38dbca62c2557c927b33938a2e005fd # 1.98.1
+      - name: Build the native app with its terminal panel
+        working-directory: apps/desktop
+        env:
+          GHOSTTY_RELEASE_DIR: ${{ github.workspace }}/apps/desktop/target/ghostty-inputs
+        run: bash scripts/build.sh --release
+      - name: Exercise the native binary and stage signing inputs
+        working-directory: apps/desktop
+        run: |
+          mkdir "$RUNNER_TEMP/test-home" "$RUNNER_TEMP/sign-inputs"
+          HOME="$RUNNER_TEMP/test-home" HACK_DAEMON_AUTOSTART_DISABLE=1 \
+            target/release/hack-desktop --list-fixtures > "$RUNNER_TEMP/fixtures"
+          grep -qx loading "$RUNNER_TEMP/fixtures"
+          cp target/release/hack-desktop app/assets/app-icon-dark.png assets/licenses/LICENSE-GHOSTTY \
+            target/ghostty-inputs/nerd-fonts-symbols-*/{LICENSE,README.md} "$RUNNER_TEMP/sign-inputs/"
+          cp ../../LICENSE "$RUNNER_TEMP/sign-inputs/LICENSE-Hack"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-unsigned-${{ matrix.arch }}
+          path: ${{ runner.temp }}/sign-inputs/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Sign on a fresh hosted runner. The downloaded executable only enters the
+  # bundle as data; its smoke test ran in the credential-free build job.
+  macos-sign:
+    if: github.event_name != 'pull_request'
+    needs: macos-build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -90,19 +140,15 @@ jobs:
       DESKTOP_ARCH: ${{ matrix.arch }}
       MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.revision }}
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Validate release version
-        shell: bash
-        run: '[[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-next\.[0-9]+)?$ ]]'
-      - uses: dtolnay/rust-toolchain@1.98.1
-      - name: Build the native app with its terminal panel
-        working-directory: apps/desktop
-        env:
-          GHOSTTY_RELEASE_DIR: ${{ github.workspace }}/apps/desktop/target/ghostty-inputs
-        run: bash scripts/build.sh --release
+          sparse-checkout: apps/desktop/scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: desktop-unsigned-${{ matrix.arch }}
+          path: ${{ runner.temp }}/sign-inputs
       - name: Sign, notarize and assess the app and disk image
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -111,7 +157,7 @@ jobs:
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash apps/desktop/scripts/package-macos.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: desktop-build-${{ matrix.os }}
           path: ${{ runner.temp }}/desktop-assets/
@@ -120,17 +166,17 @@ jobs:
           retention-days: 7
 
   assemble:
-    needs: [linux, macos]
+    needs: [linux, macos-sign]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.revision }}
           persist-credentials: false
-      - uses: oven-sh/setup-bun@v1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: "1.4.4"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: desktop-build-*
           path: ${{ runner.temp }}/desktop
@@ -139,7 +185,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ inputs.version }}
         run: bun scripts/desktop-release-assets.ts assemble "$RUNNER_TEMP/desktop" "$RELEASE_VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: hack-desktop-${{ inputs.version }}
           path: ${{ runner.temp }}/desktop/

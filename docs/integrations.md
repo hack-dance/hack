@@ -78,8 +78,8 @@ skills and nothing else: no hooks, no rules, no MCP server.
 | `hack-diagnose` | Read-first diagnosis and the `--json` error-code reference |
 | `hack-feedback` | Privacy-reviewed feedback drafts about Hack |
 | `hack-init` | Project onboarding through the CLI's onboarding prompt |
-| `hack-install` | Installation, stable or prerelease selection, upgrade and rollback |
-| `hack-remote` | Prepare a project on another host or in a cloud environment |
+| `hack-install` | Installation, stable or native preview selection, upgrade and rollback |
+| `hack-remote` | Prepare a project on a fresh dev machine, Codex Cloud or a CI container |
 
 ### Install
 
@@ -104,8 +104,8 @@ root. See [Cursor's plugin documentation](https://cursor.com/docs/plugins).
 
 After installing, verify in a fresh session that the eight skills are discoverable.
 A successful marketplace registration alone does not prove they loaded. Plugin
-updates are managed by the client. The skills find `hack` on the client's PATH;
-during the v5 prerelease that is whichever executable you put there, not `hack-next`.
+updates are managed by the client. The skills run whichever `hack` is on the
+client's PATH. They do not call `hack-next`.
 
 The [agent client capability matrix](reference/agent-client-capabilities.md) records
 which components have been observed loading in each client.

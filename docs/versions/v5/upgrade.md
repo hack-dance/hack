@@ -1,178 +1,243 @@
 # Upgrade from v4
 
-Start here: [1. Install](install.md) · [2. First project](getting-started.md) ·
-**3. Upgrade** · [4. Try native](native/start.md).
+This is the one guide for moving a machine and its projects from Hack v4 to v5.
+Your projects keep their `.hack/` folder and Docker volumes, and Compose stays
+the backend. Read [Breaking changes from v4](guides/breaking-changes.md) first if
+you have scripts that call `hack`.
 
-This is a backup-first, manual path. The upgrade assistant (`hack upgrade check`,
-`review`, `apply`, `snapshot`, `rollback`; since next.17) checks the machine and
-repairs selected files. Env migration and the runtime trial remain manual. Keep stable v4
-installed and try one Compose project at a time. Native is a separate trial.
-The published v5 prerelease runs on Apple Silicon macOS and, on the Compose
-backend only, on Linux x86_64 and arm64; see [Install](install.md#prerequisites).
-
-In builds with `hack upgrade check`, its native finding covers configuration
-only; runtime setup and admission are not checked. For a native trial, follow
-[runtime setup and full preflight](native/start.md#prepare-the-runtime).
+Still need v4? The [v4 docs](/docs/v4) stay available.
 
 ```mermaid
 ---
-title: A reversible upgrade trial
+title: Upgrade a v4 machine
 ---
 flowchart TD
-  Backup[Back up first] --> Stop[Stop stable daemon]
-  Stop --> Trial[Try v5 Compose]
-  Trial --> Check{App checks pass?}
-  Check -->|Yes| Keep[Keep backups]
-  Check -->|No| Restore[Stop and restore]
+  Prep[Prepare on v4] --> Install[Upgrade the CLI]
+  Install --> Check[hack upgrade check]
+  Check --> Snap[Snapshot and apply]
+  Snap --> Env[Migrate env per project]
+  Env --> Run{App checks pass?}
+  Run -->|Yes| Clean[Clean up later]
+  Run -->|No| Back[Roll back]
+  class Install live
+  class Clean ok
+  class Back wait
 ```
 
-## Upgrade one project
+## What changes
 
-On current source builds, start with `hack upgrade check`, then
-`hack upgrade apply --dry-run`. Apply can snapshot and repair ignore rules,
-verified stale agent files and permission-only key findings. Use
-`hack upgrade review` to walk the remaining env and tracked-file decisions in
-one command. See the [assistant and recovery details](guides/upgrade-from-v4.md).
-These file repairs do not replace the runtime trial below.
-JSON findings and plan steps label their supplied action `safe`, `admin` or
-`manual`; severity stays separate. Only explicitly safe commands should be
-offered as Run. Host changes and decisions still need review.
+- **Compose stays the default backend.** Nothing moves to the native backend
+  unless you opt in to the [native preview](native/start.md) on Apple Silicon.
+- **Sessions need tmux.** zellij is no longer supported.
+- **Env files move to a YAML layout.** Migration is a separate, reversible step,
+  and it keeps your old files until you ask it to remove them.
+- **Hack no longer writes agent files.** Agent support comes from an optional
+  plugin. See [Agent integrations](integrations.md).
+- **Retired:** account and team sign-in, the web dashboard, Hack Tickets, and
+  the built-in GitHub and Linear integrations.
 
-If a direct daemon replacement refuses its PATH, the existing daemon stays
-running. Review the flagged directory, then retry the replacement.
+The [breaking changes table](guides/breaking-changes.md) lists every change with
+the reason and what to do.
 
-1. **Back up before running v5 on the project.** Keep a private copy outside the
-   checkout of `.hack/`, the root `.gitignore` and `.hack.secret.key`, and the
-   global Hack configuration and project registry. Record files that were absent.
-   Back up application data with the database's own tools; copying `.hack/` does
-   not back up volumes. Use the [complete backup steps](guides/upgrade-from-v4.md#2-before-you-start)
-   and confirm you can read the original key. If stable routing needs starting,
-   run stable `command hack global up` before the backup procedure stops its daemon
-   and copies the files.
-2. **Stop saved zellij lifecycle sessions before switching to v5.** Keep zellij
-   installed and use retained v4 `command hack down` for each affected project.
-   Confirm the lifecycle processes stopped, then take a **fresh backup** with the
-   step 1 procedure. Keep the earlier copy too; use the stopped-state backup for
-   rollback so it does not restore live zellij state. v5 requires tmux (since next.17); remove
-   `sessions.mux=zellij` and `HACK_SESSIONS_MUX=zellij`, or select `tmux`.
-   Changing the setting alone does not clear saved state. See the
-   [stop procedure](guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed).
-3. **Confirm stable's daemon stays stopped.** In a terminal where
-   `hack` is the stable executable, run:
+## 1. Prepare while still on v4
 
-   ```sh
-   command hack daemon stop
-   command hack daemon uninstall
-   pgrep -fl "hack daemon start"
-   ```
+Do these with your v4 `hack`, before you upgrade.
 
-   The last command must print nothing before you continue. On macOS uninstall
-   removes the launchd service so it cannot restart the daemon during the trial.
-   Run no stable commands while the prerelease uses the shared home.
-4. **Install v5 beside stable**, following [Install](install.md). Use a fresh
-   terminal for the trial, select Compose, and check the chosen version:
+**Stop zellij workspaces.** If a project ran lifecycle processes under zellij,
+run `hack down` for that project now, with v4 and zellij still installed. v5
+can't stop zellij state, so it refuses to start, restart or stop a project that
+still has it. Install tmux, and remove `sessions.mux=zellij` or
+`HACK_SESSIONS_MUX=zellij` from your config and shell.
 
-   ```sh
-   export HACK_RUNTIME_BACKEND=compose
-   hack() { "$HOME/.hack-next/bin/hack-next" "$@"; }
-   hack --version
-   cd your-project
-   hack doctor
-   ```
+**Back up what Hack can't.** `hack upgrade snapshot` (step 3) copies Hack's own
+files, but not your application data. Back up databases with their own tools.
+Keep a private copy of each project key, `.hack.secret.key`, outside the
+checkout.
 
-5. **Review env migration before accepting it.** `up` can offer migration;
-   sessions and some env commands can migrate without a prompt. Keep backups
-   before any of them. If explicit migration is needed, use
-   `hack env migrate --json` to preview, then `hack env migrate --apply` after reading the
-   [migration and consent details](guides/upgrade-from-v4.md#4-what-changes-for-a-project).
-   On next.16 or earlier, cleanup can remove a project key a legacy store names:
-   never run that repair there without the private readable key copy. The fix in
-   next.17 cannot recover an already deleted key.
-6. **Run the project and check it**, using `hack up --detach`, `hack open`,
-   `hack logs --no-follow --tail 50` and `hack down`. Check sign-in, saved data,
-   hooks and a restart. Keep the backup until rollback and data recovery have
-   been checked. See [known problems](guides/upgrade-from-v4.md#known-problems-and-the-dogfood-record).
+**Stop the daemon** if you use it:
 
-Stable v5 defaults to Compose. On Apple Silicon macOS, choosing `hack-next`
-opts into native. On supported Linux, `hack-next` uses Compose. Retired features include the hosted
-account/team flows, dashboard and Hack Tickets; [Breaking changes from v4](guides/breaking-changes.md) lists every breaking
-change in one table, with the reason for each. The
-[release summary](../guides/v5-release-notes.md) has the detail. An older installed prerelease keeps its original behavior;
-the detail pages say which prerelease each change needs.
-
-## Roll back
-
-Stop the prerelease with `hack down` in its Compose terminal. Restore the project
-and machine files, including the **original** project key, from the backup;
-follow the [full restore procedure](guides/upgrade-from-v4.md#7-return-to-v4).
-Restore project state after any migration. Selecting an older binary alone does
-not undo migrated files, volumes or database schema changes.
-
-In a stable terminal, reinstall its login daemon with `command hack daemon install`
-if you removed it. Then use stable `command hack up --detach` and check the app
-and data again. A native trial's data never moves into Compose volumes by itself.
-
-### In the desktop app (unsupported preview)
-
-The desktop app's **Upgrade** pane (sidebar, Machine) shows `hack upgrade
-check` (the verdict, blockers and plan), saves a snapshot, explains review
-findings and restores a snapshot the CLI lists. It never runs `hack upgrade
-apply` or installs a version: copy those commands to a terminal. A restore
-never overwrites: a file changed since the snapshot (or since the apply step
-that recorded it) stays as it is, and whatever a restore replaces is kept in
-the snapshot. Restoring is how you undo `hack upgrade apply`; it does not
-undo migrated files, volumes or a different binary.
-
-If Doctor blocks the trial, use [Troubleshooting](troubleshooting.md).
-If an env layer is refused, check and `upgrade review --only env-format` name
-its file with code `env-layer-refused`. Replace the link with a real readable
-file inside this checkout or remove the layer, then rerun the check.
-The detailed [machine upgrade checklist](guides/upgrade-from-v4.md) keeps the
-backup scripts, source evidence and checks still awaiting real-machine trials.
-
-## The daemon after an upgrade
-
-Installing a CLI does not replace a running daemon. After choosing a durable v5
-install, run its `hack daemon start` (or `hack daemon restart`). When the login
-service runs that same executable, start restarts hackd on the new version and
-rewrites a stale unit that Hack wrote (it carries Hack's managed header) or a
-stale launchd plist with Hack's label, including one an earlier Hack wrote.
-`hack update` does this by itself when a service is installed and
-hackd is running. A hand-written unit, a unit that sets its own Hack home, or a
-service that points at another existing executable is reported instead: use the
-chosen install's `hack daemon install`. Add `--json` for one machine-readable result. Keep this
-outside the shared-home prerelease trial;
-[daemon and service details](guides/upgrade-from-v4.md#daemon-old-lock-and-missing-checkouts)
-explain the difference.
-
-## A candidate's own daemon
-
-A prerelease run (`hack-next` or the bundle's `hack-v5`) starts and stops only its
-own hackd. `daemon start` and `daemon restart` start the running bundle through its
-own `hack-v5` launcher, never a `hack` found on PATH, and never through the login
-service, which runs stable `hack`. `daemon start`, `restart` and `stop` change
-nothing and print one sentence when hackd for this Hack home is not positively
-this prerelease's: it reports another version, its API does not answer, or a hackd
-process holds the home without its pid file. `start` and `restart` also refuse
-before anything is stopped when they cannot prove which hackd they would start,
-for example a source run with the candidate marker set by hand. `daemon install`
-and `daemon uninstall` refuse in a prerelease run.
-
-```mermaid
-flowchart TD
-  Start[prerelease daemon start] --> Running{hackd running here?}
-  Running -->|same version| Already[already running]
-  Running -->|other or unknown| Refuse1[refuse, nothing stopped]
-  Running -->|no| Launcher{hack-v5 next to hack-cli?}
-  Launcher -->|no| Refuse2[refuse, nothing started]
-  Launcher -->|yes| Spawn[start bundle hack-v5]
-  Spawn --> Check{API version equals CLI?}
-  Check -->|yes| Started[hackd started]
-  Check -->|no| Fail[error, not started]
+```sh
+hack daemon stop
 ```
 
-Any direct start, prerelease or stable, reports "hackd started" only when the new
-hackd's API answers with this CLI's version. The CLI and hackd read the version from
-one place, so a prerelease's hackd reports the release version (for example
-`5.0.0-next.18`), the same string as `hack version --json`. `daemon status --json`
-prints both as `version` (hackd's API) and `cli_version`.
+## 2. Upgrade the CLI
+
+Use the same install method you used for v4.
+
+```sh
+# Homebrew
+brew upgrade hack-dance/tap/hack
+
+# Release installer
+hack update
+```
+
+Check the version, then restart the daemon on the new version if you use it:
+
+```sh
+hack --version
+hack daemon start --json
+```
+
+`hack daemon start` replaces a daemon or login service from the old version
+when it runs the same executable. If it reports a service that points at
+another executable, run `hack daemon install` to repoint it.
+
+Refresh machine setup once, so DNS and the proxy use v5's templates:
+
+```sh
+hack global install
+```
+
+## 3. Check, snapshot and apply
+
+`hack upgrade` checks the whole machine and every registered project. It
+changes nothing until you run `apply`.
+
+```sh
+hack upgrade check
+```
+
+The report fits one screen: what it found, which projects need attention, and a
+plan with one step per kind of change. Add `--verbose` for every checkout's
+findings, or `--json` for everything. It exits 1 when something blocks the
+upgrade, such as a tracked secret key or an encrypted store whose key is gone,
+and names each blocker.
+
+Keep a private copy of the files the upgrade changes:
+
+```sh
+hack upgrade snapshot
+```
+
+This copies the global config, the projects registry, the encrypted secret
+store and its key (when used), and each project's `.hack` config, env files,
+env layers, `.hack/.gitignore` and key files into
+`~/.hack/upgrade/snapshots/`. It prints the rollback command.
+
+Then run the safe repairs:
+
+```sh
+hack upgrade apply --dry-run
+hack upgrade apply
+```
+
+`apply` refreshes outdated `.hack/.gitignore` files, tightens project keys that
+other users can read, and removes stale agent files that the `hack` plugin
+replaces. It takes its own snapshot first and skips any checkout with a
+blocker. Use `--only ignore-rules,agent-integrations,env-key-permissions` or
+`--project <name>` to narrow it.
+
+For findings that need your decision (env format, keys, tracked files):
+
+```sh
+hack upgrade review
+```
+
+`review` explains each one and the command to run. It changes nothing.
+
+## 4. Migrate env for each project
+
+v5 reads `hack.env.default.yaml`, named overlays and private
+`hack.env.local.yaml` layers. In each project that still uses
+`.hack/hack.env.json` or `.env` files, preview the migration, then apply it:
+
+```sh
+cd your-project
+hack env migrate --json
+hack env migrate --apply
+```
+
+The preview lists files and key names, never values. Apply keeps a private
+snapshot and a journal, so you can rerun the same command to resume after an
+interruption. It never edits Git-tracked files unless you pass
+`--accept-tracked-env-changes` after reviewing them.
+
+Encrypted values stay encrypted. Plaintext values stay plaintext: use
+`hack env protect` to list them and `hack env protect KEY...` to encrypt the
+ones you choose. Keep the project key: migrated values still need it.
+
+Teammates migrate their own local values after you commit the shared change.
+
+## 5. Run each project
+
+```sh
+hack doctor
+hack up --detach
+hack open
+hack logs --no-follow --tail 50
+```
+
+Check the app itself: sign in, load pages that read data, and restart it once.
+`hack doctor` reports leftover problems, such as loose key permissions, and
+`hack doctor --fix` applies the repairs you accept.
+
+Existing projects keep their v4 address, such as `https://myapp.hack`. New
+projects use `https://myapp.hack.local`. To move one project to `hack.local`,
+run `hack doctor --domain-migration preview`, then `apply`; `rollback` undoes
+it.
+
+## 6. Clean up later
+
+After the project has run well on v5, remove the legacy env files:
+
+```sh
+hack env migrate --cleanup --json
+hack env migrate --cleanup --apply
+```
+
+Cleanup checks again that every migrated value still reaches its service before
+it removes anything.
+
+To review agent files that older Hack versions wrote into your repositories or
+home directory, run `hack setup migrate`. It previews by default; `--apply`
+backs the files up before removing them, and `--rollback-manifest` restores them.
+
+For checkouts that no longer exist, preview with
+`hack projects prune --dry-run --json`, then run `hack projects prune`.
+
+## If something goes wrong
+
+**Undo the file repairs.** `hack upgrade rollback` lists your snapshots.
+Restore one with:
+
+```sh
+hack upgrade rollback --rollback-manifest <manifest>
+```
+
+A file that changed since the snapshot is left alone unless you add
+`--overwrite`; anything a restore replaces is kept in the snapshot directory.
+
+**Undo an env migration.** Use the manifest path that `hack env migrate --apply`
+printed:
+
+```sh
+hack env migrate --rollback-manifest <manifest>
+```
+
+It refuses to overwrite later edits unless you add `--preserve-changes`, which
+keeps those edits privately in the snapshot.
+
+**A global secret store whose key is gone.** `hack doctor` reports it. Restore
+the key file from a backup or another machine; a new key can't open the old
+entries. If the key is gone for good, `hack secrets retire-store` moves the store
+aside without deleting it and prints how to put it back.
+
+**Go back to v4.** Rolling back files does not undo database changes or the CLI
+version. Stop your projects with `hack down`, restore the snapshot and your
+application data, then reinstall v4 with the release installer:
+
+```sh
+curl -fsSL https://github.com/hack-dance/hack/releases/download/v4.3.1/hack-install.sh \
+  --output hack-install.sh
+less hack-install.sh
+HACK_INSTALL_TAG=v4.3.1 bash hack-install.sh
+```
+
+v4 has no Linux arm64 build. Then run `hack --version`, `hack daemon start` and
+`hack up --detach`, and check the app and its data.
+
+If you are stuck, run `hack upgrade check --json` and `hack doctor`, and open
+[an issue](https://github.com/hack-dance/hack/issues) with the versions, OS,
+command, exit code and error code. Don't attach env values, keys or private
+paths.

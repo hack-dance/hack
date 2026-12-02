@@ -75,10 +75,37 @@ function composeLogFailure(opts: DockerComposeLogsParams) {
         write(line);
       }
     },
-    async finish(code: number) {
-      return code !== 0 && unreadable && opts.onUnreadableDriver
-        ? await opts.onUnreadableDriver()
-        : code;
+    async finish(code: number | null, lifecycle: LifecycleTailHandle | null) {
+      let composeResult = code;
+      let lifecycleResult = 0;
+      try {
+        if (
+          code !== null &&
+          code !== 0 &&
+          unreadable &&
+          opts.onUnreadableDriver
+        ) {
+          composeResult = await opts.onUnreadableDriver();
+        }
+      } finally {
+        // Follow the companion until the active Compose or Loki reader finishes.
+        // A snapshot tail drains on its own, as does a lifecycle-only selection.
+        if (lifecycle) {
+          if (
+            opts.follow &&
+            code !== null &&
+            lifecycle.proc.exitCode === null
+          ) {
+            lifecycle.proc.kill();
+          }
+          [lifecycleResult] = await Promise.all([
+            lifecycle.proc.exited,
+            lifecycle.stdoutTask,
+            lifecycle.stderrTask,
+          ]);
+        }
+      }
+      return composeResult ?? lifecycleResult;
     },
   };
 }
@@ -151,28 +178,7 @@ export async function dockerComposeLogsPlain(
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
-  if (composeExitCode !== null) {
-    return await failure.finish(composeExitCode);
-  }
-  return lifecycleExitCode;
+  return await failure.finish(composeExitCode, lifecycleHandle);
 }
 
 export async function dockerComposeLogsPretty(
@@ -273,31 +279,10 @@ export async function dockerComposeLogsPretty(
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
+  const exitCode = await failure.finish(composeExitCode, lifecycleHandle);
   stdoutGrouper.flush();
   stderrGrouper.flush();
-
-  if (composeExitCode !== null) {
-    return await failure.finish(composeExitCode);
-  }
-  return lifecycleExitCode;
+  return exitCode;
 }
 
 export async function dockerComposeLogsJson(
@@ -400,28 +385,7 @@ export async function dockerComposeLogsJson(
   const composeExitCode = composeProc ? await composeProc.exited : null;
   await Promise.all([composeStdoutTask, composeStderrTask]);
 
-  // A follow's `tail -F` never ends, so it stops with Compose. A snapshot's
-  // `tail -n` ends by itself; killing it could drop lines it has not printed.
-  if (
-    opts.follow &&
-    composeProc &&
-    lifecycleHandle &&
-    lifecycleHandle.proc.exitCode === null
-  ) {
-    lifecycleHandle.proc.kill();
-  }
-  const lifecycleExitCode = lifecycleHandle
-    ? await lifecycleHandle.proc.exited
-    : 0;
-  await Promise.all([
-    lifecycleHandle?.stdoutTask ?? Promise.resolve(),
-    lifecycleHandle?.stderrTask ?? Promise.resolve(),
-  ]);
-
-  const exitCode =
-    composeExitCode === null
-      ? lifecycleExitCode
-      : await failure.finish(composeExitCode);
+  const exitCode = await failure.finish(composeExitCode, lifecycleHandle);
   if (opts.streamContext) {
     writeLogStreamEvent({
       event: buildLogStreamEndEvent({

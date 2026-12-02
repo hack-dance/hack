@@ -7,6 +7,7 @@ import {
   test,
 } from "bun:test";
 import {
+  appendFile,
   chmod,
   mkdir,
   mkdtemp,
@@ -17,6 +18,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readLinesFromStream } from "../src/ui/lines.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 /**
@@ -51,6 +53,7 @@ let lokiFailure: "http-500" | "malformed-json" | "not-ready" | null = null;
 const lokiQueries: string[] = [];
 const tailQueries: string[] = [];
 const tailSockets: { close: () => void }[] = [];
+let onTailOpen: (() => void) | undefined;
 const liveChildren: Bun.Subprocess[] = [];
 let fakeLoki: ReturnType<typeof Bun.serve> | null = null;
 
@@ -93,6 +96,7 @@ beforeAll(() => {
       // A quiet tail: Loki has nothing for the selector.
       open(ws) {
         tailSockets.push(ws);
+        onTailOpen?.();
       },
       message() {
         // The tail endpoint ignores client messages.
@@ -140,6 +144,7 @@ afterEach(async () => {
   lokiFailure = null;
   lokiQueries.length = 0;
   tailQueries.length = 0;
+  onTailOpen = undefined;
   for (const socket of tailSockets) {
     socket.close();
   }
@@ -554,3 +559,55 @@ test("forced Compose reports the driver error directly", async () => {
   );
   expect(lokiQueries).toEqual([]);
 }, 60_000);
+
+for (const format of ["plain", "--pretty", "--json"]) {
+  test(`Compose fallback preserves live lifecycle logs in ${format} mode`, async () => {
+    await configureUnreadableDriver();
+    const dir = join(projectRoot, ".hack", ".internal", "lifecycle");
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, "oneshot.log");
+    await writeFile(path, "");
+    const opened = Promise.withResolvers<void>();
+    onTailOpen = opened.resolve;
+    const child = spawnLogs(format === "plain" ? [] : [format], {
+      cwd: projectRoot,
+    });
+    const marker = "host follow after Loki connected";
+    let output = "";
+    const seen = Promise.withResolvers<void>();
+    const drain = (async () => {
+      for await (const line of readLinesFromStream(child.stdout)) {
+        output += `${line}\n`;
+        if (output.includes(marker)) {
+          seen.resolve();
+        }
+      }
+    })();
+    const deadline = Bun.sleep(10_000).then(() => {
+      throw new Error("Timed out waiting for mixed follow");
+    });
+    try {
+      await Promise.race([opened.promise, deadline]);
+      await appendFile(
+        path,
+        `2026-01-02T03:04:08.000Z\tworker\tstdout\t${marker}\n`
+      );
+      await Promise.race([seen.promise, deadline]);
+    } finally {
+      for (const socket of tailSockets) {
+        socket.close();
+      }
+    }
+    expect(await child.exited).toBe(0);
+    await drain;
+    expect(output).toContain(marker);
+    if (format === "--json") {
+      expect(
+        output
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line).type)
+      ).toEqual(["start", "log", "end"]);
+    }
+  }, 20_000);
+}

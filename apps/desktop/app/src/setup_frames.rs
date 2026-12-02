@@ -20,7 +20,7 @@ pub(crate) struct Overlay {
     pub meta: Option<&'static str>,
 }
 
-pub(crate) const NAMES: [&str; 19] = [
+pub(crate) const NAMES: [&str; 20] = [
     "h01-welcome",
     "h02-cli-wrong-version",
     "h03-step-checking",
@@ -40,6 +40,7 @@ pub(crate) const NAMES: [&str; 19] = [
     "h21-no-permission",
     "h23-check-unknown",
     "h24-not-connected",
+    "h26-cli-missing-doctor-flag",
 ];
 
 pub(crate) fn load(app: &mut HackApp, name: &str) {
@@ -50,7 +51,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
             app.show_setup_now(report);
             return;
         }
-        "h02" => Step::Cli,
+        "h02" | "h26" => Step::Cli,
         "h03" | "h04" | "h05" | "h06" | "h23" => Step::Daemon,
         "h07" => Step::Docker,
         "h08" | "h09" | "h10" | "h11" | "h12" | "h13" | "h21" => Step::Domains,
@@ -77,6 +78,20 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
             overlay.copy = Some((
                 "Hack 4.3.1 is installed. This app needs Hack 5.",
                 Some("Found hack-next 5.0.0-next.24. It runs beside 4.3.1 and keeps its own home."),
+            ));
+        }
+        "h26" => {
+            let cli = card(&mut report, Step::Cli);
+            cli.status = Status::VersionMismatch;
+            cli.detail = "Hack 5.0.0-next.16 does not support doctor --browser-url. Select or update the CLI for this app.".into();
+            report.force_cli_gate = true;
+            overlay.alternate_cli = Some((
+                Install {
+                    name: "hack".into(),
+                    channel: Channel::Stable,
+                    path: "/opt/hack/bin/hack".into(),
+                },
+                "5.0.0",
             ));
         }
         "h04" | "h05" => report = partial,

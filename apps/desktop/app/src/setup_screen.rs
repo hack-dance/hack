@@ -103,7 +103,7 @@ impl StepState {
             Self::Blocked => "Blocked",
             Self::Failed => "Failed",
             Self::Unchecked => "Couldn’t check",
-            Self::VersionMismatch => "Needs Hack 5",
+            Self::VersionMismatch => "CLI mismatch",
         }
     }
 
@@ -111,7 +111,7 @@ impl StepState {
         match self {
             Self::Skipped => "Skipped",
             Self::Blocked => "Waits on 1",
-            Self::VersionMismatch => "Needs Hack 5",
+            Self::VersionMismatch => "CLI mismatch",
             Self::Failed => "Failed",
             Self::Unchecked => "Couldn’t check",
             Self::Todo | Self::NeedsAction if step == Step::Login => "Optional",
@@ -493,6 +493,8 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                 .child(div().pt(space::S1).flex_none().child(state.icon(ui)))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(space::S2)
@@ -597,6 +599,51 @@ fn remedy(
     cx: &mut Context<HackApp>,
 ) -> Option<AnyElement> {
     if step == Step::Cli
+        && step
+            .remedy_card(&app.setup.report)
+            .is_some_and(|c| c.id == "install-path")
+        && let Some(selected) = app.source.cli_choice().and_then(|c| c.selected)
+    {
+        return Some(
+            button(
+                "setup-pin-cli",
+                format!("Use {} in Desktop", selected.path.display()),
+                None,
+                true,
+                ui,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.use_cli(&selected.path, window, cx);
+                this.retry_setup_check(cx);
+            }))
+            .into_any_element(),
+        );
+    }
+    if step == Step::Cli
+        && step
+            .remedy_card(&app.setup.report)
+            .is_some_and(|card| card.id == "install-shared-home")
+        && let Some(choice) = app.source.cli_choice()
+        && choice.compatible_alternatives().next().is_some()
+    {
+        let mut choices = div().flex().flex_col().gap(space::S2);
+        for install in choice.compatible_alternatives() {
+            let path = install.path.clone();
+            choices = choices.child(
+                button(
+                    SharedString::from(format!("setup-use-{}", path.display())),
+                    format!("Use {}", path.display()),
+                    None,
+                    true,
+                    ui,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.use_cli(&path, window, cx))),
+            );
+        }
+        return Some(choices.into_any_element());
+    }
+    if step == Step::Cli
+        && !app.setup.report.cli_ready()
         && let Some((other, label)) = setup_alternate_cli(app)
     {
         return Some(
@@ -657,9 +704,9 @@ fn setup_alternate_cli(app: &HackApp) -> Option<(hack_desktop_core::cli_choice::
     }
     app.source
         .cli_choice()
-        .and_then(|c| c.others().next().cloned())
+        .and_then(|c| c.compatible_alternatives().next().cloned())
         .map(|install| {
-            let label = format!("Use {}", install.name);
+            let label = format!("Use {}", install.path.display());
             (install, label)
         })
 }
@@ -798,14 +845,17 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
             .p(space::S6)
             .rounded(radius::PANEL)
             .hairline(p.border);
-        for card in step.cards(&app.setup.report) {
+        for card in step
+            .cards(&app.setup.report)
+            .filter(|card| step != Step::Docker || card.id == "docker")
+        {
             let native = card.id.contains(':');
             rows = rows.child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(space::S2)
-                    .when(native, |d| {
+                    .when(native || card.id.starts_with("install-"), |d| {
                         d.child(div().type_step(text::BODY_STRONG).child(card.title.clone()))
                     })
                     .child(
@@ -863,7 +913,9 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
                 );
             }
         }
-        if let Some(result) = &app.setup.result {
+        if step != Step::Docker
+            && let Some(result) = &app.setup.result
+        {
             rows = rows.child(
                 div()
                     .font_family(ui.mono.clone())
@@ -1005,6 +1057,19 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
         }
         StepState::Unchecked if step == Step::Cli && app.setup.report.force_cli_gate => {
             copy("No compatible Hack CLI was found.")
+        }
+        StepState::Unchecked
+            if let Some(card) = step
+                .cards(&app.setup.report)
+                .find(|card| card.status == Status::Unknown) =>
+        {
+            copy(&card.detail)
+        }
+        StepState::NeedsAction
+            if step == Step::Cli
+                && let Some(card) = step.remedy_card(&app.setup.report) =>
+        {
+            copy(&card.detail)
         }
         StepState::Unchecked => (
             format!(

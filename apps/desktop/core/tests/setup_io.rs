@@ -6,6 +6,15 @@ use hack_desktop_core::{
 };
 use std::os::unix::fs::PermissionsExt;
 use std::{path::PathBuf, time::Duration};
+const INSTALL_IDS: [&str; 7] = [
+    "install-path",
+    "install-capabilities",
+    "install-shared-home",
+    "install-daemon-version",
+    "install-home-version",
+    "install-global-stack",
+    "install-leftovers",
+];
 struct Tree(PathBuf);
 impl Tree {
     fn new() -> Self {
@@ -18,6 +27,12 @@ impl Tree {
                 .as_nanos()
         ));
         std::fs::create_dir(&p).unwrap();
+        let checks = INSTALL_IDS.map(|id| serde_json::json!({"id": id, "status": "ok"}));
+        std::fs::write(
+            p.join("install.json"),
+            serde_json::json!({"checks": checks}).to_string(),
+        )
+        .unwrap();
         Self(p)
     }
 }
@@ -47,6 +62,8 @@ case "$*" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}\n';;
 'projects --json --no-daemon') printf '{"projects":[],"runtime_ok":true}';;
 'daemon status --json') printf '{"running":false,"service":{"installed":false}}';;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[{"id":"linux dns route","status":"ok"},{"id":"caddy local ca","status":"ok"}]}}'; exit 1;;
 'daemon start --no-interactive'|'daemon install --no-interactive') printf 'accepted';;
 *) exit 98;;
@@ -79,21 +96,45 @@ esac
         cache: Default::default(),
     };
     for (scope, expected_cards, expected_calls) in [
-        (CheckScope::Cli, &["cli"][..], &["version --json"][..]),
+        (
+            CheckScope::Cli,
+            &["cli"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+            ][..],
+        ),
         (
             CheckScope::Daemon,
             &["cli", "daemon"][..],
-            &["version --json", "daemon status --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+            ][..],
         ),
         (
             CheckScope::Login,
             &["cli", "daemon", "login"][..],
-            &["version --json", "daemon status --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+            ][..],
         ),
         (
             CheckScope::Network,
             &["cli", "daemon", "docker", "routing", "trust"][..],
-            &["version --json", "daemon status --json", "doctor --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+                "doctor --json",
+            ][..],
         ),
     ] {
         std::fs::write(&calls, "").unwrap();
@@ -103,6 +144,12 @@ esac
             .cards
             .iter()
             .map(|card| card.id.as_str())
+            .collect::<Vec<_>>();
+        let expected_cards = expected_cards[..1]
+            .iter()
+            .copied()
+            .chain(INSTALL_IDS)
+            .chain(expected_cards[1..].iter().copied())
             .collect::<Vec<_>>();
         assert_eq!(cards, expected_cards, "{scope:?}");
         let calls = std::fs::read_to_string(&calls).unwrap();
@@ -171,6 +218,36 @@ esac
     assert!(!calls.contains("sudo"));
 }
 #[test]
+fn missing_doctor_flag_blocks_the_cli_step_before_any_runtime_probe() {
+    let t = Tree::new();
+    let program = t.0.join("hack");
+    std::fs::write(&program, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$*" in
+'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0-next.10"}}';;
+'doctor --help') printf '%s\n' '--json   help mentions --browser-url' '--browser-url-extra';;
+*) exit 98;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = LiveSource::new(
+        CliRunner::new(program)
+            .with_env("HOME", t.0.to_str().unwrap())
+            .with_env("HACK_HOME", t.0.to_str().unwrap()),
+        None,
+    );
+    let report = source.setup_for(CheckScope::Cli);
+    assert!(!report.cli_ready());
+    assert_eq!(report.cards[0].status, Status::VersionMismatch);
+    assert_eq!(report.cards[0].checks[0].id, "install-capabilities");
+    assert!(report.cards[0].detail.contains("doctor --browser-url"));
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("calls")).unwrap(),
+        "version --json\ndoctor --help\n"
+    );
+}
+
+#[test]
 fn exhausted_budget_never_spawns_fake_cli() {
     let t = Tree::new();
     let marker = t.0.join("unexpected");
@@ -216,6 +293,8 @@ fn shared_source_recovers_after_cli_install_and_actions_use_same_executable() {
 case "$1 $2" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0-next.16"}}';;
 'daemon status') printf '{"running":false,"service":{"installed":false}}';;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[]}}';;
 'daemon start') printf action > "$HOME/action";;
 *) exit 98;;
@@ -252,6 +331,8 @@ printf '%s\n' "$*" >> "$HOME/calls"
 case "$*" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}';;
 'daemon status --json') /bin/cat "$HOME/status";;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[{"id":"linux dns route","status":"ok"}]}}';;
 'daemon install --no-interactive') printf installed > "$HOME/action";;
 *) exit 98;;

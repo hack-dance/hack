@@ -13,6 +13,22 @@ impl LiveSource {
 
     pub fn read_setup_for(&self, scope: CheckScope) -> Report {
         let mut report = self.read_setup_scoped(scope, Duration::from_secs(120));
+        if let Some(choice) = crate::source::Source::cli_choice(self)
+            && let Some(saved) = choice.saved_selection()
+            && report.cli_program.as_deref().map(std::path::Path::new) == Some(saved)
+            && let Some(path) = report
+                .cards
+                .iter_mut()
+                .find(|c| c.id == "install-path" && c.status == setup::Status::NeedsAttention)
+        {
+            path.status = setup::Status::Passed;
+            path.detail = format!(
+                "Desktop uses your saved executable {}. {}",
+                saved.display(),
+                path.detail
+            );
+            path.remedy = setup::Remedy::None;
+        }
         report.cards.retain(|card| scope.includes(&card.id));
         report
     }
@@ -90,9 +106,41 @@ impl LiveSource {
                 return report;
             }
         };
+        let compatible = crate::source::doctor_options(&runner, Duration::from_secs(5).min(left()))
+            .map_err(|reason| (setup::Status::Unknown, reason))
+            .and_then(|options| match options.missing_setup_option() {
+                None => Ok(()),
+                Some(flag) => Err((setup::Status::VersionMismatch, format!("Hack {cli} does not support doctor {flag}. Select or update the CLI for this app."))),
+            });
+        if let Err((status, reason)) = compatible {
+            let mut report = setup::derive(
+                Err(&reason),
+                None,
+                None,
+                None,
+                &[],
+                setup::Platform::current(),
+            );
+            report.cards[0].status = status;
+            report.cards[0].detail.clone_from(&reason);
+            report.cards[0].checks.push(setup::Check {
+                id: "install-capabilities".into(),
+                status,
+                detail: reason,
+            });
+            report.force_cli_gate = status == setup::Status::VersionMismatch;
+            return report;
+        }
+        let install_checks = crate::source::read_doctor_report(
+            &runner,
+            &["doctor", "--install-checks", "--json"],
+            None,
+            Duration::from_secs(8).min(left()),
+        );
         if scope == CheckScope::Cli {
             let mut report =
                 setup::derive(Ok(&cli), None, None, None, &[], setup::Platform::current());
+            setup::add_install_checks(&mut report, install_checks);
             report.cli_program = selected.ok();
             report.context = context.ok();
             return report;
@@ -180,6 +228,7 @@ impl LiveSource {
         );
         report.cli_program = selected.ok();
         report.context = context.ok();
+        setup::add_install_checks(&mut report, install_checks);
         setup::qualify_login(&mut report, daemon.as_ref());
         // A hackd at another version that another install's CLI also uses
         // (they share this home): never offer to restart it, which would

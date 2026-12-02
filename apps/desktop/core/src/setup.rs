@@ -38,6 +38,7 @@ pub enum Remedy {
     None,
     Copy(String),
     Admin(Vec<String>),
+    Review(Vec<String>),
     Run(SafeAction),
     Doc(String),
 }
@@ -74,7 +75,7 @@ pub enum CheckScope {
 impl CheckScope {
     pub fn includes(self, id: &str) -> bool {
         self == Self::Full
-            || id == "cli"
+            || id == "cli" || id.starts_with("install-")
             || (id == "daemon" && self != Self::Cli)
             // Both scopes run machine Doctor and retain all its setup findings.
             || (matches!(self, Self::Docker | Self::Network)
@@ -365,12 +366,18 @@ pub const SHARED_HOME_DOC: &str =
 /// runs another version than the app's CLI: the hackd card names it and
 /// offers no restart, which would replace that install's daemon.
 pub fn mark_shared_home(report: &mut Report, hackd: &str, cli: &str, other: &str) {
-    if let Some(card) = report.cards.iter_mut().find(|c| c.id == "daemon") {
-        card.status = Status::NeedsAttention;
-        card.detail = format!(
-            "hackd {hackd} here belongs to {other}, which shares this home with the app's CLI ({cli}). The app does not restart it: use {other} in the app, or give each install its own home."
-        );
-        card.remedy = Remedy::Doc(SHARED_HOME_DOC.into());
+    let detail = format!(
+        "hackd {hackd} here belongs to {other}, which shares this home with the app's CLI ({cli}). Use {other} in the app, or give each install its own home."
+    );
+    for card in &mut report.cards {
+        if matches!(
+            card.id.as_str(),
+            "daemon" | "install-shared-home" | "install-daemon-version"
+        ) {
+            card.status = Status::NeedsAttention;
+            card.detail.clone_from(&detail);
+            card.remedy = Remedy::Doc(SHARED_HOME_DOC.into());
+        }
     }
 }
 
@@ -395,12 +402,89 @@ fn docker_evidence(runs: &[DoctorRun]) -> (Status, String) {
             Status::NeedsAttention,
             format!("Docker not reachable; Compose projects only. {detail}"),
         ),
-        (_, _) => (
+        _ => (
             Status::Unknown,
-            "Could not confirm Docker for the selected engine".into(),
+            "Doctor returned no Docker engine evidence.".into(),
         ),
     }
 }
+pub(crate) fn add_install_checks(
+    report: &mut Report,
+    observed: Result<crate::models::DoctorReport, String>,
+) {
+    let checks = match observed {
+        Ok(result) => result.checks,
+        Err(why) => {
+            report.cards.push(card(
+                "install-checks",
+                "Install checks",
+                (Status::Unknown, why),
+                Remedy::None,
+            ));
+            return;
+        }
+    };
+    let cards = [
+        (
+            "install-path",
+            "CLI on PATH",
+            &["doctor", "--fix", "--only", "install-path"][..],
+        ),
+        (
+            "install-capabilities",
+            "Desktop and CLI",
+            &["update", "--check", "--json", "--observe"][..],
+        ),
+        (
+            "install-shared-home",
+            "Shared Hack home",
+            &["doctor", "--fix", "--only", "install-shared-home"][..],
+        ),
+        (
+            "install-daemon-version",
+            "CLI and hackd versions",
+            &["doctor", "--fix", "--only", "install-daemon-version"][..],
+        ),
+        (
+            "install-home-version",
+            "Hack home version",
+            &["upgrade", "check", "--json"][..],
+        ),
+        (
+            "install-global-stack",
+            "Global stack version",
+            &["global", "install", "--plan", "--json"][..],
+        ),
+        (
+            "install-leftovers",
+            "Leftover daemon state",
+            &["doctor", "--fix", "--only", "install-leftovers"][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(id, title, command)| {
+        let mut matches = checks.iter().filter(|check| check.id == id);
+        let found = matches.next();
+        let state = if matches.next().is_none() {
+            evidence(found)
+        } else {
+            (Status::Unknown, format!("Duplicate {id} evidence"))
+        };
+        let remedy = if state.0 == Status::NeedsAttention {
+            Remedy::Review(command.iter().map(|arg| (*arg).into()).collect())
+        } else {
+            Remedy::None
+        };
+        card(id, title, state, remedy)
+    });
+    let after_cli = report
+        .cards
+        .iter()
+        .position(|card| card.id == "cli")
+        .map_or(0, |index| index + 1);
+    report.cards.splice(after_cli..after_cli, cards);
+}
+
 pub(crate) fn boolean(value: Option<bool>, yes: &str, no: &str) -> (Status, String) {
     match value {
         Some(true) => (Status::Passed, yes.into()),
@@ -798,6 +882,70 @@ pub(crate) fn daemon_running(d: &serde_json::Value) -> Option<bool> {
 mod routing_tests {
     use super::*;
     use crate::models::{DoctorCheck, DoctorReport, ProjectRow, ProjectsPayload};
+
+    #[test]
+    fn docker_details_only_use_machine_docker_evidence() {
+        let report = DoctorReport {
+            checks: vec![
+                DoctorCheck {
+                    id: "install-global-stack".into(),
+                    status: "warn".into(),
+                    detail: "old proxy".into(),
+                    ..Default::default()
+                },
+                DoctorCheck {
+                    id: "docker daemon".into(),
+                    status: "warn".into(),
+                    detail: "engine unreachable".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (status, detail) = docker_evidence(&[DoctorRun::machine(Ok(report))]);
+        assert_eq!(status, Status::NeedsAttention);
+        assert!(detail.contains("engine unreachable") && !detail.contains("old proxy"));
+        let (status, detail) = docker_evidence(&[DoctorRun::machine(Err("unknown flag".into()))]);
+        assert_eq!(status, Status::Unknown);
+        assert!(!detail.contains("unknown flag"));
+    }
+
+    #[test]
+    fn install_findings_keep_their_own_evidence_and_authored_preview() {
+        let ids = [
+            "install-path",
+            "install-capabilities",
+            "install-daemon-version",
+            "install-shared-home",
+            "install-home-version",
+            "install-global-stack",
+            "install-leftovers",
+        ];
+        let mut report = Report::default();
+        let checks = ids
+            .iter()
+            .map(|id| DoctorCheck {
+                id: (*id).into(),
+                status: "warn".into(),
+                detail: format!("{id} evidence"),
+                ..Default::default()
+            })
+            .collect();
+        add_install_checks(
+            &mut report,
+            Ok(DoctorReport {
+                checks,
+                ..Default::default()
+            }),
+        );
+        for id in ids {
+            let card = report.cards.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(card.status, Status::NeedsAttention);
+            assert_eq!(card.detail, format!("{id} evidence"));
+            assert!(matches!(card.remedy, Remedy::Review(_)));
+            assert!(CheckScope::Cli.includes(id));
+        }
+    }
 
     #[test]
     fn cli_only_recheck_preserves_the_original_dns_observation() {

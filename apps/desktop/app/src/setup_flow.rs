@@ -48,7 +48,7 @@ impl Step {
 
     pub(crate) fn title(self) -> &'static str {
         [
-            "Install Hack 5",
+            "Check the Hack CLI",
             "Start the Hack service",
             "Connect Docker",
             "Set up local domains",
@@ -59,7 +59,7 @@ impl Step {
 
     pub(crate) fn why(self) -> &'static str {
         [
-            "The app runs the hack command for everything it shows, so it needs Hack 5.",
+            "Desktop needs a Hack 5 CLI that supports the commands it runs.",
             "hackd runs in the background and keeps your projects, logs and URLs up to date.",
             "Compose projects run in Docker containers. Native projects don’t need it.",
             "So your local project URLs open in the browser.",
@@ -90,6 +90,7 @@ impl Step {
     pub(crate) fn related(self, card: &Card) -> bool {
         self.id() == card.id
             || match self {
+                Self::Cli => card.id.starts_with("install-"),
                 Self::Docker => card.id.starts_with("native:"),
                 Self::Domains => card.id.starts_with("dns:"),
                 Self::Https => card.id.starts_with("trust:"),

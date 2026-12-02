@@ -880,6 +880,57 @@ fn is_plain_host(h: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+pub(crate) struct DoctorOptions {
+    pub browser_url: bool,
+    pub install_checks: bool,
+}
+
+impl DoctorOptions {
+    pub fn missing_setup_option(&self) -> Option<&'static str> {
+        if !self.browser_url {
+            Some("--browser-url")
+        } else if !self.install_checks {
+            Some("--install-checks")
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn doctor_options(
+    runner: &CliRunner,
+    timeout: Duration,
+) -> Result<DoctorOptions, String> {
+    let (out, err, code) = runner
+        .run_raw(&["doctor", "--help"], None, timeout)
+        .map_err(|e| format!("Doctor help failed: {e}"))?;
+    if code != Some(0) {
+        return Err(doctor_exit(code, &out, &err));
+    }
+    let has = |flag: &str| {
+        out.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|word| word.trim_end_matches(',') == flag)
+    };
+    Ok(DoctorOptions {
+        browser_url: has("--browser-url"),
+        install_checks: has("--install-checks"),
+    })
+}
+
+fn doctor_exit(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let output = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    format!(
+        "Doctor exited with {}: {}",
+        code.map_or_else(|| "a signal".into(), |c| c.to_string()),
+        output.trim().chars().take(2048).collect::<String>()
+    )
+}
+
 fn read_doctor(
     runner: &CliRunner,
     root: Option<&Path>,
@@ -888,7 +939,32 @@ fn read_doctor(
 ) -> Result<crate::models::DoctorReport, String> {
     // Doctor invokes Git read commands. Repository config must never turn
     // those observations into fsmonitor or hook execution.
-    let v: serde_json::Value = runner
+    let began = std::time::Instant::now();
+    if browser_url.is_some()
+        && !doctor_options(runner, timeout.min(Duration::from_secs(5)))?.browser_url
+    {
+        return Err(
+            "Desktop requires doctor --browser-url. Select a compatible Hack CLI in Setup.".into(),
+        );
+    }
+    read_doctor_report(
+        runner,
+        &match browser_url {
+            Some(url) => vec!["doctor", "--json", "--browser-url", url],
+            None => vec!["doctor", "--json"],
+        },
+        root,
+        timeout.saturating_sub(began.elapsed()),
+    )
+}
+
+pub(crate) fn read_doctor_report(
+    runner: &CliRunner,
+    args: &[&str],
+    root: Option<&Path>,
+    timeout: Duration,
+) -> Result<crate::models::DoctorReport, String> {
+    let (out, err, code) = runner
         .clone()
         .with_env("GIT_CONFIG_PARAMETERS", "")
         .with_env("GIT_CONFIG_COUNT", "2")
@@ -896,20 +972,24 @@ fn read_doctor(
         .with_env("GIT_CONFIG_VALUE_0", "false")
         .with_env("GIT_CONFIG_KEY_1", "core.hooksPath")
         .with_env("GIT_CONFIG_VALUE_1", "/dev/null")
-        .run_json(
-            &match browser_url {
-                Some(url) => vec!["doctor", "--json", "--browser-url", url],
-                None => vec!["doctor", "--json"],
-            },
-            root,
-            timeout,
-        )
-        .map_err(|e| e.to_string())?;
+        .run_raw(args, root, timeout)
+        .map_err(|e| format!("Doctor failed: {e}"))?;
+    let v = crate::runner::parse_result(&out, &err, code).map_err(|e| match e {
+        crate::runner::RunError::Exit { .. } => doctor_exit(code, &out, &err),
+        other => format!("Doctor failed: {other}"),
+    })?;
+    if !matches!(code, Some(0 | 1)) {
+        return Err(doctor_exit(code, &out, &err));
+    }
     if !v
         .get("checks")
         .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
     {
-        return Err("doctor printed no checks list".into());
+        return Err(if code == Some(0) {
+            "doctor printed no checks list".into()
+        } else {
+            doctor_exit(code, &out, &err)
+        });
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
@@ -5718,7 +5798,7 @@ exit 1
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            "#!/bin/sh\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
+            "#!/bin/sh\nif [ \"$*\" = 'doctor --help' ]; then echo --browser-url; exit; fi\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
         );
         let runner = fixture_runner(&hack);
         read_doctor(
@@ -5732,6 +5812,26 @@ exit 1
             std::fs::read_to_string(dir.join("args")).unwrap().trim(),
             "doctor --json --browser-url https://nat.hack"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn doctor_reports_usage_output_and_timeout() {
+        let dir = private_temp_dir("doctor-errors");
+        let cli = dir.join("hack");
+        crate::test_support::script(
+            &cli,
+            "#!/bin/sh\necho 'Unknown option --browser-url'\nexit 2\n",
+        );
+        let runner = fixture_runner(&cli);
+        let usage = read_doctor(&runner, None, None, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            usage.contains("exited with 2") && usage.contains("Unknown option --browser-url"),
+            "{usage}"
+        );
+        crate::test_support::script(&cli, "#!/bin/sh\nexec /bin/sleep 5\n");
+        let timeout = read_doctor(&runner, None, None, Duration::from_millis(100)).unwrap_err();
+        assert!(timeout.contains("did not answer within"), "{timeout}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,16 +1,12 @@
 # Dependency directories and caches
 
-The commands and configuration on this page were audited against `v5.0.0-next.15`.
-The execution notes retain their original scope; the examples were not rerun with
-the pinned binary.
-
 Use this to decide where `node_modules`, virtual environments, build output and
 tool caches live. The short rule: anything a container installs or generates
 goes in a named volume, not in your checkout.
 
 For installing packages, start with [Install dependencies in a deps service](deps-service.md).
 This page covers the other directories, how to share
-and clean them, and what changes on the native backend.
+and clean them, and what changes on the native preview.
 
 ## Where each directory goes
 
@@ -72,7 +68,7 @@ volumes. Your Compose file does not change.
   `.hack`, one entry inside another, more than 32) stop `hack up`,
   `hack restart` and `hack run` with `E_CONFIG_INVALID` before anything starts
   or stops.
-- **Native backend.** The same entries become named volumes on the VM disk,
+- **Native preview.** The same entries become named volumes on the VM disk,
   mounted at the same paths, so installs and builds there never cross the
   host share. Like other native volumes they are kept across `hack down`,
   `hack down --remove-data` deletes them, and they count toward native's
@@ -160,11 +156,12 @@ service's scope:
 
 We did not run a private registry install.
 
-## On the native backend (beta)
+## On the native preview
 
-The [native backend](../../guides/native-candidate.md) runs services in its own
-Linux VM without Docker. These points come from its guide; we did not run them
-for this page.
+The [native backend](../native/overview.md), an opt-in preview on Apple Silicon
+macOS, runs services in its own Linux VM without Docker. These points come from
+its [full guide](../../guides/native-candidate.md); we did not run them for this
+page.
 
 - The VM is Linux arm64. An installer with another `platform` stays on the
   Compose backend unless amd64 emulation is enabled.

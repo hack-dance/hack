@@ -173,6 +173,9 @@ pub struct HackApp {
     pub(crate) window_visible: bool,
     _visibility: Option<gpui_kit::Subscription>,
     _activation: Option<gpui_kit::Subscription>,
+    /// Keeps the Dock icon's dark or light tile in step with the system.
+    #[cfg(target_os = "macos")]
+    _appearance: Option<gpui_kit::Subscription>,
     /// One machine action at a time: Setup's actions and Start / Restart
     /// hackd here share it.
     pub(crate) machine: MachineGate,
@@ -274,6 +277,8 @@ impl HackApp {
             window_visible: true,
             _visibility: None,
             _activation: None,
+            #[cfg(target_os = "macos")]
+            _appearance: None,
             env: Default::default(),
             env_edit: None,
             env_saved: None,
@@ -424,6 +429,12 @@ impl HackApp {
                 this.hide_env_values(cx);
             }
         }));
+        #[cfg(target_os = "macos")]
+        {
+            self._appearance = Some(cx.observe_window_appearance(window, |_, window, _| {
+                crate::dock_icon::set(window.appearance());
+            }));
+        }
     }
 
     /// Once a minute: refresh an old Doctor or Setup result on screen.
@@ -1389,7 +1400,9 @@ impl HackApp {
         gpui_kit::component::TitleBar::new()
             .h(size::TITLE_BAR)
             .bg(p.title_bar())
-            .border_color(p.border)
+            // No bottom rule: the content panel below has its own border and
+            // rounded top, and a second line right above it reads as doubled.
+            .border_b_0()
             .child(
                 div()
                     .flex_1()

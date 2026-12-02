@@ -3,9 +3,10 @@
 Start here: [1. Install](../install.md) · [2. First project](../getting-started.md) ·
 [3. Upgrade](../upgrade.md) · **4. Try native**.
 
-Use an Apple Silicon Mac and a disposable project with synthetic data. Native
-runs services in Hack's Linux VM. It is beta; it does not move Compose volumes
-or prove that every Compose feature works. Read [the limits](limits.md) first.
+Native is an opt-in preview for Apple Silicon Macs. It runs services in Hack's
+Linux VM instead of Docker. Use a disposable project with synthetic data. Native
+does not move Compose volumes or support every Compose feature. Read
+[the limits](limits.md) first.
 
 ```mermaid
 ---
@@ -27,21 +28,16 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-Keep the `hack-next` install from [Install](../install.md). Its launcher selects
-the installed version and that version's private native home:
+Install `hack-next` first: see [Try the native preview](../install.md#try-the-native-preview).
+Its launcher selects native, the installed version and that version's private
+native home:
 
 ```sh
 CANDIDATE="$HOME/.hack-next/bin/hack-next"
 unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
 ```
 
-Do not use the Compose shell function from page 1 for native commands. The full
-launcher path below selects native and that version's private homes.
-
-Prepare the runtime with the same frontend, without another binary or a home argument.
-
-These frontend setup steps need next.17 or later; an installed next.16 keeps
-its [older setup procedure](setup.md#older-setup-only-homes).
+Prepare the runtime with the same launcher, without another binary or a home argument.
 
 ```sh
 "$CANDIDATE" native setup
@@ -58,17 +54,14 @@ A matching install is checked and reused. Noninteractive
 same consent and continue after success. For offline inputs or an interrupted
 download, use [setup and recovery details](setup.md).
 
-Manual bundle users run the adjacent `hack-v5 native setup`. Their default home is
-`$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
-`HACK_NATIVE_HOME` selects another home. Managed `hack-next` keeps its version's
-receipt-owned home and refuses a differing override. See
-[home selection and moving homes](setup.md#manual-homes).
+`hack-next` keeps its version's receipt-owned home and refuses a differing
+`HACK_NATIVE_HOME`. For manual bundles and moving homes, see
+[home selection](setup.md#manual-homes).
 
 ## Check before starting
 
-`hack upgrade check` checks native configuration only. It does not inspect runtime
-setup or runtime admission, so a finding with no configuration blockers is not
-permission to start. Run setup above and the full preflight below.
+`hack upgrade check` reviews a project's native configuration, but not runtime
+setup or runtime admission, so a clean result there is not permission to start. Run setup above and the full preflight below.
 
 ```sh
 "$CANDIDATE" doctor --native-preflight --path /absolute/project
@@ -93,10 +86,8 @@ collects the usual fixes. Do not remove a check or delete state
 to force a start. Keep the project on Compose if it needs unsupported behavior.
 See [Troubleshooting](../troubleshooting.md) and [the preflight reference](preflight.md).
 
-Env-file support (since next.17) changes input checks and shell-default
-selection. Before upgrading, read the [environment-file rules](https://github.com/hack-dance/hack/blob/9cd2053affe4f3307703e97d5bb4cd7fc3049830/docs/native/environment-files.md)
-and [migration notes](https://github.com/hack-dance/hack/blob/9cd2053affe4f3307703e97d5bb4cd7fc3049830/docs/guides/v5-release-notes.md#next17-what-changed-and-what-to-do).
-They explain which files are read, which declarations refuse and how to fix them.
+The [environment-file rules](../../native/environment-files.md) explain which
+env files native reads, which declarations refuse and how to fix them.
 
 ## Start, check and stop
 
@@ -140,8 +131,7 @@ changed. On native, use `hack restart` to apply those changes. An instance start
 with `up -d` restarts in the background. For Compose-file projects the command
 returns once the containers have started, while HTTPS routes finish warming. Use
 `restart --wait` to wait for readiness. A foreground instance restarts in the
-terminal. Older releases did not record a launch mode, so their saved runs
-restart in the foreground. If the owner is
+terminal. If the owner is
 still warming or starting another selection, a second targeted start returns
 `E_NATIVE_STILL_STARTING` through the owner. Use `hack ps` to check its progress
 and retry.
@@ -153,7 +143,7 @@ own review of the combined services instead, and `up` warns that it did. The
 start still succeeds. A later restore of this run, after a retaining
 `hack down`, has to reconcile that review: it refuses when the run uses live
 source sharing, carries a source cache scope or has a pending initializer cache
-release. Runtimes from before this check omit the warning.
+release.
 
 Adding routes or loopback ports requires enough free bridge sockets in the
 running pool. Hack checks capacity before recording or creating the selected
@@ -186,8 +176,8 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
-After this version, older prereleases cannot read run receipts. Run `hack down`
-before downgrading.
+Older `hack-next` versions cannot read these run receipts. Run `hack down`
+before you roll back.
 
 **Build base registry refusal (`registry_image`).** Foreground and detached
 starts can report `Image unavailable: could not resolve build base` when the
@@ -196,7 +186,7 @@ registry access, then retry `hack up`. `Already present` lists images Hack
 confirmed in the running guest. It does not confirm that the named build base
 can be resolved offline.
 
-Since next.17, use
+Use
 `"$CANDIDATE" exec api -- /bin/sh` from a foreground terminal for a live shell.
 Terminal stdin and stdout are required; redirects or `HACK_NO_INTERACTIVE=1`
 select finite exec, which waits up to 30 seconds; with fresh per-command values, a command that
@@ -207,7 +197,7 @@ launchers if requested. After an uncertain outcome, inspect
 
 Native `up`, `up --detach` and `up --json` return once every container has started;
 the closing line counts the routes still warming, and `--json` says
-`readiness: "warming"`. `up --wait` returns once every service is ready, as before.
+`readiness: "warming"`. `up --wait` returns once every service is ready and every route answers.
 `up.after` hooks run at started: a hook that calls a project URL needs `--wait`.
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
 A service that fails after `up` returned stops the run with its data retained;
@@ -282,8 +272,7 @@ If startup was interrupted just after creating a container, cleanup records
 the container it verified before removing it. Once cleanup finishes with data
 retained, `hack up` can restore the run with its existing named volumes.
 This applies when cleanup records the ID. Runs already stopped with a missing
-container ID still refuse restore. Earlier builds cannot read receipts that
-contain the new cleanup observation field. Native homes are per version.
+container ID still refuse restore. Native homes are per version.
 
 After installing a newer version, its native home is new, but the project still
 records its last run in the old one. If you did not stop the project with the old
@@ -307,15 +296,15 @@ home afterwards.
 
 ## Back to Compose
 
-Once the native stop is confirmed, use the same prerelease on Compose:
+Once the native stop is confirmed, use the same `hack-next` launcher on Compose:
 
 ```sh
 HACK_RUNTIME_BACKEND=compose "$CANDIDATE" up --detach --path /absolute/project
 ```
 
-This uses the shared stable Hack home. First follow the
-[stable-daemon stop procedure](../../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run)
-if stable is installed. Native data stays in the native home; Compose data stays
+This uses the shared `~/.hack` home of your `hack` install. If `hack` is
+installed, first follow the
+[daemon stop procedure](../../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run). Native data stays in the native home; Compose data stays
 in Compose volumes. This switch does not copy either database.
 
 [The command contract](authored-commands.md) and

@@ -4,7 +4,7 @@
 named volumes as tar files and a manifest with sizes and digests.
 `hack data import` restores that backup into a stopped Compose project and
 verifies the restored volumes. Both commands require Compose. When using
-`hack-next` on Apple Silicon macOS, set `HACK_RUNTIME_BACKEND=compose` for
+the native preview (`hack-next`) on Apple Silicon macOS, set `HACK_RUNTIME_BACKEND=compose` for
 the stop, export and import commands.
 
 ```sh

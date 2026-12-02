@@ -99,7 +99,7 @@ and domain owner; the disposition does not waive that owner's runtime gates.
 resolution and the banned-recipe scan.
 
 A card's `example` field names a static example project under
-`examples/patterns/` (today HACK-P01 and HACK-P02). The field is contributor
+`examples/patterns/` (today HACK-P01, HACK-P02 and HACK-P07). The field is contributor
 reference only and is not rendered, because the plugin ships without the
 repository's `examples/` tree. `tests/pattern-examples.test.ts` checks that each
 reference resolves and every fixture belongs to one card. It also validates

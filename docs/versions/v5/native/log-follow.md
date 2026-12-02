@@ -1,8 +1,8 @@
 # Follow native service logs (under verification)
 
-Native live logs are **under verification** (available since next.16). Real-VM
-acceptance for authored and adopted projects remains pending. Use a disposable
-project; this page describes the released command contract, not a confirmed
+Native live logs, part of the native preview, are **under verification**:
+real-VM acceptance for authored and adopted projects is still pending. Use a
+disposable project. This page describes the command contract, not a confirmed
 application result.
 
 Start the project and wait for the service to be ready, then select one service:
@@ -49,5 +49,3 @@ Read [the limits](limits.md) and the
 [full log contract](authored-commands.md#followed-service-logs) before scripting
 exit handling or JSON. Linux stand-in tests cover framing and cancellation;
 actual Engine EOF and provider behavior still need Apple Silicon acceptance.
-
-Source: [next.16 followed-service log contract](https://github.com/hack-dance/hack/blob/b21c3b189841c1a3cbb8af2b76414fa347dc7057/docs/reference/native-authored-commands.md#followed-service-logs).

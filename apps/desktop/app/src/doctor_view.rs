@@ -70,6 +70,8 @@ pub enum Next {
     Repair(Repair),
     SingleRepair(Repair),
     Command(CommandControl),
+    /// `hack projects prune` for stale registry entries (`archive`).
+    Prune,
     Doc(String),
     Recheck,
     Review,
@@ -107,6 +109,11 @@ fn setup_summary(card: &hack_desktop_core::setup::Card) -> String {
         }
         ("trust", Status::NeedsAttention) => "Browsers may warn on HTTPS project URLs".into(),
         ("login", Status::NeedsAttention) => "Hack won’t start when you sign in".into(),
+        // The reason stays on the row, not only under Details.
+        (_, Status::Unknown) if card.detail.starts_with("Couldn") => card.detail.clone(),
+        (_, Status::Unknown) if !card.detail.is_empty() => {
+            format!("Couldn’t check: {}", card.detail)
+        }
         (_, Status::Unknown) => "Couldn’t check".into(),
         _ => card.detail.clone(),
     }
@@ -144,7 +151,7 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
             machine.push(Row {
                 id: id.into(),
                 title: title.into(),
-                details: (summary != card.detail && !card.detail.is_empty())
+                details: (!summary.contains(card.detail.as_str()) && !card.detail.is_empty())
                     .then(|| card.detail.clone()),
                 summary,
                 mark,
@@ -190,6 +197,26 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
             }
             Affected::Machine => {}
         }
+    }
+    // Projects whose folder is gone: one row and one fix, not one
+    // "Couldn't check" per entry.
+    let stale: Vec<&str> = view.stale_projects().collect();
+    if app.doctor.filter.is_none() && !stale.is_empty() {
+        projects.insert(
+            0,
+            Row {
+                id: "stale-entries".into(),
+                title: "Stale entries".into(),
+                summary: crate::archive::stale_count_label(stale.len()),
+                details: Some(format!(
+                    "Their folders no longer exist, so they were not checked: {}. \
+                     Remove them with hack projects prune.",
+                    stale.join(", ")
+                )),
+                mark: Mark::Warning,
+                next: Next::Prune,
+            },
+        );
     }
     // Keep confirmed project rows visible above the collapsed passed list.
     for target in &app.health.confirmed {
@@ -314,6 +341,9 @@ fn finding(
     };
     let title = project.map_or_else(|| card.area.label().into(), |p| p.name.clone());
     let summary = match (&card.severity, card.id.as_str()) {
+        (Severity::CouldNotCheck, _) if !card.detail.is_empty() => {
+            format!("Couldn’t check {}: {}", card.id, card.detail)
+        }
         (Severity::CouldNotCheck, _) => format!("Couldn’t check {}", card.id),
         (_, "hack gitignore") => "Project ignore rules are out of date".into(),
         (_, "generated files") => "Generated files need attention".into(),
@@ -323,7 +353,9 @@ fn finding(
         id,
         title,
         summary,
-        details: (!card.detail.is_empty()).then(|| card.detail.clone()),
+        // A could-not-check reason is already in the summary.
+        details: (!card.detail.is_empty() && card.severity != Severity::CouldNotCheck)
+            .then(|| card.detail.clone()),
         mark: match card.severity {
             Severity::Warn => Mark::Warning,
             Severity::Error => Mark::Error,
@@ -636,30 +668,35 @@ fn groups(
                     ),
             );
     }
-    for (who, why) in &view.failed_runs {
-        let id = format!("doctor-failed-{who}");
-        let open = app.health.details_open.as_ref() == Some(&id);
+    // Stale entries have their own row above; every other run that gave no
+    // report says why on the same line.
+    for (who, why) in view.unchecked_runs().filter(|(who, _)| {
+        app.doctor
+            .filter
+            .as_ref()
+            .is_none_or(|name| name == who || who == "machine")
+    }) {
         body = body.child(
             div()
+                .id(format!("doctor-failed-{who}"))
                 .flex()
-                .flex_col()
-                .gap(space::S2)
+                .items_start()
+                .gap(space::S4)
+                .type_step(text::SMALL)
+                .child(Mark::Unknown.icon(ui))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(space::S4)
-                        .type_step(text::SMALL)
+                        .flex_none()
                         .text_color(p.states.degraded.fg)
-                        .child(format!("Couldn’t check {who}"))
-                        .child(details(id, false, ui, cx)),
+                        .child(format!("Couldn’t check {who}")),
                 )
-                .children(open.then(|| {
+                .child(
                     div()
-                        .type_step(text::SMALL)
-                        .text_color(p.text_muted)
-                        .child(why.clone())
-                })),
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(p.text_secondary)
+                        .child(unchecked_reason(why)),
+                ),
         );
     }
     body = body.child(
@@ -852,6 +889,7 @@ fn row_action(
         Next::Command(command) => {
             crate::health_commands::render(app, command.clone(), None, busy, ui, window, cx)
         }
+        Next::Prune => crate::archive::render_prune(app, busy, ui, window, cx),
         Next::Doc(url) => {
             let url = url.clone();
             button(
@@ -906,6 +944,20 @@ fn row_action(
         .into_any_element()
 }
 
+/// A run's failure as a sentence: "hack did not answer within 60s", and the
+/// CLI's terse "could not check (…)" forms without their prefix.
+fn unchecked_reason(why: &str) -> String {
+    let reason = why
+        .strip_prefix("could not check (")
+        .or_else(|| why.strip_prefix("not checked ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or(why);
+    let mut chars = reason.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 fn details(id: String, alongside_repair: bool, ui: &Ui, cx: &mut Context<HackApp>) -> AnyElement {
     let details = button(
         format!("doctor-details-{id}"),
@@ -946,4 +998,20 @@ fn button(
     action_button(id, glyph, label, enabled, ui)
         .h(px(28.))
         .flex_none()
+}
+
+#[cfg(test)]
+mod reason_tests {
+    #[test]
+    fn unchecked_reasons_read_as_sentences() {
+        assert_eq!(
+            super::unchecked_reason("hack did not answer within 60s"),
+            "Hack did not answer within 60s"
+        );
+        assert_eq!(
+            super::unchecked_reason("could not check (no exact project evidence)"),
+            "No exact project evidence"
+        );
+        assert_eq!(super::unchecked_reason(""), "");
+    }
 }

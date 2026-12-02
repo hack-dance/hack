@@ -199,6 +199,25 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
             img.save(&path).expect("write png");
             println!("{}", path.display());
             if f == Fixture::GroupedSidebar {
+                // Archived: two projects whose folders are gone and a removed
+                // worktree, collapsed above; expanded here.
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("archived-toggle", cx);
+                    assert!(_app.read(cx).archived_open);
+                    window.render_frame(cx);
+                })
+                .expect("expand archived");
+                let path = dir.join(format!("archived-sidebar-{suffix}.png"));
+                cx.capture_screenshot(handle)
+                    .expect("capture archived")
+                    .save(&path)
+                    .expect("write archived png");
+                println!("{}", path.display());
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("archived-toggle", cx);
+                    window.render_frame(cx);
+                })
+                .expect("collapse archived");
                 cx.update_window(handle, |_, window, cx| {
                     window.hover("service-api", cx);
                     window.within("service-api").click("select-service", cx);
@@ -466,7 +485,16 @@ pub fn sequence(dir: &Path) {
             app.select_project("storefront".into(), cx);
         }),
         ("tab-env", |app, _, cx| app.set_tab(2, cx)),
-        ("tab-logs", |app, _, cx| app.set_tab(1, cx)),
+        ("logs", |app, window, cx| {
+            // The drawer is the log view where there is one.
+            #[cfg(hack_terminal)]
+            app.show_instance_terminal_logs(window, cx);
+            #[cfg(not(hack_terminal))]
+            {
+                let _ = window;
+                app.set_tab(1, cx);
+            }
+        }),
         ("tab-services", |app, _, cx| app.set_tab(0, cx)),
         ("open-doctor", |app, _, cx| app.open_doctor(None, cx)),
     ];

@@ -229,7 +229,8 @@ On Linux the panel is the opt-in `terminal` feature (it also needs the
 provisioned Zig): `bash scripts/build.sh` turns it on, or
 `eval "$(bash term/scripts/provision-ghostty.sh)"` and then
 `cargo run -p hack-desktop --features terminal`. Without it the window keeps
-its Logs tab.
+its Logs tab; with it the drawer is the only log view and the project has no
+Logs tab.
 
 Each project and each branch instance has a panel docked under the detail
 pane (DESIGN-V1.md, "Terminal panel"): a drag handle (drag to resize, to the
@@ -255,6 +256,14 @@ ANSI colours come from your Ghostty `palette` over the light or dark theme, and
 the 256-colour codes from its overrides or the standard xterm palette.
 [`--pretty` tail, light](screenshots/window/logs-pretty-light.png) (the CLI's
 formatter over sample service lines, drawn by the app's terminal).
+
+Over the project's Logs tab the drawer shows a pill per service (each with a
+dot in the colour the CLI gives that service) and **All**. A pill restarts the
+stream as `hack logs … <service>`; **All** drops the filter. **Pause** stops
+scrolling to new lines while the stream keeps reading; **Resume** follows
+again. A service's Logs action in the sidebar opens the drawer filtered to
+it. The CLI reads the level from JSON, logfmt (`level=`, `lvl=`, `severity=`)
+or a leading level word, and colours error and warning messages.
 
 A Logs stream that ended (a stopped project that now runs) restarts when its
 tab is clicked. Keys: Cmd-J (Ctrl-Shift-J) toggle, Cmd-T new tab menu,

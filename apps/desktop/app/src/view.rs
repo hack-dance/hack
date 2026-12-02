@@ -139,6 +139,8 @@ pub struct HackApp {
     pub(crate) tab: usize,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     pub(crate) sidebar_menu: Option<String>,
+    /// The sidebar's Archived group is expanded.
+    pub(crate) archived_open: bool,
     pub(crate) changes: crate::changes_view::ChangesPane,
     resource_disk_pending: bool,
     pub(crate) resource_disk:
@@ -162,7 +164,7 @@ pub struct HackApp {
     pub(crate) live: bool,
     /// The title bar's project filter.
     search: Entity<InputState>,
-    filter: String,
+    pub(crate) filter: String,
     /// When the URL was last copied, for the check mark.
     copied: Option<Instant>,
     pub(crate) pane: Pane,
@@ -258,6 +260,7 @@ impl HackApp {
             tab: 0,
             resource_inventory: Default::default(),
             sidebar_menu: None,
+            archived_open: false,
             changes: Default::default(),
             resource_disk_pending: false,
             resource_disk: None,
@@ -1219,6 +1222,12 @@ impl HackApp {
     }
 
     pub(crate) fn set_tab(&mut self, to: usize, cx: &mut Context<Self>) {
+        // Builds with the bottom drawer have no Logs tab: logs live there.
+        let to = if cfg!(hack_terminal) && to == 1 {
+            0
+        } else {
+            to
+        };
         self.clear_selected_service();
         self.user_navigated();
         let from = self.tab;
@@ -2137,43 +2146,36 @@ impl HackApp {
                 }
             })
             .collect();
-        let mut tabs = div().flex().items_center().gap(space::S7).children(
-            [
-                (0, "Services"),
-                (1, "Logs"),
-                (2, "Env"),
-                (3, "Copies"),
-                (6, "Changes"),
-                (5, "Add service"),
-                (crate::files_view::FILES_TAB, "Files"),
-            ]
-            .into_iter()
-            .map(|(i, label)| {
-                let selected = self.tab == i;
-                div()
-                    .id(("detail-tab", i))
-                    .pb(space::S2)
-                    .border_b_2()
-                    .border_color(if selected {
-                        ui.p.text_primary
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .type_step(if selected {
-                        text::BODY_STRONG
-                    } else {
-                        text::BODY
-                    })
-                    .text_color(if selected {
-                        ui.p.text_primary
-                    } else {
-                        ui.p.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(i, cx)))
-                    .child(label)
-            }),
-        );
+        let mut tabs =
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S7)
+                .children(DETAIL_TABS.into_iter().map(|(i, label)| {
+                    let selected = self.tab == i;
+                    div()
+                        .id(("detail-tab", i))
+                        .pb(space::S2)
+                        .border_b_2()
+                        .border_color(if selected {
+                            ui.p.text_primary
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .type_step(if selected {
+                            text::BODY_STRONG
+                        } else {
+                            text::BODY
+                        })
+                        .text_color(if selected {
+                            ui.p.text_primary
+                        } else {
+                            ui.p.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_tab(i, cx)))
+                        .child(label)
+                }));
         if self.tab == crate::files_view::FILES_TAB {
             tabs = tabs.child(self.project_files_picker(d, cx));
         }
@@ -2191,7 +2193,7 @@ impl HackApp {
             crate::files_view::FILES_TAB => {
                 self.project_files(d, ui, window, cx).into_any_element()
             }
-            3 => self.copies_view(ui, cx).into_any_element(),
+            crate::copies_view::COPIES_TAB => self.copies_view(list, d, ui, cx).into_any_element(),
             1 => {
                 // The Logs tab scrolls inside its own virtualized list.
                 let names: Vec<String> = d.services.iter().map(|s| s.name.clone()).collect();
@@ -2316,6 +2318,28 @@ impl HackApp {
         items
     }
 }
+
+/// The project detail tabs, by index. Builds with the bottom drawer show
+/// logs only there (one log surface); builds without it keep a Logs tab.
+#[cfg(hack_terminal)]
+pub(crate) const DETAIL_TABS: [(usize, &str); 6] = [
+    (0, "Services"),
+    (2, "Env"),
+    (crate::copies_view::COPIES_TAB, "Instances"),
+    (6, "Changes"),
+    (5, "Add service"),
+    (crate::files_view::FILES_TAB, "Files"),
+];
+#[cfg(not(hack_terminal))]
+pub(crate) const DETAIL_TABS: [(usize, &str); 7] = [
+    (0, "Services"),
+    (1, "Logs"),
+    (2, "Env"),
+    (crate::copies_view::COPIES_TAB, "Instances"),
+    (6, "Changes"),
+    (5, "Add service"),
+    (crate::files_view::FILES_TAB, "Files"),
+];
 
 fn machine_status_label(status: Status) -> &'static str {
     match status {

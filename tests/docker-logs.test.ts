@@ -43,3 +43,53 @@ test("pretty log supports pino numeric levels", () => {
   expect(plain).toContain("[03:30:48.866] [INFO] [api] hello");
   expect(plain).toContain("foo=1");
 });
+
+test("pretty log reads the level and message of a logfmt line", () => {
+  const out = formatDockerComposeLogLineForTests({
+    line: 'worker  | 2025-12-30T03:30:48.000Z time=2025-12-30T03:30:48Z level=warning msg="queue is slow" depth=42',
+    stream: "stdout",
+  });
+  expect(stripAnsi(out)).toBe(
+    "[03:30:48.000] [WARN] [worker] queue is slow depth=42"
+  );
+});
+
+test("pretty log keeps a logfmt line without a message key, minus its level", () => {
+  const out = formatDockerComposeLogLineForTests({
+    line: "db  | 2025-12-30T03:30:48.000Z lvl=error conn=closed retries=3",
+    stream: "stdout",
+  });
+  expect(stripAnsi(out)).toBe(
+    "[03:30:48.000] [ERROR] [db] conn=closed retries=3"
+  );
+});
+
+test("pretty log reads a leading plain-text level word", () => {
+  const cases: [string, string][] = [
+    ["ERROR: payment failed", "[ERROR] [api] payment failed"],
+    ["[warn] cache miss", "[WARN] [api] cache miss"],
+    ["INFO listening on :3000", "[INFO] [api] listening on :3000"],
+    ["DEBUG - tick", "[DEBUG] [api] tick"],
+  ];
+  for (const [payload, expected] of cases) {
+    const out = formatDockerComposeLogLineForTests({
+      line: `api  | ${payload}`,
+      stream: "stdout",
+    });
+    expect(stripAnsi(out)).toBe(expected);
+  }
+});
+
+test("pretty log leaves ordinary text alone", () => {
+  for (const payload of [
+    "Information about the build",
+    "errors=0 warnings=0",
+    "Debugger listening",
+  ]) {
+    const out = formatDockerComposeLogLineForTests({
+      line: `api  | ${payload}`,
+      stream: "stdout",
+    });
+    expect(stripAnsi(out)).toBe(`[api] ${payload}`);
+  }
+});

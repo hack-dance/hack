@@ -146,7 +146,8 @@ impl HackApp {
     pub(crate) fn copy_menu(&self, ui: &Ui, cx: &mut Context<Self>) -> impl IntoElement {
         let app = cx.entity().downgrade();
         let p = ui.p;
-        let trigger = action_icon("copy-more", Glyph::More, "Copy actions", ui).into_any_element();
+        let trigger =
+            action_icon("copy-more", Glyph::More, "Instance actions", ui).into_any_element();
         Popover::new("copy-menu")
             .anchor(gpui_kit::Anchor::TopRight)
             .trigger_with(move |_, _, _| trigger)
@@ -161,10 +162,12 @@ impl HackApp {
                     .rounded(radius::CONTROL)
                     .hover(move |row| row.bg(p.surface_2))
                     .cursor_pointer()
-                    .child("Inspect copies")
+                    .child("Show instances")
                     .on_click(move |_, window, cx| {
                         let _ = popover.update(cx, |popover, cx| popover.dismiss(window, cx));
-                        let _ = app.update(cx, |app, cx| app.set_tab(3, cx));
+                        let _ = app.update(cx, |app, cx| {
+                            app.set_tab(crate::copies_view::COPIES_TAB, cx)
+                        });
                     })
             })
     }
@@ -192,12 +195,14 @@ impl HackApp {
                 .child(rows.len().to_string()),
         );
         if rows.is_empty() {
-            return tree.child(
-                div()
-                    .px(space::S4)
-                    .py(space::S4)
-                    .child("No project matches"),
-            );
+            return tree
+                .child(
+                    div()
+                        .px(space::S4)
+                        .py(space::S4)
+                        .child("No project matches"),
+                )
+                .children(self.archived_group(list, ui, cx));
         }
         for row in rows {
             let opened = detail
@@ -266,7 +271,118 @@ impl HackApp {
                 }
             }
         }
-        tree
+        tree.children(self.archived_group(list, ui, cx))
+    }
+
+    /// Projects whose folder is gone and worktrees that were removed, kept
+    /// out of the list above. Collapsed by default; "Remove all" runs
+    /// `hack projects prune`, which lists what it removes and asks first.
+    fn archived_group(&self, list: &ListView, ui: &Ui, cx: &mut Context<Self>) -> Option<Div> {
+        let entries: Vec<_> = list
+            .archived
+            .iter()
+            .filter(|a| {
+                self.filter.is_empty()
+                    || a.project.to_lowercase().contains(&self.filter)
+                    || a.branch
+                        .as_ref()
+                        .is_some_and(|b| b.to_lowercase().contains(&self.filter))
+            })
+            .collect();
+        if entries.is_empty() {
+            return None;
+        }
+        let p = ui.p;
+        let open = self.archived_open;
+        let count = entries.len();
+        let mut header = sidebar_row(ui)
+            .px(space::S4)
+            .gap(space::S4)
+            .type_step(text::SMALL_STRONG)
+            .text_color(p.text_muted)
+            .child(
+                div()
+                    .id("archived-toggle")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .cursor_pointer()
+                    .child(disclosure(open, ui))
+                    .child(format!("ARCHIVED ({count})"))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Projects and worktrees whose folders no longer exist")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.archived_open = !this.archived_open;
+                        cx.notify();
+                    }))
+                    .test_support(),
+            );
+        if open {
+            let enabled = self.live;
+            let mut remove = div()
+                .id("archived-remove-all")
+                .flex_none()
+                .px(space::S3)
+                .rounded(radius::CONTROL)
+                .type_step(text::SMALL)
+                .text_color(if enabled {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                })
+                .child("Remove all")
+                .tooltip(|window, cx| {
+                    Tooltip::new(
+                        "Runs hack projects prune: it lists what it removes and asks first",
+                    )
+                    .build(window, cx)
+                });
+            if enabled {
+                remove = remove
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(p.surface_2).text_color(p.text_primary))
+                    .on_click(cx.listener(|this, _, window, cx| this.run_prune(window, cx)));
+            }
+            header = header.child(remove.test_support());
+        }
+        let mut group = div().flex().flex_col().pt(space::S5).child(header);
+        if !open {
+            return Some(group);
+        }
+        for (i, entry) in entries.into_iter().enumerate() {
+            let label = entry.branch.as_ref().map_or_else(
+                || entry.project.clone(),
+                |branch| format!("{} · {branch}", entry.project),
+            );
+            let path = entry.path.as_deref().map(short_path).unwrap_or_default();
+            group = group.child(
+                sidebar_row(ui)
+                    .id(("archived", i))
+                    .pl(space::S8)
+                    .pr(space::S4)
+                    .gap(space::S4)
+                    .text_color(p.text_muted)
+                    .child(icon(
+                        if entry.branch.is_some() {
+                            Glyph::Worktree
+                        } else {
+                            Glyph::Directory
+                        },
+                        size::ICON,
+                        p.text_muted,
+                    ))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!("Folder is missing: {path}")).build(window, cx)
+                    }),
+            );
+        }
+        Some(group)
     }
 
     fn sidebar_service(
@@ -516,6 +632,10 @@ impl HackApp {
             }
             ServiceCommand::Logs => {
                 self.select_service(key, service, window, cx);
+                // The drawer is the one log view; it filters to this service.
+                #[cfg(hack_terminal)]
+                self.open_service_logs_in_terminal(window, cx);
+                #[cfg(not(hack_terminal))]
                 self.set_service_tab(ServiceTab::Logs, window, cx);
             }
             ServiceCommand::Shell => {
@@ -555,7 +675,10 @@ impl HackApp {
                 .pb(space::S4)
                 .type_step(text::SMALL_STRONG)
                 .text_color(p.text_muted)
-                .child(format!("OTHER COPIES OF {}", project.name.to_uppercase())),
+                .child(format!(
+                    "OTHER INSTANCES OF {}",
+                    project.name.to_uppercase()
+                )),
         );
         for (i, copy) in entries.enumerate() {
             let status = copy.state.map_or(Status::Unknown, Status::of);

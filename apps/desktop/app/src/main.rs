@@ -19,6 +19,7 @@
 //!                                      (see `drive.rs`)
 //! ```
 
+mod archive;
 mod changes_view;
 mod clipboard;
 #[cfg(hack_terminal)]

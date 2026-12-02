@@ -581,6 +581,22 @@ impl DoctorView {
             && !self.projects_unread
     }
 
+    /// Projects not checked because their folder is gone: stale registry
+    /// entries, fixed together by `hack projects prune`.
+    pub fn stale_projects(&self) -> impl Iterator<Item = &str> {
+        self.failed_runs
+            .iter()
+            .filter(|(_, why)| why == NOT_CHECKED_MISSING)
+            .map(|(who, _)| who.as_str())
+    }
+
+    /// Runs that failed for any other reason, with that reason.
+    pub fn unchecked_runs(&self) -> impl Iterator<Item = &(String, String)> {
+        self.failed_runs
+            .iter()
+            .filter(|(_, why)| why != NOT_CHECKED_MISSING)
+    }
+
     /// Error red; anything found or unchecked amber; green only when clean.
     #[must_use]
     pub fn tone(&self) -> Tone {
@@ -876,6 +892,10 @@ pub fn aggregate(runs: &[DoctorRun]) -> DoctorView {
         projects_unread: false,
     }
 }
+
+/// Why a project with a missing folder has no Doctor report. Doctor never
+/// probes such a row; the view groups these into one stale-entries row.
+pub const NOT_CHECKED_MISSING: &str = "not checked (checkout missing)";
 
 /// Result of the last doctor refresh.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

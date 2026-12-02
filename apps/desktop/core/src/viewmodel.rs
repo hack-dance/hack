@@ -218,6 +218,21 @@ pub struct ListView {
     pub cli_version: Option<String>,
     /// Counts by state for the status bar; unknown is never "stopped".
     pub counts: Counts,
+    /// Projects whose folder is gone and branch instances whose worktree is
+    /// gone, none of them running. Kept out of `running`/`stopped` and shown
+    /// collapsed; `hack projects prune` removes them from the registry.
+    pub archived: Vec<ArchivedRow>,
+}
+
+/// A registry entry for a folder that no longer exists.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ArchivedRow {
+    pub project: String,
+    /// `None` for the project itself; the branch for a branch instance or
+    /// worktree.
+    pub branch: Option<String>,
+    /// The folder that is gone, as reported.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -1075,6 +1090,7 @@ impl AppModel {
         let mut running = Vec::new();
         let mut stopped = Vec::new();
         let mut active_instances = 0;
+        let mut archived = Vec::new();
         if matches!(self.last_error, Some(SourceError::DaemonUnreadable)) {
             banners.push(Banner::DaemonUnreadable);
         }
@@ -1118,7 +1134,21 @@ impl AppModel {
             }
             for p in &s.projects.projects {
                 let key = InstanceKey::project(p.name.clone());
-                let branches = self.branch_rows(p);
+                let mut branches = self.branch_rows(p);
+                // A worktree that is gone and runs nothing is archived. One
+                // that still runs stays listed so it can be stopped.
+                branches.retain(|b| {
+                    let gone = b.checkout.as_deref().is_some_and(|c| p.checkout_gone(c))
+                        && !b.state.is_active();
+                    if gone {
+                        archived.push(ArchivedRow {
+                            project: p.name.clone(),
+                            branch: Some(b.branch.clone()),
+                            path: b.checkout.clone(),
+                        });
+                    }
+                    !gone
+                });
                 let mut unaddressed: std::collections::BTreeMap<_, _> = p
                     .worktrees
                     .iter()
@@ -1142,6 +1172,17 @@ impl AppModel {
                 for path in branches.iter().filter_map(|b| b.checkout.as_ref()) {
                     unaddressed.remove(path);
                 }
+                unaddressed.retain(|path, worktree| {
+                    let gone = p.checkout_gone(path);
+                    if gone {
+                        archived.push(ArchivedRow {
+                            project: p.name.clone(),
+                            branch: worktree.branch.clone(),
+                            path: Some(path.clone()),
+                        });
+                    }
+                    !gone
+                });
                 let row = Row {
                     state: self.observed_state(p, &self.local_for(&key)),
                     always_on: p.autostart.as_ref().is_some_and(|a| a.enabled),
@@ -1160,6 +1201,17 @@ impl AppModel {
                     unaddressed_worktrees: unaddressed.into_values().collect(),
                 };
                 let active_branches = row.branches.iter().filter(|b| b.state.is_active()).count();
+                if p.folder_missing() && active_branches == 0 && !row.state.is_active() {
+                    // The project's folder is gone and nothing of it runs:
+                    // its branch rows are archived with it.
+                    archived.retain(|a| a.project != p.name);
+                    archived.push(ArchivedRow {
+                        project: p.name.clone(),
+                        branch: None,
+                        path: p.repo_root.clone(),
+                    });
+                    continue;
+                }
                 active_instances += active_branches + usize::from(row.state.is_active());
                 if row.state.is_active() || active_branches > 0 {
                     running.push(row);
@@ -1169,6 +1221,7 @@ impl AppModel {
             }
         }
         running.sort_by(|a, b| a.name.cmp(&b.name));
+        archived.sort_by(|a, b| (&a.project, &a.branch).cmp(&(&b.project, &b.branch)));
         stopped.sort_by(|a, b| a.name.cmp(&b.name));
         let unknown = stopped
             .iter()
@@ -1196,6 +1249,7 @@ impl AppModel {
                 .map_or(0, crate::models::DoctorReport::attention_count),
             cli_version,
             counts,
+            archived,
         }
     }
 
@@ -1561,6 +1615,107 @@ mod tests {
     use super::*;
     use crate::fixtures::{self, Fixture};
     use crate::models::LifecycleResult;
+
+    fn listed(snap: Snapshot) -> ListView {
+        let mut m = AppModel::new();
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(snap)));
+        m.list()
+    }
+
+    #[test]
+    fn projects_with_a_missing_folder_and_removed_worktrees_are_archived_not_listed() {
+        let list = listed(fixtures::snapshot(Fixture::GroupedSidebar).unwrap());
+        let names: Vec<_> = list
+            .running
+            .iter()
+            .chain(&list.stopped)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert!(!names.contains(&"capacity-3f9c1e2a"), "{names:?}");
+        assert!(!names.contains(&"e2e-8d41b7c0"));
+        let archived: Vec<_> = list
+            .archived
+            .iter()
+            .map(|a| (a.project.as_str(), a.branch.as_deref()))
+            .collect();
+        assert_eq!(
+            archived,
+            [
+                ("capacity-3f9c1e2a", None),
+                ("e2e-8d41b7c0", None),
+                ("storefront", Some("old-spike")),
+            ]
+        );
+        let storefront = list
+            .running
+            .iter()
+            .find(|r| r.name == "storefront")
+            .unwrap();
+        assert!(
+            storefront
+                .unaddressed_worktrees
+                .iter()
+                .all(|w| w.branch.as_deref() != Some("old-spike"))
+        );
+        assert!(
+            storefront
+                .branches
+                .iter()
+                .any(|b| b.branch == "feature-search")
+        );
+    }
+
+    #[test]
+    fn a_missing_project_that_still_runs_stays_in_the_list() {
+        let mut snap = fixtures::snapshot(Fixture::Running).unwrap();
+        let row = snap
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "storefront")
+            .unwrap();
+        "missing".clone_into(&mut row.status);
+        let list = listed(snap);
+        assert!(list.archived.iter().all(|a| a.project != "storefront"));
+        // Its state still says why: the folder is missing.
+        let stopped_or_running = list.running.iter().chain(&list.stopped);
+        assert!(
+            stopped_or_running
+                .into_iter()
+                .any(|r| r.name == "storefront")
+        );
+    }
+
+    #[test]
+    fn a_removed_worktree_that_still_runs_stays_listed() {
+        let mut snap = fixtures::snapshot(Fixture::GroupedSidebar).unwrap();
+        let row = snap
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "storefront")
+            .unwrap();
+        row.gone_checkouts
+            .insert("/work/storefront/.worktrees/feature-search".into());
+        let list = listed(snap);
+        let storefront = list
+            .running
+            .iter()
+            .find(|r| r.name == "storefront")
+            .unwrap();
+        assert!(
+            storefront
+                .branches
+                .iter()
+                .any(|b| b.branch == "feature-search")
+        );
+        assert!(
+            list.archived
+                .iter()
+                .all(|a| a.branch.as_deref() != Some("feature-search"))
+        );
+    }
 
     #[test]
     fn a_cli_switch_drops_the_old_snapshot_and_rejects_reads_already_in_flight() {

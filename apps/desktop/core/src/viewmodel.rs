@@ -1138,8 +1138,11 @@ impl AppModel {
                 // A worktree that is gone and runs nothing is archived. One
                 // that still runs stays listed so it can be stopped.
                 branches.retain(|b| {
+                    // Runtime evidence, not only the derived state: a missing
+                    // folder reads as Needs attention even while it runs.
                     let gone = b.checkout.as_deref().is_some_and(|c| p.checkout_gone(c))
-                        && !b.state.is_active();
+                        && !b.state.is_active()
+                        && b.running_services == 0;
                     if gone {
                         archived.push(ArchivedRow {
                             project: p.name.clone(),
@@ -1201,7 +1204,15 @@ impl AppModel {
                     unaddressed_worktrees: unaddressed.into_values().collect(),
                 };
                 let active_branches = row.branches.iter().filter(|b| b.state.is_active()).count();
-                if p.folder_missing() && active_branches == 0 && !row.state.is_active() {
+                // `state::derive` reports a missing folder as Needs attention
+                // before it looks at the runtime, so check the containers.
+                let base_runs = state::services(p).iter().any(|s| s.running);
+                if p.folder_missing()
+                    && active_branches == 0
+                    && !row.state.is_active()
+                    && !base_runs
+                    && row.branches.iter().all(|b| b.running_services == 0)
+                {
                     // The project's folder is gone and nothing of it runs:
                     // its branch rows are archived with it.
                     archived.retain(|a| a.project != p.name);
@@ -1676,6 +1687,10 @@ mod tests {
             .find(|p| p.name == "storefront")
             .unwrap();
         "missing".clone_into(&mut row.status);
+        // Only the base instance runs: no branch keeps it listed.
+        row.branch_runtime.clear();
+        row.branch_copies.clear();
+        row.worktrees.clear();
         let list = listed(snap);
         assert!(list.archived.iter().all(|a| a.project != "storefront"));
         // Its state still says why: the folder is missing.

@@ -48,7 +48,19 @@ fn instance_key(row: &Row, copy: &ProjectCopy) -> Option<InstanceKey> {
     if is_base(copy) {
         return Some(row.key.clone());
     }
-    let slug = copy.instance.as_deref()?;
+    let Some(slug) = copy.instance.as_deref() else {
+        // A worktree running its own base instance: the list keys it by
+        // checkout with no branch.
+        let root = copy.checkout.root.trim_end_matches('/');
+        return row
+            .branches
+            .iter()
+            .find(|b| {
+                b.key.branch.is_none()
+                    && b.checkout.as_deref().map(|c| c.trim_end_matches('/')) == Some(root)
+            })
+            .map(|b| b.key.clone());
+    };
     let mut candidates = row
         .branches
         .iter()
@@ -563,6 +575,23 @@ mod tests {
         assert_eq!(
             instance_key(row, &branch).and_then(|k| k.branch),
             Some("feature-search".into())
+        );
+        // A worktree's base instance (no branch) is keyed by its checkout.
+        let mut worktree_row = row.clone();
+        let mut base_branch = worktree_row.branches[0].clone();
+        base_branch.key = InstanceKey {
+            project: "storefront".into(),
+            branch: None,
+            checkout: Some("/work/storefront-wt".into()),
+        };
+        base_branch.checkout = Some("/work/storefront-wt".into());
+        worktree_row.branches.push(base_branch.clone());
+        assert_eq!(
+            instance_key(
+                &worktree_row,
+                &copy(None, "worktree", "/work/storefront-wt/")
+            ),
+            Some(base_branch.key)
         );
         // A copy the list does not show offers no Stop or Logs.
         assert_eq!(

@@ -146,6 +146,10 @@ Host and container `dist` remain separate. This checks compatibility, not exact
 source provenance. Raw `bun test <paths>` remains available for focused tests;
 it bypasses the suite preflight and does not prepare compiler-dependent fixtures.
 
+Stage intended changes before starting focused Bun tests. The checkout write
+guard compares full Git status entries, including index status. Staging a
+file during the run changes its entry even when its contents stay identical.
+
 All test files share one Bun process. `bunfig.toml` preloads
 private tmux isolation before the state guard: every run owns a short socket
 directory and stops its server in `afterAll`, including assertion failures.
@@ -195,6 +199,11 @@ This validates event globs and reusable workflow contexts; Bun YAML parsing alon
 `bun run privacy:check` scans Git-tracked files. Stage reviewed new source/tests
 before the final gate, or rerun it after staging: an earlier pass does not cover
 untracked candidate additions. Keep private artifacts excluded from the index.
+
+When editing links in versioned guides, install the locked dependencies in
+`site/`, then run `bun run docs:prepare` and `bun run docs:check` from the
+repository root. A target present in the checkout can be missing from the
+pinned corpus published for that version.
 
 ## Match the harness to the claim
 

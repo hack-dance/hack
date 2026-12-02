@@ -2364,3 +2364,99 @@ test(
   },
   SPAWN_TIMEOUT_MS
 );
+
+test("native prepare-share batches a granted root on the idle pool without starting it", async () => {
+  const f = await fixture();
+  await f.reply("runtime status", { phase: "running", process_alive: true });
+  await f.reply("runtime check-project-share", {
+    source_admitted: true,
+    pool_initialized: true,
+  });
+  await f.reply("runtime project-share", {
+    kind: "project_share_added",
+    project: f.project,
+    disks_preserved: true,
+    restarted: false,
+    stopped_idle_pool: true,
+  });
+  const result = await cli({
+    fixture: f,
+    args: ["native", "prepare-share", "--json"],
+    env: SHARED,
+  });
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    share_prepared: true,
+    project_root: f.project,
+    stopped_idle_pool: true,
+  });
+  expect(await f.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime check-project-share",
+  ]);
+  expect((await f.argv())[1]).toContain(
+    `--project-share ${f.project} --unfiltered-source --stop-idle-pool --json`
+  );
+});
+
+test("native prepare-share requires the exact checkout grant and an existing pool", async () => {
+  const f = await fixture();
+  const args = ["native", "prepare-share", "--json"];
+  const denied = await cli({ fixture: f, args });
+  expect(denied.code).not.toBe(0);
+  expect(denied.output).toContain("E_PERMISSION");
+  expect(await f.calls()).toEqual([]);
+  await f.reply("runtime status", {
+    phase: "uninitialized",
+    process_alive: false,
+  });
+  const fresh = await cli({ fixture: f, args, env: SHARED });
+  expect(fresh.code).not.toBe(0);
+  expect(fresh.output).toContain("no project pool");
+  expect(await f.calls()).toEqual(["runtime status"]);
+});
+
+test("native prepare-share refuses an active peer and a changed directory after journal replay", async () => {
+  const args = ["native", "prepare-share", "--json"];
+  const busy = await fixture();
+  await busy.reply("runtime status", {
+    phase: "running",
+    process_alive: true,
+    live_runs: [],
+  });
+  await busy.fail("runtime project-share", {
+    code: "project_share_pool_in_use",
+  });
+  const refused = await cli({ fixture: busy, args, env: SHARED });
+  expect(refused.code).not.toBe(0);
+  expect(refused.output).toContain("mounts never change");
+  expect(await busy.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime status",
+  ]);
+
+  const moved = await fixture();
+  await moved.reply("runtime status", {
+    phase: "stopped",
+    process_alive: false,
+  });
+  await moved.reply("runtime project-share", {
+    kind: "project_share_added",
+    project: moved.project,
+    restarted: false,
+    disks_preserved: true,
+  });
+  await moved.fail("runtime check-project-share", {
+    code: "project_share_extension_required",
+  });
+  const stale = await cli({ fixture: moved, args, env: SHARED });
+  expect(stale.code).not.toBe(0);
+  expect(stale.output).not.toContain('"share_prepared":true');
+  expect(await moved.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime check-project-share",
+  ]);
+});

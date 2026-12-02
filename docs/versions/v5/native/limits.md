@@ -10,6 +10,8 @@ not share a project root, `hack up` restarts the pool to add it when nothing use
 the pool (one line says so). When another project is running there, or
 the pool is starting or stopping, `hack up` refuses the start and names up to three
 of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
+Use [`native prepare-share`](setup.md#https-routes-and-source-sharing) to add
+several granted folders before the next boot without starting each project.
 
 Each route and published port uses one application bridge socket. A new
 development project pool normally has 16 application sockets and eight host

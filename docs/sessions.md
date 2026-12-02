@@ -284,5 +284,5 @@ v4 could use zellij. v5 uses tmux only. What happens depends on what you have:
 | A project whose lifecycle processes were started under zellij by v4 and are still recorded | `hack up`, `hack restart` and `hack down` refuse, because v5 cannot inspect or stop a zellij session. Changing the setting does not clear this. | Stop that project with the v4 CLI while zellij is still installed: run v4's `hack down`. If you already upgraded, go back to the v4 CLI for that one stop. Do not delete or edit Hack's state files. |
 | Open zellij sessions | Nothing. v5 does not stop them and does not move them to tmux. | Close them yourself. Start new sessions with `hack session start`. |
 
-The [upgrade guide](versions/v5/guides/upgrade-from-v4.md#breaking-change-zellij-workspaces-removed)
+The [upgrade guide](versions/v5/upgrade.md#1-prepare-while-still-on-v4)
 has the full stop procedure, including the backup to take before it.

@@ -12,7 +12,7 @@ hack autostart list --json
 
 Each project has one selected instance: base by default, or the named branch.
 Adding it again replaces that selection. In the project directory, omit `sample`.
-Opt in from the primary checkout. Linked-worktree opt-in is refused in this slice:
+Opt in from the primary checkout. Linked-worktree opt-in is refused:
 a branch instance uses the primary checkout's code, not a different Git checkout.
 `hack up -d --always` marks the selected instance and starts it now. `add` only
 changes the marker; it does not start anything immediately.
@@ -53,14 +53,14 @@ projects paused by a manual `down`; start one with `hack up` or explicitly
 ![Login startup sequence](diagrams/autostart-login.svg)
 
 Only a daemon launched by the installed login service runs the automatic pass.
-A login service installed by an earlier Hack version does not carry the
-login-service marker, so its daemon never runs the pass. After upgrading to this
-version, run `hack daemon install` once to rewrite the service; `hack daemon start`
+A login service installed by an older Hack version does not carry the
+login-service marker, so its daemon never runs the pass. After upgrading,
+run `hack daemon install` once to rewrite the service; `hack daemon start`
 alone does not update it.
 A daemon started manually or implicitly by another CLI command does not replay
 projects. To run the pass deliberately, use `hack autostart run --no-interactive`
 (optionally `--json`). Both entry points respect the same per-boot claims.
-This slice supports Compose projects on Linux and macOS. Native-runtime startup
+Automatic startup supports Compose projects on Linux and macOS. Native-runtime startup
 is skipped as `native_unsupported` before probing Docker.
 
 The daemon waits up to ten minutes for Docker, backing off from two seconds to
@@ -143,7 +143,7 @@ Docker Desktop and OrbStack link their CLI and Compose plugin into app bundles
 beneath `/Applications`; that default layout is accepted by the exception above.
 The app bundle itself must still be owned by you or root and not writable by
 others.
-This unit supports Compose-only unattended starts. Projects declaring startup or
+Unattended starts are Compose-only. Projects declaring startup or
 lifecycle hooks, host processes, shared helpers, dependency bootstrap or a
 non-default `lifecycle.runner` (such as `"supervisor"`) require manual `hack up`. The login child never executes those commands, even if the
 configuration changes after the daemon's first observation. Command/cloud env
@@ -152,7 +152,7 @@ supported without keychain fallback. Managed values that change Compose selectio
 Docker lookup or host process execution are refused without resolving secrets.
 Unresolved YAML merge keys at any depth require manual startup.
 Compose `build`, `include`, `extends`, `env_file` and external service-provider
-declarations require manual startup in this slice. Images must already be present
+declarations require manual startup. Images must already be present
 locally: both Compose phases use `--no-build --pull never` and disable implicit
 dotenv imports. Missing images never trigger a build or pull. The intent/trust
 guard runs before preparation as well as before container start.
@@ -197,8 +197,8 @@ containers are recreated to bind those new files; an old open writer or old file
 mount cannot modify their new assets. Login starts only Caddy/CoreDNS, not the
 logging stack (Grafana, Loki and Alloy). Start logging manually with `hack global up`;
 its default Grafana credentials must be changed before exposing it to a network.
-Already-running logging containers are left running and retain their existing mounts. Compose `.env` imports and the
-unsupported remote-route bridge are disabled for this automatic path.
+Already-running logging containers are left running and retain their existing mounts. Compose `.env` imports
+are disabled for this automatic path.
 Customized, outdated, missing or unsafe assets cause `routing_failed` and no
 project starts. This path does not install or migrate assets. Review the paths,
 preserve suspect files outside the active installation, secure their parent
@@ -215,7 +215,7 @@ completed job only when its service is a dependency target explicitly declared
 with `condition: service_completed_successfully`; other stopped services require
 `up`. Adoption also requires every service in the selected default-profile model
 to have a container, including required dependency targets. A missing service
-runs the normal `up` path. This slice reads the primary Compose file; branch
+runs the normal `up` path. Adoption reads only the primary Compose file; branch
 overrides, declared `scale` or `deploy.replicas`, explicit Compose file/profile
 overrides and unsupported composition
 cannot prove adoption. Supported ambiguous observations take restricted Compose
@@ -284,7 +284,7 @@ history of arbitrary external permission changes or revoke an existing writer.
 
 A claim is saved before each attempt, once per OS boot. Restarting the daemon in
 the same boot does not repeat starts. A crash after the claim can leave an
-interrupted attempt; its outcome is unknown, so this slice requires manual
+interrupted attempt; its outcome is unknown, so it requires manual
 `hack up` recovery. A new boot permits a new attempt. An unavailable boot identity records a refusal
 without replacing a prior claim, so recovering the probe cannot replay an
 already-attempted project. Resume permits the next login
@@ -302,10 +302,10 @@ This explicit-command guard covers SIGINT/SIGTERM, not terminal-loss SIGHUP;
 use the installed login service for unattended operation.
 
 `HACK_DAEMON_AUTOSTART_DISABLE=1` disables this pass as well as implicit daemon
-startup. Test harnesses and the isolated `hack-v5` launcher set it; those runs do
-not start marked projects. Use the installed CLI/service for login startup.
+startup. Test harnesses and the native preview launchers (`hack-next` and the
+bundle's `hack-v5`) set it; those runs do not start marked projects. Use the installed CLI/service for login startup.
 
-This first slice starts projects once. It does not restart a project after failure
+Autostart starts each project once per boot. It does not restart a project after failure
 or replace terminal-based lifecycle supervision. Host helpers require manual
 starts and retain the existing [lifecycle](lifecycle.md) behavior. On Linux,
 service-origin starts run in independent transient user scopes, separate from the
@@ -362,10 +362,9 @@ payloads include the same top-level `autostart_global` object:
 for an enabled project, `paused` after a manual stop or global pause, or `starting` while the
 project is pending in an active login run. Invalid markers use `needs_attention`.
 `paused_reason` is `manual_stop` for an individual pause and otherwise `null`.
-`failures` has the empty values above in this first slice; `max_failures: 3`
-reserves the keep-up retry bound, but no retries run in this slice. Explicit
-project resume clears the pause and failure state. The keep-up slice will use
-the same fields for failure counts and `needs_attention` after exhausting retries.
+`failures` always has the empty values above; `max_failures: 3`
+reserves a retry bound, but no retries run. Explicit
+project resume clears the pause and failure state.
 
 Global `paused` is an independent machine setting. Login-run arrays contain
 stable project IDs: pending includes queued and active attempts, started includes
@@ -413,9 +412,9 @@ this version rather than enabling startup.
 names `hack daemon install`. File presence alone does not prove a real login run
 or that the operating system enabled the service.
 
-Older Hack versions sharing this machine registry can drop markers and global
-policy on their next write. This fails closed but loses opt-ins; avoid mixing
-versions until the upgrade-handling slice supplies compatibility diagnostics.
+Older Hack versions (such as v4) sharing this machine registry can drop markers
+and global policy on their next write. This fails closed but loses opt-ins; avoid
+mixing versions on one machine.
 The service-presence check also cannot yet prove its executable supports
 autostart; reinstall the service with this CLI after upgrading.
 
@@ -424,13 +423,12 @@ a shell `DOCKER_HOST` override (including some rootless setups). Configure a
 working default Docker context for the service account; shell overrides are
 never copied. Avoid explicit `autostart run` while a service pass is active:
 claims prevent duplicate project attempts, but concurrent passes do not share
-one dispatch cap in this slice.
+one start cap.
 
 An explicit upgrade snapshot rollback restores the registry at snapshot time.
 With `--overwrite` that can also restore old pauses and boot claims; it does not
 merge newer machine intent. An overwrite rollback can undo a global pause as well. Review and reapply the
-restored machine intent before allowing another login pass. Upgrade-aware state reconciliation
-is part of HACK-2216.
+restored machine intent before allowing another login pass.
 
 Login refuses SSH Docker contexts and direct SSH Docker hosts: SSH configuration
 and its includes can execute host commands outside the Docker trust audit. Use a
@@ -470,9 +468,6 @@ inspects image IDs before routing startup and runs Compose with `--no-build
 --pull never`, so a missing image causes refusal instead of a registry fetch.
 Manual `hack global up` prepares missing images. Local image contents remain
 trusted engine state; this does not claim registry-tag or image-digest verification.
-Machine-wide `autostart_global` progress is local-only and is omitted from the
-retained unsupported gateway's project responses. Those responses keep their
-existing enabled-project row filter.
 For a trusted checkout, project admission runs before Docker transport admission:
 projects requiring manual starts are refused without consulting an engine they
 cannot use. Eligible projects still pass Docker trust checks before startup.

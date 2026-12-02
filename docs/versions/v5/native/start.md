@@ -257,6 +257,12 @@ owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
 
+If a native-authored project's recovery was interrupted and its pool stopped,
+`"$CANDIDATE" ps` reports the stopped pool and pending recovery. In JSON,
+`status` is `runtime_not_running`, `recovery_pending` is true, and `items`
+is empty. Run the printed `down --recover` command to resume the selected
+project and branch. Reading status leaves the pool stopped.
+
 If the foreground owner exited during startup, run the same `down --recover`
 while the original pool is still running. Recovery retains project data and
 requires matching records for this run. If it refuses, run `hack ps --json`:

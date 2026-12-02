@@ -2140,7 +2140,9 @@ refusal and starts no pool. `GuardPending` is the plain `runtime down` refusal o
 recovery, `StartForPending` the pool start for a recovery whose run reads `removed`, and
 `NameRecover` a refusal that names `down --recover`.
 
-The positive configuration explores 45 states and checks `TypeOK`, `NoDeadEnd` (every
+`PsRead` samples a stopped pool under a pending intent. A file replacement or a change to the intent invalidates the sample before `PsReply`. Pool status describes the instant of its read; the pool can start after that read. Neither read changes the recovery or pool. The implementation tests exercise the file identity checks.
+
+The positive configuration explores 131 states and checks `PsReadsPending`, `NoStalePs`, `TypeOK`, `NoDeadEnd` (every
 refusal names `down --recover`, and that command works on a stopped pool, except the
 named refusal of a `data` run), `NoPlainStopUnderRecovery` (only `--force` or a crash
 stops the pool under a pending recovery) and `Recovers` (a pending recovery of a
@@ -2153,6 +2155,8 @@ its refusal.
 | `negative` | `NoDeadEnd`: the code before, whose refusal said "run hack down again" |
 | `name-again` | `NoDeadEnd`: the same refusal with the other two fixes in place |
 | `no-start` | `NoDeadEnd`: on a stopped pool (after `--force` or a crash), `down --recover` gets no pool start and refuses |
+| `ps-stale` | `NoStalePs`: a changed sample is returned as current |
+| `ps-refused` | `PsReadsPending`: status refuses on a stopped pool with a pending recovery |
 | `plain-stop` | `NoPlainStopUnderRecovery`: an unguarded plain `runtime down` stops the pool under the recovery |
 
 ## Down after a lost authored foreground

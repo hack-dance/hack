@@ -1,10 +1,11 @@
-# V5 release path and staged dogfooding
+# V5 release path and staged qualification
 
 Qualify **Compose as the default backend for v5 stable** on both macOS and
 Linux, including the upgrade from v4 with existing volumes and worktrees.
-Native is an opt-in macOS arm64 prerelease through `hack-next`. Record native
-VM results against that bundle and its provider pin. See [prerelease installation](candidate-install.md),
-[side-by-side qualification](v5-dogfooding.md) and the [native candidate contract](native-candidate.md).
+Native is an opt-in preview on macOS arm64 through the separate `hack-next`
+channel. Record native VM results against that bundle and its provider pin. See
+[native preview installation](candidate-install.md),
+[native project qualification](v5-dogfooding.md) and the [native candidate contract](native-candidate.md).
 
 ## Version, channel and exact source
 
@@ -58,9 +59,7 @@ each instance and check the manifest and marker in each tar. Pass the original
 application and rollback checks pass. Restore each backup into a separate,
 stopped Compose fixture with matching volume keys. Run
 `hack data import <backup-dir> --from-project <source-project>`, start the
-fixture and verify its original marker through the application. For a
-`hack-next` trial on Apple Silicon, set `HACK_RUNTIME_BACKEND=compose` for
-the lifecycle, export and import commands.
+fixture and verify its original marker through the application.
 
 ## Qualify linked-worktree HTTPS on macOS
 
@@ -102,8 +101,8 @@ complement the live worktree, browser and System keychain checks.
    the exact project/config revisions, ownership identities, data-retention markers
    and expected routing. Identify the supported backup/restore and recovery path
    before touching an existing project. Do not export secrets into reports.
-2. **Install beside stable.** Select an exact verified candidate through its
-   separate `hack-next` channel. Installation does not boot a VM, migrate project
+2. **Install the native preview.** Select an exact verified candidate through
+   its separate `hack-next` channel. Installation does not boot a VM, migrate project
    data, install DNS/trust or replace `hack`. Retain the prior verified bundle.
 3. **Use disposable fixtures first.** Complete a fresh setup and reviewed import,
    then ordinary start/stop/restart, exec/run/logs, cancellation, crash recovery,

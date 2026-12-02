@@ -14,13 +14,16 @@ site is [hack.foo](https://hack.foo).
 
 ## Run your first project
 
-Start with [Getting started](guides/getting-started.md). You install Hack, set up
-local addresses once per machine, add Hack to a repository, and start it with
-`hack up --detach`. Hack runs services with Docker Compose by default. You do not
-need an account.
+1. [Install](versions/v5/install.md) Hack and set up the machine once.
+2. [First project](versions/v5/getting-started.md): add Hack to a repository and
+   start it with `hack up --detach`.
 
-Already have a project? Follow [Project setup](guides/init-project.md), or use
+Hack runs services with Docker Compose. You do not need an account. Already have
+a project? Follow [Project setup](guides/init-project.md), or use
 [Agent setup](guides/agent-first-setup.md) to let an agent configure it.
+
+Coming from v4? Follow [Upgrade from v4](versions/v5/upgrade.md). Using v4? See
+the [v4 docs](versions/v4/index.md).
 
 ## Work on a project
 
@@ -49,28 +52,21 @@ repair touches before `hack doctor --fix`.
 
 ## Native backend (beta)
 
-The native backend (beta, Apple Silicon macOS) is a second way to run the same
-project: Hack starts its own Linux virtual machine instead of using a Docker
-app. It ships only through the `hack-next` prerelease channel, not in stable
-Hack. Stable Hack runs Compose. `hack-next` runs native on an Apple Silicon Mac
-unless you select Compose, and Compose on Linux.
+The native backend is an opt-in preview for Apple Silicon Macs: Hack starts its
+own Linux virtual machine instead of using a Docker app. It ships only through
+the separate `hack-next` channel; `hack` always runs Compose.
 
+- [Try native on Apple Silicon](versions/v5/native/start.md) — install, prepare, start and return to Compose.
 - [Overview](native/README.md) — what it is, what it is not, and why to try it.
-- [Try it](native/try-it.md) — install, run one project on native, switch back.
 - [What works and known limits](native/limits.md)
 - [Reference](native/reference.md) — the detailed pages, by topic.
+- [Preview channel](guides/candidate-install.md) — install, upgrade and remove `hack-next`.
 
-## v5
+## About 5.0
 
-v5 keeps the v4 project model and commands. Compose is the stable v5 default.
-To opt into native on Apple Silicon macOS, use the `hack-next` prerelease.
-On supported Linux, `hack-next` uses Compose.
-
-- [What's new in v5](guides/v5-release-notes.md) — the 5.0.0 release notes.
-- [Upgrade to v5](guides/upgrade-to-v5.md) — what changed, what was retired, how to try it.
-- [Prerelease channel](guides/prereleases.md) — versions, platforms and publication.
-- [Install a prerelease](guides/candidate-install.md) — `hack-next` beside stable Hack.
-- [Qualify a project on v5](guides/v5-dogfooding.md) — a staged, reversible rollout.
+- [What's new in 5.0](versions/v5/release-notes.md) — the release notes.
+- [Breaking changes from v4](versions/v5/guides/breaking-changes.md) — one table, with what to do.
+- [Release process](guides/prereleases.md) — how preview releases are published.
 
 ## Contribute
 

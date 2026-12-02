@@ -1,283 +1,347 @@
 # MCP fields and results
 
-This field inventory was audited against the `5.0.0-next.5` source and has not been requalified against later prereleases. The [generated command reference](../../reference/cli.md) and the pinned runtime guides take precedence where they differ.
+Exact tool inputs for `hack mcp serve`, read from the server's `tools/list`. Start
+with [Agent integrations](../integrations.md) for setup and
+[MCP tools](../../reference/mcp-tools.md) for each tool's CLI command, results
+and refusals. These are MCP JSON input names, not CLI flag spellings.
 
-Exact tool inputs for v5 (next.5). Start with [Agent integrations](../../integrations.md) for setup. These are MCP JSON input names, not CLI flag spellings.
-
-Registration does not establish backend compatibility. In particular, the native candidate has a narrower admission contract; a retained Compose tool is not an alternative native lifecycle API. A successful command result is not application health or readiness.
+Registration does not establish backend compatibility. The native preview has a
+narrower admission contract; a Compose tool is not an alternative native
+lifecycle API. A successful command result is not application health or readiness.
 
 ## Input rules
 
 Schema-optional selectors can still have conditional requirements. `hack.project.init` requires `path` or `repoRoot`. Do not provide conflicting selectors. `service` and `services`, `compose` and `loki`, profiles and runtime selection interact through the command handler. The schema does not promise every combination succeeds.
 
-Run timeout defaults to 120000 ms. Init uses a 180000 ms child timeout and exposes no timeout input. Log tail collection defaults to 200 events and 5000 ms. These are handler fallbacks, not schema defaults. An omitted log `tail` can be forwarded to the CLI, which has its own default.
+Run and exec time out after 120000 ms by default. Init uses a 180000 ms child timeout and exposes no timeout input. Log tail collection defaults to 200 events and 5000 ms. These are handler fallbacks, not schema defaults. An omitted log `tail` can be forwarded to the CLI, which has its own default. For work longer than a few minutes, use `hack.project.command.start` and read it with `hack.project.command.read`.
 
-`hack.project.exec` requires a nonempty `cmd` array (at least one entry); run allows cmd to be omitted. Exec also defaults to 120000 ms. Positive-integer limits are tail/maxEvents ≤10000, maxMs ≤60000, timeoutMs ≤600000. Identifier helpers impose a 253-character maximum and distinct service/profile, branch and env-key patterns. The MCP env-key grammar is broader than CLI uppercase keys; later CLI refusal is possible. See [MCP tools](../../reference/mcp-tools.md) for exact validation and typed pre-spawn failures.
+`hack.project.exec` requires a nonempty `cmd` array; run allows `cmd` to be omitted. Ceilings: `tail` and `maxEvents` ≤10000, `maxMs` ≤60000, run/exec `timeoutMs` ≤600000. Identifiers are at most 253 characters and must start with a letter or digit. Env keys match `^[A-Za-z_][A-Za-z0-9_]*$`, which is broader than CLI uppercase keys, so a later CLI refusal is possible. See [MCP tools](../../reference/mcp-tools.md) for typed pre-spawn failures.
+
+Each section gives the tool's title and annotation class (`read-only`, `additive` or `destructive`).
 
 ## `hack.projects.list`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L535)
+List hack projects. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `filter` | Optional | `string` | Filter by project name |
-| `includeGlobal` | Optional | `boolean` | Include global infra projects |
-| `includeUnregistered` | Optional | `boolean` | Include unregistered compose projects |
+| `filter` | Optional | string | Filter by project name |
+| `includeGlobal` | Optional | boolean | Include global infra projects |
+| `includeUnregistered` | Optional | boolean | Include unregistered compose projects |
 
 
 ## `hack.project.status`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L577)
+Project status. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
 
 
 ## `hack.project.up`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L619)
+Start project. Class: additive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
 
 
 ## `hack.project.down`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L658)
+Stop project. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
 
 
 ## `hack.project.restart`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L696)
+Restart project. Class: additive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
 
 
 ## `hack.project.run`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L734)
+Run command in service container. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
-| `service` | Required | `string; identifier rules` | See identifier and input rules. |
-| `cmd` | Optional | `string[]` | Command arguments |
-| `workdir` | Optional | `string` | Working directory inside container |
-| `timeoutMs` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-
-
-Tool-specific emitted data fields:
-
-| Field | Type | Presence |
-| --- | --- | --- |
-| `data.limits` | `object` | Present in source shape |
-| `data.limits.timeoutMs` | `number` | Present in source shape |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
+| `service` | Required | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Compose service name |
+| `cmd` | Optional | string[] | Command arguments |
+| `workdir` | Optional | string | Working directory inside the container (default: the container's own working directory) |
+| `timeoutMs` | Optional | integer; >0; ≤600000 | Command timeout in ms (default 120000). When it runs out Hack stops the command and the result has timedOut: true; for anything longer than a few minutes use hack.project.command.start (1-600000) |
 
 
 ## `hack.project.logs.snapshot`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L785)
+Snapshot logs. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
-| `service` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `services` | Optional | `string; identifier rules` | Multiple service names |
-| `query` | Optional | `string` | Raw LogQL selector/query |
-| `loki` | Optional | `boolean` | Force Loki backend |
-| `compose` | Optional | `boolean` | Force docker compose backend |
-| `tail` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-| `since` | Optional | `string` | Start time (RFC3339 or duration) |
-| `until` | Optional | `string` | End time (RFC3339 or duration) |
-
-
-Tool-specific emitted data fields:
-
-| Field | Type | Presence |
-| --- | --- | --- |
-| `data.events` | `LogStreamEvent[]` | Present in source shape |
-| `data.count` | `number` | Present in source shape |
-| `data.cutoff` | `null or {bound, limit}` | Present in source shape |
-| `data.limits` | `object` | Present in source shape |
-| `data.limits.tail` | `number or null` | Present in source shape |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
+| `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Single service name |
+| `services` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Multiple service names |
+| `query` | Optional | string | Raw LogQL selector/query |
+| `loki` | Optional | boolean | Force Loki backend |
+| `compose` | Optional | boolean | Force docker compose backend |
+| `tail` | Optional | integer; >0; ≤10000 | Tail last N log lines (1-10000) |
+| `since` | Optional | string | Start time (RFC3339 or duration) |
+| `until` | Optional | string | End time (RFC3339 or duration) |
 
 
 ## `hack.project.logs.tail`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L836)
+Tail logs. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
-| `service` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `services` | Optional | `string; identifier rules` | Multiple service names |
-| `query` | Optional | `string` | Raw LogQL selector/query |
-| `loki` | Optional | `boolean` | Force Loki backend |
-| `compose` | Optional | `boolean` | Force docker compose backend |
-| `tail` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-| `since` | Optional | `string` | Start time (RFC3339 or duration) |
-| `until` | Optional | `string` | End time (RFC3339 or duration) |
-| `maxEvents` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-| `maxMs` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-
-
-Tool-specific emitted data fields:
-
-| Field | Type | Presence |
-| --- | --- | --- |
-| `data.events` | `LogStreamEvent[]` | Present in source shape |
-| `data.count` | `number` | Present in source shape |
-| `data.cutoff` | `null or {bound, limit}` | Present in source shape |
-| `data.stop_reason` | `string (collector stop reason)` | Present in source shape |
-| `data.duration_ms` | `number` | Present in source shape |
-| `data.limits` | `object` | Present in source shape |
-| `data.limits.tail` | `number or null` | Present in source shape |
-| `data.limits.maxEvents` | `number` | Present in source shape |
-| `data.limits.maxMs` | `number` | Present in source shape |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
+| `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Single service name |
+| `services` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Multiple service names |
+| `query` | Optional | string | Raw LogQL selector/query |
+| `loki` | Optional | boolean | Force Loki backend |
+| `compose` | Optional | boolean | Force docker compose backend |
+| `tail` | Optional | integer; >0; ≤10000 | Tail last N log lines (1-10000) |
+| `since` | Optional | string | Start time (RFC3339 or duration) |
+| `until` | Optional | string | End time (RFC3339 or duration) |
+| `maxEvents` | Optional | integer; >0; ≤10000 | Max type:log events to collect; start, heartbeat, error and end events do not count (1-10000) |
+| `maxMs` | Optional | integer; >0; ≤60000 | Max duration in ms (1-60000) |
 
 
 ## `hack.project.open`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L900)
+Resolve project URL. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `target` | Optional | `string; identifier rules` | See identifier and input rules. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `target` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Target host or subdomain |
 
 
 ## `hack.project.init`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L942)
+Initialize project. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `name` | Optional | `string` | Project slug |
-| `devHost` | Optional | `string` | DEV_HOST override |
-| `oauth` | Optional | `boolean` | Enable OAuth alias host |
-| `oauthTld` | Optional | `string` | OAuth alias TLD |
-| `manual` | Optional | `boolean` | Skip discovery and generate a minimal compose |
-| `noDiscovery` | Optional | `boolean` | Skip discovery even if available |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `name` | Optional | string | Project slug |
+| `devHost` | Optional | string | DEV_HOST override |
+| `oauth` | Optional | boolean | Enable OAuth alias host |
+| `oauthTld` | Optional | string | OAuth alias TLD |
+| `manual` | Optional | boolean | Skip discovery and generate a minimal compose |
+| `noDiscovery` | Optional | boolean | Skip discovery even if available |
 
 
 ## `hack.project.exec`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L1002)
+Exec command in running service. Class: destructive.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `profiles` | Optional | `string; identifier rules` | Compose profile names |
-| `service` | Required | `string; identifier rules` | See identifier and input rules. |
-| `cmd` | Required | `string` | Command and arguments (at least one entry) |
-| `workdir` | Optional | `string` | Working directory inside container |
-| `timeoutMs` | Optional | `positive integer; ceiling in input rules` | See identifier and input rules. |
-
-
-Tool-specific emitted data fields:
-
-| Field | Type | Presence |
-| --- | --- | --- |
-| `data.limits` | `object` | Present in source shape |
-| `data.limits.timeoutMs` | `number` | Present in source shape |
-| `data.limits.outputBytes` | `number` | Present in source shape |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `profiles` | Optional | string[]; each `^[A-Za-z0-9][A-Za-z0-9_.-]*$`, ≤253 | Compose profile names |
+| `service` | Required | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Running compose service name |
+| `cmd` | Required | string[]; at least 1 | Command and arguments (at least one entry) |
+| `workdir` | Optional | string | Working directory inside the container (default: the container's own working directory) |
+| `timeoutMs` | Optional | integer; >0; ≤600000 | Command timeout in ms (default 120000). When it runs out Hack stops the command and the result has timedOut: true; for anything longer than a few minutes use hack.project.command.start (1-600000) |
 
 
 ## `hack.project.doctor`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L1061)
+Diagnose project setup. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `branch` | Optional | `string; identifier rules` | See identifier and input rules. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
 
 
 ## `hack.project.env.explain`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L1096)
+Explain env key. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `env` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `service` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `key` | Required | `string; env-key rules` | See identifier and input rules. |
-| `target` | Optional | `"host" or "compose"` | Env view: host (default) or compose |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
+| `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env scope: 'global' or a compose service name |
+| `key` | Required | string; `^[A-Za-z_][A-Za-z0-9_]*$`; ≤253 | Env key name (letters, digits and _) |
+| `target` | Optional | "host" or "compose" | Env view: host (default) or compose |
 
 
 ## `hack.project.env.keys`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L1141)
+List env keys. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
-| `env` | Optional | `string; identifier rules` | See identifier and input rules. |
-| `service` | Optional | `string; identifier rules` | See identifier and input rules. |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
+| `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env scope: 'global' or a compose service name |
 
 
 ## `hack.project.instances`
 
-[source](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mcp/server.ts#L1179)
+List project instances. Class: read-only.
 
 | Input | Presence | Type / validation | Meaning |
 | --- | --- | --- | --- |
-| `projectName` | Optional | `string` | Registered project name (from ~/.hack/projects.json) |
-| `repoRoot` | Optional | `string` | Repo root path (absolute or relative) |
-| `path` | Optional | `string` | Path inside a repo (absolute or relative) |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
 
+
+## `hack.project.target`
+
+Inspect project target. Class: read-only.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string; ≤253 chars | Registered project name (exclusive with path) |
+| `path` | Optional | string; ≤4096 chars | Checkout path, absolute or relative (exclusive with projectName) |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `service` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Compose service to resolve |
+| `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
+| `expectGeneration` | Optional | string; `^cfg-v0:[0-9a-f]{32}$` | Refuse unless the config generation still equals this id |
+
+
+## `hack.project.task.list`
+
+List reviewed tasks. Class: read-only.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string; ≤253 chars | Registered project name (exclusive with path) |
+| `path` | Optional | string; ≤4096 chars | Checkout path, absolute or relative (exclusive with projectName) |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
+| `expectGeneration` | Optional | string; `^cfg-v0:[0-9a-f]{32}$` | Refuse unless the config generation still equals this id |
+
+
+## `hack.project.task.inspect`
+
+Inspect a reviewed task. Class: read-only.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `task` | Required | string; `^[a-z0-9][a-z0-9._-]{0,63}$` | Task id from hack.project.task.list |
+| `projectName` | Optional | string; ≤253 chars | Registered project name (exclusive with path) |
+| `path` | Optional | string; ≤4096 chars | Checkout path, absolute or relative (exclusive with projectName) |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree name |
+| `env` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Env overlay name; 'base' or 'default' selects base layers only |
+| `expectGeneration` | Optional | string; `^cfg-v0:[0-9a-f]{32}$` | Refuse unless the config generation still equals this id |
+
+
+## `hack.project.command.start`
+
+Start a background command. Class: destructive.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance to start the command on |
+| `operation` | Required | "exec" or "run" | exec or run |
+| `service` | Required | string; `^[A-Za-z0-9][A-Za-z0-9_.-]*$`; ≤253 | Compose service name |
+| `cmd` | Required | string[] | Command and arguments (exec needs at least one entry) |
+| `workdir` | Optional | string | Working directory inside the container (default: the container's own working directory) |
+| `timeoutMs` | Optional | integer; ≥1000; ≤21600000 | Stop the command after this long (default 1800000) |
+| `stallAfterMs` | Optional | integer; ≥0; ≤21600000 | Advisory stall after this long without output (default 120000, 0 off) |
+| `capture` | Optional | "full" or "metadata" | Store output (full) or only events and outcome (metadata) |
+| `requestKey` | Required | string; `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$` | Caller-chosen idempotency key, scoped to the project: the same key with the same inputs returns the existing command (reused: true) while its result is kept; after the result expires the key is refused (E_RESULT_EXPIRED) for 7 days, then forgotten. The same key with different inputs is refused (E_REQUEST_CONFLICT) |
+
+
+## `hack.project.command.read`
+
+Read a background command. Class: read-only.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
+| `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |
+| `after` | Optional | string; ≤128 chars | Cursor from a previous result (default: from the start) |
+| `waitMs` | Optional | integer; ≥0; ≤30000 | Longest wait in ms (0-30000) |
+| `maxBytes` | Optional | integer; ≥16384; ≤262144 | Output text budget in bytes (16384-262144, default 32768) |
+
+
+## `hack.project.command.inspect`
+
+Inspect a background command. Class: read-only.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
+| `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |
+
+
+## `hack.project.command.cancel`
+
+Cancel a background command. Class: destructive.
+
+| Input | Presence | Type / validation | Meaning |
+| --- | --- | --- | --- |
+| `projectName` | Optional | string | Registered project name (see hack.projects.list). Use at most one of projectName, repoRoot or path |
+| `repoRoot` | Optional | string | Root of a registered project (absolute, or relative to the server's working directory). Running hack status or hack init in a project registers it. |
+| `path` | Optional | string | Path inside a registered project (absolute, or relative to the server's working directory). |
+| `branch` | Optional | string; `^[A-Za-z0-9][A-Za-z0-9_./-]*$`; ≤253 | Branch/worktree instance the command was started on |
+| `commandId` | Required | string; `^cmd_[a-z0-9]{26}$` | Background command id from hack.project.command.start |
 
 ## Prompt arguments
 
@@ -420,4 +484,4 @@ These are source types, not a closed validator for every parsed JSON line. Event
 
 ## Contract boundaries
 
-Nested engine/project/diagnostic variants and arbitrary application data remain open. Inspect the pinned public command source when handling a new variant; do not depend on private daemon/guest/compiler protocols. This field reference is source-reviewed and does not claim client-loading or cloud execution qualification.
+Nested engine/project/diagnostic variants and arbitrary application data remain open. Do not depend on private daemon/guest/compiler protocols. This field reference is source-reviewed and does not claim client-loading or cloud execution qualification.

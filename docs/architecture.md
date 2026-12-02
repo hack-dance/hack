@@ -56,10 +56,9 @@ native backend has its own explicitly prepared routing path, described below.
 ## Backends
 
 The CLI reads the same `.hack/` project on either backend. Compose is the
-default for stable v5. On Apple Silicon macOS, choosing `hack-next` opts into
-native. On supported Linux, `hack-next` uses Compose. The native beta runs
-prepared projects inside a Linux VM pool with
-its own routing and a bounded command set.
+default on every platform. Native is an opt-in preview on Apple Silicon macOS,
+installed through the separate `hack-next` channel. It runs prepared projects
+inside a Linux VM pool with its own routing and a bounded command set.
 
 ```mermaid
 ---
@@ -69,8 +68,8 @@ flowchart LR
   Repo[".hack/ project"]
   CLI["hack CLI"]
   Repo --> CLI
-  CLI -->|"stable or Linux candidate"| Compose
-  CLI -->|"Apple Silicon candidate default"| Native
+  CLI -->|"hack (default)"| Compose
+  CLI -->|"hack-next on macOS arm64"| Native
 
   subgraph Compose["Compose backend"]
     direction TB
@@ -78,7 +77,7 @@ flowchart LR
     C1 --> GlobalCaddy["Global Caddy + CoreDNS"]
   end
 
-  subgraph Native["Native backend (beta, macOS arm64)"]
+  subgraph Native["Native backend (preview, macOS arm64)"]
     direction TB
     Plan["Config compiler<br/>validate / plan"] --> Exec["hack-native executor"]
     Exec --> Pool["Provider VM pool"]
@@ -97,7 +96,7 @@ plans the project through the config compiler, and runs workloads under a
 foreground owner process that holds the run until it is stopped. Its supported
 commands are whole-project `up` and `restart`, owner-mediated `down`, saved-run
 `ps`, `logs` (live following is under verification), `exec` (interactive on a
-terminal since next.17) and finite `run`. See
+terminal) and finite `run`. See
 [the native backend guide](guides/native-candidate.md) and
 [native authored commands](reference/native-authored-commands.md). A Compose flag
 in these docs does not imply native support.
@@ -328,8 +327,8 @@ flowchart LR
 The daemon treats the container runtime as ephemeral: it fingerprints the engine,
 detects resets, performs one bounded refresh, and marks cached state stale with
 `runtime_*` metadata when the runtime is unavailable. Scripted and noninteractive
-commands never autostart it. v5 prerelease launchers (`hack-next`, `hack-v5`)
-never autostart it either, because autostart would run the stable daemon on PATH;
+commands never autostart it. The native preview launchers (`hack-next`, `hack-v5`)
+never autostart it either, because autostart would run the `hack` daemon on PATH;
 `hack doctor --fix` under those launchers skips its hackd repair and names the
 command to run yourself. On macOS the launchd service belongs to the default
 `~/.hack` root only; an isolated `HACK_HOME` runs hackd directly.
@@ -345,12 +344,7 @@ directories others cannot replace, and it refuses to start when the directory
 cannot be made private. The same goes one level down (`gateway/`). Once the directory
 is private, hackd refuses to start if it holds anything it did not create
 (another account's entry, a symlink, a hard-linked file), and it removes
-group and other write from its own logs and pid file. The gateway token store
-is written owner-only (`0600`). A store that others could write, such as one
-written before this under umask `0002`, is not used: the gateway accepts no
-token from it until you remove it and issue tokens again
-(`rm ~/.hack/daemon/gateway/tokens.json && hack x gateway token-create`; the
-gateway is an unsupported retained surface). Closing the terminal, or an agent
+group and other write from its own logs and pid file. Closing the terminal, or an agent
 harness killing the process group that ran the command, does not stop it. It does
 not survive logout or reboot. For that, install it as a login service with
 `hack daemon install`:
@@ -1235,7 +1229,7 @@ qualify the installed binary, real filesystems or an application.
 
 ## Key design choices
 
-- Compose provides the execution backend for stable v4 and the Linux prerelease.
+- Compose is the default execution backend on every platform.
 - Caddy routes by container label, so no project carries reverse-proxy config.
 - CoreDNS gives containers the same `*.hack.local` namespace as the host.
 - Logs default to `docker compose logs` for speed; Loki holds history and filtering.
@@ -1248,5 +1242,6 @@ qualify the installed binary, real filesystems or an application.
 
 Remote, gateway, node and dispatch code, the extension dispatcher and the macOS
 app remain in the repository for explicit maintenance. They are outside the
-supported local CLI and are hidden from default help. See
+supported local CLI; the remote, gateway, node and dispatch commands are hidden
+from default help. See
 [unsupported retained surfaces](extensions.md).

@@ -305,17 +305,17 @@ for (const invalid of [
   }
 }
 
-/** Keep the upgrade checklist published, with its current-source citations intact. */
-const upgradeChecklist = await Bun.file(
-  resolve(v5Root, "guides/upgrade-from-v4.md")
-).text();
+/** One upgrade guide: the stable path, with the assistant, migration and rollback. */
+const upgradeGuide = await Bun.file(resolve(v5Root, "upgrade.md")).text();
 for (const fact of [
-  "to be confirmed in the dogfood run",
-  "HACK_RUNTIME_BACKEND=compose",
-  "26a142921c9b9aeb8821b7e0a19c2cfb3be0189f/docs/guides/v5-dogfooding.md",
+  "brew upgrade hack-dance/tap/hack",
+  "hack upgrade check",
+  "hack upgrade snapshot",
+  "hack env migrate --apply",
+  "hack upgrade rollback --rollback-manifest",
 ]) {
-  if (!upgradeChecklist.includes(fact)) {
-    throw new Error(`Upgrade checklist contract missing: ${fact}`);
+  if (!upgradeGuide.includes(fact)) {
+    throw new Error(`Upgrade guide contract missing: ${fact}`);
   }
 }
 const guideNavigation: unknown = JSON.parse(
@@ -327,10 +327,13 @@ if (
     guideNavigation !== null &&
     "pages" in guideNavigation &&
     Array.isArray(guideNavigation.pages) &&
-    guideNavigation.pages.includes("upgrade-from-v4")
+    guideNavigation.pages.includes("breaking-changes") &&
+    !guideNavigation.pages.includes("upgrade-from-v4")
   )
 ) {
-  throw new Error("Upgrade checklist missing from guide navigation");
+  throw new Error(
+    "Guide navigation must list breaking changes and no second upgrade guide"
+  );
 }
 
 /** v5 explains the Compose examples and the candidate backend selection. */
@@ -341,7 +344,15 @@ for (const [file, facts] of [
     ["Compose backend", "native backend", "HACK_RUNTIME_BACKEND=native"],
   ],
   ["upgrade.md", ["Compose", "native", "Retired", "Hack Tickets", "dashboard"]],
-  ["install.md", ["HACK_RUNTIME_BACKEND=compose", "hack global install"]],
+  [
+    "install.md",
+    [
+      "brew install hack-dance/tap/hack",
+      "releases/latest/download/hack-install.sh",
+      "HACK_RUNTIME_BACKEND=compose",
+      "hack global install",
+    ],
+  ],
 ] as const) {
   const text = await Bun.file(resolve(v5Root, file)).text();
   for (const fact of facts) {

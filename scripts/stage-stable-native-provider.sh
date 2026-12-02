@@ -2,7 +2,7 @@
 # Reuse the exact runtime pin. Re-signing any member would invalidate the pin.
 set -euo pipefail
 bundle=$1
-pins="$bundle/provider-pins.json"
+pins=packages/runtime-core/provider-pins.json
 url=$(jq -er .smolvm.url "$pins")
 digest=$(jq -er .smolvm.archive_sha256 "$pins")
 size=$(jq -er .smolvm.size_bytes "$pins")
@@ -17,5 +17,5 @@ tar -xzf "$archive" -C "$work"
 provider="$work/$(jq -er .smolvm.directory "$pins")"
 codesign --verify --strict "$provider/smolvm-bin"
 codesign --verify --strict "$provider/lib/libkrun.dylib"
-codesign --display --entitlements - "$provider/smolvm-bin" > "$work/entitlements.plist"
+codesign --display --entitlements - --xml "$provider/smolvm-bin" > "$work/entitlements.plist"
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/entitlements.plist")" = true

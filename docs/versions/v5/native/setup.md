@@ -51,9 +51,23 @@ existing input set. Run `native setup --accept-downloads` to add Caddy later.
 
 Run setup from a Compose project in a terminal to grant its directory to the VM.
 Setup asks separately before creating the first machine settings file. A source
-share includes ignored files. For a second folder, stop the projects using the
-pool, start the second project, then start the first again. Both roots are then
-mounted on the same boot. If the two projects need more bridge sockets than the
+share includes ignored files.
+
+To run several granted checkouts together, prepare their folders before the next
+boot. Once the first project has created the development pool, run ordinary
+`down` in each running project to keep its data. Then, for each additional root:
+
+```sh
+"$CANDIDATE" native prepare-share --path "$PROJECT_B"
+"$CANDIDATE" native prepare-share --path "$PROJECT_C"
+```
+
+The first missing folder stops the pool if it is running and idle. Subsequent
+folders are added while it is stopped. Preparing a folder starts no services or
+hooks. A folder already in the share set can be prepared again while its peers
+are running. Start the prepared projects in any order with `up -d`; they can
+use the same boot. Adding an unprepared folder while a peer runs still requires
+a stop. If the two projects need more bridge sockets than the
 pool has free, stop a project using those sockets with `down`. Stopping a
 project releases its slots. It cannot increase the total number of sockets the
 pool was created with. A project that exceeds that total needs fewer routes or

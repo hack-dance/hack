@@ -34,7 +34,7 @@ import {
 import { mkdirOwnedFixture } from "./helpers/owned-fixture.ts";
 
 /**
- * HACK-1952: each launcher version has its own native home, and the project's run
+ * HACK-1952: when independently installed homes use the same project, its run
  * mapping names the home that wrote it. Two isolated homes share one checkout here;
  * nothing starts a runtime.
  */

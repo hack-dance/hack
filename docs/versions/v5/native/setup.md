@@ -1,11 +1,13 @@
 # Prepare the native runtime
 
-Use the prerelease frontend's `native setup` command. Setup success does not
-establish real-VM or application acceptance. Use an Apple Silicon Mac, a
-disposable project and synthetic data. Read [the limits](limits.md) first.
+The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
+runtime with `hack-next native setup`. Setup success does not prove that a VM
+or your application works. Use a disposable project and synthetic data. Read
+[the limits](limits.md) first.
 
-After [installing the prerelease](../install.md), use the same frontend for setup
-and project commands. Its launcher selects the version's private native home:
+After [installing `hack-next`](../install.md#try-the-native-preview), use the
+same launcher for setup and project commands. It selects the version's private
+native home:
 
 ```sh
 CANDIDATE="$HOME/.hack-next/bin/hack-next"
@@ -115,7 +117,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
   --builder /absolute/docker-buildx
 ```
 
-Without `--builder`, offline setup works as before and reports
+Without `--builder`, offline setup still succeeds and reports
 `builder: "not_prepared"`. To add the image builder to a home that is already set
 up, run the command with `--builder`; the three other inputs are not read again.
 `--builder` is accepted only together with them.
@@ -128,7 +130,7 @@ for filenames and recovery details.
 
 ## Manual homes
 
-Manual bundle users run the adjacent `hack-v5 native setup`. Its default home is
+Users of a manual bundle (see the [preview channel guide](../../guides/candidate-install.md)) run the adjacent `hack-v5 native setup`. Its default home is
 `$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
 `HACK_NATIVE_HOME` overrides that default. Managed `hack-next` instead keeps its
 version's receipt-owned home and refuses a differing override.
@@ -140,7 +142,7 @@ move receipts, disks or project data. Keep each home with its matching executor.
 
 ## Older setup-only homes
 
-If you ran next.16's `runtime setup` and never started a project, finish setup,
+This applies only to a `hack-next` home from next.16. If you ran next.16's `runtime setup` and never started a project, finish setup,
 run `up` then `down` with that same next.16 launcher, and confirm its runtime is
 `stopped` before upgrading or uninstalling. Older executors cannot prove
 setup-only quiescence; do not delete receipts to bypass a refusal. See the

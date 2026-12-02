@@ -39,9 +39,10 @@ drift. Review each repair before `hack doctor --fix`.
 
 ## Native backend
 
-Native execution needs more than `hack init`: a prepared native runtime, an
-explicitly adapted project and a private native home. Read
-[Try the native backend](../native/try-it.md) first. `hack config validate`,
+The native backend is an opt-in preview for Apple Silicon Macs. It needs more
+than `hack init`: a prepared native runtime, an explicitly adapted project and a
+private native home. Read [Try native on Apple Silicon](../native/start.md)
+first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).
 Installing v5 does not convert a Compose project or move its data.

@@ -139,7 +139,9 @@ pub struct HackApp {
     pub(crate) tab: usize,
     pub(crate) config: crate::config_view::ConfigPane,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
-    pub(crate) sidebar_menu: Option<String>,
+    /// The sidebar service row whose actions menu is open: instance and
+    /// service, since several open copies can list the same service name.
+    pub(crate) sidebar_menu: Option<(InstanceKey, String)>,
     /// The sidebar's Archived group is expanded.
     pub(crate) archived_open: bool,
     /// Open project and copy rows in the sidebar, apart from the selection.

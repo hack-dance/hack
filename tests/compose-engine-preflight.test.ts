@@ -12,6 +12,7 @@ import {
   preflightComposePlugin,
   preflightSharedNetworks,
   sharedExternalNetworks,
+  stoppedGlobalProxyError,
 } from "../src/lib/compose-engine-preflight.ts";
 import type { ComposePsProcessResult } from "../src/lib/compose-ps-result.ts";
 import { ProjectEnvKeyMissingError } from "../src/lib/project-env-config.ts";
@@ -477,5 +478,28 @@ describe("preflight environment", () => {
     });
     expect(error?.code).toBe("E_DOCKER_UNAVAILABLE");
     expect(error?.message).not.toContain("project-secret-value");
+  });
+});
+
+test("a stopped global proxy is distinguished from an absent or replaced container", async () => {
+  const probe = (stdout: string) =>
+    stoppedGlobalProxyError({
+      run: (argv) => {
+        expect(argv).toContain(
+          "label=com.docker.compose.project=hack-dev-proxy"
+        );
+        expect(argv).toContain("label=com.docker.compose.oneoff=False");
+        return Promise.resolve({ exitCode: 0, stdout, stderr: "" });
+      },
+    });
+  expect(await probe("")).toBeNull();
+  expect(
+    await probe("caddy exited\ncaddy running\ncoredns running")
+  ).toBeNull();
+  expect(await probe("caddy exited\ncoredns exited")).toMatchObject({
+    code: "E_GLOBAL_INFRA_DOWN",
+    message: expect.stringContaining(
+      "Global proxy is stopped (caddy, coredns). Run `hack global up`"
+    ),
   });
 });

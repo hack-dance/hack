@@ -317,6 +317,7 @@ import {
   type ComposeEnginePreflightDeps,
   preflightComposeEngine,
   preflightSharedNetworks,
+  stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
   composeEnvOverridePath,
@@ -9609,7 +9610,8 @@ async function runResolvedComposeUp({
         },
         deps: preflightDeps,
         redactValues: preflightRedactValues,
-      }));
+      })) ??
+      (await stoppedGlobalProxyError(preflightDeps));
     if (preflightRefusal !== null) {
       throw preflightRefusal;
     }
@@ -13093,6 +13095,12 @@ async function runTargetedServiceRestart(opts: {
     env: envOverrides.env,
   });
   await engine.capture();
+  const stoppedProxy = await stoppedGlobalProxyError(
+    composeEnginePreflightDeps(envOverrides.env)
+  );
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   await assertRegistryCredentialsAvailable({
     projectRoot: opts.project.projectRoot,
     composeFile: opts.project.composeFile,
@@ -13691,6 +13699,12 @@ async function runLocalRestart({
     projectDir: project.projectDir,
   });
   const captured = await engine.capture();
+  const stoppedProxy = await stoppedGlobalProxyError(
+    composeEnginePreflightDeps(preflightEnv.env)
+  );
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   const assertEngine = engine.verify;
   await assertRegistryCredentialsAvailable({
     projectRoot: project.projectRoot,

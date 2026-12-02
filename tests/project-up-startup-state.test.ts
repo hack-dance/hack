@@ -267,6 +267,7 @@ const enginePreflightMock = await registerScopedModuleMock({
   overrides: {
     preflightComposeEngine: () => Promise.resolve(null),
     preflightSharedNetworks: () => Promise.resolve(null),
+    stoppedGlobalProxyError: () => Promise.resolve(null),
   },
 });
 

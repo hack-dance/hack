@@ -4,16 +4,16 @@ The Hack desktop app is a window over the `hack` CLI. It shows every project on
 your machine, its state and its services, and it gives you buttons for the
 commands you run most.
 
-It is an **unsupported preview**. No release or installer ships it yet, and you
-do not need it to use Hack. To try it, build it from the repository; see
+It is an **unsupported preview**. No Hack release or installer includes it, and
+you do not need it to use Hack. To try it, build it from the repository; see
 [the app's README](https://github.com/hack-dance/hack/blob/next/apps/desktop/README.md).
 It needs macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
 
 ## What it is
 
 The app saves its window layout and which CLI you chose. It holds resource
-history in memory and holds no credentials. For every action it runs `hack` as you, exactly
-as you would in a terminal.
+history in memory and holds no credentials. For every action it runs `hack` as
+you, exactly as you would in a terminal.
 
 ```mermaid
 ---
@@ -43,6 +43,9 @@ in the Stats charts while the app is open.
 | Logs tab | Live logs with pause, search and a filter for one service. | `hack logs --json` |
 | Files tab | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
+| Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
+| Configuration | A small form for a few project and global settings. | `hack config get`, `set` (`--global`) |
+| Changes | Which Hack files in the checkout are modified or untracked. | `git status` on `.hack/` |
 | Terminal panel | Log and shell tabs inside the window. On Linux, only in a build with the `terminal` feature. | `hack logs --pretty`, shells |
 | Setup | A step-by-step flow for the CLI, `hackd`, Docker, local domains, HTTPS, and optional start at login. Passing checks advance automatically. | read-only checks and explicit Run actions |
 | Doctor | Machine checks once, and project checks for each registered checkout. | `hack doctor --json` |
@@ -68,26 +71,26 @@ starts fresh each time you open the app or switch CLI installations.
 The app looks for two installs:
 
 - stable `hack` on your `PATH`;
-- the prerelease `hack-next`, on your `PATH` or at `~/.hack-next/bin/hack-next`.
+- the `hack-next` [native preview](../install.md#try-the-native-preview)
+  channel, on your `PATH` or at `~/.hack-next/bin/hack-next`.
 
 It offers only an install that no other user on the machine can change. Among
 compatible Hack 5 installs, it prefers the one you chose last time, then stable,
 then the prerelease. If the installed CLI is too old, Setup names its version
-and shows the later steps as blocked. The status bar names the CLI in use, for
-example `hack-next 5.0.0-next.19 · prerelease`. It offers a switch when another
+and shows the later steps as blocked. The status bar names the CLI in use and
+its channel, `stable` or `prerelease`. It offers a switch when another
 compatible install was confirmed. If no CLI was found, use **Set up Hack** in
 the main pane to check your install.
 
 The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
-and reads that one. This matters with a prerelease: `hack-next` keeps its own
+and reads that one. This matters with the preview channel: `hack-next` keeps its own
 `hackd` and its own project list, apart from stable. If the app shows no
 projects, check which CLI the status bar names.
 
 Your choice is saved in the app's settings file
 (`~/Library/Application Support/dance.hack.desktop/settings.json` on macOS,
 `$XDG_CONFIG_HOME/hack-desktop/settings.json` elsewhere, by default under
-`~/.config`). No environment
-variable selects the CLI.
+`~/.config`). No environment variable selects the CLI.
 
 When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
@@ -116,9 +119,9 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   again after 60 seconds, and when you change overlay, scope, tab or project, or
   the window is hidden or loses focus.
 - **Copy** puts one value on the clipboard and clears it after 60 seconds, or
-  when the app quits sooner, if it is still there. On macOS the copied item is marked concealed, so clipboard
-  managers that follow that convention do not record it. Linux has no such
-  convention.
+  when the app quits sooner, if it is still there. On macOS the copied item is
+  marked concealed, so clipboard managers that follow that convention do not
+  record it. Linux has no such convention.
 - **Edit** and **+ Variable** open an editor that shows the exact command Save
   runs, for example
   `hack env add API_TOKEN --secret --value-stdin --env staging --service api`.
@@ -137,6 +140,12 @@ The project pane shows the highest-priority follow-up. Dismiss it until the
 check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
+Setup shows the selected CLI, its version and the backend. The Docker step
+names the installed engine and offers **Skip — I only use native projects**.
+If Desktop refuses a Compose plugin, the Compose row names the path, reason
+and remedy. Docker engine, DNS and certificate rows show the selected CLI's
+results for their own checks.
+
 In a build with the terminal panel, **Run** opens that panel. **Fix all** runs
 available repairs one at a time and checks each result before continuing. It
 stops when a repair fails, a check cannot confirm it, or you choose **Stop**.
@@ -149,27 +158,29 @@ The **Upgrade** row opens the same review the CLI gives you before a v4 to v5
 upgrade.
 
 - **Check** is read-only. It shows the CLI's verdict, each blocker, each check
-  that could not run, and the plan, one row per step. You copy a step's command
-  and run it yourself.
+  that could not run, and the plan, one row per step. **Copy** copies a step's
+  command. **Run** opens it in the terminal panel, in a build that has one.
 - **Save snapshot** keeps a private copy of the files an upgrade changes.
 - **Review findings** is read-only. It lists what cannot be applied safely, and
   why.
 - **Restore** lists the snapshots and asks before it restores one. It never
   overwrites a file that changed since the snapshot.
 
-The app does not apply the upgrade. Run `hack upgrade apply` in a terminal. See
+The app never runs a whole `hack upgrade apply` on its own. See
 [Upgrade from v4](../upgrade.md).
 
 ## What it never does
 
-- It never runs `hack upgrade apply`, and it never installs a new version.
-- It never runs a Doctor fix. It shows the finding and the command.
+- It never runs a repair, an upgrade step or an update on its own. Doctor
+  fixes, upgrade plan steps and the update command run only when you press
+  **Run** or **Fix all**, in the terminal panel, where you see the command.
 - It never changes always-on projects. Use `hack autostart`.
 - Its setup checks only read. The only `hackd` actions it runs itself are
   `hack daemon start`, `hack daemon install`, and `hack daemon restart` for a
   `hackd` older than the CLI, each when you press its button.
-- It never asks for an administrator password. A step that needs one, such as
-  `hack global install` or `hack global trust`, opens in your own terminal.
+- It never asks for an administrator password itself. A step that needs one,
+  such as `hack global install` or `hack global trust`, runs in a terminal and
+  you type the password at the system prompt there.
 - It never puts a secret value in a command argument, a log or an error
   message.
 - It never uses a `hack` that another user on the machine could change.

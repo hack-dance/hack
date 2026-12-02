@@ -8,8 +8,8 @@ Plain `hack version` and `hack --version` keep their text output.
 {
   "ok": true,
   "data": {
-    "version": "5.0.0-next.1",
-    "channel": "next",
+    "version": "5.0.0",
+    "channel": "stable",
     "install_kind": "standalone",
     "backend": "compose",
     "binary_path": "/example/bin/hack",

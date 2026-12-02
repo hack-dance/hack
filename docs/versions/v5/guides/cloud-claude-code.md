@@ -2,14 +2,8 @@
 
 > **Not run yet.** This page follows the provider's documentation as read on
 > 2026-11-18 ([cloud environments](https://code.claude.com/docs/en/cloud-environments)).
-> The recipe below was written before v5 published a Linux archive, so its
-> install line uses a `hack` binary you supply. `5.0.0-next.24` publishes Linux x86_64 and arm64
-> archives with the Compose backend: you can install the prerelease as
-> described in [Install](../install.md) instead. Neither way has been run here.
-> The installer puts the launcher at `$HOME/.hack-next/bin/hack-next` and
-> does not change `PATH`, so a new shell has no `hack` command. If you install
-> the prerelease, call the launcher by that path wherever the recipe below writes `hack`.
-> See [Any Linux machine with Docker](cloud-linux-docker.md#steps).
+> The install step is the one in
+> [Any Linux machine with Docker](cloud-linux-docker.md#steps).
 
 Each cloud session is an Ubuntu 24.04 x86_64 VM that runs as root, with
 `docker`, `dockerd` and `docker compose` installed. The default network
@@ -35,9 +29,8 @@ set, and its result is cached): pre-pull large images so new sessions have them.
 
 **Session hook** in the repository's `.claude/settings.json`. It runs on every
 session start and resume, also in local sessions, so the script exits at once
-outside the cloud. It installs `hack` from a path in the repository (the
-recipe predates the published Linux archive; see the note at the top) and
-starts the project:
+outside the cloud. It installs `hack` with the release installer on first start
+and starts the project:
 
 ```json
 {
@@ -66,10 +59,10 @@ starts the project:
 [ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || exit 0
 set -eu
 cd "$CLAUDE_PROJECT_DIR"
-command -v hack >/dev/null || { gunzip -c .hack-bin/hack.gz > /usr/local/bin/hack && chmod 0755 /usr/local/bin/hack; }
+[ -x "$HOME/.hack/bin/hack" ] || curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | HACK_INSTALL_NONINTERACTIVE=1 bash
+export PATH="$HOME/.hack/bin:$PATH"
 pgrep -x dockerd >/dev/null || (dockerd >/var/log/dockerd.log 2>&1 &)
 for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
-export HACK_RUNTIME_BACKEND=compose
 hack config set --global proxy.bind_address 127.0.0.1
 hack global install --no-interactive
 hack up --detach --no-interactive --json

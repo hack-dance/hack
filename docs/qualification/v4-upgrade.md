@@ -90,7 +90,7 @@ and verify resume and rollback. The historical upgrade fixture exercises
 compiled current source with synthetic v4 data. Save these results separately
 from the macOS dogfood run.
 
-For dogfood, follow the [Compose pilot](../versions/v5/guides/upgrade-from-v4.md#3-choose-the-version-and-installation-path)
+For dogfood, follow the [upgrade guide](../versions/v5/upgrade.md#2-upgrade-the-cli)
 on a disposable copy of a v4.3.0 project with a linked worktree, managed env and
 data backed by a retained volume. Verify a synthetic application marker and the
 expected env keys in the primary and worktree under v4.3.0. Take a private backup of the project

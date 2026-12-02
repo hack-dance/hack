@@ -1,8 +1,8 @@
 # Native backend (beta)
 
 The native backend is a second way for Hack to run your project. It is a beta for
-Apple Silicon Macs. Stable `hack` uses Compose. The current `hack-next`
-prerelease selects native on Apple Silicon macOS and Compose on Linux.
+Apple Silicon Macs. Stable `hack` uses Compose. The separate `hack-next` preview
+channel selects native on Apple Silicon macOS.
 
 ## What it is
 
@@ -102,8 +102,6 @@ What you give up today:
 - Following logs live as a verified native capability. `hack logs --follow` is
   available for testing; real-VM acceptance for authored and adopted projects
   is still pending.
-- Interactive shells in a container on next.16 and earlier. Since next.17,
-  `hack exec SERVICE -- /bin/sh` is interactive on a terminal.
 - UDP ports.
 - Automatic restart for services that publish a port.
 - Setup-free first use. Run `hack native setup` once per installed version;

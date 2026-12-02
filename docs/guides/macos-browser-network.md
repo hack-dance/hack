@@ -32,12 +32,12 @@ If you prefer not to grant the permission, use a name outside `.local`:
   project's `<project>.hack.gy` alias. `hack open` prefers it automatically;
   `hack open --prefer alias` requires it.
 - **Custom suffix:** choose a dedicated suffix under `hack.gy`, for example
-  `dev.hack.gy`. With the native candidate, run
-  `hack global dns preview --domain dev.hack.gy` and then
+  `dev.hack.gy`. On Compose (the default), run
+  `hack config set --global default_domain <suffix>` and then
+  `hack global install` (see [Initialize a project](init-project.md)). On the
+  native preview, run `hack global dns preview --domain dev.hack.gy` and then
   `hack global dns activate --domain dev.hack.gy`
-  (see [native candidate DNS](native-candidate.md)). With the Docker-backed
-  stack, set `hack config set --global default_domain <suffix>` and run
-  `hack global install` (see [Initialize a project](init-project.md)).
+  (see [native candidate DNS](native-candidate.md)).
   Existing project hosts are not migrated automatically.
 
 Avoiding `.local` avoids only the name-based rule. Address-based checks still

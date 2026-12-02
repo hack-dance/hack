@@ -24,11 +24,11 @@ Test harness details: [TESTING.md](TESTING.md). Doctor's tool audit:
 
 ## Build, run and test
 
-Rust **1.98.1**, pinned for this workspace only by `rust-toolchain.toml`
-(rustup) and `mise.toml` (mise). The repo root keeps its own pin. macOS 15+, or
-Linux with Wayland or X11 and Vulkan. Linux build packages: `clang
-libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
-libssl-dev libzstd-dev libvulkan-dev`.
+Run Cargo from `apps/desktop` so rustup or mise selects the workspace compiler
+from `rust-toolchain.toml`. The repo root keeps its own pin. Use macOS 15+ or
+Linux with Wayland or X11 and Vulkan. On Linux, install `clang`,
+`libfontconfig-dev`, `libwayland-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`,
+`libssl-dev`, `libzstd-dev` and `libvulkan-dev`.
 
 ```sh
 cd apps/desktop

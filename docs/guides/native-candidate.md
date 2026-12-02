@@ -3009,6 +3009,14 @@ notices that its provider's process is gone and ends as for an ended boot, and
 with the recorded provider proven gone by its identity), say so in one line, and
 continue as after any pool stop (HACK-2579).
 
+The full provider pin qualification checks database contents after a VM crash. Its
+PostgreSQL fixture inserts a unique row into the named volume with `fsync` and
+`synchronous_commit` enabled. As soon as PostgreSQL acknowledges the commit, the
+test verifies and kills the fixture's provider process. After pool recovery,
+`down --recover` and `up -d`, it requires a different guest boot, the same machine
+disks, and both the original and freshly committed rows. The host stays running
+throughout this test. See step 11 in `scripts/qualify-provider-pin.ts`.
+
 This also covers a run that `hack down` had already stopped with its data kept
 while the pool kept running, when the provider dies afterwards: killed, crashed, or
 the Mac restarted before the pool went idle (HACK-2730). `runtime recover` records

@@ -10,6 +10,10 @@ on:
       - src/lib/lifecycle-runtime.ts
       - src/commands/project-autostart-*.ts
       - src/lib/autostart-*.ts
+      - src/lib/project-runtime-state.ts
+      - src/lib/compose-project-name.ts
+      - src/lib/project.ts
+      - src/lib/logs.ts
       - src/daemon/autostart.ts
       - tests/autostart-lifecycle-intent.test.ts
       - tests/helpers/autostart-docker-trust-preload.ts
@@ -39,6 +43,10 @@ on:
       - src/lib/lifecycle-runtime.ts
       - src/commands/project-autostart-*.ts
       - src/lib/autostart-*.ts
+      - src/lib/project-runtime-state.ts
+      - src/lib/compose-project-name.ts
+      - src/lib/project.ts
+      - src/lib/logs.ts
       - src/daemon/autostart.ts
       - tests/autostart-lifecycle-intent.test.ts
       - tests/helpers/autostart-docker-trust-preload.ts

@@ -40,6 +40,7 @@ type LifecycleTailHandle = {
 };
 
 export interface DockerComposeLogsParams {
+  readonly onUnreadableDriver?: () => Promise<number>;
   readonly composeFile: string;
   readonly cwd: string;
   readonly follow: boolean;
@@ -57,9 +58,35 @@ export interface DockerComposeLogsParams {
   readonly lifecycle?: LifecycleCompanionOptions;
 }
 
+function composeLogFailure(opts: DockerComposeLogsParams) {
+  let unreadable = false;
+  return {
+    stderr(line: string, write: (line: string) => void) {
+      if (
+        opts.onUnreadableDriver &&
+        !line.includes("|") &&
+        line
+          .trimEnd()
+          .toLowerCase()
+          .endsWith("configured logging driver does not support reading")
+      ) {
+        unreadable = true;
+      } else {
+        write(line);
+      }
+    },
+    async finish(code: number) {
+      return code !== 0 && unreadable && opts.onUnreadableDriver
+        ? await opts.onUnreadableDriver()
+        : code;
+    },
+  };
+}
+
 export async function dockerComposeLogsPlain(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -116,7 +143,8 @@ export async function dockerComposeLogsPlain(
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => process.stderr.write(`${line}\n`),
+        onLine: (line) =>
+          failure.stderr(line, (value) => process.stderr.write(`${value}\n`)),
       })
     : Promise.resolve();
 
@@ -142,7 +170,7 @@ export async function dockerComposeLogsPlain(
   ]);
 
   if (composeExitCode !== null) {
-    return composeExitCode;
+    return await failure.finish(composeExitCode);
   }
   return lifecycleExitCode;
 }
@@ -150,6 +178,7 @@ export async function dockerComposeLogsPlain(
 export async function dockerComposeLogsPretty(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -230,13 +259,14 @@ export async function dockerComposeLogsPretty(
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => {
-          const rewritten = rewriteComposePrefix({
-            line,
-            projectName: opts.projectName,
-          });
-          stderrGrouper.handleLine(rewritten);
-        },
+        onLine: (value) =>
+          failure.stderr(value, (line) => {
+            const rewritten = rewriteComposePrefix({
+              line,
+              projectName: opts.projectName,
+            });
+            stderrGrouper.handleLine(rewritten);
+          }),
       })
     : Promise.resolve();
 
@@ -265,7 +295,7 @@ export async function dockerComposeLogsPretty(
   stderrGrouper.flush();
 
   if (composeExitCode !== null) {
-    return composeExitCode;
+    return await failure.finish(composeExitCode);
   }
   return lifecycleExitCode;
 }
@@ -273,6 +303,7 @@ export async function dockerComposeLogsPretty(
 export async function dockerComposeLogsJson(
   opts: DockerComposeLogsParams
 ): Promise<number> {
+  const failure = composeLogFailure(opts);
   const composeProc = await spawnComposeLogs({
     composeFile: opts.composeFile,
     cwd: opts.cwd,
@@ -361,7 +392,8 @@ export async function dockerComposeLogsJson(
     ? consumeComposeStream({
         stream: composeProc.stderr ?? null,
         output: "stderr",
-        onLine: (line) => stderrGrouper.handleLine(line),
+        onLine: (line) =>
+          failure.stderr(line, (value) => stderrGrouper.handleLine(value)),
       }).then(() => stderrGrouper.flush())
     : Promise.resolve();
 
@@ -386,7 +418,10 @@ export async function dockerComposeLogsJson(
     lifecycleHandle?.stderrTask ?? Promise.resolve(),
   ]);
 
-  const exitCode = composeExitCode ?? lifecycleExitCode;
+  const exitCode =
+    composeExitCode === null
+      ? lifecycleExitCode
+      : await failure.finish(composeExitCode);
   if (opts.streamContext) {
     writeLogStreamEvent({
       event: buildLogStreamEndEvent({

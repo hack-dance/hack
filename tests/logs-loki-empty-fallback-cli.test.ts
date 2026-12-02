@@ -47,7 +47,7 @@ let projectRoot: string;
 let capture: string;
 let lokiStreams: unknown[] = [];
 /** When set, query_range answers with this failure instead of streams. */
-let lokiFailure: "http-500" | "malformed-json" | null = null;
+let lokiFailure: "http-500" | "malformed-json" | "not-ready" | null = null;
 const lokiQueries: string[] = [];
 const tailQueries: string[] = [];
 const tailSockets: { close: () => void }[] = [];
@@ -61,7 +61,9 @@ beforeAll(() => {
     fetch(request, server) {
       const url = new URL(request.url);
       if (url.pathname === "/ready") {
-        return new Response("ready");
+        return new Response("ready", {
+          status: lokiFailure === "not-ready" ? 503 : 200,
+        });
       }
       if (url.pathname === "/loki/api/v1/tail") {
         tailQueries.push(url.searchParams.get("query") ?? "");
@@ -483,4 +485,72 @@ test("an HTTP error whose body breaks mid-read still ends the --json stream last
   } finally {
     broken.stop(true);
   }
+}, 60_000);
+
+async function configureUnreadableDriver() {
+  const composeFile = join(projectRoot, ".hack", "docker-compose.yml");
+  await writeFile(
+    composeFile,
+    `name: oneshot\n${await readFile(composeFile, "utf8")}`
+  );
+
+  await writeFile(
+    join(projectRoot, ".hack", "hack.config.json"),
+    JSON.stringify({
+      name: "oneshot",
+      logs: { snapshot_backend: "compose" },
+    })
+  );
+  await writeFile(
+    join(root, "bin", "docker"),
+    STUB.replace(
+      `printf "%s\\n" "${COMPOSE_LINE}"; exit 0`,
+      'echo "Error response from daemon: configured logging driver does not support reading" >&2; exit 1'
+    )
+  );
+}
+
+test("an unreadable Compose driver falls back to the same Loki service in one JSON stream", async () => {
+  await configureUnreadableDriver();
+  lokiStreams = [
+    {
+      stream: { project: "oneshot", service: "migrate" },
+      values: [[String(BigInt(Date.now()) * 1_000_000n), "found in Loki"]],
+    },
+  ];
+  const result = await runLogs(["--json", "--no-follow", "migrate"]);
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(result.stderr).toContain("Reading from Loki instead");
+  expect(await composeLogsCalls()).toHaveLength(1);
+  expect(lokiQueries).toEqual(['{project="oneshot",service="migrate"}']);
+  const events = result.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(events.map((event) => event.type)).toEqual(["start", "log", "end"]);
+  expect(events[1]).toMatchObject({
+    backend: "loki",
+    entry: { message: "found in Loki" },
+  });
+}, 60_000);
+
+test("an unreadable driver with Loki down names the global recovery command", async () => {
+  await configureUnreadableDriver();
+  lokiFailure = "not-ready";
+  const result = await runLogs(["--no-follow", "migrate"]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain("Loki is unreachable");
+  expect(result.stderr).toContain("hack global up");
+  expect(await composeLogsCalls()).toHaveLength(1);
+  expect(lokiQueries).toEqual([]);
+}, 60_000);
+
+test("forced Compose reports the driver error directly", async () => {
+  await configureUnreadableDriver();
+  const result = await runLogs(["--compose", "--no-follow", "migrate"]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr).toContain(
+    "configured logging driver does not support reading"
+  );
+  expect(lokiQueries).toEqual([]);
 }, 60_000);

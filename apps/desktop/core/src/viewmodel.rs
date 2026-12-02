@@ -227,6 +227,9 @@ pub struct ListView {
 /// A registry entry for a folder that no longer exists.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ArchivedRow {
+    /// The instance this row hides from the list; `None` for a worktree
+    /// with no instance. An archived project hides every one of its keys.
+    pub key: Option<InstanceKey>,
     pub project: String,
     /// `None` for the project itself; the branch for a branch instance or
     /// worktree.
@@ -690,6 +693,7 @@ impl AppModel {
                 };
                 self.remember_shells(&s);
                 self.snapshot = Some(s);
+                self.leave_archived_selection();
                 if self.selected_service.as_ref().is_some_and(|service| {
                     self.selected.as_ref() != Some(&service.instance)
                         || self.selected_row().is_none_or(|row| {
@@ -1063,6 +1067,36 @@ impl AppModel {
         instance_row(self.snapshot.as_ref()?, self.selected.as_ref()?)
     }
 
+    /// An archived instance has no row in the list, so it cannot stay
+    /// selected (or be picked first at startup): select its project's base
+    /// instance if that is listed, otherwise the first listed project.
+    fn leave_archived_selection(&mut self) {
+        let Some(selected) = self.selected.clone() else {
+            return;
+        };
+        let list = self.list();
+        let hidden = |key: &InstanceKey| {
+            list.archived.iter().any(|a| {
+                a.key.as_ref().is_some_and(|archived| {
+                    archived == key || (archived.is_main() && archived.project == key.project)
+                })
+            })
+        };
+        if !hidden(&selected) {
+            return;
+        }
+        let base = InstanceKey::project(selected.project.clone());
+        self.selected = if !selected.is_main() && !hidden(&base) {
+            Some(base)
+        } else {
+            list.running
+                .iter()
+                .chain(&list.stopped)
+                .map(|row| row.key.clone())
+                .next()
+        };
+    }
+
     #[must_use]
     pub fn list(&self) -> ListView {
         let mut banners = Vec::new();
@@ -1145,6 +1179,7 @@ impl AppModel {
                         && b.running_services == 0;
                     if gone {
                         archived.push(ArchivedRow {
+                            key: Some(b.key.clone()),
                             project: p.name.clone(),
                             branch: Some(b.branch.clone()),
                             path: b.checkout.clone(),
@@ -1179,6 +1214,7 @@ impl AppModel {
                     let gone = p.checkout_gone(path);
                     if gone {
                         archived.push(ArchivedRow {
+                            key: None,
                             project: p.name.clone(),
                             branch: worktree.branch.clone(),
                             path: Some(path.clone()),
@@ -1217,6 +1253,7 @@ impl AppModel {
                     // its branch rows are archived with it.
                     archived.retain(|a| a.project != p.name);
                     archived.push(ArchivedRow {
+                        key: Some(row.key.clone()),
                         project: p.name.clone(),
                         branch: None,
                         path: p.repo_root.clone(),
@@ -1675,6 +1712,61 @@ mod tests {
                 .iter()
                 .any(|b| b.branch == "feature-search")
         );
+    }
+
+    #[test]
+    fn an_archived_selection_moves_to_a_listed_project() {
+        let mut m = AppModel::new();
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(fixtures::snapshot(Fixture::GroupedSidebar).unwrap())));
+        m.apply(Event::Select("example-sync".into()));
+        assert_eq!(m.selected_key(), Some(InstanceKey::project("example-sync")));
+        // Its folder disappears and nothing of it runs: archived.
+        let mut snap = fixtures::snapshot(Fixture::GroupedSidebar).unwrap();
+        let row = snap
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "example-sync")
+            .unwrap();
+        "missing".clone_into(&mut row.status);
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(snap)));
+        let selected = m.selected_key().expect("a listed project");
+        let list = m.list();
+        assert!(list.archived.iter().any(|a| a.project == "example-sync"));
+        assert!(
+            list.running
+                .iter()
+                .chain(&list.stopped)
+                .any(|row| row.key == selected),
+            "{selected:?} is listed"
+        );
+    }
+
+    #[test]
+    fn startup_never_selects_an_archived_project() {
+        // Nothing runs, and the alphabetically first project's folder is gone.
+        let mut snap = fixtures::snapshot(Fixture::Stopped).unwrap();
+        let mut gone = snap.projects.projects[0].clone();
+        "aaa-gone".clone_into(&mut gone.name);
+        "missing".clone_into(&mut gone.status);
+        gone.runtime = None;
+        gone.branch_runtime.clear();
+        snap.projects.projects.push(gone);
+        // Only stopped Compose projects, so the first pick is alphabetical.
+        snap.projects.projects.retain(|p| !p.is_native());
+        for p in &mut snap.projects.projects {
+            p.runtime = None;
+            p.branch_runtime.clear();
+            p.autostart = None;
+        }
+        assert!(snap.projects.projects.len() > 1);
+        let mut m = AppModel::new();
+        let t = m.begin_refresh();
+        assert!(m.finish_refresh(t, Ok(snap)));
+        let selected = m.selected_key().expect("a selection");
+        assert_ne!(selected.project, "aaa-gone");
     }
 
     #[test]

@@ -30,6 +30,10 @@ import {
   resolveNativeRuntimeSelection,
   resolveNativeSetupSelection,
 } from "../backends/native-runtime-client.ts";
+import {
+  inspectNativeSetup,
+  nativeSetupGuidance,
+} from "../backends/native-runtime-setup.ts";
 import { inspectTempAliases } from "../backends/native-temp-aliases.ts";
 import type { CommandHandlerFor } from "../cli/command.ts";
 import {
@@ -388,6 +392,8 @@ type CheckStatus = "ok" | "warn" | "error";
 const NATIVE_TEMP_ALIASES_CHECK = "native temporary aliases";
 
 interface CheckResult {
+  /** Display this check’s actionable message as its own row in the human summary. */
+  readonly standaloneSummary?: true;
   readonly name: DoctorCheckId;
   readonly status: CheckStatus;
   readonly message: string;
@@ -642,6 +648,7 @@ const DOCTOR_SUMMARY_GROUPS = [
       "caddy local ca",
       "host tls trust",
       SUPERSEDED_ROOTS_CHECK,
+      "native runtime setup",
       "native https owner",
       "native root trust",
       "native ca repair",
@@ -1632,7 +1639,26 @@ async function handleNativeDoctor(opts: {
   }
   const results: TimedCheckResult[] = [];
   const progress = createDoctorProgress({ json: opts.json });
-  progress.start("Checking the active native HTTPS root...");
+  progress.start("Checking the native runtime...");
+  const setup = inspectNativeSetup({
+    runtime: opts.runtime,
+    cwd: opts.startDir,
+  }).catch(() => undefined);
+  results.push(
+    await runCheck(
+      progress,
+      "native runtime setup",
+      async () => {
+        const inspection = await setup;
+        return {
+          name: "native runtime setup",
+          status: inspection?.state === "ready" ? "ok" : "warn",
+          message: nativeSetupGuidance(inspection ?? { state: "unavailable" }),
+        };
+      },
+      { timeoutMs: 35_000 }
+    )
+  );
   const hostname = opts.browser.url
     ? new URL(opts.browser.url).hostname
     : undefined;
@@ -1833,6 +1859,7 @@ async function handleNativeDoctor(opts: {
           await checkNativeImageBuilder({
             runtime: opts.runtime,
             cwd: nativeProject.projectRoot,
+            inspect: () => setup,
             compose: await readNativeComposeDocument(nativeProject.composeFile),
           }),
         { timeoutMs: 35_000 }
@@ -6368,23 +6395,25 @@ export function buildDoctorSummaryLines(input: {
 }
 
 export function buildDoctorSummaryStatusItems(input: {
-  readonly results: readonly RecoveryCheckResult[];
+  readonly results: readonly (RecoveryCheckResult &
+    Pick<CheckResult, "standaloneSummary">)[];
 }): readonly DisplayStatusItem[] {
   const items: DisplayStatusItem[] = [];
 
+  const grouped = input.results.filter(
+    (result) =>
+      !result.standaloneSummary && result.name !== NATIVE_TEMP_ALIASES_CHECK
+  );
   for (const group of DOCTOR_SUMMARY_GROUPS) {
-    const members = input.results.filter((result) =>
-      group.checks.has(result.name)
-    );
+    const members = grouped.filter((result) => group.checks.has(result.name));
     if (members.length === 0) {
       continue;
     }
     items.push(buildDoctorSummaryStatusItem({ title: group.title, members }));
   }
 
-  const ungrouped = input.results.filter(
+  const ungrouped = grouped.filter(
     (result) =>
-      result.name !== NATIVE_TEMP_ALIASES_CHECK &&
       !DOCTOR_SUMMARY_GROUPS.some((group) => group.checks.has(result.name))
   );
   if (ungrouped.length > 0) {
@@ -6396,14 +6425,13 @@ export function buildDoctorSummaryStatusItems(input: {
     );
   }
 
-  const aliases = input.results.find(
-    (result) => result.name === NATIVE_TEMP_ALIASES_CHECK
-  );
-  if (aliases) {
-    items.push({
-      label: aliases.message,
-      status: aliases.status === "ok" ? "info" : aliases.status,
-    });
+  for (const result of input.results) {
+    if (result.standaloneSummary || result.name === NATIVE_TEMP_ALIASES_CHECK) {
+      items.push({
+        label: result.message,
+        status: result.status === "ok" ? "info" : result.status,
+      });
+    }
   }
 
   return items;

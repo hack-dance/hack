@@ -8,8 +8,13 @@ import {
   nativeComposeProbeFailure,
 } from "./native-compose-ownership.ts";
 import { NativeComposeGenerationError } from "./native-compose-private-state.ts";
+import {
+  copyNativeComposeReadTimeout,
+  type NativeComposeReadTimeout,
+  nativeComposeReadTimeout,
+} from "./native-compose-read-timeout.ts";
 
-/** Fixed first failing owner boundary, never execution/recovery authority or an error-text channel. */
+/** Fixed first failing owner boundary. Read facts, when available, are added at lookup. */
 export type NativeComposeEffectRefusal = {
   readonly stage:
     | "effect-boundary"
@@ -185,11 +190,23 @@ const registry = createClosedRefusalRegistry<
   label: "Native Compose effect diagnostic",
 });
 
-/** Ignores error properties, getters, prototypes and copied public detail. */
+/** Look up the issued boundary and any recorded readiness read timeout by error identity. */
 export function nativeComposeEffectRefusal(
   error: unknown
-): NativeComposeEffectRefusal | undefined {
-  return registry.lookup(error);
+):
+  | (NativeComposeEffectRefusal & Partial<NativeComposeReadTimeout>)
+  | undefined {
+  const refusal = registry.lookup(error);
+  if (
+    refusal?.stage === "compose-readiness" &&
+    refusal.reason === "probe-timeout"
+  ) {
+    const timeout = nativeComposeReadTimeout(error);
+    if (timeout) {
+      return Object.freeze({ ...refusal, ...timeout });
+    }
+  }
+  return refusal;
 }
 
 /** Accepts only closed data fields; it never retains the error message or cause. */
@@ -330,9 +347,10 @@ export function copyNativeComposeEffectRefusal(
   target: object
 ): void {
   try {
-    const diagnostic = nativeComposeEffectRefusal(source);
-    if (diagnostic) {
+    const diagnostic = registry.lookup(source);
+    if (diagnostic && !registry.lookup(target)) {
       retainNativeComposeEffectRefusal(target, diagnostic);
+      copyNativeComposeReadTimeout(source, target);
     }
   } catch {
     /* Preserve primary/cleanup failure precedence. */

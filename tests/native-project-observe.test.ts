@@ -125,12 +125,25 @@ test.each([
       },
       startup_observed_ports: [8080],
     });
-    expect(await nativeProjectPs({ ...opts, invoke })).toMatchObject({
+    const result = await nativeProjectPs({ ...opts, invoke });
+    expect(result).toMatchObject({
       run: run.run,
       phase,
       items: [{ service: "web", state: "running" }],
       ports: [{ service: "web", port: 8080, state: "observed" }],
     });
+    const chunks: string[] = [];
+    const stdout = spyOn(process.stdout, "write").mockImplementation((line) => {
+      chunks.push(String(line));
+      return true;
+    });
+    try {
+      await displayNativePs(result, false, { addresses: new Map() });
+      expect(chunks.join("")).toMatch(/web +127\.0\.0\.1:8080 +/);
+      expect(chunks.join("")).not.toContain(":8081");
+    } finally {
+      stdout.mockRestore();
+    }
     await finish.select({ ...run, planId: "f".repeat(64) });
     expect(await nativeProjectPs({ ...opts, invoke })).toMatchObject({
       status: "pending",

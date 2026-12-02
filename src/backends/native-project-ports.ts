@@ -88,6 +88,21 @@ export function reviewedNativeLoopbackPorts(plan: unknown): number[] {
   return [...ports].sort((a, b) => a - b);
 }
 
+/** Prefer a confirmed listener in the detached closing line. Before the
+ * publisher reports one, the reviewed plan still fixes the host address. */
+export function nativeClosingPortAddresses(
+  plan: unknown,
+  observed?: unknown
+): string[] {
+  const ports = reviewedNativeLoopbackPorts(plan);
+  const confirmed = Array.isArray(observed)
+    ? ports.filter((port) => observed.includes(port))
+    : [];
+  return (confirmed.length ? confirmed : ports).map(
+    (port) => `127.0.0.1:${port}`
+  );
+}
+
 /** Resolve true when something accepts a TCP connection on 127.0.0.1:port. */
 export function loopbackPortAccepts(
   port: number,

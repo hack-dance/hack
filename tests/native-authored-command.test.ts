@@ -317,7 +317,7 @@ macTest(
     const selected = await fixture();
     const options = { ...selected.options, operation: "down" as const };
     const { logger } = await import("../src/ui/logger.ts");
-    const { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } = await import(
+    const { nativeRecoveryRuntimeStartedNote } = await import(
       "../src/backends/native-project-runtime-up.ts"
     );
     const { NativeAuthoredStopOwnerExitedError } = await import(
@@ -367,7 +367,7 @@ macTest(
     try {
       const notes = () =>
         info.mock.calls.filter(
-          ([input]) => input.message === NATIVE_RECOVERY_RUNTIME_STARTED_NOTE
+          ([input]) => input.message === nativeRecoveryRuntimeStartedNote()
         ).length;
       const found = `found:${selected.root}`;
       // Seen on a real VM: the live owner outlives a forced stop. Its stop is
@@ -409,9 +409,10 @@ macTest(
       expect(String((unconfirmed as HackCliError).message)).toContain(
         "stop is unconfirmed"
       );
-      // A hook owner (no recorded original to wait for) may still be exiting.
+      // A hook owner (no recorded original to wait for) may still be exiting;
+      // a recovery cut off earlier is finished by `down --recover` (HACK-2823).
       expect(String((unconfirmed as HackCliError).message)).toMatch(
-        /run hack down again\.$/
+        /run hack down again; if a recovery of this project was cut off, run hack down --recover\.$/
       );
       expect(order).toEqual([found, "stop"]);
       expect(notes()).toBe(1);
@@ -454,7 +455,7 @@ macTest(
       "../src/backends/native-authored-stop-errors.ts"
     );
     const { logger } = await import("../src/ui/logger.ts");
-    const { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } = await import(
+    const { nativeRecoveryRuntimeStartedNote } = await import(
       "../src/backends/native-project-runtime-up.ts"
     );
     const check = {
@@ -598,7 +599,7 @@ macTest(
       ]);
       expect(
         info.mock.calls.filter(
-          ([input]) => input.message === NATIVE_RECOVERY_RUNTIME_STARTED_NOTE
+          ([input]) => input.message === nativeRecoveryRuntimeStartedNote()
         )
       ).toEqual([]);
     } finally {
@@ -1873,3 +1874,34 @@ macTest(
     }
   }
 );
+
+// HACK-2823 (seen on a real VM at next.33): a `hack down` killed mid-recovery
+// left the next one refusing once with "run hack down again", which did not
+// work; `down --recover` did. The refusal names it, with the launcher in use.
+test("HACK-2823: a stop refused over an interrupted recovery names down --recover with the launcher", async () => {
+  const { stopOrRecoveryRefusal } = await import(
+    "../src/lib/native-authored-command.ts"
+  );
+  const pending = stopOrRecoveryRefusal("stop", true);
+  expect(pending).toContain("was cut off while it recovered this project");
+  expect(pending).toMatch(/Run hack down --recover to finish it\./);
+  expect(pending).not.toContain("run hack down again");
+  expect(stopOrRecoveryRefusal("stop", false)).toMatch(
+    /if a recovery of this project was cut off, run hack down --recover\.$/
+  );
+  expect(stopOrRecoveryRefusal("recovery")).toContain(
+    "Run hack ps to inspect it"
+  );
+  const previous = process.env.HACK_CANDIDATE_ENTRYPOINT;
+  process.env.HACK_CANDIDATE_ENTRYPOINT = "hack-next";
+  try {
+    const named = stopOrRecoveryRefusal("stop", true);
+    expect(named).toMatch(/Run \S*hack-next down --recover to finish it\./);
+  } finally {
+    if (previous === undefined) {
+      Reflect.deleteProperty(process.env, "HACK_CANDIDATE_ENTRYPOINT");
+    } else {
+      process.env.HACK_CANDIDATE_ENTRYPOINT = previous;
+    }
+  }
+});

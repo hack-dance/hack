@@ -18,7 +18,11 @@
 //! recognized makes the answer unknown or "in use", never idle.
 use super::state;
 use crate::CandidateError;
-use std::{fs, io::ErrorKind, path::Path};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 /// Bound on entries read from one directory; more is treated as unknown.
 const MAX_ENTRIES: usize = 1024;
@@ -391,19 +395,35 @@ pub(super) const DOWN_LIVE_RUNS: &str = "runtime_down_live_runs";
 /// The refusal code of `runtime down` when the receipts cannot be read (HACK-2477).
 pub(super) const DOWN_RUNS_UNREAD: &str = "runtime_down_runs_unreadable";
 
+/// The refusal code of a plain `runtime down` over an unfinished recovery (HACK-2823).
+pub(super) const DOWN_PENDING_RECOVERY: &str = "runtime_down_pending_recovery";
+
 /// Refuse a plain `runtime down` of a running pool while any graph run is live
 /// ([`live_graph_runs`]), naming the runs, or when the receipts cannot be read
 /// (HACK-2477). Stopping the pool under them was the easy way into the stuck state
 /// HACK-2456 recovers from; `--force` stops it anyway and reports them. The caller holds
 /// the provider lease, and graph starts take that lease before they write a live
-/// receipt, so no run turns live between this check and the stop.
+/// receipt, so no run turns live between this check and the stop. With no live run it
+/// also refuses while a run has an unfinished recovery of this boot
+/// ([`pending_recovery_runs`], HACK-2823), naming those runs.
 pub(super) fn refuse_live_runs(state_root: &Path) -> Result<(), CandidateError> {
     const LIVE: &str = "Native project runs are running in this pool (listed in live_runs, the same ids as runtime status live_runs), so runtime down stopped nothing. Run hack down in each project first (hack down --recover for a run whose hack up has exited), or runtime down --force to stop the pool under them. After --force, hack up recovers a ready Compose run with its data kept, and a Compose run caught starting or stopping needs the explicit dead-owner cleanup; a native-authored project (hack.project.json) needs hack down, then hack up; a native-authored run with persistent data, a live source, a custom network or a managed environment, or a Compose run caught restoring or restarting, cannot be recovered after --force, so stop it with hack down first. The stderr line names the command for each run.";
     const UNREAD: &str = "The native pool's project runs could not be read, so runtime down stopped nothing. Usually a run directory under run/graphs or run/native-graphs of this home has no readable state.json, for example after a start crashed before its first save; runtime status then counts it in graph_runs and omits live_runs. Run runtime down --force to stop the pool anyway; a run whose receipt cannot be read may then need inspection before it recovers.";
+    // HACK-2823: a recovery cut off part way (a `hack down` killed mid-recovery)
+    // needs this pool; stopping it under the recovery left every command refusing.
+    const PENDING: &str = "Native project runs have an unfinished recovery (listed in pending_recovery_runs), so runtime down stopped nothing. Run hack down --recover in each project first; it finishes the recovery with the data kept. runtime down --force stops the pool anyway: the data and the recovery are kept, and hack down --recover in each project then starts the pool and finishes it. The stderr line names each project.";
     match live_graph_runs(state_root) {
+        None => return Err(CandidateError::new(DOWN_RUNS_UNREAD, UNREAD)),
+        Some(runs) if !runs.is_empty() => {
+            return Err(CandidateError::new(DOWN_LIVE_RUNS, LIVE).with_live_runs(runs));
+        }
+        Some(_) => {}
+    }
+    match pending_recovery_runs(state_root) {
         None => Err(CandidateError::new(DOWN_RUNS_UNREAD, UNREAD)),
         Some(runs) if !runs.is_empty() => {
-            Err(CandidateError::new(DOWN_LIVE_RUNS, LIVE).with_live_runs(runs))
+            Err(CandidateError::new(DOWN_PENDING_RECOVERY, PENDING)
+                .with_pending_recovery_runs(runs))
         }
         Some(_) => Ok(()),
     }
@@ -414,22 +434,244 @@ pub(super) fn refuse_live_runs(state_root: &Path) -> Result<(), CandidateError> 
 /// `complete_sha256` and is not a pending operation.
 const CLEANUP_INTENT: &str = "dead-owner-cleanup.json";
 const CLEANUP_STAGING: &str = "dead-owner-cleanup.pending";
+/// The same-boot recoveries a run directory may hold (HACK-2823): the live-owner
+/// cleanup of a Compose run (`graph::live_owner_cleanup`, its `boot` is the boot it
+/// runs in, and it is complete with `complete_sha256`) and the native foreground
+/// recovery (`graph::native::foreground::recovery`, complete at `"progress":
+/// "complete"`), with their staging files.
+const LIVE_CLEANUP_INTENT: &str = "live-owner-cleanup.json";
+const LIVE_CLEANUP_STAGING: &str = "live-owner-cleanup.pending";
+/// The bound `live_owner_cleanup::save` retains its interrupted staging bytes under.
+const LIVE_CLEANUP_LIMIT: u64 = 2 * 1024 * 1024;
+const NATIVE_RECOVERY_INTENT: &str = "live-owner-recovery.json";
+const NATIVE_RECOVERY_STAGING: &str = "live-owner-recovery.pending";
+
+/// Whether `path` exists; `None` when that cannot be told.
+fn present(path: &Path) -> Option<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
 
 /// Whether this run directory holds an unfinished dead-owner recovery: a staging file,
 /// or an intent without its completion digest. `None` when either cannot be read.
 fn recovery_pending(run: &Path) -> Option<bool> {
-    match fs::symlink_metadata(run.join(CLEANUP_STAGING)) {
-        Ok(_) => return Some(true),
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => return None,
+    if present(&run.join(CLEANUP_STAGING))? {
+        return Some(true);
     }
-    match fs::symlink_metadata(run.join(CLEANUP_INTENT)) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Some(false),
-        Err(_) => return None,
-        Ok(_) => {}
+    if !present(&run.join(CLEANUP_INTENT))? {
+        return Some(false);
     }
     let intent: serde_json::Value = state::read(&run.join(CLEANUP_INTENT)).ok()?;
     Some(!intent["complete_sha256"].is_string())
+}
+
+/// The native-authored CLI's own recovery intent of one project instance, and its
+/// staging file (HACK-2823): `<key>.json.recovery.json` under the project directory's
+/// `.internal/native-authored-runs/`, where `key` is the SHA-256 of the instance's
+/// branch as JSON (`null` for the main instance), as `native-authored-project-run.ts`
+/// names its records. The CLI writes it before any runtime step of a recovery and
+/// removes it once the recovery is committed, so a `hack down` killed mid-recovery
+/// leaves it behind.
+fn authored_intent_paths(project_dir: &Path, branch: &serde_json::Value) -> Option<[PathBuf; 2]> {
+    use sha2::{Digest, Sha256};
+    let key = format!(
+        "{:x}",
+        crate::Hex(Sha256::digest(
+            serde_json::to_string(branch).ok()?.as_bytes()
+        ))
+    );
+    let runs = project_dir.join(".internal/native-authored-runs");
+    Some([
+        runs.join(format!("{key}.json.recovery.json")),
+        runs.join(format!("{key}.json.recovery.json.pending")),
+    ])
+}
+
+/// The CLI's own bounds on its recovery intent (`LIMIT` in
+/// native-authored-project-recovery.ts).
+const AUTHORED_INTENT_LIMIT: u64 = 64 * 1024;
+
+/// Read the CLI's recovery intent from the user's project without following a
+/// symlink or waiting on a FIFO, and never past its size bound, so a special or large
+/// file there cannot hold `runtime down` under its lease. Its link count and mode are
+/// not checked: during a recovery the CLI keeps a hard-linked archive of it (two
+/// links), and this read only observes. `None` for anything else.
+fn read_authored_intent(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > AUTHORED_INTENT_LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(AUTHORED_INTENT_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > AUTHORED_INTENT_LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Whether the native-authored project instance of this run holds the CLI's own
+/// recovery intent for this run (HACK-2823). Best effort and fail-open: the project
+/// directory belongs to the user, not to this home, so a run with no inventory
+/// owner, a moved or unreadable project, or an intent for another run of the same
+/// instance counts as none. A staging file counts as this instance's.
+fn authored_recovery_pending(run_dir: &Path, run: &str) -> bool {
+    let Ok(owner) = state::read::<serde_json::Value>(&run_dir.join("inventory-owner.json")) else {
+        return false;
+    };
+    let Some(project_dir) = owner["projectDir"].as_str().map(PathBuf::from) else {
+        return false;
+    };
+    let Some([intent, staging]) = authored_intent_paths(&project_dir, &owner["branch"]) else {
+        return false;
+    };
+    if present(&staging) == Some(true) {
+        return true;
+    }
+    let Some(value) = read_authored_intent(&intent) else {
+        return false;
+    };
+    let record = &value["record"];
+    // A finished recovery keeps its intent, with both locks released, until a later
+    // startup archives it (`recoveryCompleted` in native-authored-project-recovery.ts):
+    // history, not a pending recovery.
+    let completed = record["phase"] == "complete"
+        && record["lease_releasing"] == true
+        && record["mutation_releasing"] == true
+        && record["next_lease"].is_null()
+        && record["next_mutation"].is_null();
+    // The intent names its run once it has selected one; before that it is this
+    // instance's only recovery.
+    !completed
+        && record["native"]["run"]
+            .as_str()
+            .is_none_or(|named| named == run)
+}
+
+/// Whether a run directory holds an unfinished recovery that belongs to the boot that
+/// runs now (HACK-2823). Only such a recovery needs this boot's guest: stopping the
+/// pool under it left every command of its project refusing. One of an ended boot
+/// loses nothing more when the pool stops, so it is not counted. A native run counts
+/// when its receipt is of this boot and its foreground recovery journal (or the
+/// CLI's own intent for it) is unfinished; a Compose run when its live-owner cleanup
+/// of this boot is. `None` when a record of this home cannot be read.
+fn current_boot_recovery_pending(
+    directory: &str,
+    run_dir: &Path,
+    run: &str,
+    boot: &str,
+) -> Option<bool> {
+    if directory == "run/native-graphs" {
+        let receipt: serde_json::Value = state::read(&run_dir.join("state.json")).ok()?;
+        if receipt["boot"].as_str() != Some(boot) {
+            return Some(false);
+        }
+        if present(&run_dir.join(NATIVE_RECOVERY_STAGING))? {
+            return Some(true);
+        }
+        if present(&run_dir.join(NATIVE_RECOVERY_INTENT))? {
+            let journal: serde_json::Value =
+                state::read(&run_dir.join(NATIVE_RECOVERY_INTENT)).ok()?;
+            if journal["progress"].as_str() != Some("complete") {
+                return Some(true);
+            }
+        }
+        return Some(authored_recovery_pending(run_dir, run));
+    }
+    // A Compose receipt records no boot; the cleanup intent does. Its staging file is
+    // an interrupted write of that intent, so it counts only when it (or, when its
+    // bytes are partial, the committed intent it was replacing) is of this boot. One
+    // left by an ended boot is history that `down --recover` cannot finish here.
+    let committed = if present(&run_dir.join(LIVE_CLEANUP_INTENT))? {
+        Some(state::read::<serde_json::Value>(&run_dir.join(LIVE_CLEANUP_INTENT)).ok()?)
+    } else {
+        None
+    };
+    let of_this_boot = |intent: &serde_json::Value| intent["boot"].as_str() == Some(boot);
+    if present(&run_dir.join(LIVE_CLEANUP_STAGING))? {
+        let staged = state::read_bounded::<serde_json::Value>(
+            &run_dir.join(LIVE_CLEANUP_STAGING),
+            LIVE_CLEANUP_LIMIT,
+        );
+        let this_boot = match &staged {
+            Ok(staged) => of_this_boot(staged),
+            Err(_) => committed.as_ref().is_some_and(of_this_boot),
+        };
+        if this_boot {
+            return Some(true);
+        }
+    }
+    Some(
+        committed
+            .is_some_and(|intent| of_this_boot(&intent) && !intent["complete_sha256"].is_string()),
+    )
+}
+
+/// Graph runs, Compose and native-authored, with an unfinished recovery of the boot
+/// that runs now, sorted (HACK-2823, [`current_boot_recovery_pending`]). Empty when the
+/// pool is not recorded running in a known boot; `None` when a record of this home
+/// cannot be read.
+pub(super) fn pending_recovery_runs(state_root: &Path) -> Option<Vec<String>> {
+    let PoolRecord::Running(boot) = current_boot(state_root) else {
+        return Some(Vec::new());
+    };
+    let mut pending = Vec::new();
+    for directory in GRAPH_DIRECTORIES {
+        let parent = state_root.join(directory);
+        if !present(&parent)? {
+            continue;
+        }
+        state::check_private_directory(&parent).ok()?;
+        for (index, entry) in fs::read_dir(&parent)
+            .ok()?
+            .take(MAX_ENTRIES + 1)
+            .enumerate()
+        {
+            if index == MAX_ENTRIES {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            if !is_graph_run(&name) {
+                continue;
+            }
+            if current_boot_recovery_pending(directory, &entry.path(), &name, &boot)? {
+                pending.push(name);
+            }
+        }
+    }
+    pending.sort();
+    Some(pending)
+}
+
+/// The project directory and branch a run's inventory owner names, for a refusal
+/// line that tells the user where to run its recovery. `None` when there is none.
+pub(super) fn run_project(state_root: &Path, run: &str) -> Option<(PathBuf, Option<String>)> {
+    for directory in GRAPH_DIRECTORIES {
+        let path = state_root
+            .join(directory)
+            .join(run)
+            .join("inventory-owner.json");
+        if let Ok(owner) = state::read::<serde_json::Value>(&path) {
+            let root = owner["projectRoot"].as_str()?;
+            return Some((
+                PathBuf::from(root),
+                owner["branch"].as_str().map(str::to_owned),
+            ));
+        }
+    }
+    None
 }
 /// The refusal code of a pool that is not idle (HACK-2535).
 pub(super) const POOL_IN_USE: &str = "project_share_pool_in_use";
@@ -437,7 +679,8 @@ pub(super) const POOL_IN_USE: &str = "project_share_pool_in_use";
 /// Refuse unless nothing uses the running pool live, so stopping it loses nothing but
 /// a boot (HACK-2535): no graph run whose receipt is live (`live_graph_runs`: running,
 /// starting, restoring, restarting, stopping, or a failed start that kept its services), no
-/// pending dead-owner recovery, and no interactive exec session. Retained and removed
+/// pending dead-owner recovery, no unfinished recovery of the boot that runs
+/// (`pending_recovery_runs`, HACK-2823), and no interactive exec session. Retained and removed
 /// runs hold no containers and do not count. Anything unreadable refuses. An active
 /// image build is checked by `runtime down` itself, under the same lease.
 pub(super) fn require_idle(state_root: &Path) -> Result<(), CandidateError> {
@@ -463,6 +706,12 @@ pub(super) fn require_idle(state_root: &Path) -> Result<(), CandidateError> {
             Some(_) => return Err(in_use(RECOVERY)),
             None => return Err(in_use(UNREAD)),
         }
+    }
+    // HACK-2823: a recovery of this boot cut off part way needs this boot's guest.
+    match pending_recovery_runs(state_root) {
+        None => return Err(in_use(UNREAD)),
+        Some(runs) if !runs.is_empty() => return Err(in_use(RECOVERY)),
+        Some(_) => {}
     }
     match count(&state_root.join("run/exec-sessions"), |name, _| {
         Some(name != LOCK_FILE)
@@ -886,6 +1135,213 @@ mod tests {
             home.dir(&format!("run/native-graphs/{index:032x}"));
         }
         assert_eq!(observe_with(&home.0, |_| Some(true)).graph_runs, None);
+    }
+
+    /// HACK-2823 (seen on a real VM at next.33): a `hack down` killed mid-recovery,
+    /// then a plain `runtime down`, left every command refusing. A plain `runtime
+    /// down` now refuses while a run has an unfinished recovery of the boot that
+    /// runs now: a native recovery journal short of `complete` (or its staging file),
+    /// a Compose live-owner cleanup of this boot without its digest, or the
+    /// native-authored CLI's own intent for that run and instance. Completed history,
+    /// another boot's run, another instance's or run's intent, and an unreadable
+    /// project do not count.
+    #[test]
+    fn runtime_down_refuses_an_unfinished_recovery_of_this_boot_and_names_its_project() {
+        let home = Home::new();
+        let boot = "11111111-2222-3333-4444-555555555555";
+        let pool = home.dir("run/smolvm");
+        state::write(
+            &pool.join("owner.json"),
+            &serde_json::json!({ "phase": "running", "guest_boot_id": boot }),
+        )
+        .unwrap();
+        let run = "4".repeat(32);
+        let native = home.dir(&format!("run/native-graphs/{run}"));
+        state::write(
+            &native.join("state.json"),
+            &serde_json::json!({ "phase": "removed", "boot": boot }),
+        )
+        .unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![]));
+        refuse_live_runs(&home.0).unwrap();
+        // A native recovery journal short of complete, then completed.
+        let journal = native.join(NATIVE_RECOVERY_INTENT);
+        state::write(&journal, &serde_json::json!({ "progress": "cleanup" })).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        let refused = refuse_live_runs(&home.0).unwrap_err();
+        assert_eq!(refused.code, DOWN_PENDING_RECOVERY);
+        assert!(refused.message.contains("hack down --recover"));
+        assert!(refused.message.contains("--force"));
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap()["pending_recovery_runs"],
+            serde_json::json!([run.clone()])
+        );
+        assert_eq!(require_idle(&home.0).unwrap_err().code, POOL_IN_USE);
+        // The same journal of a run of an ended boot loses nothing more: not counted.
+        state::write(
+            &native.join("state.json"),
+            &serde_json::json!({ "phase": "removed", "boot": "earlier" }),
+        )
+        .unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        state::write(
+            &native.join("state.json"),
+            &serde_json::json!({ "phase": "removed", "boot": boot }),
+        )
+        .unwrap();
+        state::write(&journal, &serde_json::json!({ "progress": "complete" })).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::write(native.join(NATIVE_RECOVERY_STAGING), b"{}").unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::remove_file(native.join(NATIVE_RECOVERY_STAGING)).unwrap();
+        // The CLI's own intent for this run and instance in the inventory owner's
+        // project; another instance's, another run's, or history does not count.
+        let project = home.dir("project");
+        let runs = home.dir("project/.hack/.internal/native-authored-runs");
+        state::write(
+            &native.join("inventory-owner.json"),
+            &serde_json::json!({
+                "version": 1, "run": run, "projectRoot": project,
+                "projectDir": project.join(".hack"), "branch": "feat"
+            }),
+        )
+        .unwrap();
+        let [intent, staging] =
+            authored_intent_paths(&project.join(".hack"), &serde_json::json!("feat")).unwrap();
+        let [main_intent, _] =
+            authored_intent_paths(&project.join(".hack"), &serde_json::Value::Null).unwrap();
+        fs::write(
+            runs.join(format!("{}.frontend-recovered.json", "5".repeat(32))),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(&main_intent, b"{}").unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        let named = |run: &str| {
+            serde_json::to_vec(&serde_json::json!({ "record": { "native": { "run": run } } }))
+                .unwrap()
+        };
+        fs::write(&intent, named(&"8".repeat(32))).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::write(&intent, named(&run)).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        assert_eq!(
+            run_project(&home.0, &run),
+            Some((project.clone(), Some("feat".to_owned())))
+        );
+        // A completed recovery keeps its intent with both locks released: history.
+        let completed = |lease: bool, next: serde_json::Value| {
+            serde_json::to_vec(&serde_json::json!({ "record": {
+                "phase": "complete", "native": { "run": run },
+                "lease_releasing": lease, "mutation_releasing": true,
+                "next_lease": next, "next_mutation": null,
+            } }))
+            .unwrap()
+        };
+        fs::write(&intent, completed(true, serde_json::Value::Null)).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        // Until both releases are recorded it is still pending.
+        fs::write(&intent, completed(false, serde_json::Value::Null)).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::write(&intent, completed(true, serde_json::json!({}))).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        // Before it selects a run, the intent is this instance's only recovery.
+        fs::write(&intent, b"{}").unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        // The CLI keeps a hard-linked archive of its intent while it recovers: two
+        // links still count.
+        let archive = intent.with_extension("archive");
+        fs::hard_link(&intent, &archive).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::remove_file(&archive).unwrap();
+        fs::remove_file(&intent).unwrap();
+        // A FIFO, a symlink or an oversized file there is not read (and never waited
+        // on): it counts as none, as an unreadable project does.
+        let path = std::ffi::CString::new(intent.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&intent).unwrap();
+        let target = project.join("elsewhere.json");
+        fs::write(&target, b"{}").unwrap();
+        std::os::unix::fs::symlink(&target, &intent).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&intent).unwrap();
+        fs::write(&intent, vec![b' '; 64 * 1024 + 1]).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&intent).unwrap();
+        fs::write(&staging, b"{}").unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![run.clone()]));
+        fs::remove_file(&staging).unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        // A Compose live-owner cleanup of this boot without its digest counts; one
+        // of an earlier boot, or a completed one, does not.
+        let compose_run = "9".repeat(32);
+        let compose = home.dir(&format!("run/graphs/{compose_run}"));
+        state::write(
+            &compose.join("state.json"),
+            &serde_json::json!({ "phase": "stopped-data-retained" }),
+        )
+        .unwrap();
+        let cleanup = compose.join(LIVE_CLEANUP_INTENT);
+        state::write(
+            &cleanup,
+            &serde_json::json!({ "boot": "earlier", "complete_sha256": null }),
+        )
+        .unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        state::write(
+            &cleanup,
+            &serde_json::json!({ "boot": boot, "complete_sha256": null }),
+        )
+        .unwrap();
+        assert_eq!(
+            pending_recovery_runs(&home.0),
+            Some(vec![compose_run.clone()])
+        );
+        state::write(
+            &cleanup,
+            &serde_json::json!({ "boot": boot, "complete_sha256": "a".repeat(64) }),
+        )
+        .unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        // Its staging file counts only for a write of this boot: one an ended boot
+        // left (a VM crash mid-write) is history, as is partial staging over an
+        // intent of an ended boot. Partial staging over this boot's intent counts.
+        let staged = compose.join(LIVE_CLEANUP_STAGING);
+        let stage = |value: serde_json::Value| {
+            fs::write(&staged, serde_json::to_vec(&value).unwrap()).unwrap();
+            fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .unwrap();
+        };
+        stage(serde_json::json!({ "boot": "earlier", "complete_sha256": null }));
+        refuse_live_runs(&home.0).unwrap();
+        stage(serde_json::json!({ "boot": boot, "complete_sha256": null }));
+        assert_eq!(
+            pending_recovery_runs(&home.0),
+            Some(vec![compose_run.clone()])
+        );
+        fs::write(&staged, b"partial").unwrap();
+        assert_eq!(
+            pending_recovery_runs(&home.0),
+            Some(vec![compose_run.clone()])
+        );
+        fs::remove_file(&staged).unwrap();
+        state::write(
+            &cleanup,
+            &serde_json::json!({ "boot": "earlier", "complete_sha256": "a".repeat(64) }),
+        )
+        .unwrap();
+        fs::write(&staged, b"partial").unwrap();
+        refuse_live_runs(&home.0).unwrap();
+        fs::remove_file(&staged).unwrap();
+        // A stopped pool counts nothing.
+        state::write(
+            &pool.join("owner.json"),
+            &serde_json::json!({ "phase": "stopped" }),
+        )
+        .unwrap();
+        state::write(&journal, &serde_json::json!({ "progress": "cleanup" })).unwrap();
+        assert_eq!(pending_recovery_runs(&home.0), Some(vec![]));
     }
 
     struct Home(PathBuf);

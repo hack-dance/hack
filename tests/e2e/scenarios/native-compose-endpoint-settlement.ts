@@ -6,6 +6,7 @@ import type {
 } from "../../../packages/config-compiler/generated/native-config.ts";
 import { isRecord } from "../../../src/lib/guards.ts";
 import { openNativeComposeGenerationStore } from "../../../src/lib/native-compose-generation.ts";
+import { READINESS_RETRY_PREFIX } from "../../../src/lib/native-compose-read-timeout.ts";
 import { createMonorepoFixture } from "../fixture.ts";
 import {
   expect,
@@ -212,6 +213,12 @@ export const nativeComposeEndpointSettlementScenario: Scenario = {
             codes: [0],
             message: `Profile startup ${iteration}/${repeats}`,
           });
+          const retry = up.stderr
+            .split("\n")
+            .find((line) => line.startsWith(READINESS_RETRY_PREFIX));
+          if (retry) {
+            ctx.log(`Profile startup ${iteration}/${repeats}: ${retry}`);
+          }
           const store = await openNativeComposeGenerationStore({
             projectRoot: root,
             instance: null,

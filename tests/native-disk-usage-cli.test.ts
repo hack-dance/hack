@@ -36,7 +36,7 @@ printf '%s\\n' '{"scope":"candidate-state-metadata-only","complete":false,"total
 
     const human = await run(["native", "disk-usage"], []);
     expect(human).toContain(
-      "Native home total · 512 B allocated · 32768 B logical"
+      "Native home total · 512 B allocated · 32 KiB logical"
     );
     expect(human).toContain("Disk usage scan was incomplete.");
     expect(human).toContain("Reclaimable bytes: unknown");
@@ -62,7 +62,7 @@ printf '%s\\n' '{"scope":"candidate-state-metadata-only","complete":false,"total
     });
     const doctor = ["doctor", "--disk"];
     expect(await run(doctor, [])).toContain(
-      "Native home disk usage · 512 B allocated · 32768 B logical · incomplete scan"
+      "Native home disk usage · 512 B allocated · 32 KiB logical · incomplete scan"
     );
     expect(JSON.parse(await run(doctor, ["--json"]))).toMatchObject({
       ok: true,
@@ -71,7 +71,7 @@ printf '%s\\n' '{"scope":"candidate-state-metadata-only","complete":false,"total
           {
             id: "native disk usage",
             status: "warn",
-            detail: "512 B allocated · 32768 B logical · incomplete scan",
+            detail: "512 B allocated · 32 KiB logical · incomplete scan",
           },
         ],
       },

@@ -7,9 +7,9 @@ use std::{
     thread,
 };
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(crate::private_test_root(
             &fs::canonicalize(std::env::temp_dir()).unwrap(),
             "setup-test",
@@ -250,7 +250,8 @@ fn consent_refuses_without_effects_and_calls_confirmation_once() {
 #[test]
 fn compiled_pins_match_manual_preparation_and_use_https() {
     let pins = pins().unwrap();
-    assert_eq!(pins.len(), 7);
+    assert_eq!(pins.len(), 8);
+    assert_eq!(pins[6].name().unwrap(), "caddy_2.11.9_mac_arm64.tar.gz");
     for pin in &pins {
         assert!(pin.url.starts_with("https://"));
     }

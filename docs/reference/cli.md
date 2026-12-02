@@ -2226,7 +2226,7 @@ Download and prepare the pinned native runtime for this home
 hack native setup [options]
 ```
 
-Verifies and resumes pinned downloads without starting a VM: the VM provider, the engine, the guest networking packages and the image builder. Requires Apple Silicon macOS. Non-interactive downloads need --accept-downloads. A home that is already set up is left as it is; with --accept-downloads it gains the image builder if it has none. --json passes the runtime result through unchanged.
+Verifies and resumes pinned downloads without starting a VM: the VM provider, the engine, the guest networking packages, the image builder and Caddy for HTTPS routes on port 18443. Requires Apple Silicon macOS. Non-interactive downloads need --accept-downloads. A home that is already set up is left as it is; with --accept-downloads it gains missing pinned tools. --json passes the runtime result through unchanged.
 
 ### Options
 

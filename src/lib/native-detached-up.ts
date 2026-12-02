@@ -24,8 +24,9 @@ import {
   nativeFailureRetryNotice,
 } from "../backends/native-project-observe.ts";
 import {
-  NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
+  nativeBridgeCapacityGuidance,
+  nativeIdlePoolNote,
 } from "../backends/native-runtime-client.ts";
 import {
   isNativeStartLeaseRefusal,
@@ -41,6 +42,7 @@ import {
   suppressActivityRecording,
 } from "./activity-log.ts";
 import type { BranchDroppedSites } from "./branch-hosts.ts";
+import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { hackReexecEnvironment } from "./child-environment.ts";
 import {
   ClosedCliError,
@@ -668,7 +670,7 @@ function serviceExitedError(
     ...(failure.causeCode ? { nativeCode: failure.causeCode } : {}),
     detached: true,
     // As every other detached startup failure says: the pool outlives it.
-    note: NATIVE_IDLE_POOL_NOTE,
+    note: nativeIdlePoolNote(),
   });
 }
 
@@ -696,7 +698,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     // the foreground refusal, setup and doctor print.
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
-      message: `${nativeBuilderMissingDetachedRefusal()} ${NATIVE_IDLE_POOL_NOTE}`,
+      message: `${nativeBuilderMissingDetachedRefusal()} ${nativeIdlePoolNote()}`,
     });
   }
   if (failure.code === NATIVE_START_LEASE_BUSY) {
@@ -729,6 +731,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
     ? ` Failed during startup: ${failure.failedServices.join(", ")}. A detached start does not keep service output; run hack up without -d in a terminal to see each failed service's last lines (managed values redacted, not saved).`
     : "";
   const code = failure.causeCode ?? failure.code;
+  const bridgeGuidance = nativeBridgeCapacityGuidance(failure);
   const recovery =
     code === "native_build_copy_private"
       ? `\n${NATIVE_BUILD_COPY_PRIVATE_RECOVERY}\n`
@@ -747,7 +750,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
       code === "graph_starting"
         ? "E_NATIVE_STILL_STARTING"
         : "E_STARTUP_INCOMPLETE",
-    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${NATIVE_IDLE_POOL_NOTE}`,
+    message: `Native detached startup failed (${code}); inspect hack ps before retrying; retained owners and recovery evidence are preserved.${detail}${failed}${recovery}${bridgeGuidance ? `${bridgeGuidance} ` : ""}${nativeIdlePoolNote()}`,
   });
 }
 
@@ -1309,7 +1312,7 @@ export function nativeDetachedOwnerArgs(opts: {
     readonly path?: string;
     readonly project?: string;
     readonly branch?: string;
-    readonly env?: string;
+    readonly env?: string | null;
     readonly profile?: string;
     readonly refreshImages?: boolean;
     readonly offline?: boolean;
@@ -1320,7 +1323,7 @@ export function nativeDetachedOwnerArgs(opts: {
   for (const name of ["path", "project", "branch", "env", "profile"] as const) {
     const value = opts.options[name];
     if (value !== undefined) {
-      args.push(`--${name}=${value}`);
+      args.push(`--${name}=${value ?? "base"}`);
     }
   }
   if (opts.options.refreshImages) {
@@ -1335,7 +1338,13 @@ export function nativeDetachedOwnerArgs(opts: {
   return args;
 }
 
+const LOOPBACK_ADDRESS = /^127\.0\.0\.1:([1-9]\d{0,4})$/;
 function nativeReadyAddress(address: unknown): string | undefined {
+  const loopback =
+    typeof address === "string" ? LOOPBACK_ADDRESS.exec(address) : null;
+  if (loopback && Number(loopback[1]) <= 65_535) {
+    return loopback[0];
+  }
   const url = typeof address === "string" ? URL.parse(address) : null;
   return url?.protocol === "https:" && !url.username && !url.password
     ? url.origin
@@ -1739,10 +1748,13 @@ export async function startNativeDetachedUp(opts: {
         warming: data.warming?.length ?? 0,
       });
     } else {
-      process.stdout.write(
+      const status =
         data.readiness === "warming"
-          ? "Project restarted; services and routes warm up now. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
-          : "Project restarted and is ready. Use hack ps, hack logs SERVICE --no-follow, and hack down.\n"
+          ? "Project restarted; services and routes warm up now."
+          : "Project restarted and is ready.";
+      const address = nativeReadyAddress(data.address);
+      process.stdout.write(
+        `${address ? `${address}  ` : ""}${status} Use ${currentLauncherCommand(["ps"])}, ${currentLauncherCommand(["logs", "SERVICE", "--no-follow"])}, and ${currentLauncherCommand(["down"])}.\n`
       );
     }
     return 0;

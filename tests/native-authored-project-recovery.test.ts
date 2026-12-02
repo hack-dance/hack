@@ -18,7 +18,10 @@ import { basename, join } from "node:path";
 import { parseNativeAuthoredReceipt } from "../src/backends/native-authored-graph-protocol.ts";
 import * as incarnation from "../src/backends/native-authored-process-incarnation.ts";
 import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
-import { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
+import {
+  nativeAuthoredRecoveryPending,
+  recoverNativeAuthoredProject,
+} from "../src/backends/native-authored-project-recovery.ts";
 import {
   loadNativeAuthoredProjectRun,
   nativeAuthoredProjectNothingToRecover,
@@ -695,6 +698,9 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
   const completedFiles = await readdir(current.paths.dir);
   const calls = current.calls.length;
   expect(await nativeAuthoredProjectNothingToRecover(current.scope)).toBe(true);
+  // HACK-2823: completed history is not a pending recovery, so a stopped pool is
+  // not started for it and the stop refusal does not name `down --recover`.
+  expect(await nativeAuthoredRecoveryPending(current.scope)).toBe(false);
   // HACK-2619: ps reads completed recovery history as not started, invoking
   // nothing and changing nothing, as the reference says.
   const ps = () =>
@@ -754,6 +760,7 @@ test("dead frontend recovery binds the stored run, holds startup, retires only a
     expect(await nativeAuthoredProjectNothingToRecover(current.scope)).toBe(
       false
     );
+    expect(await nativeAuthoredRecoveryPending(current.scope)).toBe(true);
     // Recovery that is not complete stays a refusal, not a false "not started".
     await expect(ps()).rejects.toThrow();
   }

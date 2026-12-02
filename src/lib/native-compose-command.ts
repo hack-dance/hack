@@ -129,6 +129,10 @@ import {
 } from "./native-compose-phase-trace.ts";
 import { NativeComposeProxyAccessError } from "./native-compose-proxy-routes.ts";
 import {
+  type NativeComposeReadTimeout,
+  reportNativeComposeReadRetry,
+} from "./native-compose-read-timeout.ts";
+import {
   assertNativeComposeSupported,
   NativeComposeRenderError,
   renderNativeCompose,
@@ -520,16 +524,27 @@ async function waitReady(opts: {
     observed: NativeComposeOwnershipObservation
   ) => void;
 }): Promise<NativeComposeOwnershipObservation | null> {
-  return await waitNativeComposeStartupOwned({
-    ownership: opts.ownership,
-    restartingServices: nativeComposeOnFailureServices(opts.document),
-    deadline: opts.deadline,
-    observed: opts.observeStorage,
-    settleNetworkMembers: true,
-    ready: (state) => ready(opts.document, state, opts.generation),
-    failed: (state) =>
-      nativeComposeStartupJobFailed(opts.document, state, opts.generation),
-  });
+  let retried: NativeComposeReadTimeout | undefined;
+  try {
+    return await waitNativeComposeStartupOwned({
+      ownership: opts.ownership,
+      restartingServices: nativeComposeOnFailureServices(opts.document),
+      deadline: opts.deadline,
+      observed: opts.observeStorage,
+      onReadRetry: (timeout) => {
+        retried = timeout;
+      },
+      settleNetworkMembers: true,
+      ready: (state) => ready(opts.document, state, opts.generation),
+      failed: (state) =>
+        nativeComposeStartupJobFailed(opts.document, state, opts.generation),
+    });
+  } finally {
+    if (retried) {
+      // Report after the wait so writing diagnostics cannot consume retry time.
+      reportNativeComposeReadRetry(retried);
+    }
+  }
 }
 function requireService(
   document: PrivateDocument,

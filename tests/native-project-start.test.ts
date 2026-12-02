@@ -1877,6 +1877,55 @@ test("a startup failure before readiness prints no ready or stopped line", async
   expect(progress).not.toContain("stopped");
 });
 
+test("a started return reports the published loopback address before publisher observations arrive", async () => {
+  const { opts } = await fixture(false);
+  const listener = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(),
+  });
+  const published = listener.port!;
+  await listener.stop(true);
+  const review = opts.dependencies.review!;
+  opts.dependencies.review = (request) =>
+    review({
+      ...request,
+      run: (reviewed) =>
+        request.run({
+          ...reviewed,
+          report: {
+            plan: {
+              enrollment_compatible: true,
+              services: {
+                web: {
+                  active: true,
+                  ports: [
+                    {
+                      protocol: "tcp",
+                      proposed_host_ip: "127.0.0.1",
+                      published,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+    });
+  let closingAddresses: readonly string[] = [];
+  expect(
+    await startNativeProject({
+      ...opts,
+      waitForReady: false,
+      onReady: (services, addresses) => {
+        expect(services.readiness).toBe("warming");
+        closingAddresses = addresses;
+      },
+    })
+  ).toBe(0);
+  expect(closingAddresses).toEqual([`127.0.0.1:${published}`]);
+});
+
 test("projects without managed values omit the private environment envelope", async () => {
   const { opts, events } = await fixture(false);
   expect(await startNativeProject(opts)).toBe(0);
@@ -3694,7 +3743,10 @@ test.each([
     https: httpsSelection,
     waitForReady,
     signal: controller.signal,
-    onReady: () => {
+    onReady: (summary, addresses) => {
+      expect(addresses).toEqual(["https://web.example.com:8443"]);
+      expect(summary.readiness).toBe(waitForReady ? "ready" : "warming");
+      expect(summary.warming).toEqual(waitForReady ? [] : ["web"]);
       events.push("release");
     },
     onProgress: (event) => {
@@ -4154,7 +4206,7 @@ test("a refusal before admission reports that nothing was created, with the runt
   );
   expect(failure).toBeInstanceOf(ClosedCliError);
   expect((failure as Error).message).toBe(
-    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (graph_image). Service web: Pinned image architecture or implicit volumes are incompatible. The native VM pool may still be running; when no other native project uses it, stop it with runtime down --json on this native home."
+    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (graph_image). Service web: Pinned image architecture or implicit volumes are incompatible. The native VM pool may still be running. Run hack doctor for its state and the idle pool stop command."
   );
   expect((failure as Error).cause).toBeUndefined();
   expect(nativeRuntimeFailure(failure)).toEqual({
@@ -7227,7 +7279,7 @@ test("HACK-1939: a startup that failed before reserving any runtime state does n
   );
   expect(error).toBeInstanceOf(ClosedCliError);
   expect((error as Error).message).toBe(
-    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (invalid_extra_hosts). The native VM pool may still be running; when no other native project uses it, stop it with runtime down --json on this native home."
+    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (invalid_extra_hosts). The native VM pool may still be running. Run hack doctor for its state and the idle pool stop command."
   );
   expect(events).toContain("graph inspect");
   expect(events).not.toContain("save");
@@ -7339,7 +7391,7 @@ test("the ready summary lists reviewed HTTPS routes and published loopback ports
     "  api: https://api.example.test"
   );
   expect(nativeReadySummary({ plan, routed, httpsPort: null })).toEqual([
-    "  Routes are not served on this host: the native HTTPS frontend is not selected (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256 and HACK_NATIVE_HTTPS_PORT).",
+    "  Routes are not served on this host: the native HTTPS frontend is not selected. Run hack native setup --accept-downloads to install pinned Caddy, then restart the project.",
     "  Published ports: 127.0.0.1:5173 127.0.0.1:5432",
   ]);
 });
@@ -7403,7 +7455,7 @@ test("HACK-1939: runtime process refusals are named in the nothing-reserved repo
     (caught: unknown) => caught
   );
   expect((error as Error).message).toBe(
-    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (environment_entrypoint). Native cannot wrap these services' processes: service web entrypoint or command (the process must name an executable); service worker user (use a numeric UID or UID:GID). The native VM pool may still be running; when no other native project uses it, stop it with runtime down --json on this native home."
+    "Native graph startup failed before any runtime state was reserved; nothing was created and no cleanup is needed. Startup diagnostic: Native graph startup was interrupted or failed (environment_entrypoint). Native cannot wrap these services' processes: service web entrypoint or command (the process must name an executable); service worker user (use a numeric UID or UID:GID). The native VM pool may still be running. Run hack doctor for its state and the idle pool stop command."
   );
 });
 

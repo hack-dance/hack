@@ -1,4 +1,5 @@
 import { basename, join } from "node:path";
+import pins from "../../packages/runtime-core/provider-pins.json";
 import {
   type CandidateLauncher,
   currentCandidateLauncher,
@@ -298,7 +299,10 @@ export function nativeSetupDownloadPins(
   if (inspection.state !== "upgrade_available") {
     return inspection.pins;
   }
-  const provider = inspection.pins.slice(0, 1);
+  const provider = [
+    ...inspection.pins.slice(0, 1),
+    ...inspection.pins.filter((pin) => pin.url === pins.caddy.url),
+  ];
   return inspection.builder?.state === "not_prepared"
     ? [...provider, inspection.builder.pin]
     : provider;

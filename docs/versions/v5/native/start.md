@@ -136,7 +136,12 @@ start. An unknown service returns `E_SERVICE_NOT_FOUND`.
 A later plain `hack up` starts the other active services. An already-owned
 stopped service starts again. Running services keep the settings they started
 with. Hack reports a warning if a selected running service's Compose declaration
-changed. On native, use `hack restart` to apply those changes. If the owner is
+changed. On native, use `hack restart` to apply those changes. An instance started
+with `up -d` restarts in the background. For Compose-file projects the command
+returns once the containers have started, while HTTPS routes finish warming. Use
+`restart --wait` to wait for readiness. A foreground instance restarts in the
+terminal. Older releases did not record a launch mode, so their saved runs
+restart in the foreground. If the owner is
 still warming or starting another selection, a second targeted start returns
 `E_NATIVE_STILL_STARTING` through the owner. Use `hack ps` to check its progress
 and retry.
@@ -207,12 +212,12 @@ the closing line counts the routes still warming, and `--json` says
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
 A service that fails after `up` returned stops the run with its data retained;
 `hack ps` names it and why, and `ps --json` lists it in `failed`.
-A loopback port can accept connections as soon as its own service is ready.
+The detached summary shows the HTTPS route URL while it warms. With no HTTPS route, it shows a published loopback address if available.
+It prefers a confirmed port when available. While ports are warming, it shows where the first reviewed port will listen.
 During startup, `hack ps` shows verified loopback publications, and
 `hack open <service>` can open a service with one verified loopback address.
 Other services can still be starting. If the start fails or is cancelled,
-the owner retires the ports it has already published. HTTPS addresses still
-depend on the HTTPS frontend being ready.
+the owner retires the ports it has already published. HTTPS requests can succeed once the frontend is ready.
 Once HTTPS is ready for a project, starting or stopping another project in the
 same native home leaves its routes available.
 

@@ -1,6 +1,11 @@
 import { DEFAULT_INGRESS_NETWORK } from "../constants.ts";
 import { childEnvironment } from "./child-environment.ts";
 import { isRecord } from "./guards.ts";
+import {
+  type NativeComposeReadTimeout,
+  nativeComposeReadTimeout,
+  recordNativeComposeReadTimeout,
+} from "./native-compose-read-timeout.ts";
 import { nativeComposeVolumeCreatedAt } from "./native-compose-retained-storage.ts";
 import {
   type NativeComposeWaitClock,
@@ -229,13 +234,13 @@ export function nativeComposeProbeFailure(
     : undefined;
 }
 
-function probeRefused(
+function probeError(
   code: FailureCode,
   failure: NativeComposeProbeFailure
-): never {
+): NativeComposeOwnershipError {
   const error = new NativeComposeOwnershipError(code);
   probeFailures.set(error, failure);
-  throw error;
+  return error;
 }
 /** Never retain command arguments, raw inspect output, labels, or daemon diagnostics. */
 export class NativeComposeOwnershipError extends Error {
@@ -539,6 +544,7 @@ export async function waitNativeComposeStartupOwned(opts: {
   readonly ready: (state: NativeComposeOwnershipObservation) => boolean;
   readonly failed?: (state: NativeComposeOwnershipObservation) => boolean;
   readonly observed?: (state: NativeComposeOwnershipObservation) => void;
+  readonly onReadRetry?: (timeout: NativeComposeReadTimeout) => void;
   /** Post-Compose callers may re-acquire a refused member-ID observation; never admits a placeholder. */
   readonly settleNetworkMembers?: boolean;
   readonly clock?: NativeComposeWaitClock;
@@ -550,10 +556,15 @@ export async function waitNativeComposeStartupOwned(opts: {
   // take whole milliseconds and must stay within the original start deadline.
   const deadline = Math.floor(opts.deadline);
   let retriedTimeout = false;
+  const readiness = (): ReadinessReadContext => ({
+    deadline,
+    clock,
+    attempt: retriedTimeout ? 1 : 0,
+  });
   const acquire = () => {
     const remaining = deadline - clock.now();
     if (remaining <= 0) {
-      probeRefused("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
+      throw probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
     }
     return queryNativeComposeOwned(
       {
@@ -565,7 +576,11 @@ export async function waitNativeComposeStartupOwned(opts: {
       },
       "startup",
       selected,
-      { transientMembership: true, reserveTimeoutRetry: !retriedTimeout }
+      {
+        transientMembership: true,
+        reserveTimeoutRetry: !retriedTimeout,
+        readiness: readiness(),
+      }
     );
   };
   const read = async () => {
@@ -581,6 +596,10 @@ export async function waitNativeComposeStartupOwned(opts: {
         throw error;
       }
       retriedTimeout = true;
+      const timeout = nativeComposeReadTimeout(error);
+      if (timeout) {
+        opts.onReadRetry?.(timeout);
+      }
       return await acquire();
     }
   };
@@ -600,7 +619,7 @@ export async function waitNativeComposeStartupOwned(opts: {
               : {}),
           })
         : await read();
-      checkInterruption(signal, false);
+      checkInterruption(signal);
       transient = result.restarting && result.transient;
       if (result.restarting) {
         return null;
@@ -614,9 +633,18 @@ export async function waitNativeComposeStartupOwned(opts: {
   if (state !== null || !transient || signal?.aborted) {
     return state;
   }
-  await queryNativeComposeOwned(opts.ownership, "startup", selected);
+  await queryNativeComposeOwned(opts.ownership, "startup", selected, {
+    transientMembership: false,
+    readiness: readiness(),
+  });
   return null;
 }
+
+type ReadinessReadContext = {
+  readonly deadline: number;
+  readonly clock: NativeComposeWaitClock;
+  readonly attempt: 0 | 1;
+};
 
 async function queryNativeComposeOwned(
   input: NativeComposeOwnershipOptions,
@@ -625,10 +653,12 @@ async function queryNativeComposeOwned(
   {
     transientMembership,
     reserveTimeoutRetry,
+    readiness,
   }: {
     /** Admit the `running` restart-race shapes; see {@link NativeComposeStartupMembership}. */
     readonly transientMembership: boolean;
     readonly reserveTimeoutRetry?: boolean;
+    readonly readiness?: ReadinessReadContext;
   } = { transientMembership: false }
 ): Promise<{
   readonly observation: NativeComposeOwnershipObservation;
@@ -674,6 +704,7 @@ async function queryNativeComposeOwned(
     const probe = createNativeComposeProbe({
       ...opts,
       reserveTimeoutRetry,
+      readiness,
     });
     const expected = {
       container: new Set(
@@ -1564,6 +1595,7 @@ export function createNativeComposeProbe(
   opts: Pick<NativeComposeOwnershipOptions, "signal" | "timeoutMs"> & {
     /** Leave time to reacquire the proof if a readiness child stalls. */
     readonly reserveTimeoutRetry?: boolean;
+    readonly readiness?: ReadinessReadContext;
     /**
      * Private Compose interpolation values (the `HACK_ENV_*` references of a
      * value-free env override) added to the child environment only. Never
@@ -1580,26 +1612,27 @@ export function createNativeComposeProbe(
       timeoutMs <= MAX_PROBE_TIMEOUT_MS
     )
   ) {
-    probeRefused("E_NATIVE_COMPOSE_OWNERSHIP", "operation");
+    throw probeError("E_NATIVE_COMPOSE_OWNERSHIP", "operation");
   }
   const deadline = Date.now() + timeoutMs;
   let remainingOutput = OUTPUT_LIMIT;
-  checkInterruption(opts.signal, false);
+  checkInterruption(opts.signal);
   let binary: string | null;
   try {
     binary = findExecutableInPath("docker");
   } catch {
-    probeRefused("E_NATIVE_COMPOSE_PROBE", "operation");
+    throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
   }
   if (!binary) {
-    probeRefused("E_NATIVE_COMPOSE_PROBE", "operation");
+    throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
   }
   const environment = { ...process.env, ...opts.privateInterpolationEnv };
   return async (args) => {
-    checkInterruption(opts.signal, false);
-    const remainingTime = deadline - Date.now();
+    checkInterruption(opts.signal);
+    const started = Date.now();
+    const remainingTime = deadline - started;
     if (remainingTime <= 0) {
-      probeRefused("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
+      throw probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
     }
     // A single request can consume at most half the acquisition's remaining
     // time (or the former probe cap) before the retry. Progressing requests
@@ -1618,7 +1651,7 @@ export function createNativeComposeProbe(
         env: childEnvironment(environment),
       });
     } catch {
-      probeRefused("E_NATIVE_COMPOSE_PROBE", "operation");
+      throw probeError("E_NATIVE_COMPOSE_PROBE", "operation");
     }
     const io = new AbortController();
     const observeCpu = beginNativeCpuChild(child, "docker");
@@ -1631,10 +1664,24 @@ export function createNativeComposeProbe(
       }
       io.abort();
     };
-    let timedOut = false;
+    let timeout: NativeComposeOwnershipError | undefined;
     const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
+      timeout = probeError("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
+      try {
+        if (opts.readiness) {
+          recordNativeComposeReadTimeout({
+            error: timeout,
+            args,
+            durationMs: Date.now() - started,
+            remainingMs: opts.readiness.deadline - opts.readiness.clock.now(),
+            attempt: opts.readiness.attempt,
+          });
+        }
+      } catch {
+        // Optional diagnostics never replace the probe timeout.
+      } finally {
+        stop();
+      }
     }, childTimeoutMs);
     opts.signal?.addEventListener("abort", stop, { once: true });
     if (opts.signal?.aborted) {
@@ -1651,22 +1698,22 @@ export function createNativeComposeProbe(
       // Exited child and closed streams release the owned group: do not signal
       // its former ID, which may be recycled by an unrelated process group.
       settled = true;
-      checkInterruption(opts.signal, timedOut);
+      checkInterruption(opts.signal, timeout);
       if (exitCode !== 0) {
-        probeRefused("E_NATIVE_COMPOSE_PROBE", "child");
+        throw probeError("E_NATIVE_COMPOSE_PROBE", "child");
       }
       remainingOutput -= bytes.byteLength;
       try {
         return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
-        probeRefused("E_NATIVE_COMPOSE_PROBE", "decode");
+        throw probeError("E_NATIVE_COMPOSE_PROBE", "decode");
       }
     } catch (error: unknown) {
-      checkInterruption(opts.signal, timedOut);
+      checkInterruption(opts.signal, timeout);
       if (nativeComposeProbeFailure(error)) {
         throw error;
       }
-      probeRefused("E_NATIVE_COMPOSE_PROBE", "capture");
+      throw probeError("E_NATIVE_COMPOSE_PROBE", "capture");
     } finally {
       clearTimeout(timer);
       opts.signal?.removeEventListener("abort", stop);
@@ -1689,13 +1736,13 @@ function probeExitCode(
 
 function checkInterruption(
   signal: AbortSignal | undefined,
-  timedOut: boolean
+  timeout?: NativeComposeOwnershipError
 ): void {
   if (signal?.aborted) {
-    probeRefused("E_NATIVE_COMPOSE_PROBE_CANCELLED", "cancel");
+    throw probeError("E_NATIVE_COMPOSE_PROBE_CANCELLED", "cancel");
   }
-  if (timedOut) {
-    probeRefused("E_NATIVE_COMPOSE_PROBE_TIMEOUT", "timeout");
+  if (timeout) {
+    throw timeout;
   }
 }
 
@@ -1742,7 +1789,7 @@ async function readBounded(
       }
       size += chunk.value.byteLength;
       if (size > limit) {
-        probeRefused("E_NATIVE_COMPOSE_PROBE_BUDGET", "budget");
+        throw probeError("E_NATIVE_COMPOSE_PROBE_BUDGET", "budget");
       }
       chunks.push(chunk.value);
     }

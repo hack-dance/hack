@@ -1,4 +1,6 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
+import { constants } from "node:fs";
+import * as fs from "node:fs/promises";
 import {
   mkdir,
   mkdtemp,
@@ -11,12 +13,16 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { prepareNativeAuthoredProjectRunStorage } from "../src/backends/native-authored-project-run.ts";
+import {
+  nativeAuthoredRunMappingPath,
+  prepareNativeAuthoredProjectRunStorage,
+} from "../src/backends/native-authored-project-run.ts";
 import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-notice.ts";
+import { nativeRunMappingPath } from "../src/backends/native-project-run.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
-  NATIVE_IDLE_POOL_NOTE,
   NATIVE_PROVIDER_PIN_MESSAGE,
+  nativeIdlePoolNote,
 } from "../src/backends/native-runtime-client.ts";
 import {
   retireNativeOwnerStderr,
@@ -469,6 +475,9 @@ test("the detached owner gets only the command and its selection options", () =>
     "--env=qa",
     "--profile=web,jobs",
   ]);
+  expect(
+    nativeDetachedOwnerArgs({ action: "restart", options: { env: null } })
+  ).toEqual(["restart", "--env=base"]);
   expect(nativeDetachedOwnerArgs({ action: "up", options: {} })).toEqual([
     "up",
   ]);
@@ -625,7 +634,7 @@ for (const { mode, exitCode, phrase } of [
         nativeCode: "engine_rejected",
       });
       expect(error.message).toBe(
-        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${NATIVE_IDLE_POOL_NOTE}`
+        `Service web ${phrase}. Also failed during startup: api. The failed start was stopped. A detached start does not keep service output; run hack up without -d in a terminal to see the last lines (managed values redacted, not saved). ${nativeIdlePoolNote()}`
       );
       expect(stdout).not.toContain("retained owners");
       expect(stdout + stderr).not.toContain("synthetic-private-value");
@@ -816,6 +825,116 @@ test("HACK-2339: a refusal before VM work reaches the launcher as the foreground
   }
 }, 30_000);
 
+for (const authored of [false, true]) {
+  test(`concurrent diagnostic store creation waits for the complete ignore marker (authored=${authored})`, async () => {
+    const root = await fixtureRoot("native-stderr-init-");
+    const projectDir = join(root, ".hack");
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      nativeHome: root,
+      branch: null,
+    };
+    const store = join(
+      projectDir,
+      ".internal",
+      authored ? "native-authored-runs" : "native-runs"
+    );
+    const marker = join(store, ".gitignore");
+    const mappingPath = authored
+      ? nativeAuthoredRunMappingPath
+      : nativeRunMappingPath;
+    const opened = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const open = fs.open;
+    let paused = false;
+    let observedEmpty = false;
+    await mkdir(projectDir, { mode: 0o700 });
+    const spy = spyOn(fs, "open").mockImplementation(
+      async (...args: Parameters<typeof fs.open>) => {
+        const file = await open(...args);
+        if (args[0] !== marker) {
+          return file;
+        }
+        if (
+          !paused &&
+          typeof args[1] === "number" &&
+          (args[1] & constants.O_EXCL) !== 0
+        ) {
+          paused = true;
+          opened.resolve();
+          await release.promise;
+        } else if (paused && (await file.stat()).size === 0) {
+          const close = file.close.bind(file);
+          file.close = async () => {
+            await close();
+            observedEmpty = true;
+            release.resolve();
+          };
+        }
+        return file;
+      }
+    );
+    const timeout = setTimeout(() => release.resolve(), 4000);
+    const first = mappingPath(scope, true);
+    try {
+      // Hold the first writer after O_EXCL, before its write. Release it only
+      // after the rival has inspected and closed the still-empty marker.
+      await Promise.race([opened.promise, first]);
+      const second = mappingPath(scope, true);
+      const [a, b] = await Promise.all([first, second]);
+      expect(observedEmpty).toBe(true);
+      expect(a).toBe(b);
+      expect(await readFile(marker, "utf8")).toBe("*\n");
+      expect(await readdir(store)).toEqual([".gitignore"]);
+    } finally {
+      clearTimeout(timeout);
+      release.resolve();
+      spy.mockRestore();
+      await first.catch(() => undefined);
+      await removeFixture(root);
+    }
+  });
+}
+
+test("a stalled diagnostic store initializer reports a lock timeout and preserves the marker", async () => {
+  const root = await fixtureRoot("native-stderr-stall-");
+  const projectDir = join(root, ".hack");
+  try {
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      nativeHome: root,
+      branch: null,
+    };
+    await Promise.all(
+      (
+        [
+          [nativeRunMappingPath, "native-runs", true],
+          [nativeAuthoredRunMappingPath, "native-authored-runs", false],
+        ] as const
+      ).map(async ([mappingPath, name, create]) => {
+        const store = join(projectDir, ".internal", name);
+        await mkdir(store, { recursive: true, mode: 0o700 });
+        const marker = join(store, ".gitignore");
+        await writeFile(marker, "", { mode: 0o600 });
+        await writeFile(`${marker}.init.lock`, `${process.pid}\n`, {
+          mode: 0o600,
+        });
+        await expect(mappingPath(scope, create)).rejects.toMatchObject({
+          code: "E_LOCKED",
+          message: expect.stringContaining(
+            "Retry when the other command finishes"
+          ),
+        });
+        expect(await readFile(marker, "utf8")).toBe("");
+      })
+    );
+  } finally {
+    await removeFixture(root);
+  }
+}, 25_000);
+
 test("overlapping failures keep the latest three run directories across the project", async () => {
   const root = await fixtureRoot("native-stderr-cap-");
   try {
@@ -927,7 +1046,7 @@ for (const json of [false, true]) {
           expect(result.code).toBe(1);
           const progress =
             "Pool: ready\nBuild worker: failed in 1.5s\nBuild web: cancelled in 2.0s\n";
-          const message = `Build failed for worker (stage: build). Native detached startup failed (native_build_failed); inspect hack ps before retrying; retained owners and recovery evidence are preserved. ${NATIVE_IDLE_POOL_NOTE}`;
+          const message = `Build failed for worker (stage: build). Native detached startup failed (native_build_failed); inspect hack ps before retrying; retained owners and recovery evidence are preserved. ${nativeIdlePoolNote()}`;
           const pathSource = json
             ? JSON.parse(result.stdout).error.message
             : result.stderr.trimEnd();
@@ -1013,8 +1132,53 @@ for (const json of [false, true]) {
   }, 30_000);
 }
 
-test("detached native up closes with its served address or no address", async () => {
-  for (const address of ["https://sample.hack.local:8443", ""]) {
+test("detached restart prints the candidate launcher for all follow-up commands", async () => {
+  for (const readiness of ["warming", "ready"]) {
+    const root = await fixtureRoot("native-restart-guidance-");
+    try {
+      const launcher = Bun.spawn(
+        [process.execPath, fixture, "launcher", root, "restart-action"],
+        {
+          env: {
+            ...fixtureEnv(root),
+            HACK_CANDIDATE_ENTRYPOINT: "hack-next",
+            FIXTURE_TEXT_OUTPUT: "1",
+            FIXTURE_READINESS: readiness,
+            FIXTURE_READY_ADDRESS: "https://web-postgres.hack.local:18443",
+          },
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 8000,
+        }
+      );
+      const [code, stdout] = await Promise.all([
+        launcher.exited,
+        new Response(launcher.stdout).text(),
+        new Response(launcher.stderr).text(),
+      ]);
+      expect(code).toBe(0);
+      const command = "~/.hack-next/bin/hack-next";
+      const status =
+        readiness === "warming"
+          ? "Project restarted; services and routes warm up now."
+          : "Project restarted and is ready.";
+      expect(stdout).toContain(
+        `https://web-postgres.hack.local:18443  ${status} Use ${command} ps, ${command} logs SERVICE --no-follow, and ${command} down.`
+      );
+    } finally {
+      await stop(root);
+      await removeFixture(root);
+    }
+  }
+}, 20_000);
+
+test("detached native up closes with its served URL, published port or no address", async () => {
+  for (const [address, warming] of [
+    ["https://web-postgres.hack.local:18443", true],
+    ["https://sample.hack.local:8443", false],
+    ["127.0.0.1:18080", false],
+    ["", false],
+  ] as const) {
     const root = await fixtureRoot("native-detached-closing-");
     const launcher = Bun.spawn(
       [process.execPath, fixture, "launcher", root, "ready"],
@@ -1023,6 +1187,7 @@ test("detached native up closes with its served address or no address", async ()
           ...fixtureEnv(root),
           FIXTURE_TEXT_OUTPUT: "1",
           FIXTURE_READY_ADDRESS: address,
+          FIXTURE_READINESS: warming ? "warming" : "ready",
         },
         stdout: "pipe",
         stderr: "pipe",
@@ -1038,7 +1203,9 @@ test("detached native up closes with its served address or no address", async ()
       expect(code).toBe(0);
       expect(stderr).toBe(SERVICE_PROGRESS);
       expect(stdout).toStartWith(`${address || "no address"}  up in `);
-      expect(stdout).toMatch(/\d+\.\ds · native\n$/);
+      expect(stdout).toMatch(
+        warming ? / · native · 1 route warming\n$/ : /\d+\.\ds · native\n$/
+      );
       await stop(root);
     } finally {
       await removeFixture(root);

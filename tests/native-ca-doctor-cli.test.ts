@@ -27,8 +27,29 @@ async function fixtureRoot(): Promise<string> {
 }
 
 /** Runs the source CLI from `cwd` (default: a fresh directory outside any project). */
-async function invoke(args: string[], cwd?: string) {
+async function invoke(
+  args: string[],
+  cwd?: string,
+  pool?: { graph_runs: number; pool_idle: boolean; live_runs: string[] }
+) {
   const root = await fixtureRoot();
+  const binary = pool ? join(root, "hack-native") : "/nonexistent/hack-native";
+  const home = pool ? join(root, "native home") : "/nonexistent/native-home";
+  if (pool) {
+    await mkdir(home, { mode: 0o700 });
+    await writeFile(
+      binary,
+      `#!/bin/sh
+shift 2
+if [ "$*" = "runtime status --json" ]; then
+  printf '%s\\n' '${JSON.stringify({ phase: "running", process_alive: true, ...pool })}'
+  exit 0
+fi
+exit 1
+`,
+      { mode: 0o700 }
+    );
+  }
   const child = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: cwd ?? root,
     env: privateCliEnv({
@@ -36,8 +57,8 @@ async function invoke(args: string[], cwd?: string) {
       env: {
         HACK_HOME: join(root, "home"),
         HACK_RUNTIME_BACKEND: "native",
-        HACK_NATIVE_BINARY: "/nonexistent/hack-native",
-        HACK_NATIVE_HOME: "/nonexistent/native-home",
+        HACK_NATIVE_BINARY: binary,
+        HACK_NATIVE_HOME: home,
         HACK_NO_INTERACTIVE: "1",
       },
     }),
@@ -50,7 +71,7 @@ async function invoke(args: string[], cwd?: string) {
     new Response(child.stderr).text(),
     child.exited,
   ]);
-  return { stdout, stderr, code };
+  return { stdout, stderr, code, binary, home };
 }
 
 test("native Doctor reports unknown owner without consulting Docker-era CA state", async () => {
@@ -58,6 +79,7 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
   expect(result.code).toBe(0);
   const envelope: unknown = JSON.parse(result.stdout);
   const checks: Record<string, unknown>[] = [
+    { id: "native runtime setup", status: "warn", scope: "machine" },
     { id: "native https owner", status: "warn" },
     { id: "native root trust", status: "warn" },
   ];
@@ -89,6 +111,32 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
   expect(result.stdout).not.toContain("caddy local ca");
   expect(result.stdout).not.toContain("docker daemon");
 });
+
+test("plain native doctor prints the exact pool-stop action once after down, and omits it for a live project", async () => {
+  for (const [graph_runs, live_runs] of [
+    [1, []],
+    [0, []],
+    [1, ["live-project"]],
+  ] as const) {
+    const result = await invoke(["doctor"], undefined, {
+      graph_runs,
+      pool_idle: graph_runs === 0,
+      live_runs: [...live_runs],
+    });
+    expect(result.code).toBe(0);
+    const lines = result.stdout
+      .split("\n")
+      .filter((line) => line.includes("runtime down --json"));
+    if (live_runs.length) {
+      expect(lines).toEqual([]);
+    } else {
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain(
+        `${result.binary} --candidate-root '${result.home}' runtime down --json`
+      );
+    }
+  }
+}, 30_000);
 
 test("native global trust refuses the stale Docker export path", async () => {
   const result = await invoke(["global", "trust"]);

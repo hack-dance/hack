@@ -11,6 +11,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import pins from "../packages/runtime-core/provider-pins.json";
 import { selectNativeEnvFile } from "../src/backends/native-project-selection.ts";
 import {
   nativeAdaptationCandidates,
@@ -818,4 +819,42 @@ test("a bad HACK_NATIVE_ADMISSION_REUSE_SECONDS is refused with the other settin
       f.host({ HACK_NATIVE_ADMISSION_REUSE_SECONDS: value })
     ).resolves.toBeDefined();
   }
+});
+
+test("setup Caddy is the HTTPS default and explicit machine and environment selections win", async () => {
+  const f = await fixture();
+  const runtimeHome = join(f.root, "runtime");
+  const providers = join(runtimeHome, ".hack-local", "providers");
+  await mkdir(providers, { recursive: true });
+  const caddyBinary = join(providers, `caddy-${pins.caddy.version}`);
+  const env = { HACK_NATIVE_HOME: runtimeHome };
+  expect((await f.host(env)).https).toBeUndefined();
+  await writeFile(caddyBinary, "synthetic", { mode: 0o700 });
+  expect(await f.host(env)).toMatchObject({
+    origins: { https: "setup" },
+    https: {
+      caddyBinary,
+      caddySha256: pins.caddy.binary_sha256,
+      httpsPort: 18_443,
+    },
+  });
+  await f.machine({
+    version: 1,
+    https: { caddyBinary: "/opt/selected", caddySha256: SHA, port: 443 },
+  });
+  expect(await f.host(env)).toMatchObject({
+    origins: { https: "machine" },
+    https: { caddyBinary: "/opt/selected", httpsPort: 443 },
+  });
+  expect(
+    await f.host({
+      ...env,
+      HACK_NATIVE_CADDY_BINARY: "/opt/override",
+      HACK_NATIVE_CADDY_SHA256: SHA,
+      HACK_NATIVE_HTTPS_PORT: "8443",
+    })
+  ).toMatchObject({
+    origins: { https: "env" },
+    https: { caddyBinary: "/opt/override", httpsPort: 8443 },
+  });
 });

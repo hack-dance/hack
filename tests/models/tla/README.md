@@ -545,6 +545,39 @@ continuity, multiple-lease recovery, browser readiness or performance. Concrete
 refusal, interrupted-archive, process/socket and native application checks remain
 required. No fairness or eventual recovery claim is made.
 
+### Two instances of one dead shared HTTPS owner
+
+`shared-https-instances/ArchiveInstances.tla` (HACK-2813) starts with two routed
+instances, `main` and `branch` (a `--branch` instance beside it), each holding one
+lease in the same shared HTTPS owner when the provider VM dies. Each instance
+recovers its own graph (`RecoverRun`) in either order. The first to finish its
+recovery archives the dead owner with every lease pinned (`Archive`). The other
+instance then proves its own recovered run and records its own release from that
+completed archive (`Member`). A new owner may start in between (`StartOwner`),
+and each instance starts again once released (`Up`).
+
+The positive configuration explores 26 states and checks `NoDeadEnd` (some step
+is enabled until both instances are up), `NoUnprovedRelease`, `LeaseKept` (each
+lease stays in the dead owner or its archive until its release),
+`NoPublicationOverDead`, `EachProceeds` (each instance gets out by its own
+commands alone: one of its own steps is enabled until it is up) and `Recovers`
+(`<>AllUp`) under weak fairness. `ScopedClaims = FALSE` is the archive guard
+before: every run of the pool owner had to have retired its publications.
+
+| Control | Required failure |
+| --- | --- |
+| `negative` | `NoDeadEnd` with the single-lease archive of the code before: both runs recovered, both leases still in the dead owner, nothing can archive it |
+| `no-member` | `NoDeadEnd` when the second instance can only ask for an archive of an owner that was already moved: the first is up, the second's lease stays pinned |
+| `global-claims` | `EachProceeds` with the owner-wide publication check: one instance recovered, the other not yet, and the recovered one cannot archive the dead owner by itself |
+| `unproved-member` | `NoUnprovedRelease` when a member release skips the proof of its own run |
+
+| Model action | Implementation boundary |
+| --- | --- |
+| `RecoverRun` | The instance's dead-owner graph cleanup to `stopped-data-retained`, which `HttpsArchiveGuard` proves for its own run |
+| `Archive` | `shared_https_recovery::archive`: `read_other_leases` pins every other lease in the journal's `other_leases`; the guard requires only this run's publications retired (`require_no_run_claims_locked`) |
+| `Member` | `archive_member`: a completed archive whose journal pins this lease, the unchanged archived owner (`archived_evidence`) and `HttpsArchiveGuard::acquire_member` (this run's proof and its own publications retired, without the home-wide authority check), then a `.member.json` record. It has no unit test; the real-VM scenario of main and a `--branch` instance covers it |
+| `StartOwner` / `Up` | A new shared owner's admission once the dead one is archived; `recoverNativeHttpsLease` asks for the release of a lease whose generation is no longer the current owner's |
+
 ## Missing publication lock retirement
 
 `missing-publication-lock/MissingLock.tla` models one explicitly selected repair of
@@ -2091,6 +2124,36 @@ an unnamed refusal, before and after the reselect. `unconfirmed-absent`
 selection's own dispatch, owner internals, the runtime's proofs and the real VM
 are outside the model; see `native-publisher-stop` and
 `native-frontend-recovery`.
+
+## A lost-foreground recovery cut off, then the pool stopped
+
+`native-authored-killed-recovery/KilledRecovery.tla` (HACK-2823) starts with a
+native-authored project whose foreground `hack up` was lost. The user's `hack down`
+writes the recovery intent and begins the recovery (`Begin`), and may be killed once
+(`Kill`), which leaves the intent. The user may then run `hack down` (`Down`),
+`hack down --recover` (`DownRecover`), a plain `runtime down` (`PoolDown`) or
+`runtime down --force` (`PoolForce`), and follows each refusal's named command
+(`Follow`). The VM may also crash or the host reboot (`Crash`), which stops the pool
+without any guard. `kind` is `plain`, or `data` for a run that no cleanup from an ended
+boot admits; on a stopped pool its `down --recover` gives the named `unsupported`
+refusal and starts no pool. `GuardPending` is the plain `runtime down` refusal over an unfinished
+recovery, `StartForPending` the pool start for a recovery whose run reads `removed`, and
+`NameRecover` a refusal that names `down --recover`.
+
+The positive configuration explores 45 states and checks `TypeOK`, `NoDeadEnd` (every
+refusal names `down --recover`, and that command works on a stopped pool, except the
+named refusal of a `data` run), `NoPlainStopUnderRecovery` (only `--force` or a crash
+stops the pool under a pending recovery) and `Recovers` (a pending recovery of a
+`plain` run reaches `done`)
+under weak fairness of the recovery, of a `hack down` after the kill, and of following
+its refusal.
+
+| Control | Required failure |
+| --- | --- |
+| `negative` | `NoDeadEnd`: the code before, whose refusal said "run hack down again" |
+| `name-again` | `NoDeadEnd`: the same refusal with the other two fixes in place |
+| `no-start` | `NoDeadEnd`: on a stopped pool (after `--force` or a crash), `down --recover` gets no pool start and refuses |
+| `plain-stop` | `NoPlainStopUnderRecovery`: an unguarded plain `runtime down` stops the pool under the recovery |
 
 ## Down after a lost authored foreground
 

@@ -15,6 +15,10 @@ import {
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import {
+  NativeRunStoreLockTimeoutError,
+  nativeRunStoreIgnore,
+} from "../lib/native-run-store-ignore.ts";
 import { nativeHomeProcesses } from "./native-home-processes.ts";
 import {
   inspectNativeProjectFinalizationLifetime,
@@ -41,6 +45,8 @@ const AWS_PROFILE = /^[A-Za-z0-9_+=,.@-]{1,128}$/;
 const AWS_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d+$/;
 const CONTROL = /[\x00-\x1f\x7f]/;
 export type NativeProjectRun = {
+  /** Absent on foreground and legacy runs. */
+  readonly detached?: true;
   readonly run: string;
   readonly owner: string;
   readonly namespace: string;
@@ -306,6 +312,7 @@ const LEGACY_KEY_SETS = [
 const SELECTED_KEYS =
   "aws,effectiveEnvName,namespace,owner,planId,profiles,run";
 const OPTIONAL_KEYS = new Set([
+  "detached",
   "baseOnlyEnvironment",
   "gcloud",
   "runtimeMetadata",
@@ -332,6 +339,7 @@ function valid(value: unknown): value is NativeProjectRun {
   return (
     isRecord(value) &&
     validKeys(value) &&
+    (!Object.hasOwn(value, "detached") || value.detached === true) &&
     (!Object.hasOwn(value, "gcloud") || validGcloud(value.gcloud)) &&
     (!Object.hasOwn(value, "runtimeMetadata") ||
       value.runtimeMetadata === true) &&
@@ -478,18 +486,26 @@ async function paths(
     await directory(path);
   }
   const ignore = join(root, ".gitignore");
-  if (create) {
-    try {
-      await write(ignore, "*\n");
-    } catch (error) {
-      if (!isRecord(error) || error.code !== "EEXIST") {
-        throw error;
-      }
-    }
-  }
   try {
-    await verifyIgnore(ignore);
-  } catch {
+    await nativeRunStoreIgnore({
+      path: ignore,
+      create,
+      read: () => verifyIgnore(ignore),
+      initialize: async () => {
+        try {
+          await write(ignore, "*\n");
+        } catch (error) {
+          if (!isRecord(error) || error.code !== "EEXIST") {
+            throw error;
+          }
+        }
+        await verifyIgnore(ignore);
+      },
+    });
+  } catch (error) {
+    if (error instanceof NativeRunStoreLockTimeoutError) {
+      throw error;
+    }
     throw refused();
   }
   const key = createHash("sha256")

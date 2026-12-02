@@ -78,7 +78,8 @@ export function adjacentBundleLauncher(execPath: string): string | null {
 
 export function resolveCandidateLauncher(opts: {
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly homeDir: string;
+  /** Used only when a channel launcher cannot be found beside the bundle. */
+  readonly homeDir?: string;
   /** The running executable (default `process.execPath`). */
   readonly execPath?: string;
 }): CandidateLauncher {
@@ -94,7 +95,8 @@ export function resolveCandidateLauncher(opts: {
       // The installation's own launcher; the default root only when the
       // running bundle is not inside a channel root (a source run).
       command:
-        bundleChannelLauncher(execPath) ?? hackNextLauncherPath(opts.homeDir),
+        bundleChannelLauncher(execPath) ??
+        hackNextLauncherPath(opts.homeDir ?? resolveUserHomeDir()),
       bundle,
     };
   }
@@ -103,10 +105,7 @@ export function resolveCandidateLauncher(opts: {
 
 /** The launcher for this process, from its environment and the user's home. */
 export function currentCandidateLauncher(): CandidateLauncher {
-  return resolveCandidateLauncher({
-    env: process.env,
-    homeDir: resolveUserHomeDir(),
-  });
+  return resolveCandidateLauncher({ env: process.env });
 }
 
 /** A command line for `launcher`: optional env assignments, then each word quoted. */
@@ -191,6 +190,14 @@ export function homeRelativeLauncherCommand(opts: {
     return launcherCommand(opts.launcher, opts.args);
   }
   return [shown, ...opts.args.map((word) => quoteShellWord(word))].join(" ");
+}
+
+/** A copyable command for the running stable or candidate installation. */
+export function currentLauncherCommand(args: readonly string[]): string {
+  return homeRelativeLauncherCommand({
+    launcher: currentCandidateLauncher(),
+    args,
+  });
 }
 
 /**

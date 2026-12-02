@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { mkdir, readdir, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { basename, relative, resolve } from "node:path";
 import {
   renderProjectBranchesSchemaJson,
@@ -361,12 +361,7 @@ async function chmodExecutable({
 }: {
   readonly path: string;
 }): Promise<void> {
-  const proc = Bun.spawn(["chmod", "+x", path], {
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "ignore",
-  });
-  await proc.exited;
+  await chmod(path, 0o755);
 }
 
 /**

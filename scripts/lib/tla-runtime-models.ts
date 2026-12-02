@@ -1785,6 +1785,76 @@ const contracts: readonly ModelContract[] = [
     fields: ['mode = "closed"', "leases = {2}", "unsafeShutdown = TRUE"],
   },
   {
+    // HACK-2813: two routed instances of one dead shared HTTPS owner. The
+    // single-lease archive (`negative`, the code before) and an archive-only
+    // release for the second instance (`no-member`) both leave a dead end;
+    // the owner-wide publication check (`global-claims`) makes one instance
+    // wait for the other.
+    name: "shared-https-instances",
+    module: "ArchiveInstances",
+    states: 26,
+    invariant: "NoDeadEnd",
+    fields: [
+      'owner = "dead"',
+      'leases = {"main", "branch"}',
+      'recovered = {"main", "branch"}',
+      "released = {}",
+    ],
+    additionalControls: [
+      {
+        name: "no-member",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'owner = "archived"',
+          'pinned = {"branch"}',
+          'released = {"main"}',
+        ],
+        alternativeWitnesses: [
+          ['owner = "archived"', 'pinned = {"main"}', 'released = {"branch"}'],
+        ],
+      },
+      {
+        // The guard before: every run of the pool owner had to have retired
+        // its publications, so the first instance waited for the other one.
+        name: "global-claims",
+        negative: true,
+        invariant: "EachProceeds",
+        fields: [
+          'owner = "dead"',
+          'leases = {"main", "branch"}',
+          'recovered = {"main"}',
+          "released = {}",
+        ],
+        alternativeWitnesses: [
+          [
+            'owner = "dead"',
+            'leases = {"main", "branch"}',
+            'recovered = {"branch"}',
+            "released = {}",
+          ],
+        ],
+      },
+      {
+        name: "unproved-member",
+        negative: true,
+        invariant: "NoUnprovedRelease",
+        fields: [
+          'pinned = {"branch"}',
+          'recovered = {"main"}',
+          'released = {"main", "branch"}',
+        ],
+        alternativeWitnesses: [
+          [
+            'pinned = {"main"}',
+            'recovered = {"branch"}',
+            'released = {"main", "branch"}',
+          ],
+        ],
+      },
+    ],
+  },
+  {
     name: "previous-boot-shared-https",
     module: "ArchiveHttps",
     states: 92,
@@ -3792,6 +3862,46 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "DoneIsStopped",
         fields: ['pc = "done"', 'graph = "ready"', "vanished = TRUE"],
+      },
+    ],
+  },
+  {
+    // HACK-2823: a lost-foreground `hack down` killed mid-recovery, then a
+    // plain or forced `runtime down`. `negative` and `name-again` are the
+    // refusal that said "run hack down again"; `no-start` the recovery that got
+    // no pool start once its run read removed; `plain-stop` the unguarded stop.
+    name: "native-authored-killed-recovery",
+    module: "KilledRecovery",
+    states: 45,
+    invariant: "NoDeadEnd",
+    fields: ['cli = "refused"', 'why = "again"', 'intent = "pending"'],
+    additionalControls: [
+      {
+        name: "name-again",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: ['cli = "refused"', 'why = "again"', 'intent = "pending"'],
+      },
+      {
+        name: "no-start",
+        negative: true,
+        invariant: "NoDeadEnd",
+        fields: [
+          'pool = "stopped"',
+          'cli = "refused"',
+          'why = "recover"',
+          'intent = "pending"',
+        ],
+      },
+      {
+        name: "plain-stop",
+        negative: true,
+        invariant: "NoPlainStopUnderRecovery",
+        fields: [
+          'pool = "stopped"',
+          'stoppedBy = "plain"',
+          'intent = "pending"',
+        ],
       },
     ],
   },

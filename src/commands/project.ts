@@ -2,7 +2,10 @@ import type { Writable } from "node:stream";
 import { resolveNativeStartTimeoutSeconds } from "../backends/native-graph-start-budget.ts";
 import { assertAutostartHostCommandsAllowed } from "../lib/autostart-refusal.ts";
 import { resolveAutostartTrustedTlsBinds } from "../lib/autostart-trust-mounts.ts";
-import { currentCandidateLauncher } from "../lib/candidate-launcher.ts";
+import {
+  currentCandidateLauncher,
+  currentLauncherCommand,
+} from "../lib/candidate-launcher.ts";
 import { beginUpTiming, withCommandTimings } from "../lib/command-timings.ts";
 import { reportLooseEnvLayerModes } from "../lib/env-layer-modes.ts";
 import {
@@ -149,7 +152,10 @@ import {
   retireNativeRecoveredPublisher,
   verifyNativeFrontendRecovery,
 } from "../backends/native-project-recovery.ts";
-import { restartNativeProject } from "../backends/native-project-restart.ts";
+import {
+  nativeRestartWasDetached,
+  restartNativeProject,
+} from "../backends/native-project-restart.ts";
 import {
   nativeRestartSelection,
   preflightNativeRestart,
@@ -159,9 +165,10 @@ import {
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
 } from "../backends/native-project-run.ts";
-import { NATIVE_RECOVERY_RUNTIME_STARTED_NOTE } from "../backends/native-project-runtime-up.ts";
+import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import {
   nativeAdaptationCandidates,
+  nativeShareGrantGuidance,
   resolveNativeAdaptationSelection,
   resolveNativeHostSettings,
   resolveNativeStatusHttpsPort,
@@ -7240,7 +7247,7 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
     case "ready":
       logger.success({
         message: [
-          `Project is ready (${event.services.join(", ")}; run ${event.run}). Use hack ps and hack logs from another terminal; press Ctrl-C to stop.`,
+          `Project is ready (${event.services.join(", ")}; run ${event.run}). Use ${currentLauncherCommand(["ps"])} and ${currentLauncherCommand(["logs"])} from another terminal; press Ctrl-C to stop.`,
           ...event.endpoints,
         ].join("\n"),
       });
@@ -7248,7 +7255,7 @@ function reportNativeStartupProgress(event: NativeStartupProgress): void {
     case "started":
       logger.success({
         message: [
-          `Project started (${event.services.join(", ")}; run ${event.run}); services and routes warm up now. Use hack ps and hack logs from another terminal; press Ctrl-C to stop.`,
+          `Project started (${event.services.join(", ")}; run ${event.run}); services and routes warm up now. Use ${currentLauncherCommand(["ps"])} and ${currentLauncherCommand(["logs"])} from another terminal; press Ctrl-C to stop.`,
           ...event.endpoints,
         ].join("\n"),
       });
@@ -7505,6 +7512,13 @@ async function handleNativeUp({
     projectName,
     projectRoot: project.projectRoot,
   });
+  if (!host.sharedSource) {
+    const command = restart ? "restart" : "up";
+    throw new HackCliError({
+      code: "E_PERMISSION",
+      message: `Native ${command} requires HACK_NATIVE_SHARED_SOURCE=1 or a project share grant. ${nativeShareGrantGuidance({ env: process.env, projectName })}`,
+    });
+  }
   const composeProject = resolveLifecycleComposeProjectName({
     projectName,
     branch,
@@ -7770,13 +7784,6 @@ async function handleNativeUp({
     } finally {
       await envFingerprints.release();
     }
-  }
-  if (!startup.sharedSource) {
-    throw new HackCliError({
-      code: "E_PERMISSION",
-      message:
-        "Native restart requires HACK_NATIVE_SHARED_SOURCE=1 or sharedSource in the native machine settings before cleanup; nothing was stopped. Grant the project share and run the command again.",
-    });
   }
   try {
     return await restartNativeImageProject({
@@ -11610,7 +11617,7 @@ async function handleDownUnlocked({
         unchanged: result.status === "not_started",
       });
       if (result.runtimeStarted) {
-        logger.info({ message: NATIVE_RECOVERY_RUNTIME_STARTED_NOTE });
+        logger.info({ message: nativeRecoveryRuntimeStartedNote() });
       }
     }
     return 0;
@@ -13358,48 +13365,40 @@ async function handleRestart({
       "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart."
     );
   }
-  if (native && args.options.json === true && !recover) {
-    // `--json` wants one result envelope once the services are back, as on
-    // Compose. The native restart owns the services for as long as they run,
-    // so run it in a detached owner and report its readiness (HACK native
-    // CLI gaps, item 2); without --json the restart stays in the foreground.
+  if (native && !recover && !isNativeDetachedOwnerProcess()) {
     refuseUnsupportedNativeUpOptions({
       restart: true,
       target: args.options.target,
       services: args.positionals.services,
     });
-    // The child's own refusal cannot cross IPC: a run mapping another native
-    // home owns is refused here, with its code and release command, as plain
-    // restart and `up --detach` do (HACK-2339), and an unconfirmed start is
-    // explained by that mapping afterwards.
-    // Likewise a mistyped hot-reload setting or admission reuse bound: the
-    // owner would refuse it before stopping anything, but its message would
-    // not reach this launcher.
-    nativeHotReloadEnvironment(["runtime", "up"], process.env);
-    nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
     const scope = await resolveNativeDetachedLaunchScope({ ctx, args, native });
-    const foreign = await nativeForeignHomeRefusal(scope);
-    if (foreign) {
-      throw foreign;
-    }
-    // The detached owner's output is not shown: refuse or report here.
-    await reportNativeLocalDirectoriesBeforeLaunch({
-      ctx,
-      path: args.options.path,
-      project: args.options.project,
-      json: true,
-      track: { branch: scope?.branch ?? null, mode: "restart" },
-    });
-    return await launchNativeDetachedUp({
-      cwd: ctx.cwd,
-      args: nativeDetachedOwnerArgs({
+    const json = args.options.json === true;
+    if (json || (await nativeRestartWasDetached(scope))) {
+      nativeHotReloadEnvironment(["runtime", "up"], process.env);
+      nativeAdmissionReuseEnvironment(["runtime", "up"], process.env);
+      const foreign = await nativeForeignHomeRefusal(scope);
+      if (foreign) {
+        throw foreign;
+      }
+      // The detached owner's output is not shown: refuse or report here.
+      await reportNativeLocalDirectoriesBeforeLaunch({
+        ctx,
+        path: args.options.path,
+        project: args.options.project,
+        json,
+        track: { branch: scope?.branch ?? null, mode: "restart" },
+      });
+      return await launchNativeDetachedUp({
+        cwd: ctx.cwd,
+        args: nativeDetachedOwnerArgs({
+          action: "restart",
+          options: args.options,
+        }),
+        json,
         action: "restart",
-        options: args.options,
-      }),
-      json: true,
-      action: "restart",
-      scope,
-    });
+        scope,
+      });
+    }
   }
   if (native) {
     return await handleNativeUp({

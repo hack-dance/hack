@@ -291,6 +291,10 @@ pub struct RefusalDiagnostics {
     /// `runtime down` would have stopped (HACK-2477). Ids only, never project data.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub live_runs: Vec<String>,
+    /// Graph run ids (32 lowercase hex) with an unfinished recovery, sorted: what a
+    /// refused `runtime down` would have left stranded (HACK-2823). Ids only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pending_recovery_runs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -567,6 +571,24 @@ impl CandidateError {
             .collect();
         if !runs.is_empty() {
             self.refusals.get_or_insert_default().live_runs = runs;
+        }
+        self
+    }
+
+    /// Carry the graph runs with an unfinished recovery that a refused `runtime down`
+    /// names (HACK-2823). Anything that is not a graph run id is dropped.
+    pub fn with_pending_recovery_runs(mut self, runs: Vec<String>) -> Self {
+        let runs: Vec<String> = runs
+            .into_iter()
+            .filter(|run| {
+                run.len() == 32
+                    && run
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .collect();
+        if !runs.is_empty() {
+            self.refusals.get_or_insert_default().pending_recovery_runs = runs;
         }
         self
     }

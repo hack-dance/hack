@@ -1050,6 +1050,30 @@ a run whose `hack up` has exited. When the receipts cannot be read it refuses wi
 crashed before its first save; `runtime status` then counts it in `graph_runs` and omits
 `live_runs`. `runtime down --force` stops the pool in that case too.
 
+A plain `runtime down` also refuses while a project run has an unfinished recovery
+(HACK-2823), for example after a `hack down` that was recovering a lost foreground run
+was killed part way, by a closed terminal or `kill`. It refuses with
+`runtime_down_pending_recovery`, lists the run ids in `pending_recovery_runs`, and its
+stderr line names each run's project (and `--branch`) and the command that finishes it:
+`hack-next down --recover` in that project (when the runtime does not know its
+launcher, `hack down --recover`, or `hack-next down --recover` through the channel).
+Only a recovery of the boot that runs is unfinished: after a VM crash or a host reboot
+the pool has already stopped, and a plain `runtime down` stays allowed. A recovery is
+unfinished when the run's receipt belongs to this boot and the run's directory holds a
+native recovery journal that has not recorded its completion or a staging file of one,
+when a Compose run holds a live-owner cleanup of this boot without its completion
+digest, or when the native-authored project its inventory owner names holds the CLI's
+own recovery intent for that run and instance (`<key>.json.recovery.json` under
+`.internal/native-authored-runs/`). A project that cannot be read counts as finished,
+so a moved or deleted checkout never blocks `runtime down`. `runtime down --force` stops the pool anyway: its
+JSON lists those runs in `interrupted_recoveries`, its stderr line names their
+projects, and the data and the recovery are kept. `hack down --recover` in each project
+then starts the pool and finishes the recovery, as it does after a crash, also when the
+run's receipt already reads `removed` because its graph owner had removed the run
+before the `hack down` was cut off. A run that no cleanup from an ended boot admits
+(persistent data, a live source, a custom network or a managed environment) gets the
+same named refusal as after a crash, with its data kept, and no pool start.
+
 Only a pool that really runs is refused: its record says `running` and its recorded
 provider is alive. A stopped pool is never refused, and nor are retained runs, which
 hold no containers. A pool whose provider died under it (`process-exited`, below) and
@@ -1765,7 +1789,8 @@ retirement validation. The count is `null` when the inventory cannot be read.
 Its `pool_idle` field is `true` only when the
 pool runs with a live provider and records no graph, environment allocation or exec
 session, and `null` when that cannot be established. The `native pool idle` machine
-check warns about an idle pool only for `pool_idle: true`, and gives the stop command.
+check warns about an idle pool only for `pool_idle: true`, and gives the stop command. It also prints that command when the running pool reports
+an empty `live_runs` list, including when `down` retained a project graph.
 Unavailable runtime status or unknown pool state produces an observation warning,
 with `nativePool.state: "unknown"`, instead of an all-clear or a stop suggestion;
 it never stops the pool itself, and `--fix` does not either.
@@ -3671,7 +3696,15 @@ The operation holds shared HTTPS admission, retired-publisher protection and the
 provider cleanup lease while checking the immediate boot transition, original
 executable hashes, owner/lease files, CA and exclusive port availability. It
 archives original owner and lease files by same-filesystem rename and signals no
-process. A present control socket and parent must match their selected identities
+process. When several routed instances (for example main and a `--branch`
+instance) held leases in the same dead owner, the first instance's archive pins
+every other lease and moves them with the owner (HACK-2813). Each other instance
+then proves its own recovered run with the same command for its own lease, and
+the runtime records its release from that completed archive
+(`previous-boot-shared-owner-GENERATION-LEASE.member.json`) without changing any
+shared state, even beside a newer owner that the first instance started.
+The archive requires only the requesting run's publications to be retired; the
+other instances keep theirs until they recover. A present control socket and parent must match their selected identities
 and be inactive; the socket is renamed within its unchanged parent. If both
 socket and parent are absent,
 that absence must remain true throughout archival, alongside the independent

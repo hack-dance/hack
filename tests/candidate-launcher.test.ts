@@ -19,6 +19,7 @@ import {
   renderUpgradeCommand,
   upgradeCommandPrefix,
 } from "../src/lib/upgrade-check.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 /**
  * HACK-2251: text that tells the user what to run names the launcher their
@@ -42,6 +43,38 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
+});
+
+test.each([
+  "",
+  "hack-next",
+])("CLI dispatch with an explicit Hack home and relative HOME (candidate marker %j)", async (marker) => {
+  const child = Bun.spawn(
+    [process.execPath, join(import.meta.dir, "..", "index.ts"), "--version"],
+    {
+      cwd: root,
+      env: {
+        ...privateCliEnv({
+          root,
+          env: {
+            HACK_HOME: join(root, "state"),
+            HACK_CANDIDATE_ENTRYPOINT: marker,
+          },
+        }),
+        HOME: "relative-home",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 10_000,
+    }
+  );
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  expect(code, stderr).toBe(0);
+  expect(stdout).toMatch(/^hack v\d/);
 });
 
 const resolve = (entry: string | undefined, execPath = hackCli) =>

@@ -156,7 +156,12 @@ function displayNativeServiceRows(
     return {
       ...row,
       address: null,
-      addresses: starting ? undefined : ps.addresses.get(row.service),
+      addresses: [
+        ...(starting ? [] : (ps.addresses.get(row.service) ?? [])),
+        ...(ports ?? [])
+          .filter((port) => port.state === "observed")
+          .map((port) => `127.0.0.1:${port.port}`),
+      ],
       ports:
         ports
           ?.map((port) => `127.0.0.1:${port.port} (${port.state})`)

@@ -426,8 +426,10 @@ mod tests {
     #[test]
     fn vendor_bundles_pin_only_the_verified_docker_and_cache_each_identity() {
         // Substitute only the platform signature verifier. Fixtures never execute their Docker.
-        let root =
-            std::env::temp_dir().join(format!("hack-bundle-fixtures-{}", std::process::id()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("hack-bundle-fixtures-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let cache = Cache::default();
         for engine in [Engine::OrbStack, Engine::DockerDesktop] {

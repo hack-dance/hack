@@ -96,9 +96,13 @@ Download it from the **Assets** of the
   **Applications**. The disk image and the app are signed and notarized.
 - **Linux** (Wayland or X11, with a Vulkan driver): on Ubuntu, run
   `sudo apt install ./hack-desktop-VERSION-linux-ARCH.deb` in the download
-  folder. For the tarball, run
-  `tar -xzf hack-desktop-VERSION-linux-ARCH.tar.gz -C "$HOME/.local"`, then
-  `"$HOME/.local/bin/hack-desktop"`.
+  folder. For the tarball, extract it under your user prefix and start it:
+
+  ```sh
+  mkdir -p "$HOME/.local"
+  tar -xzf hack-desktop-VERSION-linux-ARCH.tar.gz -C "$HOME/.local"
+  "$HOME/.local/bin/hack-desktop"
+  ```
 
 To check a download, compare `shasum -a 256 FILE` (macOS) or
 `sha256sum FILE` (Linux) with its line in `SHA256SUMS-desktop` from the same

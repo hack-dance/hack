@@ -997,6 +997,44 @@ test("show masks plaintext GitHub tokens in local env cells and Source", async (
   expect((await readFile(path, "utf8")) === text).toBe(true);
 });
 
+test("show masks opaque passwords and session credentials in env cells and Source", async () => {
+  const f = await fixture();
+  const credentials = {
+    PWD: "fixture-password-a",
+    DB_PWD: "fixture-password-b",
+    MYSQL_PWD: "fixture-password-c",
+    SESSION_ID: "fixture-session-a",
+    SESSION_KEY: "fixture-session-b",
+    COOKIE: "fixture-session-c",
+  };
+  const ordinary = { BUILD_MODE: "debug", PWDHASH_MODE: "sample" };
+  const text = env(
+    `  global:\n${Object.entries({ ...credentials, ...ordinary })
+      .map(([key, value]) => `    ${key}: ${value}`)
+      .join("\n")}`
+  );
+  const path = join(f.project, "hack.env.local.yaml");
+  await writeFile(path, text);
+
+  const report = await show(f.root, f.main);
+  const source = report.layers.find((layer) => layer.id === "5")?.source;
+  const output = JSON.stringify(report);
+  for (const [index, [key, value]] of Object.entries(credentials).entries()) {
+    expect(output.includes(value)).toBe(false);
+    expect(report.env.find((row) => row.key === key)?.values).toEqual([
+      { layer: "5", secret: true },
+    ]);
+    expect(source).toContain(`${key}: "[redacted:${index + 1}]"`);
+  }
+  for (const [key, value] of Object.entries(ordinary)) {
+    expect(report.env.find((row) => row.key === key)?.values).toEqual([
+      { layer: "5", secret: false, value },
+    ]);
+    expect(source).toContain(`${key}: ${value}`);
+  }
+  expect((await readFile(path, "utf8")) === text).toBe(true);
+});
+
 test.each([
   [
     "JWT",

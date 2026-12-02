@@ -18,7 +18,7 @@ use hack_desktop_ui::{
 use serde_json::Value;
 
 use super::{
-    EditSection, View, card, chip,
+    EditSection, SourceEditor, View, card, chip,
     map::{caption, layer_chip, layer_description, layer_title},
     mono, muted, picker, setting, strong, warning,
 };
@@ -1102,7 +1102,6 @@ impl HackApp {
             && !self.config.conflict
             && !self.config.saving()
             && !self.config.loading;
-        let original = layer.source.as_deref().unwrap_or_default();
         let edit_id = format!("source/{}", layer.id);
         let issue = self
             .config
@@ -1110,36 +1109,10 @@ impl HackApp {
             .iter()
             .find(|issue| issue.layer.as_deref() == Some(layer.id.as_str()))
             .cloned();
-        let draft = self
-            .config
-            .draft
-            .changes
-            .get(&edit_id)
-            .and_then(|edit| match edit {
-                ConfigChange::Source { text, .. } => Some(text.as_str()),
-                _ => None,
-            });
-        let preview = self
-            .config
-            .validation
-            .as_ref()
-            .and_then(|check| check.previews.get(&layer.id))
-            .and_then(|preview| preview.as_deref());
-        let buffer = draft.or(preview).unwrap_or(original).to_owned();
         let path = layer.file.clone();
-        let editor = if layer.source.is_some() {
-            Some(self.config_source_editor(
-                layer,
-                &edit_id,
-                original,
-                buffer,
-                issue.as_ref(),
-                window,
-                cx,
-            ))
-        } else {
-            None
-        };
+        let editor = layer.source.as_deref().map(|original| {
+            self.config_source_editor(layer, &edit_id, original, issue.as_ref(), window, cx)
+        });
         card(ui)
             .flex()
             .flex_col()
@@ -1202,32 +1175,35 @@ impl HackApp {
             })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "native input rendering needs the window and app context"
-    )]
     fn config_source_editor(
         &mut self,
         layer: &ConfigLayer,
         edit_id: &str,
         original: &str,
-        buffer: String,
         issue: Option<&ConfigIssue>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorState> {
-        // Recreate a read-only preview when a structured change updates it.
-        let preview_key = if self.config.draft.changes.contains_key(edit_id)
-            || self.config.validation.is_none()
-        {
-            layer.id.clone()
-        } else {
-            format!("{}-{}", layer.id, self.config.revision)
+        let draft = match self.config.draft.changes.get(edit_id) {
+            Some(ConfigChange::Source { text, .. }) => Some(text.as_str()),
+            _ => None,
         };
-        let editor = if let Some((identity, editor, _)) = &self.config.editor
-            && *identity == preview_key
+        let preview = self
+            .config
+            .validation
+            .as_ref()
+            .and_then(|check| check.previews.get(&layer.id))
+            .and_then(|preview| preview.as_deref());
+        let buffer = draft.or(preview).unwrap_or(original);
+        let showing_preview = draft.is_none() && preview.is_some();
+        // Editable buffers own their text as keystrokes become drafts. A preview
+        // comes from validation, so compare text when it appears, changes or clears.
+        let editor = if let Some(editor) = &mut self.config.editor
+            && editor.layer == layer.id
+            && (!(editor.preview || showing_preview) || editor.state.read(cx).value() == buffer)
         {
-            editor.clone()
+            editor.preview = showing_preview;
+            editor.state.clone()
         } else {
             let editor = cx.new(|cx| {
                 let mut editor =
@@ -1236,7 +1212,7 @@ impl HackApp {
                     } else {
                         "yaml"
                     });
-                editor.set_value(buffer, window, cx);
+                editor.set_value(buffer.to_owned(), window, cx);
                 editor
             });
             let layer_id = layer.id.clone();
@@ -1252,7 +1228,12 @@ impl HackApp {
                     app.stage_config(edit_id.clone(), edit, cx);
                 }
             });
-            self.config.editor = Some((preview_key, editor.clone(), subscription));
+            self.config.editor = Some(SourceEditor {
+                layer: layer.id.clone(),
+                preview: showing_preview,
+                state: editor.clone(),
+                _subscription: subscription,
+            });
             editor
         };
         let line_issue = issue.and_then(|issue| {
@@ -1488,7 +1469,10 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::{AnyWindowHandle, HeadlessAppContext, NoopTextSystem, WindowOptions};
-    use hack_desktop_core::{config::ConfigState, fixtures::Fixture};
+    use hack_desktop_core::{
+        config::{ConfigState, ConfigValidation},
+        fixtures::Fixture,
+    };
 
     use super::*;
 
@@ -1653,6 +1637,122 @@ mod tests {
         }
     }
 
+    #[test]
+    fn first_source_edit_preserves_the_editor_after_validation_in_another_layer() {
+        let (mut cx, window, app) = headless_config_app();
+        let layer = project_source_layer();
+        let text = "{\"name\":\"edited\"}";
+        let cursor = Position::new(0, 8);
+        let editor = cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.config.stage(
+                        "service/web/image".into(),
+                        Some(ConfigChange::Service {
+                            layer: "2".into(),
+                            service: "web".into(),
+                            field: "image".into(),
+                            value: Value::String("example:web".into()),
+                        }),
+                    );
+                    app.config.validation = Some(ConfigValidation {
+                        valid: true,
+                        issues: vec![],
+                        previews: [("2".into(), Some("services: {}".into()))].into(),
+                    });
+                    render_source_editor(app, &layer, window, cx)
+                })
+            })
+            .expect("render the editable source");
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.replace_all(text, window, cx);
+                editor.set_cursor_position(cursor, window, cx);
+            });
+        })
+        .expect("edit the source");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                assert!(app.config.validation.is_none());
+                assert!(matches!(
+                    app.config.draft.changes.get("source/1"),
+                    Some(ConfigChange::Source { text: staged, .. }) if staged == text
+                ));
+                let current = render_source_editor(app, &layer, window, cx);
+                assert_eq!(current.entity_id(), editor.entity_id());
+                assert_eq!(current.read(cx).cursor_position(), cursor);
+            });
+        })
+        .expect("render the staged source");
+    }
+
+    #[test]
+    fn read_only_source_updates_when_its_validated_preview_changes() {
+        let (mut cx, window, app) = headless_config_app();
+        let layer = project_source_layer();
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                let mut previous = None;
+                for name in ["first", "first", "second"] {
+                    app.config.stage(
+                        "project/name".into(),
+                        Some(ConfigChange::Project {
+                            layer: layer.id.clone(),
+                            path: "name".into(),
+                            value: Value::String(name.into()),
+                        }),
+                    );
+                    let preview = format!("{{\"name\":\"{name}\"}}");
+                    app.config.validation = Some(ConfigValidation {
+                        valid: true,
+                        issues: vec![],
+                        previews: [(layer.id.clone(), Some(preview.clone()))].into(),
+                    });
+                    let editor = render_source_editor(app, &layer, window, cx);
+                    assert_eq!(editor.read(cx).value(), preview.as_str());
+                    if let Some(previous) = previous {
+                        assert_eq!(editor.entity_id() == previous, name == "first");
+                    }
+                    previous = Some(editor.entity_id());
+                }
+            });
+        })
+        .expect("render the validated previews");
+    }
+
+    fn project_source_layer() -> ConfigLayer {
+        ConfigLayer {
+            id: "1".into(),
+            file: ".hack/hack.config.json".into(),
+            kind: "project".into(),
+            ownership: "shared".into(),
+            active: true,
+            writable: true,
+            revision: "fixture".into(),
+            exists: true,
+            source: Some("{\"name\":\"sample\"}".into()),
+            hidden: false,
+            source_writable: true,
+            inherited: None,
+            overlay: None,
+        }
+    }
+
+    fn render_source_editor(
+        app: &mut HackApp,
+        layer: &ConfigLayer,
+        window: &mut Window,
+        cx: &mut Context<HackApp>,
+    ) -> Entity<EditorState> {
+        app.source_file(layer, &app.ui(cx), window, cx);
+        app.config
+            .editor
+            .as_ref()
+            .expect("source editor")
+            .state
+            .clone()
+    }
+
     fn headless_config_app() -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(NoopTextSystem::new()),
@@ -1682,21 +1782,7 @@ mod tests {
         let (mut cx, window, app) = headless_config_app();
         report.state = ConfigState::Ready;
         report.writable = true;
-        report.layers.push(ConfigLayer {
-            id: "1".into(),
-            file: ".hack/hack.config.json".into(),
-            kind: "project".into(),
-            ownership: "shared".into(),
-            active: true,
-            writable: true,
-            revision: "fixture".into(),
-            exists: true,
-            source: None,
-            hidden: false,
-            source_writable: true,
-            inherited: None,
-            overlay: None,
-        });
+        report.layers.push(project_source_layer());
         let field_id = format!("project/{path}");
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| {

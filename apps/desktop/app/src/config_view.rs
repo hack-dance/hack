@@ -73,6 +73,13 @@ struct Draft {
     save_result: Option<Result<ConfigSaved, ConfigError>>,
 }
 
+struct SourceEditor {
+    layer: String,
+    preview: bool,
+    state: Entity<EditorState>,
+    _subscription: Subscription,
+}
+
 #[derive(Default)]
 pub(crate) struct ConfigPane {
     project: Option<InstanceKey>,
@@ -97,7 +104,7 @@ pub(crate) struct ConfigPane {
     save_generation: u64,
     restarting: bool,
     inputs: BTreeMap<String, (Entity<InputState>, Subscription)>,
-    editor: Option<(String, Entity<EditorState>, Subscription)>,
+    editor: Option<SourceEditor>,
     watch: Option<Task<()>>,
     validation_task: Option<Task<()>>,
     load_task: Option<Task<()>>,

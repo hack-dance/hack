@@ -9,7 +9,11 @@ import {
   parseDocument,
   visit,
 } from "yaml";
-import { JWT_CREDENTIAL, PROVIDER_CREDENTIAL } from "./credential-patterns.ts";
+import {
+  JWT_CREDENTIAL,
+  PASSWORD_OR_SESSION_KEY_PART,
+  PROVIDER_CREDENTIAL,
+} from "./credential-patterns.ts";
 import { isRecord } from "./guards.ts";
 import {
   normalizeEnvConfigName,
@@ -18,6 +22,7 @@ import {
 
 const SECRET_KEY =
   /(?:access[_-]?key|auth(?:orization)?|credential|pass(?:word|phrase|wd)?\b|secret|secure|token|private[_-]?key|api[_-]?key|(?:^|[_-])pat(?:$|[_-]))/i;
+const PASSWORD_OR_SESSION_KEY = new RegExp(PASSWORD_OR_SESSION_KEY_PART, "i");
 const SECRET_TEXT =
   /(?:(?<![a-z\d+.-])[a-z][a-z\d+.-]*:\/\/[^\s/?#@]+@|[?&](?:token|key|secret|password|signature)=|-----BEGIN [^-]+PRIVATE KEY-----|\bauthorization(?:\s*:\s*|\s+)(?:bearer|basic)\s+\S)/i;
 const PRIVATE_COMPOSE_FIELDS = /^(?:command|entrypoint|args|secrets|test)$/;
@@ -29,6 +34,7 @@ const PRIVATE_COMMENT =
 export function isConfigSecret(key: string, value: unknown): boolean {
   return (
     SECRET_KEY.test(key) ||
+    PASSWORD_OR_SESSION_KEY.test(key) ||
     (typeof value === "string" &&
       (SECRET_TEXT.test(value) ||
         PROVIDER_CREDENTIAL.test(value) ||

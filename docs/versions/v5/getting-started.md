@@ -72,6 +72,8 @@ For an OAuth alias, set `oauth.tld` to one DNS label, such as `gy` or `dev-test`
 Use `hack config show --json` for the same Compose model from the CLI.
 Config omits recognized credentials from service and dependency diagnostics
 and hides env overlay names, keys and scopes that contain recognized credentials.
+Env cells and Source mask values under password and session credential keys,
+including `DB_PWD`, `SESSION_ID` and `COOKIE`.
 
 ## Start and open
 

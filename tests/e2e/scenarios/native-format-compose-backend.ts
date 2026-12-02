@@ -225,6 +225,42 @@ function nativeFormatScenario(nativeFile: NativeFile): Scenario {
         return out ? out.split("\n") : [];
       };
 
+      const cleanupRuntime = async (): Promise<void> => {
+        // `up` can create owned resources and still fail before `runtime` is
+        // set; the saved store identity still names them.
+        if (
+          !runtime &&
+          (await Bun.file(
+            join(hackDir, ".internal/native-compose/.gitignore")
+          ).exists())
+        ) {
+          runtime = await readRuntime();
+        }
+        if (!runtime) {
+          return;
+        }
+        // Exact owner labels only, never a daemon-wide prune.
+        const recovered = await raw(["down", "--recover", "--json"]);
+        expectExit({
+          result: recovered,
+          codes: [0],
+          message: "Fixture cleanup must stop retained native ownership",
+        });
+        for (const id of await containers({ all: true })) {
+          await docker(["container", "rm", "--force", id]);
+        }
+        for (const id of await networks()) {
+          await docker(["network", "rm", id]);
+        }
+        expect({
+          that:
+            (await containers({ all: true })).length === 0 &&
+            (await networks()).length === 0,
+          message:
+            "Native format cleanup must leave no owned containers or networks",
+        });
+      };
+
       await runWithOwnedCleanup({
         run: async () => {
           const up = envelope(await cli(["up", "--detach", "--json"]));
@@ -292,29 +328,13 @@ function nativeFormatScenario(nativeFile: NativeFile): Scenario {
           );
         },
         cleanup: async () => {
-          if (!runtime) {
-            return;
+          try {
+            await cleanupRuntime();
+          } catch (error: unknown) {
+            // Keep the source and ownership store for explicit recovery.
+            ctx.retainFixtures("Native format owner cleanup is incomplete");
+            throw error;
           }
-          // Exact owner labels only, never a daemon-wide prune.
-          const recovered = await raw(["down", "--recover", "--json"]);
-          expectExit({
-            result: recovered,
-            codes: [0],
-            message: "Fixture cleanup must stop retained native ownership",
-          });
-          for (const id of await containers({ all: true })) {
-            await docker(["container", "rm", "--force", id]);
-          }
-          for (const id of await networks()) {
-            await docker(["network", "rm", id]);
-          }
-          expect({
-            that:
-              (await containers({ all: true })).length === 0 &&
-              (await networks()).length === 0,
-            message:
-              "Native format cleanup must leave no owned containers or networks",
-          });
         },
         secondaryFailure: () =>
           ctx.log(

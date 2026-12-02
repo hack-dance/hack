@@ -13,6 +13,7 @@
 
 pub mod cli_choice;
 pub mod config;
+pub mod config_edit;
 pub mod config_form;
 pub mod daemon;
 pub mod docker_engine;

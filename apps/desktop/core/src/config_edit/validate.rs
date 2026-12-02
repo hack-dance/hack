@@ -1,0 +1,534 @@
+//! Validation layers, fastest first. Each issue sits on a path and a line so
+//! the form can show it under its field and Source on its line.
+//!
+//! 1. Syntax: the parser (instant).
+//! 2. Local checks the app can run on the text it holds: canonical step
+//!    names, empty commands, port ranges, references to services that aren't
+//!    in the file.
+//! 3. The CLI, which only checks and never writes. A native draft is checked
+//!    before save with `hack config validate --json --file`. A legacy project
+//!    has no pre-save check yet, so it is checked right after save.
+//!
+//! Nothing here calls a file valid; only a clean CLI result does.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+use serde::Deserialize;
+
+use super::json::{self, JsonPath, Kind, Node, line_col};
+use crate::runner::CliRunner;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    /// Shown, but doesn't turn Save off (an unknown key in a legacy file).
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layer {
+    Syntax,
+    Local,
+    Cli,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub layer: Layer,
+    pub severity: Severity,
+    pub path: Option<JsonPath>,
+    /// 1-based line in the draft, when known.
+    pub line: Option<usize>,
+    pub message: String,
+}
+
+/// Which contract a document follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocKind {
+    /// `hack.config.json` with `schema_version`: the native format.
+    Native,
+    /// `hack.config.json` without `schema_version`: settings and lifecycle,
+    /// with services in `docker-compose.yml`.
+    Legacy,
+}
+
+impl DocKind {
+    /// Decide by `schema_version`, not by which files exist.
+    pub fn detect(root: &Node) -> Self {
+        if root.get(&JsonPath::parse("/schema_version")).is_some() {
+            Self::Native
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
+/// Syntax plus local checks.
+pub fn check(text: &str) -> Vec<Issue> {
+    match json::parse(text) {
+        Err(error) => vec![Issue {
+            layer: Layer::Syntax,
+            severity: Severity::Error,
+            path: None,
+            line: Some(error.line),
+            message: error.to_string(),
+        }],
+        Ok(root) => {
+            let mut checker = Checker {
+                text,
+                root: &root,
+                issues: Vec::new(),
+            };
+            match DocKind::detect(&root) {
+                DocKind::Native => checker.native(),
+                DocKind::Legacy => checker.legacy(),
+            }
+            checker.issues
+        }
+    }
+}
+
+/// `migrate-db`: lowercase letters, digits and single hyphens.
+pub fn canonical_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+}
+
+pub const NAME_HINT: &str = "Use lowercase letters, digits and single hyphens, such as migrate-db.";
+
+const HOOK_STAGES: [&str; 4] = ["/host/up/before", "/host/up/after", "/host/down/before", "/host/down/after"];
+const LEGACY_STAGES: [&str; 4] = [
+    "/lifecycle/up/before",
+    "/lifecycle/up/after",
+    "/lifecycle/down/before",
+    "/lifecycle/down/after",
+];
+
+struct Checker<'a> {
+    text: &'a str,
+    root: &'a Node,
+    issues: Vec<Issue>,
+}
+
+impl Checker<'_> {
+    fn error(&mut self, path: JsonPath, message: impl Into<String>) {
+        let line = self
+            .root
+            .get(&path)
+            .map(|node| line_col(self.text, node.span.start).0);
+        self.issues.push(Issue {
+            layer: Layer::Local,
+            severity: Severity::Error,
+            path: Some(path),
+            line,
+            message: message.into(),
+        });
+    }
+
+    fn native(&mut self) {
+        let mut names = BTreeSet::new();
+        for stage in HOOK_STAGES {
+            let stage = JsonPath::parse(stage);
+            let Some(items) = self.root.get(&stage).map(Node::items) else {
+                continue;
+            };
+            for (index, hook) in items.iter().enumerate() {
+                let path = stage.index(index);
+                match hook.get(&JsonPath::parse("/name")).and_then(Node::as_str) {
+                    Some(name) => self.step_name(&path.key("name"), name, &mut names),
+                    None => self.error(path.key("name"), "Add a name. ".to_owned() + NAME_HINT),
+                }
+                self.native_command(&path, hook);
+            }
+        }
+        let processes = JsonPath::parse("/host/processes");
+        if let Some(members) = self.root.get(&processes).map(Node::members) {
+            for member in members {
+                let path = processes.key(member.key.clone());
+                if !canonical_name(&member.key) {
+                    self.error(path.clone(), NAME_HINT);
+                } else if !names.insert(member.key.clone()) {
+                    self.error(path.clone(), format!("Another step is already called {}.", member.key));
+                }
+                self.native_command(&path, &member.value);
+                let ports = path.key("singleton").key("ports");
+                self.ports(&ports);
+            }
+        }
+        let services = self.names("/services");
+        let jobs = self.names("/jobs");
+        for (group, kind) in [("/services", "service"), ("/jobs", "job")] {
+            let group = JsonPath::parse(group);
+            let Some(members) = self.root.get(&group).map(Node::members) else {
+                continue;
+            };
+            for member in members {
+                let depends = group.key(member.key.clone()).key("depends_on");
+                let Some(items) = self.root.get(&depends).map(Node::items) else {
+                    continue;
+                };
+                for (index, dependency) in items.iter().enumerate() {
+                    let (field, known, noun) = if let Some(name) = dependency.get(&JsonPath::parse("/service")) {
+                        (name, &services, "service")
+                    } else if let Some(name) = dependency.get(&JsonPath::parse("/job")) {
+                        (name, &jobs, "job")
+                    } else {
+                        continue;
+                    };
+                    if let Some(name) = field.as_str()
+                        && !known.contains(name)
+                    {
+                        let key = if noun == "service" { "service" } else { "job" };
+                        self.error(
+                            depends.index(index).key(key),
+                            format!("There's no {noun} called {name} in this file. {kind} {} can't depend on it.", member.key),
+                        );
+                    }
+                }
+            }
+        }
+        let routes = JsonPath::parse("/routes/http");
+        if let Some(members) = self.root.get(&routes).map(Node::members) {
+            for member in members {
+                let path = routes.key(member.key.clone());
+                if let Some(service) = member.value.get(&JsonPath::parse("/service")).and_then(Node::as_str)
+                    && !services.contains(service)
+                {
+                    self.error(
+                        path.key("service"),
+                        format!("There's no service called {service} in this file."),
+                    );
+                }
+                self.port(&path.key("port"));
+            }
+        }
+    }
+
+    fn names(&self, pointer: &str) -> BTreeSet<String> {
+        self.root
+            .get(&JsonPath::parse(pointer))
+            .map(|node| node.members().iter().map(|member| member.key.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn step_name(&mut self, path: &JsonPath, name: &str, names: &mut BTreeSet<String>) {
+        if !canonical_name(name) {
+            self.error(path.clone(), NAME_HINT);
+        } else if !names.insert(name.to_owned()) {
+            self.error(path.clone(), format!("Another step is already called {name}."));
+        }
+    }
+
+    fn native_command(&mut self, path: &JsonPath, step: &Node) {
+        let command = path.key("command");
+        let Some(node) = step.get(&JsonPath::parse("/command")) else {
+            self.error(command, "Add a command.");
+            return;
+        };
+        let empty = if let Some(exec) = node.get(&JsonPath::parse("/exec")) {
+            exec.items().is_empty()
+                || exec
+                    .items()
+                    .first()
+                    .and_then(Node::as_str)
+                    .is_none_or(|program| program.trim().is_empty())
+        } else if let Some(shell) = node.get(&JsonPath::parse("/shell")) {
+            shell.as_str().is_none_or(|shell| shell.trim().is_empty())
+        } else {
+            false
+        };
+        if empty {
+            self.error(command, "Add a command.");
+        }
+    }
+
+    fn legacy(&mut self) {
+        let mut stages: Vec<JsonPath> = LEGACY_STAGES.iter().map(|stage| JsonPath::parse(stage)).collect();
+        stages.push(JsonPath::parse("/lifecycle/processes"));
+        stages.push(JsonPath::parse("/startup"));
+        for stage in stages {
+            let Some(items) = self.root.get(&stage).map(Node::items) else {
+                continue;
+            };
+            for (index, step) in items.iter().enumerate() {
+                let path = stage.index(index);
+                if let Kind::String(command) = &step.kind {
+                    if command.trim().is_empty() {
+                        self.error(path, "Add a command.");
+                    }
+                    continue;
+                }
+                for key in ["run", "command"] {
+                    if let Some(command) = step.get(&JsonPath::parse(&format!("/{key}")))
+                        && command.as_str().is_some_and(|command| command.trim().is_empty())
+                    {
+                        self.error(path.key(key), "Add a command.");
+                    }
+                }
+                self.ports(&path.key("singleton").key("ports"));
+            }
+        }
+        let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
+        let count = self.root.get(&helpers).map_or(0, |node| node.items().len());
+        for index in 0..count {
+            let path = helpers.index(index);
+            self.port(&path.key("port"));
+            if let Some(command) = self.root.get(&path.key("command"))
+                && command.items().is_empty()
+            {
+                self.error(path.key("command"), "Add a command.");
+            }
+        }
+    }
+
+    fn ports(&mut self, path: &JsonPath) {
+        let count = self.root.get(path).map_or(0, |node| node.items().len());
+        for index in 0..count {
+            self.port(&path.index(index));
+        }
+    }
+
+    fn port(&mut self, path: &JsonPath) {
+        let Some(node) = self.root.get(path) else {
+            return;
+        };
+        let valid = node
+            .to_value()
+            .as_u64()
+            .is_some_and(|port| (1..=65_535).contains(&port));
+        if !valid {
+            self.error(path.clone(), "Use a port from 1 to 65535.");
+        }
+    }
+}
+
+/// What the CLI said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliCheck {
+    /// The CLI checked the file and found nothing.
+    Valid,
+    Problems(Vec<Issue>),
+    /// The CLI couldn't run or answered something the app doesn't read.
+    /// Never shown as valid.
+    Unavailable(String),
+}
+
+#[derive(Deserialize)]
+struct Envelope {
+    ok: bool,
+    #[serde(default)]
+    diagnostics: Vec<Diagnostic>,
+    error: Option<Failure>,
+}
+
+#[derive(Deserialize)]
+struct Diagnostic {
+    #[serde(default)]
+    pointer: String,
+    line: Option<usize>,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct Failure {
+    message: String,
+}
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+static CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// Check a native draft before it is saved. The draft goes to a hidden file
+/// beside the real one, so relative paths in it resolve the same way, and the
+/// file is removed afterwards.
+pub fn check_native_draft(runner: &CliRunner, target: &Path, text: &str) -> CliCheck {
+    let Some(dir) = target.parent() else {
+        return CliCheck::Unavailable("The config file has no folder.".into());
+    };
+    let temp = dir.join(format!(
+        ".hack.config.json.check-{}-{}",
+        std::process::id(),
+        CHECKS.fetch_add(1, Ordering::Relaxed)
+    ));
+    if fs::write(&temp, text).is_err() {
+        return CliCheck::Unavailable("Hack couldn't write a temporary copy to check.".into());
+    }
+    let Some(temp_arg) = temp.to_str() else {
+        let _ = fs::remove_file(&temp);
+        return CliCheck::Unavailable("The config path isn't valid text.".into());
+    };
+    let result = run(runner, &["config", "validate", "--json", "--file", temp_arg], dir);
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+/// Check a saved legacy project, from its checkout.
+pub fn check_checkout(runner: &CliRunner, checkout: &Path) -> CliCheck {
+    let Some(path) = checkout.to_str() else {
+        return CliCheck::Unavailable("The checkout path isn't valid text.".into());
+    };
+    run(runner, &["config", "validate", "--json", "--path", path], checkout)
+}
+
+fn run(runner: &CliRunner, args: &[&str], cwd: &Path) -> CliCheck {
+    let runner = runner.clone().with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1");
+    match runner.run_raw(args, Some(cwd), TIMEOUT) {
+        Ok((stdout, _, _)) => read_result(&stdout),
+        Err(_) => CliCheck::Unavailable("Hack couldn't run the check. Check the selected CLI.".into()),
+    }
+}
+
+/// Read `hack config validate --json` output.
+pub fn read_result(stdout: &str) -> CliCheck {
+    let Ok(envelope) = serde_json::from_str::<Envelope>(stdout.trim()) else {
+        return CliCheck::Unavailable("Hack's check didn't return a result the app can read.".into());
+    };
+    if envelope.ok {
+        return CliCheck::Valid;
+    }
+    if let Some(error) = envelope.error {
+        return CliCheck::Problems(vec![Issue {
+            layer: Layer::Cli,
+            severity: Severity::Error,
+            path: None,
+            line: None,
+            message: error.message,
+        }]);
+    }
+    CliCheck::Problems(
+        envelope
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| Issue {
+                layer: Layer::Cli,
+                severity: Severity::Error,
+                path: (!diagnostic.pointer.is_empty() && diagnostic.pointer != "/")
+                    .then(|| JsonPath::parse(&diagnostic.pointer)),
+                line: diagnostic.line,
+                message: diagnostic.message,
+            })
+            .collect(),
+    )
+}
+
+/// Errors block Save; warnings don't.
+pub fn blocks_save(issues: &[Issue]) -> bool {
+    issues.iter().any(|issue| issue.severity == Severity::Error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NATIVE: &str = r#"{
+  "schema_version": 1,
+  "name": "acme-web",
+  "services": {
+    "api": { "image": "ghcr.io/acme/api:dev", "depends_on": [{ "service": "db", "condition": "healthy" }] },
+    "web": { "image": "ghcr.io/acme/web:dev" }
+  },
+  "routes": { "http": { "api": { "service": "api", "port": 70000, "hostname": "api" } } },
+  "host": {
+    "up": { "before": [
+      { "name": "Migrate DB", "command": { "exec": ["bun", "run", "db:migrate"] } },
+      { "name": "seed", "command": { "shell": "  " } }
+    ] },
+    "processes": {
+      "seed": { "command": { "exec": ["bun", "run", "dev"] }, "singleton": { "ports": [0] } }
+    }
+  }
+}"#;
+
+    fn messages(text: &str) -> Vec<(String, Option<usize>, String)> {
+        check(text)
+            .into_iter()
+            .map(|issue| {
+                (
+                    issue.path.map(|path| path.to_string()).unwrap_or_default(),
+                    issue.line,
+                    issue.message,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_local_checks_cover_names_commands_ports_and_references() {
+        let found = messages(NATIVE);
+        let has = |path: &str, needle: &str| {
+            found
+                .iter()
+                .any(|(at, _, message)| at == path && message.contains(needle))
+        };
+        assert!(has("/host/up/before/0/name", "lowercase"));
+        assert!(has("/host/up/before/1/command", "Add a command"));
+        assert!(has("/host/processes/seed", "already called seed"));
+        assert!(has("/host/processes/seed/singleton/ports/0", "1 to 65535"));
+        assert!(has("/routes/http/api/port", "1 to 65535"));
+        assert!(has("/services/api/depends_on/0/service", "no service called db"));
+        assert_eq!(found.len(), 6, "{found:#?}");
+        // Lines point at the value.
+        let port = found.iter().find(|(at, ..)| at == "/routes/http/api/port").unwrap();
+        assert_eq!(port.1, Some(8));
+    }
+
+    #[test]
+    fn legacy_checks_skip_native_rules() {
+        let legacy = r#"{
+  "lifecycle": {
+    "up": { "before": [{ "name": "Migrate DB", "run": "" }] },
+    "sharedHelpers": [{ "name": "proxy", "command": [], "port": 0, "upstream": "x" }]
+  },
+  "startup": ["", { "command": "bun dev", "singleton": { "ports": [99999] } }]
+}"#;
+        let found = messages(legacy);
+        assert_eq!(found.len(), 5, "{found:#?}");
+        assert!(found.iter().all(|(_, _, message)| !message.contains("lowercase")));
+    }
+
+    #[test]
+    fn syntax_errors_are_one_issue_with_a_line() {
+        let issues = check("{\n  \"a\": 1\n  \"b\": 2\n}");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].layer, Layer::Syntax);
+        assert_eq!(issues[0].line, Some(2));
+        assert!(blocks_save(&issues));
+    }
+
+    #[test]
+    fn canonical_names() {
+        for name in ["migrate", "migrate-db", "a1-b2"] {
+            assert!(canonical_name(name), "{name}");
+        }
+        for name in ["", "Migrate", "migrate--db", "-a", "a-", "migrate_db", "a b"] {
+            assert!(!canonical_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn cli_results_are_read_and_never_guessed() {
+        assert_eq!(read_result(r#"{"transport_version":1,"ok":true,"kind":"compose"}"#), CliCheck::Valid);
+        let problems = read_result(
+            r#"{"ok":false,"diagnostics":[{"document":"x","code":"E","pointer":"/services/api/image","line":5,"column":3,"message":"Use an image reference."}]}"#,
+        );
+        let CliCheck::Problems(issues) = problems else {
+            panic!("expected problems");
+        };
+        assert_eq!(issues[0].path, Some(JsonPath::parse("/services/api/image")));
+        assert_eq!(issues[0].line, Some(5));
+        let failure = read_result(
+            r#"{"transport_version":1,"ok":false,"error":{"code":"E_CONFIG_INVALID","message":"Expected valid JSON."}}"#,
+        );
+        assert!(matches!(failure, CliCheck::Problems(issues) if issues[0].message == "Expected valid JSON."));
+        assert!(matches!(read_result("not json"), CliCheck::Unavailable(_)));
+        assert!(matches!(read_result(""), CliCheck::Unavailable(_)));
+    }
+}

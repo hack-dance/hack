@@ -328,7 +328,11 @@ import {
   findOrphanRuntimeProjects,
   scopeRuntimeHygieneToProject,
 } from "../lib/project-runtime-hygiene.ts";
-import { readProjectsRegistry } from "../lib/projects-registry.ts";
+import {
+  findDeadProjectRegistrations,
+  readProjectsRegistry,
+  readProjectsRegistryStrict,
+} from "../lib/projects-registry.ts";
 import { readProxyBindFromCompose } from "../lib/proxy-bind.ts";
 import { withIngressChange } from "../lib/proxy-ingress-addresses.ts";
 import {
@@ -1067,6 +1071,8 @@ async function runDoctorAudit(
       }
     )
   );
+
+  results.push(await runCheck(s, "project registry", checkStaleProjectEntries));
 
   // Global files
   results.push(await runCheck(s, "global files", () => checkGlobalFiles()));
@@ -1909,11 +1915,38 @@ async function nativeDoctorProject(opts: {
     : await findProjectContext(opts.startDir).catch(() => null);
 }
 
+async function checkStaleProjectEntries(): Promise<CheckResult> {
+  const name = "project registry";
+  const read = await readProjectsRegistryStrict();
+  if (read.kind === "invalid" || (read.kind === "valid" && read.rejected > 0)) {
+    return {
+      name,
+      status: "warn",
+      message: "Could not verify all project registry entries.",
+    };
+  }
+  const missing =
+    read.kind === "valid"
+      ? await findDeadProjectRegistrations({ projects: read.registry.projects })
+      : [];
+  if (!missing.length) {
+    return { name, status: "ok", message: "No stale project entries." };
+  }
+  return {
+    name,
+    status: "warn",
+    message: `${missing.length} stale project ${missing.length === 1 ? "entry" : "entries"}. Preview with \`hack projects prune --dry-run\`, then run \`hack projects prune\`.`,
+  };
+}
+
 async function appendNativeMachineChecks(opts: {
   readonly machine: boolean;
   readonly progress: DoctorProgress;
   readonly results: TimedCheckResult[];
 }): Promise<void> {
+  opts.results.push(
+    await runCheck(opts.progress, "project registry", checkStaleProjectEntries)
+  );
   if (!opts.machine) {
     return;
   }

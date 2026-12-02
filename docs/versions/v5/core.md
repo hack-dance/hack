@@ -47,6 +47,13 @@ project name. Native persistent data remains protected for graph restore.
 - A **branch instance** is a second instance of the same project, named after a
   branch. `hack up` in a linked git worktree starts one, named after its branch.
 
+In `hack projects --json`, each registered row has a `project_id` and a
+`status`. A removed checkout has `status: "missing"` in both full and
+`--summary` output. Use that field to flag a missing checkout in desktop
+clients. `runtime_status` describes the runtime separately. Preview missing
+roots with `hack projects prune --dry-run`, then run `hack projects prune`
+to review and confirm removal. A live checkout can lack a Compose file.
+
 A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service.
 

@@ -41,7 +41,7 @@ import { composeServiceReadiness } from "./compose-service-readiness.ts";
 // biome-ignore lint/performance/noBarrelFile: Preserve the existing project policy serializer import contract.
 export { serializeProjectAutostart } from "./autostart-view.ts";
 
-import { pathExists, readTextFile } from "./fs.ts";
+import { pathExists, pathIsMissing, readTextFile } from "./fs.ts";
 import {
   type GitWorktreeListEntry,
   listGitWorktrees,
@@ -246,13 +246,15 @@ export async function buildProjectViews(
       name: opts.filter,
     });
   }
-  const names = new Set<string>();
-  for (const p of opts.registryProjects) {
-    names.add(p.name);
-  }
+  const registeredNames = new Set(
+    opts.registryProjects.map((project) => project.name)
+  );
+  const rows: { name: string; catalog?: CheckoutCatalog }[] = [];
   if (opts.includeUnregistered) {
     for (const runtimeProject of opts.runtime) {
-      names.add(runtimeProject.project);
+      if (!registeredNames.has(runtimeProject.project)) {
+        rows.push({ name: runtimeProject.project });
+      }
     }
   }
   const muxSessions = opts.muxSessions ?? (await listMuxSessions());
@@ -260,7 +262,6 @@ export async function buildProjectViews(
   // The desktop daemon request has a 3-second budget. Share one smaller
   // Git deadline across projects so a slow checkout cannot starve the list.
   const gitDeadline = performance.now() + 800;
-  const catalogs = new Map<string, CheckoutCatalog>();
   const checkoutOwners = new Map<string, string>();
   // A checkout registered directly takes precedence over a linked checkout
   // recorded by another registration.
@@ -276,11 +277,13 @@ export async function buildProjectViews(
       registration,
       deadline: gitDeadline,
     });
-    catalogs.set(registration.name, catalog);
+    rows.push({ name: registration.name, catalog });
     indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: true });
   }
-  for (const catalog of catalogs.values()) {
-    indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+  for (const { catalog } of rows) {
+    if (catalog) {
+      indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+    }
   }
   const runtimeOwners = new Map(
     opts.runtime.map((runtime) => [
@@ -294,7 +297,9 @@ export async function buildProjectViews(
   // entire snapshot, independently of the Git discovery budget.
   const composeDeadline = Date.now() + COMPOSE_PROJECT_NAME_TIMEOUT_MS;
   const out: ProjectView[] = [];
-  for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
+  for (const { name, catalog } of rows.sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )) {
     if (
       opts.filter &&
       normalizeProjectName(name) !== normalizeProjectName(opts.filter)
@@ -302,7 +307,6 @@ export async function buildProjectViews(
       continue;
     }
 
-    const catalog = catalogs.get(name);
     if (catalog) {
       out.push(
         await buildRegisteredProjectView({
@@ -814,7 +818,9 @@ async function describeCheckoutCatalog(opts: {
   readonly deadline: number;
 }): Promise<CheckoutCatalog> {
   const { registration } = opts;
-  const projectDirOk = await pathExists(registration.projectDir);
+  const projectDirOk =
+    !(await pathIsMissing(registration.repoRoot)) &&
+    (await pathExists(registration.projectDir));
   const timeoutMs = remainingGitTime(opts.deadline);
   const gitWorktrees =
     projectDirOk && timeoutMs > 0

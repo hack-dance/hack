@@ -97,6 +97,7 @@ const MACHINE_AREAS = {
   "go (optional)": "engine",
   "caddy (optional)": "routing_dns",
   "asdf (optional)": "other",
+  "project registry": "project_files",
   "global files": "routing_dns",
   daemon: "daemon",
   "daemon service": "daemon",
@@ -178,6 +179,13 @@ export function doctorMetadata(opts: {
     args: opts.id === "local ca trust" ? ["global", "trust"] : [],
     doc_url: DOC_URL,
   };
+  if (opts.id === "project registry") {
+    return {
+      area,
+      scope,
+      fix: { ...fix, args: ["projects", "prune", "--dry-run"] },
+    };
+  }
   if (opts.id === "hack gitignore") {
     return {
       area,

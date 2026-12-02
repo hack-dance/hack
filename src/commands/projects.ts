@@ -54,7 +54,6 @@ import {
 } from "../lib/project-name.ts";
 import { assertPruneRuntimeOwnership } from "../lib/project-prune-ownership.ts";
 import {
-  findMissingRegistryEntries,
   findOrphanRuntimeProjects,
   type OrphanedRuntimeProject,
 } from "../lib/project-runtime-hygiene.ts";
@@ -289,46 +288,24 @@ type PruneRegistryCandidate = {
   readonly reason: string;
 };
 
-/**
- * Collect registry entries eligible for pruning: entries whose repo root is
- * gone plus entries whose project dir / compose file is missing, deduped by
- * registration id.
- */
-async function collectPruneRegistryCandidates(opts: {
-  readonly projects: readonly RegisteredProject[];
-}): Promise<PruneRegistryCandidate[]> {
-  const [dead, missing] = await Promise.all([
-    findDeadProjectRegistrations({ projects: opts.projects }),
-    findMissingRegistryEntries({ projects: opts.projects }),
-  ]);
-
-  const byId = new Map<string, PruneRegistryCandidate>();
-  for (const entry of [...dead, ...missing]) {
-    if (!byId.has(entry.project.id)) {
-      byId.set(entry.project.id, entry);
-    }
-  }
-  return [...byId.values()];
-}
-
 async function applyPrune(opts: {
   readonly candidates: readonly PruneRegistryCandidate[];
   readonly orphaned: readonly OrphanedRuntimeProject[];
-}): Promise<void> {
-  if (opts.candidates.length > 0) {
-    await removeProjectsById({
-      ids: opts.candidates.map((entry) => entry.project.id),
-    });
-  }
+}): Promise<readonly PruneRegistryCandidate[]> {
+  const { removed } = await removeProjectsById({
+    ids: opts.candidates.map((entry) => entry.project.id),
+    onlyMissingRoots: true,
+  });
   if (opts.orphaned.length > 0) {
     const ids = opts.orphaned.flatMap((entry) => entry.containerIds);
     await removeContainerIds(ids);
   }
+  return removed.map((project) => ({ project, reason: "missing repo root" }));
 }
 
 /**
  * `hack projects prune`: removes registry entries whose checkout no longer
- * exists (missing repo root, project dir, or compose file) and stops
+ * exists (missing repo root) and stops
  * containers of compose projects whose working dir is gone.
  *
  * A missing Docker runtime only skips the container half — registry pruning
@@ -346,7 +323,7 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     projects: registry.projects,
     filter,
   });
-  const candidates = await collectPruneRegistryCandidates({ projects });
+  const candidates = await findDeadProjectRegistrations({ projects });
 
   const runtimeResult = await readRuntimeProjects({ includeGlobal });
   const runtime = filterPruneRuntimeProjects({
@@ -387,13 +364,13 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
   }
 
   if (json) {
-    await applyPrune({ candidates, orphaned });
+    const removed = await applyPrune({ candidates, orphaned });
     emitCliResult({
       result: okResult({
         data: {
           runtimeOk: runtimeResult.ok,
           runtimeError: runtimeResult.ok ? null : (runtimeResult.error ?? null),
-          removedRegistryEntries: candidates.map((entry) => ({
+          removedRegistryEntries: removed.map((entry) => ({
             id: entry.project.id,
             name: entry.project.name,
             repoRoot: entry.project.repoRoot,
@@ -470,13 +447,13 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     return 0;
   }
 
-  await applyPrune({ candidates, orphaned });
+  const removed = await applyPrune({ candidates, orphaned });
 
   await display.panel({
     title: "Prune complete",
     tone: "success",
     lines: [
-      `Registry entries removed: ${candidates.length}`,
+      `Registry entries removed: ${removed.length}`,
       `Orphaned containers removed: ${orphanedContainerCount}`,
     ],
   });
@@ -899,6 +876,15 @@ async function outputDaemonProjects({
     const { profiling, state_token: _stateToken, ...cached } = daemon.json;
     // Policy changes do not wait for Docker's next cache refresh.
     const registry = await readProjectsRegistry();
+    if (
+      !(await cachedRegistrationsCurrent(
+        cached.projects,
+        registry.projects,
+        filterLabel
+      ))
+    ) {
+      return false;
+    }
     const payload = overlayAutostartPolicy({
       cached,
       projects: registry.projects,
@@ -918,6 +904,43 @@ async function outputDaemonProjects({
     return true;
   }
   return false;
+}
+
+/** Discard a snapshot that predates checkout deletion, restoration or pruning. */
+async function cachedRegistrationsCurrent(
+  rows: unknown,
+  projects: readonly RegisteredProject[],
+  filter: string | null
+): Promise<boolean> {
+  if (!Array.isArray(rows)) {
+    return false;
+  }
+  const selected = projects.filter(
+    (project) =>
+      !filter ||
+      normalizeProjectName(project.name) === normalizeProjectName(filter)
+  );
+  const byId = new Map(selected.map((project) => [project.id, project]));
+  const missing = new Set(
+    (await findDeadProjectRegistrations({ projects: selected })).map(
+      (entry) => entry.project.id
+    )
+  );
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row.project_id !== "string") {
+      continue;
+    }
+    const project = byId.get(row.project_id);
+    if (
+      !project ||
+      project.repoRoot !== row.repo_root ||
+      missing.has(project.id) !== (row.status === "missing")
+    ) {
+      return false;
+    }
+    byId.delete(row.project_id);
+  }
+  return byId.size === 0;
 }
 
 /** Machine intent is fresh even when runtime rows came from an older daemon snapshot. */

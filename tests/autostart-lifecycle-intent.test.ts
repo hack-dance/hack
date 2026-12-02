@@ -32,6 +32,7 @@ import {
 } from "../src/lib/project-runtime-state.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { restoreEnv } from "./helpers/env.ts";
+import { lifecycleSupervisorTestBinary } from "./helpers/lifecycle-supervisor-binary.ts";
 import {
   mkdirOwnedFixture,
   writeOwnedFixture,
@@ -2080,7 +2081,7 @@ test("ordinary Down refuses an interpolated branch stack owned by another checko
   expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
 });
 
-const supervisorBinary = process.env.HACK_TEST_SUPERVISOR_BINARY;
+const supervisorBinary = lifecycleSupervisorTestBinary();
 for (const { action, hookExit } of [
   { action: "up", hookExit: 0 },
   { action: "up", hookExit: 23 },

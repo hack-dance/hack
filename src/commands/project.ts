@@ -528,10 +528,12 @@ import {
 } from "../lib/open-host.ts";
 import { openUrl, urlOpenerAvailable } from "../lib/os.ts";
 import {
+  defaultProjectDevHost,
   defaultProjectSlugFromPath,
   findProjectContext,
   findRepoRootForInit,
   type ProjectLifecycleCommand,
+  parseOauthTld,
   readProjectConfig,
   readProjectDevHost,
   resolveProjectOauthAliasHost,
@@ -4268,7 +4270,7 @@ async function resolveRuntimeDevHost(opts: {
   }
   return (
     (await readProjectDevHost(opts.project)) ??
-    `${defaultProjectSlugFromPath(opts.project.projectRoot)}.${DEFAULT_PROJECT_TLD}`
+    defaultProjectDevHost(opts.project.projectRoot)
   );
 }
 
@@ -5092,7 +5094,7 @@ function validateInitOauthTld(value: string | undefined): string | undefined {
   if (!v) {
     return "Required";
   }
-  if (!SLUG_LABEL_PATTERN.test(v)) {
+  if (!parseOauthTld(v)) {
     return "Invalid TLD label";
   }
   return undefined;
@@ -5755,7 +5757,7 @@ function validateOauthTld(opts: { readonly value: string }): string | null {
   if (!opts.value) {
     return "Required";
   }
-  if (!SLUG_LABEL_PATTERN.test(opts.value)) {
+  if (!parseOauthTld(opts.value)) {
     return "Invalid TLD label";
   }
   return null;
@@ -5820,14 +5822,7 @@ export function initNextSteps(opts: {
 }
 
 function normalizeOauthTld(raw: string): string {
-  const t = raw.trim().toLowerCase();
-  if (t.length === 0) {
-    return DEFAULT_OAUTH_ALIAS_TLD;
-  }
-  if (!SLUG_LABEL_PATTERN.test(t)) {
-    return DEFAULT_OAUTH_ALIAS_TLD;
-  }
-  return t;
+  return parseOauthTld(raw) ?? DEFAULT_OAUTH_ALIAS_TLD;
 }
 
 function buildCaddyHostLabelValue(opts: {

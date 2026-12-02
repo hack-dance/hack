@@ -39,7 +39,7 @@ describes tmux as the only multiplexer. Editorial pages that describe a feature
 as "next.16, under verification" were not re-audited in that move and keep their
 own stated source.
 
-The pin moved to next.34 for the 5.0 docs audit, then to next.35. The start path (Install, First
+The pin moved to next.34 for the 5.0 docs audit. The start path (Install, First
 project, Upgrade from v4) describes the stable channel: Homebrew `hack` or the
 release installer, Compose everywhere, and native as an opt-in preview through
 `hack-next`. There is one upgrade guide, `upgrade`; the old long checklist page

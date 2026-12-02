@@ -19,7 +19,7 @@ pub(super) const CONTROL_PREFIX: &str = "setup:";
 fn for_step(step: Step, report: &Report, remedy: &Remedy) -> Option<CommandControl> {
     let (args, copy_only) = match remedy {
         Remedy::Run(action) => (owned_args(action.args()), false),
-        Remedy::Admin(args) => (args.clone(), false),
+        Remedy::Admin(args) | Remedy::Review(args) => (args.clone(), false),
         Remedy::Copy(copy) => {
             let args = [&["daemon", "restart"][..], &["update"][..]]
                 .into_iter()
@@ -168,7 +168,7 @@ fn render_fallback(
         Remedy::Run(action @ (SafeAction::StartDaemon | SafeAction::InstallDaemon)) => {
             button.on_click(cx.listener(move |this, _, _, cx| this.run_setup_action(action, cx)))
         }
-        Remedy::Admin(args) => button.on_click(
+        Remedy::Admin(args) | Remedy::Review(args) => button.on_click(
             cx.listener(move |this, _, _, cx| this.open_setup_terminal(args.clone(), cx)),
         ),
         _ => button,

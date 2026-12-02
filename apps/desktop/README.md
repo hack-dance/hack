@@ -192,10 +192,13 @@ feature.
   a background job that shell started inside the container.
 - The Logs tab bounds what the app keeps (10,000 lines, 8 MB), not the CLI's
   own memory for a single huge or unterminated service line.
-- Doctor trusts a tool only when the tool, its `#!` interpreter chain and
-  their directories are owned by you or root and not group/other-writable. It
-  does not check shared libraries a binary loads. It only probes a local
-  Docker socket. See [DOCTOR_TOOLS.md](DOCTOR_TOOLS.md).
+- Doctor normally requires tools, their directories and script interpreters
+  to be owned by you or root, with no group or other write access. On macOS
+  it also accepts the Docker CLI and plugins in
+  a verified Docker Desktop or OrbStack bundle under a root:admin group-writable
+  `/Applications`. It checks the publisher's signature and runs a private copy.
+  Docker probes use a local socket. Shared libraries a binary loads are outside
+  these checks. See [Doctor's tool audit](DOCTOR_TOOLS.md#docker-cli-and-plugin-discovery).
 - On Linux, Files' **Open in editor** needs `xdg-mime` and `gtk-launch`.
 - Copied env values are marked concealed on macOS only. On Linux the 60-second
   clear is the only protection.

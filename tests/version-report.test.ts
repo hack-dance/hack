@@ -35,6 +35,8 @@ test.each([
     channel,
     install_kind: "source",
     binary_path: "/example/bun",
+    backend:
+      process.env.HACK_RUNTIME_BACKEND === "native" ? "native" : "compose",
   });
 });
 
@@ -64,6 +66,7 @@ test("source CLI JSON is pure, local and leaves a private home unchanged", async
       HOME: home,
       BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(root, "transpiler-cache"),
       HACK_HOME: join(root, "hack-home"),
+      HACK_RUNTIME_BACKEND: "native",
       TMPDIR: root,
       PATH: "",
       HACK_DAEMON_AUTOSTART_DISABLE: "1",
@@ -77,12 +80,14 @@ test("source CLI JSON is pure, local and leaves a private home unchanged", async
   expect(stderr).toBe("");
   const report = machineData(stdout, "hack.version.v1");
   expect(Object.keys(report).sort()).toEqual([
+    "backend",
     "binary_path",
     "channel",
     "install_kind",
     "schema",
     "version",
   ]);
+  expect(report.backend).toBe("native");
   expect(report.install_kind).toBe("source");
   expect(report.binary_path).toBe(process.execPath);
   expect(report.version).toBeString();

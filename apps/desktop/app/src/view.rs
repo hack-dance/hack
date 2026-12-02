@@ -137,6 +137,7 @@ pub struct HackApp {
     pub(crate) source: Arc<dyn Source>,
     pub(crate) logs: crate::logs_view::LogsPane,
     pub(crate) tab: usize,
+    pub(crate) config: crate::config_view::ConfigPane,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     pub(crate) sidebar_menu: Option<String>,
     /// The sidebar's Archived group is expanded.
@@ -145,7 +146,7 @@ pub struct HackApp {
     resource_disk_pending: bool,
     pub(crate) resource_disk:
         Option<Result<hack_desktop_core::resources::NativeDiskUsage, &'static str>>,
-    pub(crate) configuration: crate::config_view::Configuration,
+    pub(crate) configuration: crate::configuration_view::Configuration,
     pub(crate) catalog: crate::service_catalog::ServiceCatalog,
     pub(crate) service_pane: crate::service_view::ServicePane,
     pub(crate) service_focus: gpui_kit::FocusHandle,
@@ -258,13 +259,14 @@ impl HackApp {
             source,
             logs,
             tab: 0,
+            config: Default::default(),
             resource_inventory: Default::default(),
             sidebar_menu: None,
             archived_open: false,
             changes: Default::default(),
             resource_disk_pending: false,
             resource_disk: None,
-            configuration: crate::config_view::Configuration::new(config_input),
+            configuration: crate::configuration_view::Configuration::new(config_input),
             catalog: crate::service_catalog::ServiceCatalog {
                 input: catalog_input,
                 selected: 0,
@@ -552,6 +554,7 @@ impl HackApp {
             self.reset_env_selection();
             self.reset_changes(cx);
             self.refresh_copies_if_open(cx);
+            self.sync_config_tab(cx);
             if self.tab == 2 {
                 self.read_env(cx);
             }
@@ -1215,6 +1218,7 @@ impl HackApp {
             self.refresh_now();
         }
         self.refresh_copies_if_open(cx);
+        self.sync_config_tab(cx);
         // A service filter belongs to one project: reset it on every
         // project change, whichever tab is open.
         self.logs.model.set_service(None);
@@ -1238,8 +1242,13 @@ impl HackApp {
             return;
         }
         self.tab = to;
+        #[cfg(hack_terminal)]
+        if matches!(to, 1 | crate::config_view::TAB) {
+            self.collapse_detail_terminal(cx);
+        }
         self.files = Default::default();
         self.refresh_copies_if_open(cx);
+        self.sync_config_tab(cx);
         self.env_edit = None;
         self.env.begin();
         if to == 1 {
@@ -1334,6 +1343,7 @@ impl HackApp {
         if before != after {
             self.clear_selected_service();
             self.model.source_changed();
+            self.config.switch_cli(after.map(|install| install.path));
             self.configuration.invalidate();
             self.changes = Default::default();
             self.resource_disk_pending = false;
@@ -1380,6 +1390,9 @@ impl HackApp {
             }
             #[cfg(hack_terminal)]
             self.close_all_terminals(window, cx);
+            if self.pane == Pane::Project {
+                self.sync_config_tab(cx);
+            }
         }
         let _ = window;
         self.refresh_now_async(cx);
@@ -1407,11 +1420,16 @@ impl HackApp {
         .detach();
     }
 
-    fn title_bar(&self, ui: &Ui) -> impl IntoElement {
+    fn title_bar(&self, ui: &Ui, projects_open: bool) -> impl IntoElement {
         let p = ui.p;
+        let background = if projects_open {
+            p.chrome
+        } else {
+            p.title_bar()
+        };
         gpui_kit::component::TitleBar::new()
             .h(size::TITLE_BAR)
-            .bg(p.title_bar())
+            .bg(background)
             // No bottom rule: the content panel below has its own border and
             // rounded top, and a second line right above it reads as doubled.
             .border_b_0()
@@ -1542,7 +1560,7 @@ impl HackApp {
             )
             .child(
                 machine_row("resources", Glyph::Container, "Resources", div(), ui)
-                    .when(self.pane == Pane::Resources, |d| d.bg(p.surface_1))
+                    .when(self.pane == Pane::Resources, |d| d.bg(p.selection))
                     .on_click(cx.listener(|this, _, _, cx| this.show_resources(cx))),
             )
             .child(
@@ -1913,7 +1931,11 @@ impl HackApp {
                             .child(t)
                     }))
                     .child(div().flex_1())
-                    .child(actions),
+                    .child(if self.tab == crate::config_view::TAB && !compact {
+                        self.config_checkout_picker(cx)
+                    } else {
+                        actions.into_any_element()
+                    }),
             )
             .when(!compact, |col| {
                 col.child(url_row).children(
@@ -2183,6 +2205,7 @@ impl HackApp {
             tabs = tabs.child(self.project_files_picker(d, cx));
         }
         let body: AnyElement = match self.tab {
+            crate::config_view::TAB => self.config_view(ui, window, cx),
             5 => div()
                 .id("service-catalog")
                 .flex_1()
@@ -2325,20 +2348,22 @@ impl HackApp {
 /// The project detail tabs, by index. Builds with the bottom drawer show
 /// logs only there (one log surface); builds without it keep a Logs tab.
 #[cfg(hack_terminal)]
-pub(crate) const DETAIL_TABS: [(usize, &str); 6] = [
+pub(crate) const DETAIL_TABS: [(usize, &str); 7] = [
     (0, "Services"),
     (2, "Env"),
     (crate::copies_view::COPIES_TAB, "Instances"),
+    (crate::config_view::TAB, "Config"),
     (6, "Changes"),
     (5, "Add service"),
     (crate::files_view::FILES_TAB, "Files"),
 ];
 #[cfg(not(hack_terminal))]
-pub(crate) const DETAIL_TABS: [(usize, &str); 7] = [
+pub(crate) const DETAIL_TABS: [(usize, &str); 8] = [
     (0, "Services"),
     (1, "Logs"),
     (2, "Env"),
     (crate::copies_view::COPIES_TAB, "Instances"),
+    (crate::config_view::TAB, "Config"),
     (6, "Changes"),
     (5, "Add service"),
     (crate::files_view::FILES_TAB, "Files"),
@@ -2507,7 +2532,7 @@ impl Render for HackApp {
             .bg(if projects_open { p.chrome } else { p.window })
             .text_color(p.text_primary)
             .font_family(ui.font.clone())
-            .child(self.title_bar(&ui));
+            .child(self.title_bar(&ui, projects_open));
 
         // Setup renders independently of the project list phase.
         if self.pane == Pane::Setup {

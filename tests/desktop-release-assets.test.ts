@@ -74,6 +74,12 @@ test("desktop publication waits for independent CLI qualification in both channe
   ]) {
     expect(release.jobs["desktop-dry-run"]?.if).toContain(condition);
   }
+  expect(release.jobs.prerelease?.if).toBe(
+    "${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prerelease' && github.ref_protected && github.ref == 'refs/heads/next' }}"
+  );
+  expect(release.jobs.desktop?.if).toBe(
+    "${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' && github.ref_protected && github.ref == 'refs/heads/main') }}"
+  );
   const prerelease = await workflow("prerelease");
   expect(prerelease.jobs.desktop?.uses).toBe(release.jobs.desktop?.uses);
   expect(prerelease.jobs.publish?.environment).toBe("v5-prerelease");

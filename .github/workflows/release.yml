@@ -7,7 +7,7 @@ on:
         description: 'Release tag (e.g., v0.1.0)'
         required: false
       channel:
-        description: Release channel (run desktop-dry-run on next or main)
+        description: Stable on main, prerelease on next, desktop-dry-run on either protected branch
         type: choice
         options: [stable, prerelease, desktop-dry-run]
         default: stable
@@ -34,7 +34,7 @@ permissions:
 
 jobs:
   prerelease:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prerelease' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'prerelease' && github.ref_protected && github.ref == 'refs/heads/next' }}
     uses: ./.github/workflows/prerelease.yml
     permissions:
       contents: write
@@ -103,6 +103,8 @@ jobs:
           echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
   desktop:
+    # Stable tag pushes are checked against main's history by macos-sign.
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.channel == 'stable' && github.ref_protected && github.ref == 'refs/heads/main') }}
     needs: plan-stable
     uses: ./.github/workflows/desktop-release.yml
     with:

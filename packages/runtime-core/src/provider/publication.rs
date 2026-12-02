@@ -274,6 +274,113 @@ fn directory(e: &Entry) -> PathBuf {
 fn root(c: &Candidate) -> PathBuf {
     c.state_root.join("run/publications")
 }
+fn cached_binary_dir(c: &Candidate) -> Option<PathBuf> {
+    let dir = root(c).join("bin");
+    state::check_private_directory(&dir).ok()?;
+    let real = fs::canonicalize(&dir).ok()?;
+    state::check_private_directory(&real).ok()?;
+    Some(real)
+}
+fn is_cached_executable_shape(path: &Path, digest: &str) -> bool {
+    path.is_absolute()
+        && path.file_name() == Some(std::ffi::OsStr::new(digest))
+        && path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "bin")
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "publications")
+}
+fn is_cached_executable_for(c: &Candidate, e: &Entry) -> bool {
+    cached_binary_dir(c).is_some_and(|dir| e.process.executable == dir.join(&e.digest))
+}
+fn verify_cached_file(path: &Path, digest: &str, uid: u32) -> Result<BinaryStage, CandidateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(state::io)?;
+    let m = file.metadata().map_err(state::io)?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != uid
+        || (m.mode() & 0o777) != 0o500
+        || m.len() > 512 * 1024
+    {
+        return Err(error());
+    }
+    let mut bytes = Vec::new();
+    file.take(512 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(state::io)?;
+    if bytes.len() > 512 * 1024 || format!("{:x}", crate::Hex(Sha256::digest(&bytes))) != digest {
+        return Err(error());
+    }
+    Ok(BinaryStage {
+        device: m.dev(),
+        inode: m.ino(),
+        ready: true,
+    })
+}
+/// Stage the host publisher binary once per content digest under the candidate
+/// state root so macOS reuses the already-evaluated executable inode instead of
+/// triggering a fresh Gatekeeper/AMFI scan on every per-service launch.
+fn ensure_cached_binary(
+    c: &Candidate,
+    digest: &str,
+    bytes: &[u8],
+    uid: u32,
+) -> Result<(PathBuf, BinaryStage), CandidateError> {
+    use std::os::unix::fs::PermissionsExt;
+    state::private_directory(&root(c))?;
+    let bin_dir = root(c).join("bin");
+    state::private_directory(&bin_dir)?;
+    let real_bin = fs::canonicalize(&bin_dir).map_err(state::io)?;
+    state::check_private_directory(&real_bin)?;
+    let path = real_bin.join(digest);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let stage = verify_cached_file(&path, digest, uid)?;
+            return Ok((path, stage));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(state::io(err)),
+    }
+    let pending = real_bin.join(format!("{digest}.pending.{}", std::process::id()));
+    let _ = fs::remove_file(&pending);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&pending)
+        .map_err(state::io)?;
+    let write_result = (|| {
+        file.write_all(bytes).map_err(state::io)?;
+        file.set_permissions(fs::Permissions::from_mode(0o500))
+            .map_err(state::io)?;
+        file.sync_all().map_err(state::io)?;
+        Ok::<(), CandidateError>(())
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&pending);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&pending, &path) {
+        let _ = fs::remove_file(&pending);
+        return Err(state::io(err));
+    }
+    File::open(&real_bin)
+        .map_err(state::io)?
+        .sync_all()
+        .map_err(state::io)?;
+    let stage = verify_cached_file(&path, digest, uid)?;
+    Ok((path, stage))
+}
 
 enum RegistryRead {
     Settled,
@@ -318,13 +425,21 @@ fn load_registry(
             }
         }
     };
-    validate(&entries, owner)?;
+    validate_for(Some(c), &entries, owner)?;
     Ok(entries)
 }
 fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), CandidateError> {
+    validate_for(None, entries, owner)
+}
+fn validate_for(
+    c: Option<&Candidate>,
+    entries: &BTreeMap<String, Entry>,
+    owner: &str,
+) -> Result<(), CandidateError> {
     if !hex(owner, 32) || entries.len() > 32 {
         return Err(error());
     }
+    let cached_dir = c.and_then(cached_binary_dir);
     let mut ports = std::collections::BTreeSet::new();
     let mut slots = std::collections::BTreeSet::new();
     let mut hosts = std::collections::BTreeSet::new();
@@ -339,6 +454,12 @@ fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), Candid
                 return Err(error());
             }
         }
+        let executable_valid = e.process.executable == directory(e).join("publisher")
+            || match &cached_dir {
+                Some(dir) => e.process.executable == dir.join(&e.digest),
+                None if c.is_none() => is_cached_executable_shape(&e.process.executable, &e.digest),
+                None => false,
+            };
         if !hex(owner, 32)
             || e.owner != owner
             || key != &e.reservation
@@ -358,7 +479,7 @@ fn validate(entries: &BTreeMap<String, Entry>, owner: &str) -> Result<(), Candid
             || e.binary
                 .as_ref()
                 .is_some_and(|b| b.inode == 0 || e.directory.is_none())
-            || e.process.executable != directory(e).join("publisher")
+            || !executable_valid
         {
             return Err(error());
         }
@@ -389,8 +510,8 @@ fn recover_pending_fenced(
         BTreeMap::new()
     };
     let after: BTreeMap<String, Entry> = state::read_bounded(&pending, 65536)?;
-    validate(&before, owner)?;
-    validate(&after, owner)?;
+    validate_for(Some(c), &before, owner)?;
+    validate_for(Some(c), &after, owner)?;
     let keys = before
         .keys()
         .chain(after.keys())
@@ -430,6 +551,7 @@ fn recover_pending_fenced(
             }
             (Some(old), Some(new)) => {
                 let mut expected = old.clone();
+                let mut verify_cached = false;
                 let allowed = match (&old.directory, &new.directory, &old.binary, &new.binary) {
                     _ if old.reaped.is_none() && new.reaped.as_ref() == Some(&old.process) => {
                         expected.reaped = new.reaped.clone();
@@ -437,6 +559,14 @@ fn recover_pending_fenced(
                     }
                     (None, Some(_), None, None) => {
                         expected.directory = new.directory;
+                        true
+                    }
+                    (None, Some(_), None, Some(stage))
+                        if stage.ready && is_cached_executable_for(c, new) =>
+                    {
+                        expected.directory = new.directory;
+                        expected.binary = new.binary.clone();
+                        verify_cached = true;
                         true
                     }
                     (Some(a), Some(b), None, Some(stage)) if a == b && !stage.ready => {
@@ -459,6 +589,9 @@ fn recover_pending_fenced(
                     return Err(error());
                 }
                 verify_directory(new)?;
+                if verify_cached {
+                    verify_staged_binary(new)?;
+                }
             }
             _ => return Err(error()),
         }
@@ -575,7 +708,7 @@ fn reap_child_with_lease(
                 continue;
             }
             let entries: BTreeMap<String, Entry> = state::read_bounded(&path, 65536)?;
-            validate(&entries, owner)?;
+            validate_for(Some(c), &entries, owner)?;
             if let Some(entry) = entries.get(reservation) {
                 if entry.run != run
                     || entry.process.pid != child.id() as i32
@@ -757,6 +890,7 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         return Ok(());
     }
     let dir = directory(e);
+    let legacy_binary = e.process.executable == dir.join("publisher");
     let staging = e.binary.as_ref().is_some_and(|b| !b.ready);
     if staging
         && [
@@ -783,7 +917,7 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         {
             continue;
         }
-        if entry.file_name() != "publisher" {
+        if !legacy_binary || entry.file_name() != "publisher" {
             return Err(error());
         }
         let path = entry.path();
@@ -825,9 +959,11 @@ fn cleanup(e: &Entry) -> Result<(), CandidateError> {
         check_socket(e, "frontend", "HKPF1", &e.reservation, true)?;
     }
     check_socket(e, "control", "HKPC1", &e.token, true)?;
-    let binary = dir.join("publisher");
-    if binary.exists() {
-        fs::remove_file(binary).map_err(state::io)?;
+    if legacy_binary {
+        let binary = dir.join("publisher");
+        if binary.exists() {
+            fs::remove_file(binary).map_err(state::io)?;
+        }
     }
     fs::remove_dir(&dir).map_err(state::io)?;
     File::open("/private/tmp")
@@ -1069,6 +1205,16 @@ fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
     if !verify_directory(e)? || !e.binary.as_ref().is_some_and(|b| b.ready) {
         return Err(error());
     }
+    let legacy_binary = e.process.executable == directory(e).join("publisher");
+    if !legacy_binary {
+        if !is_cached_executable_shape(&e.process.executable, &e.digest) {
+            return Err(error());
+        }
+        let bin_dir = e.process.executable.parent().ok_or_else(error)?;
+        state::check_private_directory(bin_dir)?;
+        let pub_root = bin_dir.parent().ok_or_else(error)?;
+        state::check_private_directory(pub_root)?;
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1076,10 +1222,15 @@ fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
         .map_err(state::io)?;
     let m = file.metadata().map_err(state::io)?;
     let staged = e.binary.as_ref().expect("verified stage");
+    let mode_ok = if legacy_binary {
+        m.mode() & 0o077 == 0
+    } else {
+        (m.mode() & 0o777) == 0o500
+    };
     if !m.is_file()
         || m.nlink() != 1
         || m.uid() != e.process.uid
-        || m.mode() & 0o077 != 0
+        || !mode_ok
         || m.len() > 512 * 1024
         || m.dev() != staged.device
         || m.ino() != staged.inode
@@ -1321,6 +1472,13 @@ fn stage_launch(
         .read_exact(&mut random)
         .map_err(state::io)?;
     let token = random.iter().map(|b| format!("{b:02x}")).collect();
+    let digest = {
+        static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        DIGEST
+            .get_or_init(|| format!("{:x}", crate::Hex(Sha256::digest(bytes))))
+            .clone()
+    };
+    let (cached_path, cached_stage) = ensure_cached_binary(c, &digest, bytes, process.uid)?;
     let mut e = Entry {
         owner: options.owner.into(),
         run: options.run.into(),
@@ -1331,23 +1489,18 @@ fn stage_launch(
         hostnames,
         token,
         process,
-        digest: {
-            static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            DIGEST
-                .get_or_init(|| format!("{:x}", crate::Hex(Sha256::digest(bytes))))
-                .clone()
-        },
+        digest,
         directory: None,
         binary: None,
         reaped: None,
     };
     let dir = directory(&e);
-    e.process.executable = dir.join("publisher");
+    e.process.executable = cached_path;
     if dir.exists() || dir.is_symlink() {
         return Err(error());
     }
     entries.insert(e.reservation.clone(), e.clone());
-    validate(&entries, options.owner)?;
+    validate_for(Some(c), &entries, options.owner)?;
     save(c, &entries)?;
     fs::DirBuilder::new()
         .mode(0o700)
@@ -1359,31 +1512,7 @@ fn stage_launch(
         .map_err(state::io)?;
     let m = fs::symlink_metadata(&dir).map_err(state::io)?;
     e.directory = Some((m.dev(), m.ino()));
-    entries.insert(e.reservation.clone(), e.clone());
-    save(c, &entries)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o700)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&e.process.executable)
-        .map_err(state::io)?;
-    let metadata = file.metadata().map_err(state::io)?;
-    File::open(&dir)
-        .map_err(state::io)?
-        .sync_all()
-        .map_err(state::io)?;
-    e.binary = Some(BinaryStage {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-        ready: false,
-    });
-    entries.insert(e.reservation.clone(), e.clone());
-    save(c, &entries)?;
-    file.write_all(bytes).map_err(state::io)?;
-    file.sync_all().map_err(state::io)?;
-    drop(file);
-    e.binary.as_mut().expect("recorded staged file").ready = true;
+    e.binary = Some(cached_stage);
     entries.insert(e.reservation.clone(), e.clone());
     save(c, &entries)?;
     Ok(e)
@@ -2128,6 +2257,88 @@ mod tests {
         .unwrap();
         assert!(release(&c, &e.owner, None).is_err());
         assert!(root(&c).join("state.json").exists());
+        fs::remove_dir_all(c.checkout).unwrap();
+    }
+
+    #[test]
+    fn cached_binary_reuses_same_inode_recovers_pending_and_survives_retirement() {
+        let (c, mut e) = fixture();
+        let payload = b"fixture-cached-host-publisher";
+        e.digest = format!("{:x}", crate::Hex(Sha256::digest(payload)));
+        let (path1, stage1) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        let (path2, stage2) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        assert_eq!(path1, path2);
+        assert!(stage1 == stage2);
+        assert!(stage1.ready);
+        let meta = fs::symlink_metadata(&path1).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o500);
+        assert_eq!(meta.nlink(), 1);
+
+        e.process.executable = path1.clone();
+        e.directory = None;
+        e.binary = None;
+        let before = BTreeMap::from([(e.reservation.clone(), e.clone())]);
+        save(&c, &before).unwrap();
+
+        let dir = directory(&e);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir_meta = fs::metadata(&dir).unwrap();
+        let mut committed = e.clone();
+        committed.directory = Some((dir_meta.dev(), dir_meta.ino()));
+        committed.binary = Some(stage1.clone());
+        verify_staged_binary(&committed).unwrap();
+
+        let after = BTreeMap::from([(committed.reservation.clone(), committed.clone())]);
+        pending(&c, &after);
+        assert!(load(&c, &e.owner).is_err());
+        release(&c, &e.owner, None).unwrap();
+        assert!(!dir.exists());
+        assert!(!root(&c).join("state.pending").exists());
+        assert!(load(&c, &e.owner).unwrap().is_empty());
+
+        // Shared cached binary survives retirement with the exact same inode.
+        let after_meta = fs::symlink_metadata(&path1).unwrap();
+        assert_eq!(after_meta.dev(), stage1.device);
+        assert_eq!(after_meta.ino(), stage1.inode);
+        fs::remove_dir_all(c.checkout).unwrap();
+    }
+
+    #[test]
+    fn cached_binary_rejects_tampering_mode_and_rogue_dir_publisher() {
+        let (c, mut e) = fixture();
+        let payload = b"fixture-cached-tamper";
+        e.digest = format!("{:x}", crate::Hex(Sha256::digest(payload)));
+        let (path, stage) = ensure_cached_binary(&c, &e.digest, payload, e.process.uid).unwrap();
+        let dir = directory(&e);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let dir_meta = fs::metadata(&dir).unwrap();
+        e.process.executable = path.clone();
+        e.directory = Some((dir_meta.dev(), dir_meta.ino()));
+        e.binary = Some(stage);
+        verify_staged_binary(&e).unwrap();
+
+        // Writable mode on the cached executable must fail closed.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(ensure_cached_binary(&c, &e.digest, payload, e.process.uid).is_err());
+        assert!(verify_staged_binary(&e).is_err());
+
+        // Content mismatch even with 0500 mode must fail closed.
+        fs::write(&path, b"tampered-cached-bytes").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(ensure_cached_binary(&c, &e.digest, payload, e.process.uid).is_err());
+        assert!(verify_staged_binary(&e).is_err());
+
+        // Restore valid cached file; a rogue per-directory "publisher" must cause cleanup to refuse.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&path, payload).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        verify_staged_binary(&e).unwrap();
+        fs::write(dir.join("publisher"), payload).unwrap();
+        let entries = BTreeMap::from([(e.reservation.clone(), e.clone())]);
+        save(&c, &entries).unwrap();
+        assert!(release(&c, &e.owner, None).is_err());
+        assert!(dir.join("publisher").exists());
+        fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(c.checkout).unwrap();
     }
 }

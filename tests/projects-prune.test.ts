@@ -5,9 +5,11 @@ import { dirname, join } from "node:path";
 import { __testOnlyProjectsCommand } from "../src/commands/projects.ts";
 import {
   findDeadProjectRegistrations,
+  findMissingWorktreeRecords,
   type RegisteredProject,
   readProjectsRegistry,
   removeProjectsById,
+  removeWorktreeRecords,
 } from "../src/lib/projects-registry.ts";
 import type { RuntimeProject } from "../src/lib/runtime-projects.ts";
 import { requireFixtureRoot } from "./helpers/fixture-root.ts";
@@ -245,4 +247,71 @@ test("project-scoped prune accepts one legacy alias and refuses competing regist
       filter: "my-app",
     })
   ).toThrow("Ambiguous project name");
+});
+
+test("prune removes missing worktree records of a project that stays", async () => {
+  const liveRoot = await createLiveRepo("live-repo");
+  const kept = await createLiveRepo("live-repo-wt-kept");
+  const gone = join(
+    requireFixtureRoot(tempDir, "projects-prune fixture"),
+    "gone",
+    "live-repo-wt-old"
+  );
+  const live: RegisteredProject = {
+    ...buildRegistration({
+      id: "live00000001",
+      name: "live",
+      repoRoot: liveRoot,
+    }),
+    worktrees: [
+      { path: kept, branch: "kept", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+      { path: gone, branch: "old", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+    ],
+  };
+  await writeRegistry([live]);
+
+  const registry = await readProjectsRegistry();
+  const found = await findMissingWorktreeRecords({
+    projects: registry.projects,
+  });
+  expect(found.map((entry) => [entry.project.id, entry.worktree.path])).toEqual(
+    [["live00000001", gone]]
+  );
+  expect(found[0]?.reason).toBe("missing worktree path");
+
+  const { removed } = await removeWorktreeRecords({
+    records: found.map((entry) => ({
+      id: entry.project.id,
+      path: entry.worktree.path,
+    })),
+  });
+  expect(removed).toBe(1);
+  const after = await readProjectsRegistry();
+  expect(after.projects).toHaveLength(1);
+  expect(after.projects[0]?.worktrees?.map((w) => w.path)).toEqual([kept]);
+});
+
+test("a project being pruned contributes no separate worktree records", async () => {
+  const root = requireFixtureRoot(tempDir, "projects-prune fixture");
+  const dead: RegisteredProject = {
+    ...buildRegistration({
+      id: "dead00000001",
+      name: "dead",
+      repoRoot: join(root, "gone", "dead"),
+    }),
+    worktrees: [
+      {
+        path: join(root, "gone", "dead-wt"),
+        branch: "x",
+        lastSeenAt: "2026-01-01T00:00:00.000Z",
+      },
+    ],
+  };
+  const candidates = await findDeadProjectRegistrations({ projects: [dead] });
+  expect(
+    await __testOnlyProjectsCommand.collectPruneWorktreeCandidates({
+      projects: [dead],
+      removing: candidates,
+    })
+  ).toEqual([]);
 });

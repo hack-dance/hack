@@ -1488,6 +1488,74 @@ export async function removeProjectsById(opts: {
   );
 }
 
+export type MissingWorktreeRecord = {
+  readonly project: RegisteredProject;
+  readonly worktree: RegisteredProjectWorktree;
+  readonly reason: "missing worktree path";
+};
+
+/**
+ * Worktree records whose path no longer exists, for projects whose own
+ * checkout does. Detection only: pair with {@link removeWorktreeRecords}.
+ */
+export async function findMissingWorktreeRecords(opts: {
+  readonly projects: readonly RegisteredProject[];
+}): Promise<MissingWorktreeRecord[]> {
+  const records = opts.projects.flatMap((project) =>
+    (project.worktrees ?? []).map((worktree) => ({ project, worktree }))
+  );
+  const exists = await Promise.all(
+    records.map((record) => pathExists(record.worktree.path))
+  );
+  return records
+    .filter((_, index) => exists[index] === false)
+    .map((record) => ({ ...record, reason: "missing worktree path" as const }));
+}
+
+/**
+ * Remove the named worktree records (by project ID and exact path) under the
+ * registry lock. Records added meanwhile, and every other field, are kept.
+ */
+export async function removeWorktreeRecords(opts: {
+  readonly records: readonly { readonly id: string; readonly path: string }[];
+  readonly signal?: AbortSignal;
+}): Promise<{ readonly removed: number }> {
+  if (opts.records.length === 0) {
+    return { removed: 0 };
+  }
+  const byId = new Map<string, Set<string>>();
+  for (const record of opts.records) {
+    const paths = byId.get(record.id) ?? new Set<string>();
+    paths.add(record.path);
+    byId.set(record.id, paths);
+  }
+  return await withRegistryLock(
+    async () => {
+      const current = await readProjectsRegistryForMutation();
+      let removed = 0;
+      const next = current.projects.map((project) => {
+        const paths = byId.get(project.id);
+        if (!(paths && project.worktrees)) {
+          return project;
+        }
+        const kept = project.worktrees.filter((w) => !paths.has(w.path));
+        removed += project.worktrees.length - kept.length;
+        return { ...project, worktrees: kept };
+      });
+      if (removed === 0) {
+        return { removed };
+      }
+      await writeRegistryAtomic(
+        getRegistryPath(),
+        { ...current, projects: next },
+        opts.signal
+      );
+      return { removed };
+    },
+    { signal: opts.signal }
+  );
+}
+
 export type DeadProjectRegistration = {
   readonly project: RegisteredProject;
   readonly reason: "missing repo root";

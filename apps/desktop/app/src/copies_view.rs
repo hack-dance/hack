@@ -41,40 +41,45 @@ fn is_base(copy: &ProjectCopy) -> bool {
     copy.instance.is_none() && copy.checkout.kind == "primary"
 }
 
-/// The list's key for a reported copy: the base instance, or the branch
-/// instance with that name. `None` when the list does not show it (yet), in
-/// which case the row offers no Stop or Logs.
+/// A checkout path compared by what it names: canonical when it exists,
+/// otherwise as written without a trailing slash.
+fn same_checkout(a: &str, b: &str) -> bool {
+    let norm = |p: &str| {
+        std::fs::canonicalize(p).map_or_else(
+            |_| p.trim_end_matches('/').to_owned(),
+            |c| c.to_string_lossy().into_owned(),
+        )
+    };
+    a.trim_end_matches('/') == b.trim_end_matches('/') || norm(a) == norm(b)
+}
+
+/// The list's key for a reported copy: the base instance, or the instance
+/// with that name at that checkout. `None` when the list does not show that
+/// exact instance (yet): the row then offers no Stop or Logs, never another
+/// checkout's instance.
 fn instance_key(row: &Row, copy: &ProjectCopy) -> Option<InstanceKey> {
     if is_base(copy) {
         return Some(row.key.clone());
     }
-    let Some(slug) = copy.instance.as_deref() else {
-        // A worktree running its own base instance: the list keys it by
-        // checkout with no branch.
-        let root = copy.checkout.root.trim_end_matches('/');
-        return row
-            .branches
-            .iter()
-            .find(|b| {
-                b.key.branch.is_none()
-                    && b.checkout.as_deref().map(|c| c.trim_end_matches('/')) == Some(root)
-            })
-            .map(|b| b.key.clone());
-    };
-    let mut candidates = row
+    let root = copy.checkout.root.as_str();
+    let named: Vec<_> = row
         .branches
         .iter()
-        .filter(|b| b.key.branch.as_deref() == Some(slug));
-    let first = candidates.next()?;
-    // Two checkouts with the same instance name: pick the one at this path.
-    Some(
-        candidates
-            .chain(std::iter::once(first))
-            .find(|b| b.checkout.as_deref() == Some(copy.checkout.root.as_str()))
-            .unwrap_or(first)
-            .key
-            .clone(),
-    )
+        .filter(|b| b.key.branch.as_deref() == copy.instance.as_deref())
+        .collect();
+    if let Some(b) = named.iter().find(|b| {
+        b.checkout
+            .as_deref()
+            .is_some_and(|c| same_checkout(c, root))
+    }) {
+        return Some(b.key.clone());
+    }
+    // The list may not know who owns a branch instance; one such instance
+    // with this name, and no other, is the reported one.
+    match named.as_slice() {
+        [only] if copy.instance.is_some() && only.checkout.is_none() => Some(only.key.clone()),
+        _ => None,
+    }
 }
 
 fn copy_status(state: &str) -> Status {
@@ -592,6 +597,27 @@ mod tests {
                 &copy(None, "worktree", "/work/storefront-wt/")
             ),
             Some(base_branch.key)
+        );
+        // The same instance name at another checkout is not this copy.
+        let mut elsewhere = row.clone();
+        for b in &mut elsewhere.branches {
+            if b.key.branch.as_deref() == Some("feature-search") {
+                b.checkout = Some("/work/checkout-a".into());
+            }
+        }
+        assert_eq!(
+            instance_key(
+                &elsewhere,
+                &copy(Some("feature-search"), "worktree", "/work/checkout-b")
+            ),
+            None
+        );
+        assert!(
+            instance_key(
+                &elsewhere,
+                &copy(Some("feature-search"), "worktree", "/work/checkout-a/")
+            )
+            .is_some()
         );
         // A copy the list does not show offers no Stop or Logs.
         assert_eq!(

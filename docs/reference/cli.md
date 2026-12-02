@@ -2366,12 +2366,13 @@ hack doctor [options]
 
 | Option | Description |
 | --- | --- |
+| `--install-checks` | Inspect CLI selection, desktop compatibility, hackd and global stack ownership without starting services |
 | `--disk` | Audit host file usage for the selected native home without starting the pool |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--fix` | Attempt safe auto-remediations (network + CoreDNS + CA) |
 | `--include-unverified-volumes` | With --fix, include native aliases whose volume may be unmounted |
 | `--machine` | Observe machine checks only, without discovering a project or repairing state |
-| `--only <id>` | With --fix, select exactly one allowlisted repair: 'hack gitignore' (needs --yes) or 'polling watchers' (shows the diff; --yes applies it) |
+| `--only <id>` | With --fix, preview one install-* finding, 'hack gitignore' (needs --yes) or 'polling watchers' (preview; --yes applies). --yes can clear stale daemon files or reconcile an older owned hackd. |
 | `--yes` | Consent to the one repair selected with --fix --only |
 | `--migrate-env-config` | Migrate legacy hack.env.json/.env state to the new env config files |
 | `--accept-tracked-env-changes` | With --migrate-env-config and no prompt, allow deleting or editing git-tracked files (hack.env.json, the Compose file) |

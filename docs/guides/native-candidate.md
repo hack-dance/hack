@@ -1504,9 +1504,9 @@ the result; its existing native graph and ownership checks still apply.
 
 #### A run mapping from another native home
 
-Each launcher version has its own native home, but the run mapping lives in the
-project. After an upgrade, a mapping the previous version left behind names that
-version's home. Project commands from the new home (`ps`, `up` in the foreground
+The run mapping lives in the project and names the home that created it.
+Managed upgrades with shared-home support keep that home. Older managers and
+independent installations can select a different one. Project commands from the new home (`ps`, `up` in the foreground
 or with `--detach`, `down`, `doctor --native-cleanup inspect`) refuse it with a line
 that names the owning home and what to do. The refusal has its own code,
 `E_NATIVE_RUN_MAPPING_FOREIGN_HOME`; with `--json` its `error.detail` carries
@@ -1734,7 +1734,8 @@ unchanged individual manual commands (also supported by earlier prereleases):
 
 For a `hack-next` install, `hack-native` is
 `~/.hack-next/versions/<version>/bundle/hack-native` and its home is
-`~/.hack-next/versions/<version>/native-home`. `runtime probe` checks the research
+the `native_home` in `hack-next --manager status` (older managers use
+`~/.hack-next/versions/<version>/native-home`). `runtime probe` checks the research
 profile unless you pass `--profile development`; the research profile can report
 "not admitted" on a Mac that the development profile admits. The Alpine package
 hashes are listed in `provider-pins.json` and under

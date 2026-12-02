@@ -201,8 +201,8 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
     }
     // Projects whose folder is gone: one row and one fix, not one
     // "Couldn't check" per entry.
-    let stale: Vec<&str> = view.stale_projects().collect();
-    if app.doctor.filter.is_none() && !stale.is_empty() {
+    let stale = stale_for(view, app.doctor.filter.as_deref());
+    if !stale.is_empty() {
         projects.insert(
             0,
             Row {
@@ -240,6 +240,15 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
         }
     }
     (machine, projects)
+}
+
+/// Stale entries to show: all of them, or only the filtered project's, so
+/// Doctor opened for a project whose folder is gone still says why it was
+/// not checked and offers the prune.
+fn stale_for<'a>(view: &'a DoctorView, filter: Option<&str>) -> Vec<&'a str> {
+    view.stale_projects()
+        .filter(|name| filter.is_none_or(|filter| filter == *name))
+        .collect()
 }
 
 fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next {
@@ -1003,6 +1012,18 @@ fn button(
 
 #[cfg(test)]
 mod reason_tests {
+    #[test]
+    fn a_filtered_doctor_keeps_its_projects_stale_entry() {
+        use hack_desktop_core::doctor::{DoctorRun, NOT_CHECKED_MISSING, aggregate};
+        let view = aggregate(&[
+            DoctorRun::project("gone-a", "/missing/a", Err(NOT_CHECKED_MISSING.into())),
+            DoctorRun::project("gone-b", "/missing/b", Err(NOT_CHECKED_MISSING.into())),
+        ]);
+        assert_eq!(super::stale_for(&view, None), ["gone-a", "gone-b"]);
+        assert_eq!(super::stale_for(&view, Some("gone-b")), ["gone-b"]);
+        assert!(super::stale_for(&view, Some("storefront")).is_empty());
+    }
+
     #[test]
     fn unchecked_reasons_read_as_sentences() {
         assert_eq!(

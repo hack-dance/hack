@@ -1207,7 +1207,17 @@ impl AppModel {
                         },
                     );
                 }
-                for path in branches.iter().filter_map(|b| b.checkout.as_ref()) {
+                // Checkouts of listed and of archived branch rows are not
+                // also unaddressed worktrees (no second Archived entry).
+                let archived_checkouts = archived
+                    .iter()
+                    .filter(|a| a.project == p.name && a.branch.is_some())
+                    .filter_map(|a| a.path.as_ref());
+                for path in branches
+                    .iter()
+                    .filter_map(|b| b.checkout.as_ref())
+                    .chain(archived_checkouts)
+                {
                     unaddressed.remove(path);
                 }
                 unaddressed.retain(|path, worktree| {
@@ -1799,6 +1809,36 @@ mod tests {
                 .into_iter()
                 .any(|r| r.name == "storefront")
         );
+    }
+
+    #[test]
+    fn a_removed_worktree_with_a_stopped_instance_is_archived_once() {
+        let mut snap = fixtures::snapshot(Fixture::GroupedSidebar).unwrap();
+        let row = snap
+            .projects
+            .projects
+            .iter_mut()
+            .find(|p| p.name == "storefront")
+            .unwrap();
+        // The fixture's removed worktree also has a configured, stopped
+        // branch instance.
+        row.branch_copies.push(crate::models::BranchCopy {
+            branch: Some("old-spike".into()),
+            branch_name: "old-spike".into(),
+            checkout: crate::models::BranchCheckout {
+                root: "/work/storefront/.worktrees/old-spike".into(),
+                kind: "worktree".into(),
+            },
+            recorded: true,
+            ..crate::models::BranchCopy::default()
+        });
+        let list = listed(snap);
+        let entries = list
+            .archived
+            .iter()
+            .filter(|a| a.path.as_deref() == Some("/work/storefront/.worktrees/old-spike"))
+            .count();
+        assert_eq!(entries, 1, "{:?}", list.archived);
     }
 
     #[test]

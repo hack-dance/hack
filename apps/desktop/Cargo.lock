@@ -3262,14 +3262,17 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "serde_json",
 ]
 
 [[package]]
 name = "hack-desktop-core"
 version = "0.0.0"
 dependencies = [
+ "core-foundation 0.10.1",
  "enum-iterator",
  "libc",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

@@ -643,6 +643,103 @@ describe("provider pin qualification", () => {
     expect(BLOB_SHA256).toMatch(/^[0-9a-f]{64}$/);
   });
 
+  test.each([
+    "retained",
+    "old rows only",
+    "fresh row only",
+    "same boot",
+    "replaced disk",
+    "unacknowledged",
+    "runtime-recover",
+    "down-recover-after-unclean",
+    "up-d-after-unclean",
+  ])("provider crash qualification: %s", async (outcome) => {
+    const run = new Qualification(parseOptions(required));
+    const events: string[] = [];
+    const original = "marker-original";
+    let boot = "first";
+    let committed = "";
+    run.note = () => undefined;
+    run.upForeground = async () => ({ seconds: 0, ps: {} });
+    run.dbReady = async () => {};
+    run.diskIdentity = () => ({
+      "storage.raw": {
+        ino: outcome === "replaced disk" && boot === "second" ? 2 : 1,
+        dev: 1,
+        size: 32,
+      },
+    });
+    run.owner = () => ({ guest_boot_id: boot });
+    run.psql = (name, sql) => {
+      events.push(name);
+      if (name === "db-commit-before-unclean") {
+        expect(sql).toContain("current_setting('fsync') = 'on'");
+        expect(sql).toContain("current_setting('synchronous_commit') = 'on'");
+        expect(sql).toContain("/var/lib/postgresql/data");
+        committed =
+          /INSERT INTO qualification SELECT '(crash-[a-f0-9-]+)'/.exec(
+            sql
+          )?.[1] ?? "";
+        expect(committed).not.toBe("");
+        return outcome === "unacknowledged" ? "INSERT 0 0" : "INSERT 0 1";
+      }
+      expect(sql).toBe("SELECT v FROM qualification");
+      if (outcome === "old rows only") {
+        return original;
+      }
+      if (outcome === "fresh row only") {
+        return committed;
+      }
+      return `${original}\n${committed}`;
+    };
+    run.killProvider = async (expectedBoot) => {
+      expect(expectedBoot).toBe(boot);
+      events.push("kill");
+    };
+    run.exec = (name) => {
+      events.push(name);
+      if (name === outcome) {
+        return { stdout: "", stderr: "fixture refusal", code: 1, seconds: 0 };
+      }
+      if (name === "up-d-after-unclean") {
+        boot = outcome === "same boot" ? boot : "second";
+      }
+      return { stdout: "{}", stderr: "", code: 0, seconds: 0 };
+    };
+
+    const attempt = run.uncleanStop(original);
+    if (outcome === "retained") {
+      await attempt;
+      expect(events).toEqual([
+        "db-commit-before-unclean",
+        "kill",
+        "runtime-recover",
+        "runtime-status",
+        "down-recover-after-unclean",
+        "up-d-after-unclean",
+        "db-read-after-unclean",
+      ]);
+    } else if (outcome === "unacknowledged") {
+      await expect(attempt).rejects.toThrow("did not acknowledge");
+      expect(events).toEqual(["db-commit-before-unclean"]);
+    } else if (
+      [
+        "runtime-recover",
+        "down-recover-after-unclean",
+        "up-d-after-unclean",
+      ].includes(outcome)
+    ) {
+      await expect(attempt).rejects.toThrow("exited 1");
+      expect(events.at(-1)).toBe(outcome);
+    } else if (outcome === "replaced disk") {
+      await expect(attempt).rejects.toThrow("retained its machine disks");
+    } else {
+      const reason =
+        outcome === "same boot" ? "new guest boot" : "database retained both";
+      await expect(attempt).rejects.toThrow(reason);
+    }
+  });
+
   test("the three-service topology adds only a worker", () => {
     const web = `busybox@${digest}`;
     const db = `postgres@${digest}`;

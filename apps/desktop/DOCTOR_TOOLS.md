@@ -53,3 +53,37 @@ unchecked tool; only listed dependent check IDs can be downgraded.
 No entry widens ownership, mode, ACL or symlink trust. No NSS profile discovery,
 credential configuration copy, environment switch or runtime side effect is
 introduced by this table.
+
+## Docker CLI and plugin discovery
+
+On macOS, Doctor verifies the bundle and its pinned executable with
+`codesign --verify --strict`. It requires an Apple Developer ID Application
+certificate from Docker Inc (`9BNSXJN65R`, bundle `com.docker.docker`) or
+OrbStack (`HUAQ24HBR6`, bundle `dev.kdrag0n.MacVirt`). Only the root:admin
+group-writable `/Applications` ancestor gets the permission exception.
+Doctor caches the verdict against the bundle, executable, main binary,
+Info.plist and resource seal identities. A pinned copy retains the invoked
+name so OrbStack's `docker-tools` can run as `docker`, `docker-compose` or
+`docker-buildx`.
+
+Doctor inspects the selected client's `cliPluginsExtraDirs`, its
+`cli-plugins` directory and the four standard Unix system directories in
+Docker's search order. A user plugin symlink or a configured extra directory
+can select a signed tool inside the app bundle. When a plugin needs pinning
+or is refused, only the Docker child gets a private config. It preserves the
+context name, context store, local endpoint and default TLS paths. Credential
+helpers, proxy defaults and plugin hooks stay out of the private config.
+
+An inert executable shadows a refused plugin and lower-priority copies of
+the same name. The Compose row reports its refusal while the CLI can still
+run `docker info`. If the endpoint or discovery directories cannot be
+validated, Doctor removes Docker from the private probe PATH and runs the
+CLI for independent machine and project evidence. It bounds config parsing
+to 1 MiB and discovery to 64 directories and 8,192 entries. System plugin
+directories require protected ancestry because Docker searches them even with
+a private config.
+
+An untrusted Mutagen or native helper gets an unavailable private path and
+a reason on its Doctor row. An unsafe adjacent lifecycle supervisor prevents
+project probes that could launch it by absolute path. The machine run still
+collects evidence outside a project.

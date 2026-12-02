@@ -72,7 +72,6 @@ import {
   resolveDaemonAutostartAccess,
 } from "../daemon/client.ts";
 import { resolveDaemonPaths } from "../daemon/paths.ts";
-import { diagnoseDaemonDirectory } from "../daemon/socket-permissions.ts";
 import { buildDaemonStatusReport, readDaemonStatus } from "../daemon/status.ts";
 import {
   resolveSystemdUnitPath,
@@ -124,10 +123,7 @@ import {
   type ComposeBackendReport,
   composeBackendCheckResult,
 } from "../lib/doctor-compose-backend.ts";
-import {
-  buildDoctorDaemonCheck,
-  CANDIDATE_DAEMON_GUIDANCE,
-} from "../lib/doctor-daemon.ts";
+import { CANDIDATE_DAEMON_GUIDANCE } from "../lib/doctor-daemon.ts";
 import {
   buildDaemonServiceCheck,
   DAEMON_SERVICE_CHECK,
@@ -362,16 +358,18 @@ import {
 import { type DisplayStatusItem, display } from "../ui/display.ts";
 import { getFzfPath } from "../ui/fzf.ts";
 import { getGumPath } from "../ui/gum.ts";
-import {
-  resolveSystemdSummary,
-  withSystemdIncompatibleNextStep,
-} from "./daemon-systemd.ts";
+import { resolveSystemdSummary } from "./daemon-systemd.ts";
 import {
   type DevPerformanceReport,
   renderDevPerformanceNotes,
   runDevPerformanceDoctorChecks,
   runPollingWatcherFix,
 } from "./doctor-dev-performance-run.ts";
+import {
+  checkDaemonStatus,
+  inspectInstallChecks,
+  installDoctorMode,
+} from "./doctor-install-checks.ts";
 import { runNativePreflightCommand } from "./doctor-native-preflight.ts";
 import {
   analyzeComposeNetworkHygiene,
@@ -506,6 +504,13 @@ const optBrowserResult = defineOption({
 } as const);
 const doctorOptions = [
   defineOption({
+    name: "installChecks",
+    type: "boolean",
+    long: "--install-checks",
+    description:
+      "Inspect CLI selection, desktop compatibility, hackd and global stack ownership without starting services",
+  } as const),
+  defineOption({
     name: "disk",
     type: "boolean",
     long: "--disk",
@@ -534,7 +539,7 @@ const doctorOptions = [
     long: "--only",
     valueHint: "<id>",
     description:
-      "With --fix, select exactly one allowlisted repair: 'hack gitignore' (needs --yes) or 'polling watchers' (shows the diff; --yes applies it)",
+      "With --fix, preview one install-* finding, 'hack gitignore' (needs --yes) or 'polling watchers' (preview; --yes applies). --yes can clear stale daemon files or reconcile an older owned hackd.",
   } as const),
   defineOption({
     name: "yes",
@@ -860,6 +865,20 @@ async function runNativePreflightMode(
 const handleDoctor: CommandHandlerFor<typeof doctorSpec> = async ({
   args,
 }): Promise<number> => {
+  const install = await installDoctorMode(args.options, doctorOptions);
+  if (install) {
+    if (args.options.json) {
+      return finishDoctorJson({
+        results: install.results,
+        hasError: install.refused,
+        machine: false,
+      });
+    }
+    for (const check of install.results) {
+      process.stdout.write(`${check.name}: ${check.message}\n`);
+    }
+    return install.refused ? 1 : 0;
+  }
   if (args.options.disk) {
     return await reportNativeDiskAudit(args.options);
   }
@@ -959,7 +978,7 @@ async function runDoctorAudit(
       acceptTrackedEnvChanges: args.options.acceptTrackedEnvChanges === true,
     });
   }
-  const results: TimedCheckResult[] = [];
+  const results: TimedCheckResult[] = await inspectInstallChecks(doctorOptions);
   const defaultDomain = await resolveDefaultDomain();
   const s = createDoctorProgress({ json });
   s.start("Running doctor checks...");
@@ -1493,7 +1512,7 @@ async function runSelectedDoctorFix(
     args.options.only !== DOCTOR_SAFE_FIX_ID
   ) {
     throw new CliUsageError(
-      "Use --fix --only 'hack gitignore' --yes, or --fix --only 'polling watchers' to preview (add --yes to apply), for the supported selected repairs; other check IDs and repair modes are refused."
+      "Use --fix --only 'hack gitignore' --yes, or --fix --only 'install-leftovers', 'install-daemon-version' or 'polling watchers' to preview (add --yes to apply), for the supported selected repairs; other check IDs and repair modes are refused."
     );
   }
   const started = performance.now();
@@ -1643,7 +1662,7 @@ async function handleNativeDoctor(opts: {
       accept: opts.acceptTrackedEnvChanges,
     });
   }
-  const results: TimedCheckResult[] = [];
+  const results: TimedCheckResult[] = await inspectInstallChecks(doctorOptions);
   const progress = createDoctorProgress({ json: opts.json });
   progress.start("Checking the native runtime...");
   const setup = inspectNativeSetup({
@@ -2723,34 +2742,6 @@ async function checkAutostartLoginService(): Promise<CheckResult> {
       ? "Always-on projects have an installed login service."
       : "Always-on projects are marked but the login service is not installed. Run: hack daemon install",
   };
-}
-
-async function checkDaemonStatus(): Promise<CheckResult> {
-  const paths = resolveDaemonPaths({});
-  const status = await readDaemonStatus({ paths });
-  const probe = status.socketExists
-    ? await probeDaemonApi({ socketPath: paths.socketPath, timeoutMs: 500 })
-    : { reachable: false, compatible: false, version: null };
-
-  const report = await withSystemdIncompatibleNextStep({
-    report: buildDaemonStatusReport({
-      pid: status.pid,
-      processRunning: status.running,
-      socketExists: status.socketExists,
-      logExists: status.logExists,
-      apiReachable: probe.reachable,
-      apiCompatible: probe.compatible,
-    }),
-  });
-
-  return buildDoctorDaemonCheck({
-    report,
-    candidate: isCandidateRun(),
-    startRefusal:
-      report.status === "running"
-        ? null
-        : diagnoseDaemonDirectory({ root: paths.root }),
-  });
 }
 
 /** Retained gateway checks scan registered project configs, so a machine-only audit omits them. */

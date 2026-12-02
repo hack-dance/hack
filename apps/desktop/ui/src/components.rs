@@ -402,7 +402,6 @@ pub fn title_bar(show_traffic_lights: bool, ui: &Ui) -> Div {
         .flex()
         .items_center()
         .bg(p.title_bar())
-        .hairline_b(p.border)
         .child(lights)
         .child(
             div()

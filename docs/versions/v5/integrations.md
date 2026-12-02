@@ -41,8 +41,8 @@ claude plugin marketplace add hack-dance/hack --sparse .claude-plugin plugins/ha
 claude plugin install hack@hack-dance
 ```
 
-In Cursor, install Hack from Customize. The plugin finds `hack` on the client's
-PATH; during the prerelease that is whichever executable you put there. The
+In Cursor, install Hack from Customize. The plugin runs whichever `hack` is on
+the client's PATH; installing it does not switch to `hack-next`. The
 [plugin README](https://github.com/hack-dance/hack/blob/4e51bc3f8119e154f49e040e606b6ed7f727d6d3/plugins/hack/README.md)
 has per-client notes. A plugin registered in a client is not proof that it loaded;
 check the client's plugin list.

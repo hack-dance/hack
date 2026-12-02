@@ -10,11 +10,10 @@ runs inside whatever you give it, with that environment's rules for Docker,
 secrets, network and persistence.
 
 On Linux, Hack's Compose backend needs a Docker Engine the user can reach, and
-Docker Compose v2. `5.0.0-next.24` publishes Linux x86_64 and arm64 archives
-with the Compose backend. Install it with the same prerelease installer as on
-macOS; [Install](../install.md) has the commands. The runs recorded below were
-made before a Linux archive was published, with a `hack` built from source, and
-have not been repeated with the published archive.
+Docker Compose v2. Stable releases publish Linux x86_64 and arm64 archives;
+[Any Linux machine with Docker](cloud-linux-docker.md#steps) shows the install
+command. The runs recorded below used a `hack` built from source before those
+archives were published, and have not been repeated with them.
 
 ## Pick your environment
 
@@ -51,7 +50,7 @@ Coder. They have no page yet.
   script, can still install code that reads it later. Someone who can change
   these files on a branch can therefore send the key out. Start an environment
   with the key only from a branch you trust, review changes to `.devcontainer/`,
-  `.claude/`, `.cursor/`, `.hack-bin/` and `.hack/` first, and use a
+  `.claude/`, `.cursor/` and `.hack/` first, and use a
   development key, not a production one.
 - **Addresses:** most sandboxes have no DNS for Hack's names. The app still
   runs, and Hack's proxy answers on the machine's ports 80 and 443. Check it from

@@ -2,8 +2,8 @@
 
 `hack update --check --json --observe` says whether a newer Hack release exists
 for the running CLI and how this install would upgrade. It works for every
-install kind, including Homebrew and the `hack-next` candidate launcher, which
-`hack update` itself refuses to modify.
+install kind, including Homebrew and the native preview's `hack-next` launcher,
+which `hack update` itself refuses to modify.
 
 It makes one bounded read of the public GitHub releases API (10 seconds). It
 never downloads, installs, prompts, writes files, looks Hack up on PATH, or
@@ -13,18 +13,12 @@ contacts hackd, Docker or a VM.
 {
   "ok": true,
   "data": {
-    "current": "5.0.0-next.17",
-    "channel": "next",
-    "latest": "5.0.0-next.18",
+    "current": "5.0.0",
+    "channel": "stable",
+    "latest": "5.0.1",
     "available": true,
-    "install_kind": "candidate",
-    "upgrade_command": [
-      "/example/user/.hack-next/bin/hack-next",
-      "--manager",
-      "upgrade",
-      "--version",
-      "5.0.0-next.18"
-    ],
+    "install_kind": "homebrew",
+    "upgrade_command": ["brew", "upgrade", "hack-dance/tap/hack"],
     "reason": null,
     "schema": "hack.update-check.v1"
   }

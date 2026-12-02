@@ -30,7 +30,6 @@ import {
   installCommand,
   prereleaseTag,
   releaseUrl,
-  stableInstallCommand,
   stableTag,
   taglineLines,
 } from "@/lib/home";
@@ -63,9 +62,9 @@ const dots = Doto({
 const GITHUB = "https://github.com/hack-dance/hack";
 const CHANGELOG = `${GITHUB}/releases`;
 
-/** The same release the v5 install page is pinned to. */
+/** The native preview release the v5 install page is pinned to. */
 const nextTag = prereleaseTag(versions.v5.label);
-const install = installCommand(nextTag);
+const install = installCommand();
 
 /** The stable line, from the root package; absent if it is not a plain release. */
 const stable = stableTag(rootPackage.version);
@@ -114,11 +113,8 @@ function InstallAndDoors() {
     <div className="cta">
       <div className="install">
         <div className="install-head">
-          <span className="micro">v5 prerelease</span>
-          <CopyButton
-            label="Copy the v5 prerelease install commands"
-            text={install}
-          />
+          <span className="micro">install</span>
+          <CopyButton label="Copy the install commands" text={install} />
         </div>
         <pre>
           <code>
@@ -143,21 +139,9 @@ function InstallAndDoors() {
             ))}
           </code>
         </pre>
-        <div className="install-head">
-          <span className="micro">stable v4</span>
-          <CopyButton
-            label="Copy the stable v4 install command"
-            text={stableInstallCommand}
-          />
-        </div>
-        <pre>
-          <code>
-            <span aria-hidden="true" className="f mark">
-              ${" "}
-            </span>
-            {stableInstallCommand}
-          </code>
-        </pre>
+        <p className="micro">
+          Without Homebrew: <DocLink href="/docs/v5/install" />
+        </p>
       </div>
       <div className="doors">
         <Link className="door" href="/docs">
@@ -200,14 +184,14 @@ export default function Home() {
       <main>
         <div className="wrap hero">
           <div className="hero-meta micro">
-            <a href={releaseUrl(nextTag)}>
-              <b>hack next</b> &nbsp;{nextTag}
-            </a>
             {stable ? (
               <a href={releaseUrl(stable)}>
-                <b>hack stable</b> &nbsp;{stable}
+                <b>hack</b> &nbsp;{stable}
               </a>
             ) : null}
+            <a href={releaseUrl(nextTag)}>
+              <b>native preview</b> &nbsp;{nextTag}
+            </a>
           </div>
           <h1>
             <span>{taglineLines[0]}</span>
@@ -549,7 +533,8 @@ export default function Home() {
               <li>
                 <b>your machine</b>
                 <span>
-                  Apple Silicon or Linux. Hack's own engine, Docker optional.
+                  macOS or Linux, on Docker Compose. Hack's own engine is a
+                  preview on Apple Silicon.
                 </span>
               </li>
               <li>
@@ -651,8 +636,9 @@ export default function Home() {
                 <code>hack tools plan</code>.
               </p>
               <p className="vs-note">
-                On a Mac or a Linux box, Hack's own engine. In a sandbox that
-                can't start a VM, the machine's Docker. Same config either way.
+                On a Mac or a Linux box, Docker Compose, or Hack's own engine
+                preview on Apple Silicon. In a sandbox, the machine's Docker.
+                Same config either way.
               </p>
             </div>
           </div>
@@ -735,11 +721,12 @@ export default function Home() {
         <section className="wrap">
           <div className="split flip">
             <div className="text">
-              <Fig number="12">the engine</Fig>
+              <Fig number="12">the engine (preview)</Fig>
               <h2>Its own engine. Built to not wait.</h2>
               <p>
-                Hack runs your containers in its own small Linux VM. The engine
-                is written in Rust.
+                On Apple Silicon, the opt-in native preview runs your containers
+                in Hack's own small Linux VM. The engine is written in Rust.
+                Compose stays the default.
               </p>
               <ul className="plus">
                 <li>
@@ -770,12 +757,12 @@ export default function Home() {
             <div className="text side">
               <ul className="plus">
                 <li>
-                  <b>Memory follows use.</b> The engine grows with your services
-                  and hands memory back when they stop needing it.
+                  <b>Memory follows use.</b> The native engine grows with your
+                  services and hands memory back when they stop needing it.
                 </li>
                 <li>
-                  <b>Idle projects sleep.</b> No CPU, memory returned, awake in{" "}
-                  {sample.idleWake.value}.
+                  <b>Idle projects sleep.</b> On the native engine: no CPU,
+                  memory returned, awake in {sample.idleWake.value}.
                 </li>
                 <li>
                   <b>Copies share.</b> A second copy reuses images and caches,
@@ -814,8 +801,8 @@ export default function Home() {
               <h2>Bring what you have.</h2>
               <p>
                 Keep your Compose file and your Dockerfiles. Hack reads the
-                Compose file or runs it as it is, on its own engine or on
-                Docker.
+                Compose file or runs it as it is, on Docker Compose or on the
+                native engine preview.
               </p>
               <p className="more">
                 <DocLink href="/docs/v5/native/existing-compose-project" />
@@ -1028,7 +1015,9 @@ export default function Home() {
             </li>
             <li>
               <Link href="/docs/v5/upgrade">Upgrade from v4</Link>
-              <span>Same commands, same folder, new engine underneath.</span>
+              <span>
+                Same commands, same folder. What changes and how to move.
+              </span>
             </li>
           </ul>
         </section>
@@ -1039,7 +1028,7 @@ export default function Home() {
           </h2>
           <InstallAndDoors />
           <p className="end-note">
-            macOS on Apple Silicon, and Linux. Nothing hosted, no account.
+            macOS and Linux. Nothing hosted, no account.
           </p>
         </div>
       </main>

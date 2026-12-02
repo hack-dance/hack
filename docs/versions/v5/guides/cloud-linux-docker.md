@@ -4,8 +4,8 @@
 > a fresh Ubuntu 24.04 x86_64 container: a user without sudo, a private Docker
 > Engine 29.1.3 with Compose 2.40.3, and a project with one encrypted value.
 > The commands below ran as written, except step 1, which copied in the built
-> binary. No Linux archive was published at that time. Step 1 now installs the
-> published prerelease; that install was not part of this run.
+> binary. Step 1 now installs the stable release; that install was not part of
+> this run.
 
 This page is for a machine or sandbox you can open a shell on: a cloud VM, a
 CI runner, a container with its own Docker daemon, a remote dev box. The same
@@ -31,23 +31,25 @@ You do not need sudo, a browser or a desktop.
 
 ## Steps
 
-**1. Install `hack`.** `5.0.0-next.24` publishes Linux x86_64 and arm64
-archives with the Compose backend. Install the prerelease as described in
-[Install](../install.md): it is the same installer as on macOS, it needs `curl`
-and `sha256sum`, and it installs under `~/.hack-next` without sudo. The
-launcher it installs is `~/.hack-next/bin/hack-next`. The commands below write
-`hack`, so define the `hack` function that page shows in the shell or script
-that runs them.
+**1. Install `hack`.** The release installer needs `curl` and `tar` and
+installs `~/.hack/bin/hack` without sudo:
 
-The verified run did not use the published archive. It built `hack` from a
-`next` commit on a Linux machine (see
-[Qualify a fresh Linux host](https://github.com/hack-dance/hack/blob/next/docs/guides/linux-host-qualification.md), which also
-needs Rust 1.97.1 and a C compiler) and copied `dist/hack` to
-`~/.local/bin/hack`. If you build your own and the project sets
-`lifecycle.runner` to `"supervisor"` in `.hack/hack.config.json`, also copy the
-matching `dist/hack-lifecycle-supervisor` from the same build into the same
-directory: `hack up` looks for it beside the `hack` executable and refuses to
-start such a project without it. The published archives include it.
+```sh
+curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | HACK_INSTALL_NONINTERACTIVE=1 bash
+export PATH="$HOME/.hack/bin:$PATH"
+hack --version
+```
+
+`HACK_INSTALL_NONINTERACTIVE=1` accepts the installer's defaults: it adds
+`~/.hack/bin` to your shell profile and runs `hack global install` once, with
+the proxy on every interface. Step 2 moves the proxy to loopback.
+
+The verified run built `hack` from source instead (see
+[Qualify a fresh Linux host](https://github.com/hack-dance/hack/blob/next/docs/guides/linux-host-qualification.md))
+and copied `dist/hack` to `~/.local/bin/hack`. If you build your own and the
+project sets `lifecycle.runner` to `"supervisor"`, also copy
+`dist/hack-lifecycle-supervisor` beside `hack`: `hack up` refuses to start such
+a project without it. The release archive includes it.
 
 **2. Set up Hack's proxy once for this Docker engine.** It creates Hack's shared
 networks and starts its proxy. The logging containers (Loki, Alloy, Grafana)
@@ -60,7 +62,6 @@ can reach it can open your app, and with logging on also query Hack's log store
 sign-in page, which keeps its default admin password unless you change it:
 
 ```sh
-export HACK_RUNTIME_BACKEND=compose
 hack config set --global proxy.bind_address 127.0.0.1
 hack global install --no-interactive
 ```
@@ -89,7 +90,7 @@ curl --noproxy hello.hack.local --resolve hello.hack.local:443:127.0.0.1 -k http
 
 You should see your app's page. `--noproxy` keeps an inherited HTTPS proxy
 (common in sandboxes) from receiving the request instead of this machine. In the verified run, the first `global install`
-took 33 seconds (it pulls the proxy and logging images) and `up` took 3 seconds.
+took 33 seconds (it pulls images) and `up` took 3 seconds.
 
 ## What is different from a laptop
 

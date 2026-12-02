@@ -24,8 +24,8 @@ HACK_RUNTIME_BACKEND=compose ./dist/hack --path /absolute/project restart
 HACK_RUNTIME_BACKEND=compose ./dist/hack --path /absolute/project down
 ```
 
-The stable CLI uses Compose when the backend is unset. On Apple Silicon,
-the `hack-next` launcher selects native by default. Set `HACK_RUNTIME_BACKEND=compose`
+Hack uses Compose when the backend is unset. On Apple Silicon, the native
+preview's `hack-next` launcher selects native by default. Set `HACK_RUNTIME_BACKEND=compose`
 to use these Compose commands there. For the supported commands with native
 selected, see [authored native commands](native-authored-commands.md). Discovery chooses the authored family before legacy project
 registration and runtime operations. Native and legacy files at the same root

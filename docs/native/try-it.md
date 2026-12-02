@@ -9,13 +9,13 @@ projects keep working the whole time.
 
 ## 1. Install the candidate
 
-The native backend ships in v5 prereleases. Each prerelease has a fixed tag,
-`v5.0.0-next.N`. Download the installer from the release you want, read it, then
-run it:
+The native preview ships through the separate `hack-next` channel. Each
+`hack-next` release has a fixed tag, `v5.0.0-next.N`. Download the installer, read
+it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.24/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -23,15 +23,13 @@ sh hack-next-install.sh
 ```
 
 Everything goes into `~/.hack-next`. The installer does not edit your PATH, start a
-virtual machine, or change DNS or certificate trust. Newer prereleases are on the
-[releases page](https://github.com/hack-dance/hack/releases). For details, see
-[Install a prerelease](../guides/candidate-install.md).
+virtual machine, or change DNS or certificate trust. For details, see
+[Install the native preview](../guides/candidate-install.md).
 
 ## 2. Prepare the runtime
 
 The native backend needs its virtual machine software set up once per installed
-version. Use the same frontend for setup and project commands (next.17 or
-later):
+version. Use the same frontend for setup and project commands:
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" native setup
@@ -42,11 +40,10 @@ setup, ask for download consent, and continue after success. See the
 [first-use guide](../versions/v5/native/setup.md) for default homes and scripts.
 
 A `hack-next` install keeps each version in its own folder. The paths below
-support the manual alternatives. Set `V` to your installed version; an installed
-next.16 needs this older command:
+support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.24   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.34   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME="$HOME/.hack-next/versions/$V/native-home"
 ```
@@ -63,7 +60,7 @@ an interrupted download to resume or restart safely. A complete matching install
 is verified before consent and reused without prompting, downloading or preparing again.
 
 For scripts, use `hack-next native setup --accept-downloads`; with the
-older executor, use `runtime setup --no-interactive --accept-downloads`. Without
+executor directly, use `runtime setup --no-interactive --accept-downloads`. Without
 `--accept-downloads`, a noninteractive run needing preparation fails with
 `E_INTERACTIVE_REQUIRED`. Complete matching installs need no flag.
 Add `--json` for per-file `downloaded`, `resumed`, `reused` or `offline` outcomes and exact
@@ -79,20 +76,13 @@ Connections time out after 15 seconds, each read after 60 seconds, and each file
 has a 30-minute overall deadline including redirects. A `setup_pin_unavailable`
 error means upstream returned 404 or 410; update Hack or use offline archives.
 Setup ignores proxy settings; networks requiring a proxy need the offline form.
-This command is available in builds containing the setup feature; older installed
-prereleases need the manual alternative below.
 
-### Offline or older builds
+### Offline setup
 
 Download the exact archives named in `provider-pins.json`, which sits beside
-`hack-native` in the bundle. Then download four packages from the Alpine `main`
-repository for `aarch64`, with exactly these names. Which Alpine release depends on the
-SmolVM version in that `provider-pins.json`:
-
-- SmolVM 1.34.1 or later: Alpine **v3.24**, `iptables-1.8.13-r0.apk`,
-  `libmnl-1.0.5-r2.apk`, `libnftnl-1.3.1-r0.apk` and `libxtables-1.8.13-r0.apk`.
-- SmolVM 1.14.3 (5.0.0-next.13 and earlier): Alpine **v3.19**, `iptables-1.8.10-r3.apk`,
-  `libmnl-1.0.5-r2.apk`, `libnftnl-1.2.6-r0.apk` and `libxtables-1.8.10-r3.apk`.
+`hack-native` in the bundle. Then download four packages from the Alpine **v3.24** `main`
+repository for `aarch64`, with exactly these names: `iptables-1.8.13-r0.apk`,
+`libmnl-1.0.5-r2.apk`, `libnftnl-1.3.1-r0.apk` and `libxtables-1.8.13-r0.apk`.
 
 The same file name in another Alpine release has different bytes and is refused. The
 current hashes are in `provider-pins.json` and the table under
@@ -117,7 +107,7 @@ With all inputs already on disk, setup can run without any network access:
   --network-tools-directory /absolute/private/pinned-apks
 ```
 
-The individual manual commands also keep working unchanged, including on older builds:
+The individual manual commands also keep working:
 
 ```sh
 "$NATIVE" --candidate-root "$NATIVE_HOME" runtime prepare --archive /absolute/smolvm-archive.tar.gz
@@ -139,8 +129,8 @@ Ask Hack whether the project can run on native before you start it:
 "$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
 ```
 
-Compose is the default for stable v5. On Apple Silicon macOS, you can opt
-into native by using `hack-next`. If the project uses a Compose
+Compose is the default for stable v5. On Apple Silicon macOS, `hack-next`
+selects native. If the project uses a Compose
 feature that native does not support, `doctor` names it. Starting the project would
 refuse with `E_NATIVE_PROJECT_UNSUPPORTED` and change nothing. Both print the
 command that runs it on Compose instead, with the full `hack-next` path. See
@@ -161,10 +151,8 @@ Native `up` runs in the foreground and holds the project until you stop it. Add
 "$HOME/.hack-next/bin/hack-next" down --path /absolute/project
 ```
 
-Stop the project with `hack down` from another terminal, as above. The native
-publisher-shutdown fix (HACK-2087, #719) already shipped in next.16. Next.17 added
-lifecycle-command retirement fixes (HACK-2184): transient reads retry and a second
-Ctrl-C can request the forced command-group stop. If cleanup is uncertain, run
+Stop the project with `hack down` from another terminal, as above. A second
+Ctrl-C in the foreground `up` requests a forced stop. If cleanup is uncertain, run
 `hack down`, then `hack down --recover` if it reports that the owner is gone.
 Keep the receipts and follow the printed recovery procedure.
 
@@ -179,13 +167,13 @@ You have two ways back.
 **Use stable Hack.** Run `hack up` in the project as you always did. The native
 test did not touch your stable setup.
 
-**Run the same prerelease on Compose.** Set one variable:
+**Run `hack-next` on Compose.** Set one variable:
 
 ```sh
 HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project
 ```
 
-On Compose the prerelease uses your normal Hack home, the same one stable Hack
+On Compose, `hack-next` uses your normal Hack home, the same one stable Hack
 uses. Do not run both against it at once. Stop the stable daemon first; the order is
 in [Stop stable hackd before a Compose run](../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run).
 

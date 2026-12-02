@@ -68,6 +68,26 @@ impl Step {
         ][self.index()]
     }
 
+    pub(crate) fn native_runtime(self, report: &Report) -> bool {
+        self == Self::Docker && self.card(report).is_none() && self.cards(report).next().is_some()
+    }
+
+    pub(crate) fn display_name(self, report: &Report) -> &'static str {
+        if self.native_runtime(report) {
+            "Native runtime"
+        } else {
+            self.name()
+        }
+    }
+
+    pub(crate) fn display_title(self, report: &Report) -> &'static str {
+        if self.native_runtime(report) {
+            "Check the native runtime"
+        } else {
+            self.title()
+        }
+    }
+
     pub(crate) fn check_scope(self) -> CheckScope {
         [
             CheckScope::Cli,
@@ -91,7 +111,7 @@ impl Step {
         self.id() == card.id
             || match self {
                 Self::Cli => card.id.starts_with("install-"),
-                Self::Docker => card.id.starts_with("native:"),
+                Self::Docker => card.id.starts_with("native:") || card.id == "runtime-native",
                 Self::Domains => card.id.starts_with("dns:"),
                 Self::Https => card.id.starts_with("trust:"),
                 _ => false,

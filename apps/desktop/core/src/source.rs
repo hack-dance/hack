@@ -889,8 +889,6 @@ impl DoctorOptions {
     pub fn missing_setup_option(&self) -> Option<&'static str> {
         if !self.browser_url {
             Some("--browser-url")
-        } else if !self.install_checks {
-            Some("--install-checks")
         } else {
             None
         }

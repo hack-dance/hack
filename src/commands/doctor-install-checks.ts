@@ -210,7 +210,7 @@ export function capabilityCheck(
   options: readonly { long: string }[],
   version = HACK_VERSION
 ) {
-  const required = ["--browser-url", "--install-checks"];
+  const required = ["--browser-url"];
   const missing = required.filter(
     (flag) => !options.some((option) => option.long === flag)
   );

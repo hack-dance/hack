@@ -122,7 +122,9 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
                 .cards
                 .iter()
                 .filter(|c| {
-                    c.id.starts_with("install-") || (c.id == "cli" && c.status != Status::Passed)
+                    c.id.starts_with("install-")
+                        || matches!(c.id.as_str(), "runtime-native" | "machine-doctor")
+                        || (c.id == "cli" && c.status != Status::Passed)
                 })
                 .map(|c| (c.id.as_str(), c.title.as_str())),
         ) {
@@ -346,6 +348,7 @@ fn finding(
     };
     let title = project.map_or_else(|| card.area.label().into(), |p| p.name.clone());
     let summary = match (&card.severity, card.id.as_str()) {
+        (Severity::CouldNotCheck, _) if !card.detail.is_empty() => card.detail.clone(),
         (Severity::CouldNotCheck, _) => format!("Couldn’t check {}", card.id),
         (_, "hack gitignore") => "Project ignore rules are out of date".into(),
         (_, "generated files") => "Generated files need attention".into(),
@@ -354,8 +357,8 @@ fn finding(
     Row {
         id,
         title,
+        details: (!card.detail.is_empty() && summary != card.detail).then(|| card.detail.clone()),
         summary,
-        details: (!card.detail.is_empty()).then(|| card.detail.clone()),
         mark: match card.severity {
             Severity::Warn => Mark::Warning,
             Severity::Error => Mark::Error,
@@ -378,7 +381,7 @@ pub fn attention_count(app: &HackApp, view: &DoctorView) -> usize {
             .cards
             .iter()
             .filter(|c| {
-                (c.id.starts_with("install-") || c.id == "cli")
+                (c.id.starts_with("install-") || matches!(c.id.as_str(), "cli" | "runtime-native"))
                     && matches!(c.status, Status::NeedsAttention | Status::VersionMismatch)
             })
             .count()
@@ -519,6 +522,12 @@ pub fn render(app: &HackApp, ui: &Ui, window: &Window, cx: &mut Context<HackApp>
         .p(space::S7)
         .gap(space::S6)
         .child(header)
+        .children(app.health_report().selection_label().map(|label| {
+            div()
+                .type_step(text::SMALL)
+                .text_color(p.text_secondary)
+                .child(label)
+        }))
         .children(app.health.recent_failure.as_ref().map(|message| {
             div()
                 .type_step(text::SMALL)

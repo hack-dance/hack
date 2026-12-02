@@ -75,11 +75,11 @@ pub enum CheckScope {
 impl CheckScope {
     pub fn includes(self, id: &str) -> bool {
         self == Self::Full
-            || id == "cli" || id.starts_with("install-")
+            || id == "cli" || (id.starts_with("install-") && id != "install-backend")
             || (id == "daemon" && self != Self::Cli)
             // Both scopes run machine Doctor and retain all its setup findings.
             || (matches!(self, Self::Docker | Self::Network)
-                && matches!(id, "docker" | "routing" | "trust"))
+                && matches!(id, "docker" | "routing" | "trust" | "runtime-native" | "machine-doctor" | "install-backend"))
             || match self {
                 Self::Docker => id.starts_with("native:"),
                 Self::Network => id.starts_with("dns:") || id.starts_with("trust:"),
@@ -96,6 +96,8 @@ pub struct Report {
     pub routing_targets: Option<Vec<crate::doctor::TargetKey>>,
     pub cards: Vec<Card>,
     pub cli_program: Option<String>,
+    pub cli_version: Option<String>,
+    pub backend: Option<String>,
     pub context: Option<crate::execution::ExecutionContext>,
     pub force_cli_gate: bool,
     /// A successful registry read can confirm that a previous project was removed.
@@ -128,6 +130,15 @@ impl Report {
             .is_some_and(|checked| *checked == routing_targets(projects))
     }
 
+    pub fn selection_label(&self) -> Option<String> {
+        Some(format!(
+            "{} · Hack {} · backend: {}",
+            self.cli_program.as_deref()?,
+            self.cli_version.as_deref().unwrap_or("version unknown"),
+            self.backend.as_deref().unwrap_or("unreported")
+        ))
+    }
+
     pub fn needed(&self) -> bool {
         self.cards.is_empty() || self.cards.iter().any(|c| c.status != Status::Passed)
     }
@@ -135,6 +146,7 @@ impl Report {
         self.cli_ready()
             && self.cards.first() == prior.cards.first()
             && self.cli_program == prior.cli_program
+            && self.backend == prior.backend
             && self.context == prior.context
     }
 
@@ -249,6 +261,18 @@ impl Pane {
     pub fn finish_scoped(&mut self, generation: u64, report: Report, scope: CheckScope) {
         if !self.is_current(generation) {
             return;
+        }
+        let mut report = report;
+        // Older version reports omit backend. A daemon/login-only check never
+        // observed a new one, so keep the last selection for this exact CLI.
+        if matches!(scope, CheckScope::Daemon | CheckScope::Login)
+            && report.backend.is_none()
+            && report.cli_ready()
+            && report.cli_program == self.report.cli_program
+            && report.cli_version == self.report.cli_version
+            && report.context == self.report.context
+        {
+            report.backend.clone_from(&self.report.backend);
         }
         let keep_routing = !scope.includes("routing") && report.same_cli(&self.report);
         let old_start = self.routing_observed_at;
@@ -391,6 +415,22 @@ pub(crate) fn card(id: &str, title: &str, evidence: (Status, String), remedy: Re
         checks: Vec::new(),
     }
 }
+/// Older CLIs identify their backend through the checks their machine Doctor actually ran.
+pub(crate) fn observed_backend(runs: &[DoctorRun]) -> Option<&'static str> {
+    let report = runs
+        .iter()
+        .find(|run| run.project.is_none())?
+        .result
+        .as_ref()
+        .ok()?;
+    let has = |id| report.checks.iter().any(|check| check.id == id);
+    match (has("native runtime setup"), has("docker daemon")) {
+        (true, false) => Some("native"),
+        (false, true) => Some("compose"),
+        _ => None,
+    }
+}
+
 /// Docker readiness for the engine Setup itself checks: the machine Doctor
 /// run's `docker daemon` check, which runs with the app's checked Docker
 /// selectors. A running hackd's `runtime_ok` is not used: it describes the
@@ -503,6 +543,26 @@ pub fn derive(
     runs: &[DoctorRun],
     platform: Platform,
 ) -> Report {
+    derive_for_backend(
+        cli,
+        projects,
+        socket_version,
+        daemon,
+        runs,
+        platform,
+        observed_backend(runs),
+    )
+}
+
+pub(crate) fn derive_for_backend(
+    cli: Result<&str, &str>,
+    projects: Option<&ProjectsPayload>,
+    socket_version: Option<&str>,
+    daemon: Option<&serde_json::Value>,
+    runs: &[DoctorRun],
+    platform: Platform,
+    machine_backend: Option<&str>,
+) -> Report {
     const DAEMON: (&str, &str) = ("daemon", "hackd");
     const DOCKER: (&str, &str) = ("docker", "Docker · Compose");
     const ROUTING: (&str, &str) = ("routing", "Routing and DNS · Compose");
@@ -547,10 +607,12 @@ pub fn derive(
         .flat_map(|p| &p.projects)
         .filter(|p| p.is_native())
         .collect();
-    // Empty registry still needs the Compose machine setup. A confirmed native-only
-    // registry must never offer global install/trust, which refuse native projects.
-    let compose =
-        projects.is_none_or(|p| p.projects.is_empty() || p.projects.iter().any(|p| !p.is_native()));
+    let native_machine = machine_backend == Some("native");
+    let compose = if native_machine {
+        projects.is_some_and(|p| p.projects.iter().any(|p| !p.is_native()))
+    } else {
+        projects.is_none_or(|p| p.projects.is_empty() || p.projects.iter().any(|p| !p.is_native()))
+    };
     let running = daemon.and_then(daemon_running);
     // The CLI's own answer for differing versions (`api_compatible`), as the
     // window uses it: compatible versions need nothing.
@@ -621,6 +683,55 @@ pub fn derive(
             docker_evidence(runs),
             Remedy::Doc("https://docs.docker.com/engine/install/".into()),
         ));
+    }
+    if native_machine && compose {
+        cards.push(card(
+            "install-backend",
+            "Setup backend",
+            (
+                Status::NeedsAttention,
+                "Compose projects need a Docker engine check, but the selected CLI returned native runtime checks even with Compose selected. Select a CLI that supports Compose and check again.".into(),
+            ),
+            Remedy::Doc("https://github.com/hack-dance/hack/blob/next/docs/versions/v5/troubleshooting.md".into()),
+        ));
+    }
+    if native_machine && !compose {
+        let mut runtime = card(
+            "runtime-native",
+            "Native runtime",
+            check(runs, None, "native runtime setup"),
+            Remedy::Doc(NATIVE_DOC.into()),
+        );
+        if projects.is_none() {
+            let detail =
+                "Recheck after hackd can list projects to see whether any also need Docker.";
+            runtime.checks.push(Check {
+                id: "compose-projects".into(),
+                status: Status::Unknown,
+                detail: detail.into(),
+            });
+            if runtime.status == Status::Passed {
+                runtime.status = Status::Unknown;
+                runtime.detail = format!("Native runtime is ready. {detail}");
+                runtime.remedy = Remedy::None;
+            }
+        }
+        cards.push(runtime);
+        for (id, title, check_id) in [
+            (
+                "routing",
+                "Routing and DNS · Native",
+                "native hack.local route",
+            ),
+            ("trust", "Certificate trust · Native", "native root trust"),
+        ] {
+            cards.push(card(
+                id,
+                title,
+                check(runs, None, check_id),
+                Remedy::Doc(NATIVE_DOC.into()),
+            ));
+        }
     }
     for p in &native {
         let state = p
@@ -693,6 +804,8 @@ pub fn derive(
             .ok()
             .filter(|v| supported_cli(v))
             .map(|_| "/usr/local/bin/hack".into()),
+        cli_version: cli.ok().map(str::to_owned),
+        backend: machine_backend.map(str::to_owned),
         context: None,
         force_cli_gate: false,
         project_registry_read: projects.is_some(),
@@ -908,6 +1021,90 @@ mod routing_tests {
         let (status, detail) = docker_evidence(&[DoctorRun::machine(Err("unknown flag".into()))]);
         assert_eq!(status, Status::Unknown);
         assert!(!detail.contains("unknown flag"));
+    }
+
+    #[test]
+    fn native_readiness_requires_known_project_coverage_before_setup_can_pass() {
+        let runs = [DoctorRun::machine(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "native runtime setup".into(),
+                status: "ok".into(),
+                detail: "runtime ready".into(),
+                ..DoctorCheck::default()
+            }],
+            ..DoctorReport::default()
+        }))];
+        let empty = ProjectsPayload::default();
+        for (registry, expected) in [(None, Status::Unknown), (Some(&empty), Status::Passed)] {
+            let report = derive(
+                Ok("5.0.0-next.30"),
+                registry,
+                None,
+                None,
+                &runs,
+                Platform::Mac,
+            );
+            let card = report
+                .cards
+                .iter()
+                .find(|c| c.id == "runtime-native")
+                .unwrap();
+            assert_eq!(card.status, expected);
+            assert_eq!(
+                card.checks
+                    .iter()
+                    .any(|c| c.id == "compose-projects" && c.status == Status::Unknown),
+                registry.is_none()
+            );
+            assert!(report.cards.iter().all(|c| c.id != "docker"));
+        }
+    }
+
+    #[test]
+    fn compose_project_with_native_machine_checks_names_the_backend_mismatch() {
+        let project = ProjectsPayload {
+            projects: vec![ProjectRow {
+                name: "web".into(),
+                backend: Some("compose".into()),
+                ..ProjectRow::default()
+            }],
+            ..ProjectsPayload::default()
+        };
+        let runs = [DoctorRun::machine(Ok(DoctorReport {
+            checks: vec![DoctorCheck {
+                id: "native runtime setup".into(),
+                status: "ok".into(),
+                ..DoctorCheck::default()
+            }],
+            ..DoctorReport::default()
+        }))];
+        let report = derive(
+            Ok("5.0.0"),
+            Some(&project),
+            None,
+            None,
+            &runs,
+            Platform::Mac,
+        );
+        let finding = report
+            .cards
+            .iter()
+            .find(|c| c.id == "install-backend")
+            .unwrap();
+        assert!(!CheckScope::Cli.includes(&finding.id));
+        assert!(CheckScope::Docker.includes(&finding.id));
+        assert_eq!(finding.status, Status::NeedsAttention);
+        assert!(finding.detail.contains("returned native runtime checks"));
+        assert!(matches!(finding.remedy, Remedy::Doc(_)));
+        assert_eq!(
+            report
+                .cards
+                .iter()
+                .find(|c| c.id == "docker")
+                .unwrap()
+                .status,
+            Status::Unknown
+        );
     }
 
     #[test]

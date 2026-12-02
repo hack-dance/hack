@@ -139,7 +139,11 @@ fn sidebar(app: &HackApp, ui: &Ui, cx: &mut Context<HackApp>) -> Div {
         rows = rows.child(
             div()
                 .id(("setup-progress", step.index()))
-                .aria_label(format!("{}: {}", step.name(), state.accessible_status()))
+                .aria_label(format!(
+                    "{}: {}",
+                    step.display_name(&app.setup.report),
+                    state.accessible_status()
+                ))
                 .map(|row| {
                     #[cfg(all(test, feature = "screenshots", hack_terminal))]
                     let row = row.test_support();
@@ -170,7 +174,13 @@ fn sidebar(app: &HackApp, ui: &Ui, cx: &mut Context<HackApp>) -> Div {
                         )
                 })
                 .child(div().flex_none().child(state.icon(ui)))
-                .child(div().flex_1().min_w_0().truncate().child(step.name()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(step.display_name(&app.setup.report)),
+                )
                 .child(
                     div()
                         .flex_none()
@@ -411,7 +421,11 @@ fn done(app: &HackApp, ui: &Ui, cx: &mut Context<HackApp>) -> AnyElement {
                 .gap(space::S4)
                 .type_step(text::BODY)
                 .child(div().flex_none().child(state.icon(ui)))
-                .child(div().flex_none().child(step.name()))
+                .child(
+                    div()
+                        .flex_none()
+                        .child(step.display_name(&app.setup.report)),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
@@ -482,8 +496,26 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                     )
                 }),
         )
-        .child(div().mt(space::S4).child(title(step.title(), false)))
-        .child(div().mt(space::S4).child(explanation(step.why(), ui)))
+        .children(app.setup.report.selection_label().map(|label| {
+            div()
+                .mt(space::S4)
+                .type_step(text::SMALL)
+                .text_color(p.text_secondary)
+                .child(label)
+        }))
+        .child(
+            div()
+                .mt(space::S4)
+                .child(title(step.display_title(&app.setup.report), false)),
+        )
+        .child(div().mt(space::S4).child(explanation(
+            if step.native_runtime(&app.setup.report) {
+                "The native backend runs projects without Docker."
+            } else {
+                step.why()
+            },
+            ui,
+        )))
         .child(
             div()
                 .mt(space::S9)
@@ -565,7 +597,7 @@ fn screen(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> AnyE
                         .child(format!(
                             "Next: {}",
                             match app.setup_flow.next_screen(step, &app.setup) {
-                                Screen::Step(next) => next.title(),
+                                Screen::Step(next) => next.display_title(&app.setup.report),
                                 _ => "All done",
                             }
                         )),
@@ -727,7 +759,9 @@ fn setup_guide(
             "https://docs.docker.com/desktop/setup/install/mac-install/".into(),
         ),
         "docker" => ("Open Docker guide", url.into()),
-        id if id.starts_with("native:") => ("Open native runtime guide", url.into()),
+        id if id.starts_with("native:") || id == "runtime-native" => {
+            ("Open native runtime guide", url.into())
+        }
         _ => ("Open guide", url.into()),
     }
 }
@@ -845,10 +879,9 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
             .p(space::S6)
             .rounded(radius::PANEL)
             .hairline(p.border);
-        for card in step
-            .cards(&app.setup.report)
-            .filter(|card| step != Step::Docker || card.id == "docker")
-        {
+        for card in step.cards(&app.setup.report).filter(|card| {
+            step != Step::Docker || step.native_runtime(&app.setup.report) || card.id == "docker"
+        }) {
             let native = card.id.contains(':');
             rows = rows.child(
                 div()
@@ -1022,6 +1055,9 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
             let check = match step {
                 Step::Daemon => "Checking hackd…",
                 Step::Cli => "Checking the Hack CLI…",
+                Step::Docker if step.native_runtime(&app.setup.report) => {
+                    "Checking the native runtime…"
+                }
                 Step::Docker => "Checking Docker…",
                 Step::Domains => "Checking local domains…",
                 Step::Https => "Checking HTTPS trust…",
@@ -1059,6 +1095,17 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
             copy("No compatible Hack CLI was found.")
         }
         StepState::Unchecked
+            if matches!(step, Step::Docker | Step::Domains | Step::Https)
+                && let Some(error) = app
+                    .setup
+                    .report
+                    .cards
+                    .iter()
+                    .find(|c| c.id == "machine-doctor") =>
+        {
+            copy(&error.detail)
+        }
+        StepState::Unchecked
             if let Some(card) = step
                 .cards(&app.setup.report)
                 .find(|card| card.status == Status::Unknown) =>
@@ -1092,6 +1139,12 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
                 Some(Remedy::Doc(_)) => "This hackd belongs to another Hack install.",
                 _ => "The Hack service and CLI need compatible versions.",
             },
+            Step::Docker if step.native_runtime(&app.setup.report) => {
+                return step.remedy_card(&app.setup.report).map_or_else(
+                    || copy("The native runtime needs attention."),
+                    |c| copy(&c.detail),
+                );
+            }
             Step::Docker => "Docker isn’t reachable.",
             Step::Domains => "Local domains need attention.",
             Step::Https => "Browsers may warn until Hack’s certificates are trusted.",

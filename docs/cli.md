@@ -24,13 +24,8 @@ terminal).
 - `hack exec <service> -- <cmd...>` — command in an already-running service container
 - `hack session` — persistent project workspaces (tmux-first)
 - `hack doctor` / `hack doctor --fix` — validate and repair local setup
-- `hack upgrade check` — read-only upgrade check of this machine and every registered project: a one-screen summary, the projects with findings (worktrees folded; `--verbose` for every checkout), and a plan with one step per kind of change, then the next command; `hack upgrade apply [--only <fix>] [--project <name>] [--dry-run]` runs the plan's apply steps (`.hack/.gitignore` refresh, stale agent files) for every checkout after keeping a snapshot and a journal; `hack upgrade snapshot` and `hack upgrade rollback --rollback-manifest <manifest>` keep and restore the files the upgrade changes
-- `hack daemon` — optional local daemon for faster JSON project status; `hack daemon install` starts it at login (launchd on macOS, a systemd user unit on Linux). On Linux without linger it still stops at your last logout and does not start at boot; `loginctl enable-linger` changes that. After an upgrade, `hack daemon start` (and `hack update`) restarts hackd on the new version when its login service runs the same executable, and rewrites a stale unit or plist that Hack wrote (managed header); `start`, `stop`, `restart` and `install` accept `--json`
-
-Candidate `hack-next doctor` and `hack-v5 doctor` report a missing hackd as optional
-for Compose workflows. They do not recommend starting the stable daemon or
-installing its login service. Candidate `doctor --fix` keeps daemon repair disabled;
-stale or incompatible daemon state is still reported without a repair command.
+- `hack upgrade check` — read-only upgrade check of this machine and every registered project: a one-screen summary, the projects with findings (worktrees folded; `--verbose` for every checkout), and a plan with one step per kind of change, then the next command; `hack upgrade apply [--only <fix>] [--project <name>] [--dry-run]` runs the plan's apply steps (`ignore-rules`, `agent-integrations`, `env-key-permissions`) for every checkout after keeping a snapshot and a journal; `hack upgrade review` explains decisions that cannot be applied safely; `hack upgrade snapshot` and `hack upgrade rollback --rollback-manifest <manifest>` keep and restore the files the upgrade changes
+- `hack daemon` — optional local daemon for faster JSON project status; `hack daemon install` starts it at login (launchd on macOS, a systemd user unit on Linux). On Linux without linger it still stops at your last logout and does not start at boot; `loginctl enable-linger` changes that. After an upgrade, `hack daemon start` (and `hack update`) restarts hackd on the new version when its login service runs the same executable, and rewrites a stale unit or plist that Hack wrote (managed header); `start`, `stop`, `restart` and `install` accept `--json`. The native preview launchers (`hack-next doctor`, `hack-v5 doctor`) report a missing hackd as optional and keep daemon repair disabled under `--fix`; they never start the `hack` daemon or install its login service.
 - `hack agent onboard` — print an onboarding prompt for an existing project
 - Optional agent interfaces — the [`hack` plugin, its skills and the separate MCP server](integrations.md)
 
@@ -149,9 +144,8 @@ readiness/completion guarantee, and an exited container without an observed
 exit code is unknown. Mixed running and non-running replicas make their service
 and project degraded. Registered native rows remain visible with
 `backend: native`, `state: unknown`, and `state_reason: native-observer-required`;
-use the native `ps` observer for their current state. R2 will complete the shared
-backend-aware projection. Always-on fields will be supplied when their owner
-exists; absence of `autostart` is not an off-state claim.
+use the native `ps` observer for their current state. Absence of `autostart` is
+not an off-state claim.
 
 ![Observe-only listing](reference/projects-observe.svg) ([source](reference/projects-observe.mmd))
 
@@ -184,9 +178,8 @@ need offline inspection after all writers have stopped; age alone never authoriz
 removing it. Interrupted writes may leave uniquely named `.tmp` or `.owner` files
 beside `projects.json`; these are never used as registry input. Preserve the current
 registry and inspect ownership before removing abandoned files. This concurrency
-guarantee applies to cooperating v5 writers. Older v4 writers sharing the same
-registry still use their older lock protocol; use separate `HACK_HOME` directories
-when running the two versions concurrently.
+guarantee applies to cooperating v5 writers. Do not run an older Hack version
+against the same registry at the same time.
 
 Run `hack help` for the full command list, or `hack help --all` to include hidden unsupported
 experimental commands. Every command and flag on this page is also in the generated
@@ -205,7 +198,6 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
 - `hack node`
 - `hack dispatch`
 
-Historical remote guides are excluded from the supported documentation.
 
 ## Agent/scripted ergonomics
 
@@ -373,22 +365,6 @@ command and takes a value in another, Hack reads it as a flag, so it never consu
 name. No spelling in the current CLI has this conflict. Put options after the command name to
 avoid it.
 
-Per-command parsing replaced one parse over every command's options. Comparing the old and new
-parsers on edge cases found two differences:
-
-- The intended one: `-p <dir>` on a project command (for example `up -p /x` or
-  `--no-interactive up -p /x`) now sets `--path`. The old parser set `ssh`'s `--port`, which the
-  command then refused.
-- A short spelling only another command declares is still refused, with different text. The old
-  parser read it as that command's long option and refused it as not valid: `doctor -f` and
-  `doctor -d` gave `Option(s) not valid for "doctor": --follow` and `--detach`, `ps -fd` gave
-  `--follow, --detach`, and `doctor -c --json` (`-c` takes a value for `agent init`) gave an
-  "argument is ambiguous" error. Each now gives `Unknown option '<spelling>'`, and `ps -fd` gives
-  `Unknown option 'f'`.
-
-These cases parse the same as before: `--help --all`, `help --all`, `-- up`,
-`--json run web tool --json`, `--path /x up`, `logs --tail`, `up --tail`, `ssh --path /x` and
-`x ext cmd -p 1` (where `-p 1` belongs to the extension command).
 `tests/cli-per-command-options.test.ts` pins the short-spelling refusal for every short spelling
 that `doctor` does not declare.
 

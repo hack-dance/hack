@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import rootPackage from "../../package.json";
-import { pinnedBootstrapText } from "../../scripts/docs/prepare";
 import versions from "../../scripts/docs/versions.json";
 import {
   description,
@@ -21,7 +20,7 @@ const repository = resolve(import.meta.dirname, "../..");
 test("the headline and description are the published ones", () => {
   expect(tagline).toBe("Hack on your project, not your setup");
   expect(description).toBe(
-    "One command starts your API, your database and the tunnel to staging, and catches the sign-in you forgot. Every branch gets its own running copy. One config, any machine. Docker optional."
+    "One command starts your API, your database and the tunnel to staging, and catches the sign-in you forgot. Every branch gets its own running copy. One config, any machine."
   );
 });
 
@@ -42,23 +41,23 @@ test("a label without a prerelease number fails instead of guessing", () => {
   }
 });
 
-test("the install block is the pinned install page's own commands", async () => {
-  const tag = prereleaseTag(versions.v5.label);
-  const page = pinnedBootstrapText(
-    await readFile(resolve(repository, "docs/versions/v5/install.md"), "utf8"),
-    versions.v5.label
+test("the install block is the install page's own commands", async () => {
+  const page = await readFile(
+    resolve(repository, "docs/versions/v5/install.md"),
+    "utf8"
   );
-  const lines = installCommand(tag).split("\n");
-  expect(lines.length).toBe(5);
+  const lines = installCommand().split("\n");
+  expect(lines).toEqual([stableInstallCommand, "hack global install"]);
   for (const line of lines) {
-    expect(page).toContain(line);
+    expect(page.split("\n")).toContain(line);
   }
-  // The page shows these five lines in this order, as one block.
-  expect(page).toContain(installCommand(tag));
+  // The homepage shows the stable channel only; the native preview's
+  // installer stays on the install page.
+  expect(installCommand()).not.toContain("hack-next");
 });
 
-test("the stable install command is the one the README and the v4 install page give", async () => {
-  for (const file of ["README.md", "docs/versions/v4/install.md"]) {
+test("the stable install command is the one the README and the v5 install page give", async () => {
+  for (const file of ["README.md", "docs/versions/v5/install.md"]) {
     const lines = (await readFile(resolve(repository, file), "utf8")).split(
       "\n"
     );

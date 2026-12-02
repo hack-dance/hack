@@ -28,7 +28,7 @@ two new complete observations within the same budget. A census without rows of
 interest still refuses every change. Diagnostics do not authorize retry, extend
 the census budget, or establish runtime acceptance.
 
-The census has no clock of its own (HACK-2797). Its budget is its caller's: the
+The census has no clock of its own. Its budget is its caller's: the
 command's remaining budget for `hack down` and its recovery, the startup budget
 for the capture at startup, and the graph owner's stop allowance (130 s) for a
 stop owner's settlement. Each observation takes as long as the host needs

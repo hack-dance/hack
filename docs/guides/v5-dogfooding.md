@@ -1,16 +1,15 @@
-# Qualify a project on v5 alongside v4
+# Qualify a project on the native preview
 
-Compose is the default for stable v5. To opt into native for a trial on Apple
-Silicon macOS, use the `hack-next` prerelease. It uses Compose on supported
-Linux. Use the native candidate for explicitly qualified projects.
-Keep stable v4 available for existing work until each project's actual workflow
-passes. Publishing a prerelease or passing hosted CI does not establish application
+Stable v5 `hack` runs on Compose. The native backend is an opt-in preview on
+Apple Silicon macOS through the separate `hack-next` channel. Use it only for
+projects you have qualified. Keep running other projects on stable `hack` until
+each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application
 compatibility, lower resource use or whole-product readiness.
 
 ## No forced migration
 
 The [version-pinned candidate installer](candidate-install.md) provides `hack-next`
-alongside stable `hack`. It does not replace Homebrew Hack, edit PATH, convert
+next to stable `hack`. It does not replace your stable `hack`, edit PATH, convert
 projects, move volumes, enable DNS or trust, or start a VM. On the default native
 backend, candidate homes and stable state are separate; an explicit Compose test
 uses your own Hack home. Do not alias `hack` to `hack-next` as a rollout step.
@@ -27,7 +26,7 @@ without decrypting or starting workloads. `config import --dry-run` previews bou
 legacy mappings without writing a draft. `config adopt --dry-run` previews explicit
 Compose adoption; actual adoption, recovery and rollback have their own ownership
 and stopped-instance requirements. See the [command reference](../reference/cli.md#hack-config-import).
-These commands do not establish that an arbitrary v4 project can run natively.
+These commands do not establish that an arbitrary project can run natively.
 
 ## Expand one project at a time
 
@@ -61,7 +60,7 @@ These commands do not establish that an arbitrary v4 project can run natively.
    what was tested and what remains untested. Qualify an actual backup/restore before
    moving valuable data; software selection alone is not data recovery.
 6. Expand to a noncritical internal project, then routine work for that qualified
-   project. Keep other projects on v4 until their own acceptance passes. Client
+   project. Keep other projects on stable `hack` (Compose) until their own acceptance passes. Client
    repositories and shared host services require their separately scoped rollout.
 
 ## Know the current boundaries
@@ -77,7 +76,7 @@ These commands do not establish that an arbitrary v4 project can run natively.
 | Performance and retention | Measure matched workloads and retained disk over repeated cycles; do not infer savings from native execution or a single idle sample |
 | Other platforms and retired surfaces | See the explicit [unsupported list](prereleases.md#unsupported-platforms-and-surfaces); these are not prerequisites for qualifying a project |
 
-An unresolved required application failure keeps that project on v4. Record a
+An unresolved required application failure keeps that project on Compose. Record a
 value-free refusal and preserve its owned state for diagnosis. Use ordinary owned
 stop commands; do not prune, reset receipts or copy an old candidate's state into
 a new version to make a test pass.

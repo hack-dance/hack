@@ -4,20 +4,24 @@ Hack runs your local project services, environment, secrets, HTTPS routing and l
 from committed `.hack/` configuration. This guide uses the supported Docker Compose
 runtime. You do not need a hosted Hack account or an agent integration.
 
-## 1. Install the stable CLI
+## 1. Install the CLI
 
-On macOS with Homebrew:
+You need a running Docker-compatible engine with Docker Compose. With Homebrew
+(macOS or Linux):
 
 ```bash
-brew tap hack-dance/tap
 brew install hack-dance/tap/hack
-hack version
+hack --version
 ```
 
-For the release installer and other supported installation options, see the
-[repository README](../../README.md#install). Have a running Docker-compatible
-engine with Docker Compose available before starting project services. Use
-`hack doctor` to inspect missing prerequisites and follow its specific fix.
+Without Homebrew, use the release installer:
+
+```bash
+curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | bash
+```
+
+[Install](../versions/v5/install.md) covers reviewing the installer, updates and
+removal. Coming from v4? Follow [Upgrade from v4](../versions/v5/upgrade.md).
 
 ## 2. Set up local routing
 
@@ -72,9 +76,8 @@ hack down
 - [Optional agent integrations](../integrations.md)
 - [CLI reference](../reference/cli.md)
 
-## Exploring v5
+## Native backend preview
 
-v5 keeps these commands and defaults to Compose on the stable channel.
-On Apple Silicon macOS, opt into native with `hack-next`. On supported Linux,
-the prerelease uses Compose. Read
-[Upgrade to v5](upgrade-to-v5.md), then [install a prerelease](candidate-install.md).
+Compose is the default everywhere. On Apple Silicon Macs you can opt in to the
+native backend preview through the separate `hack-next` channel: see
+[Try native on Apple Silicon](../versions/v5/native/start.md).

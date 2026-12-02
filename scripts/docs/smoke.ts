@@ -32,6 +32,19 @@ if (
 ) {
   throw new Error("Default docs must redirect to v5");
 }
+// The old upgrade checklist route keeps working after its merge into `upgrade`.
+const mergedUpgrade = await fetch(
+  new URL("/docs/v5/guides/upgrade-from-v4", base),
+  { redirect: "manual" }
+);
+if (
+  !(
+    [307, 308].includes(mergedUpgrade.status) &&
+    mergedUpgrade.headers.get("location")?.endsWith("/docs/v5/upgrade")
+  )
+) {
+  throw new Error("The merged upgrade checklist must redirect to the guide");
+}
 let total = 0;
 for (const version of ["v4", "v5"] as const) {
   const m = versions[version];
@@ -64,7 +77,7 @@ for (const version of ["v4", "v5"] as const) {
     total++;
   }
   if (version === "v5") {
-    // The homepage shows the install page's commands for the same release.
+    // The homepage shows the stable install; any preview link names the pin.
     const prerelease = /next\.(\d+)/.exec(m.label)?.[1];
     if (!prerelease) {
       throw new Error("Missing v5 prerelease pin");
@@ -72,8 +85,11 @@ for (const version of ["v4", "v5"] as const) {
     const tag = `v5.0.0-next.${prerelease}`;
     const home = await read("/");
     assertPinnedInstallers({ text: home, tag, source: "/" });
-    if (!home.includes(`releases/download/${tag}/hack-next-install.sh`)) {
-      throw new Error(`Homepage does not show the pinned installer: ${tag}`);
+    if (!home.includes("brew install hack-dance/tap/hack")) {
+      throw new Error("Homepage does not show the stable install command");
+    }
+    if (home.includes("hack-next-install.sh")) {
+      throw new Error("Homepage shows the native preview installer");
     }
   }
   const results = JSON.parse(
@@ -226,7 +242,6 @@ const recipeEntryPoints = new Set([
   "release-notes",
   "env",
   "reference/configuration-fields",
-  "guides/upgrade-from-v4",
   "native/start",
   "troubleshooting",
   "native/setup",

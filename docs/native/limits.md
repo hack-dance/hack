@@ -4,9 +4,6 @@ The native backend supports part of what Compose supports. When a project needs
 something outside that part, Hack refuses and tells you. It does not guess, and it
 does not fall back to Docker without telling you.
 
-Rows labelled next.17 need next.17 or later. An installed next.16 bundle keeps
-its older behavior.
-
 ## Platform
 
 | Platform | Native backend |
@@ -18,14 +15,14 @@ its older behavior.
 
 ## Commands on native
 
-These are the current Apple Silicon prerelease forms. The refusal column
+These are the current `hack-next` forms on Apple Silicon. The refusal column
 covers the listed gaps. Other failures, such as missing setup or an unready
 service, have their own codes.
 
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
-| `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | Use a remote target. See the configuration gaps below. |
-| `hack restart` | Whole project in the foreground. Since next.22, Compose-backed projects also support detached restart through `--json`. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms and for `--json`. The parser rejects `--detach` on either backend. | Restart selected services or target another host. |
+| `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | See the configuration gaps below. |
+| `hack restart` | Whole project in the foreground. Compose-backed projects also support detached restart through `--json`. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms and for `--json`. The parser rejects `--detach` on either backend. | Restart selected services. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run | `E_NATIVE_PROJECT_UNSUPPORTED` for authored `down --json` or env/profile overrides | Use JSON for ordinary stops with an authored project. Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
 | `hack logs` | Finite snapshots and live follow under verification. Compose-backed projects accept a service name or all services. Authored projects require one service. | `E_USAGE` for `--loki`, `--services`, `--query`, `--until` and `--pretty`. Authored projects without a service return `E_NATIVE_PROJECT_UNSUPPORTED`. | Query Loki history, choose several services with `--services`, and use Compose log formatting and line-size controls. |
@@ -60,7 +57,7 @@ for other frontend operations.
   verification, with `--tail`, `--since`, `--timestamps` and `--json`; real-VM acceptance for both
   authored and adopted projects remains pending. The following limits apply to
   this candidate command.
-- Querying log history with Loki. Native live logs follow one service, or every service when you name none (since next.22); services configured with a TTY are currently refused by name.
+- Querying log history with Loki. Native live logs follow one service, or every service when you name none; services configured with a TTY are currently refused by name.
 - Unbounded restart following. Project restart re-admission waits at most 30 seconds
   and retains at most 1000 initial lines from the new container. Failure reports
   `native_log_restart_unavailable`. Same-container Engine restarts observed by
@@ -74,8 +71,8 @@ for other frontend operations.
 - Proving a complete tail without transport EOF. A stopped service whose stream
   stays open for five idle seconds ends with `native_log_stopped_idle` and exit 1,
   not a clean EOF. The final tail may be incomplete.
-- Interactive exec on an older next.16 bundle. Since next.17, native supports sized terminals,
-  resize and control bytes; old managed-env launchers require a matching restart
+- Exec from old managed-env launchers. Native exec supports sized terminals,
+  resize and control bytes, but an old managed-env launcher needs a matching restart
   or finite exec. Inspect uncertain outcomes with `hack exec-sessions`; see
   [exec recovery](../guides/native-candidate.md#normal-native-exec).
 - Changing the env overlay, profiles or target of a project that is already
@@ -92,9 +89,9 @@ refuses with `E_NATIVE_PROJECT_UNSUPPORTED`, names the feature, and starts nothi
 
 | Compose feature | Why it stays on Compose |
 | --- | --- |
-| Foreign external networks | Exact `hack-dev` and `hack-logging` identities map to project-owned bridges (since next.17); they do not join Docker's shared networks or provide cross-project DNS |
+| Foreign external networks | Exact `hack-dev` and `hack-logging` identities map to project-owned bridges; they do not join Docker's shared networks or provide cross-project DNS |
 | External volumes | Native only uses volumes it creates and owns |
-| Unsupported routing labels | Generated Hack/Compose metadata is inert (since next.17); authored labels never grant resource ownership |
+| Unsupported routing labels | Generated Hack/Compose metadata is inert; authored labels never grant resource ownership |
 | Builds beyond a basic `context`, `dockerfile` and `target` | Build arguments, secrets, SSH and cache options are not supported |
 | Platforms other than Linux arm64 | The virtual machine runs Linux arm64. `linux/amd64` works only for services you opt in to emulation. |
 
@@ -112,11 +109,8 @@ Details and the exact checks:
   mount a named volume at that path, for example `redis-data:/data`. Without one
   the project refuses with `graph_image_volume_uncovered`. A bind mount or a
   read-only mount there does not count.
-- **Stopping with Ctrl-C.** The native publisher-shutdown fix (HACK-2087, #719)
-  already shipped in next.16. Next.17 adds lifecycle-command retirement fixes
-  (HACK-2184): transient reads retry, cleanup waits for proved command retirement,
-  and a second Ctrl-C can request the forced command-group stop. Unknown cleanup
-  still retains evidence. Use `hack down` from another terminal, then
+- **Stopping with Ctrl-C.** Cleanup waits for proved command retirement, and a
+  second Ctrl-C requests a forced stop. Unknown cleanup still retains evidence. Use `hack down` from another terminal, then
   `hack down --recover` if it reports the owner is gone; do not delete state.
 - **Removing folders on shared source.** Inside a service, `rm -rf` of a folder with
   many entries on shared source can stop with "Directory not empty" and leave files

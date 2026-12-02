@@ -1,0 +1,148 @@
+name: Package Hack Desktop
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/desktop-release.yml"
+      - "apps/desktop/scripts/package-linux.sh"
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+    secrets:
+      APPLE_CERTIFICATE_P12:
+        required: true
+      APPLE_CERTIFICATE_PASSWORD:
+        required: true
+      APPLE_ID:
+        required: true
+      APPLE_ID_PASSWORD:
+        required: true
+      APPLE_TEAM_ID:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    env:
+      RELEASE_VERSION: ${{ inputs.version || '5.0.0' }}
+      DESKTOP_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+      - name: Validate release version
+        shell: bash
+        run: '[[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-next\.[0-9]+)?$ ]]'
+      - name: Install GPUI and Debian packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libssl-dev libzstd-dev libvulkan-dev pkg-config dpkg-dev xz-utils
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Build the native app with its terminal panel
+        working-directory: apps/desktop
+        env:
+          GHOSTTY_RELEASE_DIR: ${{ github.workspace }}/apps/desktop/target/ghostty-inputs
+        run: bash scripts/build.sh --release
+      - name: Package and smoke-test the Linux downloads
+        run: bash apps/desktop/scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/desktop-assets/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    env:
+      RELEASE_VERSION: ${{ inputs.version }}
+      DESKTOP_ARCH: ${{ matrix.arch }}
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Validate release version
+        shell: bash
+        run: '[[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-next\.[0-9]+)?$ ]]'
+      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Build the native app with its terminal panel
+        working-directory: apps/desktop
+        env:
+          GHOSTTY_RELEASE_DIR: ${{ github.workspace }}/apps/desktop/target/ghostty-inputs
+        run: bash scripts/build.sh --release
+      - name: Sign, notarize and assess the app and disk image
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash apps/desktop/scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-build-${{ matrix.os }}
+          path: ${{ runner.temp }}/desktop-assets/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  assemble:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-build-*
+          path: ${{ runner.temp }}/desktop
+          merge-multiple: true
+      - name: Check the complete download set and generate SHA-256 sums
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: bun scripts/desktop-release-assets.ts assemble "$RUNNER_TEMP/desktop" "$RELEASE_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hack-desktop-${{ inputs.version }}
+          path: ${{ runner.temp }}/desktop/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7

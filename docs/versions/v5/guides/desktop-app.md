@@ -4,10 +4,8 @@ The Hack desktop app is a window over the `hack` CLI. It shows every project on
 your machine, its state and its services, and it gives you buttons for the
 commands you run most.
 
-It is an **unsupported preview**. No release or installer ships it yet, and you
-do not need it to use Hack. To try it, build it from the repository; see
-[the app's README](https://github.com/hack-dance/hack/blob/next/apps/desktop/README.md).
-It needs macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
+The desktop preview runs on macOS 15 or newer, or Linux with Wayland or X11
+and Vulkan. [Download and install Hack Desktop](./install-desktop.md).
 
 ## What it is
 

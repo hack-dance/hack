@@ -4,8 +4,7 @@ Unsupported preview of a minimal native window for Hack: every
 project, its state and services, and Start / Stop / Restart / Open. It is a view
 over the `hack` CLI and the `hackd` socket; it keeps no state beyond window
 layout and holds no credentials. Project actions run `hack` as you. Service
-Stop uses Docker to target an individual Compose service. This app is outside
-the release and onboarding workflows.
+Stop uses Docker to target an individual Compose service. For a packaged build, see [Install Hack Desktop](../../docs/versions/v5/guides/install-desktop.md).
 
 | Crate | What |
 |---|---|

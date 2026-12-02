@@ -51,6 +51,8 @@ them wait for another to stop.
 
 ## Install
 
+[Download Hack Desktop for macOS or Linux](docs/versions/v5/guides/install-desktop.md).
+
 ```bash
 brew tap hack-dance/tap
 brew install hack-dance/tap/hack

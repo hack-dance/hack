@@ -169,6 +169,21 @@ test("up and restart refuse a stopped global proxy before touching project conta
   expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
 }, 40_000);
 
+test("an unrouted Compose project can start and restart while the global proxy is stopped", async () => {
+  await writeOwnedFixture(
+    join(root, "project", ".hack", "hack.config.json"),
+    JSON.stringify({ name: "sample", internal: { dns: false, tls: false } })
+  );
+  await installComposeNameFixture({
+    startContainers: true,
+    stoppedGlobalProxy: true,
+  });
+  for (const command of [["up", "-d"], ["restart"], ["restart", "app"]]) {
+    const result = await run([...command, "--json"]);
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+  }
+}, 40_000);
+
 test("Doctor names the recovery for a stopped global proxy", async () => {
   await installComposeNameFixture({ stoppedGlobalProxy: true });
   await Bun.write(

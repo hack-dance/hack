@@ -9,15 +9,20 @@ docker info
 docker compose version
 ```
 
-The v4.2.4 README documents this stable-channel installation:
+Homebrew and the `latest` release installer now install v5. To install v4,
+download the v4 release installer, review it, and select the version explicitly:
 
 ```sh
-brew tap hack-dance/tap
-brew install hack-dance/tap/hack
+curl -fsSL https://github.com/hack-dance/hack/releases/download/v4.2.4/hack-install.sh \
+  --output hack-install.sh
+less hack-install.sh
+HACK_INSTALL_TAG=v4.2.4 bash hack-install.sh
 hack version
 ```
 
-Homebrew follows the current stable formula; it does not pin v4.2.4. For a historical binary, inspect the [v4.2.4 release](https://github.com/hack-dance/hack/releases/tag/v4.2.4) and choose the asset for your platform. Verify the installed version before following these archived docs.
+These docs describe v4.2.4. v4 release archives cover macOS (Apple Silicon and
+Intel) and Linux x86_64, not Linux arm64. Verify the installed version before
+following these docs.
 
 Continue with [Getting started](getting-started.md).
 

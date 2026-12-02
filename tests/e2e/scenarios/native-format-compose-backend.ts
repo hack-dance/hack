@@ -21,7 +21,8 @@ const OWNER = "io.hack.native-config.owner";
 const WORKLOAD = "io.hack.native-config.workload";
 const COMPOSE_PROJECT = "com.docker.compose.project";
 const COMPOSE_SERVICE = "com.docker.compose.service";
-const AUTHORED_LEGACY_FILES = ["hack.config.json", "docker-compose.yml"];
+const NATIVE_FILES = ["hack.project.json", "hack.config.json"] as const;
+type NativeFile = (typeof NATIVE_FILES)[number];
 
 type Runtime = {
   readonly composeProject: string;
@@ -80,235 +81,251 @@ function envelope(result: CliResult): Record<string, unknown> {
 
 /**
  * Premise for one native config file in every project: the Compose backend
- * runs a project authored only in the native format. Hack generates the
- * Compose document privately; the project directory never gains a Compose or
- * legacy config file. Native VM execution is qualified separately on macOS.
+ * runs a project authored only in the native format, from either native file
+ * name (`hack.config.json` is native by its `schema_version`). Hack generates
+ * the Compose document privately; the project directory never gains a Compose
+ * file or a second project file, and the authored bytes never change. Native
+ * VM execution is qualified separately on macOS.
  */
-export const nativeFormatComposeBackendScenario: Scenario = {
-  name: "native-format-compose-backend",
-  tier: "docker",
-  summary:
-    "native-format project starts, reports and stops on the Compose backend",
-  run: async (ctx) => {
-    expect({
-      that: resolveCliSpawnArgs([]).length === 1,
-      message:
-        "Native format qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
-    });
-    const docker = async (args: readonly string[]): Promise<string> => {
-      const result = await runCommand({
-        argv: ["docker", ...args],
-        cwd: ctx.tempRoot,
-        timeoutMs: TIMEOUT,
+function nativeFormatScenario(nativeFile: NativeFile): Scenario {
+  return {
+    name:
+      nativeFile === "hack.project.json"
+        ? "native-format-compose-backend"
+        : "native-format-compose-backend-config",
+    tier: "docker",
+    summary: `native-format .hack/${nativeFile} starts, reports and stops on the Compose backend`,
+    run: async (ctx) => {
+      expect({
+        that: resolveCliSpawnArgs([]).length === 1,
+        message:
+          "Native format qualification requires HACK_E2E_CLI_BIN selecting the current compiled CLI and companion compiler",
       });
-      expectExit({
-        result,
-        codes: [0],
-        message: `Docker ${args[0]} must succeed`,
-      });
-      return result.stdout.trim();
-    };
-    expect({
-      that: (await docker(["info", "--format", "{{.OSType}}"])) === "linux",
-      message: "Native format fixture requires a Linux Docker daemon",
-    });
-    const image = await docker([
-      "image",
-      "inspect",
-      "oven/bun:1.4.4-slim",
-      "--format",
-      "{{.Id}}",
-    ]);
-    expect({
-      that: IMAGE_ID.test(image),
-      message:
-        "oven/bun:1.4.4-slim must already be cached; this scenario never pulls images",
-    });
-
-    const created = await createMonorepoFixture({
-      parentDir: ctx.tempRoot,
-      withHackConfig: false,
-    });
-    const root = await realpath(created.root);
-    const hackDir = join(root, ".hack");
-    await mkdir(hackDir);
-    await Bun.write(
-      join(hackDir, "hack.project.json"),
-      `${JSON.stringify(authored({ name: created.name, image }), null, 2)}\n`
-    );
-    const authoredLegacyAbsent = async (): Promise<boolean> => {
-      const entries = await readdir(hackDir);
-      return !AUTHORED_LEGACY_FILES.some((name) => entries.includes(name));
-    };
-    expect({
-      that: await authoredLegacyAbsent(),
-      message: "Fixture must contain only the native authored file",
-    });
-
-    const raw = (args: readonly string[]): Promise<CliResult> =>
-      ctx.cli({
-        args,
-        cwd: root,
-        timeoutMs: TIMEOUT,
-        env: {
-          HACK_RUNTIME_BACKEND: "compose",
-          HACK_DAEMON_DISABLE_DOCKER_EVENTS: "1",
-        },
-      });
-    const cli = async (args: readonly string[]): Promise<CliResult> => {
-      const result = await raw(args);
-      expectExit({
-        result,
-        codes: [0],
-        message: `Native-format hack ${args[0]} must succeed on the Compose backend`,
-      });
-      return result;
-    };
-
-    let runtime: Runtime | null = null;
-    const readRuntime = async (): Promise<Runtime> => {
-      const store = await openNativeComposeGenerationStore({
-        projectRoot: root,
-        instance: null,
-        mode: "saved",
-      });
-      try {
-        return {
-          composeProject: store.identity.composeProject,
-          ownerToken: store.identity.ownerToken,
-        };
-      } finally {
-        await store.close();
-      }
-    };
-    const containers = async (opts: {
-      readonly all: boolean;
-    }): Promise<string[]> => {
-      if (!runtime) {
-        return [];
-      }
-      const out = await docker([
-        "ps",
-        ...(opts.all ? ["--all"] : []),
-        "--filter",
-        `label=${COMPOSE_PROJECT}=${runtime.composeProject}`,
-        "--filter",
-        `label=${OWNER}=${runtime.ownerToken}`,
-        "--format",
-        "{{.ID}}",
-      ]);
-      return out ? out.split("\n") : [];
-    };
-    const networks = async (): Promise<string[]> => {
-      if (!runtime) {
-        return [];
-      }
-      const out = await docker([
-        "network",
-        "ls",
-        "--filter",
-        `label=${OWNER}=${runtime.ownerToken}`,
-        "--format",
-        "{{.ID}}",
-      ]);
-      return out ? out.split("\n") : [];
-    };
-
-    await runWithOwnedCleanup({
-      run: async () => {
-        const up = envelope(await cli(["up", "--detach", "--json"]));
-        runtime = await readRuntime();
-        expect({
-          that:
-            up.status === "ready" &&
-            up.composeProject === runtime.composeProject &&
-            TOKEN.test(runtime.ownerToken),
-          message:
-            "hack up must reach ready for a native-format project on the Compose backend",
+      const docker = async (args: readonly string[]): Promise<string> => {
+        const result = await runCommand({
+          argv: ["docker", ...args],
+          cwd: ctx.tempRoot,
+          timeoutMs: TIMEOUT,
         });
-
-        const ps = envelope(await cli(["ps", "--json"]));
-        const services = Array.isArray(ps.services) ? ps.services : [];
-        expect({
-          that:
-            ps.stopped === false &&
-            ps.pending === false &&
-            services.length === 1 &&
-            isRecord(services[0]) &&
-            services[0].service === "web" &&
-            services[0].status === "running",
-          message: "hack ps must report the native service running",
-        });
-
-        const running = await containers({ all: false });
-        expect({
-          that: running.length === 1,
-          message:
-            "Exactly one owned container must run for the native service",
-        });
-        const labels: unknown = JSON.parse(
-          await docker([
-            "container",
-            "inspect",
-            running[0] ?? "",
-            "--format",
-            "{{json .Config.Labels}}",
-          ])
-        );
-        expect({
-          that:
-            isRecord(labels) &&
-            labels[COMPOSE_SERVICE] === "web" &&
-            labels[WORKLOAD] === "service",
-          message:
-            "The running container must be the native service from the generated Compose document",
-        });
-        expect({
-          that: await authoredLegacyAbsent(),
-          message:
-            "The Compose backend must not write a Compose or legacy config file into the project",
-        });
-
-        const down = envelope(await cli(["down", "--json"]));
-        expect({
-          that:
-            down.status === "stopped" &&
-            (await containers({ all: false })).length === 0,
-          message: "hack down must stop the native project's containers",
-        });
-        ctx.log(
-          "native-format project ran on the Compose backend: up, ps, down"
-        );
-      },
-      cleanup: async () => {
-        if (!runtime) {
-          return;
-        }
-        // Exact owner labels only, never a daemon-wide prune.
-        const recovered = await raw(["down", "--recover", "--json"]);
         expectExit({
-          result: recovered,
+          result,
           codes: [0],
-          message: "Fixture cleanup must stop retained native ownership",
+          message: `Docker ${args[0]} must succeed`,
         });
-        for (const id of await containers({ all: true })) {
-          await docker(["container", "rm", "--force", id]);
-        }
-        for (const id of await networks()) {
-          await docker(["network", "rm", id]);
-        }
-        expect({
-          that:
-            (await containers({ all: true })).length === 0 &&
-            (await networks()).length === 0,
-          message:
-            "Native format cleanup must leave no owned containers or networks",
+        return result.stdout.trim();
+      };
+      expect({
+        that: (await docker(["info", "--format", "{{.OSType}}"])) === "linux",
+        message: "Native format fixture requires a Linux Docker daemon",
+      });
+      const image = await docker([
+        "image",
+        "inspect",
+        "oven/bun:1.4.4-slim",
+        "--format",
+        "{{.Id}}",
+      ]);
+      expect({
+        that: IMAGE_ID.test(image),
+        message:
+          "oven/bun:1.4.4-slim must already be cached; this scenario never pulls images",
+      });
+
+      const created = await createMonorepoFixture({
+        parentDir: ctx.tempRoot,
+        withHackConfig: false,
+      });
+      const root = await realpath(created.root);
+      const hackDir = join(root, ".hack");
+      await mkdir(hackDir);
+      const authoredText = `${JSON.stringify(authored({ name: created.name, image }), null, 2)}\n`;
+      const authoredPath = join(hackDir, nativeFile);
+      await Bun.write(authoredPath, authoredText);
+      const onlyAuthoredFile = async (): Promise<boolean> => {
+        const entries = (await readdir(hackDir)).filter(
+          (name) => name !== ".internal" && name !== ".gitignore"
+        );
+        return (
+          entries.length === 1 &&
+          entries[0] === nativeFile &&
+          (await Bun.file(authoredPath).text()) === authoredText
+        );
+      };
+      expect({
+        that: await onlyAuthoredFile(),
+        message: "Fixture must contain only the native authored file",
+      });
+
+      const raw = (args: readonly string[]): Promise<CliResult> =>
+        ctx.cli({
+          args,
+          cwd: root,
+          timeoutMs: TIMEOUT,
+          env: {
+            HACK_RUNTIME_BACKEND: "compose",
+            HACK_DAEMON_DISABLE_DOCKER_EVENTS: "1",
+          },
         });
-      },
-      secondaryFailure: () =>
-        ctx.log(
-          "Native format cleanup also failed; owned fixture retained for explicit recovery"
-        ),
-    });
-  },
-};
+      const cli = async (args: readonly string[]): Promise<CliResult> => {
+        const result = await raw(args);
+        expectExit({
+          result,
+          codes: [0],
+          message: `Native-format hack ${args[0]} must succeed on the Compose backend`,
+        });
+        return result;
+      };
+
+      let runtime: Runtime | null = null;
+      const readRuntime = async (): Promise<Runtime> => {
+        const store = await openNativeComposeGenerationStore({
+          projectRoot: root,
+          instance: null,
+          mode: "saved",
+        });
+        try {
+          return {
+            composeProject: store.identity.composeProject,
+            ownerToken: store.identity.ownerToken,
+          };
+        } finally {
+          await store.close();
+        }
+      };
+      const containers = async (opts: {
+        readonly all: boolean;
+      }): Promise<string[]> => {
+        if (!runtime) {
+          return [];
+        }
+        const out = await docker([
+          "ps",
+          ...(opts.all ? ["--all"] : []),
+          "--filter",
+          `label=${COMPOSE_PROJECT}=${runtime.composeProject}`,
+          "--filter",
+          `label=${OWNER}=${runtime.ownerToken}`,
+          "--format",
+          "{{.ID}}",
+        ]);
+        return out ? out.split("\n") : [];
+      };
+      const networks = async (): Promise<string[]> => {
+        if (!runtime) {
+          return [];
+        }
+        const out = await docker([
+          "network",
+          "ls",
+          "--filter",
+          `label=${OWNER}=${runtime.ownerToken}`,
+          "--format",
+          "{{.ID}}",
+        ]);
+        return out ? out.split("\n") : [];
+      };
+
+      await runWithOwnedCleanup({
+        run: async () => {
+          const up = envelope(await cli(["up", "--detach", "--json"]));
+          runtime = await readRuntime();
+          expect({
+            that:
+              up.status === "ready" &&
+              up.composeProject === runtime.composeProject &&
+              TOKEN.test(runtime.ownerToken),
+            message:
+              "hack up must reach ready for a native-format project on the Compose backend",
+          });
+
+          const ps = envelope(await cli(["ps", "--json"]));
+          const services = Array.isArray(ps.services) ? ps.services : [];
+          expect({
+            that:
+              ps.stopped === false &&
+              ps.pending === false &&
+              services.length === 1 &&
+              isRecord(services[0]) &&
+              services[0].service === "web" &&
+              services[0].status === "running",
+            message: "hack ps must report the native service running",
+          });
+
+          const running = await containers({ all: false });
+          expect({
+            that: running.length === 1,
+            message:
+              "Exactly one owned container must run for the native service",
+          });
+          const labels: unknown = JSON.parse(
+            await docker([
+              "container",
+              "inspect",
+              running[0] ?? "",
+              "--format",
+              "{{json .Config.Labels}}",
+            ])
+          );
+          expect({
+            that:
+              isRecord(labels) &&
+              labels[COMPOSE_SERVICE] === "web" &&
+              labels[WORKLOAD] === "service",
+            message:
+              "The running container must be the native service from the generated Compose document",
+          });
+          expect({
+            that: await onlyAuthoredFile(),
+            message:
+              "The Compose backend must not write a Compose or second project file, or change the authored file",
+          });
+
+          const down = envelope(await cli(["down", "--json"]));
+          expect({
+            that:
+              down.status === "stopped" &&
+              (await containers({ all: false })).length === 0,
+            message: "hack down must stop the native project's containers",
+          });
+          ctx.log(
+            `native-format .hack/${nativeFile} ran on the Compose backend: up, ps, down`
+          );
+        },
+        cleanup: async () => {
+          if (!runtime) {
+            return;
+          }
+          // Exact owner labels only, never a daemon-wide prune.
+          const recovered = await raw(["down", "--recover", "--json"]);
+          expectExit({
+            result: recovered,
+            codes: [0],
+            message: "Fixture cleanup must stop retained native ownership",
+          });
+          for (const id of await containers({ all: true })) {
+            await docker(["container", "rm", "--force", id]);
+          }
+          for (const id of await networks()) {
+            await docker(["network", "rm", id]);
+          }
+          expect({
+            that:
+              (await containers({ all: true })).length === 0 &&
+              (await networks()).length === 0,
+            message:
+              "Native format cleanup must leave no owned containers or networks",
+          });
+        },
+        secondaryFailure: () =>
+          ctx.log(
+            "Native format cleanup also failed; owned fixture retained for explicit recovery"
+          ),
+      });
+    },
+  };
+}
+
+export const nativeFormatComposeBackendScenario =
+  nativeFormatScenario("hack.project.json");
+export const nativeFormatComposeBackendConfigScenario =
+  nativeFormatScenario("hack.config.json");

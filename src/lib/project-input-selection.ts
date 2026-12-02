@@ -172,28 +172,13 @@ export async function inspectProjectInputsAtRoot(opts: {
     !projectFilePresent && configNative ? configFile : projectFile;
   const nativePresent =
     adoption === "active" || projectFilePresent || configNative;
-  const legacyFiles: string[] = [];
-  const composeDirectories: ProjectDirName[] = [];
-  for (const directory of PROJECT_DIRECTORIES) {
-    for (const name of LEGACY_FILES) {
-      const file = resolve(projectRoot, directory, name);
-      if (file === configFile && configNative) {
-        // The single project file in the native format is not a legacy input.
-        if (projectFilePresent) {
-          // Two native project files: neither is authoritative.
-          legacyFiles.push(file);
-        }
-        continue;
-      }
-      if (await inputPresent(file)) {
-        legacyFiles.push(file);
-        // Presence still conflicts with native input, but legacy discovery keeps
-        // its existing stat-based behavior for dangling Compose links.
-        if (name === PROJECT_COMPOSE_FILENAME && (await targetPresent(file))) {
-          composeDirectories.push(directory);
-        }
-      }
-    }
+  const { legacyFiles, composeDirectories } = await scanLegacyInputs({
+    projectRoot,
+    nativeConfigFile: configNative ? configFile : null,
+  });
+  if (projectFilePresent && configNative) {
+    // Two native project files: neither is authoritative.
+    legacyFiles.push(configFile);
   }
   let kind: ProjectInputSelection["kind"] = "none";
   if (nativePresent) {
@@ -202,6 +187,33 @@ export async function inspectProjectInputsAtRoot(opts: {
     kind = "legacy";
   }
   return { kind, projectRoot, nativeFile, legacyFiles, composeDirectories };
+}
+
+/**
+ * Present legacy inputs at one root. `nativeConfigFile` is skipped: the
+ * single project file in the native format is not a legacy input.
+ */
+async function scanLegacyInputs(opts: {
+  readonly projectRoot: string;
+  readonly nativeConfigFile: string | null;
+}): Promise<{ legacyFiles: string[]; composeDirectories: ProjectDirName[] }> {
+  const legacyFiles: string[] = [];
+  const composeDirectories: ProjectDirName[] = [];
+  for (const directory of PROJECT_DIRECTORIES) {
+    for (const name of LEGACY_FILES) {
+      const file = resolve(opts.projectRoot, directory, name);
+      if (file === opts.nativeConfigFile || !(await inputPresent(file))) {
+        continue;
+      }
+      legacyFiles.push(file);
+      // Presence still conflicts with native input, but legacy discovery keeps
+      // its existing stat-based behavior for dangling Compose links.
+      if (name === PROJECT_COMPOSE_FILENAME && (await targetPresent(file))) {
+        composeDirectories.push(directory);
+      }
+    }
+  }
+  return { legacyFiles, composeDirectories };
 }
 
 /**

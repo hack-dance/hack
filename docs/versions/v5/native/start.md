@@ -28,7 +28,7 @@ stateDiagram-v2
 ## Prepare the runtime
 
 Keep the `hack-next` install from [Install](../install.md). Its launcher selects
-the installed version and that version's private native home:
+the installed version and its receipt-owned native home:
 
 ```sh
 CANDIDATE="$HOME/.hack-next/bin/hack-next"
@@ -36,7 +36,7 @@ unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
 ```
 
 Do not use the Compose shell function from page 1 for native commands. The full
-launcher path below selects native and that version's private homes.
+launcher path below selects native and its recorded homes.
 
 Prepare the runtime with the same frontend, without another binary or a home argument.
 
@@ -60,7 +60,7 @@ download, use [setup and recovery details](setup.md).
 
 Manual bundle users run the adjacent `hack-v5 native setup`. Their default home is
 `$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
-`HACK_NATIVE_HOME` selects another home. Managed `hack-next` keeps its version's
+`HACK_NATIVE_HOME` selects another home. Managed `hack-next` keeps its
 receipt-owned home and refuses a differing override. See
 [home selection and moving homes](setup.md#manual-homes).
 
@@ -279,11 +279,16 @@ the container it verified before removing it. Once cleanup finishes with data
 retained, `hack up` can restore the run with its existing named volumes.
 This applies when cleanup records the ID. Runs already stopped with a missing
 container ID still refuse restore. Earlier builds cannot read receipts that
-contain the new cleanup observation field. Native homes are per version.
+contain the new cleanup observation field.
 
-After installing a newer version, its native home is new, but the project still
-records its last run in the old one. If you did not stop the project with the old
-version first, `hack up`, `hack ps` and `hack down` from the new version refuse with
+With a manager that supports shared homes, stop the project and pool, then
+upgrade normally. The new bundle uses the original home, volumes and run
+mapping. On macOS, `hack-next --manager status` reports `native_home`.
+[Upgrade the manager](../../../guides/candidate-install.md) before switching
+bundles if your manager still creates a home per release.
+
+When switching between independently installed homes, the project may still
+record a run in the other home. In that case, `hack up`, `hack ps` and `hack down` from the new version refuse with
 `E_NATIVE_RUN_MAPPING_FOREIGN_HOME`. When the old home proves a clean stop, the
 message names the exact command that releases the old mapping
 (`hack doctor --native-run-mapping release --expect-selection <sha> [--branch <name>]`);

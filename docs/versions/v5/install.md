@@ -56,7 +56,7 @@ has the details.
 | Channel | What it installs | Project state |
 | --- | --- | --- |
 | Stable `hack` | Homebrew's executable, or `~/.hack/bin/hack` with the release installer | Uses `~/.hack` |
-| Prerelease `hack-next` | Launcher and versioned bundles under `~/.hack-next` | Native uses private homes per version; Compose shares `~/.hack` with stable |
+| Prerelease `hack-next` | Launcher and versioned bundles under `~/.hack-next` | Native upgrades with a shared-home manager retain the selected private homes; Compose shares `~/.hack` with stable |
 
 The installer pins only its manager's SHA-256; the manager then accepts the
 archive digest listed in the release's checksum file, fetched over HTTPS from the
@@ -134,7 +134,7 @@ Stop its projects with `hack down` first. For a login daemon, use that install's
 - Prerelease: stop every retained version's workloads, then run
   `"$HOME/.hack-next/bin/hack-next" --manager stable` to deselect it. This keeps
   the bundles and data. To remove the whole channel, save wanted data elsewhere
-  before removing `~/.hack-next`; that removes all its version-private homes too.
+  before removing `~/.hack-next`; that removes all its private homes too.
 
 Removing an executable does not undo host DNS/trust, project files or volumes.
 To see whether a newer release exists without changing

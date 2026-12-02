@@ -34,8 +34,9 @@ requires each group to be complete or absent and verifies every macOS binary's
 signature before selecting the bundle.
 
 Installation creates a private, current-user-owned `~/.hack-next` directory. Each
-immutable version directory holds a complete bundle, its own `native-home` and its
-own `cli-home`, bound by an installation receipt. Stable Homebrew `hack`, its links
+version directory holds a complete bundle. On macOS the first install creates
+a private `native-home` and `cli-home`. A manager with shared-home support binds
+each upgrade to the same directories by path, device and inode. Stable Homebrew `hack`, its links
 and `~/.hack` are untouched; no shell profile or PATH entry is edited. Only an
 explicit [Compose test](#test-both-backends) uses your own Hack home.
 
@@ -48,7 +49,7 @@ Run the candidate explicitly:
 ```
 
 Compose is the default for stable v5. On Apple Silicon macOS, opting into
-`hack-next` selects native with the selected version's private
+`hack-next` selects native with the selected installation's receipt-owned
 native and CLI homes, overriding inherited selectors such as `HACK_NATIVE_BINARY`,
 `HACK_NATIVE_HOME`, `HACK_HOME` and `HACK_GLOBAL_CONFIG_PATH`. To run the same
 verified candidate on Compose, set `HACK_RUNTIME_BACKEND=compose`. The macOS
@@ -134,7 +135,7 @@ bundled `hack-cli` directly or create a private `HACK_HOME` to test Compose.
 
 | Backend | Command | Hack home | Routing, DNS and TLS |
 | --- | --- | --- | --- |
-| Native (Apple Silicon macOS default) | `"$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The version's private `cli-home` and `native-home` | The candidate's native routing, set up through [native candidate preparation](native-candidate.md) |
+| Native (Apple Silicon macOS default) | `"$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | The receipt-owned `cli-home` and `native-home` | The candidate's native routing, set up through [native candidate preparation](native-candidate.md) |
 | Compose | `HACK_RUNTIME_BACKEND=compose "$HOME/.hack-next/bin/hack-next" up --path /absolute/project` | Your own `HACK_HOME` (default `~/.hack`) and `HACK_GLOBAL_CONFIG_PATH` | Your existing global Caddy, CoreDNS and local CA |
 
 Projects and linked worktrees the native pool was started with can run together
@@ -211,7 +212,7 @@ startup still verifies prepared content before executing it.
 
 Diagram [source](native-first-use.mmd); rendered with Pele 1.9.0.
 
-Managed `hack-next` keeps its version's receipt-owned `native-home` so upgrades
+Managed `hack-next` keeps its receipt-owned `native-home` so upgrades
 can find and stop its runtime. It refuses a differing `HACK_NATIVE_HOME` rather
 than silently ignoring it. Use that version's bundle `hack-v5` launcher for a
 custom home; the refusal prints its path,
@@ -355,19 +356,25 @@ selects any installed version, newer ones included.
 
 Stop every retained version's graphs and runtime first. Version changes take the
 channel's exclusive lock, refuse active launchers and apply quiescence checks to
-every retained version. `upgrade` installs and selects a newer bundle while keeping
-the previous one; `rollback` selects a retained older bundle. Each version keeps its
-own homes, so switching software does not migrate application data, and an older
-candidate that refuses state written by a newer one is not a successful rollback.
+the affected homes. `upgrade` installs and selects a newer bundle while keeping
+the previous one; `rollback` selects a retained older bundle. With the shared-home manager,
+`upgrade` keeps the original native volumes, CLI state and project mapping.
+`--manager status` reports the selected `native_home` on macOS. Keep the
+version directory that owns it. Installations created with the old manager
+keep their separate homes. Before upgrading, select the version with your data
+and replace the old manager using the procedure below. Rollback selects the
+earlier executable against its recorded home. It cannot reverse a provider or
+application data format change.
 `stable` deselects the candidate: `hack-next` then reports that no candidate is
 selected, all bundles and homes are retained, and your stable `hack` is unchanged.
 
 If a recorded version folder is missing, the manager names it on stderr. When the
-selected folder is intact, the launcher, status and upgrade still work. Status
+selected folder and its data owner are intact, the launcher, status and upgrade still work. Status
 omits the missing version, and the next selection write drops its record.
 If the selected folder is missing, run the printed `--manager install --version`
 command to reinstall that version, or `--manager rollback` if the previous version
-is available. Reinstalling creates fresh version-owned homes on macOS.
+is available. Reinstalling an upgraded bundle uses its recorded home. If the directory
+that owns shared data is missing, restore that original directory first.
 An incomplete or altered folder still fails verification. If an older manager
 stops at `ENOENT`, use the standalone manager replacement procedure below with
 a release that includes this fix.

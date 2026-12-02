@@ -5,7 +5,7 @@ establish real-VM or application acceptance. Use an Apple Silicon Mac, a
 disposable project and synthetic data. Read [the limits](limits.md) first.
 
 After [installing the prerelease](../install.md), use the same frontend for setup
-and project commands. Its launcher selects the version's private native home:
+and project commands. Its launcher selects the receipt-owned native home:
 
 ```sh
 CANDIDATE="$HOME/.hack-next/bin/hack-next"
@@ -131,7 +131,7 @@ for filenames and recovery details.
 Manual bundle users run the adjacent `hack-v5 native setup`. Its default home is
 `$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
 `HACK_NATIVE_HOME` overrides that default. Managed `hack-next` instead keeps its
-version's receipt-owned home and refuses a differing override.
+receipt-owned home and refuses a differing override.
 
 To move a manual home, stop its projects and runtime with the old home and
 matching executor, preserve that home for retained data, then select a fresh

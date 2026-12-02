@@ -231,6 +231,14 @@ const startGraphBad = (...flags: readonly StartGraphFlag[]): string =>
     .join(", ")}]`;
 const contracts: readonly ModelContract[] = [
   {
+    name: "native-upgrade-home",
+    module: "UpgradeHome",
+    states: 92,
+    invariant: "RetainsMapping",
+    fields: ["selected = 3", "pending = 0"],
+    alternativeWitnesses: [["selected = 4", "pending = 0"]],
+  },
+  {
     name: "native-pool-layout",
     module: "PoolLayout",
     states: 38,

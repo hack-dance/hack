@@ -96,7 +96,6 @@ function parseStructuredPayload(payload: string): StructuredPayload {
 const PLAIN_LEVEL_PREFIX_REGEX =
   /^(?:\[(trace|debug|info|notice|warn|warning|error|err|fatal|crit|critical|panic)\]|(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRIT|CRITICAL|PANIC)(?=[:\s]))[:\s-]*\s*/i;
 
-const LOGFMT_PAIR_REGEX = /([A-Za-z_][\w.-]*)=("(?:[^"\\]|\\.)*"|\S*)/g;
 const LOGFMT_LEVEL_KEYS = ["level", "lvl", "severity"] as const;
 const LOGFMT_MESSAGE_KEYS = ["msg", "message"] as const;
 const LOGFMT_OMIT_KEYS = new Set<string>([
@@ -106,45 +105,110 @@ const LOGFMT_OMIT_KEYS = new Set<string>([
   "time",
   "timestamp",
 ]);
+const LOGFMT_KEY_REGEX = /^[A-Za-z_][\w.-]*$/;
+
+type LogfmtPair = {
+  readonly key: string;
+  readonly raw: string;
+  /** The pair's span in the line, for removing it. */
+  readonly start: number;
+  readonly end: number;
+};
+
+function isSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t";
+}
+
+/** Index after a quoted value that opens at `from`, or the line's end. */
+function quotedEnd(line: string, from: number): number {
+  let i = from + 1;
+  while (i < line.length && line[i] !== '"') {
+    i += line[i] === "\\" ? 2 : 1;
+  }
+  return Math.min(i + 1, line.length);
+}
+
+/** Index of the next space or tab at or after `from`, or the line's end. */
+function tokenEnd(line: string, from: number): number {
+  let i = from;
+  while (i < line.length && !isSpace(line[i])) {
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * `key=value` pairs that start a space-separated token, in one left-to-right
+ * pass. Each character is read once, so a long line without `=` costs linear
+ * time (a log line is service output and may be adversarial).
+ */
+function logfmtPairs(line: string): LogfmtPair[] {
+  const pairs: LogfmtPair[] = [];
+  let i = 0;
+  while (i < line.length) {
+    if (isSpace(line[i])) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < line.length && !isSpace(line[i]) && line[i] !== "=") {
+      i += 1;
+    }
+    if (line[i] !== "=") {
+      continue;
+    }
+    const key = line.slice(start, i);
+    const valueStart = i + 1;
+    const end =
+      line[valueStart] === '"'
+        ? quotedEnd(line, valueStart)
+        : tokenEnd(line, valueStart);
+    if (LOGFMT_KEY_REGEX.test(key)) {
+      pairs.push({ key, raw: line.slice(valueStart, end), start, end });
+    }
+    // A quoted value may end mid-token; skip what is left of the token.
+    i = tokenEnd(line, end);
+  }
+  return pairs;
+}
 
 /** A logfmt line counts only when it names its level with a known key. */
 function tryParseLogfmt(payload: string): StructuredPayload | null {
-  const pairs = new Map<string, string>();
-  for (const match of payload.matchAll(LOGFMT_PAIR_REGEX)) {
-    const key = match[1];
-    const raw = match[2] ?? "";
-    if (key && !pairs.has(key)) {
-      pairs.set(key, unquoteLogfmt(raw));
+  const pairs = new Map<string, LogfmtPair>();
+  for (const pair of logfmtPairs(payload)) {
+    if (!pairs.has(pair.key)) {
+      pairs.set(pair.key, pair);
     }
   }
-  const levelKey = LOGFMT_LEVEL_KEYS.find((key) => pairs.has(key));
-  const levelValue = levelKey ? pairs.get(levelKey) : undefined;
-  if (!levelValue) {
+  const levelPair = LOGFMT_LEVEL_KEYS.map((key) => pairs.get(key)).find(
+    (pair) => pair !== undefined
+  );
+  const levelValue = levelPair ? unquoteLogfmt(levelPair.raw) : "";
+  if (!(levelPair && levelValue)) {
     return null;
   }
   const messageKey = LOGFMT_MESSAGE_KEYS.find((key) => pairs.has(key));
-  const fields: Record<string, string> = {};
-  for (const [key, value] of pairs) {
-    if (!LOGFMT_OMIT_KEYS.has(key)) {
-      fields[key] = value;
-    }
-  }
   if (!messageKey) {
     // No message key: keep the line as written, minus its level pair.
     return {
       level: normalizeLevel(levelValue),
-      message: payload
-        .replace(
-          new RegExp(`(^|\\s)${levelKey}=("(?:[^"\\\\]|\\\\.)*"|\\S*)\\s?`),
-          "$1"
-        )
-        .trim(),
+      message:
+        `${payload.slice(0, levelPair.start)}${payload.slice(levelPair.end)}`
+          .replace(/ {2,}/g, " ")
+          .trim(),
       fields: null,
     };
   }
+  const fields: Record<string, string> = {};
+  for (const [key, pair] of pairs) {
+    if (!LOGFMT_OMIT_KEYS.has(key)) {
+      fields[key] = unquoteLogfmt(pair.raw);
+    }
+  }
+  const message = pairs.get(messageKey);
   return {
     level: normalizeLevel(levelValue),
-    message: pairs.get(messageKey) ?? "",
+    message: message ? unquoteLogfmt(message.raw) : "",
     fields: Object.keys(fields).length > 0 ? fields : null,
   };
 }

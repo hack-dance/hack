@@ -93,3 +93,27 @@ test("pretty log leaves ordinary text alone", () => {
     expect(stripAnsi(out)).toBe(`[api] ${payload}`);
   }
 });
+
+test("pretty log parses a long line without '=' in linear time", () => {
+  // Service output is untrusted: an unanchored key regex rescans from every
+  // character (quadratic; about 44 s for this line). The tokenizer reads
+  // each character once.
+  const word = "a".repeat(200_000);
+  const started = performance.now();
+  for (const payload of [word, `level=warn ${word}`, `${word} level=error`]) {
+    const out = formatDockerComposeLogLineForTests({
+      line: `api  | ${payload}`,
+      stream: "stdout",
+    });
+    expect(stripAnsi(out)).toContain(word);
+  }
+  expect(performance.now() - started).toBeLessThan(2000);
+});
+
+test("pretty log reads quoted logfmt values with spaces and escapes", () => {
+  const out = formatDockerComposeLogLineForTests({
+    line: 'api  | level=error msg="bad \\"input\\" here" user="a b"',
+    stream: "stdout",
+  });
+  expect(stripAnsi(out)).toBe('[ERROR] [api] bad "input" here user=a b');
+});

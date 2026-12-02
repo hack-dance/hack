@@ -141,7 +141,11 @@ impl Doc<'_> {
                 .and_then(|(parent, _)| self.root.get(&parent))
                 .is_none_or(|parent| self.multiline(parent));
             let rendered = if parent_multiline {
-                render(value, &line_indent(self.text, node.span.start), &self.unit())
+                render(
+                    value,
+                    &line_indent(self.text, node.span.start),
+                    &self.unit(),
+                )
             } else {
                 compact(value)
             };
@@ -156,7 +160,12 @@ impl Doc<'_> {
         }
         // Walk down to the deepest value that exists.
         let mut depth = 0;
-        while depth < path.0.len() && self.root.get(&JsonPath(path.0[..=depth].to_vec())).is_some() {
+        while depth < path.0.len()
+            && self
+                .root
+                .get(&JsonPath(path.0[..=depth].to_vec()))
+                .is_some()
+        {
             depth += 1;
         }
         let parent = JsonPath(path.0[..depth].to_vec());
@@ -304,7 +313,9 @@ impl Doc<'_> {
     }
 
     fn remove(&self, path: &JsonPath) -> Result<String, PatchError> {
-        let (parent, segment) = path.parent().ok_or_else(|| PatchError::Missing(path.clone()))?;
+        let (parent, segment) = path
+            .parent()
+            .ok_or_else(|| PatchError::Missing(path.clone()))?;
         let node = self.node(&parent)?;
         let spans: Vec<std::ops::Range<usize>> = match &node.kind {
             json::Kind::Object(members) => members.iter().map(json::Member::span).collect(),
@@ -315,7 +326,9 @@ impl Doc<'_> {
             (Segment::Key(key), json::Kind::Object(members)) => {
                 members.iter().position(|member| &member.key == key)
             }
-            (Segment::Index(index), json::Kind::Array(items)) => (*index < items.len()).then_some(*index),
+            (Segment::Index(index), json::Kind::Array(items)) => {
+                (*index < items.len()).then_some(*index)
+            }
             _ => None,
         }
         .ok_or_else(|| PatchError::Missing(path.clone()))?;
@@ -457,7 +470,11 @@ mod tests {
             patched.text,
             FILE.replace("acme-web.example.test", "shop.example.test")
         );
-        let patched = set(FILE, "/lifecycle/up/before/1/command", json!("bun run seed"));
+        let patched = set(
+            FILE,
+            "/lifecycle/up/before/1/command",
+            json!("bun run seed"),
+        );
         assert_eq!(
             changed_lines(FILE, &patched.text),
             vec![r#"                { "name": "seed", "command": "bun run seed" }"#]
@@ -475,9 +492,11 @@ mod tests {
         json::parse(&patched.text).unwrap();
         // A one-line object stays on one line.
         let patched = set(FILE, "/worktree/inherit_local", json!(false));
-        assert!(patched
-            .text
-            .contains(r#""worktree": { "auto_branch": true, "inherit_local": false }"#));
+        assert!(
+            patched
+                .text
+                .contains(r#""worktree": { "auto_branch": true, "inherit_local": false }"#)
+        );
     }
 
     #[test]
@@ -493,7 +512,9 @@ mod tests {
             patched.created,
             vec![JsonPath::parse("/logs"), JsonPath::parse("/logs/retention")]
         );
-        assert!(patched.text.contains("    \"logs\": {\n        \"retention\": {\n            \"days\": 7\n        }\n    }"));
+        assert!(patched.text.contains(
+            "    \"logs\": {\n        \"retention\": {\n            \"days\": 7\n        }\n    }"
+        ));
     }
 
     #[test]
@@ -587,7 +608,13 @@ mod tests {
         .text;
         assert!(removed.ends_with("    }\n}\n"));
         assert!(removed.contains("\"acme-web\",\n\n    \"dev_host\""));
-        let only = apply("{ \"a\": 1 }", &Op::Remove { path: JsonPath::parse("/a") }).unwrap();
+        let only = apply(
+            "{ \"a\": 1 }",
+            &Op::Remove {
+                path: JsonPath::parse("/a"),
+            },
+        )
+        .unwrap();
         assert_eq!(only.text, "{}");
     }
 
@@ -604,11 +631,21 @@ mod tests {
     #[test]
     fn a_broken_draft_or_missing_target_refuses_to_patch() {
         assert!(matches!(
-            apply("{\"a\": }", &Op::Remove { path: JsonPath::parse("/a") }),
+            apply(
+                "{\"a\": }",
+                &Op::Remove {
+                    path: JsonPath::parse("/a")
+                }
+            ),
             Err(PatchError::Syntax(_))
         ));
         assert!(matches!(
-            apply(FILE, &Op::Remove { path: JsonPath::parse("/nope") }),
+            apply(
+                FILE,
+                &Op::Remove {
+                    path: JsonPath::parse("/nope")
+                }
+            ),
             Err(PatchError::Missing(_))
         ));
         assert!(matches!(

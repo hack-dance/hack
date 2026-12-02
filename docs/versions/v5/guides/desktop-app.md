@@ -43,6 +43,7 @@ in the Stats charts while the app is open.
 | Logs tab | Live logs with pause, search and a filter for one service. | `hack logs --json` |
 | Files tab | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
+| Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Env values stay on the Env tab. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
 | Configuration | A small form for a few project and global settings. | `hack config get`, `set` (`--global`) |
 | Changes | Which Hack files in the checkout are modified or untracked. | `git status` on `.hack/` |

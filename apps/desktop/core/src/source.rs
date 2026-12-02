@@ -476,6 +476,21 @@ pub trait Source: Send + Sync {
         Err("The Hack CLI is unavailable.".into())
     }
 
+    /// Check a native config draft with `hack config validate --file` before
+    /// it is saved. The CLI only checks; it never writes the file.
+    fn config_check_draft(
+        &self,
+        _file: &Path,
+        _text: &str,
+    ) -> crate::config_edit::validate::CliCheck {
+        crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
+    }
+
+    /// Check a saved project with `hack config validate --path`.
+    fn config_check_checkout(&self, _root: &Path) -> crate::config_edit::validate::CliCheck {
+        crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
+    }
+
     fn resource_inventory(&self) -> Result<crate::resource_inventory::InventoryReport, String> {
         Err("Resource inventory is unavailable for this source.".into())
     }
@@ -2789,6 +2804,25 @@ impl Source for LiveSource {
                 .into(),
             args: vec!["init".into()],
         })
+    }
+
+    fn config_check_draft(
+        &self,
+        file: &Path,
+        text: &str,
+    ) -> crate::config_edit::validate::CliCheck {
+        crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
+    }
+
+    fn config_check_checkout(&self, root: &Path) -> crate::config_edit::validate::CliCheck {
+        match trusted_root(root) {
+            Ok(root) => {
+                crate::config_edit::validate::check_checkout(&self.runner_for(false), &root)
+            }
+            Err(_) => crate::config_edit::validate::CliCheck::Unavailable(
+                "Hack couldn't check this checkout.".into(),
+            ),
+        }
     }
 
     fn copies(&self, root: &Path, native: bool) -> Result<CopiesReport, CopiesError> {

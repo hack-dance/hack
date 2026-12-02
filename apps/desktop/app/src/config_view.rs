@@ -1,305 +1,281 @@
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+//! The project Config tab: the selected instance's own Hack config file.
+//!
+//! The file on disk is the source of truth. The app reads it into a draft
+//! (`hack_desktop_core::config_edit::Buffer`), Form and Source edit that one
+//! draft, and Save writes it back atomically after checking the file hasn't
+//! changed since it was read. The CLI only checks (`hack config validate`).
+//! Env values are not part of Config; the Env tab owns them.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
 
 use gpui_kit::component::{
     button::Button,
-    input::{EditorState, InputState},
+    input::{Editor, EditorState, InputEvent, Position},
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Subscription, Task, Window, div, prelude::*, px,
+    Styled as _, Subscription, Task, Window, div, prelude::*, px, relative,
 };
 use hack_desktop_core::{
-    config::{
-        ConfigChange, ConfigError, ConfigIssue, ConfigPatch, ConfigReport, ConfigSaved,
-        ConfigState, ConfigTarget, ConfigValidation,
+    config::ConfigTarget,
+    config_edit::{
+        Buffer, DiskCheck, Format, MergeBlock, OpenError, Phase, SaveError, Saved, Section,
+        clock::short_time,
+        disk,
+        json::{self, Node},
+        sections,
+        validate::{self, CliCheck, DocKind, Issue, Severity},
     },
     viewmodel::InstanceKey,
 };
 use hack_desktop_ui::{
-    components::{StyledExt as _, Ui, action_button, icon, primary_button},
+    components::{StyledExt as _, Ui, action_button, icon, primary_button, skeleton},
     icons::Glyph,
     tokens::{space, text},
 };
-use serde_json::Value;
 
 use crate::view::HackApp;
 
-mod forms;
-mod map;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
 
 pub(crate) const TAB: usize = 7;
-const STATE_ACTION_WIDTH: gpui_kit::Pixels = px(136.);
+/// The Env tab, where env values live.
+const ENV_TAB: usize = 2;
+const CONFIG_DIR: &str = ".hack";
+const CONFIG_FILE: &str = "hack.config.json";
+/// The older TOML project file. Shown in Source as plain text.
+const TOML_FILE: &str = "hack.toml";
+const SECTION_LIST_W: gpui_kit::Pixels = px(200.);
+const BAR_H: gpui_kit::Pixels = px(48.);
+const DOCK_H: gpui_kit::Pixels = px(52.);
+const PAIRED_W: gpui_kit::Pixels = px(112.);
+const DOCK_BUTTON_W: gpui_kit::Pixels = px(96.);
+const SEGMENT_W: gpui_kit::Pixels = px(72.);
+/// How long Source waits after a keystroke before the draft re-parses.
+const SOURCE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// How long the form waits after an edit before asking the CLI.
+const CHECK_DEBOUNCE: Duration = Duration::from_millis(600);
+/// How often the open file is compared with the disk while Config is open.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum View {
+pub(crate) enum Mode {
     #[default]
-    Map,
-    Edit,
-    Env,
+    Form,
     Source,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum EditSection {
-    Project,
-    #[default]
-    Routes,
-    Services,
-    Env,
-    Worktrees,
-}
-
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
-struct Selection {
+pub(crate) struct Selection {
     cli: Option<PathBuf>,
     root: PathBuf,
-    target: ConfigTarget,
+    branch: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SaveOperation {
-    epoch: u64,
-    generation: u64,
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Load {
+    #[default]
+    Loading,
+    /// No Hack config in this checkout.
+    Missing,
+    /// The file exists but isn't text the app can show.
+    Unreadable(String),
+    Ready,
 }
 
 #[derive(Clone, Default)]
-struct Draft {
-    base: BTreeMap<String, String>,
-    changes: BTreeMap<String, ConfigChange>,
-    pending_save: Option<SaveOperation>,
-    save_result: Option<Result<ConfigSaved, ConfigError>>,
+enum CliState {
+    #[default]
+    Idle,
+    Checking,
+    Checked {
+        at: SystemTime,
+        result: CliCheck,
+        /// The check ran on the saved file, not a draft.
+        after_save: bool,
+    },
 }
 
 struct SourceEditor {
-    layer: String,
-    preview: bool,
+    file: PathBuf,
     state: Entity<EditorState>,
+    /// The text last pushed into or read from the editor.
+    text: String,
     _subscription: Subscription,
 }
 
+/// The Config tab's state. Drafts are kept per file for as long as the window
+/// lives, so switching tabs, instances or projects never loses an edit.
 #[derive(Default)]
 pub(crate) struct ConfigPane {
     project: Option<InstanceKey>,
-    project_root: PathBuf,
     selection: Selection,
     choices: Vec<(String, Selection)>,
-    view: View,
-    edit_section: EditSection,
-    service: String,
-    scope: String,
-    layer: Option<String>,
-    file: String,
-    active_cell: Option<String>,
-    report: Option<Result<ConfigReport, ConfigError>>,
-    draft: Draft,
-    stashed: std::collections::HashMap<Selection, Draft>,
-    validation: Option<ConfigValidation>,
-    error: Option<ConfigError>,
-    conflict: bool,
-    saved: Option<ConfigSaved>,
-    loading: bool,
-    save_generation: u64,
+    buffers: HashMap<PathBuf, Buffer>,
+    file: PathBuf,
+    load: Load,
+    mode: Mode,
+    section: Section,
+    issues: Vec<Issue>,
+    cli: CliState,
+    saved_at: Option<SystemTime>,
+    reloaded_at: Option<SystemTime>,
+    /// A calm one-line failure for the dock (a write that failed).
+    error: Option<String>,
+    /// Edits copied to the clipboard by the last Reload.
+    copied_edits: bool,
     restarting: bool,
-    inputs: BTreeMap<String, (Entity<InputState>, Subscription)>,
     editor: Option<SourceEditor>,
+    /// Line Source should move its cursor to on the next render.
+    pending_line: Option<usize>,
+    /// Bumped by every save; a disk read started before a save is stale.
+    disk_epoch: u64,
+    revision: u64,
     watch: Option<Task<()>>,
-    validation_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
-    pending_focus: Option<String>,
-    revision: u64,
+    check_task: Option<Task<()>>,
+    source_task: Option<Task<()>>,
 }
 
 impl ConfigPane {
     pub(crate) fn switch_cli(&mut self, cli: Option<PathBuf>) {
-        self.stash_draft();
+        let buffers = std::mem::take(&mut self.buffers);
         *self = Self {
             selection: Selection {
                 cli,
                 ..Selection::default()
             },
-            stashed: std::mem::take(&mut self.stashed),
-            save_generation: self.save_generation,
+            buffers,
             ..Self::default()
         };
     }
 
-    fn report(&self) -> Option<&ConfigReport> {
-        self.report.as_ref()?.as_ref().ok()
+    fn buffer(&self) -> Option<&Buffer> {
+        (self.load == Load::Ready)
+            .then(|| self.buffers.get(&self.file))
+            .flatten()
     }
 
-    fn stage(&mut self, id: String, value: Option<ConfigChange>) {
-        if let Some(change) = value {
-            self.draft.changes.insert(id, change);
-        } else {
-            self.draft.changes.remove(&id);
+    fn buffer_mut(&mut self) -> Option<&mut Buffer> {
+        if self.load != Load::Ready {
+            return None;
         }
+        self.buffers.get_mut(&self.file)
+    }
+
+    fn tree(&self) -> Option<Result<Node, json::SyntaxError>> {
+        self.buffer()?.tree()
+    }
+
+    /// Native or legacy, by `schema_version`. While the draft doesn't parse,
+    /// the last saved text decides, so a typo doesn't flip the format.
+    fn kind(&self) -> DocKind {
+        let Some(buffer) = self.buffer() else {
+            return DocKind::Legacy;
+        };
+        match buffer.tree() {
+            Some(Ok(root)) => DocKind::detect(&root),
+            Some(Err(_)) => {
+                json::parse(buffer.base()).map_or(DocKind::Legacy, |root| DocKind::detect(&root))
+            }
+            None => DocKind::Legacy,
+        }
+    }
+
+    /// Recompute the fast validation layers after any draft change.
+    fn refresh_issues(&mut self) {
         self.revision += 1;
-        self.draft.save_result = None;
-        self.saved = None;
-        self.error = None;
-        self.validation = None;
-    }
-
-    fn patch(&self) -> ConfigPatch {
-        ConfigPatch {
-            base: self.draft.base.clone(),
-            changes: self.draft.changes.values().cloned().collect(),
+        self.issues = match self.buffer() {
+            Some(buffer) if buffer.format() == Format::Json => validate::check(buffer.draft()),
+            _ => Vec::new(),
+        };
+        // A draft check is about one draft; a new draft needs a new one.
+        if matches!(
+            self.cli,
+            CliState::Checked {
+                after_save: false,
+                ..
+            } | CliState::Checking
+        ) {
+            self.cli = CliState::Idle;
         }
     }
 
-    fn issues(&self) -> &[ConfigIssue] {
-        if let Some(validation) = &self.validation {
-            &validation.issues
-        } else if let Some(error) = &self.error
-            && !error.issues.is_empty()
+    fn all_issues(&self) -> Vec<Issue> {
+        let mut issues = self.issues.clone();
+        if let CliState::Checked {
+            result: CliCheck::Problems(problems),
+            ..
+        } = &self.cli
         {
-            &error.issues
-        } else {
-            self.report().map_or(&[], |report| report.issues.as_slice())
+            issues.extend(problems.iter().cloned());
         }
+        issues
+    }
+
+    fn blocks_save(&self) -> bool {
+        validate::blocks_save(&self.all_issues())
     }
 
     fn can_save(&self) -> bool {
-        !self.draft.changes.is_empty()
-            && !self.saving()
-            && !self.conflict
-            && !self.loading
-            && self.validation.as_ref().is_some_and(|check| check.valid)
-            && self.error.is_none()
+        self.buffer().is_some_and(|buffer| {
+            buffer.is_dirty()
+                && !buffer.read_only()
+                && matches!(buffer.phase(), Phase::Dirty)
+                && buffer.syntax_error().is_none()
+        }) && !self.blocks_save()
     }
 
-    fn saving(&self) -> bool {
-        self.draft.pending_save.is_some()
-    }
-
-    fn begin_save(&mut self, epoch: u64) -> SaveOperation {
-        self.save_generation += 1;
-        let operation = SaveOperation {
-            epoch,
-            generation: self.save_generation,
-        };
-        self.draft.pending_save = Some(operation);
-        self.draft.save_result = None;
-        operation
-    }
-
-    fn finish_save(
-        &mut self,
-        selection: &Selection,
-        operation: SaveOperation,
-        result: Result<ConfigSaved, ConfigError>,
-    ) -> bool {
-        let visible = &self.selection == selection;
-        let draft = if visible {
-            &mut self.draft
-        } else if let Some(draft) = self.stashed.get_mut(selection) {
-            draft
-        } else {
+    fn section_has_error(&self, section: Section) -> bool {
+        let Some(Ok(root)) = self.tree() else {
             return false;
         };
-        if draft.pending_save != Some(operation) {
-            return false;
-        }
-        draft.pending_save = None;
-        if result.is_ok() {
-            draft.base.clear();
-            draft.changes.clear();
-        }
-        draft.save_result = Some(result);
-        visible
+        let kind = DocKind::detect(&root);
+        self.all_issues().iter().any(|issue| {
+            issue.severity == Severity::Error
+                && issue.path.as_ref().and_then(|path| path.0.first()).is_some_and(|segment| {
+                    matches!(segment, json::Segment::Key(key) if Section::of_key(key, kind) == Some(section))
+                })
+        })
     }
 
-    fn present_save(&mut self) -> bool {
-        match &self.draft.save_result {
-            Some(Ok(saved)) => {
-                self.saved = Some(saved.clone());
-                self.draft.save_result = None;
-                self.validation = None;
-                self.conflict = false;
-                self.view = View::Map;
-                self.clear_editors();
-                true
-            }
-            Some(Err(error)) => {
-                self.conflict |= error.code == "E_CONFLICT" || !error.changed.is_empty();
-                self.error = Some(error.clone());
-                false
-            }
-            None => false,
-        }
+    fn file_name(&self) -> String {
+        self.file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(CONFIG_FILE)
+            .to_owned()
     }
 
-    fn stash_draft(&mut self) {
-        if !self.draft.changes.is_empty() || self.draft.save_result.is_some() {
-            self.stashed
-                .insert(self.selection.clone(), std::mem::take(&mut self.draft));
-        }
+    fn relative_path(&self) -> String {
+        format!("{CONFIG_DIR}/{}", self.file_name())
     }
+}
 
-    fn restore_draft(&mut self) {
-        self.draft = self.stashed.remove(&self.selection).unwrap_or_default();
-        self.present_save();
-    }
+fn config_path(root: &Path) -> PathBuf {
+    root.join(CONFIG_DIR).join(CONFIG_FILE)
+}
 
-    fn clear_editors(&mut self) {
-        self.validation_task = None;
-        self.inputs.clear();
-        self.editor = None;
-        self.active_cell = None;
-        self.pending_focus = None;
-        self.revision += 1;
-    }
-
-    fn revert_draft(&mut self) {
-        self.draft.changes.clear();
-        self.draft.save_result = None;
-        self.error = None;
-        self.validation = None;
-        self.clear_editors();
-    }
-
-    fn settle_report(&mut self, report: Result<ConfigReport, ConfigError>) {
-        self.loading = false;
-        if let Ok(data) = &report {
-            let current = data.revisions();
-            if self.draft.changes.is_empty() {
-                self.draft.base = current;
-            } else {
-                self.conflict |= self.draft.base != current;
-            }
-            if !data
-                .services
-                .iter()
-                .any(|service| service.name == self.service)
-            {
-                self.service = data
-                    .services
-                    .first()
-                    .map_or_else(String::new, |service| service.name.clone());
-            }
-            if self.scope.is_empty()
-                || (self.scope != "global"
-                    && self.scope != "host"
-                    && !data
-                        .services
-                        .iter()
-                        .any(|service| service.name == self.scope))
-            {
-                self.scope = if self.service.is_empty() {
-                    "global".into()
-                } else {
-                    self.service.clone()
-                };
-            }
-            if data.layer(&self.file).is_none() {
-                self.file = "1".into();
+/// Open the project's config file: `hack.config.json`, or the older
+/// `hack.toml` as plain text when that is all there is.
+fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
+    let json = config_path(root);
+    match Buffer::open(&json, Format::Json) {
+        Err(OpenError::Missing) => {
+            let toml = root.join(CONFIG_DIR).join(TOML_FILE);
+            match Buffer::open(&toml, Format::Text) {
+                Err(OpenError::Missing) => (json, Err(OpenError::Missing)),
+                other => (toml, other),
             }
         }
-        self.report = Some(report);
+        other => (json, other),
     }
 }
 
@@ -309,7 +285,7 @@ impl HackApp {
             self.config.watch = None;
             return;
         }
-        let Some((root, native)) = self.selected_root() else {
+        let Some((root, _native)) = self.selected_root() else {
             return;
         };
         let key = self.model.selected_key();
@@ -317,55 +293,29 @@ impl HackApp {
             .source
             .cli_choice()
             .and_then(|choice| choice.selected.map(|install| install.path));
-        if native {
-            self.config.stash_draft();
-            self.config = ConfigPane {
-                project: key,
-                selection: Selection {
-                    cli,
-                    ..Selection::default()
-                },
-                stashed: std::mem::take(&mut self.config.stashed),
-                save_generation: self.config.save_generation,
-                ..ConfigPane::default()
-            };
-            return;
-        }
-        if self.config.project != key
-            || self.config.project_root != root
-            || self.config.selection.cli != cli
-        {
+        if self.config.project != key || self.config.selection.cli != cli {
             #[cfg(hack_terminal)]
             self.collapse_detail_terminal(cx);
-            self.config.stash_draft();
             let branch = key.as_ref().and_then(|key| key.branch.clone());
-            let selection = Selection {
-                cli,
-                root: root.clone(),
-                target: ConfigTarget {
-                    branch,
-                    overlay: None,
-                },
-            };
+            let buffers = std::mem::take(&mut self.config.buffers);
+            let mode = self.config.mode;
             self.config = ConfigPane {
                 project: key,
-                project_root: root,
-                stashed: std::mem::take(&mut self.config.stashed),
-                save_generation: self.config.save_generation,
-                selection,
+                selection: Selection { cli, root, branch },
+                buffers,
+                mode,
                 ..ConfigPane::default()
             };
-            self.config.restore_draft();
-            self.load_config(false, cx);
+            self.open_config(cx);
             self.load_config_copies(cx);
-        } else if self.config.report.is_none() && !self.config.loading {
-            self.load_config(false, cx);
+        } else if self.config.load == Load::Loading && self.config.load_task.is_none() {
+            self.open_config(cx);
         }
         self.watch_config(cx);
     }
 
     fn load_config_copies(&mut self, cx: &mut Context<Self>) {
-        let root = self.config.project_root.clone();
+        let root = self.config.selection.root.clone();
         let cli = self.config.selection.cli.clone();
         let epoch = self.model.source_epoch();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
@@ -390,10 +340,7 @@ impl HackApp {
                                 Selection {
                                     cli: cli.clone(),
                                     root: PathBuf::from(copy.checkout.root),
-                                    target: ConfigTarget {
-                                        branch: copy.instance,
-                                        overlay: None,
-                                    },
+                                    branch: copy.instance,
                                 },
                             )
                         })
@@ -404,35 +351,115 @@ impl HackApp {
         }));
     }
 
-    fn load_config(&mut self, keep: bool, cx: &mut Context<Self>) {
-        let selection = self.config.selection.clone();
-        if !self.live || selection.root.as_os_str().is_empty() {
+    /// Read the selected checkout's config file. A draft already open for the
+    /// file is kept and compared with the disk instead.
+    fn open_config(&mut self, cx: &mut Context<Self>) {
+        let root = self.config.selection.root.clone();
+        if !self.live || root.as_os_str().is_empty() {
             return;
         }
-        if !keep {
-            self.config.report = None;
+        if let Some(file) = [config_path(&root), root.join(CONFIG_DIR).join(TOML_FILE)]
+            .into_iter()
+            .find(|file| self.config.buffers.contains_key(file))
+        {
+            self.config.file = file;
+            self.config.load = Load::Ready;
+            self.config.editor = None;
+            self.config.refresh_issues();
+            self.check_config_disk(cx);
+            return;
         }
-        self.config.loading = true;
-        let epoch = self.model.source_epoch();
-        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        self.config.load = Load::Loading;
+        let selection = self.config.selection.clone();
         self.config.load_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
+            let opened = cx
                 .background_executor()
-                .spawn(async move { source.config_show(&selection.root, &selection.target) })
+                .spawn(async move { open_file(&root) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.model.source_epoch() != epoch {
+                if app.config.selection != selection {
                     return;
                 }
                 app.config.load_task = None;
-                app.config.inputs.clear();
-                app.config.editor = None;
-                app.config.settle_report(result);
-                app.queue_config_validation(cx);
+                app.settle_open(opened, cx);
                 cx.notify();
             });
         }));
         cx.notify();
+    }
+
+    fn settle_open(
+        &mut self,
+        opened: (PathBuf, Result<Buffer, OpenError>),
+        cx: &mut Context<Self>,
+    ) {
+        let (file, result) = opened;
+        self.config.file = file.clone();
+        self.config.editor = None;
+        match result {
+            Ok(buffer) => {
+                self.config.buffers.insert(file, buffer);
+                self.config.load = Load::Ready;
+                self.config.refresh_issues();
+                self.queue_config_check(cx);
+            }
+            Err(OpenError::Missing) => self.config.load = Load::Missing,
+            Err(OpenError::NotText) => {
+                self.config.load = Load::Unreadable(format!(
+                    "{} isn't a text file Hack can read.",
+                    self.config.file_name()
+                ));
+            }
+            Err(OpenError::Io(_)) => {
+                self.config.load = Load::Unreadable(format!(
+                    "Hack couldn't read {}. Check the folder's permissions.",
+                    self.config.file_name()
+                ));
+            }
+        }
+    }
+
+    /// Compare the open file with the disk now (on focus, on a timer and
+    /// before saving), off the UI thread.
+    fn check_config_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(buffer) = self.config.buffer() else {
+            return;
+        };
+        let path = buffer.path().to_owned();
+        let epoch = self.config.disk_epoch;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn({
+                    let path = path.clone();
+                    async move { disk::read(&path) }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let pane = &mut app.config;
+                if pane.disk_epoch != epoch || pane.file != path {
+                    return;
+                }
+                let Ok(state) = read else {
+                    return;
+                };
+                let Some(buffer) = pane.buffer_mut() else {
+                    return;
+                };
+                match buffer.observe(state) {
+                    DiskCheck::Unchanged => return,
+                    DiskCheck::Reloaded => {
+                        pane.reloaded_at = Some(SystemTime::now());
+                        pane.saved_at = None;
+                        pane.refresh_issues();
+                        app.queue_config_check(cx);
+                    }
+                    DiskCheck::Conflict | DiskCheck::Deleted => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn watch_config(&mut self, cx: &mut Context<Self>) {
@@ -441,141 +468,112 @@ impl HackApp {
         }
         self.config.watch = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(4)).await;
-                let Ok(request) = this.update(cx, |app, _| {
-                    let pane = &app.config;
-                    (app.tab == TAB
-                        && app.pane == crate::doctor_view::Pane::Project
-                        && !pane.loading
-                        && !pane.saving()
-                        && pane.load_task.is_none()
-                        && !pane.conflict
-                        && pane.report().is_some())
-                    .then(|| {
-                        (
-                            pane.selection.clone(),
-                            app.source.pinned().unwrap_or_else(|| app.source.clone()),
-                            pane.revision,
-                            app.model.source_epoch(),
-                        )
-                    })
+                cx.background_executor().timer(WATCH_EVERY).await;
+                let Ok(open) = this.update(cx, |app, cx| {
+                    let visible = app.tab == TAB && app.pane == crate::doctor_view::Pane::Project;
+                    if visible {
+                        app.check_config_disk(cx);
+                    }
+                    visible
                 }) else {
                     break;
                 };
-                let Some((selection, source, revision, epoch)) = request else {
+                if !open {
                     continue;
-                };
-                let target = selection.clone();
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { source.config_show(&target.root, &target.target) })
-                    .await;
-                if this
-                    .update(cx, |app, cx| {
-                        let pane = &mut app.config;
-                        if app.model.source_epoch() != epoch
-                            || pane.selection != selection
-                            || pane.revision != revision
-                            || pane.saving()
-                            || pane.loading
-                        {
-                            return;
-                        }
-                        if let (Some(previous), Ok(next)) = (pane.report(), result)
-                            && (previous.state != next.state
-                                || previous.revisions() != next.revisions())
-                        {
-                            if previous.state == ConfigState::Missing {
-                                pane.settle_report(Ok(next));
-                                app.load_config_copies(cx);
-                            } else {
-                                pane.conflict = true;
-                            }
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
                 }
             }
         }));
     }
 
     fn select_config_target(&mut self, selection: Selection, cx: &mut Context<Self>) {
-        if self.config.selection == selection || self.config.saving() || self.config.restarting {
+        if self.config.selection == selection || self.config.restarting {
             return;
         }
-        self.config.stash_draft();
         self.config.selection = selection;
-        self.config.clear_editors();
-        self.config.conflict = false;
-        self.config.saved = None;
+        self.config.editor = None;
+        self.config.saved_at = None;
+        self.config.reloaded_at = None;
         self.config.error = None;
-        self.config.validation = None;
-        self.config.restore_draft();
-        self.load_config(false, cx);
+        self.config.cli = CliState::Idle;
+        self.open_config(cx);
     }
 
-    fn reload_config(&mut self, cx: &mut Context<Self>) {
-        if self.config.saving() {
+    /// Apply a change to the draft, then re-run the fast checks.
+    fn edit_config(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        let Some(buffer) = self.config.buffer_mut() else {
             return;
-        }
-        self.config.draft = Draft::default();
+        };
+        change(buffer);
+        self.config.saved_at = None;
         self.config.error = None;
-        self.config.conflict = false;
-        self.config.validation = None;
-        self.config.clear_editors();
-        self.load_config(false, cx);
-        self.load_config_copies(cx);
-    }
-
-    fn stage_config(&mut self, id: String, change: Option<ConfigChange>, cx: &mut Context<Self>) {
-        if self.config.loading || self.config.saving() || self.config.conflict {
-            return;
-        }
-        self.config.stage(id, change);
-        self.queue_config_validation(cx);
+        self.config.refresh_issues();
+        self.queue_config_check(cx);
         cx.notify();
     }
 
-    fn queue_config_validation(&mut self, cx: &mut Context<Self>) {
-        self.config.validation_task = None;
+    /// Ask the CLI about a native draft once typing settles. A legacy project
+    /// has no pre-save check; it is checked right after save.
+    fn queue_config_check(&mut self, cx: &mut Context<Self>) {
+        self.config.check_task = None;
+        let Some(buffer) = self.config.buffer() else {
+            return;
+        };
         if !self.live
-            || self.config.draft.changes.is_empty()
-            || self.config.conflict
-            || self.config.saving()
+            || buffer.format() != Format::Json
+            || self.config.kind() != DocKind::Native
+            || validate::blocks_save(&self.config.issues)
         {
             return;
         }
+        let text = buffer.draft().to_owned();
+        let file = buffer.path().to_owned();
         let revision = self.config.revision;
-        let epoch = self.model.source_epoch();
-        let patch = self.config.patch();
-        let selection = self.config.selection.clone();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        self.config.validation_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(270))
-                .await;
-            let result =
-                cx.background_executor()
-                    .spawn(async move {
-                        source.config_validate(&selection.root, &selection.target, &patch)
-                    })
-                    .await;
+        self.config.check_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHECK_DEBOUNCE).await;
             let _ = this.update(cx, |app, cx| {
-                if app.model.source_epoch() != epoch || app.config.revision != revision {
+                if app.config.revision == revision {
+                    app.config.cli = CliState::Checking;
+                    cx.notify();
+                }
+            });
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.config_check_draft(&file, &text) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.config.revision != revision {
                     return;
                 }
-                app.config.validation_task = None;
-                match result {
-                    Ok(check) => {
-                        app.config.conflict |=
-                            check.issues.iter().any(|issue| issue.code == "E_CONFLICT");
-                        app.config.validation = Some(check);
-                    }
-                    Err(error) => app.config.error = Some(error),
+                app.config.cli = CliState::Checked {
+                    at: SystemTime::now(),
+                    result,
+                    after_save: false,
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    fn check_saved_checkout(&mut self, cx: &mut Context<Self>) {
+        let root = self.config.selection.root.clone();
+        let revision = self.config.revision;
+        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        self.config.cli = CliState::Checking;
+        self.config.check_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.config_check_checkout(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.config.revision != revision {
+                    return;
                 }
+                app.config.cli = CliState::Checked {
+                    at: SystemTime::now(),
+                    result,
+                    after_save: true,
+                };
                 cx.notify();
             });
         }));
@@ -585,46 +583,57 @@ impl HackApp {
         if !self.live || !self.config.can_save() {
             return;
         }
-        let patch = self.config.patch();
-        let selection = self.config.selection.clone();
-        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        let epoch = self.model.source_epoch();
-        let operation = self.config.begin_save(epoch);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn({
-                    let selection = selection.clone();
-                    async move { source.config_apply(&selection.root, &selection.target, &patch) }
-                })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if !app.config.finish_save(&selection, operation, result) {
-                    return;
+        let legacy = self.config.kind() == DocKind::Legacy;
+        let Some(buffer) = self.config.buffer_mut() else {
+            return;
+        };
+        // The write is one small file: temp file, fsync, rename.
+        let result = buffer.save();
+        self.config.disk_epoch += 1;
+        self.config.error = None;
+        match result {
+            Ok(Saved::Written { .. }) => {
+                self.config.saved_at = Some(SystemTime::now());
+                self.config.reloaded_at = None;
+                self.config.refresh_issues();
+                if legacy {
+                    self.check_saved_checkout(cx);
+                } else {
+                    self.queue_config_check(cx);
                 }
-                if app.config.present_save() {
-                    app.load_config(true, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+            Ok(Saved::Unchanged) => self.config.refresh_issues(),
+            Err(SaveError::Conflict | SaveError::Deleted) => {}
+            Err(SaveError::ReadOnly) => {
+                self.config.error = Some("This checkout is read-only. Nothing was saved.".into());
+            }
+            Err(SaveError::Invalid(error)) => {
+                self.config.error = Some(format!("{error} Nothing was saved."));
+            }
+            Err(SaveError::Moved) => {
+                self.config.error = Some(format!(
+                    "{} now points to a different file. Reopen Config to edit it.",
+                    self.config.file_name()
+                ));
+            }
+            Err(SaveError::Write(_)) => {
+                self.config.error = Some(format!(
+                    "Hack couldn't write {}. The file on disk is unchanged.",
+                    self.config.file_name()
+                ));
+            }
+        }
         cx.notify();
     }
 
     fn restart_config(&mut self, cx: &mut Context<Self>) {
-        let Some(report) = self.config.report() else {
-            return;
-        };
-        let Some(root) = report.checkout.as_ref().map(PathBuf::from) else {
-            return;
-        };
         if !self.live || self.config.restarting {
             return;
         }
+        let root = self.config.selection.root.clone();
         let target = ConfigTarget {
-            branch: report.branch.clone(),
-            overlay: self.config.selection.target.overlay.clone(),
+            branch: self.config.selection.branch.clone(),
+            overlay: None,
         };
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         let selection = self.config.selection.clone();
@@ -641,20 +650,44 @@ impl HackApp {
                 }
                 app.config.restarting = false;
                 if outcome.is_ok() {
-                    app.config.saved = None;
+                    app.config.saved_at = None;
                     app.refresh_now_async(cx);
                 } else {
-                    app.config.error = Some(ConfigError {
-                        code: "E_RESTART".into(),
-                        message: "Restart failed. Check the copy’s status and try again.".into(),
-                        issues: vec![],
-                        changed: vec![],
-                    });
+                    app.config.error =
+                        Some("Restart failed. Check the instance's status and try again.".into());
                 }
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Move to the first problem: its section in Form, its line in Source.
+    fn show_config_issue(&mut self, cx: &mut Context<Self>) {
+        let issues = self.config.all_issues();
+        let Some(issue) = issues
+            .iter()
+            .find(|issue| issue.severity == Severity::Error)
+        else {
+            return;
+        };
+        let kind = self.config.kind();
+        if let Some(json::Segment::Key(key)) = issue.path.as_ref().and_then(|path| path.0.first())
+            && let Some(section) = Section::of_key(key, kind)
+        {
+            self.config.section = section;
+        }
+        if self.config.mode == Mode::Source || issue.path.is_none() {
+            self.config.mode = Mode::Source;
+            self.config.pending_line = issue.line;
+        }
+        cx.notify();
+    }
+
+    fn open_config_source_at(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
+        self.config.mode = Mode::Source;
+        self.config.pending_line = line;
         cx.notify();
     }
 
@@ -664,28 +697,33 @@ impl HackApp {
             .choices
             .iter()
             .find(|(_, choice)| {
-                choice.root == pane.selection.root
-                    && choice.target.branch == pane.selection.target.branch
+                choice.root == pane.selection.root && choice.branch == pane.selection.branch
             })
             .map(|(name, _)| name.clone())
-            .or_else(|| pane.report().and_then(|report| report.branch.clone()))
+            .or_else(|| pane.selection.branch.clone())
             .unwrap_or_else(|| "main".into());
         let choices = if pane.choices.is_empty() {
             vec![("main".into(), pane.selection.clone())]
         } else {
             pane.choices.clone()
         };
-        let overlay = pane.selection.target.overlay.clone();
-        picker(
-            "config-checkout",
-            format!("Viewing as   {name}"),
-            choices,
-            cx,
-            move |app, mut selection, cx| {
-                selection.target.overlay.clone_from(&overlay);
-                app.select_config_target(selection, cx);
-            },
-        )
+        let view = cx.entity().downgrade();
+        Button::new("config-checkout")
+            .outline()
+            .label(format!("Viewing as   {name}  ⌄"))
+            .dropdown_menu(move |mut menu, _, _| {
+                for (label, value) in &choices {
+                    let view = view.clone();
+                    let value = value.clone();
+                    menu =
+                        menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
+                            let _ = view
+                                .update(cx, |app, cx| app.select_config_target(value.clone(), cx));
+                        }));
+                }
+                menu
+            })
+            .into_any_element()
     }
 
     pub(crate) fn config_view(
@@ -694,252 +732,1012 @@ impl HackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.model.selected_row().is_some_and(|row| row.is_native()) {
-            return div()
-                .px(space::S8)
-                .child("Config editing is available for Compose projects.")
-                .into_any_element();
-        }
-        let report = self.config.report().cloned();
-        let overlay = report
-            .as_ref()
-            .and_then(|report| report.overlay.clone())
-            .unwrap_or_else(|| "default".into());
-        let overlays = std::iter::once("default".to_owned())
-            .chain(report.iter().flat_map(|report| report.overlays.clone()))
-            .map(|name| (name.clone(), name))
-            .collect();
-        let mut bar = div().flex().items_center().gap(space::S6).child(picker(
-            "config-overlay",
-            format!("Env:   {overlay}"),
-            overlays,
-            cx,
-            |app, value, cx| {
-                let mut selection = app.config.selection.clone();
-                selection.target.overlay = Some(value);
-                app.select_config_target(selection, cx);
-            },
-        ));
-        for (index, (tab, name)) in [
-            (View::Map, "Map"),
-            (View::Edit, "Edit"),
-            (View::Env, "Env layers"),
-            (View::Source, "Source"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            bar = bar.child(
-                config_tab(("config-view", index), name, self.config.view == tab, ui).on_click(
-                    cx.listener(move |app, _, _, cx| {
-                        if tab == View::Map && app.config.view == View::Map {
-                            app.config.saved = None;
-                        }
-                        app.config.view = tab;
-                        cx.notify();
-                    }),
-                ),
-            );
-        }
-        bar = bar.child(div().flex_1());
-        if self.config.view == View::Env
-            && let Some(report) = &report
-        {
-            bar = bar.child(self.scope_picker(report, cx));
-        } else if !self.config.draft.changes.is_empty() {
-            let count = self.config.draft.changes.len();
-            bar = bar.child(muted(format!("{count} {}", change_noun(count)), ui));
-        }
-        let body = match &self.config.report {
-            Some(Err(error)) => {
-                let message = error.message.clone();
-                self.config_failure(message, ui, cx)
-            }
-            _ => match report {
-                None => config_loading(ui),
-                Some(report) if report.state == ConfigState::Missing => self.config_missing(ui, cx),
-                Some(report) if self.config.view == View::Source => {
-                    self.config_source(&report, ui, window, cx)
-                }
-                Some(report) if report.state == ConfigState::Invalid => {
-                    self.config_invalid(&report, ui, cx)
-                }
-                Some(_) if self.config.saved.is_some() && self.config.view == View::Map => {
-                    self.config_saved(ui, cx)
-                }
-                Some(report) => match self.config.view {
-                    View::Map => self.config_map(&report, ui, cx),
-                    View::Edit => self.config_form(&report, ui, window, cx),
-                    View::Env => self.config_env_grid(&report, ui, window, cx),
-                    View::Source => unreachable!(),
-                },
-            },
+        let body = match self.config.load.clone() {
+            Load::Loading => config_loading(&self.instance_label(), ui),
+            Load::Missing => self.config_missing(ui, cx),
+            Load::Unreadable(message) => state_block("Can't read", "Hack config can't be read", ui)
+                .child(error_line(message, ui))
+                .child(muted("Running copies keep the last good config.", ui))
+                .into_any_element(),
+            Load::Ready => self.config_ready(ui, window, cx),
         };
-        let read_only = self
-            .config
-            .report()
-            .is_some_and(|report| report.state == ConfigState::Ready && !report.writable);
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(self.config_sections(ui, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(body)
+                    .children(self.config_dock(ui, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn instance_label(&self) -> String {
+        self.config
+            .selection
+            .branch
+            .clone()
+            .unwrap_or_else(|| "main".into())
+    }
+
+    fn config_sections(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        let pane = &self.config;
+        let source = pane.mode == Mode::Source;
+        let tree = pane.tree();
+        let lines = match (&tree, pane.buffer()) {
+            (Some(Ok(root)), Some(buffer)) => sections::start_lines(buffer.draft(), root),
+            _ => Vec::new(),
+        };
+        let cursor_section = (source && pane.editor.is_some())
+            .then(|| self.config_cursor_section(cx))
+            .flatten();
+        let legacy = pane.kind() == DocKind::Legacy;
+        let not_committed = self.changes_count();
+        let row = |section: Section, glyph: Glyph, meta: Option<String>, ui: &Ui| {
+            let selected = if source {
+                cursor_section.unwrap_or(pane.section) == section
+            } else {
+                pane.section == section
+            };
+            let error = pane.section_has_error(section);
+            div()
+                .id(SharedString::from(format!(
+                    "config-section-{}",
+                    section.title()
+                )))
+                .h(px(28.))
+                .px(space::S4)
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |d| d.bg(ui.p.selection))
+                .when(!selected, |d| d.hover(|d| d.bg(ui.p.surface_1)))
+                .child(icon(glyph, px(14.), ui.p.text_secondary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .type_step(if selected {
+                            text::BODY_STRONG
+                        } else {
+                            text::BODY
+                        })
+                        .text_color(ui.p.text_primary)
+                        .child(section.title()),
+                )
+                .when(error, |d| {
+                    d.child(div().size(px(8.)).rounded_full().bg(ui.p.states.failed.dot))
+                })
+                .children(meta.map(|meta| {
+                    div()
+                        .type_step(text::SMALL)
+                        .text_color(ui.p.text_muted)
+                        .child(meta)
+                }))
+        };
+        let line_of = |section: Section| {
+            lines
+                .iter()
+                .find(|(known, _)| *known == section)
+                .map(|(_, line)| *line)
+        };
+        let mut list = div()
+            .w(SECTION_LIST_W)
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(space::S2)
+            .px(space::S4)
+            .py(space::S4)
+            .hairline_r(ui.p.border)
+            .child(
+                div()
+                    .px(space::S4)
+                    .pb(space::S2)
+                    .type_step(text::SMALL_STRONG)
+                    .text_color(ui.p.text_muted)
+                    .child("Project config"),
+            );
+        for (section, glyph) in [
+            (Section::Overview, Glyph::Layers),
+            (Section::Services, Glyph::Container),
+            (Section::Lifecycle, Glyph::Restart),
+            (Section::Settings, Glyph::ListFilter),
+            (Section::Requirements, Glyph::Key),
+        ] {
+            let meta = if section == Section::Services && legacy && source {
+                Some("compose".to_owned())
+            } else if source {
+                line_of(section).map(|line| format!("line {line}"))
+            } else {
+                None
+            };
+            let line = line_of(section);
+            list = list.child(row(section, glyph, meta, ui).on_click(cx.listener(
+                move |app, _, _, cx| {
+                    app.config.section = section;
+                    if app.config.mode == Mode::Source {
+                        app.config.pending_line = line;
+                    }
+                    cx.notify();
+                },
+            )));
+        }
+        list = list
+            .child(div().my(space::S4).mx(space::S4).h(px(1.)).bg(ui.p.border))
+            .child(
+                row(
+                    Section::NotCommitted,
+                    Glyph::FileText,
+                    (not_committed > 0).then(|| not_committed.to_string()),
+                    ui,
+                )
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.config.section = Section::NotCommitted;
+                    app.config.mode = Mode::Form;
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("config-env-values")
+                    .h(px(28.))
+                    .px(space::S4)
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(ui.p.surface_1))
+                    .child(icon(Glyph::ExternalLink, px(14.), ui.p.text_secondary))
+                    .child(
+                        div()
+                            .flex_1()
+                            .type_step(text::BODY)
+                            .text_color(ui.p.text_primary)
+                            .child("Env values"),
+                    )
+                    .child(icon(Glyph::ChevronRight, px(14.), ui.p.text_muted))
+                    .on_click(cx.listener(|app, _, _, cx| app.set_tab(ENV_TAB, cx))),
+            );
+        list.into_any_element()
+    }
+
+    /// The section under the Source cursor.
+    fn config_cursor_section(&self, cx: &Context<Self>) -> Option<Section> {
+        let editor = self.config.editor.as_ref()?;
+        let position = editor.state.read(cx).cursor_position();
+        let text = &editor.text;
+        let offset = json::line_start(text, position.line as usize + 1)
+            + text[json::line_start(text, position.line as usize + 1)..]
+                .chars()
+                .take(position.character as usize)
+                .map(char::len_utf8)
+                .sum::<usize>();
+        let root = json::parse(text).ok()?;
+        sections::at_offset(&root, offset)
+    }
+
+    fn config_ready(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let bar = self.config_bar(ui, cx);
+        let read_only = self.config.buffer().is_some_and(Buffer::read_only);
+        let body = if self.config.mode == Mode::Source {
+            self.config_source(ui, window, cx)
+        } else {
+            self.config_form(ui, cx)
+        };
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .px(space::S8)
-            .pb(space::S5)
-            .gap(space::S4)
+            .px(space::S7)
             .child(bar)
             .when(read_only, |d| {
-                d.child(muted("This checkout is read-only.", ui))
+                d.child(
+                    muted(
+                        "This checkout is read-only. You can look, copy and open files, but not save.",
+                        ui,
+                    )
+                    .pb(space::S4),
+                )
             })
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-            .children(self.config_dock(ui, cx))
+            .child(div().flex().flex_col().flex_1().min_h_0().pb(space::S7).child(body))
             .into_any_element()
     }
 
-    fn config_dock(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn config_bar(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
         let pane = &self.config;
-        if pane.conflict {
-            return Some(
-                card(ui)
-                    .px(space::S4)
-                    .py(space::S3)
+        let path = pane.file.clone();
+        let committed = if self.changes_count() == 0 {
+            "committed"
+        } else {
+            "not committed"
+        };
+        let meta = format!("{} · {committed}", pane.relative_path());
+        let segment = |id: &'static str, label: &'static str, glyph: Glyph, mode: Mode, ui: &Ui| {
+            let selected = pane.mode == mode;
+            div()
+                .id(id)
+                .w(SEGMENT_W)
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(space::S2)
+                .cursor_pointer()
+                .type_step(if selected {
+                    text::BODY_STRONG
+                } else {
+                    text::BODY
+                })
+                .text_color(if selected {
+                    ui.p.text_primary
+                } else {
+                    ui.p.text_secondary
+                })
+                .when(selected, |d| d.bg(ui.p.selection))
+                .child(icon(glyph, px(14.), ui.p.text_secondary))
+                .child(label)
+        };
+        div()
+            .h(BAR_H)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(space::S4)
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .gap(space::S3)
-                    .child("Changed outside Hack")
+                    .gap(space::S4)
+                    .child(icon(Glyph::FileText, px(14.), ui.p.text_secondary))
                     .child(
-                        action_button("config-reload", Glyph::Restart, "Reload", true, ui)
-                            .on_click(cx.listener(|app, _, _, cx| app.reload_config(cx))),
+                        div()
+                            .type_step(text::HEADLINE)
+                            .text_color(ui.p.text_primary)
+                            .child(pane.file_name()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .type_step(text::SMALL)
+                    .text_color(ui.p.text_muted)
+                    .child(meta),
+            )
+            .child(
+                action_button("config-copy-path", Glyph::Copy, "Copy path", true, ui)
+                    .w(PAIRED_W)
+                    .justify_center()
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()))
+                    }),
+            )
+            .child(
+                self.editor_button(pane.file.clone(), ui, cx)
+                    .w(PAIRED_W)
+                    .justify_center(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .hairline(ui.p.border_strong)
+                    .child(
+                        segment(
+                            "config-mode-form",
+                            "Form",
+                            Glyph::ListFilter,
+                            Mode::Form,
+                            ui,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.config.mode = Mode::Form;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        segment(
+                            "config-mode-source",
+                            "Source",
+                            Glyph::Braces,
+                            Mode::Source,
+                            ui,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            let line = app.config_section_line();
+                            app.open_config_source_at(line, cx);
+                        })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn config_section_line(&self) -> Option<usize> {
+        let buffer = self.config.buffer()?;
+        let root = buffer.tree()?.ok()?;
+        sections::start_lines(buffer.draft(), &root)
+            .into_iter()
+            .find(|(section, _)| *section == self.config.section)
+            .map(|(_, line)| line)
+    }
+
+    /// Form: the selected section, read from the draft. Values the form
+    /// can't edit yet show with "Edit in Source", which always can.
+    fn config_form(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        let pane = &self.config;
+        let Some(buffer) = pane.buffer() else {
+            return div().into_any_element();
+        };
+        if pane.section == Section::NotCommitted {
+            return div()
+                .id("config-not-committed")
+                .flex_1()
+                .overflow_y_scroll()
+                .child(self.changes_view(ui, cx))
+                .into_any_element();
+        }
+        if buffer.format() == Format::Text {
+            return state_block(
+                "hack.toml",
+                format!(
+                    "{} is shown in Source",
+                    buffer
+                        .path()
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(TOML_FILE)
+                ),
+                ui,
+            )
+            .child(muted(
+                "The form reads hack.config.json. Edit this file in Source.",
+                ui,
+            ))
+            .child(self.source_link("config-open-source-text", None, ui, cx))
+            .into_any_element();
+        }
+        let root = match buffer.tree() {
+            Some(Ok(root)) => root,
+            Some(Err(error)) if !buffer.is_dirty() => {
+                // The file on disk doesn't parse: the Can't read state.
+                return state_block(
+                    "Can't read",
+                    format!("{} has a syntax error", pane.file_name()),
+                    ui,
+                )
+                .child(error_line(error.to_string(), ui))
+                .child(muted("Running copies keep the last good config.", ui))
+                .child(
+                    div()
+                        .flex()
+                        .gap(space::S4)
+                        .child(self.source_link(
+                            "config-cant-read-source",
+                            Some(error.line),
+                            ui,
+                            cx,
+                        ))
+                        .child(
+                            self.editor_button(pane.file.clone(), ui, cx)
+                                .w(PAIRED_W)
+                                .justify_center(),
+                        ),
+                )
+                .into_any_element();
+            }
+            Some(Err(error)) => {
+                // Mid-edit in Source: Form waits, nothing is lost.
+                return div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .py(space::S4)
+                    .child(muted(
+                        format!(
+                            "Source has a syntax error on line {}. Fix it to use Form.",
+                            error.line
+                        ),
+                        ui,
+                    ))
+                    .child(
+                        text_link("config-form-show-source", "Show in Source", ui).on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.open_config_source_at(Some(error.line), cx)
+                            }),
+                        ),
+                    )
+                    .into_any_element();
+            }
+            None => return div().into_any_element(),
+        };
+        let kind = DocKind::detect(&root);
+        let section = pane.section;
+        let members: Vec<(String, String, usize)> = if section == Section::Overview {
+            Section::EDITABLE[1..]
+                .iter()
+                .map(|section| {
+                    let keys = sections::keys(&root, *section);
+                    let line = keys
+                        .first()
+                        .map(|member| json::line_col(buffer.draft(), member.key_span.start).0);
+                    let summary = if keys.is_empty() {
+                        if *section == Section::Services && kind == DocKind::Legacy {
+                            "in docker-compose.yml".to_owned()
+                        } else {
+                            "nothing set".to_owned()
+                        }
+                    } else {
+                        keys.iter()
+                            .map(|member| member.key.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    (section.title().to_owned(), summary, line.unwrap_or(1))
+                })
+                .collect()
+        } else {
+            sections::keys(&root, section)
+                .into_iter()
+                .map(|member| {
+                    (
+                        member.key.clone(),
+                        value_summary(&member.value),
+                        json::line_col(buffer.draft(), member.key_span.start).0,
+                    )
+                })
+                .collect()
+        };
+        let issues = pane.all_issues();
+        let mut rows = div().flex().flex_col();
+        if members.is_empty() {
+            rows = rows.child(
+                div()
+                    .py(space::S4)
+                    .child(muted(empty_section_note(section, kind), ui)),
+            );
+        }
+        for (index, (label, summary, line)) in members.into_iter().enumerate() {
+            let problem = (section != Section::Overview)
+                .then(|| {
+                    issues.iter().find(|issue| {
+                        issue.severity == Severity::Error
+                            && matches!(
+                                issue.path.as_ref().and_then(|path| path.0.first()),
+                                Some(json::Segment::Key(key)) if *key == label
+                            )
+                    })
+                })
+                .flatten()
+                .cloned();
+            let jump = problem
+                .as_ref()
+                .and_then(|issue| issue.line)
+                .unwrap_or(line);
+            rows = rows.child(
+                div()
+                    .min_h(px(36.))
+                    .py(space::S4)
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .hairline_b(ui.p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space::S6)
+                            .child(
+                                div()
+                                    .w(px(200.))
+                                    .flex_shrink_0()
+                                    .type_step(text::BODY_STRONG)
+                                    .text_color(ui.p.text_primary)
+                                    .child(label),
+                            )
+                            .child(
+                                mono(summary, ui)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(ui.p.text_secondary),
+                            )
+                            .child(
+                                text_link(("config-form-source", index), "Edit in Source", ui)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        app.open_config_source_at(Some(jump), cx)
+                                    })),
+                            ),
+                    )
+                    .children(problem.map(|issue| error_line(issue.message, ui))),
+            );
+        }
+        div()
+            .id("config-form")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .pb(space::S4)
+                    .child(
+                        div()
+                            .type_step(text::HEADLINE)
+                            .text_color(ui.p.text_primary)
+                            .child(section.title()),
+                    )
+                    .child(muted(section_note(section, kind), ui)),
+            )
+            .child(rows)
+            .into_any_element()
+    }
+
+    fn source_link(
+        &self,
+        id: &'static str,
+        line: Option<usize>,
+        ui: &Ui,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        action_button(id, Glyph::Braces, "Open Source", true, ui)
+            .w(PAIRED_W)
+            .justify_center()
+            .on_click(cx.listener(move |app, _, _, cx| app.open_config_source_at(line, cx)))
+    }
+
+    fn config_source(
+        &mut self,
+        ui: &Ui,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(buffer) = self.config.buffer() else {
+            return div().into_any_element();
+        };
+        let draft = buffer.draft().to_owned();
+        let read_only =
+            buffer.read_only() || matches!(buffer.phase(), Phase::ChangedOutside | Phase::Deleted);
+        let file = buffer.path().to_owned();
+        let language = if buffer.format() == Format::Json {
+            "json"
+        } else {
+            "toml"
+        };
+        let reuse = self
+            .config
+            .editor
+            .as_ref()
+            .is_some_and(|editor| editor.file == file);
+        let editor = if reuse {
+            let editor = self.config.editor.as_mut().expect("checked above");
+            if editor.text != draft {
+                // Form, undo, revert or a reload changed the draft.
+                editor.text.clone_from(&draft);
+                let state = editor.state.clone();
+                state.update(cx, |state, cx| state.set_value(draft.clone(), window, cx));
+            }
+            editor.state.clone()
+        } else {
+            let state = cx.new(|cx| {
+                let mut state = EditorState::new(window, cx).language(language);
+                state.set_value(draft.clone(), window, cx);
+                state
+            });
+            let subscription = cx.subscribe(&state, |app, state, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let text = state.read(cx).value().to_string();
+                    app.queue_source_text(text, cx);
+                }
+            });
+            self.config.editor = Some(SourceEditor {
+                file,
+                state: state.clone(),
+                text: draft.clone(),
+                _subscription: subscription,
+            });
+            state
+        };
+        let diagnostics: Vec<_> = self
+            .config
+            .all_issues()
+            .into_iter()
+            .filter_map(|issue| {
+                let line = u32::try_from(issue.line?.saturating_sub(1)).ok()?;
+                Some(
+                    gpui_kit::base::input::Diagnostic::new(
+                        Position::new(line, 0)..Position::new(line.saturating_add(1), 0),
+                        issue.message,
+                    )
+                    .with_severity(match issue.severity {
+                        Severity::Error => gpui_kit::base::input::DiagnosticSeverity::Error,
+                        Severity::Warning => gpui_kit::base::input::DiagnosticSeverity::Warning,
+                    }),
+                )
+            })
+            .collect();
+        editor.update(cx, |state, _| {
+            if let Some(list) = state.diagnostics_mut() {
+                list.clear();
+                list.extend(diagnostics);
+            }
+        });
+        if let Some(line) = self.config.pending_line.take() {
+            let line = u32::try_from(line.saturating_sub(1)).unwrap_or(u32::MAX);
+            editor.update(cx, |state, cx| {
+                state.set_cursor_position(Position::new(line, 0), window, cx);
+                state.focus(window, cx);
+            });
+        }
+        let first = self
+            .config
+            .all_issues()
+            .into_iter()
+            .find(|issue| issue.severity == Severity::Error && issue.line.is_some());
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(space::S4)
+            .children(first.map(|issue| {
+                let line = issue.line.unwrap_or(1);
+                let message = if issue.message.starts_with("Line ") {
+                    issue.message
+                } else {
+                    format!("Line {line}: {}", issue.message)
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .child(error_line(message, ui))
+                    .child(text_link("config-source-show-line", "Show", ui).on_click(
+                        cx.listener(move |app, _, _, cx| app.open_config_source_at(Some(line), cx)),
+                    ))
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(4.))
+                    .overflow_hidden()
+                    .bg(ui.p.surface_1)
+                    .child(
+                        Editor::new(&editor)
+                            .readonly(read_only)
+                            .appearance(false)
+                            .bordered(false)
+                            .h(relative(1.))
+                            .aria_label(self.config.file_name()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Source keystrokes reach the draft after a short pause.
+    fn queue_source_text(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(editor) = self.config.editor.as_mut() else {
+            return;
+        };
+        if editor.text == text {
+            return;
+        }
+        editor.text.clone_from(&text);
+        self.config.source_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SOURCE_DEBOUNCE).await;
+            let _ = this.update(cx, |app, cx| {
+                app.config.source_task = None;
+                app.edit_config(cx, |buffer| buffer.set_text(&text));
+            });
+        }));
+    }
+
+    /// The bottom dock: unsaved changes, problems, outside changes and the
+    /// save result. Paired buttons are the same size.
+    fn config_dock(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane = &self.config;
+        let buffer = pane.buffer()?;
+        if buffer.read_only() {
+            return None;
+        }
+        let name = pane.file_name();
+        let dock = || {
+            div()
+                .h(DOCK_H)
+                .flex_shrink_0()
+                .px(space::S7)
+                .flex()
+                .items_center()
+                .gap(space::S6)
+                .hairline_t(ui.p.border)
+        };
+        match buffer.phase() {
+            Phase::ChangedOutside => {
+                let merge = buffer.merge_check();
+                let merge_note = match &merge {
+                    Ok(_) => {
+                        "It touched other keys than your edits, so Merge can keep both.".to_owned()
+                    }
+                    Err(MergeBlock::Conflicts(path)) => {
+                        format!("Both changed {path}, so Merge is off.")
+                    }
+                    Err(MergeBlock::SourceEdits) => {
+                        "You edited in Source, so Merge is off.".to_owned()
+                    }
+                    Err(MergeBlock::TheirsInvalid) => {
+                        "The file on disk doesn't parse, so Merge is off.".to_owned()
+                    }
+                    Err(MergeBlock::NoConflict) => String::new(),
+                };
+                return Some(
+                    dock()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    strong(
+                                        format!(
+                                            "{name} changed on disk. Nothing was saved. Pick one."
+                                        ),
+                                        ui,
+                                    )
+                                    .truncate(),
+                                )
+                                .child(muted(merge_note, ui).truncate()),
+                        )
+                        .child(
+                            action_button("config-reload", Glyph::Restart, "Reload", true, ui)
+                                .w(DOCK_BUTTON_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    let Some(buffer) = app.config.buffer_mut() else {
+                                        return;
+                                    };
+                                    let patch = buffer.reload();
+                                    if let Some(patch) = patch {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(patch));
+                                        app.config.copied_edits = true;
+                                    }
+                                    app.config.reloaded_at = Some(SystemTime::now());
+                                    app.config.refresh_issues();
+                                    app.queue_config_check(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            action_button("config-keep-mine", Glyph::Pencil, "Keep mine", true, ui)
+                                .w(DOCK_BUTTON_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.edit_config(cx, |buffer| {
+                                        buffer.keep_mine();
+                                    });
+                                })),
+                        )
+                        .child(
+                            action_button(
+                                "config-merge",
+                                Glyph::Layers,
+                                "Merge",
+                                merge.is_ok(),
+                                ui,
+                            )
+                            .w(DOCK_BUTTON_W)
+                            .justify_center()
+                            .when(merge.is_ok(), |button| {
+                                button.on_click(cx.listener(|app, _, _, cx| {
+                                    app.edit_config(cx, |buffer| {
+                                        let _ = buffer.merge();
+                                    });
+                                }))
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            Phase::Deleted => {
+                return Some(
+                    dock()
+                        .child(strong(format!("{name} isn't there any more."), ui).flex_1())
+                        .child(
+                            action_button("config-recreate", Glyph::Plus, "Recreate", true, ui)
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.edit_config(cx, |buffer| {
+                                        buffer.recreate();
+                                    });
+                                })),
+                        )
+                        .child(
+                            action_button("config-close", Glyph::Close, "Close", true, ui)
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    let file = app.config.file.clone();
+                                    app.config.buffers.remove(&file);
+                                    app.config.editor = None;
+                                    app.config.load = Load::Missing;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element(),
+                );
+            }
+            Phase::Clean | Phase::Dirty => {}
+        }
+        let issues = pane.all_issues();
+        let errors = issues
+            .iter()
+            .filter(|issue| issue.severity == Severity::Error)
+            .count();
+        let first_line = issues
+            .iter()
+            .find(|issue| issue.severity == Severity::Error)
+            .and_then(|issue| issue.line);
+        let dirty = buffer.is_dirty();
+        let problem = (errors > 0).then(|| {
+            let label = match (pane.mode, first_line) {
+                (Mode::Source, Some(line)) if errors == 1 => format!("Line {line} needs a fix"),
+                _ if errors == 1 => "1 problem needs a fix".to_owned(),
+                _ => format!("{errors} problems need a fix"),
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .child(error_line(label, ui))
+                .child(
+                    text_link("config-show-issue", "Show", ui)
+                        .on_click(cx.listener(|app, _, _, cx| app.show_config_issue(cx))),
+                )
+        });
+        let check = match &pane.cli {
+            CliState::Idle => None,
+            CliState::Checking => Some("Checking…".to_owned()),
+            CliState::Checked { at, result, .. } => Some(match result {
+                CliCheck::Valid => format!("Valid · checked {}", short_time(*at)),
+                CliCheck::Problems(_) => format!("Checked {}", short_time(*at)),
+                CliCheck::Unavailable(message) => message.clone(),
+            }),
+        };
+        if dirty {
+            let changed = buffer.changed_lines();
+            let lead = if buffer.overwrite_armed() {
+                format!("Saving replaces the changes on disk in {name}.")
+            } else {
+                format!(
+                    "{changed} unsaved {} in {name}",
+                    if changed == 1 { "change" } else { "changes" }
+                )
+            };
+            let can_save = pane.can_save();
+            let save = if can_save {
+                primary_button("config-save", Glyph::Check, "Save", ui)
+                    .on_click(cx.listener(|app, _, _, cx| app.save_config(cx)))
+            } else {
+                action_button("config-save", Glyph::Check, "Save", false, ui)
+            };
+            return Some(
+                dock()
+                    .child(strong(lead, ui).flex_shrink_0())
+                    .children(problem)
+                    .children(pane.error.clone().map(|error| error_line(error, ui)))
+                    .children(check.filter(|_| errors == 0).map(|check| muted(check, ui)))
+                    .child(div().flex_1())
+                    .child(
+                        action_button("config-revert", Glyph::Restart, "Revert", true, ui)
+                            .w(DOCK_BUTTON_W)
+                            .justify_center()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.edit_config(cx, Buffer::revert);
+                            })),
+                    )
+                    .child(save.w(DOCK_BUTTON_W).justify_center())
+                    .into_any_element(),
+            );
+        }
+        if let Some(at) = pane.saved_at {
+            let saved = match (&pane.cli, problem.is_some()) {
+                (_, true) => format!(
+                    "Saved {}. {errors} problem{} found",
+                    short_time(at),
+                    if errors == 1 { "" } else { "s" }
+                ),
+                _ => format!("Saved {}", short_time(at)),
+            };
+            return Some(
+                dock()
+                    .child(icon(Glyph::Check, px(14.), ui.p.text_primary))
+                    .child(strong(saved, ui))
+                    .children(problem)
+                    .children(check.filter(|_| errors == 0).map(|check| muted(check, ui)))
+                    .children(pane.error.clone().map(|error| error_line(error, ui)))
+                    .child(div().flex_1())
+                    .when(buffer.can_restore_previous(), |d| {
+                        d.child(
+                            text_link("config-restore-previous", "Restore previous version", ui)
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.edit_config(cx, |buffer| {
+                                        buffer.restore_previous();
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        action_button(
+                            "config-restart",
+                            Glyph::Restart,
+                            if pane.restarting {
+                                "Restarting…"
+                            } else {
+                                "Restart"
+                            },
+                            !pane.restarting,
+                            ui,
+                        )
+                        .w(DOCK_BUTTON_W)
+                        .justify_center()
+                        .on_click(cx.listener(|app, _, _, cx| app.restart_config(cx))),
+                    )
+                    .child(
+                        action_button("config-later", Glyph::Clock, "Later", true, ui)
+                            .w(DOCK_BUTTON_W)
+                            .justify_center()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                app.config.saved_at = None;
+                                cx.notify();
+                            })),
                     )
                     .into_any_element(),
             );
         }
-        let count = pane.draft.changes.len();
-        let error = pane.error.as_ref();
-        if count == 0 && error.is_none() {
+        // A file that doesn't parse on disk shows the Can't read state
+        // instead of a dock.
+        if buffer.syntax_error().is_some() && pane.error.is_none() {
             return None;
         }
-        let first = pane.issues().first().cloned();
-        let issue_label = first.as_ref().map(|issue| {
-            if pane.view == View::Source
-                && let Some(line) = issue.line
-            {
-                format!("Line {line} needs a fix")
-            } else {
-                let n = pane.issues().len();
-                format!(
-                    "{n} {} need{} a fix",
-                    if n == 1 { "field" } else { "fields" },
-                    if n == 1 { "s" } else { "" }
-                )
-            }
-        });
-        let can_save = pane.can_save();
-        let saved = if can_save {
-            primary_button("config-save", Glyph::Check, "Save", ui)
-                .on_click(cx.listener(|app, _, _, cx| app.save_config(cx)))
-        } else {
-            action_button(
-                "config-save",
-                Glyph::Check,
-                if pane.saving() { "Saving…" } else { "Save" },
-                false,
-                ui,
-            )
-        };
-        Some(
-            card(ui)
-                .px(space::S4)
-                .py(space::S3)
-                .flex()
-                .items_center()
-                .gap(space::S3)
-                .child(strong(
-                    format!("{count} unsaved {}", change_noun(count)),
-                    ui,
-                ))
-                .children(error.map(|error| warning(error.message.clone(), ui)))
-                .child(div().flex_1())
-                .children(first.zip(issue_label).map(|(issue, label)| {
-                    warning(label, ui)
-                        .id("config-jump-issue")
-                        .underline()
-                        .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.jump_config_issue(&issue, cx)),
-                        )
-                }))
-                .child(
-                    action_button(
-                        "config-revert",
-                        Glyph::Restart,
-                        "Revert",
-                        !pane.saving(),
-                        ui,
+        if problem.is_some() || pane.error.is_some() {
+            return Some(
+                dock()
+                    .children(problem)
+                    .children(pane.error.clone().map(|error| error_line(error, ui)))
+                    .into_any_element(),
+            );
+        }
+        let quiet = pane
+            .reloaded_at
+            .map(|at| {
+                if pane.copied_edits {
+                    format!(
+                        "Reloaded {} · your edits were copied as a patch",
+                        short_time(at)
                     )
-                    .w(px(96.))
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        if !app.config.saving() {
-                            app.config.revert_draft();
-                            cx.notify();
-                        }
-                    })),
-                )
-                .child(saved.w(px(96.)))
-                .into_any_element(),
-        )
-    }
-
-    fn config_failure(&self, message: String, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
-        state_card("Can’t read config", message, ui)
-            .child(
-                action_button("config-try", Glyph::Restart, "Reload", true, ui)
-                    .on_click(cx.listener(|app, _, _, cx| app.reload_config(cx))),
-            )
-            .into_any_element()
-    }
-
-    fn config_invalid(&self, report: &ConfigReport, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
-        let issue = report
-            .issues
-            .iter()
-            .find(|issue| issue.code == "E_CONFIG_PARSE")
-            .cloned();
-        let layer = issue
-            .as_ref()
-            .and_then(|issue| issue.layer.as_deref())
-            .and_then(|id| report.layer(id));
-        let title = layer.map_or_else(
-            || "Can’t read config".to_owned(),
-            |layer| format!("{} has a syntax error", layer.name()),
-        );
-        let detail = issue.as_ref().map_or_else(String::new, |issue| {
-            issue.line.map_or_else(
-                || issue.message.clone(),
-                |line| format!("Line {line} · {}", issue.message),
-            )
-        });
-        state_card(title, detail, ui)
-            .child(
-                div()
-                    .flex()
-                    .gap(space::S3)
-                    .children(issue.map(|issue| {
-                        action_button("config-error-source", Glyph::Logs, "Open source", true, ui)
-                            .w(STATE_ACTION_WIDTH)
-                            .justify_center()
-                            .on_click(
-                                cx.listener(move |app, _, _, cx| app.jump_config_issue(&issue, cx)),
-                            )
-                    }))
-                    .children(layer.filter(|layer| layer.exists).map(|layer| {
-                        self.editor_button(layer.file.clone(), ui, cx)
-                            .w(STATE_ACTION_WIDTH)
-                            .justify_center()
-                    })),
-            )
-            .child(muted("Running copies keep using the last good config.", ui))
-            .into_any_element()
+                } else {
+                    format!("Reloaded {}", short_time(at))
+                }
+            })
+            .or(check)?;
+        Some(dock().child(muted(quiet, ui)).into_any_element())
     }
 
     #[cfg(hack_terminal)]
@@ -949,14 +1747,10 @@ impl HackApp {
         };
         let selection = self.config.selection.clone();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        let epoch = self.model.source_epoch();
         let spec = match source.config_init_command() {
             Ok(spec) => spec,
             Err(message) => {
-                self.config.error = Some(ConfigError {
-                    message,
-                    ..ConfigError::unavailable()
-                });
+                self.config.error = Some(message);
                 cx.notify();
                 return;
             }
@@ -973,47 +1767,29 @@ impl HackApp {
                 expects_password: false,
             },
             move |app, completion, cx| {
-                if completion.exit == CommandExit::Code(0) {
-                    app.check_config_init(selection, source, epoch, completion.run, cx);
+                if completion.exit != CommandExit::Code(0) {
+                    return;
+                }
+                let found = config_path(&selection.root).exists()
+                    || selection.root.join(CONFIG_DIR).join(TOML_FILE).exists();
+                app.command_checked(
+                    completion.run,
+                    if found {
+                        Ok(())
+                    } else {
+                        Err("The checkout still has no Hack config.".into())
+                    },
+                    cx,
+                );
+                app.refresh_now_async(cx);
+                if app.config.selection == selection && app.tab == TAB {
+                    app.open_config(cx);
+                    app.load_config_copies(cx);
                 }
             },
             window,
             cx,
         );
-    }
-
-    #[cfg(hack_terminal)]
-    fn check_config_init(
-        &mut self,
-        selection: Selection,
-        source: std::sync::Arc<dyn hack_desktop_core::source::Source>,
-        epoch: u64,
-        run: crate::command_control::CommandRunId,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |app, cx| {
-            let target = selection.clone();
-            let report = cx
-                .background_executor()
-                .spawn(async move { source.config_show(&target.root, &target.target) })
-                .await;
-            let _ = app.update(cx, |app, cx| {
-                if app.model.source_epoch() != epoch {
-                    return;
-                }
-                let check = match &report {
-                    Ok(report) if report.state == ConfigState::Ready => Ok(()),
-                    _ => Err("The checkout’s Config is still unavailable.".into()),
-                };
-                app.command_checked(run, check, cx);
-                app.refresh_now_async(cx);
-                if app.config.selection == selection && app.tab == TAB {
-                    app.load_config(true, cx);
-                    app.load_config_copies(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     fn config_missing(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
@@ -1025,192 +1801,170 @@ impl HackApp {
         } else {
             action_button("config-init", Glyph::Play, "Run", false, ui)
         };
-        state_card(
-            "This folder has no .hack config",
-            "Set it up once and every worktree shares it.",
-            ui,
-        )
-        .child(
-            card(ui)
-                .px(space::S3)
-                .py(space::S2)
-                .flex()
-                .items_center()
-                .gap(space::S2)
-                .child(mono("hack init", ui).flex_1())
-                .child(
-                    run.w(px(76.))
-                        .on_click(cx.listener(|_app, _, _window, _cx| {
-                            #[cfg(hack_terminal)]
-                            _app.run_config_init(_window, _cx);
-                        })),
-                )
-                .child(
-                    action_button("config-init-copy", Glyph::Copy, "Copy", true, ui)
-                        .w(px(76.))
-                        .on_click(|_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string("hack init".into()))
-                        }),
-                ),
-        )
-        .child(muted(
-            "Run opens the terminal drawer and runs it there.",
-            ui,
-        ))
-        .children(
-            self.config
-                .error
-                .as_ref()
-                .map(|error| muted(error.message.clone(), ui)),
-        )
-        .into_any_element()
-    }
-
-    fn config_saved(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
-        let Some(saved) = &self.config.saved else {
-            return div().into_any_element();
-        };
-        let detail = if saved.restart_offered {
-            "This copy picks up the changes on its next restart."
-        } else if saved.changed.is_empty() {
-            "The files already match these settings."
-        } else {
-            "Env changes apply on the next start of each service."
-        };
-        state_card("Saved just now", detail, ui)
+        state_block("No config yet", "This folder has no Hack config", ui)
+            .child(muted(
+                "Set it up once. Every worktree of this repo shares it.",
+                ui,
+            ))
+            .child(
+                div()
+                    .h(px(36.))
+                    .px(space::S6)
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .hairline(ui.p.border_strong)
+                    .child(mono("hack init", ui)),
+            )
             .child(
                 div()
                     .flex()
-                    .gap(space::S3)
-                    .when(saved.restart_offered, |row| {
-                        row.child(
-                            action_button(
-                                "config-restart",
-                                Glyph::Restart,
-                                if self.config.restarting {
-                                    "Restarting…"
-                                } else {
-                                    "Restart now"
-                                },
-                                !self.config.restarting,
-                                ui,
-                            )
-                            .w(STATE_ACTION_WIDTH)
-                            .justify_center()
-                            .on_click(cx.listener(|app, _, _, cx| app.restart_config(cx))),
-                        )
-                    })
+                    .gap(space::S4)
+                    .child(run.w(PAIRED_W).justify_center().on_click(cx.listener(
+                        |_app, _, _window, _cx| {
+                            #[cfg(hack_terminal)]
+                            _app.run_config_init(_window, _cx);
+                        },
+                    )))
                     .child(
-                        action_button("config-view-changes", Glyph::Eye, "View changes", true, ui)
-                            .w(STATE_ACTION_WIDTH)
+                        action_button("config-init-copy", Glyph::Copy, "Copy", true, ui)
+                            .w(PAIRED_W)
                             .justify_center()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                if let Some(id) = app
-                                    .config
-                                    .saved
-                                    .as_ref()
-                                    .and_then(|saved| saved.changed.first())
-                                {
-                                    app.config.file.clone_from(id);
-                                }
-                                app.config.view = View::Source;
-                                cx.notify();
-                            })),
+                            .on_click(|_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string("hack init".into()))
+                            }),
                     ),
+            )
+            .child(muted("Run opens the terminal drawer.", ui))
+            .children(
+                self.config
+                    .error
+                    .as_ref()
+                    .map(|error| error_line(error.clone(), ui)),
             )
             .into_any_element()
     }
-}
 
-pub(crate) fn config_tab(
-    id: impl Into<gpui_kit::ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-    ui: &Ui,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .relative()
-        .h(px(30.))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .type_step(if selected {
-            text::BODY_STRONG
-        } else {
-            text::BODY
-        })
-        .text_color(if selected {
-            ui.p.text_primary
-        } else {
-            ui.p.text_muted
-        })
-        .child(label.into())
-        .when(selected, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.))
-                    .rounded(px(1.))
-                    .bg(ui.p.text_primary),
-            )
-        })
-}
-
-fn picker<T: Clone + 'static>(
-    id: &'static str,
-    label: String,
-    choices: Vec<(String, T)>,
-    cx: &Context<HackApp>,
-    select: impl Fn(&mut HackApp, T, &mut Context<HackApp>) + Clone + 'static,
-) -> AnyElement {
-    let view = cx.entity().downgrade();
-    Button::new(id)
-        .outline()
-        .label(format!("{label}  ⌄"))
-        .dropdown_menu(move |mut menu, _, _| {
-            for (label, value) in &choices {
-                let view = view.clone();
-                let select = select.clone();
-                let value = value.clone();
-                menu = menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
-                    let _ = view.update(cx, |app, cx| select(app, value.clone(), cx));
-                }));
+    fn editor_button(
+        &self,
+        file: PathBuf,
+        ui: &Ui,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        action_button(
+            "config-open-editor",
+            Glyph::ExternalLink,
+            "Open in editor",
+            true,
+            ui,
+        )
+        .on_click(cx.listener(move |app, _, _, cx| {
+            if !app.live {
+                return;
             }
-            menu
-        })
-        .into_any_element()
+            let path = file.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if !path.is_absolute() {
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    let _ = std::process::Command::new("/usr/bin/open")
+                        .arg("-t")
+                        .arg(path)
+                        .status();
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = std::process::Command::new("xdg-open").arg(path).status();
+                })
+                .detach();
+        }))
+    }
 }
 
-fn card(ui: &Ui) -> gpui_kit::Div {
-    div().border_1().border_color(ui.p.border).rounded(px(8.))
+fn section_note(section: Section, kind: DocKind) -> &'static str {
+    match (section, kind) {
+        (Section::Overview, _) => "What this file sets, by section.",
+        (Section::Services, DocKind::Native) => "Services, jobs and routes in this file.",
+        (Section::Services, DocKind::Legacy) => {
+            "This project keeps services and routes in docker-compose.yml."
+        }
+        (Section::Lifecycle, _) => "What runs before, during and after hack up and hack down.",
+        (Section::Settings, _) => "Options this project sets.",
+        (Section::Requirements, _) => "Tools and logins this project needs.",
+        (Section::NotCommitted, _) => "Hack files changed since the last commit.",
+    }
 }
 
-fn state_card(
+fn empty_section_note(section: Section, kind: DocKind) -> &'static str {
+    match (section, kind) {
+        (Section::Services, DocKind::Legacy) => {
+            "Nothing here. Services and routes are in docker-compose.yml."
+        }
+        _ => "This file doesn't set anything here yet.",
+    }
+}
+
+/// A short, copyable rendering of a value for a form row.
+fn value_summary(node: &Node) -> String {
+    match &node.kind {
+        json::Kind::Object(members) => {
+            let keys: Vec<&str> = members.iter().map(|member| member.key.as_str()).collect();
+            if keys.is_empty() {
+                "{}".into()
+            } else {
+                keys.join(", ")
+            }
+        }
+        json::Kind::Array(items) => format!(
+            "{} item{}",
+            items.len(),
+            if items.len() == 1 { "" } else { "s" }
+        ),
+        _ => node.to_value().to_string(),
+    }
+}
+
+fn state_block(
+    label: impl Into<SharedString>,
     title: impl Into<SharedString>,
-    detail: impl Into<SharedString>,
     ui: &Ui,
 ) -> gpui_kit::Div {
-    card(ui)
+    div()
         .max_w(px(480.))
-        .p(space::S6)
+        .px(space::S7)
+        .py(space::S7)
         .flex()
         .flex_col()
-        .gap(space::S4)
-        .child(div().type_step(text::TITLE).child(title.into()))
-        .child(div().type_step(text::BODY).child(detail.into()))
+        .gap(space::S6)
+        .child(
+            div()
+                .type_step(text::MICRO)
+                .text_color(ui.p.text_muted)
+                .child(label.into().to_uppercase()),
+        )
+        .child(
+            div()
+                .type_step(text::HEADLINE)
+                .text_color(ui.p.text_primary)
+                .child(title.into()),
+        )
 }
 
-fn config_loading(ui: &Ui) -> AnyElement {
+fn config_loading(instance: &str, ui: &Ui) -> AnyElement {
     div()
+        .px(space::S7)
+        .py(space::S7)
         .flex()
         .flex_col()
-        .gap(space::S3)
-        .child(muted("Reading project config…", ui))
-        .children((0..5).map(|_| card(ui).h(px(46.)).w(px(230.))))
+        .gap(space::S7)
+        .child(muted(format!("Reading config for {instance}…"), ui))
+        .children((0..5).map(|row| {
+            div()
+                .flex()
+                .gap(space::S6)
+                .child(skeleton(120. + (row % 2) as f32 * 24., ui))
+                .child(skeleton(200., ui))
+        }))
         .into_any_element()
 }
 
@@ -1219,10 +1973,6 @@ fn muted(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {
         .type_step(text::SMALL)
         .text_color(ui.p.text_muted)
         .child(label.into())
-}
-
-fn change_noun(count: usize) -> &'static str {
-    if count == 1 { "change" } else { "changes" }
 }
 
 fn strong(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {
@@ -1239,145 +1989,117 @@ fn mono(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {
         .child(label.into())
 }
 
-fn warning(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {
+/// A calm inline error: the glyph and text in the error colour, no box.
+fn error_line(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {
     div()
         .flex()
         .items_center()
         .gap(space::S2)
         .type_step(text::SMALL)
         .text_color(ui.p.states.failed.fg)
-        .child(icon(Glyph::CircleAlert, px(13.), ui.p.states.failed.fg))
+        .child(icon(Glyph::CircleAlert, px(14.), ui.p.states.failed.fg))
         .child(label.into())
 }
 
-fn chip(label: impl Into<SharedString>, active: bool, ui: &Ui) -> gpui_kit::Div {
-    mono(label, ui)
+fn text_link(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<SharedString>,
+    ui: &Ui,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
         .flex_shrink_0()
-        .px(px(4.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if active {
-            ui.p.text_primary
-        } else {
-            ui.p.border
-        })
-}
-
-fn setting<'a>(project: &'a Value, key: &str) -> &'a Value {
-    key.split('.').fold(project, |value, part| &value[part])
+        .type_step(text::SMALL_STRONG)
+        .text_color(ui.p.text_primary)
+        .underline()
+        .cursor_pointer()
+        .child(label.into())
 }
 
 #[cfg(test)]
 mod tests {
+    use hack_desktop_core::config_edit::{JsonPath, Op};
+    use serde_json::json;
+
     use super::*;
 
-    fn select(pane: &mut ConfigPane, selection: &Selection) {
-        pane.stash_draft();
-        pane.selection = selection.clone();
-        pane.error = None;
-        pane.restore_draft();
-    }
-
-    fn stage_name(pane: &mut ConfigPane) {
-        pane.stage(
-            "name".into(),
-            Some(ConfigChange::Project {
-                layer: "1".into(),
-                path: "name".into(),
-                value: Value::String("storefront".into()),
-            }),
-        );
+    fn pane_with(text: &str) -> ConfigPane {
+        let path = PathBuf::from("/work/acme-web/.hack/hack.config.json");
+        let mut pane = ConfigPane {
+            file: path.clone(),
+            load: Load::Ready,
+            ..ConfigPane::default()
+        };
+        pane.buffers
+            .insert(path.clone(), Buffer::from_text(&path, Format::Json, text));
+        pane.refresh_issues();
+        pane
     }
 
     #[test]
-    fn a_pending_save_preserves_its_draft_and_failure_across_project_switches() {
-        let mut pane = ConfigPane::default();
-        let storefront = Selection {
-            root: "/storefront".into(),
-            ..Selection::default()
-        };
-        let other = Selection {
-            root: "/other".into(),
-            ..Selection::default()
-        };
-        select(&mut pane, &storefront);
-        stage_name(&mut pane);
-        let operation = pane.begin_save(1);
-
-        select(&mut pane, &other);
-        select(&mut pane, &storefront);
-        assert!(pane.saving());
-        select(&mut pane, &other);
-        assert!(!pane.finish_save(&storefront, operation, Err(ConfigError::unavailable())));
-        select(&mut pane, &storefront);
-        assert!(!pane.saving());
-        assert!(pane.draft.changes.contains_key("name"));
-        assert_eq!(
-            pane.error.as_ref().map(|e| e.code.as_str()),
-            Some("E_UNAVAILABLE")
-        );
-
-        stage_name(&mut pane);
-        let retry = pane.begin_save(1);
-        let saved = ConfigSaved {
-            changed: vec!["1".into()],
-            restart_offered: true,
-        };
-        assert!(!pane.finish_save(&storefront, operation, Ok(saved.clone())));
-        assert!(pane.draft.changes.contains_key("name"));
-        assert!(pane.finish_save(&storefront, retry, Ok(saved)));
-        assert!(pane.draft.changes.is_empty());
+    fn save_stays_off_until_the_draft_is_dirty_and_valid() {
+        let mut pane = pane_with("{\n  \"name\": \"acme-web\"\n}\n");
+        assert!(!pane.can_save());
+        pane.buffer_mut()
+            .unwrap()
+            .edit(Op::Set {
+                path: JsonPath::parse("/lifecycle/up/before"),
+                value: json!([{ "name": "migrate", "run": "" }]),
+            })
+            .unwrap();
+        pane.refresh_issues();
+        assert!(pane.blocks_save());
+        assert!(!pane.can_save());
+        assert!(pane.section_has_error(Section::Lifecycle));
+        assert!(!pane.section_has_error(Section::Settings));
+        pane.buffer_mut()
+            .unwrap()
+            .edit(Op::Set {
+                path: JsonPath::parse("/lifecycle/up/before/0/run"),
+                value: json!("bun run db:migrate"),
+            })
+            .unwrap();
+        pane.refresh_issues();
+        assert!(pane.can_save());
     }
 
     #[test]
-    fn the_previous_cli_cannot_complete_a_new_installations_save() {
-        let mut pane = ConfigPane::default();
-        let first = Selection {
-            cli: Some("/cli/first/hack".into()),
-            ..Selection::default()
+    fn a_cli_problem_blocks_save_until_the_draft_changes() {
+        let mut pane = pane_with("{\n  \"schema_version\": 1,\n  \"name\": \"acme-web\"\n}\n");
+        pane.buffer_mut()
+            .unwrap()
+            .set_text("{\n  \"schema_version\": 1,\n  \"name\": \"acme\"\n}\n");
+        pane.refresh_issues();
+        pane.cli = CliState::Checked {
+            at: SystemTime::now(),
+            result: CliCheck::Problems(vec![Issue {
+                layer: validate::Layer::Cli,
+                severity: Severity::Error,
+                path: Some(JsonPath::parse("/name")),
+                line: Some(3),
+                message: "Use a project name.".into(),
+            }]),
+            after_save: false,
         };
-        let second = Selection {
-            cli: Some("/cli/second/hack".into()),
-            ..Selection::default()
-        };
-        select(&mut pane, &first);
-        stage_name(&mut pane);
-        let first_save = pane.begin_save(1);
-
-        pane.switch_cli(second.cli.clone());
-        select(&mut pane, &second);
-        stage_name(&mut pane);
-        let second_save = pane.begin_save(2);
-        assert!(!pane.finish_save(&first, first_save, Err(ConfigError::unavailable())));
-        assert!(pane.saving());
-        assert!(pane.draft.save_result.is_none());
-
-        pane.switch_cli(first.cli.clone());
-        select(&mut pane, &first);
-        assert!(!pane.saving());
-        assert!(pane.draft.changes.contains_key("name"));
-        assert!(pane.error.is_some());
-        assert!(!pane.finish_save(&second, second_save, Err(ConfigError::unavailable())));
+        assert!(!pane.can_save());
+        assert!(pane.section_has_error(Section::Settings));
+        pane.buffer_mut()
+            .unwrap()
+            .set_text("{\n  \"schema_version\": 1,\n  \"name\": \"acme-x\"\n}\n");
+        pane.refresh_issues();
+        assert!(matches!(pane.cli, CliState::Idle));
+        assert!(pane.can_save());
     }
 
     #[test]
-    fn reverting_a_failed_save_discards_its_error_with_the_draft() {
-        let mut pane = ConfigPane::default();
-        let first = pane.selection.clone();
-        stage_name(&mut pane);
-        let operation = pane.begin_save(1);
-        assert!(pane.finish_save(&first, operation, Err(ConfigError::unavailable())));
-        assert!(!pane.present_save());
-        assert!(pane.error.is_some());
-
-        pane.revert_draft();
-        let other = Selection {
-            root: "/other".into(),
-            ..Selection::default()
-        };
-        select(&mut pane, &other);
-        select(&mut pane, &first);
-        assert!(pane.draft.changes.is_empty());
-        assert!(pane.error.is_none());
+    fn drafts_survive_switching_the_cli() {
+        let mut pane = pane_with("{}\n");
+        pane.buffer_mut().unwrap().set_text("{\"name\": \"x\"}\n");
+        pane.switch_cli(None);
+        let kept = pane
+            .buffers
+            .get(Path::new("/work/acme-web/.hack/hack.config.json"))
+            .unwrap();
+        assert!(kept.is_dirty());
     }
 }

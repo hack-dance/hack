@@ -391,7 +391,8 @@ The 24 numbered requests (R1–R18) this design needs from the CLI and daemon ar
 | v0 | Window, sidebar, detail header, Services table, log tail, status bar, light/dark; Start, Stop, Restart, Open, follow logs; `--fixtures <state>`. Compose detail; native row state only. |
 | v0.1 | Logs tab, Doctor view, onboarding, Env tab (names), always-on and daemon states, upgrade flow; Homebrew cask; Linux tarball. |
 | Later | Menu bar popover (open/start/stop, "Pause always-on"); activity charts; env editing through `hack env set`; branch instances; resource graphs. |
-| Never | Edit Compose files or Hack config; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, editor or agent; remote/gateway/tickets; its own database. |
+| Config | Edit the project's `hack.config.json` (and, on a legacy project, its `docker-compose.yml`) directly on disk: text patches that keep the file's formatting, an atomic save that refuses when the file changed since it was read, and Reload, Keep mine or Merge when it did. The CLI only checks (`hack config validate`). Source edits only Hack's own files. Convert to Hack config. |
+| Never | Write the generated Compose output; export or bulk-reveal Hack's secret values, or read one except by name through the CLI when the user asks; install, start or manage Docker itself; ask for or store a password; an embedded terminal, general code editor or agent; remote/gateway/tickets; its own database. |
 
 Menu bar: gpui-kit 0.9.1 and GPUI have no tray or status item API (only the app
 menu, dock menu and in-window menus). The popover needs a separate crate such as

@@ -45,7 +45,9 @@ fn lines<'a>(a: &'a str, b: &'a str) -> Vec<Line<'a>> {
                 out.push(Line::Same(mid_a[i]));
                 i += 1;
                 j += 1;
-            } else if i < n && (j == m || table[(i + 1) * (m + 1) + j] >= table[i * (m + 1) + j + 1]) {
+            } else if i < n
+                && (j == m || table[(i + 1) * (m + 1) + j] >= table[i * (m + 1) + j + 1])
+            {
                 out.push(Line::Removed(mid_a[i]));
                 i += 1;
             } else {
@@ -64,8 +66,14 @@ pub fn changed_lines(a: &str, b: &str) -> usize {
         return 0;
     }
     let diff = lines(a, b);
-    let removed = diff.iter().filter(|line| matches!(line, Line::Removed(_))).count();
-    let added = diff.iter().filter(|line| matches!(line, Line::Added(_))).count();
+    let removed = diff
+        .iter()
+        .filter(|line| matches!(line, Line::Removed(_)))
+        .count();
+    let added = diff
+        .iter()
+        .filter(|line| matches!(line, Line::Added(_)))
+        .count();
     removed.max(added).max(1)
 }
 
@@ -73,8 +81,12 @@ pub fn changed_lines(a: &str, b: &str) -> usize {
 pub fn counts(a: &str, b: &str) -> (usize, usize) {
     let diff = lines(a, b);
     (
-        diff.iter().filter(|line| matches!(line, Line::Added(_))).count(),
-        diff.iter().filter(|line| matches!(line, Line::Removed(_))).count(),
+        diff.iter()
+            .filter(|line| matches!(line, Line::Added(_)))
+            .count(),
+        diff.iter()
+            .filter(|line| matches!(line, Line::Removed(_)))
+            .count(),
     )
 }
 
@@ -98,11 +110,23 @@ pub fn unified(name: &str, a: &str, b: &str) -> String {
             end = changed[index] + 1;
         }
         let end = (end + CONTEXT).min(diff.len());
-        let old_start = diff[..start].iter().filter(|line| !matches!(line, Line::Added(_))).count();
-        let new_start = diff[..start].iter().filter(|line| !matches!(line, Line::Removed(_))).count();
+        let old_start = diff[..start]
+            .iter()
+            .filter(|line| !matches!(line, Line::Added(_)))
+            .count();
+        let new_start = diff[..start]
+            .iter()
+            .filter(|line| !matches!(line, Line::Removed(_)))
+            .count();
         let hunk = &diff[start..end];
-        let old_len = hunk.iter().filter(|line| !matches!(line, Line::Added(_))).count();
-        let new_len = hunk.iter().filter(|line| !matches!(line, Line::Removed(_))).count();
+        let old_len = hunk
+            .iter()
+            .filter(|line| !matches!(line, Line::Added(_)))
+            .count();
+        let new_len = hunk
+            .iter()
+            .filter(|line| !matches!(line, Line::Removed(_)))
+            .count();
         out.push_str(&format!(
             "@@ -{},{old_len} +{},{new_len} @@\n",
             old_start + 1,

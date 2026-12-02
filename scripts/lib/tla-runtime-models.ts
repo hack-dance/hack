@@ -3057,6 +3057,37 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // apps/desktop/core/src/config_edit/buffer.rs: the desktop Config draft.
+    // A save replaces only the version the user saw (Base or the version
+    // chosen with Keep mine), a dirty draft is never reloaded quietly, and
+    // an unchanged draft writes nothing.
+    name: "config-draft",
+    module: "ConfigDraft",
+    states: 855,
+    invariant: "NoBlindOverwrite",
+    fields: ["draft = 2", "blind = TRUE", "base = 2", "disk = 2", "mine = -3"],
+    additionalControls: [
+      {
+        name: "quiet-reload-dirty",
+        negative: true,
+        invariant: "EditsKept",
+        fields: ["draft = 3", "base = 3", "mine = 2", "disk = 3"],
+      },
+      {
+        name: "keep-mine-any",
+        negative: true,
+        invariant: "NoBlindOverwrite",
+        fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 2"],
+      },
+      {
+        name: "noop-writes",
+        negative: true,
+        invariant: "NoopWritesNothing",
+        fields: ["draft = 1", "bogus = TRUE", "disk = 1"],
+      },
+    ],
+  },
+  {
     // src/lib/global-logging.ts and `hack global install/up`: the logging
     // stack is opt-in; a home that had it keeps it, a new one never starts
     // it unasked, and turning it off never removes its logs.

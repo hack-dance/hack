@@ -117,7 +117,9 @@ impl Member {
 
 impl Node {
     pub fn get(&self, path: &JsonPath) -> Option<&Node> {
-        path.0.iter().try_fold(self, |node, segment| node.child(segment))
+        path.0
+            .iter()
+            .try_fold(self, |node, segment| node.child(segment))
     }
 
     pub fn child(&self, segment: &Segment) -> Option<&Node> {
@@ -396,7 +398,9 @@ impl Parser<'_> {
         let mut run = self.at;
         loop {
             match self.peek() {
-                None => return Err(self.error(start, "this string never ends. Add the closing \".")),
+                None => {
+                    return Err(self.error(start, "this string never ends. Add the closing \"."));
+                }
                 Some(b'"') => {
                     out.push_str(&self.text[run..self.at]);
                     self.at += 1;
@@ -460,7 +464,8 @@ impl Parser<'_> {
             .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
             .ok_or_else(|| self.error(escape, "this \\u escape isn't valid."))?;
         self.at += 4;
-        u32::from_str_radix(digits, 16).map_err(|_| self.error(escape, "this \\u escape isn't valid."))
+        u32::from_str_radix(digits, 16)
+            .map_err(|_| self.error(escape, "this \\u escape isn't valid."))
     }
 
     fn object(&mut self, depth: usize) -> Result<Kind, SyntaxError> {
@@ -477,12 +482,11 @@ impl Parser<'_> {
             match self.peek() {
                 Some(b'"') => {}
                 Some(b'}') if !members.is_empty() => {
-                    return Err(self.error(
-                        self.at,
-                        "remove the comma before the closing brace.",
-                    ));
+                    return Err(self.error(self.at, "remove the comma before the closing brace."));
                 }
-                None => return Err(self.error(open, "this object never closes. Add the closing }.")),
+                None => {
+                    return Err(self.error(open, "this object never closes. Add the closing }."));
+                }
                 _ => return Err(self.error(self.at, "expected a key in double quotes.")),
             }
             let key_start = self.at;
@@ -523,7 +527,9 @@ impl Parser<'_> {
                         ),
                     ));
                 }
-                None => return Err(self.error(open, "this object never closes. Add the closing }.")),
+                None => {
+                    return Err(self.error(open, "this object never closes. Add the closing }."));
+                }
                 _ => return Err(self.error(self.at, "expected a comma or a closing brace.")),
             }
         }
@@ -542,10 +548,7 @@ impl Parser<'_> {
             self.skip_ws()?;
             match self.peek() {
                 Some(b']') if !items.is_empty() => {
-                    return Err(self.error(
-                        self.at,
-                        "remove the comma before the closing bracket.",
-                    ));
+                    return Err(self.error(self.at, "remove the comma before the closing bracket."));
                 }
                 None => {
                     return Err(self.error(open, "this list never closes. Add the closing ]."));
@@ -607,10 +610,25 @@ mod tests {
         assert!(error.message.starts_with("comments aren't allowed"));
 
         let trailing = "{\"a\": [1, 2,]}";
-        assert!(parse(trailing).unwrap_err().message.contains("closing bracket"));
+        assert!(
+            parse(trailing)
+                .unwrap_err()
+                .message
+                .contains("closing bracket")
+        );
         let trailing = "{\"a\": 1,}";
-        assert!(parse(trailing).unwrap_err().message.contains("closing brace"));
-        assert!(parse("{\"a\": 1, \"a\": 2}").unwrap_err().message.contains("twice"));
+        assert!(
+            parse(trailing)
+                .unwrap_err()
+                .message
+                .contains("closing brace")
+        );
+        assert!(
+            parse("{\"a\": 1, \"a\": 2}")
+                .unwrap_err()
+                .message
+                .contains("twice")
+        );
         assert!(parse("").is_err());
         assert!(parse("{} {}").is_err());
         assert!(parse("{\"a\": 01}").is_err());
@@ -619,7 +637,10 @@ mod tests {
     #[test]
     fn strings_decode_escapes_and_unicode() {
         let root = parse(r#"{"k": "a\"b\\cé😀 ñ"}"#).unwrap();
-        assert_eq!(root.get(&JsonPath::parse("/k")).unwrap().as_str(), Some("a\"b\\cé😀 ñ"));
+        assert_eq!(
+            root.get(&JsonPath::parse("/k")).unwrap().as_str(),
+            Some("a\"b\\cé😀 ñ")
+        );
     }
 
     #[test]

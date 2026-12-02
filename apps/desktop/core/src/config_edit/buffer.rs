@@ -337,8 +337,9 @@ impl Buffer {
         while let Some((parent, _)) = current.parent() {
             let created = self.created.iter().position(|created| created == &parent);
             let empty = json::parse(&self.draft).ok().and_then(|root| {
-                root.get(&parent)
-                    .map(|node| node.members().is_empty() && matches!(node.kind, json::Kind::Object(_)))
+                root.get(&parent).map(|node| {
+                    node.members().is_empty() && matches!(node.kind, json::Kind::Object(_))
+                })
             });
             match (created, empty) {
                 (Some(index), Some(true)) => {
@@ -425,7 +426,9 @@ impl Buffer {
         Ok(self.observe(state))
     }
 
-    fn observe(&mut self, state: DiskState) -> DiskCheck {
+    /// Apply a disk read made elsewhere (the app reads on a background
+    /// thread). Same rules as [`Self::check_disk`].
+    pub fn observe(&mut self, state: DiskState) -> DiskCheck {
         let DiskState::Present {
             bytes,
             hash,
@@ -441,7 +444,11 @@ impl Buffer {
             self.outside = None;
             return DiskCheck::Unchanged;
         }
-        if self.outside.as_ref().is_some_and(|outside| outside.hash == hash) {
+        if self
+            .outside
+            .as_ref()
+            .is_some_and(|outside| outside.hash == hash)
+        {
             return DiskCheck::Conflict;
         }
         let theirs = String::from_utf8_lossy(&bytes).into_owned();
@@ -625,7 +632,9 @@ impl Buffer {
         self.created.clear();
         self.untracked = false;
         if self.permissions.is_none() {
-            self.permissions = fs::metadata(&self.target).ok().map(|meta| meta.permissions());
+            self.permissions = fs::metadata(&self.target)
+                .ok()
+                .map(|meta| meta.permissions());
         }
         // Verify: another writer can win the tiny window between the compare
         // and the rename.
@@ -740,7 +749,10 @@ mod tests {
         assert_eq!(buffer.changed_lines(), 1);
         assert_eq!(buffer.save().unwrap(), Saved::Written { verified: true });
         let after = fs::read_to_string(&path).unwrap();
-        assert_eq!(after, ODD.replace("\"acme-web.example.test\"", "\"shop.example.test\""));
+        assert_eq!(
+            after,
+            ODD.replace("\"acme-web.example.test\"", "\"shop.example.test\"")
+        );
         assert_eq!(diff::changed_lines(ODD, &after), 1);
         assert_eq!(buffer.phase(), Phase::Clean);
         assert!(buffer.can_restore_previous());
@@ -748,7 +760,11 @@ mod tests {
 
         // A step edit deep inside an inline object keeps the odd spacing
         // around it.
-        set(&mut buffer, "/lifecycle/up/before/0/command", json!("bun run migrate"));
+        set(
+            &mut buffer,
+            "/lifecycle/up/before/0/command",
+            json!("bun run migrate"),
+        );
         buffer.save().unwrap();
         let after = fs::read_to_string(&path).unwrap();
         assert!(after.contains("{\"name\": \"migrate\",   \"command\": \"bun run migrate\"}"));
@@ -765,7 +781,10 @@ mod tests {
         let mut buffer = Buffer::open(&path, Format::Json).unwrap();
         set(&mut buffer, "/name", json!("shop"));
         buffer.save().unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[test]
@@ -866,7 +885,11 @@ mod tests {
         let path = dir.file(ODD);
         let mut buffer = Buffer::open(&path, Format::Json).unwrap();
         set(&mut buffer, "/dev_host", json!("shop.example.test"));
-        fs::write(&path, ODD.replace("acme-web.example.test", "other.example.test")).unwrap();
+        fs::write(
+            &path,
+            ODD.replace("acme-web.example.test", "other.example.test"),
+        )
+        .unwrap();
         buffer.check_disk().unwrap();
         assert_eq!(
             buffer.merge_check(),
@@ -884,17 +907,30 @@ mod tests {
                 value: json!({ "name": "seed", "command": "bun run seed" }),
             })
             .unwrap();
-        fs::write(&path, ODD.replace("db:migrate\"}", "db:migrate\"}, {\"name\": \"lint\", \"command\": \"x\"}")).unwrap();
+        fs::write(
+            &path,
+            ODD.replace(
+                "db:migrate\"}",
+                "db:migrate\"}, {\"name\": \"lint\", \"command\": \"x\"}",
+            ),
+        )
+        .unwrap();
         buffer.check_disk().unwrap();
         assert_eq!(
             buffer.merge_check(),
-            Err(MergeBlock::Conflicts(JsonPath::parse("/lifecycle/up/before")))
+            Err(MergeBlock::Conflicts(JsonPath::parse(
+                "/lifecycle/up/before"
+            )))
         );
 
         let mut buffer = Buffer::open(&dir.file(ODD), Format::Json).unwrap();
         let text = buffer.draft().replace("acme-web\"", "acme-x\"");
         buffer.set_text(&text);
-        fs::write(&path, ODD.replace("auto_branch\":true", "auto_branch\":false")).unwrap();
+        fs::write(
+            &path,
+            ODD.replace("auto_branch\":true", "auto_branch\":false"),
+        )
+        .unwrap();
         buffer.check_disk().unwrap();
         assert_eq!(buffer.merge_check(), Err(MergeBlock::SourceEdits));
     }
@@ -932,7 +968,11 @@ mod tests {
             assert_eq!(buffer.phase(), Phase::Dirty);
             // Retrying without the fault saves.
             buffer.save().unwrap();
-            assert!(fs::read_to_string(&path).unwrap().contains("shop.example.test"));
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("shop.example.test")
+            );
         }
     }
 
@@ -954,7 +994,9 @@ mod tests {
         let mut buffer = Buffer::open(&path, Format::Json).unwrap();
         set(&mut buffer, "/dev_host", json!("shop.example.test"));
         assert_eq!(
-            buffer.save_with(&RaceAfterRename(Cell::new(false))).unwrap(),
+            buffer
+                .save_with(&RaceAfterRename(Cell::new(false)))
+                .unwrap(),
             Saved::Written { verified: false }
         );
         assert_eq!(buffer.phase(), Phase::ChangedOutside);
@@ -989,7 +1031,9 @@ mod tests {
         assert_eq!(error.line, 2);
         assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
         assert!(matches!(
-            buffer.edit(Op::Remove { path: JsonPath::parse("/name") }),
+            buffer.edit(Op::Remove {
+                path: JsonPath::parse("/name")
+            }),
             Err(PatchError::Syntax(_))
         ));
     }
@@ -1021,7 +1065,9 @@ mod tests {
         buffer.remove(&JsonPath::parse("/sessions/mux")).unwrap();
         assert_eq!(buffer.draft(), ODD);
         // An object the user wrote stays, even when it ends up empty.
-        buffer.remove(&JsonPath::parse("/worktree/auto_branch")).unwrap();
+        buffer
+            .remove(&JsonPath::parse("/worktree/auto_branch"))
+            .unwrap();
         assert!(buffer.draft().contains("\"worktree\" :{}"));
     }
 

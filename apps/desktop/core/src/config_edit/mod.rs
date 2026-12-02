@@ -18,12 +18,15 @@
 //! - [`diff`]: line counts and the patch a Reload copies.
 
 pub mod buffer;
+pub mod clock;
 pub mod diff;
 pub mod disk;
 pub mod json;
 pub mod patch;
+pub mod sections;
 pub mod validate;
 
 pub use buffer::{Buffer, DiskCheck, Format, MergeBlock, OpenError, Phase, SaveError, Saved};
 pub use json::{JsonPath, Segment};
 pub use patch::{Op, PatchError};
+pub use sections::Section;

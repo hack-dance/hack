@@ -104,7 +104,10 @@ pub fn write_atomic(
 ) -> io::Result<()> {
     let temp = temp_path(target)?;
     faults.at(SaveStep::CreateTemp, target)?;
-    let file = OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
     let result = write_and_rename(file, &temp, target, bytes, permissions, faults);
     if result.is_err() {
         let _ = fs::remove_file(&temp);

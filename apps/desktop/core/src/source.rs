@@ -1048,11 +1048,11 @@ pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Optio
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
 
-fn trusted_tool_path_with(
+pub(crate) fn trusted_tool_path_with(
     path: &Path,
     uid: u32,
     directory: bool,
-    writable_dir: fn(&Path, &std::fs::Metadata) -> bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     if !crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir) {
@@ -1140,14 +1140,32 @@ pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path
 /// Wrappers exec the original absolute path so shims keep their normal $0.
 /// No credential/context values are stored. Drop removes only this owned scratch.
 #[derive(Debug)]
-struct ProbeTools {
+pub(crate) struct ProbeTools {
     dir: PathBuf,
     coverage: Option<&'static str>,
     unchecked: std::collections::BTreeSet<&'static str>,
+    refusals: std::collections::BTreeMap<&'static str, String>,
 }
 
 impl ProbeTools {
-    fn path(&self) -> &std::ffi::OsStr {
+    fn refused(&mut self, tool: &'static str, path: &Path, why: &str) {
+        self.unchecked.insert(tool);
+        self.refusals.entry(tool).or_insert_with(|| {
+            let name = if tool == "docker" { "Docker" } else { tool };
+            let fix = match why {
+                "the code signature verifier could not finish" | "Doctor could not pin the Docker executable" | "the application changed during verification" | "the signature cache is unavailable" =>
+                    "Check again after the application finishes installing or updating.",
+                "the application is not Docker Desktop or OrbStack" =>
+                    "Select a supported Docker CLI or an owner-controlled standalone CLI, then check again.",
+                "the code signature is missing or invalid" | "the code signature does not match the expected Developer ID" =>
+                    "Restore the signed installation from the publisher and check again.",
+                _ => "Choose an owner-controlled installation and check its permissions, then check again.",
+            };
+            format!("Found {name} at {} but didn’t run it because {why}. {fix}", path.display())
+        });
+    }
+
+    pub(crate) fn path(&self) -> &std::ffi::OsStr {
         self.dir.as_os_str()
     }
 }
@@ -1166,6 +1184,20 @@ fn trusted_probe_path_with_limits(
     path: &std::ffi::OsStr,
     max_dirs: usize,
     max_entries: usize,
+) -> Result<ProbeTools, String> {
+    scan_probe_path(
+        path,
+        max_dirs,
+        max_entries,
+        crate::signed_docker::pin_if_bundled,
+    )
+}
+
+pub(crate) fn scan_probe_path(
+    path: &std::ffi::OsStr,
+    max_dirs: usize,
+    max_entries: usize,
+    pin_docker: impl Fn(&Path, u32, &Path) -> Option<Result<(), &'static str>>,
 ) -> Result<ProbeTools, String> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1192,6 +1224,7 @@ fn trusted_probe_path_with_limits(
         dir,
         coverage: None,
         unchecked: std::collections::BTreeSet::new(),
+        refusals: Default::default(),
     };
     if trusted_tool_path(&tools.dir, uid, true).is_none() {
         return Err("Doctor tool scratch is not private".into());
@@ -1218,7 +1251,11 @@ fn trusted_probe_path_with_limits(
                 }
                 if !matches!(std::fs::symlink_metadata(p.join(tool)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 {
-                    tools.unchecked.insert(tool);
+                    tools.refused(
+                        tool,
+                        &p.join(tool),
+                        "its PATH directory is not owner-controlled",
+                    );
                 }
             }
             continue;
@@ -1245,6 +1282,17 @@ fn trusted_probe_path_with_limits(
             if names.contains(&name) {
                 continue;
             }
+            if name == "docker"
+                && let Some(result) = pin_docker(&p.join(&name), uid, &tools.dir)
+            {
+                match result {
+                    Ok(()) => {
+                        names.insert(name);
+                    }
+                    Err(reason) => tools.refused("docker", &p.join(&name), reason),
+                }
+                continue;
+            }
             if trusted_tool_path(&entry.path(), uid, false)
                 .is_none_or(|real| !trusted_interpreter(&real, uid, 4, true))
             {
@@ -1252,7 +1300,11 @@ fn trusted_probe_path_with_limits(
                     .iter()
                     .find(|tool| name == std::ffi::OsStr::new(**tool))
                 {
-                    tools.unchecked.insert(tool);
+                    tools.refused(
+                        tool,
+                        &p.join(&name),
+                        "its executable, link target or interpreter is not owner-controlled",
+                    );
                 }
                 continue;
             }
@@ -1317,9 +1369,13 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
         .copied()
         .collect::<Vec<_>>()
         .join(", ");
-    let note = format!(
+    let mut note = format!(
         "Doctor did not check tools: {names}; install location/target permissions or bounded PATH scan prevented validation"
     );
+    for message in tools.refusals.values() {
+        note.push('\n');
+        note.push_str(message);
+    }
     for run in runs.iter_mut() {
         if let Ok(report) = &mut run.result {
             for check in &mut report.checks {
@@ -1329,7 +1385,10 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
                     .any(|tool| crate::doctor_tools::affected(tool, &check.id))
                 {
                     check.status = "unknown".into();
-                    check.detail = "A required tool was filtered or not searched; this check could not be established".into();
+                    check.detail = tools.refusals.iter()
+                        .find(|(tool, _)| crate::doctor_tools::affected(tool, &check.id))
+                        .map(|(_, message)| message.clone())
+                        .unwrap_or_else(|| "A required tool was filtered or not searched; this check could not be established".into());
                 }
             }
         }
@@ -1344,6 +1403,23 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
         }],
         summary: vec![],
     }));
+    // A CLI with no usable Docker may omit the engine row entirely. Keep
+    // the refusal on the coverage run, separate from native backend evidence.
+    if let Some(reason) = tools.refusals.get("docker")
+        && !runs
+            .iter()
+            .filter(|r| r.project.is_none())
+            .filter_map(|r| r.result.as_ref().ok())
+            .any(|report| report.checks.iter().any(|c| c.id == "docker daemon"))
+        && let Ok(report) = &mut coverage.result
+    {
+        report.checks.push(crate::models::DoctorCheck {
+            id: "docker daemon".into(),
+            status: "unknown".into(),
+            detail: reason.clone(),
+            ..Default::default()
+        });
+    }
     coverage.probe_started = false;
     runs.push(coverage);
 }
@@ -1475,11 +1551,28 @@ impl LiveSource {
     ) -> Vec<DoctorRun> {
         let deadline = std::time::Instant::now() + budget;
         let native_pin = match crate::doctor_plugins::validate_helpers(&self.runner)
-            .and_then(|pin| crate::doctor_plugins::validate(discovery).map(|()| pin))
-        {
+            .map_err(|e| format!("Could not check Doctor executable discovery: {e}"))
+            .and_then(|pin| {
+                crate::doctor_plugins::validate(discovery)
+                    .map(|()| pin)
+                    .map_err(|reason| {
+                        crate::runner::resolve_on_path(
+                            "docker",
+                            self.runner.env_value("PATH").as_deref(),
+                        )
+                        .map_or_else(
+                            || format!("Docker preflight: {reason}"),
+                            |p| {
+                                format!(
+                                    "Found Docker at {} but didn’t run it because {reason}.",
+                                    p.display()
+                                )
+                            },
+                        )
+                    })
+            }) {
             Ok(pin) => pin,
-            Err(reason) => {
-                let why = format!("Could not check Doctor executable discovery: {reason}");
+            Err(why) => {
                 let report = crate::models::DoctorReport {
                     checks: vec![crate::models::DoctorCheck {
                         native_pool: None,
@@ -4362,6 +4455,43 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
     }
 
     #[test]
+    fn setup_names_a_refused_docker_even_if_machine_doctor_omitted_the_engine_row() {
+        for reason in [
+            "the code signature is missing or invalid",
+            "the code signature does not match the expected Developer ID",
+        ] {
+            let mut tools = trusted_probe_path(std::ffi::OsStr::new("")).unwrap();
+            tools.refused("docker", Path::new("/fixture/bin/docker"), reason);
+            let mut runs = vec![DoctorRun::machine(Ok(Default::default()))];
+            apply_tool_coverage(&mut runs, &tools);
+            let report = crate::setup::derive(
+                Ok("5.0.0"),
+                None,
+                None,
+                None,
+                &runs,
+                crate::setup::Platform::Mac,
+            );
+            let docker = report.cards.iter().find(|c| c.id == "docker").unwrap();
+            assert_eq!(docker.status, crate::setup::Status::Unknown);
+            assert!(
+                docker
+                    .detail
+                    .contains("Found Docker at /fixture/bin/docker")
+                    && docker.detail.contains(reason)
+                    && docker.detail.contains("publisher")
+            );
+            assert!(
+                runs.iter()
+                    .filter_map(|run| run.result.as_ref().ok())
+                    .flat_map(|r| &r.checks)
+                    .any(|check| check.id == "desktop tool coverage"
+                        && check.detail.contains(reason))
+            );
+        }
+    }
+
+    #[test]
     fn rejected_later_path_directory_cannot_invalidate_selected_tool() {
         use std::os::unix::fs::PermissionsExt;
         let hack = fake_hack("doctor-path-priority", "echo '{}'");
@@ -5008,6 +5138,16 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
             let card = view.cards().next().unwrap();
             assert_eq!(card.severity, crate::doctor::Severity::CouldNotCheck);
             assert!(card.detail.contains(reason), "{case}: {}", card.detail);
+            assert!(
+                card.detail
+                    .contains(&format!("Found Docker at {}", docker.display()))
+            );
+            if matches!(case, "file" | "symlink-hop") {
+                assert!(
+                    card.detail
+                        .contains(&plugins.join("docker-compose").display().to_string())
+                );
+            }
             assert!(!card.detail.contains("NOT_A_REAL_CREDENTIAL"));
             assert!(card.authored_remedy.is_none());
             assert!(!root.join("hack-ran").exists() && !root.join("plugin-ran").exists());

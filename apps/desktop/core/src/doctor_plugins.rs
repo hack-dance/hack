@@ -164,7 +164,7 @@ pub(crate) fn guarded_names_with(
     uid: u32,
     links_left: &mut usize,
     as_ancestor: bool,
-    writable_dir: fn(&Path, &std::fs::Metadata) -> bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> bool {
     if !path.is_absolute() {
         return false;
@@ -436,12 +436,12 @@ impl NativePin {
 
 /// Success proves only the documented Unix discovery inputs inspected here.
 /// It neither sandboxes plugin contents nor qualifies custom Docker builds.
-pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
+pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     if discovery.unsupported_extra_selector {
         return Err(
-            "DOCKER_CLI_PLUGIN_EXTRA_DIRS discovery is unsupported; Docker was not invoked",
+            "DOCKER_CLI_PLUGIN_EXTRA_DIRS discovery is unsupported; remove this selector and check again".into(),
         );
     }
     let config = discovery
@@ -449,7 +449,10 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
         .as_ref()
         .ok_or("Docker config selection is unknown")?;
     if present(config, uid)? && guarded_dir(config, uid).is_none() {
-        return Err("Docker config directory is not owner-controlled");
+        return Err(format!(
+            "Docker config {} is not owner-controlled. Correct its ownership and permissions, then check again",
+            config.display()
+        ));
     }
     let parsed = config_file(&config.join("config.json"), uid)?;
     local_endpoint(discovery, config, parsed.current_context.as_deref())?;
@@ -457,7 +460,7 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
     dirs.extend(parsed.extra_dirs.unwrap_or_default());
     dirs.extend(discovery.system_dirs.iter().cloned());
     if dirs.len() > 64 {
-        return Err("Docker plugin discovery exceeds 64 directories");
+        return Err("Docker plugin discovery exceeds 64 directories".into());
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut entries = 0;
@@ -466,14 +469,16 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
             continue;
         }
         let real = guarded_dir(&dir, uid)
-            .ok_or("Docker plugin directory or target is not owner-controlled")?;
+            .ok_or_else(|| {
+                format!("Docker plugin directory {} or its target is not owner-controlled. Select an owner-controlled plugin directory and check again", dir.display())
+            })?;
         if !seen.insert(real.clone()) {
             continue;
         }
         for entry in std::fs::read_dir(real).map_err(|_| "Docker plugin directory is unreadable")? {
             entries += 1;
             if entries > 8192 {
-                return Err("Docker plugin discovery exceeds 8192 entries");
+                return Err("Docker plugin discovery exceeds 8192 entries".into());
             }
             let entry = entry.map_err(|_| "Docker plugin entry is unreadable")?;
             if !entry.file_name().as_bytes().starts_with(b"docker-") {
@@ -485,9 +490,10 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
                 || trusted_tool_path(&entry.path(), uid, false)
                     .is_none_or(|real| !crate::source::trusted_interpreter(&real, uid, 4, true))
             {
-                return Err(
-                    "Docker plugin executable or symlink target is untrusted or unprovable",
-                );
+                return Err(format!(
+                    "Docker plugin {} or its symlink target is untrusted. Use an owner-controlled plugin installation and check again",
+                    entry.path().display()
+                ));
             }
         }
     }

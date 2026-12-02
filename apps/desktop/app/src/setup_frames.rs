@@ -20,7 +20,7 @@ pub(crate) struct Overlay {
     pub meta: Option<&'static str>,
 }
 
-pub(crate) const NAMES: [&str; 21] = [
+pub(crate) const NAMES: [&str; 23] = [
     "h01-welcome",
     "h02-cli-wrong-version",
     "h03-step-checking",
@@ -42,6 +42,8 @@ pub(crate) const NAMES: [&str; 21] = [
     "h24-not-connected",
     "h26-cli-missing-doctor-flag",
     "h27-native-runtime",
+    "h28-start-orbstack",
+    "h29-refused-docker",
 ];
 
 pub(crate) fn load(app: &mut HackApp, name: &str) {
@@ -54,7 +56,7 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
         }
         "h02" | "h26" => Step::Cli,
         "h03" | "h04" | "h05" | "h06" | "h23" => Step::Daemon,
-        "h07" | "h27" => Step::Docker,
+        "h07" | "h27" | "h28" | "h29" => Step::Docker,
         "h08" | "h09" | "h10" | "h11" | "h12" | "h13" | "h21" => Step::Domains,
         "h14" => Step::Https,
         "h15" | "h16" => Step::Login,
@@ -123,15 +125,29 @@ pub(crate) fn load(app: &mut HackApp, name: &str) {
             report.cli_program = Some("/work/user/.hack-next/bin/hack-next".into());
         }
         "h04" | "h05" => report = partial,
+        "h28" | "h29" => {
+            use hack_desktop_core::{docker_engine::Engine, setup::Remedy};
+            let docker = card(&mut report, Step::Docker);
+            docker.remedy = Remedy::DockerEngines(vec![Engine::OrbStack]);
+            let refused = name.starts_with("h29");
+            docker.status = if refused {
+                Status::Unknown
+            } else {
+                Status::NeedsAttention
+            };
+            docker.detail = if refused {
+                "Found Docker at /usr/local/bin/docker but didn’t run it because the code signature does not match the expected Developer ID. Restore the signed installation from the publisher and check again."
+            } else { "Docker not reachable; Compose projects only. The local engine is stopped." }.into();
+        }
         "h07" => {
             card(&mut report, Step::Docker).status = Status::NeedsAttention;
+            card(&mut report, Step::Docker).remedy =
+                hack_desktop_core::setup::Remedy::DockerEngines(Vec::new());
             overlay.state = Some(StepState::Failed);
             overlay.meta = Some("Not installed");
             overlay.copy = Some((
                 "Docker isn’t installed on this Mac.",
-                Some(
-                    "Install Docker Desktop, open it once, then come back. Hack checks again when you do.",
-                ),
+                Some("Choose an engine, start it, then return to Setup to check again."),
             ));
         }
         "h08" | "h09" | "h10" | "h11" | "h13" | "h21" => {

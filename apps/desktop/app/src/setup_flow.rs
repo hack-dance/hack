@@ -126,7 +126,7 @@ impl Step {
         self.cards(report).find(|card| match card.status {
             Status::NeedsAttention => true,
             Status::Unknown | Status::VersionMismatch => {
-                matches!(card.remedy, Remedy::Doc(_))
+                matches!(card.remedy, Remedy::Doc(_) | Remedy::DockerEngines(_))
                     || (self == Self::Daemon && matches!(card.remedy, Remedy::Copy(_)))
             }
             Status::Passed | Status::Blocked => false,
@@ -317,7 +317,7 @@ impl Flow {
                         .cards(&pane.report)
                         .all(|card| card.id == step.id() || card.status == Status::Passed) =>
             {
-                "I only use native"
+                "Skip — I only use native projects"
             }
             Step::Login => "Not now",
             _ => "Skip for now",
@@ -613,7 +613,10 @@ mod tests {
             .unwrap()
             .status = Status::NeedsAttention;
         flow.enter(Screen::Step(Step::Docker));
-        assert_eq!(flow.skip_label(Step::Docker, &pane), "I only use native");
+        assert_eq!(
+            flow.skip_label(Step::Docker, &pane),
+            "Skip — I only use native projects"
+        );
 
         let native_only = hack_desktop_core::setup_fixtures::load("native-unknown").unwrap();
         pane.report.cards.extend(
@@ -632,7 +635,10 @@ mod tests {
             .find(|card| card.id.starts_with("native:"))
             .unwrap();
         native_card.status = Status::Passed;
-        assert_eq!(flow.skip_label(Step::Docker, &pane), "I only use native");
+        assert_eq!(
+            flow.skip_label(Step::Docker, &pane),
+            "Skip — I only use native projects"
+        );
         flow.skip(Step::Docker, &mut pane);
         assert_eq!(flow.state(Step::Docker, &pane), StepState::Skipped);
 

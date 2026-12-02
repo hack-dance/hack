@@ -41,6 +41,7 @@ pub enum Remedy {
     Review(Vec<String>),
     Run(SafeAction),
     Doc(String),
+    DockerEngines(Vec<crate::docker_engine::Engine>),
 }
 /// One DNS check, including passing and unobserved pieces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -436,17 +437,32 @@ pub(crate) fn observed_backend(runs: &[DoctorRun]) -> Option<&'static str> {
 /// selectors. A running hackd's `runtime_ok` is not used: it describes the
 /// engine selected by the daemon's own environment, which may differ.
 fn docker_evidence(runs: &[DoctorRun]) -> (Status, String) {
-    match check(runs, None, "docker daemon") {
-        (Status::Passed, _) => (Status::Passed, "Docker reachable".into()),
-        (Status::NeedsAttention, detail) => (
-            Status::NeedsAttention,
-            format!("Docker not reachable; Compose projects only. {detail}"),
-        ),
-        _ => (
+    let mut checks = runs
+        .iter()
+        .filter(|r| r.project.is_none())
+        .filter_map(|r| r.result.as_ref().ok())
+        .flat_map(|r| &r.checks);
+    let mut engines = checks.clone().filter(|c| c.id == "docker daemon");
+    let engine = engines.next();
+    if engines.next().is_some() {
+        return (
             Status::Unknown,
-            "Doctor returned no Docker engine evidence.".into(),
-        ),
+            "Doctor returned conflicting Docker engine checks. Check again.".into(),
+        );
     }
+    if let Some(c) = engine {
+        return match evidence(Some(c)) {
+            (Status::Passed, _) => (Status::Passed, "Docker reachable".into()),
+            (Status::NeedsAttention, detail) => (
+                Status::NeedsAttention,
+                format!("Docker not reachable; Compose projects only. {detail}"),
+            ),
+            other => other,
+        };
+    }
+    let reason = checks.find(|c| c.id == "desktop preflight" && c.detail.contains("Docker")).map(|c| c.detail.clone())
+        .unwrap_or_else(|| "Doctor returned no Docker engine evidence. Check the selected CLI and backend, then check again.".into());
+    (Status::Unknown, reason)
 }
 pub(crate) fn add_install_checks(
     report: &mut Report,

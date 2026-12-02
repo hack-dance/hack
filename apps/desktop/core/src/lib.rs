@@ -15,6 +15,8 @@ pub mod cli_choice;
 pub mod config_form;
 pub mod daemon;
 pub mod doctor;
+pub mod docker_engine;
+mod signed_docker;
 mod doctor_acl;
 mod doctor_plugins;
 mod doctor_tools;

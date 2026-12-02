@@ -264,6 +264,14 @@ impl LiveSource {
             }),
         );
         finish_cli(&mut report);
+        if cfg!(target_os = "macos")
+            && let Some(card) = report.cards.iter_mut().find(|c| c.id == "docker")
+        {
+            card.remedy = setup::Remedy::DockerEngines(crate::docker_engine::installed(
+                std::path::Path::new("/Applications"),
+                &runner.env_value("PATH").unwrap_or_default(),
+            ));
+        }
         if report.backend.is_none() && !compose_projects {
             report.backend = setup::observed_backend(&runs).map(str::to_owned);
         }

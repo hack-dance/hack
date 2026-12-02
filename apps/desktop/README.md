@@ -558,12 +558,24 @@ unchecked tools; independently established checks keep their result. The fixed
 and documents actual read calls and file-only exclusions. For a scan cutoff
 or unreadable directory, tools already checked remain available and only
 unsearched Doctor tools receive incomplete coverage.
-A root:admin group-writable `/Applications` or app-bundle target is refused too;
-this preview does not widen trust for Docker Desktop or OrbStack. The lead's
-Mac pass must qualify these layouts; a skip is not proof Docker is missing. This is an ownership/permission boundary,
-not a sandbox or content/signature check: trusted tools, their plugins and
-same-user/root updates remain trusted. Real macOS/Homebrew behavior still needs
-the combined Mac pass; the layout and nested shims are tested with owned fixtures.
+On macOS, Doctor accepts Docker Desktop’s Docker CLI and OrbStack’s Docker
+multicall binary under a root:admin group-writable `/Applications`. It checks
+the vendor bundle with `/usr/bin/codesign --verify --strict` and requires an
+Apple Developer ID Application certificate for Docker Inc (`9BNSXJN65R`,
+`com.docker.docker`) or OrbStack (`HUAQ24HBR6`, `dev.kdrag0n.MacVirt`).
+Doctor pins the selected executable in its private PATH under the name `docker`
+and verifies that binary against the same vendor team. Later polls reuse the
+verdict for the same bundle path, device, inode and timestamps, checking the
+CLI, main executable, Info.plist and resource seal identities too. The original
+PATH, symlink, ACL and interpreter checks still apply to other tools. Setup and
+Doctor name refused tools, their paths and the reason. Docker plugin discovery
+has its own preflight, described below.
+
+Setup offers the installed engine’s action for OrbStack, Docker Desktop or
+Colima. With multiple installed engines it shows each choice. With none found
+it offers the three install guides. The Docker step can be skipped for
+native-only projects.
+
 Those fixtures use only a temporary Homebrew-style tree and an owned symlink
 alias; expected shim paths come from the fixture's canonical root, never from
 the runner's real Homebrew installation or filesystem modes.

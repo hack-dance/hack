@@ -706,13 +706,16 @@ fn remedy(
     }
     let card = step.remedy_card(&app.setup.report)?;
     let remedy = &card.remedy;
+    if let Remedy::DockerEngines(engines) = remedy {
+        return Some(docker_actions(engines, card, ui, cx));
+    }
     if let Some(command) = setup_command::render(app, step, remedy, state, ui, cx) {
         return Some(command);
     }
     let Remedy::Doc(url) = remedy else {
         return None;
     };
-    let (label, url) = setup_guide(card, url, cfg!(target_os = "macos"));
+    let (label, url) = setup_guide(card, url);
     Some(
         div()
             .flex()
@@ -722,6 +725,83 @@ fn remedy(
             )
             .into_any_element(),
     )
+}
+
+fn docker_button_label(
+    engine: hack_desktop_core::docker_engine::Engine,
+    missing: bool,
+    status: Status,
+) -> String {
+    use hack_desktop_core::docker_engine::Engine;
+    if missing {
+        format!("Install {}", engine.name())
+    } else if status == Status::Unknown {
+        format!("{} setup guide", engine.name())
+    } else {
+        match engine {
+            Engine::OrbStack => "Start OrbStack",
+            Engine::DockerDesktop => "Open Docker Desktop",
+            Engine::Colima => "Copy colima start",
+        }
+        .into()
+    }
+}
+
+fn docker_actions(
+    installed: &[hack_desktop_core::docker_engine::Engine],
+    card: &hack_desktop_core::setup::Card,
+    ui: &Ui,
+    cx: &mut Context<HackApp>,
+) -> AnyElement {
+    use hack_desktop_core::docker_engine::Engine;
+    let mut row = div().flex().flex_wrap().gap(space::S2);
+    let choices = if installed.is_empty() {
+        &Engine::ALL[..]
+    } else {
+        installed
+    };
+    for &engine in choices {
+        let guide = installed.is_empty() || card.status == Status::Unknown;
+        let label = docker_button_label(engine, installed.is_empty(), card.status);
+        let action = button(
+            SharedString::from(format!("setup-engine-{}", engine.name())),
+            label,
+            None,
+            true,
+            ui,
+        );
+        row = row.child(if guide {
+            action.on_click(move |_, _, cx| cx.open_url(engine.guide()))
+        } else if engine == Engine::Colima {
+            action.on_click(|_, _, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("colima start".into()))
+            })
+        } else {
+            action.on_click(cx.listener(move |this, _, _, cx| {
+                if !this.live {
+                    return;
+                }
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { engine.open() })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(()) => {
+                            this.setup_flow.terminal_notice = Some(format!("{} is opening. When the engine is running, return here and check again.",engine.name()));
+                            cx.notify();
+                        },
+                        Err(reason) => {
+                            this.setup_flow.terminal_notice = Some(reason);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }))
+        });
+    }
+    row.into_any_element()
 }
 
 fn setup_alternate_cli(app: &HackApp) -> Option<(hack_desktop_core::cli_choice::Install, String)> {
@@ -747,17 +827,9 @@ fn inline_daemon_recheck(step: Step, state: StepState) -> bool {
     step == Step::Daemon && state == StepState::Unchecked
 }
 
-fn setup_guide(
-    card: &hack_desktop_core::setup::Card,
-    url: &str,
-    macos: bool,
-) -> (&'static str, String) {
+fn setup_guide(card: &hack_desktop_core::setup::Card, url: &str) -> (&'static str, String) {
     match card.id.as_str() {
         "cli" => ("Open install guide", url.into()),
-        "docker" if macos => (
-            "Get Docker Desktop",
-            "https://docs.docker.com/desktop/setup/install/mac-install/".into(),
-        ),
         "docker" => ("Open Docker guide", url.into()),
         id if id.starts_with("native:") || id == "runtime-native" => {
             ("Open native runtime guide", url.into())
@@ -791,7 +863,6 @@ fn footer(
         let label = app.setup_flow.skip_label(step, &app.setup);
         row.child(
             button("setup-skip", label, None, false, ui)
-                .w(px(160.))
                 .on_click(cx.listener(move |this, _, _, cx| this.skip_setup(step, cx))),
         )
     } else {
@@ -1118,6 +1189,9 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
         {
             copy(&card.detail)
         }
+        StepState::Unchecked if step == Step::Docker => {
+            copy("Doctor has not returned a Docker engine check. Check again to refresh this step.")
+        }
         StepState::Unchecked => (
             format!(
                 "Couldn’t check {}.",
@@ -1145,7 +1219,9 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
                     |c| copy(&c.detail),
                 );
             }
-            Step::Docker => "Docker isn’t reachable.",
+            Step::Docker => {
+                return card.map_or_else(|| copy("Docker isn’t reachable."), |c| copy(&c.detail));
+            }
             Step::Domains => "Local domains need attention.",
             Step::Https => "Browsers may warn until Hack’s certificates are trusted.",
             Step::Login => "Not set up. hackd stops when you log out.",
@@ -1157,6 +1233,29 @@ fn status_copy(step: Step, state: StepState, app: &HackApp) -> (String, Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_buttons_name_the_installed_engine_and_only_offer_installs_when_missing() {
+        use hack_desktop_core::docker_engine::Engine;
+        for (engine, start) in [
+            (Engine::OrbStack, "Start OrbStack"),
+            (Engine::DockerDesktop, "Open Docker Desktop"),
+            (Engine::Colima, "Copy colima start"),
+        ] {
+            assert_eq!(
+                docker_button_label(engine, false, Status::NeedsAttention),
+                start
+            );
+            assert_eq!(
+                docker_button_label(engine, false, Status::Unknown),
+                format!("{} setup guide", engine.name())
+            );
+            assert_eq!(
+                docker_button_label(engine, true, Status::NeedsAttention),
+                format!("Install {}", engine.name())
+            );
+        }
+    }
 
     #[test]
     fn passed_docker_does_not_redirect_a_native_problem_to_docker_desktop() {
@@ -1172,7 +1271,7 @@ mod tests {
         let Remedy::Doc(url) = &card.remedy else {
             panic!("expected a native guide");
         };
-        let (label, actual_url) = setup_guide(card, url, true);
+        let (label, actual_url) = setup_guide(card, url);
         assert_eq!(label, "Open native runtime guide");
         assert_eq!(actual_url, hack_desktop_core::setup::NATIVE_DOC);
     }

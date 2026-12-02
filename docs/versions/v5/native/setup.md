@@ -6,7 +6,7 @@ or your application works. Use a disposable project and synthetic data. Read
 [the limits](limits.md) first.
 
 After [installing `hack-next`](../install.md#try-the-native-preview), use the
-same launcher for setup and project commands. It selects the version's private
+same launcher for setup and project commands. It selects the receipt-owned
 native home:
 
 ```sh
@@ -147,7 +147,7 @@ for filenames and recovery details.
 Users of a manual bundle (see the [preview channel guide](../../guides/candidate-install.md)) run the adjacent `hack-v5 native setup`. Its default home is
 `$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
 `HACK_NATIVE_HOME` overrides that default. Managed `hack-next` instead keeps its
-version's receipt-owned home and refuses a differing override.
+receipt-owned home and refuses a differing override.
 
 To move a manual home, stop its projects and runtime with the old home and
 matching executor, preserve that home for retained data, then select a fresh

@@ -172,6 +172,11 @@ export async function main(inputArgv: string[]) {
       JSON.stringify({
         selected: channel.state.selected,
         previous: channel.state.previous,
+        ...(command === "status" &&
+        platform === "darwin-arm64" &&
+        channel.state.selected
+          ? { native_home: channel.nativeHome(channel.state.selected) }
+          : {}),
         installed: Object.keys(channel.state.installed).sort((a, b) =>
           compareCandidateVersions(a, b)
         ),

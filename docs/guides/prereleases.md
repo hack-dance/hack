@@ -446,9 +446,9 @@ receipt or uncertain ownership blocks the switch. Stop owned applications throug
 their ordinary commands before retrying; a failed probe is not evidence of an idle
 runtime.
 
-Rollback selects a retained, verified candidate installation. Each installation
-keeps its own home; selecting a different one does not copy VM disks, credentials
-or application data. Returning to stable selects the existing stable executable
+Rollback selects a retained, verified candidate installation. With shared-home support, each upgrade keeps the
+selected installation’s original native and CLI homes. Selecting a version
+that already had its own home returns to that home. Returning to stable selects the existing stable executable
 and its original Docker state. Preserve candidate data for a later retry rather
 than trying to make another executable read the candidate's receipts.
 

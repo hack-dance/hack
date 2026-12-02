@@ -351,7 +351,8 @@ impl HackApp {
     /// waits for Enter. Launching proves nothing; checks run again after.
     pub(super) fn open_setup_terminal(&mut self, args: Vec<String>, cx: &mut Context<Self>) {
         use hack_desktop_core::terminal::{Platform, Script, SystemLauncher, linux_adapter};
-        let offered = self.setup_offers(&Remedy::Admin(args.clone()));
+        let offered = self.setup_offers(&Remedy::Admin(args.clone()))
+            || self.setup_offers(&Remedy::Review(args.clone()));
         if self.setup.action_busy
             || self.machine.busy()
             || self.setup.loading

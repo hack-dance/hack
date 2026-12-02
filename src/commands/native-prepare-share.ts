@@ -6,8 +6,10 @@ import { prepareNativeProjectShare } from "../backends/native-project-source-pre
 import { resolveNativeSetupSelection } from "../backends/native-runtime-client.ts";
 import { defineCommand, withHandler } from "../cli/command.ts";
 import { optJson, optPath } from "../cli/options.ts";
-import { HackCliError } from "../lib/cli-result.ts";
+import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
 import { resolveComposeProjectName } from "../lib/compose-project-name.ts";
+import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
+import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { findProjectContext, readProjectConfig } from "../lib/project.ts";
 
 const spec = defineCommand({
@@ -22,6 +24,12 @@ const spec = defineCommand({
 } as const);
 
 export const nativePrepareShare = withHandler(spec, async ({ ctx, args }) => {
+  const project = await findProjectContext(
+    resolve(ctx.cwd, args.options.path ?? ".")
+  );
+  if (!project) {
+    throw new MissingProjectContextError();
+  }
   const platform = nativePlatformRefusal({
     platform: process.platform,
     arch: process.arch,
@@ -31,16 +39,6 @@ export const nativePrepareShare = withHandler(spec, async ({ ctx, args }) => {
     throw new HackCliError({
       code: "E_UNSUPPORTED_PLATFORM",
       message: platform,
-    });
-  }
-  const project = await findProjectContext(
-    resolve(ctx.cwd, args.options.path ?? ".")
-  );
-  if (!project) {
-    throw new HackCliError({
-      code: "E_PROJECT_NOT_FOUND",
-      message:
-        "Run native prepare-share in a Hack project or select one with --path.",
     });
   }
   const projectRoot = await realpath(project.projectRoot);
@@ -63,9 +61,16 @@ export const nativePrepareShare = withHandler(spec, async ({ ctx, args }) => {
     projectRoot,
   });
   if (args.options.json) {
-    process.stdout.write(
-      `${JSON.stringify({ project_root: projectRoot, share_prepared: true, stopped_idle_pool: stoppedIdlePool })}\n`
-    );
+    emitCliResult({
+      result: machineSuccess({
+        schema: MACHINE_SCHEMAS.nativePrepareShare,
+        data: {
+          project_root: projectRoot,
+          share_prepared: true,
+          stopped_idle_pool: stoppedIdlePool,
+        },
+      }),
+    });
   } else {
     if (stoppedIdlePool) {
       process.stdout.write(

@@ -2386,9 +2386,13 @@ test("native prepare-share batches a granted root on the idle pool without start
   });
   expect(result.code).toBe(0);
   expect(JSON.parse(result.stdout)).toEqual({
-    share_prepared: true,
-    project_root: f.project,
-    stopped_idle_pool: true,
+    ok: true,
+    data: {
+      schema: "hack.native.prepare-share.v1",
+      share_prepared: true,
+      project_root: f.project,
+      stopped_idle_pool: true,
+    },
   });
   expect(await f.calls()).toEqual([
     "runtime status",
@@ -2453,7 +2457,12 @@ test("native prepare-share refuses an active peer and a changed directory after 
   });
   const stale = await cli({ fixture: moved, args, env: SHARED });
   expect(stale.code).not.toBe(0);
-  expect(stale.output).not.toContain('"share_prepared":true');
+  expect(JSON.parse(stale.stdout)).toMatchObject({
+    ok: false,
+    error: {
+      message: expect.stringContaining("project_share_extension_required"),
+    },
+  });
   expect(await moved.calls()).toEqual([
     "runtime status",
     "runtime project-share",

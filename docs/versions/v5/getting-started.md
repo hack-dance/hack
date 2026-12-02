@@ -58,7 +58,8 @@ The desktop project's **Config** tab shows routes, service dependencies and
 which file supplies each setting. Choose **Viewing as** to inspect a checkout
 and **Env** to select an overlay. Save edits to the layer shown. Route changes
 offer a restart, and env-only changes apply the next time a service starts.
-For an OAuth alias, set `oauth.tld` to one DNS label, such as `gy` or `dev-test`.
+The OAuth alias suffix defaults to `gy`. To use a custom suffix, set
+`oauth.tld` to one DNS label, such as `dev-test`.
 Use `hack config show --json` for the same Compose model from the CLI.
 Config omits recognized credentials from service and dependency diagnostics
 and hides env overlay names, keys and scopes that contain recognized credentials.

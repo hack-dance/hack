@@ -558,7 +558,7 @@ impl HackApp {
                         self.project_text(
                             report,
                             "oauth.tld",
-                            "hack.gy",
+                            "gy",
                             project_enabled,
                             ui,
                             window,
@@ -1484,6 +1484,20 @@ mod tests {
             "logs.snapshot_backend",
             "loki",
             "compose",
+        );
+    }
+
+    #[test]
+    fn the_oauth_suffix_defaults_to_the_runtime_alias_label() {
+        assert_project_field_can_stage(
+            ConfigReport {
+                project: serde_json::json!({ "oauth": { "enabled": true } }),
+                ..Default::default()
+            },
+            EditSection::Routes,
+            "oauth.tld",
+            "gy",
+            "dev-test",
         );
     }
 

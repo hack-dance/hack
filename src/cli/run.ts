@@ -232,10 +232,10 @@ async function resolveInvocationEngine(input: {
                     typeof opts.project === "string" ? opts.project : undefined,
                 });
               } catch (error: unknown) {
-                // Doctor owns the report and explicit recovery guidance for a
-                // pending adoption, even when engine discovery cannot use it.
+                // Doctor and config adopt own pending-adoption diagnostics
+                // when engine discovery cannot select a safe project config.
                 if (
-                  root === "doctor" &&
+                  (root === "doctor" || command === "config adopt") &&
                   error instanceof LegacyComposeAdoptionSelectionError &&
                   error.kind === "adoption"
                 ) {

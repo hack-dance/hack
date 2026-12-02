@@ -15,7 +15,7 @@ it, then run it:
 
 ```sh
 curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.35/hack-next-install.sh \
   --output hack-next-install.sh
 less hack-next-install.sh
 sh hack-next-install.sh
@@ -43,7 +43,7 @@ A `hack-next` install keeps each version in its own folder. The paths below
 support the manual alternatives. Set `V` to your installed version:
 
 ```sh
-V=5.0.0-next.34   # the version you installed; `hack-next --manager status` shows it
+V=5.0.0-next.35   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
 NATIVE_HOME="$HOME/.hack-next/versions/$V/native-home"
 ```

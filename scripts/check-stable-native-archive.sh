@@ -51,3 +51,12 @@ if "$hack" native setup --json > "$work/setup.json"; then
 fi
 jq -e '.error.code == "E_INTERACTIVE_REQUIRED"' "$work/setup.json"
 test ! -e "$HOME/.hack-next"
+
+# Check the existing asset-directory override when binaries and assets have
+# unrelated install paths. There is no relative native path beside this copy.
+mkdir "$work/relocated-bin" "$work/relocated-assets"
+cp "$hack" "$work/relocated-bin/hack"
+cp -pR "$HACK_INSTALL_ASSETS/native" "$work/relocated-assets/native"
+HACK_ASSETS_DIR="$work/relocated-assets" HOME="$work/other-home" HACK_HOME="$work/other-hack-home" \
+  "$work/relocated-bin/hack" config get --global runtime.engine --json |
+  jq -e '.data.native_available'

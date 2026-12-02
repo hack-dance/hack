@@ -10387,7 +10387,7 @@ async function handleDownSelected(
         ),
     });
   }
-  const isNativeBackend = resolveInitComposeBackend(process.env) === "native";
+  const isNativeBackend = activeRuntimeEngine().engine === "native";
   if (isNativeBackend && input.args.options.timeout !== undefined) {
     refuseNativeDownOptions(input.args.options);
   }

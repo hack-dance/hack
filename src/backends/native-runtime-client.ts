@@ -702,7 +702,9 @@ export function resolveNativeRuntimeSelection(
 }
 
 /** Use the real executable location so Homebrew and user symlinks work. */
-function bundledNativeBinary(): string | undefined {
+function bundledNativeBinary(
+  env: Readonly<Record<string, string | undefined>>
+): string | undefined {
   let executable: string;
   try {
     executable = realpathSync(process.execPath);
@@ -710,10 +712,16 @@ function bundledNativeBinary(): string | undefined {
     return undefined;
   }
   const directory = dirname(executable);
+  const configuredAssets = normalizeHomeDir(env.HACK_ASSETS_DIR);
+  const hackHome = normalizeHomeDir(env.HACK_HOME);
+  const userHome = normalizeHomeDir(env.HOME) ?? normalizeHomeDir(homedir());
   for (const path of [
+    ...(configuredAssets ? [join(configuredAssets, "native/hack-native")] : []),
     join(directory, "assets/native/hack-native"),
     join(directory, "../assets/native/hack-native"),
     join(directory, "hack-native"),
+    ...(hackHome ? [join(hackHome, "assets/native/hack-native")] : []),
+    ...(userHome ? [join(userHome, ".hack/assets/native/hack-native")] : []),
   ]) {
     try {
       accessSync(path, constants.X_OK);
@@ -729,7 +737,7 @@ export function installedNativeAvailable(): boolean {
   return (
     process.platform === "darwin" &&
     process.arch === "arm64" &&
-    bundledNativeBinary() !== undefined
+    bundledNativeBinary(process.env) !== undefined
   );
 }
 
@@ -748,7 +756,7 @@ export function resolveNativeSetupSelection(
       message: platformRefusal,
     });
   }
-  const binary = env.HACK_NATIVE_BINARY?.trim() || bundledNativeBinary();
+  const binary = env.HACK_NATIVE_BINARY?.trim() || bundledNativeBinary(env);
   if (!(binary && isAbsolute(binary))) {
     throw new ClosedCliError(nativeRuntimeUnavailableMessage());
   }

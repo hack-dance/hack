@@ -325,9 +325,17 @@ impl HackApp {
                     .filter(|_| expanded)
                     .and_then(|key| self.model.detail_for(key))
                 {
+                    // One container per copy: two open copies can list the
+                    // same service, and each row needs its own identity
+                    // (its hover and actions menu state).
+                    let mut services = div()
+                        .id(format!("copy-services-{}-{i}", row.name))
+                        .flex()
+                        .flex_col();
                     for svc in &detail.services {
-                        tree = tree.child(self.sidebar_service(&detail, svc, ui, cx));
+                        services = services.child(self.sidebar_service(&detail, svc, ui, cx));
                     }
+                    tree = tree.child(services.test_support());
                 }
             }
         }
@@ -459,7 +467,10 @@ impl HackApp {
             .model
             .selected_service()
             .is_some_and(|s| s.instance == detail.key && s.name == service.name);
-        let menu_open = self.sidebar_menu.as_deref() == Some(service.name.as_str());
+        let menu_open = self
+            .sidebar_menu
+            .as_ref()
+            .is_some_and(|(key, name)| *key == detail.key && *name == service.name);
         let menu = if menu_open {
             self.service_menu(detail, service, ui, cx)
                 .into_any_element()
@@ -481,11 +492,17 @@ impl HackApp {
             let name = service.name.clone();
             let key = detail.key.clone();
             actions = actions.child(
-                action_icon("service-stop", Glyph::Stop, "Stop", ui).on_click(cx.listener(
-                    move |this, _, _, cx| {
+                action_icon("service-stop", Glyph::Stop, "Stop", ui)
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // An open copy need not be the selected one: the
+                        // action runs on the selected instance, so select
+                        // this copy first.
+                        if this.model.selected_key().as_ref() != Some(&key) {
+                            this.select_instance(key.clone(), cx);
+                        }
                         this.run_service_action(key.clone(), &name, Action::Stop, cx);
-                    },
-                )),
+                    })),
             );
         }
         let more = action_icon("service-more", Glyph::More, "Service actions", ui)
@@ -499,8 +516,12 @@ impl HackApp {
                     let _ = app.update(cx, |app, cx| {
                         if *open {
                             app.select_service(menu_key.clone(), menu_name.clone(), window, cx);
-                            app.sidebar_menu = Some(menu_name.clone());
-                        } else if app.sidebar_menu.as_deref() == Some(menu_name.as_str()) {
+                            app.sidebar_menu = Some((menu_key.clone(), menu_name.clone()));
+                        } else if app
+                            .sidebar_menu
+                            .as_ref()
+                            .is_some_and(|(key, name)| *key == menu_key && *name == menu_name)
+                        {
                             app.sidebar_menu = None;
                         }
                         cx.notify();
@@ -946,5 +967,80 @@ mod caret_tests {
         assert_eq!(selected(&mut cx, &app), Some(main));
         assert!(shown(&mut cx, window, "copy-storefront-0"));
         assert!(shown(&mut cx, window, "service-api"));
+    }
+
+    #[test]
+    fn an_unselected_copys_stop_selects_it_and_runs() {
+        let (mut cx, window, app) = open();
+        let feature = cx.update(|cx| {
+            app.read(cx)
+                .model
+                .list()
+                .running
+                .iter()
+                .find(|row| row.name == "storefront")
+                .and_then(|row| row.branches.iter().find(|b| b.branch == "feature-search"))
+                .map(|b| b.key.clone())
+                .expect("feature-search copy")
+        });
+        cx.update(|cx| app.update(cx, |app, _| app.live = true));
+        // Open the feature-search copy without selecting it, and close the
+        // selected main copy so only its rows are shown.
+        click(&mut cx, window, "copy-caret-storefront-1");
+        click(&mut cx, window, "copy-caret-storefront-0");
+        assert_eq!(
+            selected(&mut cx, &app),
+            Some(InstanceKey::project("storefront"))
+        );
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .within("copy-services-storefront-1")
+                .hover("service-api", cx);
+            window.render_frame(cx);
+            window
+                .within("copy-services-storefront-1")
+                .within("service-api")
+                .click("service-stop", cx);
+            window.render_frame(cx);
+        })
+        .expect("stop");
+        assert_eq!(selected(&mut cx, &app), Some(feature.clone()));
+        assert!(
+            cx.update(|cx| !app.read(cx).model.can_start(&feature)),
+            "the stop was dispatched for the clicked copy"
+        );
+    }
+
+    #[test]
+    fn only_the_clicked_rows_service_menu_opens() {
+        let (mut cx, window, app) = open();
+        // Two open copies list the same service names.
+        click(&mut cx, window, "copy-caret-storefront-1");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find_all("service-api").len(), 2);
+            window
+                .within("copy-services-storefront-0")
+                .hover("service-api", cx);
+            window.render_frame(cx);
+            window
+                .within("copy-services-storefront-0")
+                .within("service-api")
+                .click("service-more", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find_all(("service-command", 0_usize)).len(),
+                1,
+                "one menu, not one per row named api"
+            );
+        })
+        .expect("open one menu");
+        assert!(
+            cx.update(|cx| app.read(cx).sidebar_menu.clone())
+                .is_some_and(
+                    |(key, name)| key == InstanceKey::project("storefront") && name == "api"
+                )
+        );
     }
 }

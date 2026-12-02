@@ -233,6 +233,11 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
             if f == Fixture::GroupedSidebar {
                 cx.update_window(handle, |_, window, cx| {
                     window.click("copy-storefront-1", cx);
+                    // Copies stay open until collapsed (HACK-2848): close the
+                    // main copy opened at launch, so feature-search is the
+                    // only open copy.
+                    window.render_frame(cx);
+                    window.click("copy-caret-storefront-0", cx);
                     assert_eq!(
                         _app.read(cx)
                             .model
@@ -266,10 +271,6 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                 // Archived: two projects whose folders are gone and a removed
                 // worktree, collapsed above; expanded here.
                 cx.update_window(handle, |_, window, cx| {
-                    // Copies stay open until collapsed (HACK-2848): close the
-                    // main copy opened at launch so Archived is in view.
-                    window.click("copy-caret-storefront-0", cx);
-                    window.render_frame(cx);
                     window.click("archived-toggle", cx);
                     assert!(_app.read(cx).archived_open);
                     window.render_frame(cx);
@@ -354,7 +355,13 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                         app.set_service_tab(crate::service_view::ServiceTab::Info, window, cx);
                     });
                     window.within("service-api").click("service-more", cx);
-                    assert_eq!(_app.read(cx).sidebar_menu.as_deref(), Some("api"));
+                    assert_eq!(
+                        _app.read(cx)
+                            .sidebar_menu
+                            .as_ref()
+                            .map(|(_, name)| name.as_str()),
+                        Some("api")
+                    );
                     assert!(window.try_find(("service-command", 4_usize)).is_some());
                 })
                 .expect("open the service row menu");

@@ -67,6 +67,13 @@ test("desktop publication waits for independent CLI qualification in both channe
   expect(release.jobs["desktop-dry-run"]?.if).toContain(
     "inputs.channel == 'desktop-dry-run'"
   );
+  for (const condition of [
+    "github.ref_protected",
+    "refs/heads/next",
+    "refs/heads/main",
+  ]) {
+    expect(release.jobs["desktop-dry-run"]?.if).toContain(condition);
+  }
   const prerelease = await workflow("prerelease");
   expect(prerelease.jobs.desktop?.uses).toBe(release.jobs.desktop?.uses);
   expect(prerelease.jobs.publish?.environment).toBe("v5-prerelease");
@@ -77,7 +84,12 @@ test("desktop publication waits for independent CLI qualification in both channe
 });
 
 test("Apple credentials are confined to an isolated signing step on release runs", async () => {
-  type Step = { uses?: string; env?: Record<string, string>; run?: string };
+  type Step = {
+    uses?: string;
+    env?: Record<string, string>;
+    with?: Record<string, unknown>;
+    run?: string;
+  };
   const { jobs } = Bun.YAML.parse(
     await Bun.file(".github/workflows/desktop-release.yml").text()
   ) as {
@@ -90,6 +102,17 @@ test("Apple credentials are confined to an isolated signing step on release runs
   expect(signer?.needs).toBe("macos-build");
   expect(signer?.if).toBe("github.event_name != 'pull_request'");
   expect(jobs.assemble?.needs).toContain("macos-sign");
+  expect(signer?.steps[0]?.with?.ref).toBe(
+    "${{ github.ref == 'refs/heads/next' && 'refs/heads/next' || 'refs/heads/main' }}"
+  );
+  const selectSigner = signer?.steps.findIndex((step) =>
+    step.run?.includes("git merge-base --is-ancestor")
+  );
+  const firstAppleSecret = signer?.steps.findIndex((step) =>
+    Object.hasOwn(step.env ?? {}, "APPLE_CERTIFICATE_P12")
+  );
+  expect(selectSigner).toBeGreaterThan(0);
+  expect(firstAppleSecret).toBeGreaterThan(selectSigner ?? -1);
   const credentialSteps = Object.entries(jobs).flatMap(([job, def]) =>
     def.steps
       .filter((step) => JSON.stringify(step).includes("secrets.APPLE_"))

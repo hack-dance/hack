@@ -142,9 +142,22 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.sha }}
+          # Stable tags come from main. Candidates and dry runs on next use next.
+          ref: ${{ github.ref == 'refs/heads/next' && 'refs/heads/next' || 'refs/heads/main' }}
+          fetch-depth: 0
           persist-credentials: false
           sparse-checkout: apps/desktop/scripts
+      - name: Select the exact signing script from protected release history
+        env:
+          SOURCE_REVISION: ${{ inputs.revision }}
+        run: |
+          for revision in "$GITHUB_SHA" "$SOURCE_REVISION"; do
+            if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$revision" HEAD; then
+              echo "The workflow and desktop source must both belong to protected release history." >&2
+              exit 1
+            fi
+          done
+          git checkout --detach "$GITHUB_SHA"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: desktop-unsigned-${{ matrix.arch }}

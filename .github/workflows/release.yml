@@ -7,7 +7,7 @@ on:
         description: 'Release tag (e.g., v0.1.0)'
         required: false
       channel:
-        description: Release channel
+        description: Release channel (run desktop-dry-run on next or main)
         type: choice
         options: [stable, prerelease, desktop-dry-run]
         default: stable
@@ -54,7 +54,7 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   desktop-dry-run:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'desktop-dry-run' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'desktop-dry-run' && github.ref_protected && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main') }}
     uses: ./.github/workflows/desktop-release.yml
     with:
       revision: ${{ github.sha }}

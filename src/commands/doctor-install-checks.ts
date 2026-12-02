@@ -43,6 +43,35 @@ function finding(name: InstallId, problem: boolean, message: string) {
   };
 }
 
+function installUserHome(): string | null {
+  try {
+    return resolveUserHomeDir();
+  } catch {
+    // A CLI with a separate HACK_HOME can still inspect its daemon.
+    return null;
+  }
+}
+
+/** Keep the selected install identifiable without printing the user's absolute home. */
+function displayPath(path: string, home = installUserHome()): string {
+  if (!home || home === "/") {
+    return path;
+  }
+  if (path === home) {
+    return "~";
+  }
+  return path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+}
+
+/** A quoted tilde stays literal in the shell. Expand HOME and quote only the suffix. */
+function shellPath(path: string, home: string | null): string {
+  const label = displayPath(path, home);
+  if (label === path) {
+    return quoteShellWord(path);
+  }
+  return label === "~" ? '"$HOME"' : `"$HOME"${quoteShellWord(label.slice(1))}`;
+}
+
 // Keep PATH order and collapse symlinks. Discovering another install must never execute it.
 export async function installPathCheck(opts: {
   path: string;
@@ -76,22 +105,24 @@ export async function installPathCheck(opts: {
     .map(([real, path]) => {
       const brew =
         isHomebrewManagedHackPath(real) || isHomebrewManagedHackPath(path);
+      const label = displayPath(path, opts.home);
       return brew
-        ? `${path} (Homebrew${real.includes("/Cellar/hack/") ? ` ${real.split("/Cellar/hack/")[1]?.split("/")[0]}` : ""})`
-        : path;
+        ? `${label} (Homebrew${real.includes("/Cellar/hack/") ? ` ${real.split("/Cellar/hack/")[1]?.split("/")[0]}` : ""})`
+        : label;
     })
     .join(", ");
   const selection = opts.selected ?? "";
   const command =
     basename(selection) === "hack"
-      ? `export PATH=${quoteShellWord(dirname(selection))}:"$PATH"`
-      : `invoke ${quoteShellWord(selection)} directly`;
+      ? `export PATH=${shellPath(dirname(selection), opts.home)}:"$PATH"`
+      : `invoke ${shellPath(selection, opts.home)} directly`;
+  const firstLabel = first ? displayPath(first, opts.home) : "none";
   return finding(
     "install-path",
     Boolean(shadow),
     shadow
-      ? `PATH selects ${first}; the selected Hack ${HACK_VERSION} is ${opts.selected}. Desktop can use the selected CLI by path. In your shell, ${command}. Installs: ${inventory}.`
-      : `Hack ${HACK_VERSION}; first hack on PATH: ${first ?? "none"}. Installs: ${inventory || "none on PATH"}.`
+      ? `PATH selects ${firstLabel}; the selected Hack ${HACK_VERSION} is ${displayPath(selection, opts.home)}. Desktop can use the selected CLI by path. In your shell, ${command}. Installs: ${inventory}.`
+      : `Hack ${HACK_VERSION}; first hack on PATH: ${firstLabel}. Installs: ${inventory || "none on PATH"}.`
   );
 }
 
@@ -105,27 +136,28 @@ export function daemonInstallChecks(opts: {
   stale: boolean;
 }) {
   const { cliVersion, daemonVersion, cliPath, daemonPath, home } = opts;
-  const shared = Boolean(cliPath && daemonPath && cliPath !== daemonPath);
+  const shared =
+    cliPath !== null && daemonPath !== null && cliPath !== daemonPath;
   return [
     finding(
       "install-daemon-version",
       opts.live && cliVersion !== daemonVersion,
       opts.live
-        ? `CLI ${cliVersion}; hackd ${daemonVersion ?? "version unknown"} in ${home}. ${cliVersion === daemonVersion ? "" : "Select the matching install or stop hackd from its owning install before starting the selected CLI’s daemon."}`
+        ? `CLI ${cliVersion}; hackd ${daemonVersion ?? "version unknown"} in ${displayPath(home)}. ${cliVersion === daemonVersion ? "" : "Select the matching install or stop hackd from its owning install before starting the selected CLI’s daemon."}`
         : "No running hackd observed."
     ),
     finding(
       "install-shared-home",
       shared,
       shared
-        ? `hackd runs ${daemonPath}; CLI runs ${cliPath}. Both use ${home}. Choose ${daemonPath} in Desktop if it supports this app, or give the selected CLI its own HACK_HOME before starting hackd.`
-        : `Selected home: ${home}. ${opts.live && !daemonPath ? "Daemon executable unavailable." : "No other daemon executable observed."}`
+        ? `hackd runs ${displayPath(daemonPath)}; CLI runs ${displayPath(cliPath)}. Both use ${displayPath(home)}. Choose ${displayPath(daemonPath)} in Desktop if it supports this app, or give the selected CLI its own HACK_HOME before starting hackd.`
+        : `Selected home: ${displayPath(home)}. ${opts.live && !daemonPath ? "Daemon executable unavailable." : "No other daemon executable observed."}`
     ),
     finding(
       "install-leftovers",
       opts.stale,
       opts.stale
-        ? `Leftover hackd PID or socket in ${home}. Preview clearing these entries, then confirm; active owners are preserved.`
+        ? `Leftover hackd PID or socket in ${displayPath(home)}. Preview clearing these entries, then confirm; active owners are preserved.`
         : "No leftover hackd state observed."
     ),
   ];
@@ -142,7 +174,7 @@ export async function globalStackCheck(home: string) {
         result: finding(
           "install-global-stack",
           true,
-          `Inspect the global proxy file at ${path}. Its layout could not be confirmed.`
+          `Inspect the global proxy file at ${displayPath(path)}. Its layout could not be confirmed.`
         ),
       };
     }
@@ -158,7 +190,7 @@ export async function globalStackCheck(home: string) {
         !missing,
         missing
           ? "No installed global proxy file."
-          : `Could not read the global proxy file at ${path}.`
+          : `Could not read the global proxy file at ${displayPath(path)}.`
       ),
     };
   }
@@ -173,7 +205,7 @@ export async function globalStackCheck(home: string) {
       "install-global-stack",
       legacy,
       legacy
-        ? `The global stack in ${home} uses the v4 proxy layout. Preview hack global install --plan --json. Review host DNS and trust steps, then run global install from the selected CLI.`
+        ? `The global stack in ${displayPath(home)} uses the v4 proxy layout. Preview hack global install --plan --json. Review host DNS and trust steps, then run global install from the selected CLI.`
         : "No v4 proxy layout detected."
     ),
   };
@@ -194,14 +226,14 @@ export async function homeVersionCheck(
       "install-home-version",
       different,
       version
-        ? `${recorded ? `Hack ${recorded} last configured this home` : "The unmarked home contains v4 global setup files"} (${home}); selected CLI ${cliVersion}.${different ? " Preview hack upgrade check --json before migrating this home, or select a separate HACK_HOME." : ""}`
+        ? `${recorded ? `Hack ${recorded} last configured this home` : "The unmarked home contains v4 global setup files"} (${displayPath(home)}); selected CLI ${cliVersion}.${different ? " Preview hack upgrade check --json before migrating this home, or select a separate HACK_HOME." : ""}`
         : "No global setup version record; older installs may not record one."
     );
   } catch {
     return finding(
       "install-home-version",
       true,
-      `Could not read a valid global setup version from ${home}. Inspect the home before running global install.`
+      `Could not read a valid global setup version from ${displayPath(home)}. Inspect the home before running global install.`
     );
   }
 }
@@ -233,12 +265,7 @@ export async function inspectInstallChecks(
     ? await realpath(executing).catch(() => executing)
     : null;
   const launcher = currentCandidateLauncher();
-  let userHome: string | null = null;
-  try {
-    userHome = resolveUserHomeDir();
-  } catch {
-    // A CLI with a separate HACK_HOME can still inspect PATH and its daemon.
-  }
+  const userHome = installUserHome();
   const { state, api, version, daemonPath } = await observeDaemon();
   const stack = await globalStackCheck(home);
   return [
@@ -283,7 +310,7 @@ export async function repairInstallLeftovers(apply: boolean) {
     return finding(
       "install-leftovers",
       true,
-      `Preview: clear stale PID/socket entries under ${paths.root}. Add --yes to recheck ownership and apply.`
+      `Preview: clear stale PID/socket entries under ${displayPath(paths.root)}. Add --yes to recheck ownership and apply.`
     );
   }
   const result = await removeDaemonFilesIfStale({
@@ -377,7 +404,7 @@ async function repairDaemonVersion(apply: boolean) {
     return finding(
       "install-daemon-version",
       true,
-      `Preview: restart hackd ${version} from ${cli} to run ${HACK_VERSION}. Add --yes to recheck and apply.`
+      `Preview: restart hackd ${version} from ${displayPath(cli)} to run ${HACK_VERSION}. Add --yes to recheck and apply.`
     );
   }
   const run = await exec([cli, "daemon", "start", "--json"], {
@@ -395,7 +422,7 @@ async function repairDaemonVersion(apply: boolean) {
     "install-daemon-version",
     !confirmed,
     confirmed
-      ? `Verified hackd ${HACK_VERSION} from ${cli}.`
+      ? `Verified hackd ${HACK_VERSION} from ${displayPath(cli)}.`
       : `Daemon restart exited ${run.exitCode}; the selected version and executable could not be confirmed. Check hack daemon status --json.`
   );
 }

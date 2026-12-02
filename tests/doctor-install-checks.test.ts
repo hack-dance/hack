@@ -44,8 +44,13 @@ test("PATH reports the shadowing install, collapses aliases and never runs eithe
     path: [brew, alias, release].join(":"),
   });
   expect(shadow.status).toBe("warn");
-  expect(shadow.message).toContain(join(brew, "hack"));
-  expect(shadow.message).toContain(opts.selected);
+  expect(shadow.message).not.toContain(home);
+  expect(shadow.message).toContain("PATH selects ~/brew/hack");
+  expect(shadow.message).toContain("~/.hack/bin/hack");
+  expect(shadow.message).toContain('export PATH="$HOME"/.hack/bin:"$PATH"');
+  const expanded = shadow.message.replaceAll("~/", `${home}/`);
+  expect(expanded).toContain(join(brew, "hack"));
+  expect(expanded).toContain(opts.selected);
   expect(
     (
       await installPathCheck({

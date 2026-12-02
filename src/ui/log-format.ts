@@ -106,6 +106,10 @@ const LOGFMT_OMIT_KEYS = new Set<string>([
   "timestamp",
 ]);
 const LOGFMT_KEY_REGEX = /^[A-Za-z_][\w.-]*$/;
+/** Longer lines are shown as plain text: service output is unbounded. */
+const LOGFMT_MAX_LINE = 16 * 1024;
+/** Distinct keys kept per line; scanning stops at this many. */
+const LOGFMT_MAX_KEYS = 64;
 
 type LogfmtPair = {
   readonly key: string;
@@ -138,14 +142,15 @@ function tokenEnd(line: string, from: number): number {
 }
 
 /**
- * `key=value` pairs that start a space-separated token, in one left-to-right
- * pass. Each character is read once, so a long line without `=` costs linear
- * time (a log line is service output and may be adversarial).
+ * The first `key=value` pair of each key that starts a space-separated token,
+ * in one left-to-right pass. A log line is service output and may be
+ * adversarial: each character is read once, a duplicate key allocates
+ * nothing, and at most {@link LOGFMT_MAX_KEYS} pairs are kept.
  */
-function logfmtPairs(line: string): LogfmtPair[] {
-  const pairs: LogfmtPair[] = [];
+function logfmtPairs(line: string): Map<string, LogfmtPair> {
+  const pairs = new Map<string, LogfmtPair>();
   let i = 0;
-  while (i < line.length) {
+  while (i < line.length && pairs.size < LOGFMT_MAX_KEYS) {
     if (isSpace(line[i])) {
       i += 1;
       continue;
@@ -163,8 +168,8 @@ function logfmtPairs(line: string): LogfmtPair[] {
       line[valueStart] === '"'
         ? quotedEnd(line, valueStart)
         : tokenEnd(line, valueStart);
-    if (LOGFMT_KEY_REGEX.test(key)) {
-      pairs.push({ key, raw: line.slice(valueStart, end), start, end });
+    if (!pairs.has(key) && LOGFMT_KEY_REGEX.test(key)) {
+      pairs.set(key, { key, raw: line.slice(valueStart, end), start, end });
     }
     // A quoted value may end mid-token; skip what is left of the token.
     i = tokenEnd(line, end);
@@ -174,12 +179,10 @@ function logfmtPairs(line: string): LogfmtPair[] {
 
 /** A logfmt line counts only when it names its level with a known key. */
 function tryParseLogfmt(payload: string): StructuredPayload | null {
-  const pairs = new Map<string, LogfmtPair>();
-  for (const pair of logfmtPairs(payload)) {
-    if (!pairs.has(pair.key)) {
-      pairs.set(pair.key, pair);
-    }
+  if (payload.length > LOGFMT_MAX_LINE) {
+    return null;
   }
+  const pairs = logfmtPairs(payload);
   const levelPair = LOGFMT_LEVEL_KEYS.map((key) => pairs.get(key)).find(
     (pair) => pair !== undefined
   );

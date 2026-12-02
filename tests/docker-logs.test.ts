@@ -117,3 +117,26 @@ test("pretty log reads quoted logfmt values with spaces and escapes", () => {
   });
   expect(stripAnsi(out)).toBe('[ERROR] [api] bad "input" here user=a b');
 });
+
+test("pretty log keeps logfmt parsing bounded on huge or key-heavy lines", () => {
+  // Over the logfmt limit: shown as plain text, not parsed into pairs.
+  const huge = `level=error ${"x=x ".repeat(1_000_000)}`;
+  const hugeOut = stripAnsi(
+    formatDockerComposeLogLineForTests({
+      line: `api  | ${huge}`,
+      stream: "stdout",
+    })
+  );
+  expect(hugeOut.startsWith("[api] level=error x=x")).toBe(true);
+  // Within the limit, only the first 64 distinct keys become fields.
+  const keys = Array.from({ length: 200 }, (_, i) => `k${i}=v`).join(" ");
+  const out = stripAnsi(
+    formatDockerComposeLogLineForTests({
+      line: `api  | level=warn msg=busy ${keys}`,
+      stream: "stdout",
+    })
+  );
+  expect(out.startsWith("[WARN] [api] busy k0=v")).toBe(true);
+  expect(out).toContain("k61=v");
+  expect(out).not.toContain("k62=v");
+});

@@ -284,7 +284,7 @@ contain the new cleanup observation field.
 With a manager that supports shared homes, stop the project and pool, then
 upgrade normally. The new bundle uses the original home, volumes and run
 mapping. On macOS, `hack-next --manager status` reports `native_home`.
-[Upgrade the manager](../../../guides/candidate-install.md) before switching
+[Upgrade the manager](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#upgrade-roll-back-and-return-to-stable) before switching
 bundles if your manager still creates a home per release.
 
 When switching between independently installed homes, the project may still

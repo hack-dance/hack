@@ -1,4 +1,4 @@
-//! The only exception to Doctor's ordinary PATH rules is a vendor Docker CLI.
+//! Signature checks for the vendor Docker CLI and Docker CLI plugins.
 //! Execute a private copy named docker: OrbStack dispatches its multicall binary by argv[0].
 #[cfg(any(target_os = "macos", test))]
 use crate::docker_engine::Engine;
@@ -168,7 +168,7 @@ mod bundle {
     }
     type Verdict = Result<(), &'static str>;
     #[derive(Default)]
-    pub(super) struct Cache(Mutex<HashMap<PathBuf, (Key, Verdict)>>);
+    pub(super) struct Cache(Mutex<HashMap<(PathBuf, PathBuf), (Key, Verdict)>>);
 
     fn key(engine: Engine, bundle: &Path, cli: &File) -> Option<Key> {
         let main = match engine {
@@ -206,19 +206,16 @@ mod bundle {
 
     // Copy from the opened file, never reopen the replaceable application path.
     // APFS clones share data blocks; other filesystems use the same checked descriptor.
-    fn pin(mut file: &File, dir: &Path) -> std::io::Result<()> {
+    fn pin(mut file: &File, dest: &Path) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             use std::os::fd::AsRawFd;
-            let directory = File::open(dir)?;
-            // SAFETY: both descriptors live through the call; the name is a fixed C string.
+            use std::os::unix::ffi::OsStrExt;
+            let directory = File::open(dest.parent().unwrap())?;
+            let name = std::ffi::CString::new(dest.file_name().unwrap().as_bytes())?;
+            // SAFETY: both descriptors live through the call; name is a live C string.
             if unsafe {
-                libc::fclonefileat(
-                    file.as_raw_fd(),
-                    directory.as_raw_fd(),
-                    c"docker".as_ptr(),
-                    0,
-                )
+                libc::fclonefileat(file.as_raw_fd(), directory.as_raw_fd(), name.as_ptr(), 0)
             } == 0
             {
                 return Ok(());
@@ -228,7 +225,7 @@ mod bundle {
             .create_new(true)
             .write(true)
             .mode(0o700)
-            .open(dir.join("docker"))?;
+            .open(dest)?;
         std::io::copy(&mut file, &mut dest)?;
         dest.set_permissions(fs::Permissions::from_mode(0o700))
     }
@@ -245,6 +242,24 @@ mod bundle {
         if !real.starts_with(bundle) || entry.canonicalize().ok().as_deref() != Some(real) {
             return Err(LAYOUT);
         }
+        install_copy(
+            engine,
+            bundle,
+            real,
+            &dir.join("docker"),
+            cache,
+            verify_code,
+        )
+    }
+
+    pub(super) fn install_copy(
+        engine: Engine,
+        bundle: &Path,
+        real: &Path,
+        copy: &Path,
+        cache: &Cache,
+        verify_code: impl Fn(&Path, &str) -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -264,28 +279,31 @@ mod bundle {
             .0
             .lock()
             .map_err(|_| "the signature cache is unavailable")?;
+        let slot = (bundle.to_owned(), real.to_owned());
         let cached = entries
-            .get(bundle)
+            .get(&slot)
             .filter(|(id, _)| id == &before)
             .map(|(_, r)| *r);
         if let Some(Err(why)) = cached {
             return Err(why);
         }
-        let copy = dir.join("docker");
-        if pin(&file, dir).is_err() {
-            let _ = fs::remove_file(&copy);
+        if pin(&file, copy).is_err() {
+            let _ = fs::remove_file(copy);
             return Err("Doctor could not pin the Docker executable");
         }
         let mut result = cached.unwrap_or_else(|| {
             verify_code(bundle, &requirement(engine, true))
-                .and_then(|()| verify_code(&copy, &requirement(engine, false)))
+                .and_then(|()| verify_code(copy, &requirement(engine, false)))
         });
         if key(engine, bundle, &file).as_ref() != Some(&before)
             || real.metadata().ok().map(Identity::from) != Some(before.cli.clone())
         {
             result = Err(CHANGED);
         } else if matches!(result, Ok(()) | Err(SIGNATURE | TEAM)) {
-            entries.insert(bundle.to_owned(), (before, result));
+            if entries.len() >= 128 && !entries.contains_key(&slot) {
+                entries.clear();
+            }
+            entries.insert(slot, (before, result));
         }
         if result.is_err() {
             let _ = fs::remove_file(copy);
@@ -300,15 +318,13 @@ pub(crate) fn pin_if_bundled(
     uid: u32,
     dir: &Path,
 ) -> Option<Result<(), &'static str>> {
-    use std::{fs::Metadata, os::unix::fs::MetadataExt, sync::LazyLock};
-    static CACHE: LazyLock<bundle::Cache> = LazyLock::new(bundle::Cache::default);
     pin_under(
         path,
         uid,
         dir,
         Path::new("/Applications"),
-        &CACHE,
-        |_, m: &Metadata| m.uid() == 0 && m.gid() == 80,
+        &VENDOR_CACHE,
+        applications_owner,
         verifier(),
     )
 }
@@ -328,18 +344,120 @@ fn pin_under(
     admin: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
     verify_code: impl Fn(&Path, &str) -> Result<(), &'static str>,
 ) -> Option<Result<(), &'static str>> {
-    use std::os::unix::fs::MetadataExt;
     let real = path.canonicalize().ok()?;
     let selection = bundle::engine_at(applications, &real)?;
     Some(selection.and_then(|(engine, app)| {
-        let allowed = |p: &Path, m: &std::fs::Metadata| {
-            p == applications && m.is_dir() && m.mode() & 0o002 == 0 && admin(p, m)
-        };
-        if crate::source::trusted_tool_path_with(path, uid, false, allowed).as_ref() != Some(&real)
-        {
+        if vendor_location(path, uid, false, applications, admin).as_ref() != Some(&real) {
             return Err("its location or executable has unsafe ownership, permissions or ACLs");
         }
         bundle::install(engine, &app, &real, dir, cache, verify_code)
+    }))
+}
+
+/// Only config-selected directories can be replaced by private discovery.
+#[cfg(target_os = "macos")]
+pub(crate) fn plugin_dir(path: &Path, uid: u32) -> Option<std::path::PathBuf> {
+    plugin_dir_under(path, uid, Path::new("/Applications"), applications_owner)
+}
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn plugin_dir(_: &Path, _: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn applications_owner(_: &Path, m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    m.uid() == 0 && m.gid() == 80
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn vendor_location(
+    path: &Path,
+    uid: u32,
+    directory: bool,
+    applications: &Path,
+    admin: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    crate::source::trusted_tool_path_with(path, uid, directory, |p, m| {
+        p == applications && m.is_dir() && m.mode() & 0o002 == 0 && admin(p, m)
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plugin_dir_under(
+    path: &Path,
+    uid: u32,
+    applications: &Path,
+    admin: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+) -> Option<std::path::PathBuf> {
+    let real = vendor_location(path, uid, true, applications, admin)?;
+    let (_, app) = bundle::engine_at(applications, &real)?.ok()?;
+    real.starts_with(app.join("Contents")).then_some(real)
+}
+
+#[cfg(target_os = "macos")]
+static VENDOR_CACHE: std::sync::LazyLock<bundle::Cache> =
+    std::sync::LazyLock::new(bundle::Cache::default);
+
+type PluginVerdict = Option<Result<(), &'static str>>;
+
+/// All plugin signature checks in a refresh share one cold verification budget.
+pub(crate) fn plugin_pinner() -> impl Fn(&Path, u32, &Path) -> PluginVerdict {
+    #[cfg(target_os = "macos")]
+    {
+        let verify = verifier();
+        move |path: &Path, uid, dest: &Path| {
+            plugin_under(
+                path,
+                uid,
+                dest,
+                Path::new("/Applications"),
+                &VENDOR_CACHE,
+                applications_owner,
+                &verify,
+            )
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    |_: &Path, _, _: &Path| None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plugin_under(
+    path: &Path,
+    uid: u32,
+    dest: &Path,
+    applications: &Path,
+    cache: &bundle::Cache,
+    admin: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+    verify: impl Fn(&Path, &str) -> Result<(), &'static str>,
+) -> Option<Result<(), &'static str>> {
+    use std::os::unix::ffi::OsStrExt;
+    let real = path.canonicalize().ok()?;
+    let selection = bundle::engine_at(applications, &real)?;
+    Some(selection.and_then(|(engine, app)| {
+        let name = path.file_name().ok_or(LAYOUT)?;
+        if !name.as_bytes().starts_with(b"docker-")
+            || dest.file_name() != Some(name)
+            || !real.starts_with(app.join("Contents"))
+            || (real.file_name() != Some(name)
+                && app
+                    .join(engine.cli().ok_or(LAYOUT)?)
+                    .with_file_name(name)
+                    .canonicalize()
+                    .ok()
+                    .as_ref()
+                    != Some(&real))
+        {
+            return Err(LAYOUT);
+        }
+        if vendor_location(path, uid, false, applications, admin).as_ref() != Some(&real)
+            || !crate::source::trusted_interpreter(&real, uid, 4, true)
+        {
+            return Err("its executable, link target or interpreter is not owner-controlled");
+        }
+        bundle::install_copy(engine, &app, &real, dest, cache, verify)
     }))
 }
 
@@ -377,6 +495,80 @@ mod tests {
             fs::read(Path::new(tools.path()).join("docker")).unwrap(),
             b"pinned fixture"
         );
+        // A user plugin link and an extra directory inside the app both
+        // select the vendor image. Docker must execute the checked copy.
+        let selected = root.join("client");
+        let user_plugins = selected.join("cli-plugins");
+        let vendor_plugins = cli.parent().unwrap();
+        fs::create_dir_all(&user_plugins).unwrap();
+        let compose = vendor_plugins.join("docker-compose");
+        symlink("docker-tools", &compose).unwrap();
+        symlink(&compose, user_plugins.join("docker-compose")).unwrap();
+        let multicall = cli.with_file_name("docker-tools");
+        let discovery = crate::doctor_plugins::Discovery {
+            config_dir: Some(selected.clone()),
+            system_dirs: vec![],
+            context: None,
+            docker_host: None,
+            unsupported_extra_selector: false,
+        };
+        for extra in [false, true] {
+            crate::test_support::script(
+                &multicall,
+                r#"#!/bin/sh
+case "${0##*/}" in
+docker) exec "$DOCKER_CONFIG/cli-plugins/docker-compose" "$@" ;;
+docker-compose) printf 'verified compose' ;;
+*) exit 99 ;;
+esac
+"#,
+            );
+            if extra {
+                fs::remove_file(user_plugins.join("docker-compose")).unwrap();
+                fs::write(
+                    selected.join("config.json"),
+                    serde_json::json!({"cliPluginsExtraDirs":[vendor_plugins]}).to_string(),
+                )
+                .unwrap();
+            }
+            let tools = scan();
+            let private = Path::new(tools.path());
+            let plan = crate::doctor_plugins::prepare_with(
+                &discovery,
+                private,
+                |path, uid| plugin_dir_under(path, uid, &apps, |_, _| true),
+                |path, uid, dest| {
+                    plugin_under(
+                        path,
+                        uid,
+                        dest,
+                        &apps,
+                        &cache,
+                        |_, _| true,
+                        |path, req| {
+                            assert!(req.contains("HUAQ24HBR6"));
+                            assert!(path == app || path == dest);
+                            Ok(())
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            assert!(plan.refused.is_empty());
+            let config = plan.config.unwrap();
+            assert!(!config.join("cli-plugins/docker-compose").is_symlink());
+            crate::source::install_docker_config(&private.join("docker"), &config, &selected)
+                .unwrap();
+            crate::test_support::script(&multicall, "#!/bin/sh\nexit 99\n");
+            let output = std::process::Command::new(private.join("docker"))
+                .env_clear()
+                .env("HOME", &root)
+                .args(["compose", "version"])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"verified compose");
+        }
         fs::set_permissions(&apps, fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!Path::new(scan().path()).join("docker").exists());
         fs::remove_dir_all(root).unwrap();

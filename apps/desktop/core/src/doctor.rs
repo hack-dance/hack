@@ -62,6 +62,9 @@ pub enum Scope {
 pub fn classify(id: &str) -> Option<(Area, Scope)> {
     use Area::*;
     use Scope::*;
+    if id.starts_with("docker plugin: ") {
+        return Some((Engine, Machine));
+    }
     let exact = match id {
         "install-path"
         | "install-capabilities"

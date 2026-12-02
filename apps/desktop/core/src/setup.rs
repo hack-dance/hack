@@ -693,12 +693,37 @@ pub(crate) fn derive_for_backend(
     };
     cards.push(card(DAEMON.0, DAEMON.1, (status, detail), remedy));
     if compose {
-        cards.push(card(
+        let mut docker = card(
             DOCKER.0,
             DOCKER.1,
             docker_evidence(runs),
             Remedy::Doc("https://docs.docker.com/engine/install/".into()),
-        ));
+        );
+        for check in runs
+            .iter()
+            .filter(|r| r.project.is_none())
+            .filter_map(|r| r.result.as_ref().ok())
+            .flat_map(|r| &r.checks)
+            .filter(|c| {
+                matches!(c.id.as_str(), "docker" | "docker compose" | "docker daemon")
+                    || c.id.starts_with("docker plugin: ")
+            })
+        {
+            let (status, detail) = evidence(Some(check));
+            if check.id == "docker compose"
+                && docker.status == Status::Passed
+                && status != Status::Passed
+            {
+                docker.status = status;
+                docker.detail = format!("Docker reachable. Compose: {detail}");
+            }
+            docker.checks.push(Check {
+                id: check.id.clone(),
+                status,
+                detail,
+            });
+        }
+        cards.push(docker);
     }
     if native_machine && compose {
         cards.push(card(

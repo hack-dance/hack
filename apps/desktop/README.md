@@ -594,33 +594,44 @@ environment; missing candidates
 require protected ancestry, and relative/unprovable selections are refused.
 For a compiled CLI, the `hack-lifecycle-supervisor` companion beside it (which
 Doctor's project checks run by absolute path for projects using the supervisor
-runner, ignoring any selector) must pass the same rule; an unsafe one refuses
-Doctor. When the CLI is a `#!` launcher, the supervisor it would finally run cannot
+runner, ignoring any selector) must pass the same rule. An unsafe supervisor
+prevents project probes; the machine probe still runs outside a project. An
+untrusted Mutagen or native helper gets an unavailable private path and a
+reason on its Doctor row. When the CLI is a `#!` launcher, the supervisor it would finally run cannot
 be located or checked by the app.
 Doctor's runs pin the checked native runtime through `HACK_NATIVE_BINARY`. When the
 CLI is a `#!` launcher, the executable it finally runs (and so its fallback
 directory) cannot be known, so Doctor pins an absent path inside its private
 wrapper directory and native checks report the runtime as unavailable; set
 `HACK_NATIVE_BINARY` to check a bundled runtime in that layout.
-Docker plugin preflight preserves HOME, DOCKER_CONFIG and DOCKER_CONTEXT. Doctor's
+Docker plugin discovery uses the selected client config, context and endpoint. Doctor's
 automatic checks only use a local Docker socket: a non-`unix://` `DOCKER_HOST`,
 or a selected context whose endpoint is remote (for example `ssh://`) or cannot
 be found, refuses the probe, because Docker would start programs such as `ssh`
 and its configured helpers that Doctor does not inspect. It
 checks the selected config/plugin directories, configured `cliPluginsExtraDirs`,
 the four standard Unix system plugin directories and plugin executable/symlink
-targets with the same owner/mode/ancestor rule. It streams only the public extra
-directory list from config JSON; credentials and context contents are ignored,
-never retained, logged, copied or rewritten. Config parsing is bounded to 1 MiB;
-plugin inspection to 64 directories and 8,192 entries. Unsafe or unprovable
-discovery produces CouldNotCheck with a reason before the Doctor CLI/Docker probe.
+targets. On macOS the same Developer ID check covers plugins inside Docker Desktop and
+OrbStack. OrbStack’s Docker CLI, Compose and Buildx can share the signed
+`docker-tools` executable. Each private copy keeps its invoked name. A user
+plugin symlink and a configured extra directory inside the app are supported.
 
-This supports the documented standard Unix Docker CLI discovery model, not
-opaque/custom discovery. A nonempty `DOCKER_CLI_PLUGIN_EXTRA_DIRS`, relative
-discovery path or unsupported/unreadable config is conservatively refused,
-without switching to another context or home. Custom/bundled discovery and real
-Mac behavior still require reviewer assessment and the combined Mac pass; this
-is not a general Docker sandbox. Native pre/post marker witnesses are read-only
+When a plugin needs a private copy or is refused, only the Docker child uses a
+private plugin directory. It preserves Docker's plugin precedence, the selected
+context and local endpoint, links the context store, and keeps default TLS paths.
+Read-only Doctor probes omit credential helpers, proxy defaults and plugin hooks
+from that private config. The user's config stays untouched. A refused
+plugin is shadowed by an inert executable. Doctor can still run `docker info`
+and reports the specific plugin path and reason on its row. If the discovery
+directories or endpoint cannot be validated, Desktop withholds Docker from the
+probe PATH and runs the selected Hack CLI for its other machine and project
+checks. Certificate and DNS rows use those results.
+
+Config parsing is bounded to 1 MiB, plugin inspection to 64 directories and
+8,192 entries. System plugin directories must have protected ancestry because
+Docker still searches them under a private config. A nonempty
+`DOCKER_CLI_PLUGIN_EXTRA_DIRS`, relative discovery path or unreadable config
+is unsupported. Real vendor installations still need the Mac pass. Native pre/post marker witnesses are read-only
 observations, not locks against concurrent same-user changes.
 
 ## hackd and always-on

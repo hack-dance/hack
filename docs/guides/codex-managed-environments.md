@@ -21,11 +21,11 @@ the target task, for example through the repository's supported skill location.
 | --- | --- | --- |
 | Codex Cloud or a managed CI container | Portable/slim CLI and the repository's host commands | Toolchain, key injection during the task, network access, and required services |
 | Existing remote development machine with Docker | Hack's Compose workflow | Working Docker Engine and Compose, project dependencies, lifecycle hooks, routing needs |
-| Apple Silicon Mac testing v5 | Explicit native prerelease channel | Verified bundle, provider preparation, isolated native home, application acceptance |
+| Apple Silicon Mac trying the native preview | The separate `hack-next` channel | Verified bundle, provider preparation, isolated native home, application acceptance |
 
-The native prerelease installer currently targets Apple Silicon macOS. It is not a
-Linux installer or a qualified nested-VM provisioning path. See
-[candidate installation](candidate-install.md) and
+The native backend runs only on Apple Silicon macOS. It is not a qualified
+nested-VM provisioning path. See
+[native preview installation](candidate-install.md) and
 [native candidate preparation](native-candidate.md). Do not use the unsupported
 Hack node/gateway/dispatch surface as a fallback.
 
@@ -216,7 +216,7 @@ bun run smoke:portable-container
 
 This proves the portable env/host-command contract for that image. It does not
 prove Codex Cloud skill loading, secret lifetime in a real task, Docker availability
-there, or v5 native application startup on Linux.
+there, or native application startup.
 
 For Hack contributors using a reviewed source checkout, the repo-local
 `scripts/install-codex-slim.sh` and `scripts/maintain-codex-slim.sh` are separate
@@ -224,7 +224,7 @@ helpers. The source wrapper requires the pinned Bun runtime and references that
 checkout; it is not the compiled release installer. Use a dedicated destination
 when testing it beside another Hack version.
 
-Automatic lightweight runtime provisioning on arbitrary fresh cloud machines,
-native Linux qualification, and a complete fresh Codex Cloud application run remain
+Automatic lightweight runtime provisioning on arbitrary fresh cloud machines and
+a complete fresh Codex Cloud application run remain
 separate acceptance work. Report them explicitly rather than treating a successful
 CLI installation or env test as full application readiness.

@@ -1,6 +1,6 @@
 # Machine-readable output
 
-New `--json` outputs added for HACK-2218 use one success envelope:
+Newer `--json` outputs use one success envelope:
 
 ```json
 {"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}
@@ -50,10 +50,8 @@ Unknown/offline state in an observation is still a successful observation;
 it is not a claim that the runtime is healthy.
 
 The version, Activity, observe-only project/status and admin-plan outputs
-follow this rule from next.18. They first shipped in 5.0.0-next.17 with other
-shapes; the [next.18 release notes](../guides/v5-release-notes.md) say how to
-migrate. Plain `projects --json` and other older legacy outputs keep their
-shapes. A consumer must not use the new observe-only parser for a plain projects
+follow this rule. Plain `projects --json` and other older legacy outputs keep
+their shapes. A consumer must not use the new observe-only parser for a plain projects
 result. Streaming interfaces remain NDJSON and have their own event contracts.
 
 ![JSON command boundary](./machine-readable-output.svg)

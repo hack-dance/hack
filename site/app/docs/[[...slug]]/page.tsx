@@ -11,9 +11,11 @@ const legacyRoutes: Record<string, string> = {
   "guides/getting-started": "getting-started",
   "agent-guidance": "agent-handoff",
 };
-/** v5 pages that moved into the "Native backend (beta)" section. */
+/** v5 pages that moved or merged into another page. */
 const movedV5Routes: Record<string, string> = {
   recipes: "recipes/overview",
+  // The long upgrade checklist merged into the single upgrade guide.
+  "guides/upgrade-from-v4": "upgrade",
   "guides/native-candidate": "native/full-reference",
   "guides/candidate-install": "native/install",
   "reference/native-authored-commands": "native/authored-commands",

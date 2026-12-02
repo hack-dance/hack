@@ -32,6 +32,7 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
+import { readComposeProvider } from "../lib/compose-provider.ts";
 import { isRecord } from "../lib/guards.ts";
 import { confirmSafe } from "../lib/interactivity.ts";
 import { noteBrowserTargetsForLocalNetworkHint } from "../lib/local-network-hint.ts";
@@ -74,6 +75,10 @@ import {
   selectRegisteredProjectByName,
   touchProjectRegistration,
 } from "../lib/projects-registry.ts";
+import {
+  activeEngineLabel,
+  activeRuntimeEngine,
+} from "../lib/runtime-engine.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -495,6 +500,9 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
   ctx,
   args,
 }): Promise<number> => {
+  if (!args.options.json) {
+    await display.kv({ entries: [["Engine", activeEngineLabel()]] });
+  }
   const native = resolveNativeRuntimeSelection();
   if (native) {
     return await runNativeStatus({
@@ -510,6 +518,7 @@ const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
     selector,
     includeGlobal: args.options.includeGlobal === true,
     includeUnregistered: args.options.all === true,
+    status: true,
     details: true,
     meta: args.options.meta === true,
     json: args.options.json === true,
@@ -570,6 +579,8 @@ async function runNativeStatus(opts: {
         await (opts.serviceReady ?? readAutostartServiceReady)()
       );
       return {
+        ...activeRuntimeEngine(),
+        provider: null,
         autostart: projectAutostartFromGlobal({
           project: registration ?? undefined,
           global,
@@ -636,7 +647,13 @@ async function runNativeStatus(opts: {
   if (opts.json) {
     emitCliResult({
       result: okResult({
-        data: { ...withImageTags, autostart, autostart_global: global },
+        data: {
+          ...withImageTags,
+          ...activeRuntimeEngine(),
+          provider: null,
+          autostart,
+          autostart_global: global,
+        },
       }),
     });
   } else {
@@ -661,6 +678,7 @@ async function runProjects(opts: {
    * matching; output and the daemon query see `resolveListingFilter` instead.
    */
   readonly selector: ProjectSelector | null;
+  readonly status?: boolean;
   readonly includeGlobal: boolean;
   readonly includeUnregistered: boolean;
   readonly details: boolean;
@@ -679,6 +697,10 @@ async function runProjects(opts: {
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
+  const provider =
+    opts.json && (!opts.observe || opts.observeRuntime)
+      ? readComposeProvider()
+      : Promise.resolve(null);
   const daemonRuntimeMeta =
     opts.json || opts.noDaemon ? null : await readDaemonRuntimeRecoveryMeta();
 
@@ -688,7 +710,13 @@ async function runProjects(opts: {
     opts.json &&
     !opts.noDaemon &&
     !filterRedacted &&
-    (await outputDaemonProjects({ opts, filterLabel, profiler, started }))
+    (await outputDaemonProjects({
+      opts,
+      filterLabel,
+      profiler,
+      started,
+      provider,
+    }))
   ) {
     return 0;
   }
@@ -723,6 +751,8 @@ async function runProjects(opts: {
   );
   if (opts.json) {
     outputProjectsJson({
+      status: opts.status === true,
+      provider: await provider,
       autostartGlobal: global,
       observe: opts.observe === true,
       observeRuntime: opts.observeRuntime === true,
@@ -869,12 +899,14 @@ async function outputDaemonProjects({
   filterLabel,
   profiler,
   started,
+  provider,
 }: {
   readonly opts: Parameters<typeof runProjects>[0];
   /** Filter safe to send (and have echoed back); see `resolveListingFilter`. */
   readonly filterLabel: string | null;
   readonly profiler: OperationTimings;
   readonly started: number;
+  readonly provider: Promise<string | null>;
 }): Promise<boolean> {
   const daemon = await profiler.measure("daemon_request_ms", () =>
     requestDaemonJson({
@@ -907,8 +939,24 @@ async function outputDaemonProjects({
         await readAutostartServiceReady()
       ),
     });
+    const composeProvider = await provider;
     writeProfiledProjects({
-      payload,
+      payload: {
+        ...payload,
+        ...(opts.status
+          ? { ...activeRuntimeEngine(), provider: composeProvider }
+          : {}),
+        projects: Array.isArray(payload.projects)
+          ? payload.projects.map((row: unknown) =>
+              isRecord(row)
+                ? {
+                    ...row,
+                    provider: row.engine === "compose" ? composeProvider : null,
+                  }
+                : row
+            )
+          : payload.projects,
+      },
       profiler,
       started,
       enabled: opts.timings === true,
@@ -968,6 +1016,8 @@ type RuntimeRecoveryNotice = {
 };
 
 function outputProjectsJson(opts: {
+  readonly status: boolean;
+  readonly provider: string | null;
   readonly autostartGlobal: AutostartGlobalView;
   readonly observe: boolean;
   readonly observeRuntime: boolean;
@@ -988,6 +1038,9 @@ function outputProjectsJson(opts: {
 }): void {
   const runtimeMeta = formatRuntimeMeta({ runtime: opts.runtime });
   const payload = {
+    ...(opts.status
+      ? { ...activeRuntimeEngine(), provider: opts.provider }
+      : {}),
     autostart_global: opts.autostartGlobal,
     ...(opts.observe
       ? { observe: true, runtime_requested: opts.observeRuntime }
@@ -1018,6 +1071,8 @@ function outputProjectsJson(opts: {
         ...(opts.summary
           ? serializeProjectSummary(view)
           : serializeProjectView(view)),
+        provider:
+          view.engineSelection?.engine === "compose" ? opts.provider : null,
         autostart: serializeProjectAutostart(view.autostart, {
           globallyPaused: opts.autostartGlobal.paused,
           starting:

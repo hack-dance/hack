@@ -40,6 +40,7 @@ import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
 } from "../lib/projects-registry.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   type RuntimeProject,
   readRuntimeProjects,
@@ -485,7 +486,7 @@ export async function runProjectCopies(opts: CopiesOptions): Promise<number> {
     gitFor,
     worktrees,
   } = await selectCopies(opts);
-  const native = process.env.HACK_RUNTIME_BACKEND === "native";
+  const native = activeRuntimeEngine().engine === "native";
   const runtime = await Promise.resolve()
     .then(async () => {
       const selected = resolveNativeRuntimeSelection();

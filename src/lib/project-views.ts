@@ -1,7 +1,6 @@
 import { realpathSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
-
 import { YAML } from "bun";
 import {
   PROJECT_COMPOSE_FILENAME,
@@ -37,6 +36,14 @@ import {
   composeServiceActivation,
 } from "./compose-service-activation.ts";
 import { composeServiceReadiness } from "./compose-service-readiness.ts";
+import { readGlobalConfig } from "./config.ts";
+import {
+  ENGINE_CONFIG_KEY,
+  type EngineSelection,
+  parseRuntimeEngine,
+  runtimeEngineScope,
+  selectRuntimeEngine,
+} from "./runtime-engine.ts";
 
 // biome-ignore lint/performance/noBarrelFile: Preserve the existing project policy serializer import contract.
 export { serializeProjectAutostart } from "./autostart-view.ts";
@@ -158,6 +165,8 @@ export type ProjectLifecycleView = {
 };
 
 export type ProjectView = {
+  readonly engineSelection?: EngineSelection;
+  readonly configuredEngine?: "compose" | "native";
   readonly remotes?: readonly ProjectRemoteStatus[];
   readonly observation?: ProjectObservation;
   readonly serviceActivation?: ComposeServiceActivation;
@@ -352,7 +361,10 @@ export async function buildProjectViews(
   const visible = out.filter(
     (view) => view.kind === "registered" || !nestedRuntimeNames.has(view.name)
   );
-  const nativeSelected = process.env.HACK_RUNTIME_BACKEND?.trim() === "native";
+  const environment = process.env.HACK_RUNTIME_BACKEND;
+  const global = parseRuntimeEngine(environment?.trim())
+    ? undefined
+    : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
   const observed: ProjectView[] = [];
   // Native status reads own subprocesses; keep registry size from becoming fan-out.
   for (
@@ -365,16 +377,26 @@ export async function buildProjectViews(
         visible
           .slice(offset, offset + NATIVE_OBSERVATION_CONCURRENCY)
           .map(async (view) => {
+            const selection =
+              view.kind === "registered"
+                ? selectRuntimeEngine({
+                    environment,
+                    project: view.configuredEngine,
+                    global,
+                  })
+                : selectRuntimeEngine({});
             const base = projectObservation({
               view,
               runtimeOk: opts.runtimeOk,
-              nativeSelected,
+              nativeSelected: selection.engine === "native",
             });
             const observation =
               opts.observeNative && base.backend === "native"
-                ? await observeNativeProject({ view })
+                ? await runtimeEngineScope.run(selection, () =>
+                    observeNativeProject({ view })
+                  )
                 : base;
-            return { ...view, observation };
+            return { ...view, observation, engineSelection: selection };
           })
       ))
     );
@@ -556,6 +578,7 @@ async function buildRegisteredProjectView(opts: {
     repoRoot: registration.repoRoot,
     projectDir: registration.projectDir,
     ownership: config && !config.parseError ? config.ownership : null,
+    configuredEngine: parseRuntimeEngine(config?.runtimeEngineSetting),
     ...(remotes.length > 0 ? { remotes } : {}),
     definedServices,
     serviceReadiness: composeDefinition?.readiness,
@@ -1239,6 +1262,7 @@ export function serializeProjectSummary(
           view.runtimeStatus !== "unavailable",
         nativeSelected: false,
       })),
+    ...view.engineSelection,
     project_id: view.projectId ?? null,
     autostart: serializeProjectAutostart(view.autostart),
     name: view.name,
@@ -1276,6 +1300,7 @@ export function serializeProjectView(
           view.runtimeStatus !== "unavailable",
         nativeSelected: false,
       })),
+    ...view.engineSelection,
     project_id: view.projectId ?? null,
     autostart: serializeProjectAutostart(view.autostart),
     name: view.name,

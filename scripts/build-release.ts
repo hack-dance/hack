@@ -12,11 +12,23 @@ import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
 import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
 
+const NATIVE_RELEASE_EXECUTABLES = [
+  "hack-native",
+  "hack-relay-guest",
+  "hack-storage-root-witness",
+] as const;
+const NATIVE_RELEASE_DATA = [
+  "native-storage-tool.json",
+  "provider-pins.json",
+  "native-provider.tar.gz",
+] as const;
+
 interface BuildArgs {
   readonly outDirRaw: string | null;
   readonly versionOverride: string | null;
   readonly skipTests: boolean;
   readonly noClean: boolean;
+  readonly nativeBundle: string | null;
 }
 
 interface ParseOk {
@@ -63,6 +75,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       `Unsupported platform/arch: ${process.platform}/${process.arch}\n`
     );
     return 1;
+  }
+
+  if (
+    args.nativeBundle &&
+    (target.platform !== "darwin" || target.arch !== "arm64")
+  ) {
+    throw new Error("--native-bundle requires Apple Silicon macOS.");
   }
 
   const releaseDirName = `hack-${version}-release`;
@@ -196,6 +215,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
   await Bun.write(slimInstallScriptPath, renderCodexSlimInstallScript());
   await chmodExecutable({ path: slimInstallScriptPath });
 
+  if (args.nativeBundle) {
+    await stageNativeRelease({
+      bundle: resolve(args.nativeBundle),
+      releaseDir,
+    });
+  }
+
   const tarballPath = await writeReleaseArchive({
     releaseRoot,
     version,
@@ -246,6 +272,7 @@ function parseArgs({
   let versionOverride: string | null = null;
   let skipTests = false;
   let noClean = false;
+  let nativeBundle: string | null = null;
 
   for (const arg of argv) {
     if (arg === "--skip-tests") {
@@ -254,6 +281,13 @@ function parseArgs({
     }
     if (arg === "--no-clean") {
       noClean = true;
+      continue;
+    }
+    if (arg.startsWith("--native-bundle=")) {
+      nativeBundle = arg.slice("--native-bundle=".length);
+      if (!nativeBundle) {
+        return { ok: false, message: "Invalid --native-bundle (empty)" };
+      }
       continue;
     }
     if (arg.startsWith("--out=")) {
@@ -280,7 +314,7 @@ function parseArgs({
           "",
           "Usage:",
           "  bun run scripts/build-release.ts [--out=dist/release] [--version=X.Y.Z]",
-          "                                   [--skip-tests] [--no-clean]",
+          "                                   [--skip-tests] [--no-clean] [--native-bundle=<dir>]",
           "",
         ].join("\n"),
       };
@@ -290,8 +324,25 @@ function parseArgs({
 
   return {
     ok: true,
-    args: { outDirRaw, versionOverride, skipTests, noClean },
+    args: { outDirRaw, versionOverride, skipTests, noClean, nativeBundle },
   };
+}
+
+async function stageNativeRelease(opts: {
+  readonly bundle: string;
+  readonly releaseDir: string;
+}): Promise<void> {
+  const nativeDir = resolve(opts.releaseDir, "assets/native");
+  await ensureDir(nativeDir);
+  for (const name of [...NATIVE_RELEASE_EXECUTABLES, ...NATIVE_RELEASE_DATA]) {
+    const to = resolve(nativeDir, name);
+    await copyFile({ from: resolve(opts.bundle, name), to });
+    if (name === "hack-storage-root-witness") {
+      await chmod(to, 0o500);
+    } else if (name === "hack-native" || name === "hack-relay-guest") {
+      await chmodExecutable({ path: to });
+    }
+  }
 }
 
 async function run({
@@ -727,6 +778,24 @@ function resolveTarget(): ReleaseTarget | null {
   }
 
   return { platform, arch };
+}
+
+/** Recreate the stable archive after signing the staged Apple Silicon files. */
+export async function finalizeStableNativeArchive(
+  releaseRoot: string,
+  version: string
+): Promise<void> {
+  const target = resolveTarget();
+  if (!target || target.platform !== "darwin" || target.arch !== "arm64") {
+    throw new Error(
+      "Finalizing a stable native archive requires Apple Silicon macOS."
+    );
+  }
+  await writeReleaseArchive({
+    releaseRoot: resolve(releaseRoot),
+    version,
+    target,
+  });
 }
 
 /** Preserve the archive contract used by installed v4 updaters. Tests exercise

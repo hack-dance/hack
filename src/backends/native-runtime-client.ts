@@ -1,4 +1,4 @@
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import {
@@ -16,11 +16,15 @@ import {
   type NativeProcessRefusal,
   readNativeProcessRefusals,
 } from "../lib/native-process-wrappers.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
 import { nativeAdmissionReuseEnvironment } from "./native-admission-reuse.ts";
 import { nativeAuthoredExecOptions } from "./native-authored-exec-options.ts";
-import { nativeBetaCandidatePointer } from "./native-beta.ts";
+import {
+  nativePlatformRefusal,
+  nativeRuntimeUnavailableMessage,
+} from "./native-beta.ts";
 import {
   type NativeConfigurationRefusal,
   readNativeConfigurationRefusals,
@@ -685,34 +689,68 @@ const REQUEST_BUDGET_REFUSAL =
   "Native runtime request exceeds its input or time budget.";
 const SYSTEM_ENVIRONMENT = ["PATH", "HOME", "TMPDIR", "USER", "LOGNAME"];
 
-/** Explicit candidate selection never redirects installed v4 or starts Docker. */
+/** Resolve the current invocation's runtime without creating runtime state. */
 export function resolveNativeRuntimeSelection(
-  env: Readonly<Record<string, string | undefined>> = process.env
+  env?: Readonly<Record<string, string | undefined>>
 ): NativeRuntimeSelection | null {
-  if (env.HACK_RUNTIME_BACKEND !== "native") {
+  if (
+    (env ? env.HACK_RUNTIME_BACKEND : activeRuntimeEngine().engine) !== "native"
+  ) {
     return null;
   }
   return resolveNativeSetupSelection(env);
+}
+
+/** Use the real executable location so Homebrew and user symlinks work. */
+function bundledNativeBinary(): string | undefined {
+  let executable: string;
+  try {
+    executable = realpathSync(process.execPath);
+  } catch {
+    return undefined;
+  }
+  const directory = dirname(executable);
+  for (const path of [
+    join(directory, "assets/native/hack-native"),
+    join(directory, "../assets/native/hack-native"),
+    join(directory, "hack-native"),
+  ]) {
+    try {
+      accessSync(path, constants.X_OK);
+      return path;
+    } catch {
+      // Try the next supported archive or installed layout.
+    }
+  }
+  return undefined;
+}
+
+export function installedNativeAvailable(): boolean {
+  return (
+    process.platform === "darwin" &&
+    process.arch === "arm64" &&
+    bundledNativeBinary() !== undefined
+  );
 }
 
 /** Native setup is explicit even when the project uses the Compose backend. */
 export function resolveNativeSetupSelection(
   env: Readonly<Record<string, string | undefined>> = process.env
 ): NativeRuntimeSelection {
-  let binary = env.HACK_NATIVE_BINARY?.trim();
-  if (!binary) {
-    const adjacent = join(dirname(process.execPath), "hack-native");
-    try {
-      accessSync(adjacent, constants.X_OK);
-      binary = adjacent;
-    } catch {
-      binary = undefined;
-    }
+  const platformRefusal = nativePlatformRefusal({
+    platform: process.platform,
+    arch: process.arch,
+    env,
+  });
+  if (platformRefusal) {
+    throw new HackCliError({
+      code: "E_UNSUPPORTED_PLATFORM",
+      message: platformRefusal,
+    });
   }
+  const binary = env.HACK_NATIVE_BINARY?.trim() || bundledNativeBinary();
   if (!(binary && isAbsolute(binary))) {
-    throw new ClosedCliError(
-      `Native runtime requires an adjacent bundled hack-native or an absolute HACK_NATIVE_BINARY path. ${nativeBetaCandidatePointer()}`
-    );
+    throw new ClosedCliError(nativeRuntimeUnavailableMessage());
   }
   const home = resolveNativeHome(env);
   return { binary, home };

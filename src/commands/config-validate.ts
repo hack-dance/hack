@@ -23,6 +23,7 @@ import {
 import { validateNativeProject } from "../lib/native-project-validation.ts";
 import { readProjectConfigInDirectory } from "../lib/project.ts";
 import { discoverProjectInputs } from "../lib/project-input-selection.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 
 const spec = defineCommand({
   name: "validate",
@@ -122,7 +123,7 @@ export const configValidateCommand = withHandler(
       // but the explicitly selected native consumer refuses it at plan and serve.
       if (
         result.ok &&
-        process.env.HACK_RUNTIME_BACKEND === "native" &&
+        activeRuntimeEngine().engine === "native" &&
         !nativeConsumerAdmitsImages(result.plan)
       ) {
         throw new NativeConfigCompilerError(

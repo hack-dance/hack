@@ -62,6 +62,7 @@ import {
   nativeAuthoredUnreservedStartSelected,
   retireNativeAuthoredUnreservedStart,
 } from "../backends/native-authored-unreserved-start.ts";
+import { nativeRuntimeUnavailableMessage } from "../backends/native-beta.ts";
 import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
 import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
@@ -101,6 +102,7 @@ import {
   NativeAuthoredAttemptLimitError,
   nativeForegroundDetachRefusal,
 } from "./native-up-refusals.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
 function unsupported(): never {
@@ -1364,9 +1366,13 @@ export async function tryNativeAuthoredCommand(
 ): Promise<number | null> {
   const sourceEnv = opts.env ?? process.env;
   const env = {
-    HACK_RUNTIME_BACKEND: sourceEnv.HACK_RUNTIME_BACKEND,
+    HACK_RUNTIME_BACKEND: opts.env
+      ? sourceEnv.HACK_RUNTIME_BACKEND
+      : activeRuntimeEngine().engine,
     HACK_NATIVE_BINARY: sourceEnv.HACK_NATIVE_BINARY,
     HACK_NATIVE_HOME: sourceEnv.HACK_NATIVE_HOME,
+    HACK_HOME: sourceEnv.HACK_HOME,
+    HOME: sourceEnv.HOME,
     HACK_COMPOSE_STARTUP_TIMEOUT_MS: sourceEnv.HACK_COMPOSE_STARTUP_TIMEOUT_MS,
     HACK_NATIVE_CADDY_BINARY: sourceEnv.HACK_NATIVE_CADDY_BINARY,
     HACK_NATIVE_CADDY_SHA256: sourceEnv.HACK_NATIVE_CADDY_SHA256,
@@ -1385,9 +1391,7 @@ export async function tryNativeAuthoredCommand(
   try {
     runtime = resolveNativeRuntimeSelection(env);
   } catch {
-    throw new CliUsageError(
-      "Native authored execution requires absolute HACK_NATIVE_BINARY and HACK_NATIVE_HOME paths."
-    );
+    throw new CliUsageError(nativeRuntimeUnavailableMessage());
   }
   if (!runtime) {
     return unsupported();

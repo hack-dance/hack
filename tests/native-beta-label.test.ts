@@ -9,19 +9,10 @@ import {
 } from "../src/backends/native-beta.ts";
 import { resolveNativeRuntimeSelection } from "../src/backends/native-runtime-client.ts";
 import { noteNativeBackendBeta } from "../src/commands/native-beta-notice.ts";
-import { ClosedCliError } from "../src/lib/cli-result.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
-/**
- * HACK-2026. In 5.0.0 the native backend is an opt-in beta: Apple Silicon
- * macOS only, delivered by the `hack-next` channel, absent from the stable
- * archives. Stable `hack` has to say so when native is selected without a
- * candidate, and `up`, `status` and `doctor` have to say which backend they
- * are reporting on.
- */
-
 const repoRoot = join(import.meta.dir, "..");
-const LABEL = "Native backend (beta)";
+const LABEL = "Native engine (preview)";
 let root = "";
 let project = "";
 let outside = "";
@@ -82,40 +73,23 @@ function count(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-test("native selection without a candidate says where the native backend comes from", () => {
-  let refusal: unknown;
-  try {
-    resolveNativeRuntimeSelection({ HACK_RUNTIME_BACKEND: "native" });
-  } catch (error: unknown) {
-    refusal = error;
-  }
-  expect(refusal).toBeInstanceOf(ClosedCliError);
-  const message = String((refusal as Error).message);
-  // The contract the candidate launcher relies on stays the first sentence.
-  expect(message).toStartWith(
-    "Native runtime requires an adjacent bundled hack-native or an absolute HACK_NATIVE_BINARY path."
-  );
-  expect(message).toContain("beta");
-  expect(message).toContain("Apple Silicon macOS");
-  expect(message).toContain("hack-next");
-  expect(message).toContain("not part of stable hack");
-  expect(message).toContain("unset HACK_RUNTIME_BACKEND");
-  expect(message).toContain(NATIVE_BETA_DOCS_URL);
-  // A relative candidate path is the same refusal.
+test("native selection without a bundled runtime names the supported install", () => {
+  expect(() =>
+    resolveNativeRuntimeSelection({ HACK_RUNTIME_BACKEND: "native" })
+  ).toThrow("Apple Silicon macOS");
   expect(() =>
     resolveNativeRuntimeSelection({
       HACK_RUNTIME_BACKEND: "native",
       HACK_NATIVE_BINARY: "hack-native",
       HACK_NATIVE_HOME: "/tmp/native-home",
     })
-  ).toThrow(NATIVE_BETA_DOCS_URL);
-  // Compose selection is untouched.
+  ).toThrow("standard Apple Silicon macOS Hack install");
   expect(resolveNativeRuntimeSelection({})).toBeNull();
 });
 
-test("the docs link points at the candidate install guide on the stable branch", () => {
-  expect(NATIVE_BETA_DOCS_URL).toBe(
-    "https://github.com/hack-dance/hack/blob/main/docs/guides/candidate-install.md"
+test("the preview links to the standard install guide", () => {
+  expect(NATIVE_BETA_DOCS_URL).toEndWith(
+    "/docs/versions/v5/install.md#turn-on-the-native-engine-preview"
   );
 });
 
@@ -138,19 +112,17 @@ test("the beta notice is one line and stays out of --json output", () => {
 });
 
 for (const command of ["up", "status", "doctor"] as const) {
-  test(`stable hack ${command} with HACK_RUNTIME_BACKEND=native and no candidate refuses with the beta pointer`, async () => {
+  test(`stable hack ${command} without a native runtime refuses with the install guidance`, async () => {
     const result = await hack({
       args: [command],
       cwd: project,
       env: { HACK_RUNTIME_BACKEND: "native" },
     });
     expect(result.code).toBe(1);
-    expect(count(result.stderr, NATIVE_BETA_DOCS_URL)).toBe(1);
-    expect(result.stderr).toContain("hack-next");
-    expect(result.stderr).toContain("not part of stable hack");
+    expect(result.stderr).toContain("Apple Silicon macOS");
+    expect(result.stderr).not.toContain("hack-next");
     // A closed refusal: no stack frames.
     expect(result.stderr).not.toContain("    at ");
-    expect(result.stdout).toBe("");
   }, 90_000);
 }
 
@@ -159,7 +131,7 @@ for (const [command, cwd] of [
   ["status", "project"],
   ["doctor", "project"],
 ] as const) {
-  test(`hack ${command} under native selection prints one native backend (beta) line`, async () => {
+  test(`hack ${command} under native selection prints one native preview line`, async () => {
     const result = await hack({
       args: [command],
       cwd: cwd === "project" ? project : outside,
@@ -216,7 +188,7 @@ describe("nativePlatformRefusal (HACK-2329)", () => {
     expect(
       nativePlatformRefusal({ platform: "linux", arch: "x64", env: {} })
     ).toBe(
-      "The native runtime supports Apple Silicon macOS only; this host is linux x64. Use the Compose backend; it is the default here."
+      "Native (preview) supports Apple Silicon macOS only. This host is linux x64. Run with HACK_RUNTIME_BACKEND=compose."
     );
     expect(
       nativePlatformRefusal({
@@ -225,7 +197,7 @@ describe("nativePlatformRefusal (HACK-2329)", () => {
         env: { HACK_RUNTIME_BACKEND: "native" },
       })
     ).toBe(
-      "The native runtime supports Apple Silicon macOS only; this host is macOS x64. Unset HACK_RUNTIME_BACKEND (or set it to compose) to use the Compose backend."
+      "Native (preview) supports Apple Silicon macOS only. This host is macOS x64. Run with HACK_RUNTIME_BACKEND=compose."
     );
   });
 });
@@ -247,7 +219,7 @@ test.skipIf(process.platform === "darwin" && process.arch === "arm64")(
     expect(payload.error.code).toBe("E_UNSUPPORTED_PLATFORM");
     expect(
       payload.error.message.startsWith(
-        "The native runtime supports Apple Silicon macOS only"
+        "Native (preview) supports Apple Silicon macOS only"
       )
     ).toBe(true);
   },

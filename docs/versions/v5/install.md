@@ -104,34 +104,19 @@ run `hack daemon stop` and `hack daemon uninstall`.
 Removing the CLI does not undo host DNS or certificate trust, and does not
 remove project files or Docker volumes.
 
-## Try the native preview
+## Turn on the native engine (preview)
 
-The native backend runs projects in a Linux VM instead of Docker. It is an
-opt-in preview for Apple Silicon macOS only, shipped through a separate
-`hack-next` channel. It installs under `~/.hack-next` and leaves your `hack`
-install alone. Linux and Intel Macs use Compose.
-
-Download the installer from an exact release and review it before running it:
+The standard Apple Silicon macOS install includes the native engine. Hack uses
+Compose by default. Stop a running project on its current engine before changing
+the setting. Native and Compose keep separate volumes and images.
 
 ```sh
-curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
-  --output hack-next-install.sh
-less hack-next-install.sh
-sh hack-next-install.sh
-"$HOME/.hack-next/bin/hack-next" --version
-"$HOME/.hack-next/bin/hack-next" --manager status
+hack config set runtime.engine native          # current project
+hack native setup                             # prepare the VM runtime once
+hack status
 ```
 
-Newer preview releases are listed on
-[GitHub](https://github.com/hack-dance/hack/releases); read a release's notes
-before you change the tag. The installer does not edit `PATH`, start a VM, or set
-up DNS or certificate trust.
-
-`hack-next` selects native by default on Apple Silicon. To run one command on
-Compose through it, set `HACK_RUNTIME_BACKEND=compose`. Native and Compose keep
-separate data.
-
-Next: [Try native on Apple Silicon](native/start.md). The
-[preview channel guide](../guides/candidate-install.md) covers checksums,
-custom roots, upgrades, rollback and removal.
+Use `hack config set --global runtime.engine native` to set the machine default.
+A project setting overrides the machine default. Set
+`HACK_RUNTIME_BACKEND=compose` or `HACK_RUNTIME_BACKEND=native` to override both
+settings for one command. See [native setup and first start](native/start.md).

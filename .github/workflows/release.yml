@@ -9,7 +9,7 @@ on:
       channel:
         description: Release channel
         type: choice
-        options: [stable, prerelease]
+        options: [stable, prerelease, stable-dry-run]
         default: stable
       prerelease_version:
         description: 'Explicit v5 candidate version (PRERELEASE_BASE-next.N, currently 5.0.0-next.N)'
@@ -76,8 +76,24 @@ jobs:
           tag_name: "${{ steps.version.outputs.tag }}"
           generate_release_notes: true
 
+  stable-dry-run-version:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'stable-dry-run' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Choose the dry-run version
+        id: version
+        env:
+          TAG: ${{ inputs.tag || 'v5.0.0' }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'version=%s\n' "${TAG#v}" >> "$GITHUB_OUTPUT"
+
   build:
-    needs: create-release
+    needs: [create-release, stable-dry-run-version]
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || needs.stable-dry-run-version.result == 'success') }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -101,7 +117,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ needs.create-release.outputs.tag }}
+          ref: ${{ needs.create-release.outputs.tag || github.sha }}
+          persist-credentials: false
       - name: Setup Bun
         uses: oven-sh/setup-bun@v1
         with:
@@ -109,21 +126,73 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@1.97.1
-      - name: Build release artifacts
-        if: ${{ !matrix.skip_tests }}
+      - name: Install native guest toolchain
+        if: matrix.os == 'macos-15'
+        run: rustup target add aarch64-unknown-linux-musl
+      - name: Set up mise for the pinned Zig build
+        if: matrix.os == 'macos-15'
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          version: '2026.11.14'
+          install: false
+          add_shims_to_path: false
+          cache: false
+          env: false
+      - name: Build the native runtime and verify the pinned VM provider
+        if: matrix.os == 'macos-15'
+        run: |
+          set -euo pipefail
+          sh scripts/mise-install-retry.sh zig
+          zig_dir=$(MISE_OFFLINE=1 mise where zig)
+          export PATH="$zig_dir/bin:$PATH"
+          scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only
+          bash scripts/stage-stable-native-provider.sh "$RUNNER_TEMP/stable-native"
+      - name: Build the Apple Silicon release with the native runtime
+        if: matrix.os == 'macos-15'
         env:
-          RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version || needs.stable-dry-run-version.outputs.version }}
+        run: bun run build:release "--version=$RELEASE_VERSION" --skip-tests "--native-bundle=$RUNNER_TEMP/stable-native"
+      - name: Sign and notarize the Apple Silicon release
+        if: matrix.os == 'macos-15'
+        env:
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version || needs.stable-dry-run-version.outputs.version }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/sign-stable-native.sh "dist/release/hack-$RELEASE_VERSION-release"
+      - name: Repack and verify the signed Apple Silicon archive
+        if: matrix.os == 'macos-15'
+        env:
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version || needs.stable-dry-run-version.outputs.version }}
+        run: |
+          bun -e 'import { finalizeStableNativeArchive } from "./scripts/build-release.ts"; await finalizeStableNativeArchive("dist/release", process.env.RELEASE_VERSION)'
+          bash scripts/check-stable-native-archive.sh "dist/release/hack-$RELEASE_VERSION-darwin-arm64.tar.gz"
+      - name: Build release artifacts
+        if: ${{ matrix.os != 'macos-15' && !matrix.skip_tests }}
+        env:
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version || needs.stable-dry-run-version.outputs.version }}
         run: bun run build:release "--version=$RELEASE_VERSION"
       - name: Build release artifacts (skip tests)
-        if: ${{ matrix.skip_tests }}
+        if: ${{ matrix.os != 'macos-15' && matrix.skip_tests }}
         env:
-          RELEASE_VERSION: ${{ needs.create-release.outputs.version }}
+          RELEASE_VERSION: ${{ needs.create-release.outputs.version || needs.stable-dry-run-version.outputs.version }}
         run: bun run build:release "--version=$RELEASE_VERSION" --skip-tests
       - name: Qualify installed release compiler without host runtimes or network
         run: bun scripts/check-release-config-compiler.ts dist/release
       - name: Qualify installed lifecycle supervisor
         run: bun scripts/check-release-lifecycle-supervisor.ts dist/release
+      - name: Retain signed stable Apple Silicon dry-run artifacts
+        if: ${{ matrix.os == 'macos-15' && inputs.channel == 'stable-dry-run' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hack-stable-darwin-arm64-dry-run
+          path: dist/release/hack-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload tarball
+        if: ${{ needs.create-release.result == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.create-release.outputs.tag }}
@@ -150,7 +219,7 @@ jobs:
             done
           done
       - name: Upload install scripts
-        if: ${{ matrix.upload_install }}
+        if: ${{ needs.create-release.result == 'success' && matrix.upload_install }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.create-release.outputs.tag }}

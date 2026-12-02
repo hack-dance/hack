@@ -1,23 +1,17 @@
 # Prepare the native runtime
 
 The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
-runtime with `hack-next native setup`. Setup success does not prove that a VM
+runtime with `hack native setup`. Setup success does not prove that a VM
 or your application works. Use a disposable project and synthetic data. Read
 [the limits](limits.md) first.
 
-After [installing `hack-next`](../install.md#try-the-native-preview), use the
-same launcher for setup and project commands. It selects the version's private
-native home:
-
-```sh
-CANDIDATE="$HOME/.hack-next/bin/hack-next"
-unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
-"$CANDIDATE" native setup
-```
+The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
+includes the native executor and VM provider. Run `hack native setup` to
+prepare your native runtime home.
 
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
-destinations before asking once for consent. It downloads and verifies the
-provider, engine, guest network tools, [image builder](#the-image-builder) and Caddy.
+destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,
+guest network tools, [image builder](#the-image-builder) and Caddy.
 It prepares the first three in staging and publishes them together, then adds
 the image builder and Caddy, and ends with the development-profile probe. Noninteractive
 `up` refuses until setup is complete. Interactive `up` can offer the same
@@ -25,7 +19,7 @@ consent and continue after success.
 Setup needs no administrator password or keychain access and ignores proxy
 settings; use the offline form below on networks that require a proxy.
 
-For scripts, run `"$CANDIDATE" native setup --accept-downloads --json`; JSON
+For scripts, run `hack native setup --accept-downloads --json`; JSON
 never prompts and passes the setup result through unchanged. A noninteractive run
 needing preparation refuses with `E_INTERACTIVE_REQUIRED` without that consent.
 A complete matching installation is verified and reused without prompting or
@@ -72,7 +66,7 @@ nothing and prints one line saying that the image builder is not installed. To
 add it, give the download consent:
 
 ```sh
-"$CANDIDATE" native setup --accept-downloads
+hack native setup --accept-downloads
 ```
 
 On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
@@ -100,7 +94,7 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 Supply all three inputs from the matching pinned release:
 
 ```sh
-"$CANDIDATE" native setup \
+hack native setup \
   --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
@@ -110,7 +104,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
 `provider-pins.json` names:
 
 ```sh
-"$CANDIDATE" native setup \
+hack native setup \
   --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \

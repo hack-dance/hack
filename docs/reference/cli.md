@@ -1123,8 +1123,8 @@ hack config <subcommand> [options]
 
 | Command | Summary |
 | --- | --- |
-| `hack config get <key>` | Read a value from hack.config.json |
-| `hack config set <key> <value>` | Update a value in hack.config.json |
+| `hack config get <key>` | Read a config value |
+| `hack config set <key> <value>` | Update a config value |
 | `hack config validate` | Validate project configuration without starting workloads |
 | `hack config plan` | Inspect native environment binding completeness without decrypting or starting workloads |
 | `hack config import` | Preview a bounded legacy config and Compose conversion without writes |
@@ -1140,13 +1140,15 @@ hack config <subcommand> [options]
 
 ## `hack config get <key>`
 
-Read a value from hack.config.json
+Read a config value
 
 ### Usage
 
 ```bash
 hack config get <key> [options]
 ```
+
+Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.
 
 ### Arguments
 
@@ -1161,19 +1163,22 @@ hack config get <key> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
 ## `hack config set <key> <value>`
 
-Update a value in hack.config.json
+Update a config value
 
 ### Usage
 
 ```bash
 hack config set <key> <value> [options]
 ```
+
+Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.
 
 ### Arguments
 
@@ -1189,6 +1194,7 @@ hack config set <key> <value> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |

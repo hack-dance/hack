@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Exercise the same relocatable, signed archive used by the stable release.
+set -euo pipefail
+work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/hack-stable-check.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+tar -xzf "$1" -C "$work"
+archives=("$work"/hack-*-release)
+test "${#archives[@]}" = 1
+release=${archives[0]}
+(cd "$release" && shasum -a 256 --check notarized-binaries.sha256)
+test "$(plutil -extract status raw "$release/notarization.json")" = Accepted
+for name in hack assets/native/hack-native hack-config-compiler hack-lifecycle-supervisor; do
+  codesign --verify --strict "$release/$name"
+done
+test -x "$release/assets/native/hack-relay-guest"
+test -x "$release/assets/native/hack-storage-root-witness"
+test -s "$release/assets/native/native-storage-tool.json"
+printf '%s  %s\n' "$(jq -er .smolvm.archive_sha256 "$release/assets/native/provider-pins.json")" \
+  "$release/assets/native/native-provider.tar.gz" | shasum -a 256 --check
+
+export HOME="$work/home"
+export HACK_HOME="$HOME/.hack"
+export HACK_INSTALL_BIN="$HACK_HOME/bin"
+export HACK_INSTALL_ASSETS="$HACK_HOME/assets"
+export HACK_INSTALL_NONINTERACTIVE=1
+export HACK_DAEMON_AUTOSTART_DISABLE=1
+unset HACK_NATIVE_HOME HACK_NATIVE_BINARY HACK_RUNTIME_BACKEND
+mkdir -p "$HOME"
+# The slim installer skips host dependency setup and installs the same relative
+# runtime files as the standard archive installer. Verify the installed bytes.
+bash "$release/install-codex-slim.sh"
+for name in hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json provider-pins.json native-provider.tar.gz; do
+  cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
+done
+hack="$HACK_INSTALL_BIN/hack-real"
+"$hack" config get --global runtime.engine --json | jq -e \
+  '.data.engine == "compose" and .data.engine_source == "default" and .data.native_available'
+"$hack" config set --global runtime.engine native --json | jq -e \
+  '.data.engine == "native" and .data.engine_source == "global"'
+if "$hack" native setup --json > "$work/setup.json"; then
+  echo 'Expected the fresh install to request download consent' >&2
+  exit 1
+fi
+jq -e '.error.code == "E_INTERACTIVE_REQUIRED"' "$work/setup.json"
+test ! -e "$HOME/.hack-next"

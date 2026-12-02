@@ -15,7 +15,12 @@ const CONTAINER_ID = /^[a-f0-9]{64}$/;
 const ANONYMOUS_VOLUME_NAME = /^[a-f0-9]{64}$/;
 const COMPOSE_LABEL = "com.docker.compose";
 // A full inspect includes container env values. Select only fields for this read.
-const INSPECT = `{"id":{{json .Id}},"state":{{json .State.Status}},"service":{{json (index .Config.Labels "${COMPOSE_LABEL}.service")}},"project":{{json (index .Config.Labels "${COMPOSE_LABEL}.project")}},"number":{{json (index .Config.Labels "${COMPOSE_LABEL}.container-number")}},"oneOff":{{json (index .Config.Labels "${COMPOSE_LABEL}.oneoff")}},"workingDir":{{json (index .Config.Labels "${COMPOSE_LABEL}.project.working_dir")}},"mounts":{{json .Mounts}},"binds":{{json .HostConfig.Binds}},"configured":{{json .HostConfig.Mounts}},"tmpfs":{{json .HostConfig.Tmpfs}}}`;
+// Docker omits empty fields from the inspect data, and a Go template errors
+// on a missing map key (`map has no entry for key "Mounts"`), so `docker
+// inspect` fails for a container without, say, configured mounts (common for
+// instances started by Hack 4). Optional fields are read with `index`, which
+// gives null when the key is absent.
+export const INSPECT = `{"id":{{json .Id}},"state":{{json .State.Status}},"service":{{json (index .Config.Labels "${COMPOSE_LABEL}.service")}},"project":{{json (index .Config.Labels "${COMPOSE_LABEL}.project")}},"number":{{json (index .Config.Labels "${COMPOSE_LABEL}.container-number")}},"oneOff":{{json (index .Config.Labels "${COMPOSE_LABEL}.oneoff")}},"workingDir":{{json (index .Config.Labels "${COMPOSE_LABEL}.project.working_dir")}},"mounts":{{json (index . "Mounts")}},"binds":{{json (index .HostConfig "Binds")}},"configured":{{json (index .HostConfig "Mounts")}},"tmpfs":{{json (index .HostConfig "Tmpfs")}}}`;
 // Modern engines label anonymous volumes, including ones inherited via volumes_from.
 const VOLUME =
   '{"name":{{json .Name}},"anonymous":"{{range $key, $_ := .Labels}}{{if eq $key "com.docker.volume.anonymous"}}yes{{end}}{{end}}"}';

@@ -5922,6 +5922,40 @@ exit 1
     }
 
     #[test]
+    fn files_reads_put_the_checkout_before_the_service_and_path() {
+        let b = std::fs::canonicalize(base("files-argv")).expect("canonical test root");
+        let hack = argv_hack(&b);
+        let src = LiveSource::new(fixture_runner(&hack), None);
+        let target = crate::files::Target {
+            root: b.clone(),
+            branch: Some("feature-x".into()),
+            compose_project: "msp".into(),
+            service: "admin".into(),
+        };
+        // The fake CLI's reply is not a Files report; only the argv matters.
+        let _ = src.service_files(&target, crate::files::Read::List, "/app");
+        let root = b.to_string_lossy().into_owned();
+        assert_eq!(
+            argv(&b),
+            [
+                "files",
+                "ls",
+                "--json",
+                "--no-interactive",
+                "--branch",
+                "feature-x",
+                "--expect-compose-project",
+                "msp",
+                "--path",
+                root.as_str(),
+                "--",
+                "admin",
+                "/app",
+            ]
+        );
+    }
+
+    #[test]
     fn catalog_start_uses_native_runner_and_preserves_branch() {
         let b = std::fs::canonicalize(base("catalog-native-argv")).unwrap();
         let hack = b.join("hack");

@@ -28,7 +28,7 @@ rm "$work/identity.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 identity=$(security find-identity -v -p codesigning "$keychain" |
-  awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && $NF == team {print $2}')
+  awk -v team="($APPLE_TEAM_ID)\"" '!selected && /"Developer ID Application: / && $NF == team {print $2; selected = 1}')
 [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]
 sign=(--force --timestamp --options runtime --sign "$identity" --keychain "$keychain")
 

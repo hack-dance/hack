@@ -64,6 +64,7 @@ import {
   NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
   nativePoolBootProvenEnded,
 } from "./native-ended-boot-owner.ts";
+import { nativeExecutableDigests } from "./native-executable-hash.ts";
 import {
   adaptNativeGcloudEnvironment,
   hasNativeGcloudCredentialMount,
@@ -3842,45 +3843,58 @@ async function startNativeProjectAttempt(
     // A detached owner hands the line to the launcher, as image notices do.
     notice: imageNoticeOr(deps.warn),
   });
-  if (!extension) {
-    await deps.prepareStorage(opts.scope);
-  }
   // A graph that captures source (bind mounts or a dependency cache) measures it
   // before hooks, image work or runtime start, so an oversized project refuses with
   // its size and largest paths. An image-only graph never reads source content.
-  await requireCapturedNativeSourceWithinLimit({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    services: specs,
-    profiles,
-    signal: opts.signal,
-    invoke: deps.invoke,
-    check: deps.sourceSize,
-  });
+  await Promise.all([
+    extension ? Promise.resolve() : deps.prepareStorage(opts.scope),
+    requireCapturedNativeSourceWithinLimit({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      services: specs,
+      profiles,
+      signal: opts.signal,
+      invoke: deps.invoke,
+      check: deps.sourceSize,
+    }),
+  ]);
+  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
+  const hashRelayArtifact = async (): Promise<string> => {
+    const artifactFile = Bun.file(artifact);
+    if (
+      !(await artifactFile.exists()) ||
+      artifactFile.size > 16 * 1024 * 1024 ||
+      artifactFile.size === 0
+    ) {
+      throw new ClosedCliError(
+        "Native foreground up requires the bundled hack-relay-guest artifact."
+      );
+    }
+    return createHash("sha256")
+      .update(new Uint8Array(await artifactFile.arrayBuffer()))
+      .digest("hex");
+  };
   // Refuse malformed or unacquirable references before hooks, VM or provider start.
-  const canonicalImages = await admitNativeProjectImages({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    specs,
-    signal: opts.signal,
-    invoke: deps.invoke,
-  });
+  const [imagesResult, artifactHashResult] = await Promise.allSettled([
+    admitNativeProjectImages({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      specs,
+      signal: opts.signal,
+      invoke: deps.invoke,
+    }),
+    hashRelayArtifact(),
+  ]);
+  if (imagesResult.status === "rejected") {
+    throw imagesResult.reason;
+  }
+  const canonicalImages = imagesResult.value;
   requireActiveStartup(opts.signal);
   const minimumBridges = initialized ? activeBridges : bridgeCapacity;
-  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
-  const artifactFile = Bun.file(artifact);
-  if (
-    !(await artifactFile.exists()) ||
-    artifactFile.size > 16 * 1024 * 1024 ||
-    artifactFile.size === 0
-  ) {
-    throw new ClosedCliError(
-      "Native foreground up requires the bundled hack-relay-guest artifact."
-    );
+  if (artifactHashResult.status === "rejected") {
+    throw artifactHashResult.reason;
   }
-  const artifactHash = createHash("sha256")
-    .update(new Uint8Array(await artifactFile.arrayBuffer()))
-    .digest("hex");
+  const artifactHash = artifactHashResult.value;
   preflightTiming?.();
   const stopSignals = nativeForegroundStopSignals(opts);
   opts.onStopSignals?.();
@@ -4701,6 +4715,23 @@ async function startNativeProjectAttempt(
             servicesRequested = true;
             graph.onRequested?.();
             reviewTiming?.();
+            // Warm the TLA-checked executable digest cache while the runtime
+            // starts containers so HTTPS lease acquisition hits warm entries.
+            if (opts.https && routes.services.size > 0) {
+              const warmRefused = () => new Error("native_https_digest_warm");
+              void Promise.allSettled([
+                nativeExecutableDigests.sha256(process.execPath, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.runtime.binary, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.https.caddyBinary, {
+                  refused: warmRefused,
+                  singleLink: true,
+                }),
+              ]);
+            }
             code = await deps.serve({
               runtime: opts.runtime,
               projectRoot: opts.scope.projectRoot,

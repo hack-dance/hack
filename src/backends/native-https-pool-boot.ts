@@ -31,6 +31,10 @@ const STOPPED_POOL_PHASES = new Set([
   "failed-boot-stopped",
 ]);
 
+export function isNativeStoppedPoolPhase(phase: unknown): boolean {
+  return typeof phase === "string" && STOPPED_POOL_PHASES.has(phase);
+}
+
 /** How often a running owner checks its pool boot. */
 export const NATIVE_HTTPS_POOL_BOOT_CHECK_MS = 5000;
 
@@ -59,8 +63,7 @@ export function nativeHttpsPoolBootEnded(
       record.previous_guest_boot_id === pool.bootId);
   return (
     (pool.owner !== undefined || namesBoot) &&
-    typeof record.phase === "string" &&
-    STOPPED_POOL_PHASES.has(record.phase)
+    isNativeStoppedPoolPhase(record.phase)
   );
 }
 

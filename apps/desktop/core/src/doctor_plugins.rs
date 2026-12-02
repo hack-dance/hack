@@ -1,6 +1,6 @@
 //! Narrow preflight for documented Unix Docker CLI plugin discovery.
-//! Context/config selectors are observed, never replaced. Config parsing keeps
-//! only cliPluginsExtraDirs; credentials and other fields are ignored, not copied.
+//! Keep the selected endpoint and project only plugin paths and the context name
+//! into private discovery when a vendor image is pinned or a plugin refused.
 
 use std::io::Read;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
@@ -164,7 +164,7 @@ pub(crate) fn guarded_names_with(
     uid: u32,
     links_left: &mut usize,
     as_ancestor: bool,
-    writable_dir: fn(&Path, &std::fs::Metadata) -> bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> bool {
     if !path.is_absolute() {
         return false;
@@ -289,25 +289,27 @@ fn config_file(path: &Path, uid: u32) -> Result<PluginConfig, &'static str> {
 
 /// Compose Doctor resolves Mutagen before PATH. Validate that fixed override
 /// or managed candidate without changing its selection or reading its contents.
-pub(crate) fn validate_helpers(runner: &CliRunner) -> Result<NativePin, &'static str> {
-    let selector = |key| -> Result<Option<String>, &'static str> {
-        runner
-            .env_value(key)
-            .map(|v| {
-                v.into_string()
-                    .map(|v| v.trim().to_owned())
-                    .map_err(|_| "Doctor helper selector is not UTF-8")
-            })
-            .transpose()
-            .map(|v| v.filter(|v| !v.is_empty()))
-    };
-    let candidate = if let Some(path) = selector("HACK_MUTAGEN_PATH")? {
+fn helper_selector(runner: &CliRunner, key: &str) -> Result<Option<String>, &'static str> {
+    runner
+        .env_value(key)
+        .map(|v| {
+            v.into_string()
+                .map(|v| v.trim().to_owned())
+                .map_err(|_| "Doctor helper selector is not UTF-8")
+        })
+        .transpose()
+        .map(|v| v.filter(|v| !v.is_empty()))
+}
+
+pub(crate) fn validate_mutagen(runner: &CliRunner) -> Result<(), &'static str> {
+    let candidate = if let Some(path) = helper_selector(runner, "HACK_MUTAGEN_PATH")? {
         PathBuf::from(path)
     } else {
-        let home = if let Some(path) = selector("HACK_HOME")? {
+        let home = if let Some(path) = helper_selector(runner, "HACK_HOME")? {
             PathBuf::from(path)
         } else {
-            PathBuf::from(selector("HOME")?.ok_or("Doctor helper home is unknown")?).join(".hack")
+            PathBuf::from(helper_selector(runner, "HOME")?.ok_or("Doctor helper home is unknown")?)
+                .join(".hack")
         };
         home.join("bin/mutagen")
     };
@@ -324,29 +326,26 @@ pub(crate) fn validate_helpers(runner: &CliRunner) -> Result<NativePin, &'static
     {
         return Err("Doctor absolute helper or its ancestors/ACLs are untrusted");
     }
-    // A native candidate runtime is spawned by absolute path with a narrowed
-    // environment (not the wrapper PATH), so the env #! form is refused.
-    // Companions are spawned by absolute path with a narrowed environment
-    // (not the wrapper PATH), so the env #! form is refused.
-    let companion_ok = |path: &Path, why: &'static str| -> Result<bool, &'static str> {
-        if present(path, uid)? {
-            if trusted_tool_path(path, uid, false)
-                .is_none_or(|real| !crate::source::trusted_interpreter(&real, uid, 4, false))
-            {
-                return Err(why);
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    };
-    const NATIVE_UNTRUSTED: &str = "Native runtime binary or its ancestors/ACLs are untrusted";
-    const SUPERVISOR_UNTRUSTED: &str =
-        "Lifecycle supervisor binary or its ancestors/ACLs are untrusted";
+    Ok(())
+}
+
+fn companion_ok(path: &Path, why: &'static str) -> Result<bool, &'static str> {
+    let uid = unsafe { libc::getuid() };
+    if !present(path, uid)? {
+        return Ok(false);
+    }
+    trusted_tool_path(path, uid, false)
+        .filter(|real| crate::source::trusted_interpreter(real, uid, 4, false))
+        .map(|_| true)
+        .ok_or(why)
+}
+
+pub(crate) fn companion_dirs(runner: &CliRunner) -> Vec<PathBuf> {
     // Companions the CLI takes from beside its own executable
     // (`process.execPath`). For a compiled CLI that is the CLI's directory,
     // canonical or as given. A `#!` launcher's eventual executable is not
     // knowable here (see the README's Doctor limits).
-    let compiled_dirs: Vec<PathBuf> = runner
+    runner
         .program_path()
         .and_then(|program| {
             let real = std::fs::canonicalize(&program).ok()?;
@@ -362,13 +361,25 @@ pub(crate) fn validate_helpers(runner: &CliRunner) -> Result<NativePin, &'static
                     .collect()
             })
         })
-        .unwrap_or_default();
-    // The lifecycle supervisor is run by Doctor's project checks for projects
-    // using the supervisor runner; a compiled CLI ignores any selector for it.
-    for dir in &compiled_dirs {
-        companion_ok(&dir.join("hack-lifecycle-supervisor"), SUPERVISOR_UNTRUSTED)?;
+        .unwrap_or_default()
+}
+
+pub(crate) fn validate_supervisor(compiled_dirs: &[PathBuf]) -> Result<(), &'static str> {
+    for dir in compiled_dirs {
+        companion_ok(
+            &dir.join("hack-lifecycle-supervisor"),
+            "Lifecycle supervisor binary or its ancestors/ACLs are untrusted",
+        )?;
     }
-    if let Some(native) = selector("HACK_NATIVE_BINARY")? {
+    Ok(())
+}
+
+pub(crate) fn validate_native(
+    runner: &CliRunner,
+    compiled_dirs: &[PathBuf],
+) -> Result<NativePin, &'static str> {
+    const NATIVE_UNTRUSTED: &str = "Native runtime binary or its ancestors/ACLs are untrusted";
+    if let Some(native) = helper_selector(runner, "HACK_NATIVE_BINARY")? {
         let native = PathBuf::from(native);
         if !native.is_absolute() {
             return Err("relative native runtime selection is unsupported");
@@ -383,13 +394,21 @@ pub(crate) fn validate_helpers(runner: &CliRunner) -> Result<NativePin, &'static
         return Ok(NativePin::Unavailable);
     }
     let mut found = None;
-    for dir in &compiled_dirs {
+    for dir in compiled_dirs {
         let candidate = dir.join("hack-native");
         if companion_ok(&candidate, NATIVE_UNTRUSTED)? && found.is_none() {
             found = Some(candidate);
         }
     }
     Ok(found.map_or(NativePin::Absent, NativePin::Adjacent))
+}
+
+#[cfg(test)]
+pub(crate) fn validate_helpers(runner: &CliRunner) -> Result<NativePin, &'static str> {
+    let dirs = companion_dirs(runner);
+    validate_mutagen(runner)?;
+    validate_supervisor(&dirs)?;
+    validate_native(runner, &dirs)
 }
 
 /// Relative to the private wrapper directory; see [`NativePin::apply`].
@@ -434,14 +453,32 @@ impl NativePin {
     }
 }
 
-/// Success proves only the documented Unix discovery inputs inspected here.
-/// It neither sandboxes plugin contents nor qualifies custom Docker builds.
-pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
+#[derive(Default, Debug)]
+pub(crate) struct Plugins {
+    pub config: Option<PathBuf>,
+    pub refused: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) fn prepare(discovery: &Discovery, private: &Path) -> Result<Plugins, String> {
+    prepare_with(
+        discovery,
+        private,
+        crate::signed_docker::plugin_dir,
+        crate::signed_docker::plugin_pinner(),
+    )
+}
+
+pub(crate) fn prepare_with(
+    discovery: &Discovery,
+    private: &Path,
+    vendor_dir: impl Fn(&Path, u32) -> Option<PathBuf>,
+    pin_plugin: impl Fn(&Path, u32, &Path) -> Option<Result<(), &'static str>>,
+) -> Result<Plugins, String> {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     if discovery.unsupported_extra_selector {
         return Err(
-            "DOCKER_CLI_PLUGIN_EXTRA_DIRS discovery is unsupported; Docker was not invoked",
+            "DOCKER_CLI_PLUGIN_EXTRA_DIRS discovery is unsupported; remove this selector and check again".into(),
         );
     }
     let config = discovery
@@ -449,54 +486,181 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), &'static str> {
         .as_ref()
         .ok_or("Docker config selection is unknown")?;
     if present(config, uid)? && guarded_dir(config, uid).is_none() {
-        return Err("Docker config directory is not owner-controlled");
+        return Err(format!(
+            "Docker config {} is not owner-controlled. Correct its ownership and permissions, then check again",
+            config.display()
+        ));
     }
     let parsed = config_file(&config.join("config.json"), uid)?;
     local_endpoint(discovery, config, parsed.current_context.as_deref())?;
-    let mut dirs = vec![config.join("cli-plugins")];
-    dirs.extend(parsed.extra_dirs.unwrap_or_default());
+    let mut dirs = parsed.extra_dirs.unwrap_or_default();
+    // Docker searches extra dirs in order, then the client dir, then system dirs.
+    dirs.push(config.join("cli-plugins"));
+    let configured = dirs.len();
     dirs.extend(discovery.system_dirs.iter().cloned());
     if dirs.len() > 64 {
-        return Err("Docker plugin discovery exceeds 64 directories");
+        return Err("Docker plugin discovery exceeds 64 directories".into());
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let overlay = private.join(".docker-client");
+    let plugins = overlay.join("cli-plugins");
+    std::fs::create_dir(&overlay)
+        .and_then(|()| std::fs::create_dir(&plugins))
+        .map_err(|e| e.to_string())?;
+    let mut result = Plugins::default();
+    let mut seen_dirs = std::collections::BTreeSet::new();
     let mut entries = 0;
-    for dir in dirs {
-        if !present(&dir, uid)? {
+    let mut names = std::collections::BTreeSet::new();
+    for (index, dir) in dirs.into_iter().enumerate() {
+        if !present(&dir, uid).map_err(|e| format!("{}: {e}", dir.display()))? {
             continue;
         }
-        let real = guarded_dir(&dir, uid)
-            .ok_or("Docker plugin directory or target is not owner-controlled")?;
-        if !seen.insert(real.clone()) {
+        let real = if let Some(real) = guarded_dir(&dir, uid) {
+            real
+        } else {
+            // Docker still enumerates its system dirs with any config. Only
+            // a config-selected vendor directory can be replaced in full.
+            let Some(real) = (index < configured)
+                .then(|| vendor_dir(&dir, uid))
+                .flatten()
+            else {
+                return Err(format!(
+                    "Docker plugin directory {} or its target is not owner-controlled. Select an owner-controlled plugin directory and check again",
+                    dir.display()
+                ));
+            };
+            result.config = Some(overlay.clone());
+            real
+        };
+        if !seen_dirs.insert(real) {
             continue;
         }
-        for entry in std::fs::read_dir(real).map_err(|_| "Docker plugin directory is unreadable")? {
+        for entry in std::fs::read_dir(&dir)
+            .map_err(|_| format!("Docker plugin directory {} is unreadable", dir.display()))?
+        {
             entries += 1;
             if entries > 8192 {
-                return Err("Docker plugin discovery exceeds 8192 entries");
+                return Err("Docker plugin discovery exceeds 8192 entries".into());
             }
             let entry = entry.map_err(|_| "Docker plugin entry is unreadable")?;
-            if !entry.file_name().as_bytes().starts_with(b"docker-") {
+            let name = entry.file_name();
+            if !name.as_bytes().starts_with(b"docker-") {
                 continue;
             }
-            // Docker runs plugins by absolute path, so the interpreter of a
-            // script plugin must pass the same rule as PATH tools.
-            if !guarded_names(&entry.path(), uid, &mut 64, false)
-                || trusted_tool_path(&entry.path(), uid, false)
-                    .is_none_or(|real| !crate::source::trusted_interpreter(&real, uid, 4, true))
+            let kind = entry
+                .file_type()
+                .map_err(|e| format!("{}: {e}", entry.path().display()))?;
+            if !(kind.is_file() || kind.is_symlink()) || !names.insert(name.clone()) {
+                continue;
+            }
+            let path = entry.path();
+            let dest = plugins.join(&name);
+            let verdict = if let Some(verdict) = pin_plugin(&path, uid, &dest) {
+                result.config = Some(overlay.clone());
+                verdict
+            } else if trusted_tool_path(&path, uid, false)
+                .is_some_and(|real| crate::source::trusted_interpreter(&real, uid, 4, true))
             {
-                return Err(
-                    "Docker plugin executable or symlink target is untrusted or unprovable",
-                );
+                std::os::unix::fs::symlink(&path, &dest).map_err(|e| e.to_string())?;
+                Ok(())
+            } else {
+                Err("its executable, interpreter or symlink target is untrusted")
+            };
+            if let Err(why) = verdict {
+                // An inert first candidate also shadows any same-named system
+                // plugin. Docker can enumerate metadata without running the refused file.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&dest, "#!/bin/sh\nexit 1\n")
+                    .and_then(|()| {
+                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o700))
+                    })
+                    .map_err(|e| e.to_string())?;
+                result.refused.insert(name.to_string_lossy().into_owned(), format!("Found Docker plugin at {} but didn’t run it because {why}. Restore the publisher’s signed plugin or use an owner-controlled installation, then check again.", path.display()));
+                result.config = Some(overlay.clone());
             }
         }
     }
-    Ok(())
+    if result.config.is_some() {
+        // Project only the public context name and link its store. Never copy
+        // client credentials. The Docker CLI still receives the original endpoint selectors.
+        let json =
+            serde_json::json!({"currentContext": parsed.current_context.unwrap_or_default()});
+        std::fs::write(overlay.join("config.json"), json.to_string())
+            .and_then(|()| {
+                std::os::unix::fs::symlink(config.join("contexts"), overlay.join("contexts"))
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
+    let tools = crate::source::scan_probe_path(std::ffi::OsStr::new(""), 1, 1, |_, _, _| None)?;
+    let plugins = prepare(discovery, Path::new(tools.path()))?;
+    plugins.refused.into_values().next().map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_discovery_preserves_file_precedence_and_masks_refused_system_plugins() {
+        use std::os::unix::fs::PermissionsExt;
+        let tools =
+            crate::source::scan_probe_path(std::ffi::OsStr::new(""), 1, 1, |_, _, _| None).unwrap();
+        let root = Path::new(tools.path());
+        let config = root.join("client");
+        let first = root.join("system-first");
+        let last = root.join("system-last");
+        for dir in [&config, &first, &last] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(
+            config.join("config.json"),
+            r#"{"auths":{"fixture.invalid":{}},"credsStore":"fixture","proxies":{}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir(first.join("docker-compose")).unwrap();
+        crate::test_support::script(&last.join("docker-compose"), "#!/bin/sh\nexit 0\n");
+        for dir in [&first, &last] {
+            crate::test_support::script(&dir.join("docker-buildx"), "#!/bin/sh\nexit 42\n");
+        }
+        std::fs::set_permissions(
+            first.join("docker-buildx"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        let plan = prepare(
+            &Discovery {
+                config_dir: Some(config),
+                unsupported_extra_selector: false,
+                system_dirs: vec![first, last.clone()],
+                docker_host: None,
+                context: None,
+            },
+            root,
+        )
+        .unwrap();
+        assert_eq!(plan.refused.len(), 1);
+        assert!(plan.refused.contains_key("docker-buildx"));
+        let overlay = plan.config.unwrap();
+        let plugins = overlay.join("cli-plugins");
+        assert_eq!(
+            std::fs::read_link(plugins.join("docker-compose"))
+                .unwrap()
+                .canonicalize()
+                .unwrap(),
+            last.join("docker-compose").canonicalize().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugins.join("docker-buildx")).unwrap(),
+            "#!/bin/sh\nexit 1\n"
+        );
+        let projected: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(overlay.join("config.json")).unwrap()).unwrap();
+        assert_eq!(projected, serde_json::json!({"currentContext":""}));
+    }
 
     #[test]
     fn selectors_follow_effective_runner_context_without_reading_actual_config() {

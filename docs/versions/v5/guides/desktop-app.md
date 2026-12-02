@@ -139,6 +139,12 @@ The project pane shows the highest-priority follow-up. Dismiss it until the
 check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
+Setup shows the selected CLI, its version and the backend. The Docker step
+names the installed engine and offers **Skip — I only use native projects**.
+If Desktop refuses a Compose plugin, the Compose row names the path, reason
+and remedy. Docker engine, DNS and certificate rows show the selected CLI's
+results for their own checks.
+
 In a build with the terminal panel, **Run** opens that panel. **Fix all** runs
 available repairs one at a time and checks each result before continuing. It
 stops when a repair fails, a check cannot confirm it, or you choose **Stop**.

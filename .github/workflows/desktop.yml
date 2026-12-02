@@ -1,8 +1,8 @@
 # Hack desktop app (HACK-2214): unsupported preview.
-# Build and test the workspace on pull requests. Desktop release packaging
-# and signing run separately in desktop-release.yml.
-# The toolchain comes from apps/desktop/rust-toolchain.toml (1.98.1; macOS
-# needs it), not from the repo root pin.
+# Separate from the default gates and not a required check. Linux and macOS
+# builds plus isolated workspace tests. Desktop release packaging and signing
+# run separately in desktop-release.yml.
+# Each job installs the toolchain from apps/desktop/rust-toolchain.toml.
 name: Desktop app
 
 on:
@@ -45,9 +45,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
             libx11-xcb-dev libssl-dev libzstd-dev libvulkan-dev pkg-config
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: rustfmt, clippy
+      - name: Install the desktop workspace toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v4
         with:
           path: |
@@ -84,9 +83,8 @@ jobs:
         working-directory: apps/desktop
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy
+      - name: Install the desktop workspace toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v4
         with:
           path: |
@@ -155,9 +153,8 @@ jobs:
             clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev \
             libx11-xcb-dev libssl-dev libzstd-dev libvulkan-dev pkg-config xz-utils \
             mesa-vulkan-drivers
-      - uses: dtolnay/rust-toolchain@1.98.1
-        with:
-          components: clippy
+      - name: Install the desktop workspace toolchain
+        run: rustup toolchain install
       - uses: actions/cache@v4
         with:
           path: |

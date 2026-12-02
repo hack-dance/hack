@@ -28,7 +28,7 @@ const SPAWN_TIMEOUT_MS = 30_000;
 const TARGET_MESSAGE = "No hack project found at the selected location.";
 /** The refusal names the next step: a native root, or import preview (HACK-1907). */
 const NATIVE_VALIDATION_MESSAGE =
-  "Project-aware native validation requires an exact native input family: a project root with .hack/hack.project.json. For a Compose project (.hack/hack.config.json), preview its native conversion with `hack config import --dry-run --path <project root>`; values omitted.";
+  "Project-aware native validation requires an exact native input family: a project root with .hack/hack.project.json, or .hack/hack.config.json with schema_version. For a legacy Compose project, preview its native conversion with `hack config import --dry-run --path <project root>`; values omitted.";
 
 /** `DIR` in an argv is replaced with the empty fixture directory. */
 type Argv = readonly string[];

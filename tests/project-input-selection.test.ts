@@ -30,6 +30,8 @@ import {
   discoverProjectInputs,
   inspectProjectInputsAtRoot,
   NATIVE_PROJECT_FILENAME,
+  nativeProjectFileAtRoot,
+  nativeProjectFilename,
   ProjectInputAccessError,
   projectInputAccessDiagnostic,
   projectInputAccessFault,
@@ -567,4 +569,135 @@ test("native-only project update cannot create a competing legacy definition", a
   expect(await Bun.file(join(projectDir, "hack.config.json")).exists()).toBe(
     false
   );
+});
+
+const NATIVE_CONFIG = '{"schema_version":1,"name":"acme-web"}';
+
+test("a native .hack/hack.config.json selects native by schema_version, not by file name", async () => {
+  const root = await fixture();
+  const config = await file(root, ".hack/hack.config.json", NATIVE_CONFIG);
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("native");
+  expect(selected.nativeFile).toBe(config);
+  expect(selected.legacyFiles).toEqual([]);
+  expect(nativeProjectFilename(selected)).toBe("hack.config.json");
+  expect(await nativeProjectFileAtRoot({ projectRoot: root })).toBe(config);
+  const nested = join(root, "packages/web");
+  await mkdir(nested, { recursive: true });
+  expect((await discoverProjectInputs({ startDir: nested }))?.kind).toBe(
+    "native"
+  );
+  // Any schema_version value marks native; the compiler reports bad values.
+  await writeFile(config, '{"schema_version":"next"}');
+  expect((await inspectProjectInputsAtRoot({ projectRoot: root })).kind).toBe(
+    "native"
+  );
+});
+
+test.each([
+  ['{"name":"acme-web","$schema":"https://example.test/s.json"}', "object"],
+  ["{ invalid json", "invalid JSON"],
+  ['[{"schema_version":1}]', "array"],
+  ['{"meta":{"schema_version":1}}', "nested key"],
+  ["", "empty"],
+])("legacy hack.config.json stays legacy (%s: %s)", async (text) => {
+  const root = await fixture();
+  const config = await file(root, ".hack/hack.config.json", text);
+  const compose = await file(root, ".hack/docker-compose.yml");
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("legacy");
+  expect(selected.legacyFiles).toEqual([compose, config]);
+  expect(selected.composeDirectories).toEqual([".hack"]);
+  expect(await nativeProjectFileAtRoot({ projectRoot: root })).toBeNull();
+});
+
+test("a legacy project with only hack.config.json is unchanged and still not discovered", async () => {
+  const root = await fixture();
+  const config = await file(root, ".hack/hack.config.json", '{"name":"x"}');
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("legacy");
+  expect(selected.legacyFiles).toEqual([config]);
+  expect(await discoverProjectInputs({ startDir: root })).toBeNull();
+});
+
+test("a directory named hack.config.json stays a legacy input", async () => {
+  const root = await fixture();
+  await mkdir(join(root, ".hack/hack.config.json"), { recursive: true });
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("legacy");
+});
+
+test("native hack.config.json conflicts with authored Compose, hack.project.json or hack.toml", async () => {
+  for (const other of [
+    ".hack/docker-compose.yml",
+    ".dev/docker-compose.yml",
+    ".hack/hack.project.json",
+    ".hack/hack.toml",
+  ]) {
+    const root = await fixture();
+    await file(root, ".hack/hack.config.json", NATIVE_CONFIG);
+    await file(root, other, other.endsWith(".json") ? NATIVE_CONFIG : "x\n");
+    const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+    expect(selected.kind).toBe("conflict");
+    expect(selected.legacyFiles.length).toBe(1);
+  }
+});
+
+test("hack.project.json beside a legacy hack.config.json still conflicts", async () => {
+  const root = await fixture();
+  await native(root);
+  await file(root, ".hack/hack.config.json", '{"name":"x"}');
+  expect((await inspectProjectInputsAtRoot({ projectRoot: root })).kind).toBe(
+    "conflict"
+  );
+});
+
+test("a .dev/hack.config.json with schema_version is a legacy input, never native", async () => {
+  const root = await fixture();
+  const config = await file(root, ".dev/hack.config.json", NATIVE_CONFIG);
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("legacy");
+  expect(selected.legacyFiles).toEqual([config]);
+});
+
+test("legacy readers and writers refuse a native hack.config.json without changing bytes", async () => {
+  const root = await fixture();
+  const configFile = await file(root, ".hack/hack.config.json", NATIVE_CONFIG);
+  const projectDir = join(root, ".hack");
+  await expect(findProjectContextAtRoot({ projectRoot: root })).rejects.toThrow(
+    "E_NATIVE_PROJECT_UNSUPPORTED"
+  );
+  const context = {
+    projectRoot: root,
+    projectDirName: ".hack" as const,
+    projectDir,
+    configFile,
+    composeFile: join(projectDir, "docker-compose.yml"),
+    envFile: join(projectDir, ".env"),
+  };
+  await expect(readProjectConfig(context)).rejects.toThrow(
+    "E_NATIVE_PROJECT_UNSUPPORTED"
+  );
+  await expect(
+    updateProjectConfig({ projectDir, path: "name", value: "overwrite" })
+  ).rejects.toThrow("E_NATIVE_PROJECT_UNSUPPORTED");
+  await expect(
+    updateProjectConfigBatch({
+      projectDir,
+      values: [{ path: "name", value: "overwrite" }],
+    })
+  ).rejects.toThrow("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(await readFile(configFile, "utf8")).toBe(NATIVE_CONFIG);
+});
+
+test("legacy hack.config.json reads and writes are unchanged", async () => {
+  const root = await fixture();
+  await file(root, ".hack/docker-compose.yml");
+  const configFile = await file(root, ".hack/hack.config.json", '{"name":"a"}');
+  const projectDir = join(root, ".hack");
+  await updateProjectConfig({ projectDir, path: "name", value: "b" });
+  expect(JSON.parse(await readFile(configFile, "utf8"))).toEqual({
+    name: "b",
+  });
+  expect((await findProjectContext(root))?.projectRoot).toBe(root);
 });

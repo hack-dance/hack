@@ -1,7 +1,10 @@
 # Experimental native configuration with Compose
 
-A new disposable project can author `.hack/hack.project.json` and run a supported
-workload directly through the Compose backend. The compiler validates the native
+A new disposable project can author a native project document and run a supported
+workload directly through the Compose backend. The document is
+`.hack/hack.config.json` with a top-level `schema_version` key, or
+`.hack/hack.project.json`; a `hack.config.json` without `schema_version` stays a
+legacy project. The compiler validates the native
 configuration; Hack privately renders one backend document. No authored Compose
 file or legacy `.hack/hack.config.json` is required. See the
 [compiler contract](native-config-compiler.md) and

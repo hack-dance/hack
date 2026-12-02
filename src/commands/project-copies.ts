@@ -35,7 +35,10 @@ import {
   readProjectConfig,
   resolveWorktreeAutoBranch,
 } from "../lib/project.ts";
-import { inspectProjectInputsAtRoot } from "../lib/project-input-selection.ts";
+import {
+  inspectProjectInputsAtRoot,
+  nativeProjectFileAtRoot,
+} from "../lib/project-input-selection.ts";
 import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
@@ -284,8 +287,8 @@ async function selectCopies(opts: CopiesOptions) {
     peers.has(path) ? containingTree(path) : undefined;
   const configured = legacy
     ? await readProjectConfig(legacy).catch(() => undefined)
-    : await Bun.file(resolve(root, ".hack/hack.project.json"))
-        .json()
+    : await nativeProjectFileAtRoot({ projectRoot: root })
+        .then((file) => (file ? Bun.file(file).json() : null))
         .catch(() => null);
   const configuredName =
     isRecord(configured) && typeof configured.name === "string"

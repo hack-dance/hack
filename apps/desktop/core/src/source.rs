@@ -3183,14 +3183,14 @@ fn exact_doctor_root(root: &Path) -> Option<DoctorRootWitness> {
     if !cli_selects_exactly(&real) {
         return None;
     }
-    let marker = [
-        ".hack/hack.project.json",
-        ".hack/docker-compose.yml",
-        ".dev/docker-compose.yml",
-    ]
-    .into_iter()
-    .map(|p| real.join(p))
-    .find(|p| p.is_file())?;
+    let marker = native_project_file(&real)
+        .into_iter()
+        .chain(
+            [".hack/docker-compose.yml", ".dev/docker-compose.yml"]
+                .into_iter()
+                .map(|p| real.join(p)),
+        )
+        .find(|p| p.is_file())?;
     let meta = std::fs::metadata(&marker).ok()?;
     Some(DoctorRootWitness(
         real,
@@ -3202,10 +3202,31 @@ fn exact_doctor_root(root: &Path) -> Option<DoctorRootWitness> {
     ))
 }
 
+/// The native project file at `dir`, mirroring the CLI's input selection:
+/// `.hack/hack.project.json` when it exists, otherwise a
+/// regular `.hack/hack.config.json` whose JSON object has an own
+/// `schema_version` key. A `hack.config.json` without it is the legacy file.
+fn native_project_file(dir: &Path) -> Option<PathBuf> {
+    let project = dir.join(".hack/hack.project.json");
+    if project.exists() {
+        return Some(project);
+    }
+    let config = dir.join(".hack/hack.config.json");
+    if !config.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&config).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .as_object()
+        .is_some_and(|object| object.contains_key("schema_version"))
+        .then_some(config)
+}
+
 /// Mirror of `discoverProjectInputs`: native or .hack Compose at this root
 /// wins; .dev Compose may lose to an ancestor .hack before a native boundary.
 fn cli_selects_exactly(root: &Path) -> bool {
-    let native = |d: &Path| d.join(".hack/hack.project.json").exists();
+    let native = |d: &Path| native_project_file(d).is_some();
     let hack_compose = |d: &Path| d.join(".hack/docker-compose.yml").is_file();
     let dev_compose = |d: &Path| d.join(".dev/docker-compose.yml").is_file();
     if native(root) || hack_compose(root) {
@@ -5839,6 +5860,68 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
         );
         assert!(untrusted(trusted_root(&checkout)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_project_file_reads_schema_version_and_keeps_legacy_config_legacy() {
+        let b = base("native-file");
+        let write = |dir: &str, file: &str, text: &str| {
+            let d = b.join(dir).join(".hack");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), text).unwrap();
+            b.join(dir)
+        };
+        let config = write(
+            "config",
+            "hack.config.json",
+            r#"{"schema_version":1,"name":"acme-web"}"#,
+        );
+        assert_eq!(
+            native_project_file(&config),
+            Some(config.join(".hack/hack.config.json"))
+        );
+        for (dir, text) in [
+            ("legacy", r#"{"name":"acme-web"}"#),
+            ("invalid", "{ invalid json"),
+            ("array", r#"[{"schema_version":1}]"#),
+            ("nested", r#"{"meta":{"schema_version":1}}"#),
+        ] {
+            let root = write(dir, "hack.config.json", text);
+            assert_eq!(native_project_file(&root), None, "{dir}");
+        }
+        let project = write("project", "hack.project.json", "{}");
+        assert_eq!(
+            native_project_file(&project),
+            Some(project.join(".hack/hack.project.json"))
+        );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn trusted_root_accepts_a_native_hack_config_json_and_refuses_a_legacy_one_alone() {
+        if !host_temp_is_trustworthy() {
+            eprintln!("skipped: temp dir ancestors are not private on this host");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let b = base("config");
+        let native = b.join("native");
+        make_project(&native, ".hack", "hack.config.json");
+        let file = native.join(".hack/hack.config.json");
+        std::fs::write(&file, r#"{"schema_version":1,"name":"acme-web"}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            trusted_root(&native).unwrap(),
+            std::fs::canonicalize(&native).unwrap()
+        );
+        assert!(exact_doctor_root(&native).is_some_and(|w| w.1.ends_with("hack.config.json")));
+        let legacy = b.join("legacy");
+        make_project(&legacy, ".hack", "hack.config.json");
+        assert!(
+            untrusted(trusted_root(&legacy)),
+            "legacy config alone is not selected"
+        );
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

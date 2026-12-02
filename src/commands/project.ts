@@ -647,7 +647,11 @@ import {
   renderProjectEnvConfigYaml,
 } from "../templates.ts";
 import { display } from "../ui/display.ts";
-import type { LogStreamContext } from "../ui/log-stream.ts";
+import {
+  buildLogStreamErrorEvent,
+  type LogStreamContext,
+  writeLogStreamEvent,
+} from "../ui/log-stream.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { canReachLoki, requestLokiDelete } from "../ui/loki-logs.ts";
 import {
@@ -16216,15 +16220,42 @@ async function readLokiAfterDriverFailure(
     const fix = availability.loggingOff
       ? "hack global up --logging"
       : "hack global up";
-    process.stderr.write(
-      `Docker's logging driver cannot read these logs and Loki is ${availability.loggingOff ? "disabled" : "unreachable"}. Run \`${fix}\`, then retry.\n`
-    );
+    const message = `Docker's logging driver cannot read these logs and Loki is ${availability.loggingOff ? "disabled" : "unreachable"}. Run \`${fix}\`, then retry.`;
+    process.stderr.write(`${message}\n`);
+    if (opts.streamContext) {
+      writeLogStreamEvent({
+        event: buildLogStreamErrorEvent({
+          context: opts.streamContext,
+          message,
+        }),
+      });
+    }
     return 1;
   }
   process.stderr.write(
     "Docker's logging driver cannot read these logs. Reading from Loki instead.\n"
   );
-  const code = await lokiLogBackend.run(opts);
+  const emptyNotice =
+    "Loki has no matching entries. The logging driver may not have forwarded these logs.";
+  let code: number;
+  if (opts.follow) {
+    code = await lokiLogBackend.run({
+      ...opts,
+      noEntriesNotice: {
+        afterMs: LOKI_FOLLOW_EMPTY_NOTICE_DELAY_MS,
+        notify: () => process.stderr.write(`${emptyNotice} Still following.\n`),
+      },
+    });
+  } else {
+    const result = await lokiLogBackend.snapshot({
+      ...opts,
+      deferEmpty: false,
+    });
+    code = result.exitCode;
+    if (code === 0 && result.entryCount === 0) {
+      process.stderr.write(`${emptyNotice}\n`);
+    }
+  }
   if (code !== 0) {
     process.stderr.write(
       "Loki could not read these logs. Run `hack global up` and check Loki.\n"

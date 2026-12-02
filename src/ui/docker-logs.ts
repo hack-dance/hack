@@ -59,7 +59,7 @@ export interface DockerComposeLogsParams {
 }
 
 function composeLogFailure(opts: DockerComposeLogsParams) {
-  let unreadable = false;
+  let driverDiagnostic: (() => void) | undefined;
   return {
     stderr(line: string, write: (line: string) => void) {
       if (
@@ -70,7 +70,7 @@ function composeLogFailure(opts: DockerComposeLogsParams) {
           .toLowerCase()
           .endsWith("configured logging driver does not support reading")
       ) {
-        unreadable = true;
+        driverDiagnostic = () => write(line);
       } else {
         write(line);
       }
@@ -82,10 +82,12 @@ function composeLogFailure(opts: DockerComposeLogsParams) {
         if (
           code !== null &&
           code !== 0 &&
-          unreadable &&
+          driverDiagnostic &&
           opts.onUnreadableDriver
         ) {
           composeResult = await opts.onUnreadableDriver();
+        } else {
+          driverDiagnostic?.();
         }
       } finally {
         // Follow the companion until the active Compose or Loki reader finishes.

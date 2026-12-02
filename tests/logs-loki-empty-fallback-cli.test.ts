@@ -539,10 +539,29 @@ test("an unreadable Compose driver falls back to the same Loki service in one JS
   });
 }, 60_000);
 
+test("an unreadable driver with no matching Loki entries explains the empty snapshot", async () => {
+  await configureUnreadableDriver();
+  const result = await runLogs(["--json", "--no-follow", "migrate"]);
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(result.stderr).toContain("Loki has no matching entries");
+  expect(
+    result.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).type)
+  ).toEqual(["start", "end"]);
+});
+
 test("an unreadable driver with Loki down names the global recovery command", async () => {
   await configureUnreadableDriver();
   lokiFailure = "not-ready";
-  const result = await runLogs(["--no-follow", "migrate"]);
+  const result = await runLogs(["--json", "--no-follow", "migrate"]);
+  const events = result.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(events.map((e) => e.type)).toEqual(["start", "error", "end"]);
+  expect(events[1].message).toContain("hack global up");
   expect(result.exitCode).toBe(1);
   expect(result.stderr).toContain("Loki is unreachable");
   expect(result.stderr).toContain("hack global up");

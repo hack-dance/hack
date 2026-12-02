@@ -110,6 +110,7 @@ export const lokiLogBackend: LokiLogBackend = {
   },
   async snapshot(opts) {
     return await lokiSnapshot({
+      withinOpenStream: opts.withinOpenStream,
       baseUrl: opts.baseUrl,
       query: opts.query,
       follow: false,

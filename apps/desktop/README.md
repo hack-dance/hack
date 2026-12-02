@@ -129,6 +129,19 @@ disables project actions; the app has no CLI project-list fallback. Only one
 machine action (Setup's daemon steps, Start / Restart hackd, upgrade Snapshot
 and Restore) runs at a time.
 
+## Project Config
+
+Select **Config** on a Compose project. **Map** shows the effective routes,
+dependencies, and env values. Use **Viewing as** to select a checkout and
+**Env** to select its overlay. **Edit**, **Env layers**, and **Source** share
+one set of pending changes. **Save** validates and writes the selected files.
+If a file changes on disk while you edit, the save dock offers **Reload**.
+Route changes offer a restart. Env-only edits take effect on the next start.
+
+The Worktrees section shows effective branch and inheritance settings,
+including camelCase keys in existing project files. To override an inherited
+env value with an empty string, open its cell, clear the input, and press Enter.
+
 ## Fixtures, screenshots and drives
 
 Every designed state has a fixture; `--list-fixtures` lists them, including
@@ -142,6 +155,7 @@ bash scripts/build.sh --features screenshots
 target/debug/hack-desktop --setup-frames /tmp/setup
 target/debug/hack-desktop --service-screenshots /tmp/service
 target/debug/hack-desktop --command-screenshots /tmp/commands
+target/debug/hack-desktop --config-screenshots /tmp/config
 ```
 
 Renders live in [screenshots/](screenshots/), for example

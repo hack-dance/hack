@@ -21,6 +21,7 @@ export const MACHINE_SCHEMAS = {
   daemonInstall: "hack.daemon-install.v1",
   doctorMachine: "hack.doctor.machine.v1",
   envOverlays: "hack.env-overlays.v1",
+  config: "hack.config.v1",
   dataExport: "hack.data-export.v1",
   dataImport: "hack.data-import.v1",
   dataCleanup: "hack.data-cleanup.v1",

@@ -3,9 +3,9 @@
 The built-in Rust supervisor is an experimental opt-in for host lifecycle
 processes. `lifecycle.runner: "supervisor"` selects it; omission keeps the mux
 runner described in [lifecycle](./lifecycle.md). Its standalone process contracts
-and CLI integration are tested separately. Distribution packaging is a separate
-change: opt-in requires a matching supervisor executable alongside Hack or an
-explicit test executable path.
+and CLI integration are tested separately. Stable release archives, Homebrew and
+`hack update` install the `hack-lifecycle-supervisor` executable beside `hack`.
+Opt-in requires that matching executable or an explicit test executable path.
 
 ## Artifact choice
 
@@ -16,8 +16,9 @@ with process, signal and recovery code. A runtime-core subcommand would bring th
 broader native runtime dependency graph into Compose installations. The separate
 crate keeps those build costs and failure boundaries independent.
 
-The supported build targets are `aarch64-apple-darwin`, `x86_64-apple-darwin`, and
-`x86_64-unknown-linux-gnu`. A successful Linux run does not qualify macOS behavior.
+The release builds it natively for each stable archive: `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`.
+A successful Linux run does not qualify macOS behavior.
 
 ## Protocol and private state
 
@@ -284,34 +285,17 @@ Neither feature is part of this unit; interactive workspaces keep tmux by defaul
 ## Delivery gates
 
 The CLI opt-in is `lifecycle.runner = "mux" | "supervisor"`, default
-`mux`, plus a test environment override. Both runners must pass existing lifecycle
-unit and e2e scenarios before that integration is ready. Packaging must include the
-binary wherever the Compose CLI installs: stable archives, prerelease bundles,
-Homebrew, self-upgrade and supported container distributions. Existing prerelease
-packaging is macOS arm64 only; Intel/Linux prerelease support needs its own explicit
-qualification rather than assuming the stable archive matrix covers it.
-
-The packaging PR inventory is:
-
-- New `scripts/build-lifecycle-supervisor.ts`, root `package.json`, and CLI build
-  wiring in `packages/cli/package.json` where needed.
-- `scripts/build-release.ts`, `scripts/update-homebrew-tap.ts`,
-  `src/lib/release-install.ts`, and `src/lib/release-staging.ts`.
-- `scripts/build-native-candidate.sh`, `scripts/prerelease-plan.ts`,
-  `scripts/installer/integrity.ts`, `scripts/installer/bundle.ts`, and retained
-  `scripts/install-prerelease.py` compatibility inventories.
-- `.github/workflows/ci.yml`, `.github/workflows/release.yml`,
-  `.github/workflows/prerelease.yml`, and `docker/slim-runtime/Dockerfile`.
-- `.hack/toolchain/run.sh`, `.hack/README.md`, and install/prerelease docs.
-- Archive, Homebrew, upgrade and prerelease inventory regression tests, plus an
-  installed supervisor artifact check analogous to the config compiler check.
+`mux`, plus a test environment override. Both runners must pass the existing
+lifecycle unit and e2e scenarios. The release build (`scripts/build-release.ts`,
+`scripts/build-lifecycle-supervisor.ts`) puts the binary in every stable archive,
+the Homebrew formula installs it in `libexec`, and self-update replaces it with
+`hack`. `scripts/check-release-lifecycle-supervisor.ts` checks the installed
+artifact.
 
 Default migration removes the Python/FIFO wrapper in
 `src/lib/project-lifecycle-controller.ts` and the shell execution gate in
 `src/lib/shared-host-lifecycle.ts`. Finite shell-authored hooks continue to use
 POSIX `sh -c` intentionally. Interactive tmux environment delivery stays separate.
-Zellij removal, its breaking-change notice, and the workspace-only `MuxBackend`
-contract belong to the third unit.
 
 ## Opt-in CLI integration
 
@@ -326,7 +310,7 @@ The integration slice adds `lifecycle.runner: "supervisor"`; omission remains
 verification. Invalid values fail before hooks or runtime effects. The executable
 must be installed beside Hack, or selected by an absolute
 `HACK_LIFECYCLE_SUPERVISOR_BINARY` test path. An unavailable executable is a refusal,
-not a fallback to another runner. Packaging remains a separate delivery gate.
+not a fallback to another runner.
 
 Persistent before hooks start immediately, in their configured order between
 blocking hooks. The native `serve` operation starts the first command and listens

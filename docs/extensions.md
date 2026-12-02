@@ -1,11 +1,11 @@
 # Unsupported retained surfaces
 
 Hack is a local-first CLI. Some older subsystems remain in the repository for
-explicit maintenance but are outside the supported product. They are hidden from
-`hack --help` (list them with `hack help --all`) and print a warning when invoked.
+explicit maintenance but are outside the supported product.
 
 - `hack remote`, `hack gateway`, `hack node`, `hack dispatch`: remote execution and
-  the control-plane gateway.
+  the control-plane gateway. They are hidden from `hack --help` (list them with
+  `hack help --all`) and print a warning when invoked.
 - `hack x <namespace> <command>`: the extension dispatcher, with the built-in
   `gateway`, `supervisor`, `cloudflare` and `tailscale` namespaces. `hack x list`
   shows registered extensions; enablement lives under `controlPlane.extensions`.

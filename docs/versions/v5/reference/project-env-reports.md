@@ -1,12 +1,10 @@
 # Project inventory and environment reports
 
-This field inventory was audited against the `5.0.0-next.5` source and has not been requalified against later prereleases. The [generated command reference](../../reference/cli.md) and the pinned runtime guides take precedence where they differ.
-
-Public report shapes at `28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc`. This page describes CLI projections, not private daemon/compiler/guest protocols. See [Command and output contracts](command-contracts.md) for envelope and exit semantics.
+The [generated command reference](../../reference/cli.md) and the runtime guides take precedence where they differ. This page describes CLI projections, not private daemon/compiler/guest protocols. See [Command and output contracts](command-contracts.md) for envelope and exit semantics.
 
 ## Project inventory
 
-`hack projects --json` and status inventory emit a bare report. `--summary` selects the summary projection; `--meta` adds optional metadata. Missing or null observations mean unavailable/unknown, not proof that resources or processes do not exist. Runtime health in report data is separate from exit status.
+`hack projects --json` and status inventory emit a bare report. `--summary` selects the summary projection; `--meta` adds optional metadata. `--observe` (with `--json`) reads without registry writes or engine contact; add `--runtime` to query Docker. Missing or null observations mean unavailable/unknown, not proof that resources or processes do not exist. Runtime health in report data is separate from exit status.
 
 | Selection | Report effect |
 | --- | --- |
@@ -16,9 +14,9 @@ Public report shapes at `28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc`. This page de
 
 ### Project metadata types
 
-The following declarations are copied from the pinned public metadata producers. Optional properties may be omitted. Nullable properties are present but may be null. Raw metadata contains repository paths and command descriptions; it is not a redacted sharing format. Ownership shared/broker names are retained compatibility metadata, not hosted team management or an access-control API.
+The following declarations are copied from the public metadata producers. Optional properties may be omitted. Nullable properties are present but may be null. Raw metadata contains repository paths and command descriptions; it is not a redacted sharing format. Ownership shared/broker names are retained compatibility metadata, not hosted team management or an access-control API.
 
-[Pinned src/lib/project-meta.ts](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/project-meta.ts).
+Source: [src/lib/project-meta.ts](../../../src/lib/project-meta.ts).
 
 ```ts
 export type GitWorktreeMeta = {
@@ -97,7 +95,7 @@ export type ProjectMeta = {
 
 ```
 
-[Pinned src/lib/branches.ts](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/branches.ts).
+Source: [src/lib/branches.ts](../../../src/lib/branches.ts).
 
 ```ts
 export type BranchEntry = {
@@ -110,7 +108,7 @@ export type BranchEntry = {
 
 ```
 
-[Pinned src/mux/mux-backend.ts](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/mux/mux-backend.ts).
+Source: [src/mux/mux-backend.ts](../../../src/mux/mux-backend.ts).
 
 ```ts
 export type MuxBackendName = "tmux" | "zellij";
@@ -126,14 +124,14 @@ export type MuxSession = {
 
 ```
 
-[Pinned src/lib/hack-env.ts](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/hack-env.ts).
+Source: [src/lib/hack-env.ts](../../../src/lib/hack-env.ts).
 
 ```ts
 export type HackEnvSource = "plain_env" | "keychain";
 
 ```
 
-[Pinned src/lib/project.ts](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/project.ts).
+Source: [src/lib/project.ts](../../../src/lib/project.ts).
 
 ```ts
 export type ProjectOwnershipMode = "local" | "shared";
@@ -195,11 +193,13 @@ The legacy contract and managed YAML contract are separate variants. Both use va
 | storage | HackEnvValueStorageJson | kind/plaintext-or-secret, backend/project_env_config, location:string, mode/yaml, trust_model:string, classification |
 | value | Omitted unless requested | Omitted unless requested |
 
-The source field is a compatibility label: keychain on a managed YAML record marks a secret; it does not mean that YAML ciphertext moved to OS keychain storage. Files and scopes are selected by the matching version parser. v4 rejects YAML null; v5 uses it as a removal marker.
+The source field is a compatibility label: keychain on a managed YAML record marks a secret; it does not mean that YAML ciphertext moved to OS keychain storage. Files and scopes are selected by the matching version parser. YAML null is a removal marker.
 
 ### Legacy storage and classification types
 
 These type names describe serialized report metadata. A retained backend/classification value is not qualification of every backend or hosted shared-state feature. Modern YAML storage has its own concrete projection described above.
+
+Source: [src/lib/hack-env-status.ts](../../../src/lib/hack-env-status.ts).
 
 ```ts
 export type HackEnvSharedState =
@@ -285,13 +285,13 @@ Warnings contain kind:overlay_plaintext_ignored_for_secret_contract, key:string,
 
 ## Scope and provenance
 
-[Project view serializer](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/project-views.ts), [runtime serializer](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/runtime-projects.ts), [env output builders](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/commands/env.ts), and [env storage serializers](https://github.com/hack-dance/hack/blob/28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc/src/lib/hack-env-status.ts) are the authority for these projections. This documents public fields from source, not successful runtime, cloud or client qualification. Unknown application map keys and external engine values are intentionally open; owned report fields above are not treated as open merely because the JSON emitter returns `Record<string, unknown>`.
+[Project view serializer](../../../src/lib/project-views.ts), [runtime serializer](../../../src/lib/runtime-projects.ts), [env output builders](../../../src/commands/env.ts), and [env storage serializers](../../../src/lib/hack-env-status.ts) are the authority for these projections. This documents public fields from source, not successful runtime, cloud or client qualification. Unknown application map keys and external engine values are intentionally open; owned report fields above are not treated as open merely because the JSON emitter returns `Record<string, unknown>`.
 
 ## Applying environment changes
 
 `hack env apply` is a service restart wrapper. It does not return the env-list report above: it forwards restart, a concrete service, --path and selected env/JSON arguments, then returns the child exit code/output. Service/JSON forms remain subject to that version and backend admission. This is not an atomic multi-service env transaction.
 
-next.5 validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The published native launcher does not gain subset/JSON restart support from this wrapper.
+`hack env apply` validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The native preview does not gain subset/JSON restart support from this wrapper.
 
 ## Listing field types
 
@@ -310,15 +310,15 @@ next.5 validates the service and env selection before forwarding. A selected bas
 | runtime_repair_outcome | stabilized, manual_action_required or null |
 | projects | project row array |
 
-filter_redacted:true is emitted only when a filter applies but its derived label must not be echoed. This field is absent from v4.
+filter_redacted:true is emitted only when a filter applies but its derived label must not be echoed.
 
 Summary rows contain project_id:string|null; name:string; repo_root/dev_host:string|null; status:running/stopped/missing/unregistered/unavailable/unknown; runtime_status below; defined_service_count:number|null; host_process_count/container_count/running_container_count/branch_count/session_count:number. Counts describe the gathered snapshot, not ongoing ownership or liveness.
 
-runtime_status is running/stopped/missing/unknown/not_configured/unavailable in this version.
+runtime_status is running/stopped/missing/unknown/not_configured/unavailable.
 
 Full and summary rows are separate projections. Full rows share project_id/name/repo_root/dev_host/status/runtime_status, but omit the summary-only defined_service_count, host_process_count, container_count, running_container_count, branch_count and session_count. Full rows contain project_dir:string|null; ownership:compatibility object|null with mode/owner_type/owner_id/managed_by; defined_services/extensions_enabled/features:string[]|null; service_hosts:string-to-string-array map|null; runtime_configured:boolean|null; normalized runtime|null; open_url:string|null and open_url_host:dev/alias/null (what hack open opens); branch_runtime array of branch:string plus runtime, backend:compose, branch_name:string|null, branch_name_source, checkout:{root,project_dir,kind}|null, hosts, hosts_source, url:string|null and url_host; native_branch_runtime array with the same identity fields plus backend:native, store (runtime, or authored where branch is the --branch value as given and url is null) and state:recorded (a saved run mapping, not liveness); sessions/worktrees/lifecycle as described above; kind:registered/unregistered. The ownership data is descriptive, not authorization for hosted features.
 
-Either v5 projection can add input_diagnostic; when present, it contains code and message strings for authored/legacy input selection. It is omitted on normal rows; v4 does not emit it.
+Either projection can add input_diagnostic; when present, it contains code and message strings for authored/legacy input selection. It is omitted on normal rows.
 
 ## Managed YAML classification values
 

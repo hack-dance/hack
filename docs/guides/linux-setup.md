@@ -179,10 +179,10 @@ handle first:
 ## TLS trust
 
 `hack global trust` exports Caddy's local root CA and prepares Hack's host trust
-bundle for Bun, Node, curl and git. Adding the root to the distribution trust
-store and to browsers is a separate step; this section will cover it per
-distribution family. Until then, `hack global trust` prints the Debian/Ubuntu
-commands.
+bundle for Bun, Node, curl and git. It can also add the root to the
+distribution trust store and to browsers, after you confirm the root step. See
+[Linux certificate trust](linux-certificate-trust.md) for each distribution
+family.
 
 ## Daemon
 

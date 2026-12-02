@@ -427,6 +427,9 @@ impl HackApp {
         // going away hides any revealed env value.
         self._activation = Some(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // Reduce Motion may have changed in System Settings meanwhile.
+                #[cfg(target_os = "macos")]
+                crate::reduce_motion::sync(cx);
                 this.recheck_setup_on_return(cx);
             } else {
                 this.hide_env_values(cx);

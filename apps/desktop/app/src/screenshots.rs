@@ -34,6 +34,70 @@ pub(crate) fn run_command_drawer(dir: &Path) {
     crate::command_control::capture(dir, &mut fixture_context());
 }
 
+/// Proof that every loader turns: the Upgrade pane while it checks and the
+/// project list while it loads, each captured twice a quarter turn apart in
+/// light and dark (`spin-<view>-<mode>-a|b.png`), then with
+/// `App::reduce_motion` (`-still-a|b`). Panics if a moving pair is identical
+/// or a still pair differs.
+pub fn run_spinner_frames(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create spinner frame dir");
+    let mut cx = fixture_context();
+    let views: [(&str, Fixture); 2] =
+        [("upgrade", Fixture::Upgrade), ("loading", Fixture::Loading)];
+    for (view, f) in views {
+        for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for still in [false, true] {
+                cx.update(|cx| {
+                    Theme::change(mode, None, cx);
+                    cx.set_reduce_motion(still);
+                });
+                let opts = WindowOptions {
+                    focus: false,
+                    show: false,
+                    ..crate::health_fixtures::window_options(Some(f))
+                };
+                let (handle, _app) = cx
+                    .update(|cx| {
+                        gpui_kit::open_window(opts, cx, |window, cx| {
+                            cx.new(|cx| {
+                                let mut app =
+                                    HackApp::new(crate::source_for(Some(f)), false, window, cx);
+                                app.select(fixtures::selected(f));
+                                if f == Fixture::Upgrade {
+                                    // "Checking for the upgrade…": no result yet.
+                                    app.show_upgrade_now();
+                                    app.upgrade.check = None;
+                                }
+                                app
+                            })
+                        })
+                    })
+                    .expect("open offscreen window");
+                let mut frames = Vec::new();
+                for frame in ["a", "b"] {
+                    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                        .expect("render");
+                    let img = cx.capture_screenshot(handle).expect("offscreen rendering");
+                    let still_tag = if still { "-still" } else { "" };
+                    let path = dir.join(format!("spin-{view}-{suffix}{still_tag}-{frame}.png"));
+                    img.save(&path).expect("write png");
+                    println!("{}", path.display());
+                    frames.push(img);
+                    // A quarter of a turn on the headless clock (the
+                    // window's executor runs on wall time in the app).
+                    cx.advance_clock(hack_desktop_ui::components::SPIN / 4);
+                }
+                let moved = frames[0].as_raw() != frames[1].as_raw();
+                assert_eq!(
+                    moved, !still,
+                    "{view} {suffix}: the loader must turn unless reduce motion is set"
+                );
+                cx.update(|cx| cx.set_reduce_motion(false));
+            }
+        }
+    }
+}
+
 pub fn run(dir: &Path, fixture: Option<Fixture>) {
     std::fs::create_dir_all(dir).expect("create screenshot dir");
     let mut cx = fixture_context();

@@ -7,6 +7,7 @@ use gpui_kit::{
     SharedString, Stateful, Styled, Window, div, prelude::*, px,
 };
 use hack_desktop_core::setup::{Remedy, Status};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, icon};
 use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::tokens::{radius, space, text};
@@ -69,15 +70,7 @@ pub(crate) fn render(
 
 impl StepState {
     fn icon(self, ui: &Ui) -> AnyElement {
-        use gpui_kit::component::{Sizable as _, spinner::Spinner};
         let p = ui.p;
-        if matches!(self, Self::Checking | Self::Running) {
-            return Spinner::new()
-                .icon(icon(Glyph::Loader, px(16.), p.text_primary))
-                .with_size(px(16.))
-                .color(p.text_primary)
-                .into_any_element();
-        }
         let (glyph, color) = match self {
             Self::Todo => (Glyph::SetupIdle, p.text_muted),
             Self::Checking | Self::Running => (Glyph::Loader, p.text_primary),
@@ -88,7 +81,7 @@ impl StepState {
             Self::Blocked | Self::Password => (Glyph::SetupBlocked, p.text_secondary),
             Self::Unchecked => (Glyph::SetupUnchecked, p.text_muted),
         };
-        icon(glyph, px(16.), color).into_any_element()
+        glyph_icon(glyph, px(16.), color)
     }
 
     fn accessible_status(self) -> &'static str {
@@ -275,7 +268,7 @@ fn button(
                 d.bg(p.surface_1)
             }
         })
-        .children(glyph.map(|glyph| icon(glyph, px(14.), color)))
+        .children(glyph.map(|glyph| glyph_icon(glyph, px(14.), color)))
         .child(label.into())
 }
 
@@ -376,7 +369,7 @@ fn welcome(ui: &Ui, cx: &mut Context<HackApp>) -> AnyElement {
                 (Glyph::Terminal, "Commands run in the terminal, so you can see every one"),
             ].into_iter().map(|(glyph, label)| {
                 div().flex().items_center().gap(space::S6).type_step(text::BODY)
-                    .text_color(p.text_secondary).child(icon(glyph, px(16.), p.text_secondary)).child(label)
+                    .text_color(p.text_secondary).child(glyph_icon(glyph, px(16.), p.text_secondary)).child(label)
             })))
         .child(div().mt(px(32.)).flex().child(
             button("setup-start", "Start setup", None, true, ui).w(px(160.))

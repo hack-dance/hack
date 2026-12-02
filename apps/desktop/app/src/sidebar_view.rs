@@ -5,6 +5,7 @@ use hack_desktop_core::state::{Action, ProjectState, ServiceView};
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey, ListView, Row};
 
 use crate::service_view::ServiceTab;
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, dot, icon, icon_button};
 use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::status::{Status, project_label};
@@ -572,7 +573,7 @@ impl HackApp {
                 } else {
                     p.text_muted
                 })
-                .child(icon(glyph, size::ICON, p.text_secondary))
+                .child(glyph_icon(glyph, size::ICON, p.text_secondary))
                 .child(label);
             if enabled {
                 let name = svc.name.clone();

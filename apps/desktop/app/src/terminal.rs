@@ -40,6 +40,7 @@ use hack_desktop_term::panel::TerminalPanel;
 use hack_desktop_term::pty::PtyOptions;
 use hack_desktop_term::terminal::TerminalCore;
 use hack_desktop_term::view::{Status as TermStatus, TerminalView};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, icon};
 use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::panel::{PanelState, TabKind};
@@ -1491,7 +1492,7 @@ impl HackApp {
                 .when(enabled, |d| {
                     d.cursor_pointer().hover(move |d| d.bg(p.surface_1))
                 })
-                .child(icon(glyph, size::ICON, p.text_secondary))
+                .child(glyph_icon(glyph, size::ICON, p.text_secondary))
                 .child(label)
         };
         match menu {
@@ -1773,7 +1774,7 @@ impl HackApp {
                         div()
                             .id("term-size")
                             .cursor_pointer()
-                            .child(icon(size_glyph, size::ICON, t.tab_fg))
+                            .child(glyph_icon(size_glyph, size::ICON, t.tab_fg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let collapsed = this
                                     .model

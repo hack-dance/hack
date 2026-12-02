@@ -12,6 +12,9 @@
 //!                                      fixture, light and dark, offscreen
 //! hack-desktop --command-screenshots <dir>
 //!                                      render only the shared drawer fixtures
+//! hack-desktop --spinner-frames <dir>  (feature `screenshots`) two frames of
+//!                                      each loader, a quarter turn apart,
+//!                                      light and dark, and with reduce motion
 //! hack-desktop --drive <steps> [--hidden]
 //!                                      (feature `terminal`) run a steps file
 //!                                      in the real window, quit, and report
@@ -39,6 +42,8 @@ mod health_fixtures;
 mod health_model;
 mod logs_view;
 mod machine_view;
+#[cfg(target_os = "macos")]
+mod reduce_motion;
 mod resource_inventory_view;
 mod resources_view;
 #[cfg(feature = "screenshots")]
@@ -75,6 +80,7 @@ pub(crate) struct Args {
     pub service_screenshots: Option<std::path::PathBuf>,
     pub setup_frames: Option<std::path::PathBuf>,
     pub command_screenshots: Option<std::path::PathBuf>,
+    pub spinner_frames: Option<std::path::PathBuf>,
     pub sequence: Option<std::path::PathBuf>,
     /// `--drive`: run the steps file in a child app and report.
     pub drive: Option<std::path::PathBuf>,
@@ -103,6 +109,7 @@ fn parse_args() -> Args {
         service_screenshots: None,
         setup_frames: None,
         command_screenshots: None,
+        spinner_frames: None,
         sequence: None,
         drive: None,
         drive_child: None,
@@ -165,6 +172,9 @@ fn parse_args() -> Args {
                 a.command_screenshots = Some(it.next().unwrap_or_else(|| usage()).into());
             }
             "--sequence" => a.sequence = Some(it.next().unwrap_or_else(|| usage()).into()),
+            "--spinner-frames" => {
+                a.spinner_frames = Some(it.next().unwrap_or_else(|| usage()).into());
+            }
             "--drive-child" => {
                 let steps = it.next().unwrap_or_else(|| usage());
                 a.rest.push(steps.clone());
@@ -257,6 +267,11 @@ fn main() {
         screenshots::run(dir, args.fixture);
         return;
     }
+    #[cfg(feature = "screenshots")]
+    if let Some(dir) = &args.spinner_frames {
+        screenshots::run_spinner_frames(dir);
+        return;
+    }
     if let Some(dir) = &args.command_screenshots {
         #[cfg(all(feature = "screenshots", hack_terminal))]
         {
@@ -272,12 +287,13 @@ fn main() {
     }
     #[cfg(not(feature = "screenshots"))]
     if args.screenshots.is_some()
+        || args.spinner_frames.is_some()
         || args.sequence.is_some()
         || args.service_screenshots.is_some()
         || args.setup_frames.is_some()
     {
         eprintln!(
-            "--screenshots, --service-screenshots, --setup-frames and --sequence need a build with --features screenshots"
+            "--screenshots, --spinner-frames, --service-screenshots, --setup-frames and --sequence need a build with --features screenshots"
         );
         std::process::exit(2);
     }
@@ -311,7 +327,10 @@ fn main() {
             };
             let (window, app) = gpui_kit::open_window(options, cx, move |window, cx| {
                 #[cfg(target_os = "macos")]
-                dock_icon::set(window.appearance());
+                {
+                    dock_icon::set(window.appearance());
+                    reduce_motion::sync(cx);
+                }
                 match theme {
                     Some(mode) => Theme::change(mode, Some(window), cx),
                     None => Theme::sync_system_appearance(Some(window), cx),

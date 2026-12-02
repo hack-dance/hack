@@ -11,6 +11,7 @@ use hack_desktop_core::source::{
 };
 use hack_desktop_core::state::Action;
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey, ListView, Row};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
     components::{StyledExt as _, Ui, action_button, dot, icon, icon_button, neutral_pill},
     icons::Glyph,
@@ -386,7 +387,7 @@ impl HackApp {
                     .flex()
                     .items_center()
                     .gap(space::S4)
-                    .child(icon(glyph, size::ICON, p.text_secondary))
+                    .child(glyph_icon(glyph, size::ICON, p.text_secondary))
                     .child(div().truncate().child(name))
                     .children(current.then(|| neutral_pill("current", ui)))
                     .children(branch.map(|b| {

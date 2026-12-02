@@ -5,7 +5,7 @@
 
 use gpui_kit::{Div, Hsla, ParentElement, SharedString, Styled, div, prelude::*, px, relative};
 
-use crate::components::{StyledExt as _, Ui, icon};
+use crate::components::{StyledExt as _, Ui, glyph_icon, icon};
 use crate::icons::Glyph;
 use crate::tokens::{TermPalette, panel, radius, size, space, text};
 
@@ -215,7 +215,7 @@ fn strip(v: &PanelView, ui: &Ui) -> Div {
                 .type_step(if sel { text::SMALL_STRONG } else { text::SMALL })
                 .whitespace_nowrap()
                 .cursor_pointer()
-                .child(icon(kind.glyph(), size::ICON, fg))
+                .child(glyph_icon(kind.glyph(), size::ICON, fg))
                 .child(kind.label())
                 .when_some(kind.badge(), |d, (label, warn)| {
                     d.child(badge(label, warn, &t))
@@ -272,7 +272,7 @@ fn strip(v: &PanelView, ui: &Ui) -> Div {
                 .gap(space::S5)
                 .px(space::S5)
                 .when(find, |d| d.child(icon(Glyph::Search, size::ICON, t.tab_fg)))
-                .child(icon(size_glyph, size::ICON, t.tab_fg)),
+                .child(glyph_icon(size_glyph, size::ICON, t.tab_fg)),
         )
 }
 
@@ -346,7 +346,7 @@ fn menu(items: &[String], ui: &Ui) -> gpui_kit::Stateful<Div> {
                 .gap(space::S4)
                 .rounded(radius::CONTROL)
                 .when(i == 0, |d| d.bg(p.surface_1))
-                .child(icon(glyph, size::ICON, p.text_secondary))
+                .child(glyph_icon(glyph, size::ICON, p.text_secondary))
                 .child(item.clone()),
         );
     }

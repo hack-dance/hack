@@ -10,8 +10,9 @@ use hack_desktop_core::{
     setup::{Remedy, Status},
     terminal::{CommandAvailability, CommandControl, CommandControlSize},
 };
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
-    components::{StyledExt as _, Ui, action_button, empty_pane, icon, primary_button},
+    components::{StyledExt as _, Ui, action_button, empty_pane, primary_button},
     icons::Glyph,
     tokens::{radius, space, text},
 };
@@ -62,7 +63,7 @@ impl Mark {
             Self::Skipped => (Glyph::Minus, p.text_muted),
             Self::Running => (Glyph::Loader, p.text_primary),
         };
-        icon(glyph, px(15.), fg).into_any_element()
+        glyph_icon(glyph, px(15.), fg)
     }
 }
 

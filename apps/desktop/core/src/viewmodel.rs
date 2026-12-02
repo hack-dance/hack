@@ -1356,8 +1356,15 @@ impl AppModel {
 
     #[must_use]
     pub fn detail(&self) -> Option<DetailView> {
-        let key = self.selected.clone()?;
-        let row = self.selected_row()?;
+        self.detail_for(self.selected.as_ref()?)
+    }
+
+    /// The detail of any listed instance, selected or not (the sidebar
+    /// lists the services of every open copy).
+    #[must_use]
+    pub fn detail_for(&self, key: &InstanceKey) -> Option<DetailView> {
+        let key = key.clone();
+        let row = instance_row(self.snapshot.as_ref()?, &key)?;
         let local = self.local_for(&key);
         let st = self.observed_state(&row, &local);
         let mut services = state::services_with_stops(&row, &local);

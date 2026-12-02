@@ -11,7 +11,6 @@ use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::status::{Status, project_label};
 use hack_desktop_ui::tokens::{radius, size, space, text};
 
-use crate::doctor_view::Pane;
 use crate::view::HackApp;
 
 fn disclosure(open: bool, ui: &Ui) -> impl IntoElement {
@@ -24,6 +23,35 @@ fn disclosure(open: bool, ui: &Ui) -> impl IntoElement {
         size::ICON,
         ui.p.text_muted,
     )
+}
+
+/// A row's caret: its own click target, so it opens or closes the row and
+/// never reaches the row's select handler (HACK-2848).
+fn caret(
+    id: impl Into<gpui_kit::ElementId>,
+    open: bool,
+    ui: &Ui,
+    toggle: impl Fn(&mut HackApp, &mut Context<HackApp>) + 'static,
+    cx: &mut Context<HackApp>,
+) -> impl IntoElement {
+    let p = ui.p;
+    div()
+        .id(id)
+        .flex_none()
+        .size(px(18.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius::CONTROL)
+        .cursor_pointer()
+        .hover(move |d| d.bg(p.surface_2))
+        .child(disclosure(open, ui))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            toggle(this, cx);
+            cx.notify();
+        }))
+        .test_support()
 }
 
 fn tree_dot(status: Status, ui: &Ui) -> Div {
@@ -174,7 +202,7 @@ impl HackApp {
     }
 
     pub(crate) fn project_tree(&self, list: &ListView, ui: &Ui, cx: &mut Context<Self>) -> Div {
-        let detail = self.model.detail();
+        let selected_key = self.model.selected_key();
         let mut rows: Vec<_> = list
             .running
             .iter()
@@ -206,10 +234,9 @@ impl HackApp {
                 .children(self.archived_group(list, ui, cx));
         }
         for row in rows {
-            let opened = detail
-                .as_ref()
-                .filter(|d| self.pane == Pane::Project && d.key.project == row.name);
+            let opened = self.sidebar_open.project_open(&row.name);
             let project = row.name.clone();
+            let toggled = row.name.clone();
             let active = row.running_services;
             let status = if active > 0 {
                 Status::Running
@@ -223,7 +250,13 @@ impl HackApp {
                     .gap(space::S4)
                     .cursor_pointer()
                     .hover(move |row| row.bg(p.surface_1))
-                    .child(disclosure(opened.is_some(), ui))
+                    .child(caret(
+                        format!("project-caret-{project}"),
+                        opened,
+                        ui,
+                        move |this, _| this.sidebar_open.toggle_project(&toggled),
+                        cx,
+                    ))
                     .child(tree_dot(status, ui))
                     .child(name(project.clone(), true, ui))
                     .when(row.always_on, |row| {
@@ -236,38 +269,64 @@ impl HackApp {
                             .text_color(p.text_muted)
                             .child(format!("{active} running"))
                     }))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_project(project.clone(), cx)),
-                    ),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // A row click selects and opens; the caret only toggles.
+                        this.select_project(project.clone(), cx);
+                        if let Some(key) = this.model.selected_key() {
+                            this.sidebar_open.reveal(&key);
+                        }
+                    }))
+                    .test_support(),
             );
-            let Some(detail) = opened else { continue };
+            if !opened {
+                continue;
+            }
             for (i, copy) in copies(row).enumerate() {
-                let expanded = copy.key == Some(&detail.key);
-                let selected = expanded && self.model.selected_service().is_none();
+                let expanded = copy.key.is_some_and(|key| self.sidebar_open.copy_open(key));
+                let selected = copy.key.is_some()
+                    && copy.key == selected_key.as_ref()
+                    && self.model.selected_service().is_none();
+                let disclosure_el = match copy.key.cloned() {
+                    Some(key) => caret(
+                        format!("copy-caret-{}-{i}", row.name),
+                        expanded,
+                        ui,
+                        move |this, _| this.sidebar_open.toggle_copy(&key),
+                        cx,
+                    )
+                    .into_any_element(),
+                    // A worktree with no instance has no services to show.
+                    None => div().size(px(18.)).flex_none().into_any_element(),
+                };
                 let mut entry = sidebar_row(ui)
                     .id(format!("copy-{}-{i}", row.name))
-                    .pl(space::S8)
+                    .pl(space::S7)
                     .pr(space::S4)
                     .gap(space::S4)
                     .when(selected, |row| row.bg(p.surface_2))
-                    .child(disclosure(expanded, ui))
+                    .child(disclosure_el)
                     .child(icon(copy.glyph, size::ICON, p.text_muted))
                     .child(name(copy.name.to_owned(), selected, ui))
                     .child(tag(copy.tag, ui))
                     .child(tree_dot(copy.state.map_or(Status::Unknown, Status::of), ui));
                 if let Some(key) = copy.key.cloned() {
-                    entry =
-                        entry
-                            .cursor_pointer()
-                            .hover(move |row| row.bg(p.surface_1))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_instance(key.clone(), cx)
-                            }));
+                    entry = entry
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(p.surface_1))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_instance(key.clone(), cx);
+                            this.sidebar_open.reveal(&key);
+                        }));
                 }
                 tree = tree.child(entry.test_support());
-                if expanded {
+                // An open copy lists its services, selected or not.
+                if let Some(detail) = copy
+                    .key
+                    .filter(|_| expanded)
+                    .and_then(|key| self.model.detail_for(key))
+                {
                     for svc in &detail.services {
-                        tree = tree.child(self.sidebar_service(detail, svc, ui, cx));
+                        tree = tree.child(self.sidebar_service(&detail, svc, ui, cx));
                     }
                 }
             }
@@ -785,4 +844,107 @@ fn service_url(service: &ServiceView) -> Option<String> {
         format!("https://{host}")
     };
     Some(url)
+}
+
+/// HACK-2848: a caret toggles its row; only a row click selects.
+#[cfg(all(test, feature = "screenshots"))]
+mod caret_tests {
+    use std::sync::Arc;
+
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, WindowOptions};
+    use hack_desktop_core::fixtures::{self, Fixture};
+    use hack_desktop_core::source::FixtureSource;
+    use hack_desktop_core::viewmodel::InstanceKey;
+
+    use crate::view::HackApp;
+
+    fn open() -> (HeadlessAppContext, AnyWindowHandle, Entity<HackApp>) {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_kit::NoopTextSystem::new()),
+            Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            ..WindowOptions::default()
+        };
+        let (window, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = HackApp::new(
+                            Arc::new(FixtureSource(Fixture::Running)),
+                            false,
+                            window,
+                            cx,
+                        );
+                        app.select(fixtures::selected(Fixture::Running));
+                        app
+                    })
+                })
+            })
+            .expect("open a headless window");
+        (cx, window, app)
+    }
+
+    fn click(cx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &str) {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id.to_owned(), cx);
+            window.render_frame(cx);
+        })
+        .expect("click");
+    }
+
+    fn shown(cx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &str) -> bool {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id.to_owned()).is_some()
+        })
+        .expect("find")
+    }
+
+    fn selected(cx: &mut HeadlessAppContext, app: &Entity<HackApp>) -> Option<InstanceKey> {
+        cx.update(|cx| app.read(cx).model.selected_key())
+    }
+
+    #[test]
+    fn carets_toggle_rows_without_changing_the_selection() {
+        let (mut cx, window, app) = open();
+        let main = InstanceKey::project("storefront");
+        assert_eq!(selected(&mut cx, &app), Some(main.clone()));
+        // The selection opens its project and copy.
+        assert!(shown(&mut cx, window, "copy-storefront-0"));
+        assert!(shown(&mut cx, window, "service-api"));
+
+        // The selected project's caret collapses it; it stays selected.
+        click(&mut cx, window, "project-caret-storefront");
+        assert_eq!(selected(&mut cx, &app), Some(main.clone()));
+        assert!(!shown(&mut cx, window, "copy-storefront-0"));
+        assert!(!shown(&mut cx, window, "service-api"));
+
+        // Another project's caret opens it without selecting it, and the
+        // first one can open again alongside it.
+        click(&mut cx, window, "project-caret-docs-site");
+        click(&mut cx, window, "project-caret-storefront");
+        assert_eq!(selected(&mut cx, &app), Some(main.clone()));
+        assert!(shown(&mut cx, window, "copy-docs-site-0"));
+        assert!(shown(&mut cx, window, "copy-storefront-0"));
+
+        // The selected copy's caret hides its services; it stays selected.
+        click(&mut cx, window, "copy-caret-storefront-0");
+        assert_eq!(selected(&mut cx, &app), Some(main.clone()));
+        assert!(!shown(&mut cx, window, "service-api"));
+
+        // A row click still selects and opens.
+        click(&mut cx, window, "project-caret-storefront");
+        assert!(!shown(&mut cx, window, "copy-storefront-0"));
+        click(&mut cx, window, "project-storefront");
+        assert_eq!(selected(&mut cx, &app), Some(main));
+        assert!(shown(&mut cx, window, "copy-storefront-0"));
+        assert!(shown(&mut cx, window, "service-api"));
+    }
 }

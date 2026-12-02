@@ -266,6 +266,10 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                 // Archived: two projects whose folders are gone and a removed
                 // worktree, collapsed above; expanded here.
                 cx.update_window(handle, |_, window, cx| {
+                    // Copies stay open until collapsed (HACK-2848): close the
+                    // main copy opened at launch so Archived is in view.
+                    window.click("copy-caret-storefront-0", cx);
+                    window.render_frame(cx);
                     window.click("archived-toggle", cx);
                     assert!(_app.read(cx).archived_open);
                     window.render_frame(cx);
@@ -282,6 +286,39 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     window.render_frame(cx);
                 })
                 .expect("collapse archived");
+                // HACK-2848: carets toggle rows; the selection stays put.
+                let selected = cx.update(|cx| _app.read(cx).model.selected_key());
+                for (frame, clicks) in [
+                    ("sidebar-collapsed", &["project-caret-storefront"][..]),
+                    (
+                        "sidebar-two-open",
+                        &["project-caret-storefront", "project-caret-docs-site"][..],
+                    ),
+                ] {
+                    cx.update_window(handle, |_, window, cx| {
+                        for id in clicks {
+                            window.click(*id, cx);
+                        }
+                        window.render_frame(cx);
+                    })
+                    .expect("toggle sidebar rows");
+                    assert_eq!(
+                        cx.update(|cx| _app.read(cx).model.selected_key()),
+                        selected,
+                        "a caret never changes the selection"
+                    );
+                    let path = dir.join(format!("{frame}-{suffix}.png"));
+                    cx.capture_screenshot(handle)
+                        .expect("capture sidebar")
+                        .save(&path)
+                        .expect("write sidebar png");
+                    println!("{}", path.display());
+                }
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("project-caret-docs-site", cx);
+                    window.render_frame(cx);
+                })
+                .expect("restore sidebar rows");
                 cx.update_window(handle, |_, window, cx| {
                     window.hover("service-api", cx);
                     window.within("service-api").click("select-service", cx);
@@ -351,7 +388,9 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     assert_eq!(app.files_service(&detail).map(String::as_str), Some("web"));
                     window.click("copy-storefront-3", cx);
                     assert!(_app.read(cx).model.selected_service().is_none());
-                    assert!(window.try_find("service-api").is_none());
+                    // Selecting release-2 opens it; feature-search stays open
+                    // until its caret closes it (HACK-2848).
+                    assert!(window.try_find("service-api").is_some());
                     assert!(window.try_find("service-deploy").is_some());
                     assert_eq!(
                         _app.read(cx).model.detail().and_then(|d| d.url),

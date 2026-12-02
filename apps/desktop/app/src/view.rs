@@ -142,6 +142,8 @@ pub struct HackApp {
     pub(crate) sidebar_menu: Option<String>,
     /// The sidebar's Archived group is expanded.
     pub(crate) archived_open: bool,
+    /// Open project and copy rows in the sidebar, apart from the selection.
+    pub(crate) sidebar_open: hack_desktop_core::sidebar::SidebarOpen,
     pub(crate) changes: crate::changes_view::ChangesPane,
     resource_disk_pending: bool,
     pub(crate) resource_disk:
@@ -263,6 +265,7 @@ impl HackApp {
             resource_inventory: Default::default(),
             sidebar_menu: None,
             archived_open: false,
+            sidebar_open: Default::default(),
             changes: Default::default(),
             resource_disk_pending: false,
             resource_disk: None,
@@ -2503,6 +2506,9 @@ impl Render for HackApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(hack_terminal)]
         self.reconcile_terminal_targets(window, cx);
+        // A new selection (by any route) opens the rows above it once.
+        let selected = self.model.selected_key();
+        self.sidebar_open.follow_selection(selected.as_ref());
         let list = self.model.list();
         let mut ui = self.ui(cx);
         let projects_open = self.pane == Pane::Project && list.phase == Phase::Ready;

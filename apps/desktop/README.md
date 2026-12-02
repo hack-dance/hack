@@ -24,11 +24,11 @@ Test harness details: [TESTING.md](TESTING.md). Doctor's tool audit:
 
 ## Build, run and test
 
-Rust **1.98.1**, pinned for this workspace only by `rust-toolchain.toml`
-(rustup) and `mise.toml` (mise). The repo root keeps its own pin. macOS 15+, or
-Linux with Wayland or X11 and Vulkan. Linux build packages: `clang
-libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev
-libssl-dev libzstd-dev libvulkan-dev`.
+Run Cargo from `apps/desktop` so rustup or mise selects the workspace compiler
+from `rust-toolchain.toml`. The repo root keeps its own pin. Use macOS 15+ or
+Linux with Wayland or X11 and Vulkan. On Linux, install `clang`,
+`libfontconfig-dev`, `libwayland-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`,
+`libssl-dev`, `libzstd-dev` and `libvulkan-dev`.
 
 ```sh
 cd apps/desktop
@@ -129,6 +129,19 @@ disables project actions; the app has no CLI project-list fallback. Only one
 machine action (Setup's daemon steps, Start / Restart hackd, upgrade Snapshot
 and Restore) runs at a time.
 
+## Project Config
+
+Select **Config** on a Compose project. **Map** shows the effective routes,
+dependencies, and env values. Use **Viewing as** to select a checkout and
+**Env** to select its overlay. **Edit**, **Env layers**, and **Source** share
+one set of pending changes. **Save** validates and writes the selected files.
+If a file changes on disk while you edit, the save dock offers **Reload**.
+Route changes offer a restart. Env-only edits take effect on the next start.
+
+The Worktrees section shows effective branch and inheritance settings,
+including camelCase keys in existing project files. To override an inherited
+env value with an empty string, open its cell, clear the input, and press Enter.
+
 ## Fixtures, screenshots and drives
 
 Every designed state has a fixture; `--list-fixtures` lists them, including
@@ -142,6 +155,7 @@ bash scripts/build.sh --features screenshots
 target/debug/hack-desktop --setup-frames /tmp/setup
 target/debug/hack-desktop --service-screenshots /tmp/service
 target/debug/hack-desktop --command-screenshots /tmp/commands
+target/debug/hack-desktop --config-screenshots /tmp/config
 ```
 
 Renders live in [screenshots/](screenshots/), for example

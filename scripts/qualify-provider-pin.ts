@@ -38,8 +38,8 @@
  *      up`, and serve to ready. `--warm-only` runs steps 1-3 and these warm runs only, for a
  *      quick before/after comparison.
  *  10a. multi-service: add and remove a worker across retained stops and verify SQL.
- *  11. unclean stop, last and recorded only: SIGKILL to the provider VM, then what the
- *      foreground, `down --recover`, `runtime recover` and the next `up -d` do.
+ *  11. crash durability: commit a fresh PostgreSQL row on the named volume, kill the
+ *      verified provider, recover, and read the original and fresh rows on a different boot.
  *
  * `--profile` (default `development`) selects the profile of the second and third homes'
  * pools; the project pool is the frontend's. The run grants its own fixture's project share
@@ -60,8 +60,8 @@
  * still running before the next step
  * boots a pool; when it cannot, every later step is skipped and the evidence recorded. At
  * the end the run asks every pool to stop, lists each failure and exits 1. Exit 0 means
- * every check passed; the recovery answers of steps 5 and 11 are recorded, not checked, so
- * read them in qualification.json. At the end it also checks that no provider of its homes
+ * every selected check passed. Step 5 also records the lost-foreground recovery answers
+ * in qualification.json. At the end it also checks that no provider of its homes
  * is still running (a run that leaves one fails and lists it). The only processes it
  * signals are its own children (a foreground still running after every pool was asked to
  * stop gets SIGTERM at cleanup) and, in step 11, the provider VM process of its own pool,
@@ -2208,7 +2208,7 @@ export class Qualification {
     return this.inContainer(
       name,
       "db",
-      `PGPASSWORD=qualification psql -h db -U postgres -tAc "${sql}"`
+      `PGPASSWORD=qualification psql -X -v ON_ERROR_STOP=1 -h db -U postgres -tAc "${sql}"`
     ).trim();
   }
 
@@ -2353,7 +2353,7 @@ export class Qualification {
         false,
         () => this.reconcileServices(marker),
       ],
-      ["11 unclean stop (recorded)", false, () => this.uncleanStop(identity)],
+      ["11 crash durability", false, () => this.uncleanStop(marker)],
     ];
     // --warm-only: steps 1-3 and the warm `up -d` runs, for a quick before/after comparison.
     const selected: typeof steps = this.options.warmOnly
@@ -2432,7 +2432,7 @@ export class Qualification {
       return 1;
     }
     this.note(
-      "PASS all checks; every pool was asked to stop. Recovery outcomes are recorded, not checked: read `recorded` in qualification.json. Remove the root yourself once the evidence is copied."
+      "PASS all checks; every pool was asked to stop. See qualification.json for the checks and recovery observations. Remove the root yourself once the evidence is copied."
     );
     return 0;
   }
@@ -2719,16 +2719,65 @@ export class Qualification {
     );
   }
 
-  // 11. An unclean stop of the provider VM, last because the release may not recover from it:
-  // every answer is recorded, nothing is asserted.
-  async uncleanStop(
-    identity: Record<string, { size: number; ino: number; dev: number }>
-  ): Promise<void> {
+  // 11. Test an acknowledged database commit without a checkpoint or a clean stop.
+  async uncleanStop(originalMarker: string): Promise<void> {
     await this.upForeground("up-before-unclean", "up");
+    await this.dbReady();
+    const identity = this.diskIdentity();
+    const boot = this.owner(this.main).guest_boot_id;
+    if (typeof boot !== "string" || !boot) {
+      throw new Failure("the running pool has no guest boot ID");
+    }
+    const marker = `crash-${crypto.randomUUID()}`;
+    const inserted = this.psql(
+      "db-commit-before-unclean",
+      `INSERT INTO qualification SELECT '${marker}'
+       WHERE current_setting('fsync') = 'on'
+         AND current_setting('synchronous_commit') = 'on'
+         AND (current_setting('data_directory') = '/var/lib/postgresql/data'
+           OR current_setting('data_directory') LIKE '/var/lib/postgresql/data/%')`
+    );
+    if (inserted !== "INSERT 0 1") {
+      throw new Failure(
+        "PostgreSQL did not acknowledge one synchronous commit on db-data"
+      );
+    }
+
+    await this.killProvider(boot);
+    await this.recoverAfterCrash();
+
+    const recovered = this.owner(this.main).guest_boot_id;
+    this.check(
+      "the project restarted on a new guest boot",
+      typeof recovered === "string" &&
+        recovered.length > 0 &&
+        recovered !== boot
+    );
+    const retained =
+      JSON.stringify(this.diskIdentity()) === JSON.stringify(identity);
+    this.record("disk_identity_unchanged_after_unclean_stop", retained);
+    this.check("the recovered pool retained its machine disks", retained);
+    await this.dbReady();
+    const rows = this.psql(
+      "db-read-after-unclean",
+      "SELECT v FROM qualification"
+    ).split("\n");
+    this.check(
+      "the database retained both the original row and the commit acknowledged before SIGKILL",
+      rows.length === 2 &&
+        rows.includes(marker) &&
+        rows.includes(originalMarker),
+      rows.join(", ")
+    );
+  }
+
+  async killProvider(boot: string): Promise<void> {
     const providers = realpathSync(join(this.main, ".hack-local/providers"));
-    const recorded = this.owner(this.main).process as
-      | Record<string, unknown>
-      | undefined;
+    const owner = this.owner(this.main);
+    if (owner.guest_boot_id !== boot) {
+      throw new Failure("the provider boot changed before the crash test");
+    }
+    const recorded = owner.process as Record<string, unknown> | undefined;
     const pid = Number(recorded?.pid);
     const executable = String(recorded?.executable ?? "");
     const listed = this.processes(this.main).find((row) => row.pid === pid);
@@ -2780,6 +2829,12 @@ export class Qualification {
     ) {
       await Bun.sleep(500);
     }
+    if (this.processes(this.main).some((row) => row.pid === pid)) {
+      throw new Failure("the signalled provider is still present");
+    }
+  }
+
+  async recoverAfterCrash(): Promise<void> {
     // The foreground is not signalled: whether it notices the lost provider is recorded.
     const code = await Promise.race([
       this.running()?.exited,
@@ -2791,13 +2846,6 @@ export class Qualification {
       this.strays.push(after);
     }
     this.foreground = null;
-    const retired = this.hack(
-      "down-recover-after-unclean",
-      ["down", "--recover", "--path", this.project],
-      300,
-      true
-    );
-    this.record("down_recover_after_unclean_stop_exit", retired.code);
     const recover = this.exec(
       "runtime-recover",
       [
@@ -2811,24 +2859,20 @@ export class Qualification {
       { timeout: 300, allowFailure: true }
     );
     this.record("runtime_recover_exit", recover.code);
-    const status = this.exec(
-      "runtime-status-after-recover",
-      [
-        this.options.native,
-        "--candidate-root",
-        this.main,
-        "runtime",
-        "status",
-        "--json",
-      ],
-      { timeout: 60, allowFailure: true }
+    if (recover.code !== 0) {
+      throw new Failure(`runtime recover exited ${recover.code}`);
+    }
+    this.record("runtime_status_after_recover", this.status(this.main).phase);
+    const retired = this.hack(
+      "down-recover-after-unclean",
+      ["down", "--recover", "--path", this.project],
+      300,
+      true
     );
-    this.record(
-      "runtime_status_after_recover",
-      status.code === 0
-        ? (JSON.parse(status.stdout) as Record<string, unknown>).phase
-        : `exit ${status.code}`
-    );
+    this.record("down_recover_after_unclean_stop_exit", retired.code);
+    if (retired.code !== 0) {
+      throw new Failure(`down --recover exited ${retired.code}`);
+    }
     const up = this.hack(
       "up-d-after-unclean",
       ["up", "-d", "--path", this.project],
@@ -2836,11 +2880,8 @@ export class Qualification {
       true
     );
     this.record("up_d_after_unclean_stop_exit", up.code);
-    if (up.code === 0) {
-      this.record(
-        "disk_identity_unchanged_after_unclean_stop",
-        JSON.stringify(this.diskIdentity()) === JSON.stringify(identity)
-      );
+    if (up.code !== 0) {
+      throw new Failure(`up -d exited ${up.code}`);
     }
   }
 
@@ -3440,7 +3481,7 @@ export async function main(argv: string[]): Promise<number> {
       "9 web+db",
       "10 measurements",
       "10a multi-service reconciliation",
-      "11 unclean stop (recorded)",
+      "11 crash durability",
     ],
   };
   if (!options.run) {

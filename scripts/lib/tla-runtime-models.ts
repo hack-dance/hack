@@ -3880,10 +3880,22 @@ const contracts: readonly ModelContract[] = [
     // no pool start once its run read removed; `plain-stop` the unguarded stop.
     name: "native-authored-killed-recovery",
     module: "KilledRecovery",
-    states: 45,
+    states: 131,
     invariant: "NoDeadEnd",
     fields: ['cli = "refused"', 'why = "again"', 'intent = "pending"'],
     additionalControls: [
+      {
+        name: "ps-stale",
+        negative: true,
+        invariant: "NoStalePs",
+        fields: ['ps = "stale-accepted"'],
+      },
+      {
+        name: "ps-refused",
+        negative: true,
+        invariant: "PsReadsPending",
+        fields: ['pool = "stopped"', 'intent = "pending"', 'ps = "refused"'],
+      },
       {
         name: "name-again",
         negative: true,

@@ -24,6 +24,7 @@ import {
 } from "../src/backends/native-authored-project-recovery.ts";
 import {
   loadNativeAuthoredProjectRun,
+  nativeAuthoredProjectNamespace,
   nativeAuthoredProjectNothingToRecover,
   withNativeAuthoredProjectAdmission,
 } from "../src/backends/native-authored-project-run.ts";
@@ -86,12 +87,12 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
-function receipt() {
+function receipt(namespace = "b".repeat(64)) {
   const run = "a".repeat(32);
   const provenance = {
     version: 1,
     kind: "native",
-    namespace: "b".repeat(64),
+    namespace,
     run,
     input: {
       semantic_hash: "c".repeat(64),
@@ -136,8 +137,7 @@ function receipt() {
     },
   });
 }
-function removed() {
-  const original = receipt();
+function removed(original = receipt()) {
   return parseNativeAuthoredReceipt({
     ...original,
     phase: "removed",
@@ -150,7 +150,7 @@ function removed() {
   });
 }
 async function fixture(
-  bootSession = false,
+  { bootSession = false, projectNamespace = false } = {},
   liveStop = false,
   preReady?: "interrupted" | "released",
   /**
@@ -177,9 +177,12 @@ async function fixture(
   };
   await mkdir(scope.projectDir, { mode: 0o700 });
   await mkdir(scope.nativeHome, { mode: 0o700 });
+  const selectedReceipt = receipt(
+    projectNamespace ? nativeAuthoredProjectNamespace(scope) : undefined
+  );
   const program = [
     `import { withNativeAuthoredProjectAdmission } from ${JSON.stringify(join(import.meta.dir, "../src/backends/native-authored-project-run.ts"))};`,
-    `const scope = ${JSON.stringify(scope)}; const receipt = ${JSON.stringify(receipt())};`,
+    `const scope = ${JSON.stringify(scope)}; const receipt = ${JSON.stringify(selectedReceipt)};`,
     ...(liveStop ? ["let native, phase='admission'; try {"] : []),
     "await withNativeAuthoredProjectAdmission(scope, async admission => {",
     ...(liveStop ? ["phase='source';"] : []),
@@ -297,7 +300,7 @@ async function fixture(
     version: bootSession ? 2 : 1,
     kind: "native-graph-recovery-selection",
     run: "a".repeat(32),
-    receipt: receipt(),
+    receipt: selectedReceipt,
     receipt_sha256: "4".repeat(64),
     owner_sha256: "5".repeat(64),
     ...(bootSession
@@ -310,7 +313,7 @@ async function fixture(
     run: selection.run,
     same_boot: true,
     publication_retired: true,
-    receipt: removed(),
+    receipt: removed(selectedReceipt),
   };
   const request: typeof invokeNativeRuntime = (opts) => {
     expect(opts.privateInput).toBeUndefined();
@@ -354,7 +357,10 @@ async function fixture(
       "--json",
     ]);
     expect(opts.boundNativeAuthoredReadDrain).toBe(true);
-    return Promise.resolve({ receipt: removed(), observations: { web: null } });
+    return Promise.resolve({
+      receipt: removed(selectedReceipt),
+      observations: { web: null },
+    });
   };
   const options = {
     scope,
@@ -389,7 +395,7 @@ async function fixture(
 
 for (const admission of ["interrupted", "released"] as const) {
   test(`pre-Ready recovery with ${admission} admission retains its origin and retires without replay`, async () => {
-    const current = await fixture(true, false, admission);
+    const current = await fixture({ bootSession: true }, false, admission);
     if (admission === "interrupted") {
       await expect(
         recoverNativeAuthoredProject(current.options)
@@ -443,7 +449,7 @@ test("pre-Ready selection accepts runtime Ready and cleanup origins but refuses 
     "removed",
     "preparing",
   ] as const) {
-    const current = await fixture(true, false, "interrupted");
+    const current = await fixture({ bootSession: true }, false, "interrupted");
     await current.kill();
     current.selection.receipt = parseNativeAuthoredReceipt({
       ...(phase === "removed" ? removed() : receipt()),
@@ -464,7 +470,7 @@ test("pre-Ready selection accepts runtime Ready and cleanup origins but refuses 
 
 test("an interrupted network removal routes from refused inspection only through an exact settled journal selection", async () => {
   for (const eligible of [true, false]) {
-    const current = await fixture(true, false, "released");
+    const current = await fixture({ bootSession: true }, false, "released");
     current.selection.receipt = parseNativeAuthoredReceipt({
       ...receipt(),
       phase: eligible ? "removal-intent" : "preparing",
@@ -524,7 +530,7 @@ test("unreserved probing preserves files on malformed, failed, cancelled or unre
     "cancelled",
     "busy",
   ] as const) {
-    const current = await fixture(true, false, "released");
+    const current = await fixture({ bootSession: true }, false, "released");
     const controller = new AbortController();
     const calls: string[] = [];
     const failure = await retireNativeAuthoredUnreservedStart({
@@ -562,7 +568,7 @@ test("unreserved probing preserves files on malformed, failed, cancelled or unre
 });
 
 test("successful inspection preserves the reserved-start routing signal through real admission storage", async () => {
-  const current = await fixture(true, false, "released");
+  const current = await fixture({ bootSession: true }, false, "released");
   const failure = await retireNativeAuthoredUnreservedStart({
     ...current.options,
     request: async () => current.selection.receipt,
@@ -574,7 +580,7 @@ test("successful inspection preserves the reserved-start routing signal through 
 
 test("fresh pre-Ready admission survives crashes around durable release and retains a failed release exactly", async () => {
   for (const stage of ["prepared", "armed", "released", "error"] as const) {
-    const current = await fixture(true, false, "released");
+    const current = await fixture({ bootSession: true }, false, "released");
     current.selection.receipt = parseNativeAuthoredReceipt({
       ...receipt(),
       phase: "failed-retained",
@@ -666,6 +672,173 @@ test("fresh pre-Ready admission survives crashes around durable release and reta
   }
 }, 30_000);
 
+test("ps reports a stopped pool with an interrupted recovery and preserves its selection", async () => {
+  const f = await fixture({ projectNamespace: true });
+  await f.kill();
+  await expect(
+    recoverNativeAuthoredProject({
+      ...f.options,
+      request: (opts) =>
+        opts.args[2] === "recover-live-owner"
+          ? Promise.reject(new Error("interrupted"))
+          : f.request(opts),
+    })
+  ).rejects.toThrow();
+  const bytes = await Bun.file(f.paths.intent).text();
+  const names = (await readdir(f.paths.dir)).sort();
+  const inode = (await lstat(f.paths.intent)).ino;
+  const binary = f.options.runtime.binary;
+  const attempts = join(f.root, "ps-requests");
+  const reply = join(f.root, "pool-status");
+  await files.writeFile(
+    binary,
+    `#!/bin/sh
+shift 2
+echo "$*" >> "${attempts}"
+[ "$*" = 'runtime status --json' ] || exit 1
+cat "${reply}"
+`,
+    { mode: 0o700 }
+  );
+  const observe = () =>
+    nativeAuthoredProjectPs({ scope: f.scope, runtime: f.options.runtime });
+  for (const status of [
+    { phase: "stopped", process_alive: null },
+    { phase: "process-exited", process_alive: false },
+  ]) {
+    await Bun.write(reply, JSON.stringify(status));
+    expect(await observe()).toEqual({
+      backend: "native",
+      status: "runtime_not_running",
+      recovery_pending: true,
+      run: f.selection.run,
+      phase: null,
+      items: [],
+    });
+  }
+  for (const status of [
+    { phase: "running", process_alive: true },
+    { phase: "quiescing", process_alive: false },
+    { phase: "stopped", process_alive: true },
+    {},
+  ]) {
+    await Bun.write(reply, JSON.stringify(status));
+    await expect(observe()).rejects.toThrow();
+  }
+  expect((await Bun.file(attempts).text()).trim().split("\n")).toEqual(
+    new Array(6).fill("runtime status --json")
+  );
+  expect(await Bun.file(f.paths.intent).text()).toBe(bytes);
+  expect((await lstat(f.paths.intent)).ino).toBe(inode);
+  expect((await readdir(f.paths.dir)).sort()).toEqual(names);
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    await Bun.write(
+      join(f.scope.projectDir, "hack.project.json"),
+      "intentionally unparseable"
+    );
+    await Bun.write(
+      reply,
+      JSON.stringify({ phase: "stopped", process_alive: null })
+    );
+    for (const json of [false, true]) {
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          join(import.meta.dir, "../index.ts"),
+          "ps",
+          "--path",
+          f.root,
+          "--branch",
+          "qa",
+          ...(json ? ["--json"] : []),
+        ],
+        {
+          cwd: f.root,
+          env: privateCliEnv({
+            root: f.root,
+            env: {
+              HACK_RUNTIME_BACKEND: "native",
+              HACK_NATIVE_BINARY: binary,
+              HACK_NATIVE_HOME: f.scope.nativeHome,
+              HACK_LOGGER: "console",
+            },
+          }),
+          stdout: "pipe",
+          stderr: "pipe",
+          timeout: 15_000,
+        }
+      );
+      const [stdout, stderr, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(code, stdout + stderr).toBe(0);
+      if (json) {
+        expect(JSON.parse(stdout)).toMatchObject({
+          ok: true,
+          data: {
+            status: "runtime_not_running",
+            recovery_pending: true,
+            run: f.selection.run,
+            phase: null,
+            items: [],
+          },
+        });
+      } else {
+        expect(stdout + stderr).toContain("pending recovery");
+        expect(stdout + stderr).toContain(
+          `hack down --path=${f.root} --branch=qa --recover`
+        );
+      }
+    }
+  }
+  // Even the same bytes published to a new inode during status invalidate the observation.
+  await expect(
+    nativeAuthoredProjectPs({
+      scope: f.scope,
+      runtime: f.options.runtime,
+      invoke: async () => {
+        await files.writeFile(`${f.paths.intent}.replacement`, bytes, {
+          mode: 0o600,
+        });
+        await rename(`${f.paths.intent}.replacement`, f.paths.intent);
+        return { phase: "stopped", process_alive: null };
+      },
+    })
+  ).rejects.toThrow();
+  await recoverNativeAuthoredProject(f.options);
+  expect(f.cleanupCalls()).toBe(1);
+}, 30_000);
+
+test("a pending recovery from another graph namespace cannot report this project's pool stopped", async () => {
+  const f = await fixture();
+  await f.kill();
+  await expect(
+    recoverNativeAuthoredProject({
+      ...f.options,
+      request: (opts) =>
+        opts.args[2] === "recover-live-owner"
+          ? Promise.reject(new Error("interrupted"))
+          : f.request(opts),
+    })
+  ).rejects.toThrow();
+  await files.writeFile(f.options.runtime.binary, "#!/bin/sh\nexit 1\n", {
+    mode: 0o700,
+  });
+  let requests = 0;
+  await expect(
+    nativeAuthoredProjectPs({
+      scope: f.scope,
+      runtime: f.options.runtime,
+      invoke: async () => {
+        requests++;
+        return { phase: "stopped", process_alive: null };
+      },
+    })
+  ).rejects.toThrow();
+  expect(requests).toBe(0);
+});
 test("dead frontend recovery binds the stored run, holds startup, retires only after Removed/null and archives completed history", async () => {
   const current = await fixture();
   await current.kill();
@@ -842,7 +1015,7 @@ test("HACK-2797: a slow but progressing recovery completes; a stalled step still
 }, 60_000);
 
 test("frontend recovery preserves UUID selection through complete retry without changing Ready or control versions", async () => {
-  const current = await fixture(true);
+  const current = await fixture({ bootSession: true });
   await current.kill();
   await recoverNativeAuthoredProject(current.options);
   const saved = JSON.parse(await Bun.file(current.paths.intent).text());
@@ -1234,7 +1407,7 @@ test("fresh recovery release failure retains each exact owner until a dead-owner
 originalCase(
   "new no-host death uses fixture-scoped read-only quiescence facts and retires only its exact bound record",
   async () => {
-    const current = await fixture(true, true);
+    const current = await fixture({ bootSession: true }, true);
     await expect(
       recoverNativeAuthoredProject(current.options)
     ).rejects.toThrow();
@@ -1322,7 +1495,7 @@ for (const attack of [
   originalCase(
     `new no-host recovery retains original bindings on ${attack}`,
     async () => {
-      const current = await fixture(true, true);
+      const current = await fixture({ bootSession: true }, true);
       await current.kill();
       const endpoint = (await readdir(current.paths.dir)).find((name) =>
         name.endsWith(".live-stop.json")
@@ -1393,7 +1566,7 @@ for (const attack of [
 originalCase(
   "unknown original session census retains every binding before native selection",
   async () => {
-    const current = await fixture(true, true);
+    const current = await fixture({ bootSession: true }, true);
     await current.kill();
     const spy = spyOn(
       incarnation,
@@ -1430,7 +1603,7 @@ originalCase(
 originalCase(
   "a live-stop owner that ended as a crash would after its pool boot ended is cleared by plain hack down",
   async () => {
-    const current = await fixture(true, true, undefined, true);
+    const current = await fixture({ bootSession: true }, true, undefined, true);
     await current.kill();
     const settled = (await readdir(current.paths.dir)).filter((name) =>
       name.endsWith(".live-stop.json.settled")
@@ -1492,7 +1665,13 @@ originalCase(
 originalCase(
   "HACK-2775: a lost frontend's owner that is still stopping is awaited, then its removed run is recovered",
   async () => {
-    const current = await fixture(true, true, undefined, false, true);
+    const current = await fixture(
+      { bootSession: true },
+      true,
+      undefined,
+      false,
+      true
+    );
     const native = Number(
       await Bun.file(join(current.root, "native-pid")).text()
     );
@@ -1562,7 +1741,13 @@ originalCase(
 originalCase(
   "HACK-2780: plain down takes over an owner that never stops itself; down --recover refuses with the command that does",
   async () => {
-    const current = await fixture(true, true, undefined, false, true);
+    const current = await fixture(
+      { bootSession: true },
+      true,
+      undefined,
+      false,
+      true
+    );
     const native = Number(
       await Bun.file(join(current.root, "native-pid")).text()
     );

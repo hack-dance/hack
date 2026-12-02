@@ -246,13 +246,17 @@ export async function buildProjectViews(
       name: opts.filter,
     });
   }
-  const registeredNames = new Set(
-    opts.registryProjects.map((project) => project.name)
-  );
+  const registrationsByName = new Map<string, number>();
+  for (const project of opts.registryProjects) {
+    registrationsByName.set(
+      project.name,
+      (registrationsByName.get(project.name) ?? 0) + 1
+    );
+  }
   const rows: { name: string; catalog?: CheckoutCatalog }[] = [];
   if (opts.includeUnregistered) {
     for (const runtimeProject of opts.runtime) {
-      if (!registeredNames.has(runtimeProject.project)) {
+      if (!registrationsByName.has(runtimeProject.project)) {
         rows.push({ name: runtimeProject.project });
       }
     }
@@ -266,11 +270,8 @@ export async function buildProjectViews(
   // A checkout registered directly takes precedence over a linked checkout
   // recorded by another registration.
   for (const registration of opts.registryProjects) {
-    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.name);
-    checkoutOwners.set(
-      canonicalPath(registration.projectDir),
-      registration.name
-    );
+    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.id);
+    checkoutOwners.set(canonicalPath(registration.projectDir), registration.id);
   }
   for (const registration of opts.registryProjects) {
     const catalog = await describeCheckoutCatalog({
@@ -317,10 +318,12 @@ export async function buildProjectViews(
             runtimeByProjectDir.get(
               canonicalPath(catalog.registration.projectDir)
             ) ?? [],
-          runtimeByName,
           allRuntime: opts.runtime.filter((runtime) => {
             const owner = runtimeOwners.get(runtime);
-            return owner === undefined || owner === name;
+            // Preserve legacy name matching only when the registration is unique.
+            return owner === undefined
+              ? registrationsByName.get(name) === 1
+              : owner === catalog.registration.id;
           }),
           runtimeOk: opts.runtimeOk,
           muxSessions,
@@ -390,13 +393,15 @@ function resolveRegisteredRuntime(opts: {
   readonly registration: RegisteredProject;
   readonly baseName: string | null;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
+  readonly allRuntime: readonly RuntimeProject[];
 }): RuntimeProject | null {
   for (const name of new Set([opts.baseName, opts.registration.name])) {
     if (name === null) {
       continue;
     }
-    const runtime = opts.runtimeByName.get(name);
+    const runtime = opts.allRuntime.find(
+      (candidate) => candidate.project === name
+    );
     if (
       runtime &&
       (!runtime.workingDir ||
@@ -421,7 +426,6 @@ async function buildRegisteredProjectView(opts: {
   readonly catalog: CheckoutCatalog;
   readonly composeDeadline: number;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
   readonly allRuntime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
   readonly muxSessions: readonly MuxSession[];
@@ -806,7 +810,7 @@ function indexLinkedCheckoutOwners(opts: {
     for (const path of [checkout.root, checkout.projectDir]) {
       const key = canonicalPath(path);
       if (!opts.checkoutOwners.has(key)) {
-        opts.checkoutOwners.set(key, registration.name);
+        opts.checkoutOwners.set(key, registration.id);
       }
     }
   }

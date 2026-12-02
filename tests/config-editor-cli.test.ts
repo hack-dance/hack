@@ -1045,6 +1045,8 @@ test.each([
     ].join("."),
   ],
   ["PAT", `ghp_${"FixtureOnly".repeat(4)}`],
+  ["Stripe test key", `sk_test_${"FixtureOnly".repeat(4)}`],
+  ["Stripe live key", `sk_live_${"FixtureOnly".repeat(4)}`],
   ["cloud key", `AKIA${"FIXTURE9".repeat(2)}`],
   ["temporary cloud key", `ASIA${"FIXTURE9".repeat(2)}`],
 ])("Config masks a %s under neutral names in project, Compose and local env reports", async (_kind, value) => {

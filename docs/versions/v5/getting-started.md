@@ -64,7 +64,8 @@ Use `hack config show --json` for the same Compose model from the CLI.
 Config omits recognized credentials from service and dependency diagnostics
 and hides env overlay names, keys and scopes that contain recognized credentials.
 Env cells and Source mask values under password and session credential keys,
-including `DB_PWD`, `SESSION_ID` and `COOKIE`.
+including `DB_PWD`, `SESSION_ID` and `COOKIE`. Config also masks recognized
+Stripe secret keys under ordinary names.
 
 ## Start and open
 

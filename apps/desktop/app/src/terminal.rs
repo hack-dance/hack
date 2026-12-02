@@ -623,6 +623,9 @@ impl HackApp {
             },
         );
         self.open_tab(&d, NewTab::Logs, window, cx);
+        if matches!(self.tab, 1 | crate::config_view::TAB) {
+            self.set_state(&d.key, PanelState::Collapsed, cx);
+        }
     }
 
     /// Reopen Logs after a target change, or follow once a copy starts.
@@ -1064,6 +1067,12 @@ impl HackApp {
             p.state = state;
             p.menu = Menu::Closed;
             cx.notify();
+        }
+    }
+
+    pub(crate) fn collapse_detail_terminal(&mut self, cx: &mut Context<Self>) {
+        if let Some(key) = self.model.selected_key() {
+            self.set_state(&key, PanelState::Collapsed, cx);
         }
     }
 
@@ -1788,6 +1797,9 @@ impl HackApp {
             return div().into_any_element();
         };
         let state = panel.state;
+        if matches!(self.tab, 1 | crate::config_view::TAB) && state == PanelState::Collapsed {
+            return div().into_any_element();
+        }
         let sessions = panel.sessions.clone();
         let strip = self.strip(d, panel, false, ui, cx).into_any_element();
         let surface = div()

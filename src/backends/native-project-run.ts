@@ -1402,8 +1402,8 @@ export async function recoverNativeProjectRunFilesystem(opts: {
 }
 /**
  * A run mapping that another native home wrote for this exact checkout and
- * instance. Each launcher version has its own native home, so an upgrade leaves the
- * previous version's mapping behind. Its graph and retained data live only in that
+ * instance. Independent installs and older per-version managers can select a
+ * different home. The graph and retained data live only in the recorded
  * home; this home can neither restore nor stop it.
  */
 export type NativeProjectRunForeignHomeInspection = {

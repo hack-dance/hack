@@ -159,6 +159,8 @@ fn report() -> Report {
                 Remedy::Run(SafeAction::InstallDaemon),
             ),
         ],
+        cli_version: Some("5.0.0".into()),
+        backend: Some("compose".into()),
         cli_program: Some("/usr/bin/hack".into()),
         context: ExecutionContext::from_values(&[("HOME".into(), "/home/test-user".into())]).ok(),
         routing_targets: None,

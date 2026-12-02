@@ -28,8 +28,8 @@ virtual machine, or change DNS or certificate trust. For details, see
 
 ## 2. Prepare the runtime
 
-The native backend needs its virtual machine software set up once per installed
-version. Use the same frontend for setup and project commands:
+The native backend needs its virtual machine software set up in its selected
+home. Use the same frontend for setup and project commands:
 
 ```sh
 "$HOME/.hack-next/bin/hack-next" native setup
@@ -45,7 +45,9 @@ support the manual alternatives. Set `V` to your installed version:
 ```sh
 V=5.0.0-next.34   # the version you installed; `hack-next --manager status` shows it
 NATIVE="$HOME/.hack-next/versions/$V/bundle/hack-native"
-NATIVE_HOME="$HOME/.hack-next/versions/$V/native-home"
+NATIVE_HOME=$("$HOME/.hack-next/bin/hack-next" --manager status | jq -r '.native_home // empty')
+# Older managers keep private homes per version.
+NATIVE_HOME=${NATIVE_HOME:-"$HOME/.hack-next/versions/$V/native-home"}
 ```
 
 ```sh

@@ -32,6 +32,19 @@ if (
 ) {
   throw new Error("Default docs must redirect to v5");
 }
+// The old upgrade checklist route keeps working after its merge into `upgrade`.
+const mergedUpgrade = await fetch(
+  new URL("/docs/v5/guides/upgrade-from-v4", base),
+  { redirect: "manual" }
+);
+if (
+  !(
+    [307, 308].includes(mergedUpgrade.status) &&
+    mergedUpgrade.headers.get("location")?.endsWith("/docs/v5/upgrade")
+  )
+) {
+  throw new Error("The merged upgrade checklist must redirect to the guide");
+}
 let total = 0;
 for (const version of ["v4", "v5"] as const) {
   const m = versions[version];

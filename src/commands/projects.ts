@@ -545,6 +545,11 @@ async function runNativeStatus(opts: {
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly serviceReady?: typeof readAutostartServiceReady;
 }): Promise<number> {
+  const engine = {
+    engine: "native" as const,
+    engine_source: activeRuntimeEngine().engine_source,
+    provider: null,
+  };
   // Once, whichever native observer answers (HACK-2026).
   noteNativeBackendBeta({ json: opts.json });
   // A native-authored project (`.hack/hack.project.json`) has its own observer,
@@ -579,8 +584,7 @@ async function runNativeStatus(opts: {
         await (opts.serviceReady ?? readAutostartServiceReady)()
       );
       return {
-        ...activeRuntimeEngine(),
-        provider: null,
+        ...engine,
         autostart: projectAutostartFromGlobal({
           project: registration ?? undefined,
           global,
@@ -649,8 +653,7 @@ async function runNativeStatus(opts: {
       result: okResult({
         data: {
           ...withImageTags,
-          ...activeRuntimeEngine(),
-          provider: null,
+          ...engine,
           autostart,
           autostart_global: global,
         },

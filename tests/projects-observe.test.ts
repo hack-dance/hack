@@ -72,7 +72,7 @@ beforeEach(async () => {
   const docker = join(bin, "docker");
   await writeFile(
     docker,
-    `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(Bun.file(process.env.CALLS), (await Bun.file(process.env.CALLS).text().catch(()=>""))+JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]!=="inspect") process.exit(99);\n`
+    `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(Bun.file(process.env.CALLS), (await Bun.file(process.env.CALLS).text().catch(()=>""))+JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("OrbStack");\nelse if(args[0]==="context") console.log("orbstack");\nelse if(args[0]!=="inspect") process.exit(99);\n`
   );
   await chmod(docker, 0o755);
   for (const name of [
@@ -196,6 +196,15 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     // live service evidence when a native selection is available).
     expect(
       payload.projects.find(
+        (row: { name: string }) => row.name === "compose-app"
+      )
+    ).toMatchObject({
+      engine: "compose",
+      engine_source: "default",
+      provider: "OrbStack",
+    });
+    expect(
+      payload.projects.find(
         (row: { name: string }) => row.name === "native-app"
       )
     ).toMatchObject({
@@ -221,7 +230,13 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
     .map((line) => JSON.parse(line));
   expect(calls.length).toBeGreaterThan(0);
   expect(
-    calls.every((args: string[]) => ["ps", "inspect"].includes(args[0] ?? ""))
+    calls.every(
+      (args: string[]) =>
+        ["ps", "inspect"].includes(args[0] ?? "") ||
+        JSON.stringify(args) ===
+          JSON.stringify(["info", "--format", "{{.OperatingSystem}}"]) ||
+        JSON.stringify(args) === JSON.stringify(["context", "show"])
+    )
   ).toBe(true);
   expect(await stat(join(root, "forbidden")).catch(() => null)).toBeNull();
 });

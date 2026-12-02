@@ -18,4 +18,4 @@ provider="$work/$(jq -er .smolvm.directory "$pins")"
 codesign --verify --strict "$provider/smolvm-bin"
 codesign --verify --strict "$provider/lib/libkrun.dylib"
 codesign --display --entitlements - "$provider/smolvm-bin" > "$work/entitlements.plist"
-test "$(plutil -extract 'com\.apple\.security\.hypervisor' raw "$work/entitlements.plist")" = true
+test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.security.hypervisor' "$work/entitlements.plist")" = true

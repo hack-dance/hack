@@ -71,16 +71,22 @@ export function requireEngineValue(value: unknown): RuntimeEngine | undefined {
   return engine;
 }
 
+export async function readAuthoredProjectEngine(
+  path: string
+): Promise<RuntimeEngine | undefined> {
+  const bytes = await readNativeConfigInput({ path });
+  const authored = parseImportDocument({
+    text: new TextDecoder().decode(bytes),
+    document: "config",
+  });
+  return requireEngineValue(readEngineSetting(authored.value));
+}
+
 export async function readProjectEngine(
   selected: ProjectInputSelection | null
 ): Promise<RuntimeEngine | undefined> {
   if (selected?.kind === "native") {
-    const bytes = await readNativeConfigInput({ path: selected.nativeFile });
-    const authored = parseImportDocument({
-      text: new TextDecoder().decode(bytes),
-      document: "config",
-    });
-    return requireEngineValue(readEngineSetting(authored.value));
+    return await readAuthoredProjectEngine(selected.nativeFile);
   }
   const directory = selected?.composeDirectories[0];
   if (selected?.kind === "legacy" && directory) {

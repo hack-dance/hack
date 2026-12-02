@@ -14,6 +14,7 @@ import {
   MissingProjectContextError,
   UnregisteredProjectError,
 } from "../lib/missing-project-error.ts";
+import { LegacyComposeAdoptionSelectionError } from "../lib/native-compose-adoption-marker.ts";
 import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
 import {
@@ -195,14 +196,11 @@ const PROJECT_ENGINE_COMMANDS = new Set([
   "pull",
   "status",
   "doctor",
-  "files",
   "exec-sessions",
   "use",
-  "data",
   "dev",
   "branch",
   "config adopt",
-  "config validate",
 ]);
 
 /** Discover project settings only for commands that own runtime selection. */
@@ -213,22 +211,39 @@ async function resolveInvocationEngine(input: {
 }): Promise<EngineSelection | undefined> {
   const { handlerPath, cwd, opts } = input;
   const command = handlerPath.join(" ");
+  const root = handlerPath[0] ?? "";
   if (
-    PROJECT_ENGINE_COMMANDS.has(command) &&
-    opts.file === undefined &&
+    (PROJECT_ENGINE_COMMANDS.has(command) ||
+      root === "files" ||
+      root === "data") &&
     opts.disk !== true
   ) {
+    const recovery = command === "config adopt" && opts.recover === true;
     return await resolveCliEngine({
       selectProject:
-        opts.machine === true
+        opts.machine === true || recovery
           ? undefined
-          : () =>
-              selectEngineProject({
-                cwd,
-                path: typeof opts.path === "string" ? opts.path : undefined,
-                project:
-                  typeof opts.project === "string" ? opts.project : undefined,
-              }),
+          : async () => {
+              try {
+                return await selectEngineProject({
+                  cwd,
+                  path: typeof opts.path === "string" ? opts.path : undefined,
+                  project:
+                    typeof opts.project === "string" ? opts.project : undefined,
+                });
+              } catch (error: unknown) {
+                // Doctor owns the report and explicit recovery guidance for a
+                // pending adoption, even when engine discovery cannot use it.
+                if (
+                  root === "doctor" &&
+                  error instanceof LegacyComposeAdoptionSelectionError &&
+                  error.kind === "adoption"
+                ) {
+                  return null;
+                }
+                throw error;
+              }
+            },
     });
   }
   if (["global", "init", "projects"].includes(handlerPath[0] ?? "")) {

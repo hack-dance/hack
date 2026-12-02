@@ -122,6 +122,29 @@ test("config JSON and status select the requested project's engine", async () =>
     expect(await Bun.file(globalPath).json()).toEqual({
       runtime: { engine: "compose" },
     });
+    await Bun.write(
+      join(hackDir, "hack.config.json"),
+      '{"name":"fixture","runtime":{"engine":"native"}}\n'
+    );
+    for (const args of [["up"], ["down"]]) {
+      const result = await command([...args, "--path", project, "--json"]);
+      expect(result).toMatchObject({
+        exit: 1,
+        output: {
+          error: { message: expect.stringContaining("Apple Silicon macOS") },
+        },
+      });
+    }
+    for (const args of [
+      ["export"],
+      ["import", "fixture"],
+      ["cleanup", "--nonce", "fixture"],
+    ]) {
+      expect(await command(["data", ...args, "--json"])).toMatchObject({
+        exit: 1,
+        output: { error: { code: "E_NATIVE_PROJECT_UNSUPPORTED" } },
+      });
+    }
   } finally {
     await rm(root, { recursive: true });
   }

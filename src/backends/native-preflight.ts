@@ -1819,7 +1819,7 @@ async function collectSetupFinding(
   let runtimeSetup: NativePreflightReport["runtime_setup"] = {
     state: "unavailable",
     code: "native_selection_unavailable",
-    fix: "Select a native candidate to inspect its installation; run this command through hack-next or the candidate bundle.",
+    fix: "Select Native (preview) on an Apple Silicon Mac to check its runtime setup.",
   };
   if (hasSelectedRuntime(opts.runtime)) {
     try {

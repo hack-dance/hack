@@ -127,6 +127,9 @@ test("hack status under native selection observes the cwd project like native ps
   const parsed = JSON.parse(out) as {
     ok: boolean;
     data: NativeProjectPsResult & {
+      readonly engine: string;
+      readonly engine_source: string;
+      readonly provider: string | null;
       readonly autostart: unknown;
       readonly autostart_global: unknown;
     };

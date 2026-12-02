@@ -336,19 +336,18 @@ if (
   );
 }
 
-/** v5 explains the Compose examples and the candidate backend selection. */
+/** v5 explains the Compose examples and the native engine selection. */
 for (const [file, facts] of [
   ["getting-started.md", ["hack up --detach", "Compose", "native"]],
-  [
-    "core.md",
-    ["Compose backend", "native backend", "HACK_RUNTIME_BACKEND=native"],
-  ],
+  ["core.md", ["Compose backend", "native backend", "runtime.engine"]],
   ["upgrade.md", ["Compose", "native", "Retired", "Hack Tickets", "dashboard"]],
   [
     "install.md",
     [
       "brew install hack-dance/tap/hack",
       "releases/latest/download/hack-install.sh",
+      "Turn on the native engine (preview)",
+      "hack config set runtime.engine native",
       "HACK_RUNTIME_BACKEND=compose",
       "hack global install",
     ],
@@ -523,17 +522,27 @@ if (
 }
 const install = await Bun.file(resolve(v5Root, "install.md")).text();
 const bootstrapUrl = `https://github.com/hack-dance/hack/releases/download/v5.0.0-next.${prerelease}/hack-next-install.sh`;
-for (const fact of [bootstrapUrl, "sh hack-next-install.sh", "Apple Silicon"]) {
-  if (!install.includes(fact)) {
-    throw new Error(`Installation boundary missing: ${fact}`);
+const candidateInstall = await Bun.file(
+  resolve(repositoryRoot, "docs/guides/candidate-install.md")
+).text();
+for (const fact of [bootstrapUrl, "sh hack-next-install.sh"]) {
+  if (!candidateInstall.includes(fact)) {
+    throw new Error(`Prerelease installation boundary missing: ${fact}`);
   }
+}
+if (install.includes("hack-next-install.sh")) {
+  throw new Error(
+    "Stable installation must not require the prerelease bootstrap"
+  );
 }
 if (
   new RegExp(`releases/download/v5\\.0\\.0-next\\.(?!${prerelease}/)`).test(
-    install
+    candidateInstall
   )
 ) {
-  throw new Error("Install page names a different prerelease than the pin");
+  throw new Error(
+    "Candidate install guide names a different prerelease than the pin"
+  );
 }
 const navigation = await Bun.file(resolve(v5Root, "meta.json")).json();
 if (navigation.title !== versions.v5.label) {

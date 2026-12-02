@@ -50,8 +50,9 @@ project name. Native persistent data remains protected for graph restore.
 In `hack projects --json`, each registered row has a `project_id` and a
 `status`. A removed checkout has `status: "missing"` in both full and
 `--summary` output. Use that field to flag a missing checkout in desktop
-clients. `runtime_status` describes the runtime separately. Preview missing
-roots with `hack projects prune --dry-run`, then run `hack projects prune`
+clients. An existing repository with a missing project directory can also
+report `missing`. Prune keeps that repository registered. `runtime_status`
+describes the runtime separately. Preview missing roots with `hack projects prune --dry-run`, then run `hack projects prune`
 to review and confirm removal. A live checkout can lack a Compose file.
 
 A **service** is one part of a project, such as a web app, API or database. Each

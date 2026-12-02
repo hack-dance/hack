@@ -812,15 +812,23 @@ function indexLinkedCheckoutOwners(opts: {
   }
 }
 
+/** Used by fresh and cached listings to recognize a missing checkout. */
+export async function registeredProjectDirPresent(
+  registration: RegisteredProject
+): Promise<boolean> {
+  return (
+    !(await pathIsMissing(registration.repoRoot)) &&
+    (await pathExists(registration.projectDir))
+  );
+}
+
 /** Extend only this observation's checkout catalog. The registry payload stays as saved. */
 async function describeCheckoutCatalog(opts: {
   readonly registration: RegisteredProject;
   readonly deadline: number;
 }): Promise<CheckoutCatalog> {
   const { registration } = opts;
-  const projectDirOk =
-    !(await pathIsMissing(registration.repoRoot)) &&
-    (await pathExists(registration.projectDir));
+  const projectDirOk = await registeredProjectDirPresent(registration);
   const timeoutMs = remainingGitTime(opts.deadline);
   const gitWorktrees =
     projectDirOk && timeoutMs > 0

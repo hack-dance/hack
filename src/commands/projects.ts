@@ -60,6 +60,7 @@ import {
 import type { ProjectView } from "../lib/project-views.ts";
 import {
   buildProjectViews,
+  registeredProjectDirPresent,
   serializeProjectAutostart,
   serializeProjectSummary,
   serializeProjectView,
@@ -921,9 +922,12 @@ async function cachedRegistrationsCurrent(
       normalizeProjectName(project.name) === normalizeProjectName(filter)
   );
   const byId = new Map(selected.map((project) => [project.id, project]));
-  const missing = new Set(
-    (await findDeadProjectRegistrations({ projects: selected })).map(
-      (entry) => entry.project.id
+  const present = new Map(
+    await Promise.all(
+      selected.map(
+        async (project) =>
+          [project.id, await registeredProjectDirPresent(project)] as const
+      )
     )
   );
   for (const row of rows) {
@@ -934,7 +938,7 @@ async function cachedRegistrationsCurrent(
     if (
       !project ||
       project.repoRoot !== row.repo_root ||
-      missing.has(project.id) !== (row.status === "missing")
+      present.get(project.id) === (row.status === "missing")
     ) {
       return false;
     }

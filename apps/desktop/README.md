@@ -18,8 +18,8 @@ does not touch `packages/runtime-core`.
 
 ## Build and run
 
-Rust **1.98.1**, pinned for this workspace only by `rust-toolchain.toml` (rustup)
-and `mise.toml` (mise); the repo root keeps its own pin. macOS needs at least
+Run Cargo from `apps/desktop` so rustup or mise selects the workspace compiler
+from `rust-toolchain.toml`. macOS needs at least
 1.98 (`gpui-pre-macos` uses `Option::map_or_default`). macOS 15+, or Linux with
 Wayland or X11 and Vulkan. Linux build packages: `clang libfontconfig-dev
 libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev

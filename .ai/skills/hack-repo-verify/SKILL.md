@@ -63,6 +63,24 @@ compiler, native planning or config-import changes, run them locally after
 new `scripts/check-native-*-plan-cli.ts` is missing from that command or from CI.
 CI also lints those scripts and runs their transport tests; lint changed ones explicitly.
 
+For Compose daemon changes and host-process ownership, build the current supervisor
+and run the autostart and controller regressions with the binary required:
+
+```sh
+cargo build --locked --manifest-path packages/lifecycle-supervisor/Cargo.toml --target-dir .hack-local/target/lifecycle-integration
+HACK_TEST_REQUIRE_SUPERVISOR=1 HACK_TEST_SUPERVISOR_BINARY="$PWD/.hack-local/target/lifecycle-integration/debug/hack-lifecycle-supervisor" bun test tests/autostart-lifecycle-intent.test.ts tests/lifecycle-supervisor-controller.test.ts
+```
+
+For desktop release-unit checks, run Cargo from `apps/desktop`. Both mise and
+rustup read [the desktop toolchain](../../../apps/desktop/rust-toolchain.toml).
+Clear an inherited `RUSTUP_TOOLCHAIN` when using rustup. Check `rustc --version`
+there before running the [desktop checks](../../../apps/desktop/TESTING.md).
+
+Provider crash durability requires a synchronous commit acknowledged on the
+mounted data directory before abrupt provider exit. Qualification must restart
+on a new boot using the same disks and read the committed row back through SQL.
+Restarting PostgreSQL alone exercises database recovery within one provider boot.
+
 Runtime-core and other candidate bundle changes must at least `cargo check` every target and feature set
 built by `scripts/build-native-candidate.sh`; host-only checks do not cover the
 guest's libc API. Read that script for the current invocations. With Rust 1.97.1,

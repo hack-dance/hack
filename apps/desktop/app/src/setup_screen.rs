@@ -326,19 +326,15 @@ fn explanation(label: &'static str, ui: &Ui) -> Div {
         .child(label)
 }
 
+/// The Hack mark in the theme's text colour, so it reads in light and dark.
 fn mark(ui: &Ui) -> Div {
-    div()
-        .size(px(48.))
-        .rounded(radius::WINDOW)
-        .bg(ui.p.text_primary)
-        .text_color(ui.p.surface)
-        .font_family(ui.mono.clone())
-        .text_size(px(20.))
-        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-        .flex()
-        .justify_center()
-        .items_center()
-        .child("h")
+    use gpui_kit::component::Sizable as _;
+    div().size(px(48.)).child(
+        gpui_kit::component::Icon::default()
+            .path(hack_desktop_ui::icons::HACK_MARK)
+            .with_size(px(48.))
+            .text_color(ui.p.text_primary),
+    )
 }
 
 pub(super) fn not_connected(ui: &Ui, cx: &mut Context<HackApp>) -> AnyElement {

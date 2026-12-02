@@ -1,16 +1,14 @@
 # Native backend (beta)
 
-The native backend is a second way for Hack to run your project. It is a beta for
-Apple Silicon Macs. Stable `hack` uses Compose. The current `hack-next`
-prerelease selects native on Apple Silicon macOS and Compose on Linux.
+The native backend is a second way for Hack to run your project. It is an opt-in
+preview for Apple Silicon Macs, shipped through the separate `hack-next` channel.
+`hack` uses Compose on every platform. `hack-next` selects native on Apple
+Silicon macOS and Compose on Linux. To install it, see
+[Try the native preview](../install.md#try-the-native-preview).
 
 Native setup and live log following are **under verification**. Real-VM
 acceptance remains pending; start with disposable projects and synthetic data.
 See [Prepare the runtime](setup.md) and [Follow service logs](log-follow.md).
-
-Interactive exec, guarded Compose env-file reads and retirement fixes arrived in
-next.17. An older installed bundle does not have them; see
-[what changed and what to do](https://github.com/hack-dance/hack/blob/5002cf87bb50686b17ceae8a4c835f524ee1b3a5/docs/guides/v5-release-notes.md#next17-what-changed-and-what-to-do).
 
 ## What it is
 
@@ -30,17 +28,17 @@ Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 
 ## What it is not
 
-- **Backend selection.** Compose is the stable v5 default. On Apple Silicon,
+- **Not the default.** Compose is the default backend. On Apple Silicon,
   `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
   commands through that launcher on Compose.
-- **Not in stable Hack.** It ships only through the separate `hack-next` channel.
-  The stable release archives and the Homebrew formula do not contain it.
+- **Not in the `hack` install.** It ships only through the separate `hack-next`
+  channel. The release archives and the Homebrew formula do not contain it.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands
   and Compose features. See [what works and known limits](limits.md).
 - **Not a migration.** Trying native does not convert your project or move your
-  data. Your stable setup is left alone.
+  data. Your `hack` setup is left alone.
 - **Not proven faster or lighter.** We make no speed, memory or battery claim
   for native. Choose it to run without a Docker app, not for performance.
 - **Not a sandbox.** It is a way to run a Compose file without a Docker app. It
@@ -114,18 +112,14 @@ What you get today:
   fingerprint of its exact contents.
 - **Crashes are handled in the open.** Hack detects a crashed run and cleans it up
   with an explicit command. `hack down` keeps your data.
-- **Safe to try.** `hack-next` installs beside stable Hack with its own files. It
-  does not edit your PATH, your stable `hack`, or `~/.hack`.
+- **Safe to try.** `hack-next` installs beside `hack` with its own files under
+  `~/.hack-next`. It does not edit your PATH or your `hack` install.
 
 What you give up today:
 
 - Following logs live as a verified native capability. `hack logs --follow` is
   available for testing; real-VM acceptance for authored and adopted projects
   is still pending.
-- Interactive shells before next.17. Since next.17, native supports foreground terminal
-  `hack exec SERVICE -- /bin/sh`; redirects and `HACK_NO_INTERACTIVE=1` keep
-  finite exec. Use the matching runtime and follow its retained-session
-  recovery instructions after an uncertain outcome.
 - UDP ports.
 - Automatic restart for services that publish a port.
 
@@ -133,7 +127,7 @@ Use Compose if you need any of these.
 
 ## Who should try it
 
-Try it if you use an Apple Silicon Mac, you are comfortable testing beta software,
+Try it if you use an Apple Silicon Mac, you are comfortable testing preview software,
 and you have a project you can afford to break. Start with a disposable project
 and synthetic data.
 
@@ -149,7 +143,7 @@ title: Choosing a backend
 ---
 flowchart TD
   platform{"Apple Silicon Mac?"}
-  optin{"Try the beta?"}
+  optin{"Try the preview?"}
   supported{"Workload supported?"}
   prepared{"Runtime prepared?"}
   compose["Use Compose"]
@@ -171,6 +165,7 @@ parity, production readiness or better performance.
 
 ## Where to go next
 
-1. [Try it](try-it.md): install, run one project on native, and switch back.
+1. [Try native on Apple Silicon](start.md): prepare the runtime, run one project
+   on native, and switch back.
 2. [What works and known limits](limits.md).
 3. [Reference](reference.md): the detailed pages, by topic.

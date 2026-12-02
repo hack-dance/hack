@@ -1,14 +1,15 @@
-# V5 prerelease channel
+# The hack-next prerelease channel
 
-Compose is the default backend for v5 stable. Native is opt-in on macOS arm64
-and ships through the separate `hack-next` channel. Choosing that channel on
-Apple Silicon selects native by default. Use `HACK_RUNTIME_BACKEND=compose`
-to try the same project on Compose first. Linux candidates run Compose.
+Stable v5 `hack` uses the Compose backend. The native backend is an opt-in
+preview on Apple Silicon macOS and ships only through the separate `hack-next`
+channel. That channel selects native by default on Apple Silicon;
+`HACK_RUNTIME_BACKEND=compose` runs the same project on Compose. Linux
+candidates run Compose.
 
-Installing a candidate leaves the stable executable in place. Installation
+Installing a candidate leaves your stable `hack` in place. Installation
 does not start a VM, migrate project data or install DNS or certificate trust.
-For a Compose trial with existing v4 state, follow the
-[side-by-side procedure](candidate-install.md#stop-stable-hackd-before-a-compose-run).
+Before a Compose run through `hack-next` on the same `~/.hack`, follow
+[Stop stable hackd before a Compose run](candidate-install.md#stop-stable-hackd-before-a-compose-run).
 
 ## Supported platforms and capabilities
 
@@ -449,7 +450,7 @@ Rollback selects a retained, verified candidate installation. With shared-home s
 selected installation’s original native and CLI homes. Selecting a version
 that already had its own home returns to that home. Returning to stable selects the existing stable executable
 and its original Docker state. Preserve candidate data for a later retry rather
-than trying to make a v4 executable read v5 receipts.
+than trying to make another executable read the candidate's receipts.
 
 ### Uninstall without deleting candidate data
 
@@ -471,8 +472,7 @@ manifest and retained directory together until you choose to dispose of them.
 
 For stable CLI installations, `bun run uninstall:local` from a checkout removes
 only `$HOME/.hack/bin/hack`; it can be repeated and retains user data. See
-[upgrading from v4](upgrading-from-v4.md) for the stable updater's integrity and
-backup boundaries.
+[Update](../versions/v5/install.md#update) for the stable updater.
 
 Before accepting a candidate for a project, verify normal start, status, logs,
 exec, run, restart and retaining shutdown, then exercise its browser sign-in,

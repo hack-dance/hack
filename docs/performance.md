@@ -5,11 +5,11 @@ container IDs, daemon freshness and the workload window. A healthy endpoint is n
 evidence that every project is fast. Avoid treating stopped containers, large RSS,
 or bind mounts as a cause without measuring the associated work.
 
-The CLI loads its terminal renderer only when a TUI or retained remote-monitor
-handler is selected after project resolution. Help, version output and the TUI's
+The CLI loads its terminal renderer only when a TUI handler is selected after
+project resolution. Help, version output and the TUI's
 non-TTY refusal keep their ordinary parser behavior without initializing OpenTUI.
 This changes the startup import path; it does not establish a measured CPU or
-memory improvement. The remote surface remains unsupported.
+memory improvement.
 
 Compiled executables (`bun run build`, release and candidate builds) carry a
 JavaScriptCore bytecode cache (`--bytecode --format=esm`), so a start does not parse
@@ -855,7 +855,7 @@ It records no results.
 
 ## Known v5 limit: storage-witness startup cost
 
-On 2026-10-19 the user accepted the current storage-witness cost as a known v5 limit
+On 2026-10-19 the maintainers accepted the current storage-witness cost as a known v5 limit
 for now (HACK-1123). It is part of every native warm `up` and is not removed from
 candidate timings under the benchmark protocol.
 

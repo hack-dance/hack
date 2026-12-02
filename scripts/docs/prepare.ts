@@ -51,6 +51,10 @@ export function rewriteTarget(target: string, source: string): string {
   if (/^\/(?:v4|v5)\/llms(?:-full)?\.txt$/.test(target)) {
     return target;
   }
+  // A version's root page, e.g. the single "Using v4? See the v4 docs" pointer.
+  if (/^\/docs\/(?:v4|v5)$/.test(target)) {
+    return target;
+  }
   if (external.test(target)) {
     if (
       /^(?:javascript|data|file):/i.test(target) ||

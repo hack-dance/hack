@@ -8,9 +8,9 @@ owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
 `HACK_NATIVE_HOME`. It requires
 the caller's separately prepared native provider pool and matching runtime binary.
-It does not install or select a runtime automatically. The standalone stable CLI defaults to the
-[Compose command owner](native-compose-commands.md). The `hack-next` launcher
-selects native by default on Apple Silicon macOS.
+It does not install or select a runtime automatically. Hack defaults to the
+[Compose command owner](native-compose-commands.md). The native preview's
+`hack-next` launcher selects native by default on Apple Silicon macOS.
 
 This bounded native consumer requires each service's `image` to be an immutable
 `sha256:` image **content ID**, such as the `image_id` returned by a successful
@@ -180,7 +180,7 @@ and refuses replay; a missing ready mapping does not authorize a fresh start.
 
 On macOS, `up -d` and `up --detach --json` keep the existing frontend and
 Rust graph owners in a background session after readiness and up-after hooks.
-The JSON result uses the v4 lifecycle envelope. The frontend retains lifecycle
+The JSON result uses the same lifecycle envelope as Compose `up --json`. The frontend retains lifecycle
 processes, down hooks and existing stop/recovery protocols; the launcher does not
 become a resource owner. Launcher loss before IPC acceptance requests ordinary
 stop; loss afterwards leaves the owner running. Detached mode closes stdin and

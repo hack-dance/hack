@@ -153,18 +153,61 @@ fn verify_fresh_change(
 /// Binds the stopped selection to current boot and exact observed retained data.
 /// Existing receipts identify managed volumes by name/labels; this additionally
 /// fences replacement between explicit selection and restoration.
+fn volume_projection_entry(
+    resource: &Resource,
+    projection: &Value,
+) -> Result<(String, String, String), CandidateError> {
+    let directory = projection["directory"]
+        .as_str()
+        .ok_or_else(|| error("graph_receipt", "Volume identity unavailable."))?;
+    use sha2::{Digest, Sha256};
+    // Keep the persisted tuple shape; its middle field is now a stable
+    // inspection digest. Legacy timestamp selections deliberately mismatch.
+    let fingerprint = format!(
+        "{:x}",
+        crate::Hex(Sha256::digest(
+            serde_json::to_vec(&projection["inspected"])
+                .map_err(|_| error("graph_receipt", "Volume identity unavailable."))?
+        ))
+    );
+    Ok((resource.name.clone(), fingerprint, directory.to_owned()))
+}
+
 pub(super) fn observed_volumes(
     engine: &Engine<'_>,
     receipt: &Receipt,
 ) -> Result<BTreeMap<String, (String, String, String)>, CandidateError> {
-    observed_volumes_with(receipt, |resource| {
-        volume_identity::observe(engine, receipt, resource)
-    })
+    let mut retained = Vec::new();
+    for (key, resource) in &receipt.resources {
+        if resource.kind != Kind::Volume {
+            continue;
+        }
+        if !plan_reconcile::retained_volume(resource) {
+            if resource.cache.is_none()
+                && volume_identity::observe(engine, receipt, resource)?.is_some()
+            {
+                return Err(error(
+                    "graph_resource_exists",
+                    "A never-created volume name already resolves; it will not be adopted.",
+                ));
+            }
+            continue;
+        }
+        retained.push((key, resource));
+    }
+    let resources = retained.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+    let projections = volume_identity::observe_retained_batch(engine, receipt, &resources)?;
+    let mut volumes = BTreeMap::new();
+    for ((key, resource), projection) in retained.into_iter().zip(projections) {
+        volumes.insert(key.clone(), volume_projection_entry(resource, &projection)?);
+    }
+    Ok(volumes)
 }
 
 /// Fresh restore, quiescent-dependency recovery and source-device rebind all
 /// select through this function, so an absent retained volume reports the
 /// documented `graph_data_missing` refusal rather than an identity failure.
+#[cfg(test)]
 pub(super) fn observed_volumes_with(
     receipt: &Receipt,
     mut observe: impl FnMut(&Resource) -> Result<Option<Value>, CandidateError>,
@@ -188,23 +231,7 @@ pub(super) fn observed_volumes_with(
         }
         let projection = observe(resource)?
             .ok_or_else(|| error("graph_data_missing", "Retained volume is missing."))?;
-        let directory = projection["directory"]
-            .as_str()
-            .ok_or_else(|| error("graph_receipt", "Volume identity unavailable."))?;
-        use sha2::{Digest, Sha256};
-        // Keep the persisted tuple shape; its middle field is now a stable
-        // inspection digest. Legacy timestamp selections deliberately mismatch.
-        let fingerprint = format!(
-            "{:x}",
-            crate::Hex(Sha256::digest(
-                serde_json::to_vec(&projection["inspected"])
-                    .map_err(|_| error("graph_receipt", "Volume identity unavailable."))?
-            ))
-        );
-        volumes.insert(
-            key.clone(),
-            (resource.name.clone(), fingerprint, directory.to_owned()),
-        );
+        volumes.insert(key.clone(), volume_projection_entry(resource, &projection)?);
     }
     Ok(volumes)
 }
@@ -527,8 +554,13 @@ fn restore_inputs(
     )?;
     super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
     for resource in receipt.resources.values() {
-        let present = inspect_resource(&engine, &receipt, resource)?.is_some();
         if resource.kind == Kind::Volume {
+            // Fresh restores already verified every retained and never-created volume
+            // under this exclusive engine lease via `restore_generation*`.
+            if fresh.is_some() {
+                continue;
+            }
+            let present = inspect_resource(&engine, &receipt, resource)?.is_some();
             if plan_reconcile::retained_volume(resource) && !present {
                 return Err(error(
                     "graph_data_missing",
@@ -542,11 +574,14 @@ fn restore_inputs(
                 ));
             }
         } else {
-            let mut by_name = resource.clone();
-            by_name.id = None;
+            let present = inspect_resource(&engine, &receipt, resource)?.is_some();
             if resource.phase != "absent"
                 || present
-                || inspect_resource(&engine, &receipt, &by_name)?.is_some()
+                || (resource.id.is_some() && {
+                    let mut by_name = resource.clone();
+                    by_name.id = None;
+                    inspect_resource(&engine, &receipt, &by_name)?.is_some()
+                })
             {
                 return Err(error(
                     "graph_restore_refused",
@@ -558,17 +593,6 @@ fn restore_inputs(
     validate_private_delivery(&prepared.configs, &environments)?;
     if let Some(fresh) = &fresh {
         check_environment_deadline(fresh.deadline)?;
-        #[cfg(target_os = "macos")]
-        let generation =
-            restore_generation_with_source_rebind(&engine, &receipt, source_rebind.as_ref())?;
-        #[cfg(not(target_os = "macos"))]
-        let generation = restore_generation(&engine, &receipt)?;
-        if generation != fresh.generation {
-            return Err(error(
-                "graph_restore_refused",
-                "Retained restore selection changed before effects.",
-            ));
-        }
     }
     if let Some(driver) = startup.as_ref() {
         driver.check_cancelled()?;

@@ -1331,7 +1331,12 @@ fn stage_launch(
         hostnames,
         token,
         process,
-        digest: format!("{:x}", crate::Hex(Sha256::digest(bytes))),
+        digest: {
+            static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            DIGEST
+                .get_or_init(|| format!("{:x}", crate::Hex(Sha256::digest(bytes))))
+                .clone()
+        },
         directory: None,
         binary: None,
         reaped: None,

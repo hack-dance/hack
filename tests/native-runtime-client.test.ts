@@ -14,7 +14,7 @@ import {
   resolveNativeRuntimeSelection,
   takeLeaseWaitLines,
 } from "../src/backends/native-runtime-client.ts";
-import { ClosedCliError } from "../src/lib/cli-result.ts";
+import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
 import {
   expectClosedRefusal,
   expectCodedRefusal,
@@ -256,10 +256,15 @@ test("native selection is explicit and requires an isolated absolute home", () =
   } catch (error: unknown) {
     refusal = error;
   }
-  expect(refusal).toBeInstanceOf(ClosedCliError);
-  expect(String(refusal)).toContain(
-    "Native runtime requires an adjacent bundled hack-native or an absolute HACK_NATIVE_BINARY path."
-  );
+  if (process.platform === "darwin" && process.arch === "arm64") {
+    expect(refusal).toBeInstanceOf(ClosedCliError);
+    expect(String(refusal)).toContain(
+      "standard Apple Silicon macOS Hack install"
+    );
+  } else {
+    expect(refusal).toBeInstanceOf(HackCliError);
+    expect(refusal).toMatchObject({ code: "E_UNSUPPORTED_PLATFORM" });
+  }
   expect(
     resolveNativeRuntimeSelection({
       HACK_RUNTIME_BACKEND: "native",

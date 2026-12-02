@@ -2161,10 +2161,9 @@ test("the guides list the Linux platforms apart from the native platform and say
   for (const fact of [LINUX_SUMS, "hack-next-manager-linux-x86_64", "glibc"]) {
     expect(guide).toContain(fact);
   }
-  for (const page of [
-    "docs/versions/v5/install.md",
-    "docs/guides/candidate-install.md",
-  ]) {
+  // The v5 install page covers the stable channel; the hack-next channel's
+  // Linux details live in its own guide.
+  for (const page of ["docs/guides/candidate-install.md"]) {
     const text = (await Bun.file(page).text()).replaceAll("\n", " ");
     // The installer's closing line, word for word.
     expect(text).toContain(LINUX_INSTALLED_NOTE);

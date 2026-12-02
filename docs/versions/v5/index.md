@@ -13,26 +13,18 @@ which these pages call an instance.
 
 ## Start here
 
-1. [Install v5](install.md): choose a channel and set up Compose routing.
-2. [First project on Compose](getting-started.md): set up, start, open, read logs and stop.
-3. [Upgrade from v4](upgrade.md): back up first, try one project and roll back.
-4. [Try native on Apple Silicon](native/start.md): prepare, check, start and return to Compose.
+1. [Install](install.md): install the CLI and set up the machine.
+2. [First project](getting-started.md): set up, start, open, read logs and stop.
+
+Coming from v4? Follow [Upgrade from v4](upgrade.md). Using v4? See the
+[v4 docs](/docs/v4).
 
 [Troubleshooting](troubleshooting.md) maps common Doctor findings to their fixes.
-[What's new in 5.0](../guides/v5-release-notes.md) summarizes the release.
+[What's new in 5.0](release-notes.md) summarizes the release.
 
-v5 is the same CLI and project model as v4, with a new way to run services
-underneath.
-Which backend runs depends on the channel. Stable Hack runs Docker Compose. In
-the `hack-next` prerelease, with no backend selected, the launcher picks the
-native backend (beta) on Apple Silicon macOS and Compose on Linux;
-`HACK_RUNTIME_BACKEND=compose` selects Compose on a Mac. The native backend ships
-only through the `hack-next` channel, not in the stable archives or the Homebrew
-formula. Read [Upgrade from v4](upgrade.md) for what
-changed and what was retired.
-The v5 prerelease installs on Apple Silicon macOS and, with the Compose backend
-only, on Linux x86_64 and arm64; see [Install](install.md#prerequisites) for
-platform support.
+Hack runs your services with Docker Compose on macOS and Linux. On Apple
+Silicon Macs you can opt in to the [native backend preview](native/start.md),
+which runs the same project in a Linux VM without a Docker app.
 
 ## Understand the project
 
@@ -53,13 +45,11 @@ platform support.
 - [Scripts and JSON output](guides/machine-output.md): what `--json` prints, and where hook output goes.
 - [Use a cloud agent or another host](guides/cloud-environments.md)
 - [My Mac is slow](guides/slow-mac.md): start from the symptom, then let `hack doctor` name the cause.
-- [Start projects at login](https://github.com/hack-dance/hack/blob/next/docs/always-on-projects.md)
-- [Breaking changes from v4](guides/breaking-changes.md): one list, with the reason for each and how to go back.
-- [Upgrade a v4 machine to v5](guides/upgrade-from-v4.md): preparation, rollback and checks awaiting the dogfood run.
+- [Start projects at login](../always-on-projects.md)
+- [Breaking changes from v4](guides/breaking-changes.md): one list, with the reason for each.
 - [Set up a Linux host](../guides/linux-setup.md): local DNS, trust and the daemon.
 - [Configure Linux certificate trust](../guides/linux-certificate-trust.md): distribution and browser trust stores.
 - [Desktop app (preview)](guides/desktop-app.md): what the window shows, how it finds the CLI, and what it never does.
-- [Try the native backend (beta)](../guides/native-candidate.md)
 
 ## Recipes
 
@@ -71,15 +61,13 @@ each page distinguishes the compatibility audit from its original execution note
 
 ## Native backend (beta)
 
-A second backend for the same project on an Apple Silicon Mac. It runs the same
-Compose file in a lightweight Linux VM that Hack manages, without a Docker app.
-Compose is the default for stable v5. Choosing the `hack-next` prerelease on
-Apple Silicon macOS opts into native. On supported Linux the prerelease uses
-Compose. To use Compose with the macOS prerelease, set
-`HACK_RUNTIME_BACKEND=compose`. We make no speed, memory or battery claim for native.
+An opt-in preview for Apple Silicon Macs, installed through the separate
+`hack-next` channel. It runs the same Compose file in a lightweight Linux VM
+that Hack manages, without a Docker app. Compose stays the default. We make no
+speed, memory or battery claim for native.
 
+- [Try native on Apple Silicon](native/start.md): install, prepare, start and return to Compose.
 - [Overview](native/overview.md): what it is, what it is not, and why to try it.
-- [Try it](native/try-it.md): install, run one project on native, switch back.
 - [Native preflight](native/preflight.md): list blockers before starting a Compose project on native.
 - [Run an existing Compose project on native](native/existing-compose-project.md): the settings file, opt-ins, HTTPS beside the Compose proxy and the native CA.
 - [Prepare the runtime](native/setup.md): explicit setup, under verification.

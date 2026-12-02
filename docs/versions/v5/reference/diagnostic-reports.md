@@ -1,8 +1,6 @@
 # Diagnostic reports
 
-This field inventory was audited against the `5.0.0-next.5` source and has not been requalified against later prereleases. The [generated command reference](../../reference/cli.md) and the pinned runtime guides take precedence where they differ.
-
-Pinned source: `28de2f8902d3776c3da9326e7ae6c6aa6e7f69bc`. Consumer-visible JSON projections only. R = required; optional means omitted, never implicitly null. A listed null union is emitted as null. Arrays may be empty unless stated otherwise. Source admission is not runtime/provider qualification. All examples are synthetic; paths and values are placeholders.
+The [generated command reference](../../reference/cli.md) and the runtime guides take precedence where they differ. Consumer-visible JSON projections only. R = required; optional means omitted, never implicitly null. A listed null union is emitted as null. Arrays may be empty unless stated otherwise. Source admission is not runtime/provider qualification. All examples are synthetic; paths and values are placeholders.
 
 The retired setup-sync report is excluded from this reference; `hack setup sync` refuses in v5. See [Agent integrations](../integrations.md).
 
@@ -10,14 +8,14 @@ The retired setup-sync report is excluded from this reference; `hack setup sync`
 
 Doctor emits the shared `{ok:true,data:DoctorJsonData}` envelope even when a completed check has status error; those checks make the command exit 1. Warnings alone do not. Top-level thrown failures can instead use the shared failure envelope. A diagnostic report is not repair or deletion authority.
 
-Update JSON is its own UpdateOutput union. Handled ok:false has a string error and exits 1; ok:true exits 0. The optional mutagen report appears after a successful update installation. An already-available dependency yields available:true/installed:false/path:string; successful provisioning yields available:true and the actual installation result. Provisioning failure can still leave top-level ok:true/installed:true; inspect mutagen.warning/available. Path null means no dependency found. Omitted warning is distinct from an empty string.  A synthetic provisioning fragment is `{"available":false,"installed":false,"path":null,"warning":"<provisioning diagnostic>"}`.
+Update JSON is its own UpdateOutput union. `hack update --check --json --observe` is a separate read-only report of the current and latest versions, the install kind and its upgrade command. Handled ok:false has a string error and exits 1; ok:true exits 0. The optional mutagen report appears after a successful update installation. An already-available dependency yields available:true/installed:false/path:string; successful provisioning yields available:true and the actual installation result. Provisioning failure can still leave top-level ok:true/installed:true; inspect mutagen.warning/available. Path null means no dependency found. Omitted warning is distinct from an empty string.  A synthetic provisioning fragment is `{"available":false,"installed":false,"path":null,"warning":"<provisioning diagnostic>"}`.
 
 Managed Mutagen provisioning verifies the release archive against the version and platform checksum pinned by Hack. An unpinned `HACK_MUTAGEN_VERSION` or a checksum mismatch refuses new provisioning. A complete managed installation is reused regardless of that override. Existing files are preserved when verification fails.
 
 Host ps emits a bare HostPsReport and returns 0 after gathering observations, including when the process snapshot is unavailable. It does not return an envelope. snapshotAvailable:false and nullable live metrics mean unknown observation, not proof of stopped processes. Command records carry no argv, environment or output. Record parsing strips unrecognized properties. All current serializer fields are documented below despite its broad inferred/Record return types.
 
 
-Next.5 update refuses the explicitly selected native candidate with its handled ok:false/error:string result. No broader native self-update capability is implied.
+`hack update` refuses under `hack-next` or with the native backend selected, with its handled ok:false/error:string result. Update the native preview through its own launcher.
 
 ## Doctor diagnostic meaning
 
@@ -37,9 +35,9 @@ elapsedMs on command rows is wall time from stored start to finish/now, clamped 
 
 Lifecycle rows come from registered projects/worktrees with persisted sessions. owned-healthy/owned-stale/legacy-owned allow proven group selection; absent/foreign/unknown do not. Unknown can mean missing backend or failed inspection. With owned state and an available snapshot, an empty member set gives live CPU/RSS 0, while elapsedMs is null. Without owned state/snapshot, live CPU/RSS are null. Absent sessions add session_absent_review_state; foreign adds ownership_unverified; other attention is null. Definition source is persisted, not proof current definitions were compared successfully. No private state-file/ownership-token schema is published. Millisecond metrics are durations/CPU time; RSS fields are bytes.
 
-## Candidate CLI reports
+## Native config reports
 
-These leaves exist only at next.5 and remain experimental. validate --file prints ValidateFileSuccess or a diagnostic failure; discovery validation prints ValidateResolvedSuccess. Each exits 0 for ok:true and 1 for ok:false. Validate does not read managed env values or start workloads. plan prints PlanSuccess, but exits 0 only when ok:true AND environment_plan.complete AND file_plan.complete is not false. Therefore ok:true with incomplete bindings is an exit-1 report, not successful execution or runtime admission. Transport/request exceptions print CandidateTransportFailure and exit 1. Argument errors can use the top-level shared E_USAGE failure instead.
+`hack config validate`, `plan`, `import` and `adopt` serve the native preview and its Compose adoption path. validate --file prints ValidateFileSuccess or a diagnostic failure; discovery validation prints ValidateResolvedSuccess. Each exits 0 for ok:true and 1 for ok:false. Validate does not read managed env values or start workloads. plan prints PlanSuccess, but exits 0 only when ok:true AND environment_plan.complete AND file_plan.complete is not false. Therefore ok:true with incomplete bindings is an exit-1 report, not successful execution or runtime admission. Transport/request exceptions print CandidateTransportFailure and exit 1. Argument errors can use the top-level shared E_USAGE failure instead.
 
 The CLI prints only its returned result. The helper-only envelope is stripped before serialization. routing_inputs_required is an intermediate probe signal: project preparation consumes it and resolves routing again; it is not added to these final report tables. Compiler request/handshake, raw authored input, private candidates, environment metadata input envelopes, guest/provider DTOs and journals are not public CLI report objects.
 
@@ -77,7 +75,7 @@ Each numbered variant below is a distinct object alternative; nested named recor
 
 ### DoctorResult
 
-Source: `src/commands/doctor.ts:1388 (finishDoctorJson)`.
+Source: `src/commands/doctor.ts` (finishDoctorJson).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -87,7 +85,7 @@ Source: `src/commands/doctor.ts:1388 (finishDoctorJson)`.
 
 ### DoctorJsonData.counts
 
-Source: `src/commands/doctor.ts:1345 (DoctorJsonData)`.
+Source: `src/commands/doctor.ts` (DoctorJsonData).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -98,10 +96,11 @@ Source: `src/commands/doctor.ts:1345 (DoctorJsonData)`.
 
 ### DoctorJsonData
 
-Source: `src/commands/doctor.ts:1345 (DoctorJsonData)`.
+Source: `src/commands/doctor.ts` (DoctorJsonData).
 
 | Field | Type | Presence |
 | --- | --- | --- |
+| `schema` | `1 \| "hack.doctor.machine.v1"` | required; the string form only with `--machine` |
 | `checks` | `DoctorJsonCheck[]` | required |
 | `summary` | `string[]` | required |
 | `counts` | `DoctorJsonData.counts` | required |
@@ -109,7 +108,7 @@ Source: `src/commands/doctor.ts:1345 (DoctorJsonData)`.
 
 ### DoctorJsonCheck
 
-Source: `src/commands/doctor.ts:1332 (DoctorJsonCheck)`.
+Source: `src/commands/doctor.ts` (DoctorJsonCheck).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -117,14 +116,21 @@ Source: `src/commands/doctor.ts:1332 (DoctorJsonCheck)`.
 | `status` | `CheckStatus` | required |
 | `detail` | `string` | required |
 | `durationMs` | `number` | required |
+| `area` | `"engine" \| "routing_dns" \| "certificates" \| "daemon" \| "env_secrets" \| "project_files" \| "native" \| "other"` | required |
+| `scope` | `"machine" \| "project"` | required |
+| `fix.kind` | `"safe" \| "admin" \| "manual"` | required |
+| `fix.args` | `string[]` | required; argv after `hack`, empty means consult `fix.doc_url` |
+| `fix.doc_url` | `string` | required |
 | `supersededRoots` | `SupersededRootInventory` | optional; omitted when absent |
 | `hackLocalRoute` | `HackLocalRouteReport` | optional; omitted when absent |
 | `envKey` | `EnvKeyInspection` | optional; omitted when absent |
 
+Other checks add one optional report of their own: `caTrust` (local CA trust, see [Local CA trust](../../reference/local-ca-trust.md)), `composeBackend`, `nativeData`, `amd64Emulation`, `nativeSettings`, `nativeProcess`, `nativeSource`, `devPerformance`, `nativePool` and `nativeBuilder`. Each appears only on its own check; their nested shapes stay open here.
+
 
 ### SupersededRootInventory
 
-Source: `src/lib/mac-ca-trust.ts:23 (SupersededRootInventory)`.
+Source: `src/lib/mac-ca-trust.ts` (SupersededRootInventory).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -136,7 +142,7 @@ Source: `src/lib/mac-ca-trust.ts:23 (SupersededRootInventory)`.
 
 ### HackLocalRouteReport.current
 
-Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
+Source: `src/lib/native-hack-local-route.ts` (reportHackLocalRoute).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -151,7 +157,7 @@ Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
 
 ### HackLocalRouteReport.repairable
 
-Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
+Source: `src/lib/native-hack-local-route.ts` (reportHackLocalRoute).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -169,7 +175,7 @@ Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
 
 ### HackLocalRouteReport.refused
 
-Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
+Source: `src/lib/native-hack-local-route.ts` (reportHackLocalRoute).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -185,7 +191,7 @@ Source: `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)`.
 
 ### EnvKeyInspection
 
-Source: `src/lib/doctor-env-key.ts:52 (EnvKeyInspection)`.
+Source: `src/lib/doctor-env-key.ts` (EnvKeyInspection).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -195,7 +201,7 @@ Source: `src/lib/doctor-env-key.ts:52 (EnvKeyInspection)`.
 
 ### EnvKeyFinding
 
-Source: `src/lib/doctor-env-key.ts:43 (EnvKeyFinding)`.
+Source: `src/lib/doctor-env-key.ts` (EnvKeyFinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -207,7 +213,7 @@ Source: `src/lib/doctor-env-key.ts:43 (EnvKeyFinding)`.
 
 ### UpdateOutput — variant 1.target
 
-Source: `src/commands/update.ts:418 (UpdateOutput)`.
+Source: `src/commands/update.ts` (UpdateOutput).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -217,7 +223,7 @@ Source: `src/commands/update.ts:418 (UpdateOutput)`.
 
 ### UpdateOutput — variant 1
 
-Source: `src/commands/update.ts:418 (UpdateOutput)`.
+Source: `src/commands/update.ts` (UpdateOutput).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -234,7 +240,7 @@ Source: `src/commands/update.ts:418 (UpdateOutput)`.
 
 ### UpdateOutput — variant 2
 
-Source: `src/commands/update.ts:418 (UpdateOutput)`.
+Source: `src/commands/update.ts` (UpdateOutput).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -244,7 +250,7 @@ Source: `src/commands/update.ts:418 (UpdateOutput)`.
 
 ### MutagenProvisionResult
 
-Source: `src/commands/update.ts:295 (MutagenProvisionResult)`.
+Source: `src/commands/update.ts` (MutagenProvisionResult).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -256,7 +262,7 @@ Source: `src/commands/update.ts:295 (MutagenProvisionResult)`.
 
 ### HostPsReport
 
-Source: `src/commands/host-ps.ts:33 (hostPsCommand)`.
+Source: `src/commands/host-ps.ts` (hostPsCommand).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -268,7 +274,7 @@ Source: `src/commands/host-ps.ts:33 (hostPsCommand)`.
 
 ### HostCommandObservation
 
-Source: `src/lib/host-command-observation.ts:242 (observeHostCommand)`.
+Source: `src/lib/host-command-observation.ts` (observeHostCommand).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -301,7 +307,7 @@ Source: `src/lib/host-command-observation.ts:242 (observeHostCommand)`.
 
 ### ProcessIdentity
 
-Source: `src/lib/host-command-observation.ts:13 (identitySchema)`.
+Source: `src/lib/host-command-observation.ts` (identitySchema).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -311,7 +317,7 @@ Source: `src/lib/host-command-observation.ts:13 (identitySchema)`.
 
 ### LifecycleObservation
 
-Source: `src/commands/host-ps.ts:121 (observeLifecycleEntry)`.
+Source: `src/commands/host-ps.ts` (observeLifecycleEntry).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -333,7 +339,7 @@ Source: `src/commands/host-ps.ts:121 (observeLifecycleEntry)`.
 
 ### ValidateFileSuccess
 
-Source: `src/lib/native-config-compiler.ts:108 (NativeConfigCompileResult)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigCompileResult).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -347,7 +353,7 @@ Source: `src/lib/native-config-compiler.ts:108 (NativeConfigCompileResult)`.
 
 ### ValidateResolvedSuccess
 
-Source: `src/lib/native-config-compiler.ts:91 (NativeConfigResolveResult)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigResolveResult).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -364,7 +370,7 @@ Source: `src/lib/native-config-compiler.ts:91 (NativeConfigResolveResult)`.
 
 ### PlanSuccess
 
-Source: `src/lib/native-config-compiler.ts:100 (NativeConfigPlanResult)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigPlanResult).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -383,7 +389,7 @@ Source: `src/lib/native-config-compiler.ts:100 (NativeConfigPlanResult)`.
 
 ### CandidateDiagnosticFailure
 
-Source: `src/lib/native-config-compiler.ts:108 (NativeConfigCompileResult)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigCompileResult).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -396,7 +402,7 @@ Source: `src/lib/native-config-compiler.ts:108 (NativeConfigCompileResult)`.
 
 Constructed by the CLI handler catch path; config plan has the same failure shape.
 
-Source: `src/commands/config-validate.ts:58 (configValidateCommand)`.
+Source: `src/commands/config-validate.ts` (configValidateCommand).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -407,7 +413,7 @@ Source: `src/commands/config-validate.ts:58 (configValidateCommand)`.
 
 ### CandidateError
 
-Source: `src/lib/native-config-compiler.ts:124 (NativeConfigCompilerError)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigCompilerError).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -417,7 +423,7 @@ Source: `src/lib/native-config-compiler.ts:124 (NativeConfigCompilerError)`.
 
 ### NativeConfigDiagnostic
 
-Source: `src/lib/native-config-compiler.ts:68 (NativeConfigDiagnostic)`.
+Source: `src/lib/native-config-compiler.ts` (NativeConfigDiagnostic).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -431,7 +437,7 @@ Source: `src/lib/native-config-compiler.ts:68 (NativeConfigDiagnostic)`.
 
 ### NativeLocalResolution
 
-Source: `src/lib/native-config-compiler.ts:83 (NativeLocalResolution)`.
+Source: `src/lib/native-config-compiler.ts` (NativeLocalResolution).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -444,7 +450,7 @@ Source: `src/lib/native-config-compiler.ts:83 (NativeLocalResolution)`.
 
 ### NativeImportReport
 
-Source: `src/lib/native-config-import-plan.ts:44 (NativeImportReport)`.
+Source: `src/lib/native-config-import-plan.ts` (NativeImportReport).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -456,7 +462,7 @@ Source: `src/lib/native-config-import-plan.ts:44 (NativeImportReport)`.
 
 ### ImportField
 
-Source: `src/lib/native-config-import-parser.ts:18 (ImportField)`.
+Source: `src/lib/native-config-import-parser.ts` (ImportField).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -471,7 +477,7 @@ Source: `src/lib/native-config-import-parser.ts:18 (ImportField)`.
 
 ### AdoptionPreview.refused
 
-Source: `src/lib/native-compose-adoption-preview.ts:37 (previewLegacyComposeAdoption)`.
+Source: `src/lib/native-compose-adoption-preview.ts` (previewLegacyComposeAdoption).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -482,7 +488,7 @@ Source: `src/lib/native-compose-adoption-preview.ts:37 (previewLegacyComposeAdop
 
 ### AdoptionPreview.complete
 
-Source: `src/lib/native-compose-adoption-preview.ts:37 (previewLegacyComposeAdoption)`.
+Source: `src/lib/native-compose-adoption-preview.ts` (previewLegacyComposeAdoption).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -496,7 +502,7 @@ Source: `src/lib/native-compose-adoption-preview.ts:37 (previewLegacyComposeAdop
 
 ### AdoptionApplied
 
-Source: `src/commands/config-adopt.ts:168 (apply)`.
+Source: `src/commands/config-adopt.ts` (apply).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -508,7 +514,7 @@ Source: `src/commands/config-adopt.ts:168 (apply)`.
 
 ### LegacyComposePublicationRefusal
 
-Source: `src/lib/native-compose-adoption-publication-diagnostics.ts:4 (LegacyComposePublicationRefusal)`.
+Source: `src/lib/native-compose-adoption-publication-diagnostics.ts` (LegacyComposePublicationRefusal).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -518,7 +524,7 @@ Source: `src/lib/native-compose-adoption-publication-diagnostics.ts:4 (LegacyCom
 
 ### EndpointReference — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReference)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointReference).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -528,7 +534,7 @@ Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReferen
 
 ### EndpointReference — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReference)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointReference).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -540,7 +546,7 @@ Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReferen
 
 ### EndpointReference — variant 3
 
-Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReference)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointReference).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -550,7 +556,7 @@ Source: `packages/config-compiler/generated/native-config.ts:15 (EndpointReferen
 
 ### HostEnvTarget — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:28 (HostEnvTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -559,7 +565,7 @@ Source: `packages/config-compiler/generated/native-config.ts:28 (HostEnvTarget)`
 
 ### HostEnvTarget — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:28 (HostEnvTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -569,7 +575,7 @@ Source: `packages/config-compiler/generated/native-config.ts:28 (HostEnvTarget)`
 
 ### HostBindingTarget — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:16 (HostBindingTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostBindingTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -580,7 +586,7 @@ Source: `packages/config-compiler/generated/native-config.ts:16 (HostBindingTarg
 
 ### HostBindingTarget — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:16 (HostBindingTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostBindingTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -592,7 +598,7 @@ Source: `packages/config-compiler/generated/native-config.ts:16 (HostBindingTarg
 
 ### EnvironmentPlan
 
-Source: `packages/config-compiler/generated/native-config.ts:22 (EnvironmentPlan)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentPlan).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -608,7 +614,7 @@ Source: `packages/config-compiler/generated/native-config.ts:22 (EnvironmentPlan
 
 ### EnvironmentBinding — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -620,7 +626,7 @@ Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBindi
 
 ### EnvironmentBinding — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -630,7 +636,7 @@ Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBindi
 
 ### EnvironmentBinding — variant 3
 
-Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -640,7 +646,7 @@ Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBindi
 
 ### EnvironmentBinding — variant 4
 
-Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -651,7 +657,7 @@ Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBindi
 
 ### EnvironmentBinding — variant 5
 
-Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EnvironmentBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -661,7 +667,7 @@ Source: `packages/config-compiler/generated/native-config.ts:7 (EnvironmentBindi
 
 ### EndpointTarget — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -671,7 +677,7 @@ Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)
 
 ### EndpointTarget — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -683,7 +689,7 @@ Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)
 
 ### EndpointTarget — variant 3
 
-Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -695,7 +701,7 @@ Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)
 
 ### EndpointTarget — variant 4
 
-Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)`.
+Source: `packages/config-compiler/generated/native-config.ts` (EndpointTarget).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -707,7 +713,7 @@ Source: `packages/config-compiler/generated/native-config.ts:21 (EndpointTarget)
 
 ### HostEnvironmentPlan
 
-Source: `packages/config-compiler/generated/native-config.ts:5 (HostEnvironmentPlan)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostEnvironmentPlan).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -717,7 +723,7 @@ Source: `packages/config-compiler/generated/native-config.ts:5 (HostEnvironmentP
 
 ### ResolveDiagnostic
 
-Source: `packages/config-compiler/generated/native-config.ts:80 (ResolveDiagnostic)`.
+Source: `packages/config-compiler/generated/native-config.ts` (ResolveDiagnostic).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -731,7 +737,7 @@ Source: `packages/config-compiler/generated/native-config.ts:80 (ResolveDiagnost
 
 ### FilePlan
 
-Source: `packages/config-compiler/generated/native-config.ts:13 (FilePlan)`.
+Source: `packages/config-compiler/generated/native-config.ts` (FilePlan).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -743,7 +749,7 @@ Source: `packages/config-compiler/generated/native-config.ts:13 (FilePlan)`.
 
 ### FileBinding
 
-Source: `packages/config-compiler/generated/native-config.ts:12 (FileBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (FileBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -759,7 +765,7 @@ Source: `packages/config-compiler/generated/native-config.ts:12 (FileBinding)`.
 
 ### FileBindingSource — variant 1
 
-Source: `packages/config-compiler/generated/native-config.ts:11 (FileBindingSource)`.
+Source: `packages/config-compiler/generated/native-config.ts` (FileBindingSource).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -769,7 +775,7 @@ Source: `packages/config-compiler/generated/native-config.ts:11 (FileBindingSour
 
 ### FileBindingSource — variant 2
 
-Source: `packages/config-compiler/generated/native-config.ts:11 (FileBindingSource)`.
+Source: `packages/config-compiler/generated/native-config.ts` (FileBindingSource).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -781,7 +787,7 @@ Source: `packages/config-compiler/generated/native-config.ts:11 (FileBindingSour
 
 ### HostBindingResolution
 
-Source: `packages/config-compiler/generated/native-config.ts:19 (HostBindingResolution)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostBindingResolution).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -791,7 +797,7 @@ Source: `packages/config-compiler/generated/native-config.ts:19 (HostBindingReso
 
 ### ResolvedHostBinding
 
-Source: `packages/config-compiler/generated/native-config.ts:18 (ResolvedHostBinding)`.
+Source: `packages/config-compiler/generated/native-config.ts` (ResolvedHostBinding).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -801,7 +807,7 @@ Source: `packages/config-compiler/generated/native-config.ts:18 (ResolvedHostBin
 
 ### RoutingResolution
 
-Source: `packages/config-compiler/generated/native-config.ts:45 (RoutingResolution)`.
+Source: `packages/config-compiler/generated/native-config.ts` (RoutingResolution).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -819,7 +825,7 @@ Source: `packages/config-compiler/generated/native-config.ts:45 (RoutingResoluti
 
 ### ResolvedHttpRoute
 
-Source: `packages/config-compiler/generated/native-config.ts:44 (ResolvedHttpRoute)`.
+Source: `packages/config-compiler/generated/native-config.ts` (ResolvedHttpRoute).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -832,7 +838,7 @@ Source: `packages/config-compiler/generated/native-config.ts:44 (ResolvedHttpRou
 
 ### HostEnvTargets
 
-Source: `packages/config-compiler/generated/native-config.ts:33 (HostEnvTargets)`.
+Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTargets).
 
 | Field | Type | Presence |
 | --- | --- | --- |
@@ -841,26 +847,26 @@ Source: `packages/config-compiler/generated/native-config.ts:33 (HostEnvTargets)
 
 ## Scalar, enum and collection aliases
 
-| Name | Exact type / choices | Pinned source |
+| Name | Exact type / choices | Source |
 | --- | --- | --- |
-| `WorkloadKind` | `"service" \| "job"` | `packages/config-compiler/generated/native-config.ts:74 (WorkloadKind)` |
-| `CheckStatus` | `"ok" \| "warn" \| "error"` | `src/commands/doctor.ts:190 (CheckStatus)` |
-| `HackLocalRouteReport` | `HackLocalRouteReport.current \| HackLocalRouteReport.repairable \| HackLocalRouteReport.refused (serializer variants)` | `src/lib/native-hack-local-route.ts:711 (reportHackLocalRoute)` |
-| `HackLocalRouteRefusal` | `\| "invalid-receipt" \| "pending-receipt" \| "relay-not-verified" \| "dnsmasq-config-missing" \| "unreadable-config" \| "uninspected-config-source" \| "no-managed-line" \| "unmanaged-line" \| "foreign-target" \| "foreign-resolver" \| "old-target-live" \| "non-interactive" \| "declined" \| "authorization-failed" \| "busy" \| "restart-unavailable" \| "inputs-changed" \| "no-receipt"` | `src/lib/native-hack-local-route.ts:71 (HackLocalRouteRefusal)` |
-| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy"` | `src/lib/doctor-env-key.ts:28 (EnvKeyDiagnosticCode)` |
-| `EnvKeyFindingStatus` | `"ok" \| "warn" \| "error"` | `src/lib/doctor-env-key.ts:41 (EnvKeyFindingStatus)` |
-| `NativeConfigDocumentRole` | `\| "project" \| "primary_local" \| "checkout_local" \| "request"` | `src/lib/native-config-compiler.ts:77 (NativeConfigDocumentRole)` |
-| `ImportDocument` | `\| "config" \| "compose" \| "primary_local" \| "checkout_local"` | `src/lib/native-config-import-parser.ts:13 (ImportDocument)` |
-| `EndpointProtocol` | `"http" \| "https" \| "tcp"` | `packages/config-compiler/generated/native-config.ts:14 (EndpointProtocol)` |
-| `HttpProtocol` | `"http" \| "https"` | `packages/config-compiler/generated/native-config.ts:37 (HttpProtocol)` |
-| `OpenPreference` | `"auto" \| "alias" \| "dev"` | `packages/config-compiler/generated/native-config.ts:39 (OpenPreference)` |
-| `Access` | `"read-only" \| "read-write"` | `packages/config-compiler/generated/native-config.ts:64 (Access)` |
-| `EndpointContext` | `"workload" \| "host"` | `packages/config-compiler/generated/native-config.ts:20 (EndpointContext)` |
-| `DocumentRole` | `"project" \| "primary_local" \| "checkout_local" \| "request"` | `packages/config-compiler/generated/native-config.ts:79 (DocumentRole)` |
-| `FileKind` | `"config" \| "secret"` | `packages/config-compiler/generated/native-config.ts:10 (FileKind)` |
-| `HostBindingOrigin` | `"project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts:17 (HostBindingOrigin)` |
-| `DomainOrigin` | `"default" \| "global" \| "project" \| "primary_local" \| "checkout_local" \| "explicit"` | `packages/config-compiler/generated/native-config.ts:42 (DomainOrigin)` |
-| `OpenPreferenceOrigin` | `"default" \| "project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts:43 (OpenPreferenceOrigin)` |
+| `WorkloadKind` | `"service" \| "job"` | `packages/config-compiler/generated/native-config.ts (WorkloadKind)` |
+| `CheckStatus` | `"ok" \| "warn" \| "error"` | `src/commands/doctor.ts (CheckStatus)` |
+| `HackLocalRouteReport` | `HackLocalRouteReport.current \| HackLocalRouteReport.repairable \| HackLocalRouteReport.refused (serializer variants)` | `src/lib/native-hack-local-route.ts (reportHackLocalRoute)` |
+| `HackLocalRouteRefusal` | `\| "invalid-receipt" \| "pending-receipt" \| "relay-not-verified" \| "dnsmasq-config-missing" \| "unreadable-config" \| "uninspected-config-source" \| "no-managed-line" \| "unmanaged-line" \| "foreign-target" \| "foreign-resolver" \| "old-target-live" \| "non-interactive" \| "declined" \| "authorization-failed" \| "busy" \| "restart-unavailable" \| "inputs-changed" \| "no-receipt"` | `src/lib/native-hack-local-route.ts (HackLocalRouteRefusal)` |
+| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy"` | `src/lib/doctor-env-key.ts (EnvKeyDiagnosticCode)` |
+| `EnvKeyFindingStatus` | `"ok" \| "warn" \| "error"` | `src/lib/doctor-env-key.ts (EnvKeyFindingStatus)` |
+| `NativeConfigDocumentRole` | `\| "project" \| "primary_local" \| "checkout_local" \| "request"` | `src/lib/native-config-compiler.ts (NativeConfigDocumentRole)` |
+| `ImportDocument` | `\| "config" \| "compose" \| "primary_local" \| "checkout_local"` | `src/lib/native-config-import-parser.ts (ImportDocument)` |
+| `EndpointProtocol` | `"http" \| "https" \| "tcp"` | `packages/config-compiler/generated/native-config.ts (EndpointProtocol)` |
+| `HttpProtocol` | `"http" \| "https"` | `packages/config-compiler/generated/native-config.ts (HttpProtocol)` |
+| `OpenPreference` | `"auto" \| "alias" \| "dev"` | `packages/config-compiler/generated/native-config.ts (OpenPreference)` |
+| `Access` | `"read-only" \| "read-write"` | `packages/config-compiler/generated/native-config.ts (Access)` |
+| `EndpointContext` | `"workload" \| "host"` | `packages/config-compiler/generated/native-config.ts (EndpointContext)` |
+| `DocumentRole` | `"project" \| "primary_local" \| "checkout_local" \| "request"` | `packages/config-compiler/generated/native-config.ts (DocumentRole)` |
+| `FileKind` | `"config" \| "secret"` | `packages/config-compiler/generated/native-config.ts (FileKind)` |
+| `HostBindingOrigin` | `"project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts (HostBindingOrigin)` |
+| `DomainOrigin` | `"default" \| "global" \| "project" \| "primary_local" \| "checkout_local" \| "explicit"` | `packages/config-compiler/generated/native-config.ts (DomainOrigin)` |
+| `OpenPreferenceOrigin` | `"default" \| "project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts (OpenPreferenceOrigin)` |
 
 ## Contract boundaries
 

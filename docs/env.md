@@ -1,6 +1,6 @@
 # Env & secrets
 
-Hack now uses repo-level env overlay files as the canonical project env model.
+Hack uses repo-level env overlay files as the canonical project env model.
 
 The short version:
 
@@ -58,7 +58,7 @@ Encryption key material is local-only by default:
 - `.hack.secret.key`
 - or `HACK_ENV_SECRET_KEY`
 
-`hack init` now scaffolds `.hack/hack.env.default.yaml` by default.
+`hack init` scaffolds `.hack/hack.env.default.yaml` by default.
 
 ## Ignore rules (committed `.hack/.gitignore`)
 
@@ -175,7 +175,6 @@ Leak detection and repair:
 - `hack doctor --fix` untracks the offenders with `git rm --cached` (files
   stay on disk) and re-ensures `.hack/.gitignore`; commit the removal
 - `--fix` and `--migrate-env-config` cannot be combined with `--json`; run the repair and JSON audit separately so a mutating request is never silently ignored.
-  run them separately from a JSON-mode invocation
 
 ## File format
 
@@ -341,7 +340,7 @@ Hack reads the canonical YAML files and injects the resolved env directly into:
 - `hack session start --env ... --service ...`
 - `hack session exec --env ... --service ...`
 
-That means `.hack/.env` is no longer the primary runtime source of truth.
+That means `.hack/.env` is not the runtime source of truth.
 
 On the Compose backend, Hack still generates `.hack/.internal/compose.env.override.yml`
 so each service gets its own environment. The file holds no values: each entry is a
@@ -399,9 +398,10 @@ example, mount a large credential as a file and pass its path), set a value once
 global scope instead of in each service scope, or unset large variables in the shell
 that runs `hack`.
 
-When you upgrade from an earlier version, read the two subsections at the end of this
-section: managed values that contain `$` now reach containers differently, and an
-override written by the earlier version can still hold values.
+When you upgrade from v4, read the two subsections at the end of this section:
+managed values that contain `$` reach containers differently, and an override
+written by v4 can still hold values. The [upgrade guide](versions/v5/upgrade.md)
+covers the rest of the move.
 
 `hack env materialize` is manual by design. Use it only when you need a compatibility file for an external tool that expects `.env` on disk.
 
@@ -427,7 +427,7 @@ Use `--target compose` if you explicitly want the container-oriented compose vie
 
 ### Upgrading: managed values that contain `$`
 
-Earlier versions wrote each value into the override literally, so Compose interpolated
+v4 wrote each value into the override literally, so Compose interpolated
 a `$` inside a managed value: `$VAR` and `${VAR}` became the host or Compose value of
 `VAR` (blank when unset), and `$$` became `$`. Now Compose substitutes each reference
 once and does not interpolate the value, so the container receives the value exactly as
@@ -443,10 +443,10 @@ Values without `$` reach containers unchanged, and their containers are not recr
 
 ### Overrides from earlier versions
 
-An override written by an earlier Hack version can still hold literal values. The next
+An override written by v4 can still hold literal values. The next
 `hack up`, `hack restart`, `hack run` or `hack exec` replaces it or, when it renders no
-override, removes it. `hack down` removes it before its lifecycle hooks, the remote target
-or `docker compose down` run, so a failed hook, a remote target or a failed Compose down
+override, removes it. `hack down` removes it before its lifecycle hooks
+or `docker compose down` run, so a failed hook or a failed Compose down
 does not keep it. `hack doctor` reports such a file in its "compose env at rest" check
 (counts only, never values), and `hack doctor --fix` removes it.
 
@@ -694,7 +694,7 @@ access. Treat explicit reads as plaintext sinks.
   checks, use ordinary `env list --json` and `has_value` instead of `value`.
 - Send secret writes through `--value-stdin` or the hidden terminal prompt;
   positional values with `--secret` are refused.
-- Legacy lifecycle hooks and processes now receive **only global contract
+- Legacy lifecycle hooks and processes receive **only global contract
   values**, rather than every service's values. Put only the values those hooks
   actually need in global scope. Service-scoped values remain with their service.
 - Stop parsing the old tab column positions. Modern text rows are
@@ -706,9 +706,8 @@ access. Treat explicit reads as plaintext sinks.
   place. This covers all overlays unless `--env` narrows it; it does not erase
   legacy compatibility copies or make ordinary config entries secret by itself.
 
-The existing `env set KEY value` path can still replace an encrypted entry with
-plaintext when `--secret` is omitted; HACK-2173
-tracks that follow-up. Use `--secret --value-stdin` when updating secrets.
+`env set KEY value` without `--secret` can replace an encrypted entry with
+plaintext. Use `--secret --value-stdin` when updating secrets.
 
 Read one value explicitly:
 
@@ -757,7 +756,7 @@ hack env add --env qa API_BASE_URL https://qa.example.com
 hack env add API_BASE_URL https://api.example.com --local
 ```
 
-`hack env set` still works as a compatibility alias for `hack env add`, but `add` is the primary UX now.
+`hack env set` is a compatibility alias for `hack env add`; prefer `add`.
 The two differ on an in-project dangling layer link: `set` refuses it and `add` replaces it.
 
 ### Entering secret values
@@ -1349,11 +1348,9 @@ That makes this model usable in CI and portable container images without committ
 Published container paths:
 
 - slim managed-container base: `hackdance/hack:slim` — the supported CI / managed-container story
-- full remote runtime: `hackdance/hack:latest` — serves the remote/node surface, which is
-  experimental and unsupported (hidden behind `hack help --all`); only relevant if you have
-  explicitly opted into that surface
+- `hackdance/hack:latest` is the image for the unsupported remote surface; do not use it
 
-In both cases, inject `HACK_ENV_SECRET_KEY` from the runtime or secret manager instead of copying
+Inject `HACK_ENV_SECRET_KEY` from the runtime or secret manager instead of copying
 `.hack.secret.key` into the image.
 
 ## Legacy repos and migration
@@ -1366,12 +1363,8 @@ Older repos may still have:
 - configured secret backends via `hack env backend`
 
 **Before migration, preserve a private readable copy of the original project
-key and env files outside the working tree.** On next.16 or an earlier
-prerelease, do not run `doctor --migrate-env-config` without a copy of
-`.hack.secret.key`: explicit cleanup can remove it when a legacy store's
-`keyPath` names the same file (HACK-2172). Since next.17, the live-input protection
-refuses cleanup of current project/shared keys, config and
-YAML inputs, including filesystem aliases. It does not recover keys already removed. Keep the old encrypted
+key and env files outside the working tree.** Cleanup refuses to remove current
+project/shared keys, config and YAML inputs, including filesystem aliases. It does not recover keys already removed. Keep the old encrypted
 files until their original key is recovered; creating a replacement key is not
 recovery.
 

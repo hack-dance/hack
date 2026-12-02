@@ -10,7 +10,7 @@ CANDIDATE="$HOME/.hack-next/bin/hack-next"
 "$CANDIDATE" native setup
 ```
 
-Native is beta. Keep a copy of any data you care about; native does not move
+Native is a preview. Keep a copy of any data you care about; native does not move
 Compose volumes.
 
 For Postgres, use a TCP health check such as `pg_isready -h 127.0.0.1`. A
@@ -171,10 +171,10 @@ Get the SHA-256 with `shasum -a 256 /absolute/path/to/caddy`. Route URLs then
 carry the port, for example `https://<route host>:18443`. The Compose proxy
 keeps port 443 and its own hostnames.
 
-**Hostnames beside v4.** The project's existing route names (for example under
-`hack.local`) keep resolving to the Compose proxy, and DNS activation does not
-rename or copy routes. To open the native routes in a browser while v4 keeps its
-names, give each routed service a name under a separate suffix in the native
+**Hostnames beside the Compose proxy.** The project's existing route names (for
+example under `hack.local`) keep resolving to the Compose proxy, and DNS
+activation does not rename or copy routes. To open the native routes in a browser
+while Compose keeps its names, give each routed service a name under a separate suffix in the native
 adaptation, then activate that suffix:
 
 ```json

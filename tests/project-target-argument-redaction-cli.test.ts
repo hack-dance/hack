@@ -192,7 +192,7 @@ async function expectNoCanaryFileNames(canary: string): Promise<void> {
 }
 
 /** Register a `my-app` project (no runtime) in the temp HOME's registry. */
-async function registerMyApp(): Promise<void> {
+async function registerMyApp() {
   const base = requireRoot();
   const projectRoot = join(base, "my-app-repo");
   const projectDir = join(projectRoot, ".hack");
@@ -207,22 +207,19 @@ async function registerMyApp(): Promise<void> {
   );
   const registry = join(base, "home", ".hack", "projects.json");
   await mkdir(join(base, "home", ".hack"), { recursive: true });
+  const project = {
+    id: "my-app-id",
+    name: "my-app",
+    repoRoot: projectRoot,
+    projectDir,
+    projectDirName: ".hack",
+    createdAt: "2026-10-12T00:00:00Z",
+  };
   await writeFile(
     registry,
-    JSON.stringify({
-      version: 1,
-      projects: [
-        {
-          id: "my-app-id",
-          name: "my-app",
-          repoRoot: projectRoot,
-          projectDir,
-          projectDirName: ".hack",
-          createdAt: "2026-10-12T00:00:00Z",
-        },
-      ],
-    })
+    JSON.stringify({ version: 1, projects: [project] })
   );
+  return project;
 }
 
 /** Parse a `--json` listing into an object, or fail with the label. */
@@ -488,13 +485,14 @@ test(
 test(
   "projects --json never sends an unnameable --project filter to the daemon",
   async () => {
+    const registration = await registerMyApp();
     // A short state dir keeps the socket path under the platform limit.
     const hackHome = await mkdtemp(join(tmpdir(), "hkd-"));
     const socketPath = join(hackHome, "daemon", "hackd.sock");
     await mkdir(join(hackHome, "daemon"), { recursive: true });
     const requests: string[] = [];
-    // Stands in for hackd: same version, and it echoes `filter` like the real
-    // /v1/projects payload does.
+    // Match hackd's filter echo and include the registered row so the CLI
+    // accepts the cached response for the registered filter.
     const daemon = Bun.serve({
       unix: socketPath,
       fetch(request) {
@@ -504,17 +502,27 @@ test(
           return Response.json({ version: packageJson.version });
         }
         if (url.pathname === "/v1/projects") {
+          const filter = url.searchParams.get("filter");
           return Response.json({
             source: "fake-daemon",
-            filter: url.searchParams.get("filter"),
-            projects: [],
+            filter,
+            projects:
+              filter === registration.name
+                ? [
+                    {
+                      name: registration.name,
+                      project_id: registration.id,
+                      repo_root: registration.repoRoot,
+                      status: "stopped",
+                    },
+                  ]
+                : [],
           });
         }
         return Response.json({ error: "not_found" }, { status: 404 });
       },
     });
     try {
-      await registerMyApp();
       const run = async (project: string) => {
         const result = await runHack({
           args: ["projects", "--json", "--project", project],

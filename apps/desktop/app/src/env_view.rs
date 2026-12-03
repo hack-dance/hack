@@ -1653,6 +1653,9 @@ mod tests {
 /// It opens the list of declarations: each service
 /// and the path an `env_ref` sits at. Read-only for now: declaring writes
 /// the config file and arrives with Config's edit model.
+/// The tallest the declarations list's service rows grow before scrolling.
+const DECLARATIONS_MAX_H: f32 = 320.;
+
 /// Chips shown in the cell; the rest are a count, all are in the list.
 const INLINE_CHIPS: usize = 2;
 
@@ -1737,6 +1740,14 @@ fn declared_by_cell(
                         .text_color(p.text_primary)
                         .child(format!("{key} is declared by")),
                 );
+            // The service rows scroll inside a bounded list, so every
+            // declaration stays reachable with many services.
+            let mut services = div()
+                .id("env-declarations-rows")
+                .max_h(px(DECLARATIONS_MAX_H))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
             for (service, paths) in &rows {
                 let declared = !paths.is_empty();
                 // Undeclared: where an env_ref for this key would go.
@@ -1745,7 +1756,7 @@ fn declared_by_cell(
                 } else {
                     vec![format!("services.{service}.environment.{key}")]
                 };
-                list = list.child(
+                services = services.child(
                     div()
                         .min_h(px(28.))
                         .flex()
@@ -1787,6 +1798,7 @@ fn declared_by_cell(
                         ),
                 );
             }
+            list = list.child(services);
             list.test_support().child(
                 div()
                     .pt(space::S2)

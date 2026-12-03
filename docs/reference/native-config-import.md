@@ -47,6 +47,9 @@ That check uses the same basic build mapping as this preview.
 | `healthcheck.test: [CMD, executable, ...args]` with authored positive `interval`, `timeout`, `retries` | Native exec readiness; complete argument dollar pairs decode once, and the compiler validates timings |
 | File-only top-level `configs` and `secrets` | Checkout-relative native file declarations, rebased from the known `.hack` Compose source directory |
 | Explicit service `configs` and `secrets` grants | Native read-only file mounts with canonical Linux targets and normalized `0444` permission intent |
+| `min_cli_version`, `dev_host`, `internal`, `oauth`, `sessions`, `logs`, `tools`, `requires`, `native`, `localDirectories` | In the import preview, the same top-level native key. Known sub-keys map exactly; an unknown sub-key stays its own `unsupported_field` refusal. `min_cli_version`, `tools`, `requires` and `dev_host` convert, because native projects apply them as legacy does (`dev_host` as the same top-level key, not folded into `routes.origin`). Each other key currently refuses with `native_application_pending` (keeping its target) until native projects apply that setting, so a project that uses one does not convert yet |
+| `compose` (Compose start/stop budgets) | Refused with `compose_budgets_not_carried`: the budgets change how the project starts and stops, and the native file has no key for them yet |
+| `remotes` | Refused with `remotes_unsupported`: remotes are unsupported in v5, so remove the key to convert. An empty map is dropped (`empty_remotes_dropped`) |
 
 Names in this slice use lowercase letters, digits and single hyphen separators.
 Overlay aliases additionally accept ASCII case, underscores and spaces and apply
@@ -73,7 +76,7 @@ preview incomplete.
 
 Every unknown field remains a refusal, including fields in inactive profiles.
 Advanced builds, volumes/bind mounts, other network shapes, ports, other labels,
-routes, host/lifecycle settings, `env_file`, deployment options and extensions
+routes, host/lifecycle, `env_file`, deployment options and extensions
 are outside the first slice. They cannot be silently omitted from a complete
 conversion.
 

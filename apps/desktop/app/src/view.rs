@@ -147,6 +147,8 @@ pub struct HackApp {
     pub(crate) archived_open: bool,
     /// The Files side panel is open (Cmd-B); kept across tabs.
     pub(crate) files_panel_open: bool,
+    pub(crate) files_panel: crate::files_panel::FilesPanel,
+    pub(crate) files_filter: Entity<InputState>,
     /// The Services tab's filter field and its lowercased text.
     pub(crate) service_filter: Entity<InputState>,
     pub(crate) service_filter_text: String,
@@ -244,6 +246,17 @@ impl HackApp {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search projects, branches, services")
         });
+        let files_filter = crate::files_panel::new_filter(window, cx);
+        cx.subscribe(
+            &files_filter,
+            |this: &mut HackApp, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.files_panel.filter = state.read(cx).value().trim().to_owned();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         let service_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter services"));
         cx.subscribe(
@@ -291,6 +304,8 @@ impl HackApp {
             sidebar_menu: None,
             archived_open: false,
             files_panel_open: false,
+            files_panel: Default::default(),
+            files_filter,
             service_filter,
             service_filter_text: String::new(),
             show_exited: false,
@@ -1983,25 +1998,36 @@ impl HackApp {
             .when(!maximized, |col| {
                 col.child(self.project_tabs(list, d, ui, cx))
                     .children(notice)
+            })
+            .child(
+                // The Files panel runs the full height under the tabs, beside
+                // both the tab body and the log drawer.
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
                             .flex()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .pt(space::S6)
-                                    .child(body),
-                            )
-                            .children(files),
+                            .flex_col()
+                            .when(!maximized, |col| {
+                                col.child(
+                                    div()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .flex()
+                                        .flex_col()
+                                        .pt(space::S6)
+                                        .child(body),
+                                )
+                            })
+                            .children(panel),
                     )
-            })
-            .children(panel)
+                    .children(files),
+            )
     }
 
     /// The Services toolbar: a filter field on the left, Add service on
@@ -2145,47 +2171,6 @@ impl HackApp {
                 .text_color(p.text_muted)
                 .children(lines)
         })
-    }
-
-    /// The Files side panel, 264 px, beside the tab body (Cmd-B).
-    fn files_side_panel(
-        &mut self,
-        d: &DetailView,
-        ui: &Ui,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = ui.p;
-        div()
-            .id("files-panel")
-            .w(px(264.))
-            .flex_none()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .h(px(36.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .px(space::S6)
-                    .type_step(text::BODY_STRONG)
-                    .text_color(p.text_primary)
-                    .child("Files")
-                    .child(div().flex_1())
-                    .child(self.project_files_picker(d, cx)),
-            )
-            .child({
-                let view = self.project_files(d, ui, window, cx);
-                // The narrow layout: list above preview, no size/age columns.
-                self.set_files_pane_stacked(true, cx);
-                view.px(space::S6)
-            })
-            .into_any_element()
     }
 
     /// Shown, never acted on, once an action has run past

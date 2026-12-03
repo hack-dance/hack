@@ -29,7 +29,12 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password
 security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 identity=$(security find-identity -v -p codesigning "$keychain" |
   awk -v team="($APPLE_TEAM_ID)\"" '!selected && /"Developer ID Application: / && $NF == team {print $2; selected = 1}')
-[[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]
+# An explicit exit: the macOS runners run this under the system bash 3.2, where
+# a failed [[ ]] on its own line does not stop a `set -e` script.
+if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+  echo "No valid Developer ID Application identity for the requested team" >&2
+  exit 1
+fi
 sign=(--force --timestamp --options runtime --sign "$identity" --keychain "$keychain")
 
 codesign "${sign[@]}" --entitlements "$scripts/cli.entitlements" "$release/hack"

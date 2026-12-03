@@ -485,10 +485,15 @@ impl CliRunner {
     ) -> Command {
         use std::os::unix::process::CommandExt;
         let mut cmd = Command::new(program);
-        cmd.args(args);
+        // `--path <root>` is an option: it goes before a `--` separator,
+        // never after it, where the CLI would read it as two more operands
+        // (`hack files ls … -- <service> <path>` failed with E_USAGE).
+        let options_end = args.iter().position(|a| *a == "--").unwrap_or(args.len());
+        cmd.args(&args[..options_end]);
         if let Some(p) = path {
             cmd.arg("--path").arg(p);
         }
+        cmd.args(&args[options_end..]);
         if self.clear_env {
             cmd.env_clear();
         }
@@ -2206,6 +2211,56 @@ mod tests {
             .run_raw(&["x"], None, T)
             .unwrap();
         assert_eq!(stripped, "unset|unset|unset|1");
+    }
+
+    #[test]
+    fn the_checkout_path_goes_before_a_double_dash() {
+        let runner = CliRunner::new("/example/hack");
+        let argv = |args: &[&str], path: Option<&Path>| {
+            runner
+                .command(args, path, &runner.program.clone())
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let root = Path::new("/work/msp");
+        assert_eq!(
+            argv(
+                &[
+                    "files",
+                    "ls",
+                    "--json",
+                    "--expect-compose-project",
+                    "msp",
+                    "--",
+                    "admin",
+                    "/"
+                ],
+                Some(root)
+            ),
+            [
+                "files",
+                "ls",
+                "--json",
+                "--expect-compose-project",
+                "msp",
+                "--path",
+                "/work/msp",
+                "--",
+                "admin",
+                "/"
+            ]
+        );
+        // Without a separator the root still goes last.
+        assert_eq!(
+            argv(&["logs", "--json"], Some(root)),
+            ["logs", "--json", "--path", "/work/msp"]
+        );
+        // Only the first `--` separates; a later one is an operand.
+        assert_eq!(
+            argv(&["exec", "--", "sh", "--"], Some(root)),
+            ["exec", "--path", "/work/msp", "--", "sh", "--"]
+        );
     }
 
     #[test]

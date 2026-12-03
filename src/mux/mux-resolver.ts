@@ -1,4 +1,5 @@
 import type { ProjectContext } from "../lib/project.ts";
+import type { ProjectSettings } from "../lib/project-settings.ts";
 
 import type { MuxBackend, MuxBackendName } from "./mux-backend.ts";
 import { resolveSessionsMuxMode, type SessionsMuxMode } from "./mux-config.ts";
@@ -16,8 +17,12 @@ export function getMuxBackends(): ReadonlyMap<MuxBackendName, MuxBackend> {
 
 export async function resolveMux(opts: {
   readonly project?: ProjectContext | null;
+  readonly settings?: Pick<ProjectSettings, "sessions"> | null;
 }): Promise<ResolvedMux> {
-  const mode = await resolveSessionsMuxMode({ project: opts.project });
+  const mode = await resolveSessionsMuxMode({
+    project: opts.project,
+    settings: opts.settings,
+  });
   return { mode, backends: getMuxBackends() };
 }
 

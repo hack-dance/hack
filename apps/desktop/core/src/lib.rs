@@ -11,6 +11,7 @@
 //! The app holds no credentials. It saves window preferences and keeps stats
 //! history for the current session. Every action is one CLI command.
 
+pub mod checkout_tree;
 pub mod cli_choice;
 pub mod config;
 pub mod config_form;

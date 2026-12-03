@@ -42,6 +42,16 @@ impl HackApp {
         cx.notify();
     }
 
+    /// Paths of Hack files with uncommitted changes, relative to the checkout.
+    pub(crate) fn changes_files(&self) -> Vec<String> {
+        self.changes
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(|report| report.files.iter().map(|f| f.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
     /// Hack files with uncommitted changes, once Git status was read.
     pub(crate) fn changes_count(&self) -> usize {
         self.changes

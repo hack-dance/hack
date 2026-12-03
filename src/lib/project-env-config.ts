@@ -551,7 +551,8 @@ export async function ensureHackDirGitignore(opts: {
   readonly checkWriteAccess?: HackDirGitignoreWriteAccess;
 }): Promise<HackDirGitignoreEnsureResult> {
   await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await ensureDirForWrite(opts.projectDir);
+  // Owner-only write, whatever the umask: Hack never creates a group-writable .hack.
+  await ensureDirForWrite(opts.projectDir, 0o755);
   await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
   const options = hackDirGitignoreFileOptions({ projectDir: opts.projectDir });
   const current = await readReplaceablePrivateFile(options);
@@ -6507,7 +6508,7 @@ async function writeProjectEnvKeyFile(opts: {
   readonly keyText: string;
 }): Promise<string> {
   await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
-  await ensureDirForWrite(dirname(opts.path));
+  await ensureDirForWrite(dirname(opts.path), 0o755);
   await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
   const published = await publishPrivateFileExclusive({
     path: opts.path,

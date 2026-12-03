@@ -534,6 +534,40 @@ export const STATIC_GUARD_TESTS: Readonly<Record<string, string>> = {
     "Scans generated guidance surfaces for policy drift",
 };
 
+/**
+ * Doctor tests that the platform pattern keeps on macOS although their checks
+ * are portable. A pull request that defers macOS would otherwise change
+ * Doctor's rows or wording without running them (HACK-2858: two green pull
+ * requests added rows and the exact row list failed only after both merged).
+ * Each passes on Linux; tests that need macOS skip themselves there.
+ * `tests/test-shard.test.ts` fails when a Doctor test file is left out.
+ */
+export const DOCTOR_OUTPUT_TESTS: Readonly<Record<string, string>> = {
+  "tests/doctor-adopted-generated-files.test.ts":
+    "generated-files warning for an adopted project, through the CLI",
+  "tests/doctor-browser-network.test.ts":
+    "browser network check with the platform passed in",
+  "tests/doctor-env-key.test.ts": "env key findings and repair text",
+  "tests/doctor-env-override-coverage.test.ts":
+    "managed env override coverage findings",
+  "tests/doctor-fix-noninteractive.test.ts":
+    "doctor --fix plan and refusals with the repairs mocked",
+  "tests/doctor-generated-files.test.ts": "tracked generated-file findings",
+  "tests/doctor-host-trust.test.ts":
+    "host TLS trust check against passed-in file and command results",
+  "tests/doctor-machine.test.ts": "machine mode refusals and audit rows",
+  "tests/doctor-metadata.test.ts": "check ids, scopes and offered repairs",
+  "tests/doctor-polling-fix-cli.test.ts": "polling repair through the CLI",
+  "tests/doctor-safe-fix.test.ts": "safe-fix selection through the CLI",
+  "tests/doctor-secret-integrity.test.ts":
+    "secret integrity findings with the keychain fallback disabled",
+  "tests/doctor-worktree.test.ts": "worktree secret key findings",
+  "tests/native-ca-doctor-cli.test.ts":
+    "exact native Doctor row list through the CLI; the Homebrew DNS case skips off macOS",
+  "tests/native-ca-doctor.test.ts":
+    "native CA inspection against passed-in results",
+};
+
 export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
   "tests/ci-symlink-temp.test.ts":
     "The fixed-list workflow is checked on both hosts, and exact Linux routing is checked on Linux.",
@@ -564,6 +598,7 @@ export const BOTH_POOL_FILES: Readonly<Record<string, string>> = {
     "portable open --json subprocess contract must gate light PRs; macOS hint behavior still needs macOS",
   "tests/env-desktop-requests.test.ts":
     "portable env list/overlay refusal contracts must gate light PRs; the file matches PLATFORM_SENSITIVE_SOURCE only because it sets HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK",
+  ...DOCTOR_OUTPUT_TESTS,
 };
 
 /** Parse a layout name, refused closed. */

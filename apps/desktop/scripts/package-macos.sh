@@ -42,7 +42,9 @@ plutil -lint "$contents/Info.plist"
 cp "$inputs"/{LICENSE,README.md,LICENSE-GHOSTTY,LICENSE-Hack} "$contents/Resources/"
 
 # Import the CI identity into a run-local keychain. Restrict selection to the
-# requested team's Developer ID Application identity in that keychain.
+# requested team's Developer ID Application identity in that keychain. The
+# export can hold more than one valid identity for the team (a renewed
+# certificate beside the old one); take the first.
 umask 077
 keychain="$work/signing.keychain-db"
 password=$(openssl rand -hex 32)
@@ -56,8 +58,13 @@ rm "$work/identity.p12"
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
 security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
 identity=$(security find-identity -v -p codesigning "$keychain" | \
-  awk -v team="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && $NF == team {print $2}')
-[[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]
+  awk -v team="($APPLE_TEAM_ID)\"" '!selected && /"Developer ID Application: / && $NF == team {print $2; selected = 1}')
+# An explicit exit: the macOS runners run this under the system bash 3.2, where
+# a failed [[ ]] on its own line does not stop a `set -e` script.
+if ! [[ "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+  echo "No valid Developer ID Application identity for the requested team" >&2
+  exit 1
+fi
 sign=(--force --timestamp --sign "$identity" --keychain "$keychain")
 
 notarize() {

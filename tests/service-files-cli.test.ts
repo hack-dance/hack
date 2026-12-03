@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { INSPECT } from "../src/lib/service-files.ts";
 import { machineData, machineError } from "./helpers/machine-output.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -450,4 +451,45 @@ test.each([
       { path: "/app/local-name.txt", source: "container", hostPath: null },
     ],
   });
+}, 60_000);
+
+test("the inspect template reads every optional field with index", () => {
+  // A missing map key is a template error, and Docker omits empty fields:
+  // a container with no configured mounts made `docker inspect` fail.
+  for (const field of [
+    'index . "Mounts"',
+    'index .HostConfig "Binds"',
+    'index .HostConfig "Mounts"',
+    'index .HostConfig "Tmpfs"',
+  ]) {
+    expect(INSPECT).toContain(field);
+  }
+  expect(INSPECT).not.toMatch(/\{\{json \.(Mounts|HostConfig\.\w+)\}\}/);
+});
+
+test("files ls works for a container whose inspect has no mounts at all", async () => {
+  await writeFile(
+    join(root, "replicas"),
+    JSON.stringify({
+      project: "files-test--branch",
+      workingDir: join(project, ".hack"),
+      state: "running",
+      service: "api",
+      oneOff: "False",
+      id: firstReplica,
+      number: "1",
+      mounts: null,
+      configured: null,
+      binds: null,
+      tmpfs: null,
+    })
+  );
+  const result = await run({
+    operation: "ls",
+    path: ".",
+    output: `${directory}/app/server.js\x0081a4:6:32\0`,
+  });
+  expect(result.exitCode, result.stdout).toBe(0);
+  const data = machineData(result.stdout, "hack.files.v1");
+  expect(data.entry).toMatchObject({ path: "/app", source: "container" });
 }, 60_000);

@@ -262,6 +262,7 @@ import {
   requireNativeSourceWithinLimit,
 } from "./native-project-source-size.ts";
 import { requireNativeStaticStartReview } from "./native-project-start-preflight.ts";
+import { waitPublishedPortsForward } from "./native-published-port-ready.ts";
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   reportNativeManagedRestartNotices,
@@ -549,6 +550,11 @@ type Dependencies = {
   classifyLostProvider: typeof classifyNativeLostProvider;
   /** How long a start waits for such an owner to go (HACK-2572). */
   endedBootOwnerWaitMs: number;
+  /**
+   * Waits until a real connection through every published loopback port
+   * reaches its service; the ready line and `--wait` follow it (HACK-2860).
+   */
+  publishedPorts: typeof waitPublishedPortsForward;
 };
 const DEFAULTS: Dependencies = {
   prepare: prepareNativeProjectInput,
@@ -587,6 +593,7 @@ const DEFAULTS: Dependencies = {
   watchPool: watchNativeStartPool,
   classifyLostProvider: classifyNativeLostProvider,
   endedBootOwnerWaitMs: NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
+  publishedPorts: waitPublishedPortsForward,
 };
 /**
  * Reports forwarded source names and unset-reference notices for active services.
@@ -4686,6 +4693,16 @@ async function startNativeProjectAttempt(
                 review.report.plan,
                 routes.services
               );
+              // A started container and a bound host publisher do not prove the
+              // service listens: ready waits for one connection to reach it.
+              const reached = await deps.publishedPorts({
+                ports: reviewedNativeLoopbackPorts(review.report.plan),
+                stopped: () =>
+                  serveSettled || httpsClosing || controller.signal.aborted,
+              });
+              if (!reached) {
+                return;
+              }
               progress({
                 phase: "all-ready",
                 elapsedMs: performance.now() - servicesRequestedAt,
@@ -4857,6 +4874,13 @@ async function startNativeProjectAttempt(
                     review.report.plan,
                     routes.services
                   );
+                  // `--wait` is ready only once each published port reaches its
+                  // service, not when its host publisher is bound (HACK-2860).
+                  await deps.publishedPorts({
+                    ports: reviewedNativeLoopbackPorts(review.report.plan),
+                    stopped: () => controller.signal.aborted,
+                  });
+                  requireActiveStartup(controller.signal);
                 }
                 if (httpsFailure) {
                   throw httpsFailure;

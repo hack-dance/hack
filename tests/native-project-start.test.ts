@@ -8,6 +8,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NATIVE_ENDED_BOOT_OWNER_NOTICE } from "../src/backends/native-ended-boot-owner.ts";
@@ -1924,6 +1925,159 @@ test("a started return reports the published loopback address before publisher o
     })
   ).toBe(0);
   expect(closingAddresses).toEqual([`127.0.0.1:${published}`]);
+});
+
+/**
+ * A published port whose host side accepts at once but, like the native
+ * publisher and guest relay before the service listens, closes each
+ * connection without a byte until `forwarding` is set (HACK-2860). It binds
+ * only in `bind()`, from the owner's serve, as the real publisher does after
+ * the start's free-port preflight.
+ */
+async function acceptingBeforeForwarding() {
+  const probe = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(),
+  });
+  const port = probe.port!;
+  await probe.stop(true);
+  const state = { forwarding: false };
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => undefined);
+    if (!state.forwarding) {
+      socket.end();
+    }
+  });
+  return {
+    port,
+    state,
+    bind: () =>
+      new Promise<void>((resolve) =>
+        server.listen(port, "127.0.0.1", () => resolve())
+      ),
+    close: async () => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  };
+}
+
+function withPublishedPort(
+  opts: Awaited<ReturnType<typeof fixture>>["opts"],
+  publisher: Awaited<ReturnType<typeof acceptingBeforeForwarding>>
+): void {
+  const review = opts.dependencies.review!;
+  opts.dependencies.review = (request) =>
+    review({
+      ...request,
+      run: (reviewed) =>
+        request.run({
+          ...reviewed,
+          report: {
+            plan: {
+              enrollment_compatible: true,
+              services: {
+                web: {
+                  active: true,
+                  ports: [
+                    {
+                      protocol: "tcp",
+                      proposed_host_ip: "127.0.0.1",
+                      published: publisher.port,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+    });
+  const serve = opts.dependencies.serve!;
+  opts.dependencies.serve = async (args) => {
+    // Bound and observed, as at the owner's started line; not yet forwarding.
+    await publisher.bind();
+    setTimeout(() => {
+      publisher.state.forwarding = true;
+    }, 300);
+    return await serve(args);
+  };
+}
+
+test("All services ready waits for a request through the published port to reach the service", async () => {
+  const { opts } = await fixture(false);
+  const port = await acceptingBeforeForwarding();
+  try {
+    withPublishedPort(opts, port);
+    const controller = new AbortController();
+    const original = opts.dependencies.serve;
+    let allReady: () => void = () => undefined;
+    const sawAllReady = new Promise<void>((resolve) => {
+      allReady = resolve;
+    });
+    opts.dependencies.serve = async (args) => {
+      await original?.(args);
+      // The owner runs on; the ready line may only follow forwarding.
+      await Promise.race([sawAllReady, Bun.sleep(5000)]);
+      controller.abort();
+      throw new Error("cancelled after all-ready");
+    };
+    const progress: { phase: string; forwarding: boolean }[] = [];
+    expect(
+      await startNativeProject({
+        ...opts,
+        waitForReady: false,
+        signal: controller.signal,
+        onProgress: (event) => {
+          progress.push({
+            phase: event.phase,
+            forwarding: port.state.forwarding,
+          });
+          if (event.phase === "all-ready") {
+            allReady();
+          }
+        },
+      })
+    ).toBe(130);
+    const line = progress.find((event) => event.phase === "all-ready");
+    expect(line).toEqual({ phase: "all-ready", forwarding: true });
+  } finally {
+    await port.close();
+  }
+});
+
+test("up --wait reports ready only once the published port reaches the service", async () => {
+  const { opts } = await fixture(false);
+  const port = await acceptingBeforeForwarding();
+  try {
+    withPublishedPort(opts, port);
+    const progress: { phase: string; forwarding: boolean }[] = [];
+    expect(
+      await startNativeProject({
+        ...opts,
+        waitForReady: true,
+        onProgress: (event) => {
+          progress.push({
+            phase: event.phase,
+            forwarding: port.state.forwarding,
+          });
+        },
+      })
+    ).toBe(0);
+    expect(progress.find((event) => event.phase === "ready")).toEqual({
+      phase: "ready",
+      forwarding: true,
+    });
+  } finally {
+    await port.close();
+  }
 });
 
 test("projects without managed values omit the private environment envelope", async () => {

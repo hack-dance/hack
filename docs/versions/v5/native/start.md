@@ -197,7 +197,10 @@ launchers if requested. After an uncertain outcome, inspect
 
 Native `up`, `up --detach` and `up --json` return once every container has started;
 the closing line counts the routes still warming, and `--json` says
-`readiness: "warming"`. `up --wait` returns once every service is ready and every route answers.
+`readiness: "warming"`. `up --wait` returns once every service is ready, every route answers
+and a connection through each published loopback port reaches its service. The foreground
+"All services ready" line waits for the same checks. A port that accepts a connection but
+closes it without reaching the service is still warming.
 `up.after` hooks run at started: a hook that calls a project URL needs `--wait`.
 `hack exec` and `hack run` wait for ready on their own; `hack open` does not.
 A service that fails after `up` returned stops the run with its data retained;

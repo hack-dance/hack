@@ -99,8 +99,6 @@ enum CliState {
     Checked {
         at: SystemTime,
         result: CliCheck,
-        /// The check ran on the saved file, not a draft.
-        after_save: bool,
     },
 }
 
@@ -199,16 +197,10 @@ impl ConfigPane {
             Some(buffer) if buffer.format() == Format::Json => validate::check(buffer.draft()),
             _ => Vec::new(),
         };
-        // A draft check is about one draft; a new draft needs a new one.
-        if matches!(
-            self.cli,
-            CliState::Checked {
-                after_save: false,
-                ..
-            } | CliState::Checking
-        ) {
-            self.cli = CliState::Idle;
-        }
+        // A CLI result is about the text it checked: a draft before save or
+        // the saved file after. Once the draft changes, it no longer applies
+        // and must not keep Save off for a fix.
+        self.cli = CliState::Idle;
     }
 
     fn all_issues(&self) -> Vec<Issue> {
@@ -571,7 +563,6 @@ impl HackApp {
                 app.config.cli = CliState::Checked {
                     at: SystemTime::now(),
                     result,
-                    after_save: false,
                 };
                 cx.notify();
             });
@@ -595,7 +586,6 @@ impl HackApp {
                 app.config.cli = CliState::Checked {
                     at: SystemTime::now(),
                     result,
-                    after_save: true,
                 };
                 cx.notify();
             });
@@ -2136,7 +2126,6 @@ mod tests {
                 line: Some(3),
                 message: "Use a project name.".into(),
             }]),
-            after_save: false,
         };
         assert!(!pane.can_save());
         assert!(pane.section_has_error(Section::Settings));
@@ -2145,6 +2134,28 @@ mod tests {
             .set_text("{\n  \"schema_version\": 1,\n  \"name\": \"acme-x\"\n}\n");
         pane.refresh_issues();
         assert!(matches!(pane.cli, CliState::Idle));
+        assert!(pane.can_save());
+    }
+
+    #[test]
+    fn a_problem_found_after_save_stops_blocking_once_the_draft_changes() {
+        let mut pane = pane_with("{\n  \"name\": \"acme-web\"\n}\n");
+        pane.cli = CliState::Checked {
+            at: SystemTime::now(),
+            result: CliCheck::Problems(vec![Issue {
+                layer: validate::Layer::Cli,
+                severity: Severity::Error,
+                path: None,
+                line: None,
+                message: "Expected valid Compose YAML.".into(),
+            }]),
+        };
+        assert!(pane.blocks_save());
+        pane.buffer_mut()
+            .unwrap()
+            .set_text("{\n  \"name\": \"acme-web-2\"\n}\n");
+        pane.refresh_issues();
+        assert!(!pane.blocks_save());
         assert!(pane.can_save());
     }
 

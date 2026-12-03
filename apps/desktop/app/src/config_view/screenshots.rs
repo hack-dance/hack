@@ -147,7 +147,6 @@ fn setup(app: &mut HackApp, frame: &str) {
             app.config.cli = CliState::Checked {
                 at: SystemTime::now(),
                 result: CliCheck::Valid,
-                after_save: true,
             };
             app.config.section = Section::Overview;
         }

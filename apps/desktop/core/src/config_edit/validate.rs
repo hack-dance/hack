@@ -272,47 +272,44 @@ impl Checker<'_> {
     /// silences; when that is a read-only startup entry, flag the editable
     /// step that took its name instead.
     fn process_names(&mut self) {
-        let mut order: Vec<(JsonPath, String, bool)> = Vec::new();
-        let named = |root: &Node, path: JsonPath| {
-            if root.get(&path.key("name")).is_some() {
-                path.key("name")
-            } else {
-                path
-            }
-        };
+        let root = self.root;
+        // Arrays are read once, then indexed.
+        let items = |array: &JsonPath| root.get(array).map(Node::items).unwrap_or_default();
+        let mut order: Vec<(JsonPath, &Node, String, bool)> = Vec::new();
         let hooks = JsonPath::parse("/lifecycle/up/before");
-        for (index, name) in lifecycle_hook_names(self.root) {
-            order.push((named(self.root, hooks.index(index)), name, false));
+        let hook_items = items(&hooks);
+        for (index, name) in lifecycle_hook_names(root) {
+            let (path, node) = named_entry(&hooks, hook_items, index);
+            order.push((path, node, name, false));
         }
         let processes = JsonPath::parse("/lifecycle/processes");
-        let count = self
-            .root
-            .get(&processes)
-            .map_or(0, |node| node.items().len());
-        for index in 0..count {
-            let path = processes.index(index).key("name");
-            if let Some(name) = self
-                .root
-                .get(&path)
-                .and_then(Node::as_str)
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-            {
-                order.push((path, name.to_owned(), false));
+        for (index, process) in items(&processes).iter().enumerate() {
+            let Some(node) = process.get(&JsonPath::parse("/name")) else {
+                continue;
+            };
+            if let Some(name) = node.as_str().map(str::trim).filter(|name| !name.is_empty()) {
+                order.push((
+                    processes.index(index).key("name"),
+                    node,
+                    name.to_owned(),
+                    false,
+                ));
             }
         }
         let startup = JsonPath::parse("/startup");
-        for (index, name) in startup_process_names(self.root) {
-            order.push((named(self.root, startup.index(index)), name, true));
+        let startup_items = items(&startup);
+        for (index, name) in startup_process_names(root) {
+            let (path, node) = named_entry(&startup, startup_items, index);
+            order.push((path, node, name, true));
         }
         let mut first: HashMap<&str, usize> = HashMap::new();
         let mut flagged: HashSet<usize> = HashSet::new();
-        for (at, (_, name, from_startup)) in order.iter().enumerate() {
+        for (at, (_, _, name, from_startup)) in order.iter().enumerate() {
             let Some(&earlier) = first.get(name.as_str()) else {
                 first.insert(name, at);
                 continue;
             };
-            let earlier_startup = order[earlier].2;
+            let earlier_startup = order[earlier].3;
             let (target, message) = if *from_startup && !earlier_startup {
                 (
                     earlier,
@@ -324,7 +321,8 @@ impl Checker<'_> {
                 (at, format!("Another process is already called {name}."))
             };
             if flagged.insert(target) {
-                self.error(order[target].0.clone(), message);
+                let (path, node, ..) = &order[target];
+                self.error_at(path.clone(), Some(node), message);
             }
         }
     }
@@ -426,28 +424,28 @@ impl Checker<'_> {
             }
         }
         // The CLI skips a process without a name (parseLifecycleProcess).
+        // A clash in the supervisor's namespace is checked below with the
+        // hooks and startup entries.
         let processes = JsonPath::parse("/lifecycle/processes");
-        let count = self
-            .root
-            .get(&processes)
-            .map_or(0, |node| node.items().len());
-        // Name a process needs; a clash in the supervisor's namespace is
-        // checked below with the hooks and startup entries.
-        for index in 0..count {
-            let path = processes.index(index);
-            let named = self
-                .root
-                .get(&path.key("name"))
+        let root = self.root;
+        let items = root.get(&processes).map(Node::items).unwrap_or_default();
+        for (index, process) in items.iter().enumerate() {
+            let name = process.get(&JsonPath::parse("/name"));
+            if name
                 .and_then(Node::as_str)
-                .is_some_and(|name| !name.trim().is_empty());
-            if !named {
-                let at = if self.root.get(&path.key("name")).is_some() {
-                    path.key("name")
-                } else {
-                    path
-                };
-                self.error(at, "Add a name. Hack skips a process without one.");
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                continue;
             }
+            let (at, node) = match name {
+                Some(name) => (processes.index(index).key("name"), name),
+                None => (processes.index(index), process),
+            };
+            self.error_at(
+                at,
+                Some(node),
+                "Add a name. Hack skips a process without one.",
+            );
         }
         self.process_names();
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
@@ -632,6 +630,16 @@ pub fn read_result(stdout: &str) -> CliCheck {
 /// Errors block Save; warnings don't.
 pub fn blocks_save(issues: &[Issue]) -> bool {
     issues.iter().any(|issue| issue.severity == Severity::Error)
+}
+
+/// Where an issue about entry `index` of `array` points: its `name` if
+/// written, else the entry itself.
+fn named_entry<'n>(array: &JsonPath, items: &'n [Node], index: usize) -> (JsonPath, &'n Node) {
+    let entry = &items[index];
+    match entry.get(&JsonPath::parse("/name")) {
+        Some(name) => (array.index(index).key("name"), name),
+        None => (array.index(index), entry),
+    }
 }
 
 /// The names the CLI starts persistent legacy `lifecycle.up.before` hooks
@@ -872,8 +880,11 @@ mod tests {
         let processes: Vec<String> = (0..n)
             .map(|i| format!("{{\"name\": \"p{i}\", \"command\": \"x\"}}"))
             .collect();
+        // Many top-level keys too: no entry is looked up from the root.
+        let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
         let text = format!(
-            "{{\"lifecycle\": {{\"up\": {{\"before\": [{}]}}, \"processes\": [{}, {{\"name\": \"h7\", \"command\": \"y\"}}]}}}}",
+            "{{{}, \"lifecycle\": {{\"up\": {{\"before\": [{}]}}, \"processes\": [{}, {{\"name\": \"h7\", \"command\": \"y\"}}, {{\"command\": \"z\"}}]}}}}",
+            keys.join(","),
             hooks.join(","),
             processes.join(",")
         );
@@ -882,9 +893,10 @@ mod tests {
         let found = messages(&text);
         let steps = super::super::lifecycle::read(&root, DocKind::Legacy);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert_eq!(found[0].0, format!("/lifecycle/processes/{n}/name"));
-        assert_eq!(steps.len(), 2 * n + 1);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].0, format!("/lifecycle/processes/{}", n + 1));
+        assert_eq!(found[1].0, format!("/lifecycle/processes/{n}/name"));
+        assert_eq!(steps.len(), 2 * n + 2);
     }
 
     #[test]

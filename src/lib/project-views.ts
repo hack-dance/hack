@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import { YAML } from "bun";
 import { readAuthoredProjectEngine } from "../cli/runtime-engine-selection.ts";
 import {
-  HACK_PROJECT_DIR_PRIMARY,
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
   PROJECT_ENV_FILENAME,
@@ -68,7 +67,7 @@ import {
 } from "./project.ts";
 import {
   assertLegacyProjectInputFamily,
-  NATIVE_PROJECT_FILENAME,
+  nativeProjectFileAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import { normalizeProjectName } from "./project-name.ts";
@@ -477,13 +476,12 @@ async function buildRegisteredProjectView(opts: {
     if (error.code !== "E_NATIVE_PROJECT_UNSUPPORTED") {
       return view;
     }
-    const configuredEngine = await readAuthoredProjectEngine(
-      resolve(
-        registration.repoRoot,
-        HACK_PROJECT_DIR_PRIMARY,
-        NATIVE_PROJECT_FILENAME
-      )
-    ).catch(() => undefined);
+    // The selected native file: hack.project.json or a native hack.config.json.
+    const configuredEngine = await nativeProjectFileAtRoot({
+      projectRoot: registration.repoRoot,
+    })
+      .then((file) => (file ? readAuthoredProjectEngine(file) : undefined))
+      .catch(() => undefined);
     return { ...view, configuredEngine };
   }
   const { projectDirOk } = catalog;

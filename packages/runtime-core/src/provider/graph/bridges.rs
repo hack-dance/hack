@@ -856,6 +856,7 @@ pub(super) fn admit_ready_service(
             run,
             selected: &selected,
             ready_service: scope,
+            initial_targets: Some(&targets),
         },
         &digest,
     )
@@ -1152,6 +1153,7 @@ pub(in crate::provider::graph) fn start_bridges(
             run,
             selected,
             ready_service: None,
+            initial_targets: None,
         },
         &digest,
     )
@@ -1205,6 +1207,9 @@ struct StartSelection<'a> {
     run: &'a str,
     selected: &'a [(u8, &'a str)],
     ready_service: Option<(&'a str, &'a str)>,
+    /// Targets already inspected under the same exclusive provider lease right before
+    /// reserving these slots; skips an immediate duplicate Docker inspection round-trip.
+    initial_targets: Option<&'a Targets>,
 }
 
 fn start_selected(
@@ -1219,6 +1224,7 @@ fn start_selected(
         run,
         selected,
         ready_service,
+        initial_targets,
     } = selection;
     let inspect = |services: &std::collections::BTreeSet<&str>| {
         inspect_targets_scoped(candidate, inspection, run, services, ready_service)
@@ -1251,8 +1257,15 @@ fn start_selected(
             .map(|(slot, _)| *slot)
             .collect::<Vec<_>>()
     };
-    let fenced = inspect(&services)?;
-    if !stale(&fenced).is_empty() {
+    let inspected;
+    let fenced = match initial_targets {
+        Some(targets) => targets,
+        None => {
+            inspected = inspect(&services)?;
+            &inspected
+        }
+    };
+    if !stale(fenced).is_empty() {
         return Err(error(
             "bridge_generation_stale",
             "Endpoint changed before relay startup.",
@@ -1431,6 +1444,56 @@ pub fn publish_bridge(
     )
 }
 
+fn validate_publication_upstream(
+    engine: &Engine<'_>,
+    resource: &Resource,
+    slot: u8,
+    a: &Assignment,
+    port: Option<u16>,
+    hostnames: &[String],
+) -> Result<std::path::PathBuf, CandidateError> {
+    if a.phase != "running"
+        || !a
+            .relay
+            .as_ref()
+            .is_some_and(|r| r.transport == relay::Transport::ReservationV1)
+        || resource.kind != Kind::Container
+        || resource.key != a.service
+    {
+        return Err(invalid());
+    }
+    let upstream_port = a.relay.as_ref().ok_or_else(invalid)?.port;
+    match a.loopback_port {
+        Some(loopback) => {
+            validate_loopback_publication(resource, loopback, upstream_port, port, hostnames)?;
+            super::super::publication::require_loopback_port_free(loopback.host_port)?;
+        }
+        None => {
+            validate_route_publication(resource.routing.as_ref(), upstream_port, port, hostnames)?
+        }
+    }
+    Ok(engine.guest().engine_socket()?.with_file_name(
+        std::path::Path::new(&engine.guest().socket_layout().bridge(slot))
+            .file_name()
+            .expect("fixed bridge basename"),
+    ))
+}
+
+/// Validate publication intent and resolve the host upstream socket for a slot just
+/// admitted under the caller's exclusive provider lease. Callers still run full
+/// [`publication_upstream`] revalidation before authorizing the publisher child.
+#[cfg(target_os = "macos")]
+pub(super) fn prepare_publication_upstream(
+    engine: &Engine<'_>,
+    resource: &Resource,
+    slot: u8,
+    assignment: &Assignment,
+    port: Option<u16>,
+    hostnames: &[String],
+) -> Result<std::path::PathBuf, CandidateError> {
+    validate_publication_upstream(engine, resource, slot, assignment, port, hostnames)
+}
+
 /// Revalidate the exact frontend and relay under the caller's provider lease.
 pub(super) fn publication_upstream(
     engine: &Engine<'_>,
@@ -1473,21 +1536,7 @@ pub(super) fn publication_upstream(
         .get(&format!("container:{}", a.service))
         .filter(|resource| resource.kind == Kind::Container && resource.key == a.service)
         .ok_or_else(invalid)?;
-    let upstream_port = a.relay.as_ref().ok_or_else(invalid)?.port;
-    match a.loopback_port {
-        Some(loopback) => {
-            validate_loopback_publication(resource, loopback, upstream_port, port, hostnames)?;
-            super::super::publication::require_loopback_port_free(loopback.host_port)?;
-        }
-        None => {
-            validate_route_publication(resource.routing.as_ref(), upstream_port, port, hostnames)?
-        }
-    }
-    Ok(engine.guest().engine_socket()?.with_file_name(
-        std::path::Path::new(&engine.guest().socket_layout().bridge(slot))
-            .file_name()
-            .expect("fixed bridge basename"),
-    ))
+    validate_publication_upstream(engine, resource, slot, a, port, hostnames)
 }
 
 fn stop_slot(

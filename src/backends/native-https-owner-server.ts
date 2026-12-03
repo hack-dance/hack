@@ -184,15 +184,17 @@ export async function verifyNativeHttpsLeaseGraph(
           signal: opts.signal,
         }),
     });
-  const status = await call(["runtime", "status", "--json"]);
-  if (
-    !isRecord(status) ||
-    status.phase !== "running" ||
-    status.process_alive !== true ||
-    status.guest_boot_id !== binding.pool.bootId
-  ) {
-    throw nativeHttpsOwnerRefused();
-  }
+  const checkStatus = async () => {
+    const status = await call(["runtime", "status", "--json"]);
+    if (
+      !isRecord(status) ||
+      status.phase !== "running" ||
+      status.process_alive !== true ||
+      status.guest_boot_id !== binding.pool.bootId
+    ) {
+      throw nativeHttpsOwnerRefused();
+    }
+  };
   const inspect = async () => {
     const value = await call([
       "graph",
@@ -220,16 +222,12 @@ export async function verifyNativeHttpsLeaseGraph(
       verifyCleanGraphObservations(value.receipt, value.observations);
     }
   };
-  await inspect();
+  await Promise.all([checkStatus(), inspect()]);
   if (phase === "release") {
-    const bridges = await call([
-      "graph",
-      "bridges",
-      "--run-id",
-      lease.run,
-      "--json",
+    const [bridges, claims] = await Promise.all([
+      call(["graph", "bridges", "--run-id", lease.run, "--json"]),
+      call(["runtime", "publication-hostnames", "--json"]),
     ]);
-    const claims = await call(["runtime", "publication-hostnames", "--json"]);
     if (
       !isRecord(bridges) ||
       bridges.run !== lease.run ||

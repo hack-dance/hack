@@ -42,21 +42,26 @@ impl Relay {
 }
 #[cfg(feature = "native-stream-relay")]
 pub(super) fn payload() -> Result<(String, String), CandidateError> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-    use std::io::Write;
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/stream-relay"));
-    let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
-    let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    zip.write_all(bytes).map_err(state::io)?;
-    let input = base64::engine::general_purpose::STANDARD.encode(zip.finish().map_err(state::io)?);
-    if input.len() > 48 * 1024 {
+    static PAYLOAD: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let payload = PAYLOAD.get_or_init(|| {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/stream-relay"));
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
+        let mut zip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        zip.write_all(bytes).expect("in-memory gzip write");
+        let input = base64::engine::general_purpose::STANDARD
+            .encode(zip.finish().expect("in-memory gzip finish"));
+        (hash, input)
+    });
+    if payload.1.len() > 48 * 1024 {
         return Err(error(
             "bridge_payload",
             "Relay exceeds bounded transport capacity.",
         ));
     }
-    Ok((hash, input))
+    Ok(payload.clone())
 }
 #[cfg(not(feature = "native-stream-relay"))]
 pub(super) fn payload() -> Result<(String, String), CandidateError> {
@@ -188,6 +193,11 @@ pub(super) fn operate_all(
     };
     if selected.is_empty() || (action == "start") != input.is_some() {
         return Err(error("bridge_relay", "Unsupported batch relay action."));
+    }
+    if selected.len() == 1 {
+        let (slot, assignment) = selected[0];
+        let _ = operate(engine, slot, assignment, action, input)?;
+        return Ok(());
     }
     let mut args = Vec::with_capacity(2 + selected.len() * 11);
     // Every slot in a batch shares one run; tests select fault scripts by run.

@@ -24,7 +24,8 @@ import {
 } from "./native-compose-inputs.ts";
 import {
   type HeldDirectory,
-  holdDirectory,
+  holdProjectDirectory,
+  isDirectoryModeRefusal,
   recheckDirectories,
   sameFile,
 } from "./native-compose-private-state.ts";
@@ -88,7 +89,7 @@ async function fileSource(opts: {
   for (const part of parts.slice(0, -1)) {
     parent = join(parent, part);
     if (!opts.directories.some((held) => held.path === parent)) {
-      opts.directories.push(await holdDirectory(parent, false));
+      opts.directories.push(await holdProjectDirectory(parent));
     }
   }
   return await holdNativeComposeFile({
@@ -211,8 +212,10 @@ function runtimeValues(
   if (!declared || typeof name !== "string") {
     return refuseNativeComposeFile();
   }
+  const devHost = result.plan.dev_host;
   return nativeAuthoredRuntimeMetadata({
     projectName: name,
+    ...(typeof devHost === "string" ? { devHost } : {}),
     declaredWorkloads: declared,
     routing: result.routing_resolution,
     selection,
@@ -283,7 +286,7 @@ export async function acquireNativeComposeFileSources(opts: {
     }
     assertNativeComposeFileSubset(prepared.input);
     await checkAuthority();
-    const checkout = await holdDirectory(prepared.projectRoot, false);
+    const checkout = await holdProjectDirectory(prepared.projectRoot);
     directories.push(checkout);
     if (!sameFile(checkout.info, binding.checkout)) {
       return refuseNativeComposeFile();
@@ -417,6 +420,9 @@ export async function acquireNativeComposeFileSources(opts: {
       error instanceof NativeConfigCompilerError &&
       error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
     ) {
+      throw error;
+    }
+    if (isDirectoryModeRefusal(error)) {
       throw error;
     }
     return refuseNativeComposeFile();

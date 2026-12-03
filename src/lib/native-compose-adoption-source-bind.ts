@@ -7,7 +7,8 @@ import {
 import { hasLegacyComposeGeneratedSources } from "./native-compose-adoption-projection.ts";
 import {
   type HeldDirectory,
-  holdDirectory,
+  holdProjectDirectory,
+  isDirectoryModeRefusal,
   recheckDirectories,
 } from "./native-compose-private-state.ts";
 import {
@@ -37,6 +38,12 @@ function refuse(): never {
   throw new Error(
     "Legacy source bind is unsupported, unsafe or changed; values omitted."
   );
+}
+/** A folder refused only for its mode keeps its named fix. */
+function keepDirectoryMode(error: unknown): void {
+  if (isDirectoryModeRefusal(error)) {
+    throw error;
+  }
 }
 function check(signal?: AbortSignal) {
   if (signal?.aborted) {
@@ -152,9 +159,8 @@ async function lease(opts: {
     for (const path of paths) {
       check(opts.signal);
       held.push(
-        await holdDirectory(
-          path === "." ? opts.root : join(opts.root, path),
-          false
+        await holdProjectDirectory(
+          path === "." ? opts.root : join(opts.root, path)
         )
       );
     }
@@ -232,8 +238,9 @@ async function lease(opts: {
       Object.defineProperty(result, key, { enumerable: false });
     }
     return Object.freeze(result);
-  } catch {
+  } catch (error: unknown) {
     await Promise.all(held.map((item) => item.file.close()));
+    keepDirectoryMode(error);
     refuse();
   }
 }
@@ -281,7 +288,8 @@ export async function acquireLegacyComposeSourceBind(opts: {
         } finally {
           await held.close();
         }
-      } catch {
+      } catch (error: unknown) {
+        keepDirectoryMode(error);
         refuse();
       }
     };
@@ -290,7 +298,8 @@ export async function acquireLegacyComposeSourceBind(opts: {
       Object.defineProperty(result, key, { enumerable: false });
     }
     return Object.freeze(result);
-  } catch {
+  } catch (error: unknown) {
+    keepDirectoryMode(error);
     refuse();
   }
 }
@@ -321,7 +330,8 @@ export async function holdSavedLegacyComposeSourceBind(opts: {
       composeText,
     }).candidate;
     return await lease({ root, candidate, proof: JSON.parse(proof), signal });
-  } catch {
+  } catch (error: unknown) {
+    keepDirectoryMode(error);
     refuse();
   }
 }

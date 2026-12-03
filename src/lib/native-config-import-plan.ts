@@ -31,6 +31,7 @@ import {
   legacyRoutingStorageDocument,
   mapLegacyComposeRouting,
 } from "./native-config-import-routing.ts";
+import { mapLegacySettings } from "./native-config-import-settings.ts";
 import {
   mapLegacyComposeSourceBindStorage,
   mapLegacyComposeStorage,
@@ -178,6 +179,7 @@ type NativeImportPurpose =
  * Completeness here describes mapping coverage; the preview owner separately requires
  * authoritative compiler validation before exposing a complete public preview.
  */
+
 function mapLegacyNativeInput(opts: {
   readonly configText: string;
   readonly composeText: string;
@@ -239,6 +241,12 @@ function mapLegacyNativeInput(opts: {
   }
   mapOverlay(context);
   mapWorktree(context);
+  // Convert preview only: adoption purposes keep their existing contracts
+  // (including routing's and branch storage's own dev_host/oauth handling)
+  // until the convert apply path is widened.
+  if (opts.purpose === "preview") {
+    mapLegacySettings({ config: config.value, candidate, mark, refuse });
+  }
   if (opts.purpose === "branch-storage-adoption") {
     if (
       typeof config.value.dev_host === "string" &&

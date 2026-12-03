@@ -2139,7 +2139,7 @@ async function sourceSizeFindings(opts: {
           ? (error as HackCliError).message
           : `Native source size could not be measured, so native up refuses before startup. ${detail}`,
         fix: over
-          ? "Reduce the selected project source (the message names its largest parts) or raise native.sourceLimitMiB in .hack/hack.config.json, then run this check again."
+          ? "Reduce the selected project source (the message names its largest parts) or raise native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json), then run this check again."
           : "Fix what the message names so native can measure the project source, then run this check again.",
       },
     ];

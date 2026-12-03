@@ -1824,7 +1824,7 @@ impl LiveSource {
                                 .then(|| exact_doctor_root(&t.repo_root))
                                 .flatten();
                             let result = if t.missing {
-                                Err("not checked (checkout missing)".into())
+                                Err(crate::doctor::NOT_CHECKED_MISSING.into())
                             } else if let Err(why) = supervisor {
                                 Err(format!("Could not run project Doctor because its lifecycle supervisor was refused: {why}"))
                             } else if timeout.is_zero() {
@@ -2049,6 +2049,8 @@ impl LiveSource {
         // Which checkout owns each branch instance, by canonical paths.
         for row in &mut projects.projects {
             row.resolve_branch_owners();
+            // Old temp checkouts and removed worktrees: archived, not listed.
+            row.mark_gone_checkouts(|path| Path::new(path).exists());
         }
         // Project views do not read native projects: `hack ps` does, one CLI
         // start each. Marked here, read by the caller.
@@ -4026,16 +4028,23 @@ esac
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        // The listed checkouts exist: a missing folder is archived and not read.
+        let roots = |text: &str| text.replace("/work/", &format!("{}/", dir.display()));
+        for name in ["svc", "nat"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            r#"#!/bin/sh
+            roots(
+                r#"#!/bin/sh
 case "$1" in
   version) echo '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}'  ;;
   projects) echo '{"runtime_ok":true,"projects":[{"name":"svc","status":"running","repo_root":"/work/svc"},{"name":"nat","status":"unavailable","repo_root":"/work/nat","input_diagnostic":{"code":"E_NATIVE_PROJECT_UNSUPPORTED","message":"m"}}]}' ;;
   ps) if [ "$HACK_RUNTIME_BACKEND" = native ]; then echo '{"ok":true,"data":{"backend":"native","status":"pending","items":[]}}'; else echo '{"ok":false,"error":{"code":"E_NATIVE_PROJECT_UNSUPPORTED","message":"m"}}'; exit 1; fi ;;
 esac
 "#,
+            ),
         );
         // Complete macOS first-launch scanning before the fake daemon's
         // bounded accept window starts. version --json has no fixture effects.
@@ -4045,9 +4054,10 @@ esac
             .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
             .version(Duration::from_secs(60))
             .unwrap();
-        let (daemon, server) = fake_daemon(
+        let listing = roots(
             r#"{"runtime_ok":true,"projects":[{"name":"svc","status":"running","repo_root":"/work/svc"},{"name":"nat","status":"unavailable","repo_root":"/work/nat","backend":"native"}]}"#,
         );
+        let (daemon, server) = fake_daemon(&listing);
         let src = LiveSource {
             cache: Default::default(),
             runner: fixture_runner(&hack)
@@ -6759,6 +6769,40 @@ exit 1
         let lines: Vec<String> = a.lines().map(str::to_owned).collect();
         let _ = std::fs::remove_file(dir.join("argv"));
         lines
+    }
+
+    #[test]
+    fn files_reads_put_the_checkout_before_the_service_and_path() {
+        let b = std::fs::canonicalize(base("files-argv")).expect("canonical test root");
+        let hack = argv_hack(&b);
+        let src = LiveSource::new(fixture_runner(&hack), None);
+        let target = crate::files::Target {
+            root: b.clone(),
+            branch: Some("feature-x".into()),
+            compose_project: "msp".into(),
+            service: "admin".into(),
+        };
+        // The fake CLI's reply is not a Files report; only the argv matters.
+        let _ = src.service_files(&target, crate::files::Read::List, "/app");
+        let root = b.to_string_lossy().into_owned();
+        assert_eq!(
+            argv(&b),
+            [
+                "files",
+                "ls",
+                "--json",
+                "--no-interactive",
+                "--branch",
+                "feature-x",
+                "--expect-compose-project",
+                "msp",
+                "--path",
+                root.as_str(),
+                "--",
+                "admin",
+                "/app",
+            ]
+        );
     }
 
     #[test]

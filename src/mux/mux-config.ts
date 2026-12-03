@@ -2,6 +2,7 @@ import { ClosedCliError } from "../lib/cli-result.ts";
 import { readGlobalConfig } from "../lib/config.ts";
 import type { ProjectContext } from "../lib/project.ts";
 import { readProjectConfig } from "../lib/project.ts";
+import type { ProjectSettings } from "../lib/project-settings.ts";
 
 export type SessionsMuxMode = "auto" | "tmux" | "zellij" | "none";
 
@@ -29,6 +30,8 @@ export function parseSessionsMuxMode(value: unknown): SessionsMuxMode | null {
 
 export async function resolveSessionsMuxMode(opts: {
   readonly project?: ProjectContext | null;
+  /** Settings already read through the either-format accessor (native projects). */
+  readonly settings?: Pick<ProjectSettings, "sessions"> | null;
 }): Promise<SessionsMuxMode> {
   const envRaw = (process.env.HACK_SESSIONS_MUX ?? "").trim();
   const envMode = parseSessionsMuxMode(envRaw);
@@ -36,12 +39,13 @@ export async function resolveSessionsMuxMode(opts: {
     return envMode;
   }
 
-  if (opts.project) {
-    const cfg = await readProjectConfig(opts.project);
-    const projectMode = parseSessionsMuxMode(cfg.sessions?.mux);
-    if (projectMode) {
-      return projectMode;
-    }
+  let projectSessions = opts.settings?.sessions;
+  if (!opts.settings && opts.project) {
+    projectSessions = (await readProjectConfig(opts.project)).sessions;
+  }
+  const projectMode = parseSessionsMuxMode(projectSessions?.mux);
+  if (projectMode) {
+    return projectMode;
   }
 
   const globalModeRaw = await readGlobalConfig({ path: "sessions.mux" });

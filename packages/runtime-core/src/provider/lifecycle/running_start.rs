@@ -200,23 +200,48 @@ fn verify_trees(
     let [smolvm_record, engine_record] =
         pins.map(|(_, pin)| artifact::verify_record(candidate, pin));
     let anchors = [smolvm_record?.tree_sha256, engine_record?.tree_sha256];
-    let metadata = pins
-        .map(|(_, pin)| tree_witness::qualified_digest(&artifact::tree_root(candidate, pin), None));
-    let [smolvm_metadata, engine_metadata] = metadata;
-    let metadata = [smolvm_metadata?, engine_metadata?];
     let rootfs = root(candidate).join("rootfs");
     reject_aliased_state(&rootfs)?;
     let marker = rootfs_marker(owner)?;
-    let rootfs_metadata = tree_witness::qualified_digest(&rootfs, Some(&marker))?;
+    let smolvm_root = artifact::tree_root(candidate, &artifact::SMOLVM);
+    let engine_root = artifact::tree_root(candidate, &artifact::ENGINE);
+    #[cfg(test)]
+    let fake_fs = tree_witness::current_fake_filesystem_type();
+    // SmolVM (~937 entries) and rootfs (~923 entries) dominate reattach metadata walks;
+    // walking rootfs beside SmolVM+engine halves wall time without changing any check.
+    let (smolvm_metadata, engine_metadata, rootfs_metadata) = std::thread::scope(|scope| {
+        let rootfs_walk = scope.spawn(|| {
+            #[cfg(test)]
+            tree_witness::fake_filesystem_type(fake_fs);
+            tree_witness::qualified_digest(&rootfs, Some(&marker))
+        });
+        let smolvm_metadata = tree_witness::qualified_digest(&smolvm_root, None);
+        let engine_metadata = tree_witness::qualified_digest(&engine_root, None);
+        let rootfs_metadata = match rootfs_walk.join() {
+            Ok(result) => result,
+            Err(_) => tree_witness::qualified_digest(&rootfs, Some(&marker)),
+        };
+        (smolvm_metadata, engine_metadata, rootfs_metadata)
+    });
+    let metadata = [smolvm_metadata?, engine_metadata?];
+    let rootfs_metadata = rootfs_metadata?;
     // Qualification shares each tree's metadata walk. If any tree crosses a filesystem
     // boundary, accept no witness and publish none, while retaining full content proofs.
     let qualified = rootfs_metadata.is_some() && metadata.iter().all(Option::is_some);
+    let witnessed = qualified
+        .then(|| tree_witness::load_for_process(candidate, process))
+        .flatten();
+    let matches_witness = |name: &str, digest: &str, content: &str| {
+        witnessed
+            .as_ref()
+            .and_then(|trees| trees.get(name))
+            .is_some_and(|tree| tree.metadata == digest && tree.content == content)
+    };
     let mut proven = BTreeMap::new();
     let mut reproven = false;
     for (((name, pin), metadata), anchor) in pins.into_iter().zip(metadata).zip(anchors) {
-        let tree = if qualified
-            && let Some(metadata) = metadata
-            && tree_witness::matches(candidate, process, name, &metadata, &anchor)
+        let tree = if let Some(metadata) = metadata
+            && matches_witness(name, &metadata, &anchor)
         {
             tree_witness::Proven {
                 metadata,
@@ -229,9 +254,8 @@ fn verify_trees(
         proven.insert(name.to_owned(), tree);
     }
     let anchor = owner.rootfs_digest.clone().ok_or_else(changed)?;
-    let metadata = if qualified
-        && let Some(metadata) = rootfs_metadata
-        && tree_witness::matches(candidate, process, tree_witness::ROOTFS, &metadata, &anchor)
+    let metadata = if let Some(metadata) = rootfs_metadata
+        && matches_witness(tree_witness::ROOTFS, &metadata, &anchor)
     {
         metadata
     } else {

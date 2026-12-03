@@ -322,6 +322,7 @@ fn start(batch: &Batch, guest: &Guest) -> Result<Vec<(u8, Assignment)>, Candidat
             run: RUN,
             selected: &selected,
             ready_service: None,
+            initial_targets: None,
         },
         &"9".repeat(64),
     )
@@ -508,7 +509,8 @@ fn a_changed_or_repeated_reservation_refuses_before_any_guest_call() {
                 StartSelection {
                     run: RUN,
                     selected: &selected,
-                    ready_service: None
+                    ready_service: None,
+                    initial_targets: None,
                 },
                 &"9".repeat(64),
             )
@@ -667,4 +669,45 @@ fn refused_batch_stop_keeps_every_slot_and_the_next_release_resumes() {
         "stop 0 1 [0=stopping,1=stopping,2=stopped,3=stopped,4=reserved,5=running]"
     );
     assert_eq!(guest.phases(), "5=running");
+}
+
+#[test]
+fn initial_targets_reuses_pre_start_inspection_and_keeps_post_effect_fences() {
+    let (batch, guest) = reserved_batch();
+    let targets = inspect_targets(
+        &batch.candidate,
+        &guest,
+        RUN,
+        &std::collections::BTreeSet::from(["web", "api"]),
+    )
+    .unwrap();
+    let gets_per_inspect = guest.gets.get();
+    assert!(gets_per_inspect > 0);
+    guest.gets.set(0);
+
+    let selected = batch
+        .reserved
+        .routes
+        .values()
+        .chain(batch.reserved.ports.values())
+        .map(|r| (r.slot, r.assignment.reservation.as_str()))
+        .collect::<Vec<_>>();
+    let mut store = read_owner_registry(&batch.candidate, OWNER, 4, false).unwrap();
+    let started = start_selected(
+        &batch.candidate,
+        &guest,
+        &guest,
+        &mut store,
+        StartSelection {
+            run: RUN,
+            selected: &selected,
+            ready_service: None,
+            initial_targets: Some(&targets),
+        },
+        &"9".repeat(64),
+    )
+    .unwrap();
+    assert_eq!(started.len(), 2);
+    // Only the two post-effect fences (after target_starts and after start_relays) ran.
+    assert_eq!(guest.gets.get(), 2 * gets_per_inspect);
 }

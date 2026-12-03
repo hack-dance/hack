@@ -3,6 +3,7 @@ import { HackCliError } from "./cli-result.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
 import { openLegacyComposeAdoptedGenerationStore } from "./native-compose-adoption-generation.ts";
 import { openNativeComposeGenerationStore } from "./native-compose-generation.ts";
+import { isDirectoryModeRefusal } from "./native-compose-private-state.ts";
 import { readNativeComposeRouteMetadata } from "./native-compose-route-owner.ts";
 import {
   requireNativeComposeBackend,
@@ -31,6 +32,13 @@ function unsupported(): never {
 function invalidSavedRouting(error: unknown): never {
   if (error instanceof HackCliError || error instanceof CliUsageError) {
     throw error;
+  }
+  if (isDirectoryModeRefusal(error)) {
+    // Keep the folder and the chmod that fixes it.
+    throw new HackCliError({
+      code: "E_CONFIG_INVALID",
+      message: error.message,
+    });
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",

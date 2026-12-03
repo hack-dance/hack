@@ -639,7 +639,8 @@ export class PrivatePathRefusedError extends ClosedCliError {
  * access is tightened to 0700 in place.
  */
 export async function ensurePrivateDirectory(path: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
+  // Parents Hack creates here (for example .hack/.internal) are never group-writable.
+  await mkdir(dirname(path), { recursive: true, mode: 0o755 });
   await mkdir(path, { mode: 0o700 }).catch((error: unknown) => {
     if (!(isRecord(error) && error.code === "EEXIST")) {
       throw error;

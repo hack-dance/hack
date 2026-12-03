@@ -1,5 +1,5 @@
 use super::Profile;
-use super::process::{Clock, clean_command, run};
+use super::process::Clock;
 use crate::CandidateError;
 use serde::Serialize;
 use std::path::Path;
@@ -53,6 +53,7 @@ impl MemoryPressure {
     }
 }
 
+#[cfg(test)]
 fn thermal_normal(text: &str) -> bool {
     text.contains("No thermal warning level has been recorded")
         && text.contains("No performance warning level has been recorded")
@@ -159,6 +160,203 @@ pub fn parse_cache_headroom(text: &str) -> Result<u64, CandidateError> {
         })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmSnapshot {
+    free_memory_bytes: u64,
+    free_plus_file_cache_estimate_bytes: u64,
+    swapouts: u64,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl VmSnapshot {
+    fn from_counts(
+        page_size: u64,
+        free_pages: u64,
+        speculative_pages: u64,
+        external_pages: u64,
+        swapouts: u64,
+    ) -> Result<Self, CandidateError> {
+        if page_size == 0 {
+            return Err(CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe host VM page size; refusing admission.",
+            ));
+        }
+        let free_memory_bytes = page_size.checked_mul(free_pages).ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Host free memory calculation overflow.",
+            )
+        })?;
+        let speculative_bytes = page_size.checked_mul(speculative_pages).ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
+        let file_backed_bytes = page_size.checked_mul(external_pages).ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
+        // Same estimate as `parse_cache_headroom`: subtract speculative pages from
+        // free first so they are not double-counted with file-backed pages.
+        let free_plus_file_cache_estimate_bytes = free_memory_bytes
+            .saturating_sub(speculative_bytes)
+            .checked_add(file_backed_bytes)
+            .ok_or_else(|| {
+                CandidateError::new("admission_unavailable", "File-cache estimate overflow.")
+            })?;
+        Ok(Self {
+            free_memory_bytes,
+            free_plus_file_cache_estimate_bytes,
+            swapouts,
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
+    // RAII guard for the send right returned by `mach_host_self()`.
+    struct HostPort(libc::host_t);
+    impl Drop for HostPort {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                static mach_task_self_: libc::mach_port_t;
+                fn mach_port_deallocate(
+                    task: libc::mach_port_t,
+                    name: libc::mach_port_t,
+                ) -> libc::kern_return_t;
+            }
+            // SAFETY: `self.0` is an owned send right acquired from `mach_host_self()`
+            // and is released exactly once on drop in this task.
+            let _ = unsafe { mach_port_deallocate(mach_task_self_, self.0) };
+        }
+    }
+
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::host_t;
+        fn host_page_size(
+            host: libc::host_t,
+            out_page_size: *mut libc::vm_size_t,
+        ) -> libc::kern_return_t;
+    }
+
+    // Require the kernel to populate at least through `external_page_count`
+    // (which comes after `free_count`, `speculative_count`, and `swapouts`).
+    const MIN_VM_STAT64_COUNT: libc::mach_msg_type_number_t =
+        ((std::mem::offset_of!(libc::vm_statistics64, external_page_count)
+            + std::mem::size_of::<libc::natural_t>())
+            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
+
+    // SAFETY: `mach_host_self()` takes no pointers and returns a send right to
+    // the host port, which `HostPort` deallocates on drop.
+    let host = HostPort(unsafe { mach_host_self() });
+
+    let mut page_size: libc::vm_size_t = 0;
+    // SAFETY: `host.0` is a live host port and `page_size` is valid writable storage.
+    if unsafe { host_page_size(host.0, &raw mut page_size) } != libc::KERN_SUCCESS {
+        return Err(CandidateError::new(
+            "admission_unavailable",
+            "Cannot observe host VM page size; refusing admission.",
+        ));
+    }
+
+    // SAFETY: `vm_statistics64` is a plain C integer struct valid when zero-initialized.
+    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: `host.0` is a live host port, `stat` is valid writable storage of size
+    // `HOST_VM_INFO64_COUNT * sizeof(integer_t)`, and `count` is a live inout pointer.
+    let rc = unsafe {
+        libc::host_statistics64(
+            host.0,
+            libc::HOST_VM_INFO64,
+            (&raw mut stat).cast(),
+            &raw mut count,
+        )
+    };
+    if rc != libc::KERN_SUCCESS || count < MIN_VM_STAT64_COUNT {
+        return Err(CandidateError::new(
+            "admission_unavailable",
+            "Cannot observe host VM statistics; refusing admission.",
+        ));
+    }
+
+    VmSnapshot::from_counts(
+        page_size as u64,
+        u64::from(stat.free_count),
+        u64::from(stat.speculative_count),
+        u64::from(stat.external_page_count),
+        stat.swapouts,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
+    Err(CandidateError::new(
+        "admission_unavailable",
+        "Host VM statistics are only available on macOS.",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn observe_memory_pressure() -> MemoryPressure {
+    let mut level: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    // SAFETY: read-only sysctl writes at most `len` bytes into `level`; `len` is live,
+    // the new-value pointer is null, and no pointer is retained after the call returns.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len != std::mem::size_of::<i32>() {
+        return MemoryPressure::from_level(None);
+    }
+    MemoryPressure::from_level(u32::try_from(level).ok())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn observe_memory_pressure() -> MemoryPressure {
+    MemoryPressure::from_level(None)
+}
+
+#[cfg(target_os = "macos")]
+fn observe_thermal_normal() -> bool {
+    // `IOReturn.h`: err_iokit | err_sub(0) | 0x2f0 (`kIOReturnNotFound`).
+    // Matches `pmset -g therm` reporting "No thermal/performance warning level
+    // has been recorded" only when both IOKit queries return `kIOReturnNotFound`.
+    const K_IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
+
+    #[link(name = "IOKit", kind = "framework")]
+    unsafe extern "C" {
+        fn IOPMGetThermalWarningLevel(thermal_level: *mut u32) -> i32;
+        fn IOPMGetPerformanceWarningLevel(perf_level: *mut u32) -> i32;
+    }
+
+    let mut thermal_level: u32 = 0;
+    let mut perf_level: u32 = 0;
+    // SAFETY: each IOKit call writes at most one u32 into the valid stack pointer
+    // and retains no pointer after returning.
+    let (thermal_rc, perf_rc) = unsafe {
+        (
+            IOPMGetThermalWarningLevel(&raw mut thermal_level),
+            IOPMGetPerformanceWarningLevel(&raw mut perf_level),
+        )
+    };
+    thermal_rc == K_IO_RETURN_NOT_FOUND && perf_rc == K_IO_RETURN_NOT_FOUND
+}
+
+#[cfg(not(target_os = "macos"))]
+fn observe_thermal_normal() -> bool {
+    false
+}
+
 #[derive(Debug, Serialize)]
 pub struct OperatingSample {
     pub free_memory_bytes: u64,
@@ -170,30 +368,13 @@ pub struct OperatingSample {
 }
 
 pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    let text = run(
-        &mut clean_command(Path::new("/usr/bin/vm_stat")),
-        Duration::from_secs(3),
-    )?;
-    let pressure = run(
-        clean_command(Path::new("/usr/sbin/sysctl"))
-            .args(["-n", "kern.memorystatus_vm_pressure_level"]),
-        Duration::from_secs(3),
-    )?;
-    let thermal = run(
-        clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
-        Duration::from_secs(3),
-    )?;
-    let swapouts = text
-        .lines()
-        .find_map(|line| line.strip_prefix("Swapouts:"))
-        .and_then(|s| s.trim().trim_end_matches('.').parse().ok())
-        .ok_or_else(|| CandidateError::new("admission_unavailable", "Cannot observe swapouts."))?;
+    let vm = observe_vm_snapshot()?;
     Ok(OperatingSample {
-        free_memory_bytes: parse_free_memory(&text)?,
-        free_plus_file_cache_estimate_bytes: parse_cache_headroom(&text)?,
-        memory_pressure: MemoryPressure::parse(&pressure),
-        thermal_normal: thermal_normal(&thermal),
-        swapouts,
+        free_memory_bytes: vm.free_memory_bytes,
+        free_plus_file_cache_estimate_bytes: vm.free_plus_file_cache_estimate_bytes,
+        memory_pressure: observe_memory_pressure(),
+        thermal_normal: observe_thermal_normal(),
+        swapouts: vm.swapouts,
     })
 }
 
@@ -356,25 +537,16 @@ fn probe_with_disk_budget(
             .push("WU02 provider requires Apple Silicon macOS.".into());
         return Ok(result);
     }
-    let memory = run(
-        &mut clean_command(Path::new("/usr/bin/vm_stat")),
-        Duration::from_secs(3),
-    )?;
-    result.free_memory_bytes = Some(parse_free_memory(&memory)?);
-    let pressure = run(
-        clean_command(Path::new("/usr/sbin/sysctl"))
-            .args(["-n", "kern.memorystatus_vm_pressure_level"]),
-        Duration::from_secs(3),
-    )?;
-    result.memory_pressure = MemoryPressure::parse(&pressure);
+    let vm = observe_vm_snapshot()?;
+    result.free_memory_bytes = Some(vm.free_memory_bytes);
+    result.memory_pressure = observe_memory_pressure();
     result.memory_pressure_normal =
         result.memory_pressure.memory_pressure_state == MemoryPressureState::Normal;
     let budget_memory = if profile == Profile::Development {
-        let estimate = parse_cache_headroom(&memory)?;
-        result.free_plus_file_cache_estimate_bytes = Some(estimate);
-        estimate
+        result.free_plus_file_cache_estimate_bytes = Some(vm.free_plus_file_cache_estimate_bytes);
+        vm.free_plus_file_cache_estimate_bytes
     } else {
-        result.free_memory_bytes.unwrap_or(0)
+        vm.free_memory_bytes
     };
     if budget_memory < result.minimum_free_memory_bytes {
         result
@@ -389,16 +561,7 @@ fn probe_with_disk_budget(
             .reasons
             .push("macOS memory pressure is not admitted for this profile.".into());
     }
-    result.swapouts = memory
-        .lines()
-        .find_map(|line| line.strip_prefix("Swapouts:"))
-        .and_then(|s| s.trim().trim_end_matches('.').parse().ok());
-    if result.swapouts.is_none() {
-        return Err(CandidateError::new(
-            "admission_unavailable",
-            "Cannot observe swapouts.",
-        ));
-    }
+    result.swapouts = Some(vm.swapouts);
     let mut loads = [0_f64; 3];
     // SAFETY: getloadavg can fill the three live f64 slots provided.
     if unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) } != 3 || !loads[0].is_finite() {
@@ -434,11 +597,7 @@ fn probe_with_disk_budget(
     if let Some(reason) = disk_shortfall(profile, owned, available) {
         result.reasons.push(reason.into());
     }
-    let thermal = run(
-        clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
-        Duration::from_secs(3),
-    )?;
-    result.thermal_normal = thermal_normal(&thermal);
+    result.thermal_normal = observe_thermal_normal();
     if !result.thermal_normal {
         result
             .reasons
@@ -956,5 +1115,46 @@ mod tests {
         ] {
             assert!(parse_free_memory(text).is_err());
         }
+    }
+
+    #[test]
+    fn vm_snapshot_matches_text_parsers_and_refuses_zero_or_overflow() {
+        let snapshot = VmSnapshot::from_counts(4096, 12, 10, 100, 7).unwrap();
+        assert_eq!(snapshot.free_memory_bytes, 12 * 4096);
+        assert_eq!(snapshot.free_plus_file_cache_estimate_bytes, 102 * 4096);
+        assert_eq!(snapshot.swapouts, 7);
+
+        // Speculative larger than free saturates at zero before adding file-backed pages.
+        let saturated = VmSnapshot::from_counts(16384, 5, 20, 10, 0).unwrap();
+        assert_eq!(saturated.free_memory_bytes, 5 * 16384);
+        assert_eq!(saturated.free_plus_file_cache_estimate_bytes, 10 * 16384);
+
+        // Zero page size and arithmetic overflow fail closed as admission_unavailable.
+        for bad in [
+            VmSnapshot::from_counts(0, 12, 0, 0, 0),
+            VmSnapshot::from_counts(16384, u64::MAX, 0, 0, 0),
+            VmSnapshot::from_counts(16384, 1, u64::MAX, 0, 0),
+            VmSnapshot::from_counts(16384, 1, 0, u64::MAX, 0),
+            VmSnapshot::from_counts(1, u64::MAX, 0, 1, 0),
+        ] {
+            assert_eq!(bad.unwrap_err().code, "admission_unavailable");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_observation_returns_valid_vm_pressure_and_probe() {
+        let vm = observe_vm_snapshot().unwrap();
+        assert!(vm.free_plus_file_cache_estimate_bytes > 0);
+        let pressure = observe_memory_pressure();
+        assert!(pressure.memory_pressure_level.is_some());
+        let op = operating_sample().unwrap();
+        assert!(op.free_plus_file_cache_estimate_bytes > 0);
+        assert!(op.memory_pressure.memory_pressure_level.is_some());
+        let admission = probe_for(&std::env::temp_dir(), Profile::Development).unwrap();
+        assert!(admission.free_memory_bytes.is_some());
+        assert!(admission.free_plus_file_cache_estimate_bytes.is_some());
+        assert!(admission.swapouts.is_some());
+        assert!(admission.disk_free_bytes.is_some());
     }
 }

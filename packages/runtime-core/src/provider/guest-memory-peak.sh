@@ -20,8 +20,10 @@
 # a sample taken while the balloon holds anything is counted as taken but cannot raise the
 # peak, so the pressure counters beside it are still recorded.
 #
-# Every sample is read with shell builtins. The loop starts one process per sample, `sleep`.
-# The host reads the one-line status file; it is rewritten on every sample.
+# Every sample is read with shell builtins. The loop starts one process per sample, `sleep`,
+# backing off from 5s while active to 30s when memory usage is steady, and resetting to 5s
+# on any meaningful change or new peak. The host reads the one-line status file; it is
+# rewritten on every sample.
 set -u
 # Identity first, as every guest script: another pool's guest or a later boot is left alone.
 test "$(cat /storage/.hack-local-owner 2>/dev/null)" = "${1-}" || exit 0
@@ -34,7 +36,10 @@ page_file=/proc/self/smaps
 status_file=/run/hack-local/memory-peak.status
 # At most one sampler per boot: /run/hack-local is a tmpfs made at boot.
 marker_file=/run/hack-local/memory-peak.started
-interval_seconds=5
+base_interval_seconds=5
+max_interval_seconds=30
+steady_delta_kib=16384
+interval_seconds=$base_interval_seconds
 # 0 samples until the guest stops.
 max_rounds=0
 
@@ -67,18 +72,24 @@ count() {
   fi
 }
 
-# Sets `balloon` to the pages the balloon holds now, or to 0 when the kernel does not say.
+# Sets `balloon` to the pages the balloon holds now, or to 0 when the kernel does not say,
+# and also captures `oom` and `major` from the same /proc/vmstat pass so /proc/vmstat is
+# never scanned a third time per sample.
 # `nr_balloon_pages` is the size itself; older kernels offer only the two event counters.
 read_balloon() {
   balloon_now=
   balloon_in=
   balloon_out=
+  oom=
+  major=
   if test -r "$vmstat_file"; then
     while read -r key value rest; do
       case "$key" in
         nr_balloon_pages) balloon_now=$value ;;
         balloon_inflate) balloon_in=$value ;;
         balloon_deflate) balloon_out=$value ;;
+        oom_kill) oom=$value ;;
+        pgmajfault) major=$value ;;
       esac
     done < "$vmstat_file"
   fi
@@ -116,6 +127,8 @@ fi
 peak=0
 samples=0
 rounds=0
+prev_used=
+steady_rounds=0
 while :; do
   read_balloon
   balloon_before=$balloon
@@ -140,6 +153,7 @@ while :; do
   total=$checked
   check "$available"
   available=$checked
+  sample_changed=0
   if test "$total" != unavailable && test "$available" != unavailable &&
     test "$total" -ge "$available"; then
     used=$((total - available))
@@ -159,7 +173,21 @@ while :; do
     samples=$((samples + 1))
     if test "$used" -gt "$peak"; then
       peak=$used
+      sample_changed=1
     fi
+    if test -z "$prev_used"; then
+      sample_changed=1
+    fi
+    if test -n "$prev_used"; then
+      delta=$((used - prev_used))
+      if test "$delta" -lt 0; then
+        delta=$((-delta))
+      fi
+      if test "$delta" -gt "$steady_delta_kib"; then
+        sample_changed=1
+      fi
+    fi
+    prev_used=$used
   fi
 
   some=
@@ -171,17 +199,6 @@ while :; do
         full) full=${stalled#total=} ;;
       esac
     done < "$pressure_file"
-  fi
-
-  oom=
-  major=
-  if test -r "$vmstat_file"; then
-    while read -r key value rest; do
-      case "$key" in
-        oom_kill) oom=$value ;;
-        pgmajfault) major=$value ;;
-      esac
-    done < "$vmstat_file"
   fi
 
   check "$some"
@@ -201,6 +218,19 @@ while :; do
   rounds=$((rounds + 1))
   if test "$max_rounds" -gt 0 && test "$rounds" -ge "$max_rounds"; then
     exit 0
+  fi
+  if test "$sample_changed" -ne 0; then
+    steady_rounds=0
+    interval_seconds=$base_interval_seconds
+  fi
+  if test "$sample_changed" -eq 0; then
+    steady_rounds=$((steady_rounds + 1))
+    if test "$steady_rounds" -ge 2; then
+      interval_seconds=$((interval_seconds * 2))
+      if test "$interval_seconds" -gt "$max_interval_seconds"; then
+        interval_seconds=$max_interval_seconds
+      fi
+    fi
   fi
   sleep "$interval_seconds"
 done

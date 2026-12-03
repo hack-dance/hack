@@ -513,7 +513,7 @@ fn serve_input<'a>(
         let mut supervise_restarts = receipt.resources.values().any(|r| {
             r.restart_policy.is_some() && (r.routing.is_some() || !r.loopback_ports.is_empty())
         });
-        let mut restart_tick = Instant::now() + Duration::from_secs(1);
+        let mut restart_poll = RestartPollBackoff::new(Instant::now());
         let mut automatic = dependency_refresh::AutomaticRefresh::default();
         let mut watches = dependency_refresh::ListenerWatches::default();
         if watches.sync(&signals, &runtime) {
@@ -522,10 +522,11 @@ fn serve_input<'a>(
         loop {
             if queued.is_none() {
                 let mut wake = if supervise_restarts {
+                    let restart_due = restart_poll.deadline();
                     Some(
                         automatic
                             .deadline()
-                            .map_or(restart_tick, |due| due.min(restart_tick)),
+                            .map_or(restart_due, |due| due.min(restart_due)),
                     )
                 } else {
                     automatic.deadline()
@@ -543,6 +544,7 @@ fn serve_input<'a>(
                         // authenticated down control available. A dead publisher
                         // is not authority to replace it or replay guest work.
                         publishers.reap_exited(candidate)?;
+                        restart_poll.reset(Instant::now());
                     }
                     // A watched refreshable listener exited: a stale notice
                     // without traffic. Its replacement may still be starting.
@@ -553,10 +555,13 @@ fn serve_input<'a>(
             if publishers.has_pending_reap() {
                 publishers.reap_exited(candidate)?;
             }
-            if queued.is_none() && supervise_restarts && Instant::now() >= restart_tick {
+            if queued.is_none() && supervise_restarts && restart_poll.is_due(Instant::now()) {
                 publication.verify()?;
+                let ports_before = publishers.port_status();
                 publishers.supervise_restarts(candidate, &receipt.run, &signals)?;
-                restart_tick = Instant::now() + Duration::from_secs(1);
+                let activity =
+                    publishers.has_pending_reap() || publishers.port_status() != ports_before;
+                restart_poll.record_tick(Instant::now(), activity);
             }
             if queued.is_none() && runtime.drain_dependency_notifications()? {
                 // Authenticated traffic reports drift once; there is no idle scan.
@@ -627,6 +632,7 @@ fn serve_input<'a>(
                     Ok(value) => {
                         // An added route or port may introduce the first restart-supervised service.
                         supervise_restarts = true;
+                        restart_poll.reset(Instant::now());
                         if has_routes {
                             // The frontend may have started this graph without
                             // HTTPS. It can now acquire an ingress lease on the
@@ -729,6 +735,7 @@ fn serve_input<'a>(
                 let response = match restored {
                     Ok(restored) => {
                         restore_recovery_error = None;
+                        restart_poll.reset(Instant::now());
                         json!({"ok":true,"run":restored.run,"phase":restored.phase,"plan":restored.plan_id,"generation":redelivery::generation(&restored)?,"receipt":restored})
                     }
                     Err(error) => {
@@ -1129,4 +1136,103 @@ pub fn restore_request(
         return Err(refused());
     }
     Ok(response)
+}
+
+const RESTART_POLL_MIN: Duration = Duration::from_secs(1);
+const RESTART_POLL_MAX: Duration = Duration::from_secs(15);
+const RESTART_POLL_FAST_TICKS: u32 = 2;
+
+/// Adaptive restart supervision schedule for the foreground owner loop.
+///
+/// Stays at [`RESTART_POLL_MIN`] for the first [`RESTART_POLL_FAST_TICKS`] steady
+/// checks after startup or any lifecycle/publisher event so immediate post-start
+/// restarts are rebound promptly, then doubles up to [`RESTART_POLL_MAX`] while
+/// the graph stays steady so idle graphs do not wake at 1 Hz forever.
+struct RestartPollBackoff {
+    interval: Duration,
+    steady_ticks: u32,
+    next_tick: Instant,
+}
+
+impl RestartPollBackoff {
+    fn new(now: Instant) -> Self {
+        Self {
+            interval: RESTART_POLL_MIN,
+            steady_ticks: 0,
+            next_tick: now + RESTART_POLL_MIN,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.next_tick
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_tick
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.interval = RESTART_POLL_MIN;
+        self.steady_ticks = 0;
+        self.next_tick = now + RESTART_POLL_MIN;
+    }
+
+    fn record_tick(&mut self, now: Instant, activity_observed: bool) {
+        if activity_observed {
+            self.reset(now);
+            return;
+        }
+        self.steady_ticks = self.steady_ticks.saturating_add(1);
+        if self.steady_ticks >= RESTART_POLL_FAST_TICKS {
+            self.interval = self.interval.saturating_mul(2).min(RESTART_POLL_MAX);
+        }
+        self.next_tick = now + self.interval;
+    }
+}
+
+#[cfg(test)]
+mod restart_poll_tests {
+    use super::*;
+
+    #[test]
+    fn restart_poll_backs_off_when_steady_and_resets_immediately_on_activity() {
+        let mut now = Instant::now();
+        let mut poll = RestartPollBackoff::new(now);
+        assert!(!poll.is_due(now));
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+
+        let mut intervals = Vec::new();
+        for _ in 0..7 {
+            now = poll.deadline();
+            assert!(poll.is_due(now));
+            poll.record_tick(now, false);
+            intervals.push(poll.deadline() - now);
+        }
+        assert_eq!(
+            intervals,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ]
+        );
+
+        // Observed restart/publisher activity resets immediately to 1s.
+        now = poll.deadline();
+        poll.record_tick(now, true);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+
+        // Explicit reset (e.g. publisher exit, extend, restore) also restores 1s.
+        now = poll.deadline();
+        poll.record_tick(now, false);
+        now = poll.deadline();
+        poll.record_tick(now, false);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(2));
+        poll.reset(now);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+    }
 }

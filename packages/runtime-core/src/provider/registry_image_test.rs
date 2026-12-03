@@ -915,11 +915,18 @@ fn a_redirected_storage_host_challenge_never_reaches_a_token_realm_or_credential
     .unwrap_err();
     assert_eq!(failure.code, "registry_redirect_refused", "{failure:?}");
     assert_eq!(output.entries(), 0);
-    // The storage host saw one unauthenticated blob request and no token request; the
-    // registry's own realm was never asked either.
+    // The storage host saw at most one unauthenticated blob request per concurrent layer
+    // and no token request; the registry's own realm was never asked either.
     let requests = storage.requests();
-    assert_eq!(requests.len(), 1, "{requests:?}");
-    assert!(requests[0].path.starts_with("/storage/") && requests[0].authorization.is_none());
+    assert!(
+        (1..=content.layer_digests.len()).contains(&requests.len()),
+        "{requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.path.starts_with("/storage/") && r.authorization.is_none())
+    );
     assert!(
         registry
             .requests()
@@ -1626,6 +1633,7 @@ fn compressed_objects_require_both_exact_size_and_digest() {
             total: 0,
             size: descriptor.size,
             expected: descriptor.digest.clone(),
+            verified: false,
         }
         .read_to_end(&mut out)
         .map(|_| out)
@@ -2100,7 +2108,7 @@ fn retry_blob_closed_connection_and_name_the_host_when_it_keeps_failing() {
     }));
     let docker = empty_docker();
     let policy = fixture.policy(&docker);
-    let mut fetch = loopback_fetch(fixture.port, &policy);
+    let fetch = loopback_fetch(fixture.port, &policy);
     let descriptor = Descriptor {
         digest: digest(body),
         size: body.len() as u64,
@@ -2113,7 +2121,7 @@ fn retry_blob_closed_connection_and_name_the_host_when_it_keeps_failing() {
     // A blob host that never answers is named, with its attempt count.
     let (_reservation, address) = closing_loopback_tcp();
     let policy = loopback_policy(address.port(), &docker);
-    let mut fetch = loopback_fetch(address.port(), &policy);
+    let fetch = loopback_fetch(address.port(), &policy);
     let failure = fetch.object("blobs", &descriptor).unwrap_err();
     assert_eq!(failure.code, "registry_image");
     assert!(failure.message.contains("127.0.0.1"), "{}", failure.message);
@@ -2333,7 +2341,8 @@ fn a_layer_that_never_matches_its_digest_stops_after_bounded_attempts() {
     let json = serde_json::to_value(&failure).unwrap();
     assert_eq!(json["network_request"]["reason"], "digest_mismatch");
     assert_eq!(json["network_request"]["attempts"], 3);
-    // The first layer is tried exactly `ATTEMPTS` times and the second never.
+    // Each concurrent layer stops within `ATTEMPTS`, and at least one reaches `ATTEMPTS`
+    // before aborting its sibling.
     let requests = registry.requests();
     let storage = |digest: &str| {
         requests
@@ -2341,8 +2350,10 @@ fn a_layer_that_never_matches_its_digest_stops_after_bounded_attempts() {
             .filter(|r| r.path == format!("/storage/{digest}"))
             .count()
     };
-    assert_eq!(storage(&content.layer_digests[0]), ATTEMPTS);
-    assert_eq!(storage(&content.layer_digests[1]), 0);
+    let first = storage(&content.layer_digests[0]);
+    let second = storage(&content.layer_digests[1]);
+    assert!(first <= ATTEMPTS && second <= ATTEMPTS, "{first}, {second}");
+    assert!(first == ATTEMPTS || second == ATTEMPTS, "{first}, {second}");
     assert_eq!(output.entries(), 0);
 }
 
@@ -2539,7 +2550,7 @@ fn a_verified_layer_file_is_removed_when_it_is_dropped() {
     let fixture = Registry::serve(Box::new(move |_, _| Reply::new(200, body.clone())));
     let docker = empty_docker();
     let policy = fixture.policy(&docker);
-    let (mut fetch, descriptor) = layer_fetch(&fixture, &policy, &bytes);
+    let (fetch, descriptor) = layer_fetch(&fixture, &policy, &bytes);
     let directory = Output::new();
     let mut downloaded = fetch.layer(&descriptor, &directory.0).unwrap();
     let mut read = Vec::new();
@@ -2604,4 +2615,457 @@ fn admit_batch_normalizes_in_order_and_refuses_invalid_references() {
     let error = admit_batch(&bad, &ImagePolicy::default()).unwrap_err();
     assert_eq!(error.code, "registry_image");
     assert!(!error.message.contains("canary"));
+}
+
+#[test]
+fn cold_acquire_and_prevalidated_load_decompresses_each_layer_once_with_zero_extra_archive_passes()
+{
+    let content = content();
+    let registry = Registry::start(content.clone(), Auth::None, false);
+    let docker = empty_docker();
+    let policy = registry.policy(&docker);
+    let output = Output::new();
+    let pin = pinned_reference(&registry, &content);
+
+    // Cold acquire performs zero extra archive validation passes (Pass 3 eliminated)
+    // and decompresses each compressed layer (1 zstd + 1 gzip) exactly once.
+    let (acquired, acquire_passes, acquire_decodes) =
+        image_load::tests::archive_passes_and_decodes(|| {
+            acquire(&pin, &output.archive(), &policy, policy.archive_limit)
+        });
+    let acquired = acquired.unwrap();
+    assert_eq!(acquire_passes, 0);
+    assert_eq!(acquire_decodes, content.layer_digests.len() as u32);
+    let streamed = acquired
+        .validated
+        .clone()
+        .expect("acquire must produce prevalidated metadata");
+
+    // Streamed Validated block digests and length match an independent full-file validation.
+    let independent = image_load::validate_file_for(
+        &output.archive(),
+        &acquired.archive_sha256,
+        &acquired.image_id,
+        &policy,
+        acquired.platform,
+    )
+    .unwrap();
+    assert_eq!(streamed.length, independent.length);
+    assert_eq!(streamed.blocks_for_test(), independent.blocks_for_test());
+
+    // Prevalidated import skips Pass 4 (0 archive passes, 0 host layer decompressions)
+    // while HeldTail still streams and verifies every byte.
+    let root = crate::unique_test_root(&std::env::temp_dir(), "cold-prevalidated-load");
+    let candidate = crate::Candidate::discover(&root).unwrap();
+    let archive_path = output.archive();
+    let cached = image_load::CachedArchive {
+        path: &archive_path,
+        sha: &acquired.archive_sha256,
+        image: &acquired.image_id,
+        bytes: acquired.archive_bytes,
+        pin: &pin,
+        platform: acquired.platform,
+        recorded_config: None,
+        require_present: false,
+        prevalidated: Some(streamed.clone()),
+    };
+    let (loaded, load_passes, load_decodes, uploads) =
+        image_load::tests::import_prevalidated_for_test(&candidate, &cached, &policy, false);
+    assert_eq!(loaded.unwrap().phase, "content-id-verified");
+    assert_eq!(load_passes, 0);
+    assert_eq!(load_decodes, 0);
+    assert_eq!(uploads, 1);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    // Tampering on disk between acquire and import is still caught by HeldTail.
+    let mut tampered_bytes = fs::read(&archive_path).unwrap();
+    *tampered_bytes.last_mut().unwrap() ^= 1;
+    fs::write(&archive_path, tampered_bytes).unwrap();
+    let tamper_root = crate::unique_test_root(&std::env::temp_dir(), "cold-prevalidated-tamper");
+    let tamper_candidate = crate::Candidate::discover(&tamper_root).unwrap();
+    let (refused, tamper_passes, tamper_decodes, tamper_uploads) =
+        image_load::tests::import_prevalidated_for_test(&tamper_candidate, &cached, &policy, false);
+    assert_eq!(refused.err().unwrap().code, "image_archive");
+    assert_eq!(tamper_passes, 0);
+    assert_eq!(tamper_decodes, 0);
+    assert_eq!(tamper_uploads, 1);
+    std::fs::remove_dir_all(&tamper_root).unwrap();
+}
+
+/// Multi-threaded loopback server so parallel layer downloads genuinely overlap in flight.
+struct ConcurrentRegistry {
+    port: u16,
+    log: Arc<Mutex<Vec<Request>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+type ConcurrentHandler = Arc<dyn Fn(&Request, u16) -> Reply + Send + Sync>;
+
+impl ConcurrentRegistry {
+    fn serve(handler: ConcurrentHandler) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (thread_log, thread_stop) = (log.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut workers = Vec::new();
+            for stream in listener.incoming() {
+                if thread_stop.load(AtomicOrdering::SeqCst) {
+                    break;
+                }
+                let Ok(stream) = stream else { break };
+                let handler = handler.clone();
+                let log = thread_log.clone();
+                workers.push(std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let Some(request) = read_request(&stream) else {
+                        return;
+                    };
+                    log.lock().unwrap().push(request.clone());
+                    let reply = handler(&request, port);
+                    if reply.status == 0 {
+                        return;
+                    }
+                    let mut out = format!(
+                        "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        reply.status,
+                        reply.body.len()
+                    );
+                    for (name, value) in &reply.headers {
+                        out.push_str(&format!("{name}: {value}\r\n"));
+                    }
+                    out.push_str("\r\n");
+                    let mut stream = stream;
+                    let _ = stream.write_all(out.as_bytes());
+                    let end = reply.cut.unwrap_or(reply.body.len());
+                    let _ = stream.write_all(&reply.body[..end]);
+                    let _ = stream.flush();
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        Self {
+            port,
+            log,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn domain(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    fn policy(&self, docker: &DockerFixture) -> ImagePolicy {
+        let mut policy = docker.policy();
+        policy.local_registries = vec![LocalRegistry {
+            domain: self.domain(),
+            plain_http: true,
+        }];
+        policy
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ConcurrentRegistry {
+    fn drop(&mut self) {
+        self.stop.store(true, AtomicOrdering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Build a 6-layer OCI single-image manifest (alternating gzip and zstd) for testing
+/// bounded parallel downloads, deterministic ordering, cancellation, and budget enforcement.
+fn six_layer_content(wrong_diff_index: Option<usize>) -> Content {
+    let payloads: Vec<Vec<u8>> = (0..6_u32)
+        .map(|layer| {
+            (0..16_000_u32)
+                .map(|n| ((n + layer * 37) % 251) as u8)
+                .collect()
+        })
+        .collect();
+    let layers: Vec<(&str, Vec<u8>)> = payloads
+        .iter()
+        .enumerate()
+        .map(|(i, payload)| {
+            if i % 2 == 0 {
+                (
+                    "application/vnd.oci.image.layer.v1.tar+gzip",
+                    compress(Layer::Gzip, payload),
+                )
+            } else {
+                (
+                    "application/vnd.oci.image.layer.v1.tar+zstd",
+                    compress(Layer::Zstd, payload),
+                )
+            }
+        })
+        .collect();
+    let diff_ids: Vec<String> = payloads
+        .iter()
+        .enumerate()
+        .map(|(i, payload)| {
+            if wrong_diff_index == Some(i) {
+                format!("sha256:{}", "0".repeat(64))
+            } else {
+                digest(payload)
+            }
+        })
+        .collect();
+    let config = serde_json::to_vec(&serde_json::json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+    }))
+    .unwrap();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": descriptor("application/vnd.oci.image.config.v1+json", &config),
+        "layers": layers.iter().map(|(t, b)| descriptor(t, b)).collect::<Vec<_>>(),
+    }))
+    .unwrap();
+    let mut manifests = BTreeMap::new();
+    let manifest_digest = digest(&manifest);
+    manifests.insert(
+        manifest_digest.clone(),
+        (
+            "application/vnd.oci.image.manifest.v1+json".into(),
+            manifest,
+        ),
+    );
+    let mut blobs = BTreeMap::new();
+    let config_digest = digest(&config);
+    blobs.insert(config_digest.clone(), config);
+    let mut layer_digests = Vec::new();
+    for (_, bytes) in layers {
+        let d = digest(&bytes);
+        layer_digests.push(d.clone());
+        blobs.insert(d, bytes);
+    }
+    Content {
+        manifests,
+        blobs,
+        tag: "v6".into(),
+        index_digest: manifest_digest.clone(),
+        manifest_digest,
+        config_digest,
+        layer_digests,
+    }
+}
+
+#[test]
+fn parallel_layer_downloads_run_concurrently_preserve_deterministic_tar_order_and_respect_limits() {
+    use std::sync::atomic::AtomicUsize;
+
+    let content = six_layer_content(None);
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let overlap_lock = Arc::new((Mutex::new(0_usize), std::sync::Condvar::new()));
+
+    let serve_content = content.clone();
+    let serve_in_flight = in_flight.clone();
+    let serve_max = max_in_flight.clone();
+    let serve_overlap = overlap_lock.clone();
+    let registry = ConcurrentRegistry::serve(Arc::new(move |request, _port| {
+        if let Some(reference) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/manifests/"))
+        {
+            return match serve_content.manifests.get(reference) {
+                Some((media_type, bytes)) => {
+                    Reply::new(200, bytes.clone()).header("Content-Type", media_type.clone())
+                }
+                None => Reply::new(404, "{}"),
+            };
+        }
+        if let Some(blob) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/blobs/"))
+        {
+            if blob == serve_content.config_digest {
+                return Reply::new(200, serve_content.blobs[blob].clone());
+            }
+            if let Some(index) = serve_content.layer_digests.iter().position(|d| d == blob) {
+                let current = serve_in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                serve_max.fetch_max(current, AtomicOrdering::SeqCst);
+                {
+                    let (lock, cv) = &*serve_overlap;
+                    let mut count = lock.lock().unwrap();
+                    *count += 1;
+                    cv.notify_all();
+                    // Hold layer 0 briefly until a sibling layer overlaps in flight so
+                    // later layers complete before layer 0 (testing deterministic tar order).
+                    if index == 0 {
+                        let _ =
+                            cv.wait_timeout_while(count, Duration::from_secs(2), |seen| *seen < 2);
+                    }
+                }
+                if index == 0 {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let body = serve_content.blobs[blob].clone();
+                serve_in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+                return Reply::new(200, body);
+            }
+        }
+        Reply::new(404, "{}")
+    }));
+
+    let docker = empty_docker();
+    let policy = registry.policy(&docker);
+    let pin = format!(
+        "{}/{REPOSITORY}@{}",
+        registry.domain(),
+        content.index_digest
+    );
+    let out1 = Output::new();
+    let ((acquired1, requests1), passes1, decodes1) =
+        image_load::tests::archive_passes_and_decodes(|| {
+            count_requests(|| acquire(&pin, &out1.archive(), &policy, policy.archive_limit))
+        });
+    let acquired1 = acquired1.unwrap();
+    let peak = max_in_flight.load(AtomicOrdering::SeqCst);
+    assert!(
+        (2..=MAX_LAYER_CONCURRENCY).contains(&peak),
+        "expected bounded concurrency in 2..={MAX_LAYER_CONCURRENCY}, got {peak}"
+    );
+    assert_eq!(passes1, 0);
+    assert_eq!(decodes1, 6);
+    // 1 manifest + 1 config + 6 layer blobs = 8 requests (including worker threads).
+    assert_eq!(requests1, 8);
+
+    // Deterministic tar member order and byte-for-byte reproducibility across runs.
+    let out2 = Output::new();
+    let acquired2 = acquire(&pin, &out2.archive(), &policy, policy.archive_limit).unwrap();
+    assert_eq!(acquired1.archive_sha256, acquired2.archive_sha256);
+    assert_eq!(
+        fs::read(out1.archive()).unwrap(),
+        fs::read(out2.archive()).unwrap()
+    );
+    let mut tar = tar::Archive::new(fs::File::open(out1.archive()).unwrap());
+    let members: Vec<String> = tar
+        .entries()
+        .unwrap()
+        .map(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let config_name = format!(
+        "{}.json",
+        content.config_digest.trim_start_matches("sha256:")
+    );
+    assert_eq!(
+        members,
+        vec![
+            config_name,
+            "layer-0.tar.gz".into(),
+            "layer-1.tar.zst".into(),
+            "layer-2.tar.gz".into(),
+            "layer-3.tar.zst".into(),
+            "layer-4.tar.gz".into(),
+            "layer-5.tar.zst".into(),
+            "manifest.json".into(),
+        ]
+    );
+
+    // Sliding-window cancellation: when layer 0 fails immediately with 404, layers beyond
+    // the initial `MAX_LAYER_CONCURRENCY` window (indices 4 and 5) are never requested.
+    let cancel_content = content.clone();
+    let cancel_registry = ConcurrentRegistry::serve(Arc::new(move |request, _port| {
+        if let Some(reference) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/manifests/"))
+        {
+            return match cancel_content.manifests.get(reference) {
+                Some((media_type, bytes)) => {
+                    Reply::new(200, bytes.clone()).header("Content-Type", media_type.clone())
+                }
+                None => Reply::new(404, "{}"),
+            };
+        }
+        if let Some(blob) = request
+            .path
+            .strip_prefix(&format!("/v2/{REPOSITORY}/blobs/"))
+        {
+            if blob == cancel_content.config_digest {
+                return Reply::new(200, cancel_content.blobs[blob].clone());
+            }
+            if blob == cancel_content.layer_digests[0] {
+                return Reply::new(404, "{}");
+            }
+            if let Some(bytes) = cancel_content.blobs.get(blob) {
+                std::thread::sleep(Duration::from_millis(50));
+                return Reply::new(200, bytes.clone());
+            }
+        }
+        Reply::new(404, "{}")
+    }));
+    let cancel_policy = cancel_registry.policy(&docker);
+    let cancel_pin = format!(
+        "{}/{REPOSITORY}@{}",
+        cancel_registry.domain(),
+        content.index_digest
+    );
+    let cancel_out = Output::new();
+    let err = acquire(
+        &cancel_pin,
+        &cancel_out.archive(),
+        &cancel_policy,
+        cancel_policy.archive_limit,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "registry_image_not_found");
+    assert_eq!(cancel_out.entries(), 0);
+    let cancel_requests = cancel_registry.requests();
+    for skipped in &content.layer_digests[MAX_LAYER_CONCURRENCY..] {
+        assert!(
+            !cancel_requests.iter().any(|r| r.path.ends_with(skipped)),
+            "layer beyond concurrency window should not be requested after failure: {skipped}"
+        );
+    }
+
+    // Wrong diff_id on layer 3 refuses with `image_archive` and leaves no output.
+    let bad_diff = six_layer_content(Some(3));
+    let bad_diff_registry = Registry::start(bad_diff.clone(), Auth::None, false);
+    let bad_diff_policy = bad_diff_registry.policy(&docker);
+    let bad_diff_out = Output::new();
+    let err = acquire(
+        &pinned_reference(&bad_diff_registry, &bad_diff),
+        &bad_diff_out.archive(),
+        &bad_diff_policy,
+        bad_diff_policy.archive_limit,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "image_archive");
+    assert_eq!(bad_diff_out.entries(), 0);
+
+    // Cumulative expanded_limit across concurrent layers refuses cleanly.
+    let mut tight_policy = policy;
+    tight_policy.expanded_limit = 50_000; // 6 * 16_000 = 96_000 > 50_000
+    let tight_out = Output::new();
+    let err = acquire(
+        &pin,
+        &tight_out.archive(),
+        &tight_policy,
+        tight_policy.archive_limit,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "image_archive");
+    assert_eq!(tight_out.entries(), 0);
 }

@@ -8552,11 +8552,6 @@ async function handleUpUnlocked({
           mode: "running",
           warn: nativeLocalDirectoriesWarn(args.options.json === true),
         });
-        await warnNativeSettingsNotApplied({
-          projectRoot: project.projectRoot,
-          backend: "native",
-          warn: nativeLocalDirectoriesWarn(args.options.json === true),
-        });
         if (nativeProfileOption(args.options.profile) !== undefined) {
           return;
         }
@@ -8568,6 +8563,14 @@ async function handleUpUnlocked({
           process.stderr.write(`${notice}\n`);
         }
       },
+    });
+    // A native-format project's settings that the native engine does not
+    // apply yet (HACK-2854): reported once here, by the launcher, for both a
+    // fresh launch and an already-running instance. The detached owner's
+    // output is not shown, and it stays quiet.
+    await reportAuthoredSettingsNotApplied({
+      scope: authoredScope,
+      json: args.options.json === true,
     });
     if (alreadyRunning !== null) {
       const scope = authoredScope ?? launchScope;
@@ -12565,13 +12568,6 @@ export async function reportNativeLocalDirectoriesBeforeLaunch(opts: {
   }
   const warn = nativeLocalDirectoriesWarn(opts.json);
   await reportNativeLocalDirectories({ project, warn });
-  // The detached owner's output is not shown, so the launcher reports the
-  // settings a native-format project does not apply (HACK-2854).
-  await warnNativeSettingsNotApplied({
-    projectRoot: project.projectRoot,
-    backend: "native",
-    warn,
-  });
   await ensureHackGitInfoExclude({ projectDir: project.projectDir });
   if (opts.track) {
     await trackNativeLocalDirectories({
@@ -12587,6 +12583,21 @@ export async function reportNativeLocalDirectoriesBeforeLaunch(opts: {
  * Where native `localDirectories` notices go: stderr under `--json`, so the
  * result envelope stays the only thing on stdout; the logger otherwise.
  */
+/** The not-applied settings of an authored project, when one was selected. */
+async function reportAuthoredSettingsNotApplied(opts: {
+  readonly scope: NativeOwnerDiagnosticScope | undefined;
+  readonly json: boolean;
+}): Promise<void> {
+  if (opts.scope === undefined) {
+    return;
+  }
+  await warnNativeSettingsNotApplied({
+    projectRoot: opts.scope.projectRoot,
+    backend: "native",
+    warn: nativeLocalDirectoriesWarn(opts.json),
+  });
+}
+
 export function nativeLocalDirectoriesWarn(
   json: boolean
 ): (message: string) => void {

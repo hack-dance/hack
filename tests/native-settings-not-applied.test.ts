@@ -2,7 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { nativeSettingsNotAppliedLines } from "../src/lib/native-settings-not-applied.ts";
+import {
+  nativeSettingsNotAppliedLines,
+  warnNativeSettingsNotApplied,
+} from "../src/lib/native-settings-not-applied.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -197,3 +200,27 @@ test(
   },
   CLI_TEST_TIMEOUT_MS
 );
+
+test("the launcher's report names the native engine once per setting, and is silent for a legacy project", async () => {
+  // The native launcher (hack up -d on the native engine) calls this with the
+  // selected authored project root; its detached owner stays quiet.
+  const native = await project("hack.project.json");
+  const lines: string[] = [];
+  await warnNativeSettingsNotApplied({
+    projectRoot: native,
+    backend: "native",
+    warn: (line) => lines.push(line),
+  });
+  expect(lines).toEqual(
+    LINES.map((line) =>
+      line.replace("the Compose backend", "the native engine")
+    )
+  );
+  const legacy: string[] = [];
+  await warnNativeSettingsNotApplied({
+    projectRoot: await project("legacy"),
+    backend: "native",
+    warn: (line) => legacy.push(line),
+  });
+  expect(legacy).toEqual([]);
+});

@@ -43,6 +43,20 @@ less hack-install.sh
 bash hack-install.sh
 ```
 
+The installer checks the downloaded archive against a SHA-256 before it unpacks
+or runs anything, and stops on a mismatch. The digest never comes from inside
+the archive. It is, in order:
+
+1. `HACK_INSTALL_SHA256`, if you set it;
+2. the digest written into the installer for the release it was published with;
+3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
+
+`HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
+change where the digest comes from, so a mirror cannot swap the archive. On a
+host that cannot reach GitHub, set `HACK_INSTALL_SHA256` to the archive digest
+from the release's `hack-<version>-SHA256SUMS` file. Releases before this check
+have no such file; for those, set `HACK_INSTALL_SHA256` yourself.
+
 Check the install:
 
 ```sh
@@ -81,7 +95,8 @@ Compose is the default backend on every platform. Updates keep your projects,
 settings and Docker volumes.
 
 - Homebrew: `brew upgrade hack-dance/tap/hack`
-- Release installer: `hack update`
+- Release installer: `hack update`. It checks the archive against the SHA-256
+  that GitHub records for the release file, and refuses a release that has none.
 
 To check for a newer release without changing anything, run
 `hack update --check --json --observe`. It prints the right upgrade command for

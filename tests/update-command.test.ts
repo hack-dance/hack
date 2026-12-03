@@ -218,3 +218,33 @@ test.each([
   expect(await readFile(stable, "utf8")).toBe(STABLE_BYTES);
   expect(await stableIdentity()).toEqual(before);
 });
+
+test("update refuses a release whose archive has no out-of-archive digest", async () => {
+  // HACK-2879: the archive's inner SHA256SUMS only proves self-consistency.
+  Reflect.deleteProperty(process.env, "HACK_RUNTIME_BACKEND");
+  const before = await stableIdentity();
+  spyOn(Bun, "which").mockReturnValue(stable);
+  const arch = process.arch === "x64" ? "x86_64" : "arm64";
+  const name = `hack-999.0.0-${process.platform}-${arch}.tar.gz`;
+  const fetch = spyOn(globalThis, "fetch").mockResolvedValue(
+    Response.json({
+      tag_name: "v999.0.0",
+      assets: [
+        {
+          name,
+          browser_download_url: `https://github.com/hack-dance/hack/releases/download/v999.0.0/${name}`,
+        },
+      ],
+    })
+  );
+  const result = await capturedRun(["update", "--yes", "--json"]);
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stdout)).toEqual({
+    ok: false,
+    error: `Release metadata has no SHA-256 digest for ${name}; installation unchanged. Retry later, or install v999.0.0 with the release installer.`,
+  });
+  // Only the release lookup ran: the archive was never requested.
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(await readFile(stable, "utf8")).toBe(STABLE_BYTES);
+  expect(await stableIdentity()).toEqual(before);
+});

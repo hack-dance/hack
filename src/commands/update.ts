@@ -206,6 +206,19 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
     });
   }
 
+  // The archive's own SHA256SUMS cannot vouch for the archive. Without the
+  // digest GitHub records for the asset there is no outside check: refuse.
+  const archiveSha256 = asset.sha256;
+  if (archiveSha256 === undefined && args.options.check !== true) {
+    return writeResult({
+      json: args.options.json === true,
+      result: {
+        ok: false,
+        error: `Release metadata has no SHA-256 digest for ${asset.name}; installation unchanged. Retry later, or install v${latestVersion} with the release installer.`,
+      },
+    });
+  }
+
   const announce = `Update available: v${currentVersion} -> v${latestVersion}`;
   if (args.options.check === true) {
     return writeResult({
@@ -257,7 +270,8 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
   const extracted = await downloadAndExtractRelease({
     url: asset.url,
     version: latestVersion,
-    sha256: asset.sha256,
+    // Present: the missing-digest case returned above, and --check never gets here.
+    sha256: archiveSha256 ?? "",
   });
   if (!extracted.ok) {
     return writeResult({

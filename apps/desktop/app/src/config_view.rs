@@ -46,6 +46,12 @@ use crate::view::HackApp;
 pub(crate) mod screenshots;
 
 pub(crate) const TAB: usize = 7;
+/// Rows the form builds per section; the rest are one row that opens Source.
+const FORM_ROWS: usize = 200;
+/// Key names an Overview row lists before "and N more".
+const SUMMARY_KEYS: usize = 8;
+/// Characters of a value a form row shows.
+const SUMMARY_CHARS: usize = 120;
 /// The Env tab, where env values live.
 const ENV_TAB: usize = 2;
 const CONFIG_DIR: &str = ".hack";
@@ -1526,17 +1532,27 @@ impl HackApp {
                             "nothing set".to_owned()
                         }
                     } else {
-                        keys.iter()
+                        let mut names = keys
+                            .iter()
+                            .take(SUMMARY_KEYS)
                             .map(|member| member.key.as_str())
                             .collect::<Vec<_>>()
-                            .join(", ")
+                            .join(", ");
+                        if keys.len() > SUMMARY_KEYS {
+                            names.push_str(&format!(" and {} more", keys.len() - SUMMARY_KEYS));
+                        }
+                        names
                     };
                     (section.title().to_owned(), summary, line.unwrap_or(1))
                 })
                 .collect()
         } else {
-            sections::keys(&root, section)
-                .into_iter()
+            // A file can hold far more keys than a form can show; past
+            // FORM_ROWS one row points to the rest in Source.
+            let keys = sections::keys(&root, section);
+            let mut rows: Vec<(String, String, usize)> = keys
+                .iter()
+                .take(FORM_ROWS)
                 .map(|member| {
                     (
                         member.key.clone(),
@@ -1544,7 +1560,15 @@ impl HackApp {
                         lines.line(member.key_span.start),
                     )
                 })
-                .collect()
+                .collect();
+            if let Some(next) = keys.get(FORM_ROWS) {
+                rows.push((
+                    format!("{} more keys", keys.len() - FORM_ROWS),
+                    "not listed here".to_owned(),
+                    lines.line(next.key_span.start),
+                ));
+            }
+            rows
         };
         // Each top-level key's first error, found once per render.
         let mut problems: HashMap<String, Issue> = HashMap::new();
@@ -2346,19 +2370,34 @@ fn empty_section_note(section: Section, kind: DocKind) -> &'static str {
 fn value_summary(node: &Node) -> String {
     match &node.kind {
         json::Kind::Object(members) => {
-            let keys: Vec<&str> = members.iter().map(|member| member.key.as_str()).collect();
-            if keys.is_empty() {
-                "{}".into()
-            } else {
-                keys.join(", ")
+            if members.is_empty() {
+                return "{}".into();
             }
+            let mut keys = members
+                .iter()
+                .take(SUMMARY_KEYS)
+                .map(|member| member.key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if members.len() > SUMMARY_KEYS {
+                keys.push_str(&format!(" and {} more", members.len() - SUMMARY_KEYS));
+            }
+            clipped(keys)
         }
         json::Kind::Array(items) => format!(
             "{} item{}",
             items.len(),
             if items.len() == 1 { "" } else { "s" }
         ),
-        _ => node.to_value().to_string(),
+        _ => clipped(node.to_value().to_string()),
+    }
+}
+
+/// At most [`SUMMARY_CHARS`] characters, with an ellipsis when cut.
+fn clipped(text: String) -> String {
+    match text.char_indices().nth(SUMMARY_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
     }
 }
 
@@ -2460,6 +2499,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn form_summaries_stay_short_for_huge_values() {
+        let keys: Vec<String> = (0..1000).map(|i| format!("\"k{i}\": 1")).collect();
+        let root = json::parse(&format!("{{{}}}", keys.join(","))).unwrap();
+        let summary = value_summary(&root);
+        assert!(summary.starts_with("k0, k1,"), "{summary}");
+        assert!(summary.ends_with("and 992 more"), "{summary}");
+        let long = json::parse(&format!("\"{}\"", "x".repeat(10_000))).unwrap();
+        assert_eq!(value_summary(&long).chars().count(), SUMMARY_CHARS + 1);
+    }
 
     fn pane_with(text: &str) -> ConfigPane {
         let path = PathBuf::from("/work/acme-web/.hack/hack.config.json");

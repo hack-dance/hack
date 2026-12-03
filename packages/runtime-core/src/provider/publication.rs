@@ -11,7 +11,7 @@ use crate::{Candidate, CandidateError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
@@ -800,6 +800,66 @@ fn verify_directory(e: &Entry) -> Result<bool, CandidateError> {
     }
     Ok(true)
 }
+fn parse_socket_receipt(
+    bytes: &[u8],
+    pid: i32,
+    kind: &str,
+    token: &str,
+) -> Result<(u64, u64), CandidateError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| error())?;
+    let fields = text.split_ascii_whitespace().collect::<Vec<_>>();
+    if fields.len() != 5 {
+        return Err(error());
+    }
+    let device = fields[2].parse::<u64>().map_err(|_| error())?;
+    let inode = fields[3].parse::<u64>().map_err(|_| error())?;
+    if inode == 0 || text != format!("{kind} {pid} {device} {inode} {token}\n") {
+        return Err(error());
+    }
+    Ok((device, inode))
+}
+fn verify_socket_metadata(
+    socket: &fs::Metadata,
+    uid: u32,
+    device: u64,
+    inode: u64,
+) -> Result<(), CandidateError> {
+    if !socket.file_type().is_socket()
+        || socket.uid() != uid
+        || socket.mode() & 0o077 != 0
+        || socket.nlink() != 1
+        || socket.dev() != device
+        || socket.ino() != inode
+    {
+        return Err(error());
+    }
+    Ok(())
+}
+fn read_socket_receipt(
+    receipt: &Path,
+    e: &Entry,
+    kind: &str,
+    token: &str,
+) -> Result<(fs::Metadata, (u64, u64)), CandidateError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(receipt)
+        .map_err(state::io)?;
+    let m = file.metadata().map_err(state::io)?;
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != e.process.uid
+        || m.mode() & 0o077 != 0
+        || m.len() > 256
+    {
+        return Err(error());
+    }
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes).map_err(state::io)?;
+    let identity = parse_socket_receipt(&bytes, e.process.pid, kind, token)?;
+    Ok((m, identity))
+}
 fn check_socket(
     e: &Entry,
     name: &str,
@@ -818,43 +878,10 @@ fn check_socket(
             Ok(())
         };
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&receipt)
-        .map_err(state::io)?;
-    let m = file.metadata().map_err(state::io)?;
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.uid() != e.process.uid
-        || m.mode() & 0o077 != 0
-        || m.len() > 256
-    {
-        return Err(error());
-    }
-    let mut bytes = Vec::new();
-    file.take(257).read_to_end(&mut bytes).map_err(state::io)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| error())?;
-    let fields = text.split_ascii_whitespace().collect::<Vec<_>>();
-    if fields.len() != 5 {
-        return Err(error());
-    }
-    let device = fields[2].parse::<u64>().map_err(|_| error())?;
-    let inode = fields[3].parse::<u64>().map_err(|_| error())?;
-    if inode == 0 || text != format!("{kind} {} {device} {inode} {token}\n", e.process.pid) {
-        return Err(error());
-    }
+    let (m, (device, inode)) = read_socket_receipt(&receipt, e, kind, token)?;
     if present(&control) {
         let socket = fs::symlink_metadata(&control).map_err(state::io)?;
-        if !socket.file_type().is_socket()
-            || socket.uid() != e.process.uid
-            || socket.mode() & 0o077 != 0
-            || socket.nlink() != 1
-            || socket.dev() != device
-            || socket.ino() != inode
-        {
-            return Err(error());
-        }
+        verify_socket_metadata(&socket, e.process.uid, device, inode)?;
         if retire {
             fs::remove_file(control).map_err(state::io)?;
         }
@@ -1203,8 +1230,231 @@ pub(crate) fn require_no_run_claims_locked(
     Ok(())
 }
 
+const MAX_CACHED_DIRS: usize = 128;
+const MAX_CACHED_BINARIES: usize = 64;
+const MAX_CACHED_RECEIPTS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FileFingerprint {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mode: u32,
+    uid: u32,
+    nlink: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mode: m.mode(),
+            uid: m.uid(),
+            nlink: m.nlink(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            ctime_sec: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
+fn stat_dir_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.is_dir().then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_private_dir_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0)
+        .then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_private_regular_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.is_file() && m.nlink() == 1 && m.uid() == uid && m.mode() & 0o077 == 0)
+        .then(|| FileFingerprint::from_metadata(&m))
+}
+
+fn stat_symlink_fingerprint(path: &Path, uid: u32) -> Option<FileFingerprint> {
+    let m = fs::symlink_metadata(path).ok()?;
+    (m.file_type().is_symlink() && m.uid() == uid).then(|| FileFingerprint::from_metadata(&m))
+}
+
+struct CachedOwner {
+    checkout: PathBuf,
+    state_root: PathBuf,
+    state_root_fp: FileFingerprint,
+    run_dir_fp: FileFingerprint,
+    smolvm_dir_fp: FileFingerprint,
+    owner_fp: FileFingerprint,
+    home_dir_fp: FileFingerprint,
+    short_home: PathBuf,
+    short_home_fp: FileFingerprint,
+    token: String,
+}
+
+struct CachedRegistry {
+    state_root: PathBuf,
+    state_root_fp: FileFingerprint,
+    run_dir_fp: FileFingerprint,
+    pub_root_fp: FileFingerprint,
+    state_fp: FileFingerprint,
+    owner: String,
+    entries: BTreeMap<String, Entry>,
+    by_hostname: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedBinaryKey {
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    expected_sha256: String,
+    expected_uid: u32,
+    legacy_binary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct VerifiedReceiptKey {
+    path: PathBuf,
+    fingerprint: FileFingerprint,
+    pid: i32,
+    kind: &'static str,
+    token: String,
+    uid: u32,
+}
+
+/// Bounded in-memory verification cache for repeated hostname publication lookups.
+///
+/// Every cached record is keyed by exact file metadata fingerprints (device, inode,
+/// size, mode, uid, link count, mtime, ctime) and re-checked via `lstat` before
+/// reuse. Live sockets and the publisher process incarnation are always verified
+/// fresh on every lookup, so any on-disk mutation, replacement, permission change,
+/// or process exit fails closed immediately.
+#[derive(Default)]
+pub struct PublicationLookupCache {
+    owner: Option<CachedOwner>,
+    registry: Option<CachedRegistry>,
+    verified_dirs: HashMap<PathBuf, FileFingerprint>,
+    verified_binaries: HashSet<VerifiedBinaryKey>,
+    verified_receipts: HashMap<VerifiedReceiptKey, (u64, u64)>,
+    #[cfg(test)]
+    owner_hits: u64,
+    #[cfg(test)]
+    owner_misses: u64,
+    #[cfg(test)]
+    registry_hits: u64,
+    #[cfg(test)]
+    registry_misses: u64,
+    #[cfg(test)]
+    binary_hash_hits: u64,
+    #[cfg(test)]
+    binary_hash_misses: u64,
+    #[cfg(test)]
+    receipt_hits: u64,
+    #[cfg(test)]
+    receipt_misses: u64,
+}
+
+impl PublicationLookupCache {
+    /// Construct an empty lookup verification cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+fn check_private_dir_with_cache(
+    path: &Path,
+    cache: Option<&mut PublicationLookupCache>,
+) -> Result<(), CandidateError> {
+    let Some(cache) = cache else {
+        return state::check_private_directory(path);
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(fp) = stat_private_dir_fingerprint(path, uid)
+        && cache.verified_dirs.get(path) == Some(&fp)
+    {
+        return Ok(());
+    }
+    cache.verified_dirs.remove(path);
+    let before = stat_private_dir_fingerprint(path, uid);
+    state::check_private_directory(path)?;
+    let after = stat_private_dir_fingerprint(path, uid).ok_or_else(error)?;
+    if before == Some(after) {
+        if cache.verified_dirs.len() >= MAX_CACHED_DIRS {
+            cache.verified_dirs.clear();
+        }
+        cache.verified_dirs.insert(path.to_path_buf(), after);
+    }
+    Ok(())
+}
+
+fn verify_directory_with_cache(
+    e: &Entry,
+    cache: Option<&mut PublicationLookupCache>,
+) -> Result<bool, CandidateError> {
+    let Some(cache) = cache else {
+        return verify_directory(e);
+    };
+    let dir = directory(e);
+    let m = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            cache.verified_dirs.remove(&dir);
+            return Ok(false);
+        }
+        Err(err) => {
+            cache.verified_dirs.remove(&dir);
+            return Err(state::io(err));
+        }
+    };
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    if !m.is_dir()
+        || m.uid() != uid
+        || m.mode() & 0o077 != 0
+        || Some((m.dev(), m.ino())) != e.directory
+    {
+        cache.verified_dirs.remove(&dir);
+        return Err(error());
+    }
+    let fp = FileFingerprint::from_metadata(&m);
+    if cache.verified_dirs.get(&dir) == Some(&fp) {
+        return Ok(true);
+    }
+    state::check_private_directory(&dir)?;
+    let after = fs::symlink_metadata(&dir).map_err(state::io)?;
+    if !after.is_dir() || Some((after.dev(), after.ino())) != e.directory {
+        return Err(error());
+    }
+    let after_fp = FileFingerprint::from_metadata(&after);
+    if after_fp == fp {
+        if cache.verified_dirs.len() >= MAX_CACHED_DIRS {
+            cache.verified_dirs.clear();
+        }
+        cache.verified_dirs.insert(dir, after_fp);
+    }
+    Ok(true)
+}
+
 fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
-    if !verify_directory(e)? || !e.binary.as_ref().is_some_and(|b| b.ready) {
+    verify_staged_binary_with_cache(e, None)
+}
+
+fn verify_staged_binary_with_cache(
+    e: &Entry,
+    mut cache: Option<&mut PublicationLookupCache>,
+) -> Result<(), CandidateError> {
+    if !verify_directory_with_cache(e, cache.as_deref_mut())?
+        || !e.binary.as_ref().is_some_and(|b| b.ready)
+    {
         return Err(error());
     }
     let legacy_binary = e.process.executable == directory(e).join("publisher");
@@ -1213,9 +1463,50 @@ fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
             return Err(error());
         }
         let bin_dir = e.process.executable.parent().ok_or_else(error)?;
-        state::check_private_directory(bin_dir)?;
+        check_private_dir_with_cache(bin_dir, cache.as_deref_mut())?;
         let pub_root = bin_dir.parent().ok_or_else(error)?;
-        state::check_private_directory(pub_root)?;
+        check_private_dir_with_cache(pub_root, cache.as_deref_mut())?;
+    }
+    let staged = e.binary.as_ref().ok_or_else(error)?;
+    let check_meta = |m: &fs::Metadata| -> Result<(), CandidateError> {
+        let mode_ok = if legacy_binary {
+            m.mode() & 0o077 == 0
+        } else {
+            (m.mode() & 0o777) == 0o500
+        };
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != e.process.uid
+            || !mode_ok
+            || m.len() > 512 * 1024
+            || m.dev() != staged.device
+            || m.ino() != staged.inode
+        {
+            return Err(error());
+        }
+        Ok(())
+    };
+    if let Some(cache) = cache.as_deref_mut() {
+        let stat_meta = fs::symlink_metadata(&e.process.executable).map_err(state::io)?;
+        check_meta(&stat_meta)?;
+        let key = VerifiedBinaryKey {
+            path: e.process.executable.clone(),
+            fingerprint: FileFingerprint::from_metadata(&stat_meta),
+            expected_sha256: e.digest.clone(),
+            expected_uid: e.process.uid,
+            legacy_binary,
+        };
+        if cache.verified_binaries.contains(&key) {
+            #[cfg(test)]
+            {
+                cache.binary_hash_hits += 1;
+            }
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            cache.binary_hash_misses += 1;
+        }
     }
     let file = OpenOptions::new()
         .read(true)
@@ -1223,30 +1514,272 @@ fn verify_staged_binary(e: &Entry) -> Result<(), CandidateError> {
         .open(&e.process.executable)
         .map_err(state::io)?;
     let m = file.metadata().map_err(state::io)?;
-    let staged = e.binary.as_ref().expect("verified stage");
-    let mode_ok = if legacy_binary {
-        m.mode() & 0o077 == 0
-    } else {
-        (m.mode() & 0o777) == 0o500
-    };
-    if !m.is_file()
-        || m.nlink() != 1
-        || m.uid() != e.process.uid
-        || !mode_ok
-        || m.len() > 512 * 1024
-        || m.dev() != staged.device
-        || m.ino() != staged.inode
-    {
-        return Err(error());
-    }
+    check_meta(&m)?;
     let mut bytes = Vec::new();
     file.take(512 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(state::io)?;
-    if format!("{:x}", crate::Hex(Sha256::digest(bytes))) != e.digest {
+    if bytes.len() > 512 * 1024 || format!("{:x}", crate::Hex(Sha256::digest(&bytes))) != e.digest {
         return Err(error());
     }
+    if let Some(cache) = cache {
+        let opened_fp = FileFingerprint::from_metadata(&m);
+        let current_fp = fs::symlink_metadata(&e.process.executable)
+            .ok()
+            .map(|current| FileFingerprint::from_metadata(&current));
+        if current_fp == Some(opened_fp) {
+            if cache.verified_binaries.len() >= MAX_CACHED_BINARIES {
+                cache.verified_binaries.clear();
+            }
+            cache.verified_binaries.insert(VerifiedBinaryKey {
+                path: e.process.executable.clone(),
+                fingerprint: opened_fp,
+                expected_sha256: e.digest.clone(),
+                expected_uid: e.process.uid,
+                legacy_binary,
+            });
+        }
+    }
     Ok(())
+}
+
+fn check_socket_cached(
+    e: &Entry,
+    name: &str,
+    kind: &'static str,
+    token: &str,
+    cache: &mut PublicationLookupCache,
+) -> Result<(), CandidateError> {
+    let dir = directory(e);
+    let control = dir.join(name);
+    let receipt = dir.join(format!("{name}.identity"));
+    let receipt_meta = match fs::symlink_metadata(&receipt) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+        Err(err) => return Err(state::io(err)),
+    };
+    if !receipt_meta.is_file()
+        || receipt_meta.nlink() != 1
+        || receipt_meta.uid() != e.process.uid
+        || receipt_meta.mode() & 0o077 != 0
+        || receipt_meta.len() > 256
+    {
+        return Err(error());
+    }
+    let key = VerifiedReceiptKey {
+        path: receipt.clone(),
+        fingerprint: FileFingerprint::from_metadata(&receipt_meta),
+        pid: e.process.pid,
+        kind,
+        token: token.to_owned(),
+        uid: e.process.uid,
+    };
+    if let Some(&(device, inode)) = cache.verified_receipts.get(&key) {
+        #[cfg(test)]
+        {
+            cache.receipt_hits += 1;
+        }
+        let socket = match fs::symlink_metadata(&control) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+            Err(err) => return Err(state::io(err)),
+        };
+        return verify_socket_metadata(&socket, e.process.uid, device, inode);
+    }
+    #[cfg(test)]
+    {
+        cache.receipt_misses += 1;
+    }
+    let (opened, (device, inode)) = read_socket_receipt(&receipt, e, kind, token)?;
+    let socket = match fs::symlink_metadata(&control) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(error()),
+        Err(err) => return Err(state::io(err)),
+    };
+    verify_socket_metadata(&socket, e.process.uid, device, inode)?;
+    let current = fs::symlink_metadata(&receipt).map_err(state::io)?;
+    if current.dev() != opened.dev() || current.ino() != opened.ino() {
+        return Err(error());
+    }
+    let opened_fp = FileFingerprint::from_metadata(&opened);
+    if FileFingerprint::from_metadata(&current) == opened_fp {
+        if cache.verified_receipts.len() >= MAX_CACHED_RECEIPTS {
+            cache.verified_receipts.clear();
+        }
+        cache.verified_receipts.insert(
+            VerifiedReceiptKey {
+                path: receipt,
+                fingerprint: opened_fp,
+                pid: e.process.pid,
+                kind,
+                token: token.to_owned(),
+                uid: e.process.uid,
+            },
+            (device, inode),
+        );
+    }
+    Ok(())
+}
+
+fn load_owner_token_cached(
+    c: &Candidate,
+    cache: &mut PublicationLookupCache,
+) -> Result<(String, Option<FileFingerprint>), CandidateError> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let run_dir = c.state_root.join("run");
+    let smolvm_dir = run_dir.join("smolvm");
+    let owner_path = smolvm_dir.join("owner.json");
+    let home_dir = smolvm_dir.join("home");
+    if let Some(cached) = &cache.owner
+        && cached.checkout == c.checkout
+        && cached.state_root == c.state_root
+        && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+        && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+        && stat_private_dir_fingerprint(&smolvm_dir, uid) == Some(cached.smolvm_dir_fp)
+        && stat_private_regular_fingerprint(&owner_path, uid) == Some(cached.owner_fp)
+        && stat_private_dir_fingerprint(&home_dir, uid) == Some(cached.home_dir_fp)
+        && stat_symlink_fingerprint(&cached.short_home, uid) == Some(cached.short_home_fp)
+    {
+        let token = cached.token.clone();
+        let owner_fp = cached.owner_fp;
+        #[cfg(test)]
+        {
+            cache.owner_hits += 1;
+        }
+        return Ok((token, Some(owner_fp)));
+    }
+    cache.owner = None;
+    #[cfg(test)]
+    {
+        cache.owner_misses += 1;
+    }
+    let before_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
+    let owner = state::Owner::load_for_hostname_lookup(c)?;
+    let after_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
+    if let Some(owner_fp) = after_owner_fp
+        && before_owner_fp == Some(owner_fp)
+    {
+        if let (
+            Some(state_root_fp),
+            Some(run_dir_fp),
+            Some(smolvm_dir_fp),
+            Some(home_dir_fp),
+            Some(short_home_fp),
+        ) = (
+            stat_dir_fingerprint(&c.state_root),
+            stat_dir_fingerprint(&run_dir),
+            stat_private_dir_fingerprint(&smolvm_dir, uid),
+            stat_private_dir_fingerprint(&home_dir, uid),
+            stat_symlink_fingerprint(&owner.short_home, uid),
+        ) {
+            cache.owner = Some(CachedOwner {
+                checkout: c.checkout.clone(),
+                state_root: c.state_root.clone(),
+                state_root_fp,
+                run_dir_fp,
+                smolvm_dir_fp,
+                owner_fp,
+                home_dir_fp,
+                short_home: owner.short_home,
+                short_home_fp,
+                token: owner.token.clone(),
+            });
+        }
+        return Ok((owner.token, Some(owner_fp)));
+    }
+    Ok((owner.token, None))
+}
+
+enum RegistrySnapshot<'a> {
+    Cached(&'a CachedRegistry),
+    Uncached(BTreeMap<String, Entry>),
+}
+
+impl RegistrySnapshot<'_> {
+    fn find_hostname(&self, name: &str) -> Option<&Entry> {
+        match self {
+            Self::Cached(reg) => reg
+                .by_hostname
+                .get(name)
+                .and_then(|reservation| reg.entries.get(reservation)),
+            Self::Uncached(entries) => entries
+                .values()
+                .find(|e| e.hostnames.iter().any(|hostname| hostname == name)),
+        }
+    }
+
+    fn entries(&self) -> &BTreeMap<String, Entry> {
+        match self {
+            Self::Cached(reg) => &reg.entries,
+            Self::Uncached(entries) => entries,
+        }
+    }
+}
+
+fn load_registry_cached<'a>(
+    c: &Candidate,
+    owner: &str,
+    cache: &'a mut PublicationLookupCache,
+) -> Result<(RegistrySnapshot<'a>, Option<FileFingerprint>), CandidateError> {
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let run_dir = c.state_root.join("run");
+    let pub_root = root(c);
+    let state_path = pub_root.join("state.json");
+    let hit = cache.registry.as_ref().is_some_and(|cached| {
+        cached.state_root == c.state_root
+            && cached.owner == owner
+            && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+            && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+            && stat_private_dir_fingerprint(&pub_root, uid) == Some(cached.pub_root_fp)
+            && stat_private_regular_fingerprint(&state_path, uid) == Some(cached.state_fp)
+    });
+    if hit {
+        #[cfg(test)]
+        {
+            cache.registry_hits += 1;
+        }
+        let cached = cache.registry.as_ref().ok_or_else(error)?;
+        let state_fp = cached.state_fp;
+        Ok((RegistrySnapshot::Cached(cached), Some(state_fp)))
+    } else {
+        cache.registry = None;
+        #[cfg(test)]
+        {
+            cache.registry_misses += 1;
+        }
+        let before_root_fp = stat_private_dir_fingerprint(&pub_root, uid);
+        let before_state_fp = stat_private_regular_fingerprint(&state_path, uid);
+        let entries = load_registry(c, owner, RegistryRead::Committed)?;
+        let after_root_fp = stat_private_dir_fingerprint(&pub_root, uid);
+        let after_state_fp = stat_private_regular_fingerprint(&state_path, uid);
+        if let (Some(pub_root_fp), Some(state_fp), Some(state_root_fp), Some(run_dir_fp)) = (
+            after_root_fp.filter(|fp| before_root_fp == Some(*fp)),
+            after_state_fp.filter(|fp| before_state_fp == Some(*fp)),
+            stat_dir_fingerprint(&c.state_root),
+            stat_dir_fingerprint(&run_dir),
+        ) {
+            let mut by_hostname = HashMap::new();
+            for (reservation, entry) in &entries {
+                for hostname in &entry.hostnames {
+                    by_hostname.insert(hostname.clone(), reservation.clone());
+                }
+            }
+            let cached = cache.registry.insert(CachedRegistry {
+                state_root: c.state_root.clone(),
+                state_root_fp,
+                run_dir_fp,
+                pub_root_fp,
+                state_fp,
+                owner: owner.to_owned(),
+                entries,
+                by_hostname,
+            });
+            return Ok((RegistrySnapshot::Cached(cached), Some(state_fp)));
+        }
+        Ok((RegistrySnapshot::Uncached(entries), None))
+    }
 }
 
 fn observe_publication(e: &Entry) -> Result<(), CandidateError> {
@@ -1306,23 +1839,75 @@ pub(super) fn observed_run_ports(
         })
         .collect()
 }
+
 /// A point-in-time observation, not a persistent capability or guest health claim.
 pub fn lookup_hostname(c: &Candidate, value: &str) -> Result<serde_json::Value, CandidateError> {
-    let name = normalize_hostname(value)?;
-    let entry = observe_hostname_claim(
-        c,
-        &name,
-        || Ok(state::Owner::load_for_hostname_lookup(c)?.token),
-        observe_publication,
-    )?;
-    verify_publication_process(&entry)?;
-    Ok(
-        serde_json::json!({"hostname":name,"run":entry.run,"reservation":entry.reservation,
-        "endpoint":directory(&entry).join("frontend"),"state":"publication-observed",
-        "scope":"point-in-time-host-publication"}),
-    )
+    let mut cache = PublicationLookupCache::new();
+    lookup_hostname_cached(c, value, &mut cache)
 }
 
+/// Point-in-time hostname observation reusing verified file metadata across requests.
+///
+/// Any change to `owner.json`, `publication/state.json`, the staged publisher binary,
+/// socket receipts, live sockets, or the publisher process incarnation invalidates the
+/// cached record and fails closed.
+pub fn lookup_hostname_cached(
+    c: &Candidate,
+    value: &str,
+    cache: &mut PublicationLookupCache,
+) -> Result<serde_json::Value, CandidateError> {
+    lookup_hostname_cached_with(c, value, cache, verify_publication_process)
+}
+
+fn lookup_hostname_cached_with(
+    c: &Candidate,
+    value: &str,
+    cache: &mut PublicationLookupCache,
+    verify_process: impl FnOnce(&Entry) -> Result<(), CandidateError>,
+) -> Result<serde_json::Value, CandidateError> {
+    let name = normalize_hostname(value)?;
+    let (owner, owner_fp_before) = load_owner_token_cached(c, cache)?;
+    let (entry, state_fp_before) = {
+        let (snapshot, state_fp) = load_registry_cached(c, &owner, cache)?;
+        let entry = snapshot.find_hostname(&name).ok_or_else(error)?.clone();
+        (entry, state_fp)
+    };
+    verify_staged_binary_with_cache(&entry, Some(cache))?;
+    if entry.unix {
+        check_socket_cached(&entry, "frontend", "HKPF1", &entry.reservation, cache)?;
+    }
+    check_socket_cached(&entry, "control", "HKPC1", &entry.token, cache)?;
+    // Recheck committed snapshots after filesystem observation. When both
+    // files retain identical metadata fingerprints, neither snapshot changed.
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let owner_unchanged = owner_fp_before.is_some_and(|before| {
+        stat_private_regular_fingerprint(&c.state_root.join("run/smolvm/owner.json"), uid)
+            == Some(before)
+    });
+    let state_unchanged = state_fp_before.is_some_and(|before| {
+        stat_private_regular_fingerprint(&root(c).join("state.json"), uid) == Some(before)
+    });
+    if !(owner_unchanged && state_unchanged) {
+        let (after_owner, _) = load_owner_token_cached(c, cache)?;
+        let (after, _) = load_registry_cached(c, &after_owner, cache)?;
+        verify_claim_snapshot(&entry, after.entries(), &after_owner)?;
+    }
+    // Single live process observation after filesystem and snapshot checks:
+    // a process incarnation (pid, start_micros) cannot resurrect after exit,
+    // so observing it live here proves it was live across the entire lookup.
+    verify_process(&entry)?;
+    Ok(serde_json::json!({
+        "hostname": name,
+        "run": entry.run,
+        "reservation": entry.reservation,
+        "endpoint": directory(&entry).join("frontend"),
+        "state": "publication-observed",
+        "scope": "point-in-time-host-publication"
+    }))
+}
+
+#[cfg(test)]
 fn observe_hostname_claim(
     c: &Candidate,
     name: &str,
@@ -2568,5 +3153,492 @@ mod tests {
         assert!(dir.join("publisher").exists());
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(c.checkout).unwrap();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod cache_tests {
+    use super::*;
+    use std::{
+        os::unix::{
+            fs::{PermissionsExt, symlink},
+            net::UnixDatagram,
+        },
+        process::Child,
+        sync::atomic::{AtomicU64, Ordering},
+        time::Instant,
+    };
+
+    static CACHE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct LiveLookupFixture {
+        candidate: Candidate,
+        short_home: PathBuf,
+        pub_dir: PathBuf,
+        binary_path: PathBuf,
+        binary_payload: Vec<u8>,
+        entry: Entry,
+        child: Child,
+        child_executable: PathBuf,
+        _frontend: UnixDatagram,
+        _control: UnixDatagram,
+    }
+
+    impl LiveLookupFixture {
+        fn new(binary_size: usize) -> Self {
+            let seq = CACHE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let base = crate::private_test_root(&std::env::temp_dir(), "hack-pub-cache");
+            let candidate = Candidate::discover(&base).unwrap();
+            let owner_token = format!("{:016x}{:016x}", std::process::id(), seq);
+            let short_suffix = format!(
+                "{:06x}{:06x}",
+                std::process::id() & 0xff_ffff,
+                seq & 0xff_ffff
+            );
+            let short_home = PathBuf::from(format!("/private/tmp/hkl-{short_suffix}"));
+            let smolvm_dir = candidate.state_root.join("run/smolvm");
+            let home_dir = smolvm_dir.join("home");
+            state::private_directory(&smolvm_dir).unwrap();
+            state::private_directory(&home_dir).unwrap();
+            let _ = fs::remove_file(&short_home);
+            symlink(&home_dir, &short_home).unwrap();
+            let owner_json = serde_json::json!({
+                "version": 1,
+                "checkout": candidate.checkout,
+                "token": owner_token,
+                "machine": format!("hack-{}", &owner_token[..12]),
+                "short_home": short_home,
+                "created": false,
+                "phase": "running",
+                "process": null,
+                "storage": null,
+                "overlay": null,
+                "guest_boot_id": null,
+                "daemon_pid": null,
+                "daemon_start": null,
+                "rootfs_digest": null,
+            });
+            state::write(&smolvm_dir.join("owner.json"), &owner_json).unwrap();
+            assert_eq!(
+                state::Owner::load_for_hostname_lookup(&candidate)
+                    .unwrap()
+                    .token,
+                owner_token
+            );
+
+            let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+            let observed_child = identity::observe(child.id() as i32).unwrap();
+            let child_executable = observed_child.executable.clone();
+
+            let mut binary_payload = vec![0x5au8; binary_size];
+            for (index, byte) in binary_payload.iter_mut().enumerate().take(64) {
+                *byte = (index as u8).wrapping_mul(31).wrapping_add(seq as u8);
+            }
+            let digest = format!("{:x}", crate::Hex(Sha256::digest(&binary_payload)));
+            let (binary_path, binary_stage) =
+                ensure_cached_binary(&candidate, &digest, &binary_payload, observed_child.uid)
+                    .unwrap();
+
+            let reservation = format!("{:016x}{:016x}", 0xbeef_u64, seq);
+            let mut process = observed_child;
+            process.executable = binary_path.clone();
+            let mut entry = Entry {
+                owner: owner_token.clone(),
+                run: "b".repeat(32),
+                reservation: reservation.clone(),
+                slot: 0,
+                port: 0,
+                unix: true,
+                hostnames: vec!["api.demo.hack".into()],
+                token: "c".repeat(32),
+                process,
+                digest,
+                directory: None,
+                binary: Some(binary_stage),
+                reaped: None,
+            };
+
+            let pub_dir = directory(&entry);
+            fs::DirBuilder::new().mode(0o700).create(&pub_dir).unwrap();
+            let dir_meta = fs::symlink_metadata(&pub_dir).unwrap();
+            entry.directory = Some((dir_meta.dev(), dir_meta.ino()));
+
+            let frontend_path = pub_dir.join("frontend");
+            let frontend = UnixDatagram::bind(&frontend_path).unwrap();
+            fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let frontend_meta = fs::symlink_metadata(&frontend_path).unwrap();
+            let frontend_receipt = pub_dir.join("frontend.identity");
+            fs::write(
+                &frontend_receipt,
+                format!(
+                    "HKPF1 {} {} {} {}\n",
+                    entry.process.pid,
+                    frontend_meta.dev(),
+                    frontend_meta.ino(),
+                    entry.reservation
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&frontend_receipt, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let control_path = pub_dir.join("control");
+            let control = UnixDatagram::bind(&control_path).unwrap();
+            fs::set_permissions(&control_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let control_meta = fs::symlink_metadata(&control_path).unwrap();
+            let control_receipt = pub_dir.join("control.identity");
+            fs::write(
+                &control_receipt,
+                format!(
+                    "HKPC1 {} {} {} {}\n",
+                    entry.process.pid,
+                    control_meta.dev(),
+                    control_meta.ino(),
+                    entry.token
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&control_receipt, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let entries = BTreeMap::from([(entry.reservation.clone(), entry.clone())]);
+            save(&candidate, &entries).unwrap();
+
+            Self {
+                candidate,
+                short_home,
+                pub_dir,
+                binary_path,
+                binary_payload,
+                entry,
+                child,
+                child_executable,
+                _frontend: frontend,
+                _control: control,
+            }
+        }
+
+        /// Real Darwin libproc check (`proc_pidinfo` + `proc_pidpath`) against the
+        /// fixture's real child executable (`/bin/sleep`).
+        fn verify_live_child(&self, e: &Entry) -> Result<(), CandidateError> {
+            let observed = identity::observe(e.process.pid)?;
+            let mut expected = e.process.clone();
+            expected.executable = self.child_executable.clone();
+            // SAFETY: geteuid has no preconditions.
+            identity::verify(&expected, &observed, &self.child_executable, unsafe {
+                libc::geteuid()
+            })
+        }
+
+        fn lookup(
+            &self,
+            hostname: &str,
+            cache: &mut PublicationLookupCache,
+        ) -> Result<serde_json::Value, CandidateError> {
+            lookup_hostname_cached_with(&self.candidate, hostname, cache, |e| {
+                self.verify_live_child(e)
+            })
+        }
+
+        /// Mirrors the pre-cache uncached lookup path (2x owner.json, 2x state.json,
+        /// full binary SHA-256, 2x receipt reads, 3x libproc observe).
+        fn legacy_uncached_lookup(
+            &self,
+            hostname: &str,
+        ) -> Result<serde_json::Value, CandidateError> {
+            let name = normalize_hostname(hostname)?;
+            let entry = observe_hostname_claim(
+                &self.candidate,
+                &name,
+                || Ok(state::Owner::load_for_hostname_lookup(&self.candidate)?.token),
+                |e| {
+                    self.verify_live_child(e)?;
+                    verify_staged_binary(e)?;
+                    if e.unix {
+                        check_socket(e, "frontend", "HKPF1", &e.reservation, false)?;
+                    }
+                    check_socket(e, "control", "HKPC1", &e.token, false)?;
+                    self.verify_live_child(e)
+                },
+            )?;
+            self.verify_live_child(&entry)?;
+            Ok(serde_json::json!({
+                "hostname": name,
+                "run": entry.run,
+                "reservation": entry.reservation,
+                "endpoint": directory(&entry).join("frontend"),
+                "state": "publication-observed",
+                "scope": "point-in-time-host-publication"
+            }))
+        }
+    }
+
+    impl Drop for LiveLookupFixture {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = fs::remove_file(&self.short_home);
+            let _ = fs::remove_dir_all(&self.pub_dir);
+            let _ = fs::remove_dir_all(&self.candidate.checkout);
+        }
+    }
+
+    #[test]
+    fn repeated_lookups_hit_cache_and_return_identical_route_results() {
+        let fixture = LiveLookupFixture::new(64 * 1024);
+        let expected = fixture.legacy_uncached_lookup("API.Demo.Hack.").unwrap();
+        let mut cache = PublicationLookupCache::new();
+
+        // First lookup populates cache with exactly one read of each file (no duplicate reads).
+        let first = fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(cache.owner_misses, 1);
+        assert_eq!(cache.owner_hits, 0);
+        assert_eq!(cache.registry_misses, 1);
+        assert_eq!(cache.registry_hits, 0);
+        assert_eq!(cache.binary_hash_misses, 1);
+        assert_eq!(cache.binary_hash_hits, 0);
+        assert_eq!(cache.receipt_misses, 2);
+        assert_eq!(cache.receipt_hits, 0);
+
+        // Subsequent lookups hit every cache layer and return identical JSON.
+        for iteration in 1..=10u64 {
+            let found = fixture.lookup("API.DEMO.HACK.", &mut cache).unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(cache.owner_misses, 1);
+            assert_eq!(cache.owner_hits, iteration);
+            assert_eq!(cache.registry_misses, 1);
+            assert_eq!(cache.registry_hits, iteration);
+            assert_eq!(cache.binary_hash_misses, 1);
+            assert_eq!(cache.binary_hash_hits, iteration);
+            assert_eq!(cache.receipt_misses, 2);
+            assert_eq!(cache.receipt_hits, iteration * 2);
+        }
+    }
+
+    #[test]
+    fn staged_binary_modification_or_replacement_invalidates_cache_and_fails_closed() {
+        let fixture = LiveLookupFixture::new(64 * 1024);
+        let mut cache = PublicationLookupCache::new();
+
+        // Warm the cache.
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 1);
+
+        // 1. In-place modification (same inode, same length) must invalidate cache and fail closed.
+        let mut tampered = fixture.binary_payload.clone();
+        tampered[0] ^= 0xff;
+        assert_eq!(tampered.len(), fixture.binary_payload.len());
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fixture.binary_path, &tampered).unwrap();
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert_eq!(cache.binary_hash_hits, 1);
+        assert_eq!(cache.binary_hash_misses, 2);
+
+        // Restore valid bytes -> succeeds and re-caches new fingerprint.
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&fixture.binary_path, &fixture.binary_payload).unwrap();
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 2);
+
+        // 2. Permission weakening must immediately fail closed.
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        fs::set_permissions(&fixture.binary_path, fs::Permissions::from_mode(0o500)).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // 3. Replacing with a fresh inode (even containing identical valid bytes) must fail closed.
+        let replacement = fixture.binary_path.with_extension("replacement");
+        fs::write(&replacement, &fixture.binary_payload).unwrap();
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::rename(&replacement, &fixture.binary_path).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+    }
+
+    #[test]
+    fn state_json_and_owner_json_updates_invalidate_cache_immediately() {
+        let mut fixture = LiveLookupFixture::new(16 * 1024);
+        let mut cache = PublicationLookupCache::new();
+
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.registry_hits, 1);
+        assert_eq!(cache.owner_hits, 1);
+
+        // Updating state.json to add a second hostname is visible immediately.
+        fixture.entry.hostnames = vec!["api.demo.hack".into(), "web.demo.hack".into()];
+        let updated = BTreeMap::from([(fixture.entry.reservation.clone(), fixture.entry.clone())]);
+        save(&fixture.candidate, &updated).unwrap();
+        let web = fixture.lookup("web.demo.hack", &mut cache).unwrap();
+        assert_eq!(web["hostname"], "web.demo.hack");
+        assert_eq!(cache.registry_misses, 2);
+
+        // Removing the route from state.json immediately fails closed.
+        save(&fixture.candidate, &BTreeMap::new()).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert!(fixture.lookup("web.demo.hack", &mut cache).is_err());
+
+        // Restore state.json -> lookup succeeds again.
+        save(&fixture.candidate, &updated).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // Changing owner.json token immediately invalidates owner cache and fails closed.
+        let other_token = "f".repeat(32);
+        let smolvm_dir = fixture.candidate.state_root.join("run/smolvm");
+        let changed_owner = serde_json::json!({
+            "version": 1,
+            "checkout": fixture.candidate.checkout,
+            "token": other_token,
+            "machine": format!("hack-{}", &other_token[..12]),
+            "short_home": fixture.short_home,
+            "created": false,
+            "phase": "running",
+            "process": null,
+            "storage": null,
+            "overlay": null,
+            "guest_boot_id": null,
+            "daemon_pid": null,
+            "daemon_start": null,
+            "rootfs_digest": null,
+        });
+        state::write(&smolvm_dir.join("owner.json"), &changed_owner).unwrap();
+        let owner_misses_before = cache.owner_misses;
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        assert_eq!(cache.owner_misses, owner_misses_before + 1);
+    }
+
+    #[test]
+    fn dead_zombie_reused_pid_and_replaced_socket_fail_closed_even_when_cached() {
+        let mut fixture = LiveLookupFixture::new(16 * 1024);
+        let mut cache = PublicationLookupCache::new();
+
+        // Warm the cache.
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        assert_eq!(cache.binary_hash_hits, 1);
+
+        // 1. Replacing the frontend socket while cache is warm must fail closed immediately.
+        let frontend_path = fixture.pub_dir.join("frontend");
+        fs::remove_file(&frontend_path).unwrap();
+        let replacement_sock = UnixDatagram::bind(&frontend_path).unwrap();
+        fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+        drop(replacement_sock);
+        fs::remove_file(&frontend_path).unwrap();
+
+        // Restore matching frontend receipt for the new socket inode so we can test PID failure.
+        let restored = UnixDatagram::bind(&frontend_path).unwrap();
+        fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let fm = fs::symlink_metadata(&frontend_path).unwrap();
+        fs::write(
+            fixture.pub_dir.join("frontend.identity"),
+            format!(
+                "HKPF1 {} {} {} {}\n",
+                fixture.entry.process.pid,
+                fm.dev(),
+                fm.ino(),
+                fixture.entry.reservation
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(
+            fixture.pub_dir.join("frontend.identity"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fixture._frontend = restored;
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+
+        // 2. Kill the publisher child without reaping (zombie) -> must fail closed immediately.
+        // SAFETY: signalling our own test child process.
+        assert_eq!(
+            unsafe { libc::kill(fixture.entry.process.pid, libc::SIGKILL) },
+            0
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while fixture.lookup("api.demo.hack", &mut cache).is_ok() {
+            assert!(
+                Instant::now() < deadline,
+                "zombie publisher was not rejected"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // 3. Reap the dead child -> still fails closed.
+        let _ = fixture.child.wait();
+        assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
+
+        // 4. Simulate PID reuse: a new live child with the old recorded start_micros fails closed.
+        let mut reused_child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        let reused_pid = reused_child.id() as i32;
+        fixture.entry.process.pid = reused_pid;
+        fixture.entry.process.start_micros =
+            fixture.entry.process.start_micros.saturating_sub(1).max(1);
+        for (name, kind, token) in [
+            ("frontend", "HKPF1", fixture.entry.reservation.as_str()),
+            ("control", "HKPC1", fixture.entry.token.as_str()),
+        ] {
+            let sm = fs::symlink_metadata(fixture.pub_dir.join(name)).unwrap();
+            let rp = fixture.pub_dir.join(format!("{name}.identity"));
+            fs::write(
+                &rp,
+                format!("{kind} {reused_pid} {} {} {token}\n", sm.dev(), sm.ino()),
+            )
+            .unwrap();
+            fs::set_permissions(&rp, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let entries = BTreeMap::from([(fixture.entry.reservation.clone(), fixture.entry.clone())]);
+        save(&fixture.candidate, &entries).unwrap();
+        let err = fixture.lookup("api.demo.hack", &mut cache).unwrap_err();
+        assert_eq!(err.code, "process_identity_mismatch");
+        let _ = reused_child.kill();
+        let _ = reused_child.wait();
+    }
+
+    #[test]
+    fn cached_lookup_microbenchmark_500_iterations() {
+        const ITERATIONS: usize = 500;
+        // 480 KiB staged binary matching real stream-relay-host size (~512 KiB max).
+        let fixture = LiveLookupFixture::new(480 * 1024);
+
+        // Uncached baseline (legacy path: 2x owner.json, 2x state.json, 480 KiB SHA-256, 3x libproc).
+        let uncached_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let v = fixture.legacy_uncached_lookup("api.demo.hack").unwrap();
+            assert_eq!(v["hostname"], "api.demo.hack");
+        }
+        let uncached_elapsed = uncached_start.elapsed();
+
+        // Cached path (1 warm-up + 500 cached lookups reusing PublicationLookupCache).
+        let mut cache = PublicationLookupCache::new();
+        fixture.lookup("api.demo.hack", &mut cache).unwrap();
+        let cached_start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let v = fixture.lookup("api.demo.hack", &mut cache).unwrap();
+            assert_eq!(v["hostname"], "api.demo.hack");
+        }
+        let cached_elapsed = cached_start.elapsed();
+
+        let uncached_us = uncached_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
+        let cached_us = cached_elapsed.as_secs_f64() * 1_000_000.0 / ITERATIONS as f64;
+        let speedup = uncached_elapsed.as_secs_f64() / cached_elapsed.as_secs_f64().max(1e-9);
+        eprintln!(
+            "publication lookup microbenchmark ({ITERATIONS} iters, 480 KiB binary): \
+             uncached={uncached_elapsed:?} ({uncached_us:.1} us/req), \
+             cached={cached_elapsed:?} ({cached_us:.1} us/req), \
+             speedup={speedup:.1}x"
+        );
+        assert_eq!(cache.binary_hash_misses, 1);
+        assert_eq!(cache.binary_hash_hits, ITERATIONS as u64);
+        assert_eq!(cache.owner_misses, 1);
+        assert_eq!(cache.owner_hits, ITERATIONS as u64);
+        assert_eq!(cache.registry_misses, 1);
+        assert_eq!(cache.registry_hits, ITERATIONS as u64);
+        assert!(
+            speedup >= 3.0,
+            "expected >= 3x speedup, got {speedup:.2}x (uncached={uncached_elapsed:?}, cached={cached_elapsed:?})"
+        );
     }
 }

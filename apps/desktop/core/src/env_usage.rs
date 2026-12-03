@@ -1,0 +1,137 @@
+//! Which services a stored env key goes to, read from the project's native
+//! config file. A service declares `environment.<VAR>: { "env_ref": "KEY" }`
+//! to take the stored value of `KEY`; values never live in the file.
+//!
+//! Read-only: this never writes the file. A legacy Compose-only project has
+//! no native file and gives `None` (its Compose `environment:` is not read
+//! here), so callers can tell "not declared" from "not known".
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// The native config files, in the order they are tried.
+const FILES: [&str; 2] = [".hack/hack.project.json", ".hack/hack.config.json"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvUsage {
+    /// Checkout-relative path of the file read.
+    pub file: String,
+    /// Every service the file defines, sorted.
+    pub services: Vec<String>,
+    /// Stored key → (service, variable name in that service), sorted.
+    pub by_key: BTreeMap<String, Vec<Declaration>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Declaration {
+    pub service: String,
+    pub var: String,
+}
+
+impl Declaration {
+    /// The path an `env_ref` for this declaration sits at.
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("services.{}.environment.{}", self.service, self.var)
+    }
+}
+
+impl EnvUsage {
+    /// The declarations that take `key`.
+    #[must_use]
+    pub fn of(&self, key: &str) -> &[Declaration] {
+        self.by_key.get(key).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Parse a native config document. `None` when it is not one: no
+/// `services` object (a legacy `hack.config.json` holds settings only).
+#[must_use]
+pub fn parse(file: &str, text: &str) -> Option<EnvUsage> {
+    let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    let services = doc.get("services")?.as_object()?;
+    let mut usage = EnvUsage {
+        file: file.to_owned(),
+        services: services.keys().cloned().collect(),
+        by_key: BTreeMap::new(),
+    };
+    for (service, workload) in services {
+        let Some(env) = workload.get("environment").and_then(|e| e.as_object()) else {
+            continue;
+        };
+        for (var, value) in env {
+            if let Some(key) = value.get("env_ref").and_then(|k| k.as_str()) {
+                usage
+                    .by_key
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(Declaration {
+                        service: service.clone(),
+                        var: var.clone(),
+                    });
+            }
+        }
+    }
+    usage.services.sort();
+    for list in usage.by_key.values_mut() {
+        list.sort();
+    }
+    Some(usage)
+}
+
+/// Read the checkout's native config file, if it has one.
+#[must_use]
+pub fn read(root: &Path) -> Option<EnvUsage> {
+    FILES.iter().find_map(|file| {
+        let text = std::fs::read_to_string(root.join(file)).ok()?;
+        parse(file, &text)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOC: &str = r#"{
+      "schema_version": 1,
+      "services": {
+        "web": { "image": "web", "environment": { "MODE": { "env_ref": "APP_MODE" } } },
+        "api": {
+          "image": "api",
+          "environment": {
+            "APP_MODE": { "env_ref": "APP_MODE" },
+            "API_TOKEN": { "env_ref": "API_TOKEN" },
+            "PORT": { "literal": "3000" }
+          }
+        },
+        "worker": { "image": "worker" }
+      }
+    }"#;
+
+    #[test]
+    fn env_refs_map_keys_to_the_services_that_take_them() {
+        let usage = parse(".hack/hack.project.json", DOC).expect("native");
+        assert_eq!(usage.services, ["api", "web", "worker"]);
+        let modes: Vec<_> = usage.of("APP_MODE").iter().map(Declaration::path).collect();
+        assert_eq!(
+            modes,
+            [
+                "services.api.environment.APP_MODE",
+                "services.web.environment.MODE"
+            ]
+        );
+        assert_eq!(usage.of("API_TOKEN").len(), 1);
+        // A literal is a value in the file, not a stored key.
+        assert!(usage.of("PORT").is_empty());
+        assert!(usage.of("LOG_LEVEL").is_empty());
+    }
+
+    #[test]
+    fn a_settings_only_or_broken_file_is_not_native() {
+        assert_eq!(
+            parse(".hack/hack.config.json", r#"{ "dev_host": "x" }"#),
+            None
+        );
+        assert_eq!(parse(".hack/hack.config.json", "{ not json"), None);
+    }
+}

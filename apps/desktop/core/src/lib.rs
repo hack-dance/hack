@@ -46,6 +46,7 @@ pub mod usage;
 pub mod viewmodel;
 
 pub mod env;
+pub mod env_usage;
 pub mod execution;
 pub mod terminal;
 

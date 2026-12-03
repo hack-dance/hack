@@ -102,6 +102,7 @@ impl HackApp {
         let Some((root, native)) = self.selected_root() else {
             return;
         };
+        self.env_usage = hack_desktop_core::env_usage::read(&root);
         let target = self.env_target();
         if !self.live {
             let view = self.source.env_for(&root, native, &target);
@@ -859,9 +860,11 @@ impl HackApp {
             return body.child(line(report.empty_label().to_owned()));
         }
 
-        // Name, Value, actions.
+        // Name, Value, Used by (with a native config file), actions.
         let name_w = px(260.);
         let actions_w = px(84.);
+        let used_w = px(240.);
+        let usage = self.env_usage.clone();
         let mut table = div().flex().flex_col().child(
             div()
                 .h(px(26.))
@@ -872,6 +875,11 @@ impl HackApp {
                 .text_color(p.text_muted)
                 .child(div().w(name_w).flex_none().child("Name"))
                 .child(div().flex_1().child("Value"))
+                .children(
+                    usage
+                        .as_ref()
+                        .map(|_| div().w(used_w).flex_none().child("Used by")),
+                )
                 .child(div().w(actions_w).flex_none()),
         );
         let locked = matches!(report.key_state, KeyState::Missing | KeyState::Unreadable);
@@ -986,6 +994,11 @@ impl HackApp {
                     .hairline_t(p.border)
                     .child(name)
                     .child(value)
+                    .children(
+                        usage
+                            .as_ref()
+                            .map(|usage| used_by_cell(i, &row.key, usage, used_w, ui)),
+                    )
                     .child(actions),
             );
         }
@@ -1282,6 +1295,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn used_by_shows_the_declaring_services_and_opens_where_the_key_goes() {
+        use gpui_kit::test::TestWindowExt as _;
+        let (mut cx, window, app) = app_window();
+        let (index, usage) = cx.update(|cx| {
+            let a = app.read(cx);
+            let EnvView::Report(r) = &a.env.view else {
+                panic!("no listing")
+            };
+            let index = r.vars.iter().position(|v| v.key == "APP_MODE").unwrap();
+            (index, a.env_usage.clone().expect("fixture declarations"))
+        });
+        let services: Vec<_> = usage
+            .of("APP_MODE")
+            .iter()
+            .map(|d| d.service.as_str())
+            .collect();
+        assert_eq!(services, ["api", "web"]);
+        assert!(usage.of("LOG_LEVEL").is_empty());
+        let opened = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("env-goes-to".to_owned()).is_none());
+                window.click(format!("env-used-by-{index}"), cx);
+                window.render_frame(cx);
+                window.try_find("env-goes-to".to_owned()).is_some()
+            })
+            .unwrap();
+        assert!(opened, "clicking Used by opens the goes-to list");
+    }
+
     fn prefilled_editor() -> (
         HeadlessAppContext,
         gpui_kit::AnyWindowHandle,
@@ -1562,4 +1606,130 @@ mod tests {
         assert!(!busy && saved.is_none(), "nothing was written");
         assert!(error.unwrap().contains("portable_backend"));
     }
+}
+
+/// The Used by cell: a chip per service whose config takes this key through
+/// an `env_ref`, or "not used". It opens the "goes to" list: each service
+/// and the path an `env_ref` sits at. Read-only for now: declaring writes
+/// the config file and arrives with Config's edit model.
+fn used_by_cell(
+    i: usize,
+    key: &str,
+    usage: &hack_desktop_core::env_usage::EnvUsage,
+    width: gpui_kit::Pixels,
+    ui: &Ui,
+) -> AnyElement {
+    use gpui_kit::base::{Popover, TestSupportExt as _};
+    let p = ui.p;
+    let declared = usage.of(key).to_vec();
+    let mut services: Vec<String> = declared.iter().map(|d| d.service.clone()).collect();
+    services.dedup();
+    let trigger = div()
+        .id(SharedString::from(format!("env-used-by-{i}")))
+        .w(width)
+        .flex_none()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(space::S2)
+        .cursor_pointer()
+        .when(services.is_empty(), |cell| {
+            cell.type_step(text::BODY)
+                .text_color(p.text_muted)
+                .child("not used")
+        })
+        .children(services.iter().map(|service| {
+            div()
+                .flex_none()
+                .px(space::S3)
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .rounded(radius::CONTROL)
+                .hairline(p.border)
+                .type_step(text::SMALL)
+                .text_color(p.text_primary)
+                .child(service.clone())
+        }))
+        .test_support()
+        .into_any_element();
+    let key = key.to_owned();
+    let all = usage.services.clone();
+    let file = usage.file.clone();
+    let ui = ui.clone();
+    Popover::new(SharedString::from(format!("env-goes-to-{i}")))
+        .anchor(gpui_kit::Anchor::TopRight)
+        .trigger_with(move |_, _, _| trigger)
+        .content(move |_, _, _| {
+            let p = ui.p;
+            let mut list = div()
+                .id("env-goes-to")
+                .w(px(420.))
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+                .p(space::S6)
+                .rounded(radius::CONTROL)
+                .bg(p.surface)
+                .hairline(p.border)
+                .child(
+                    div()
+                        .type_step(text::BODY_STRONG)
+                        .text_color(p.text_primary)
+                        .child(format!("{key} goes to")),
+                );
+            for service in &all {
+                let declaration = declared.iter().find(|d| &d.service == service);
+                let path = declaration.map_or_else(
+                    || format!("services.{service}.environment.{key}"),
+                    hack_desktop_core::env_usage::Declaration::path,
+                );
+                list = list.child(
+                    div()
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(2.))
+                                .when(declaration.is_some(), |b| b.bg(p.text_primary))
+                                .when(declaration.is_none(), |b| b.hairline(p.border_strong))
+                                .children(declaration.map(|_| icon(Glyph::Check, px(10.), p.surface))),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_step(text::BODY)
+                                .text_color(p.text_primary)
+                                .child(service.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(ui.mono.clone())
+                                .type_step(text::MONO)
+                                .text_color(p.text_secondary)
+                                .child(path),
+                        ),
+                );
+            }
+            list.test_support().child(
+                div()
+                    .pt(space::S2)
+                    .type_step(text::SMALL)
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "Read from {file}. A declaration is an env_ref there; the value stays in Env. \
+                         Changing them from here comes with the Config editor."
+                    )),
+            )
+        })
+        .into_any_element()
 }

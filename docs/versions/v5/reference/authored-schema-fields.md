@@ -50,6 +50,16 @@ The compiler also applies the legacy reader's rules, so a native document is nev
 
 These rules, and the `localDirectories` rules about segment length and nesting, are checked by the compiler; the JSON schema cannot express them.
 
+Hack reads these settings through one accessor that accepts either format. For a native project, today:
+
+| Setting | Native project |
+| --- | --- |
+| `runtime.engine` | Selects the engine, from either native file. |
+| `sessions.mux` | Used for native host processes. |
+| `native.sourceLimitMiB` | Used by the native backend, from `hack.project.json` or `hack.config.json`. |
+| `localDirectories` | Accepted. As before, Hack says that native projects do not apply it yet. |
+| `dev_host`, `oauth`, `internal`, `logs`, `tools`, `requires`, `min_cli_version`, `native.startTimeoutSeconds` | Accepted and validated, but not applied yet. Native routing, startup and logs use the native document's own `routes`, `open` and workload settings. |
+
 Not carried over:
 
 - `default_env_config` becomes `environment.default_overlay`.

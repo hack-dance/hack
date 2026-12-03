@@ -379,7 +379,7 @@ test(
             id: "native source size",
             status: "warn",
             detail: expect.stringContaining(
-              "the native source limit is 256 MiB (native.sourceLimitMiB in .hack/hack.config.json)"
+              "the native source limit is 256 MiB (native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json))"
             ),
             nativeSource: expect.objectContaining({
               withinLimit: false,

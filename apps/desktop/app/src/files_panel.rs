@@ -41,6 +41,8 @@ pub(crate) struct FilesPanel {
     expanded: BTreeSet<String>,
     children: HashMap<String, Result<Vec<TreeEntry>, String>>,
     selected: Option<String>,
+    /// Why the last file did not open in the editor.
+    notice: Option<String>,
     pub(crate) filter: String,
     /// Fixtures only: an example checkout on disk in place of the fixture's
     /// (nonexistent) root.
@@ -133,6 +135,7 @@ impl HackApp {
 
     fn open_tree_entry(&mut self, root: PathBuf, entry: TreeEntry, cx: &mut Context<Self>) {
         self.files_panel.selected = Some(entry.path.clone());
+        self.files_panel.notice = None;
         if entry.dir {
             if !self.files_panel.expanded.remove(&entry.path) {
                 // Opening a folder reads it again: files change outside.
@@ -144,14 +147,38 @@ impl HackApp {
                 // Hack's own files belong to Config.
                 Role::Hack => self.set_tab(crate::config_view::TAB, cx),
                 Role::Generated => {}
-                Role::Other => {
-                    if let Some(path) = checkout_tree::absolute(&root, &entry.path) {
-                        let _ = crate::files_view::open_text_file(&path);
-                    }
-                }
+                Role::Other => self.open_in_editor(root, entry.path, cx),
             }
         }
         cx.notify();
+    }
+
+    /// Launch the editor off the UI thread (a launcher can be slow or hang)
+    /// and say on the panel when it fails, while that file is still selected.
+    fn open_in_editor(&mut self, root: PathBuf, rel: String, cx: &mut Context<Self>) {
+        let key = self.files_panel.key.clone();
+        cx.spawn(async move |this, cx| {
+            let target = rel.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = checkout_tree::absolute(&root, &target)
+                        .ok_or("This file is outside the checkout or behind a link.")?;
+                    crate::files_view::open_text_file(&path)
+                })
+                .await;
+            if let Err(why) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if this.files_panel.key == key
+                        && this.files_panel.selected.as_deref() == Some(rel.as_str())
+                    {
+                        this.files_panel.notice = Some(why.to_owned());
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     /// The panel itself.
@@ -465,14 +492,30 @@ impl HackApp {
                     .test_support(),
             );
         }
-        div().flex_1().min_h_0().flex().flex_col().child(
-            div()
-                .id("files-tree-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(list),
-        )
+        let notice = self.files_panel.notice.clone();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(notice.map(|why| {
+                div()
+                    .id("files-notice")
+                    .px(space::S6)
+                    .pb(space::S2)
+                    .type_step(text::SMALL)
+                    .text_color(p.states.failed.fg)
+                    .child(why)
+                    .test_support()
+            }))
+            .child(
+                div()
+                    .id("files-tree-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 
     /// Hack files with uncommitted changes, by checkout-relative path.
@@ -621,6 +664,30 @@ mod window_tests {
         cx.update(|cx| app.update(cx, |a, cx| a.open_tree_entry(root.clone(), src, cx)));
         let listed = paths(&mut cx, &app);
         assert!(listed.contains(&"src/later.ts".to_owned()), "{listed:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_open_says_so_on_the_panel() {
+        let (mut cx, app) = open();
+        let root = cx.update(|cx| app.read(cx).files_panel.fixture_root.clone().unwrap());
+        let outside = root.with_extension("outside");
+        std::fs::write(&outside, "x").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("linked.md")).unwrap();
+        let entry = hack_desktop_core::checkout_tree::TreeEntry {
+            name: "linked.md".into(),
+            path: "linked.md".into(),
+            dir: false,
+        };
+        cx.update(|cx| app.update(cx, |a, cx| a.open_tree_entry(root.clone(), entry, cx)));
+        cx.run_until_parked();
+        let notice = cx.update(|cx| app.read(cx).files_panel.notice.clone());
+        assert_eq!(
+            notice.as_deref(),
+            Some("This file is outside the checkout or behind a link.")
+        );
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

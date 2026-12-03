@@ -42,6 +42,25 @@ impl EnvUsage {
     pub fn of(&self, key: &str) -> &[Declaration] {
         self.by_key.get(key).map_or(&[], Vec::as_slice)
     }
+
+    /// Every service in the file with the paths where it declares `key`:
+    /// none, one, or several when it takes the key under more than one
+    /// variable name.
+    #[must_use]
+    pub fn by_service(&self, key: &str) -> Vec<(String, Vec<String>)> {
+        self.services
+            .iter()
+            .map(|service| {
+                let paths = self
+                    .of(key)
+                    .iter()
+                    .filter(|d| &d.service == service)
+                    .map(Declaration::path)
+                    .collect();
+                (service.clone(), paths)
+            })
+            .collect()
+    }
 }
 
 /// Parse a native config document. `None` when it is not one: no
@@ -124,6 +143,32 @@ mod tests {
         // A literal is a value in the file, not a stored key.
         assert!(usage.of("PORT").is_empty());
         assert!(usage.of("LOG_LEVEL").is_empty());
+    }
+
+    #[test]
+    fn a_service_taking_a_key_twice_lists_both_paths() {
+        let usage = parse(
+            ".hack/hack.project.json",
+            r#"{ "services": {
+              "api": { "environment": {
+                "DATABASE_URL": { "env_ref": "DB_URL" },
+                "MIGRATION_DATABASE_URL": { "env_ref": "DB_URL" } } },
+              "web": {} } }"#,
+        )
+        .expect("native");
+        assert_eq!(
+            usage.by_service("DB_URL"),
+            [
+                (
+                    "api".to_owned(),
+                    vec![
+                        "services.api.environment.DATABASE_URL".to_owned(),
+                        "services.api.environment.MIGRATION_DATABASE_URL".to_owned()
+                    ]
+                ),
+                ("web".to_owned(), vec![])
+            ]
+        );
     }
 
     #[test]

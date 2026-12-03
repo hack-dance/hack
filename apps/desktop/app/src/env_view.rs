@@ -1707,7 +1707,7 @@ fn declared_by_cell(
         .test_support()
         .into_any_element();
     let key = key.to_owned();
-    let all = usage.services.clone();
+    let rows = usage.by_service(&key);
     let file = usage.file.clone();
     let ui = ui.clone();
     // The popover's container is the cell: it shares the row with Value and
@@ -1737,17 +1737,20 @@ fn declared_by_cell(
                         .text_color(p.text_primary)
                         .child(format!("{key} is declared by")),
                 );
-            for service in &all {
-                let declaration = declared.iter().find(|d| &d.service == service);
-                let path = declaration.map_or_else(
-                    || format!("services.{service}.environment.{key}"),
-                    hack_desktop_core::env_usage::Declaration::path,
-                );
+            for (service, paths) in &rows {
+                let declared = !paths.is_empty();
+                // Undeclared: where an env_ref for this key would go.
+                let paths = if declared {
+                    paths.clone()
+                } else {
+                    vec![format!("services.{service}.environment.{key}")]
+                };
                 list = list.child(
                     div()
-                        .h(px(28.))
+                        .min_h(px(28.))
                         .flex()
-                        .items_center()
+                        .items_start()
+                        .py(space::S2)
                         .gap(space::S4)
                         .child(
                             div()
@@ -1757,9 +1760,9 @@ fn declared_by_cell(
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(2.))
-                                .when(declaration.is_some(), |b| b.bg(p.text_primary))
-                                .when(declaration.is_none(), |b| b.hairline(p.border_strong))
-                                .children(declaration.map(|_| icon(Glyph::Check, px(10.), p.surface))),
+                                .when(declared, |b| b.bg(p.text_primary))
+                                .when(!declared, |b| b.hairline(p.border_strong))
+                                .when(declared, |b| b.child(icon(Glyph::Check, px(10.), p.surface))),
                         )
                         .child(
                             div()
@@ -1771,11 +1774,16 @@ fn declared_by_cell(
                         .child(
                             div()
                                 .min_w_0()
-                                .truncate()
+                                .flex()
+                                .flex_col()
                                 .font_family(ui.mono.clone())
                                 .type_step(text::MONO)
                                 .text_color(p.text_secondary)
-                                .child(path),
+                                .children(
+                                    paths
+                                        .into_iter()
+                                        .map(|path| div().min_w_0().truncate().child(path)),
+                                ),
                         ),
                 );
             }

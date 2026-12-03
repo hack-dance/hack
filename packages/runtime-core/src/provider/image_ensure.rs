@@ -666,11 +666,51 @@ pub fn ensure_with(
         policy,
         platform,
         true,
-        (&ImageCache::default(), None),
+        (&ImageCache::default(), None, None),
     )
 }
 
 type ImageBatchEntry = (usize, Result<EnsuredImage, CandidateError>, u64);
+
+/// Shares one read-only engine `Observer` and `/version` preflight across a batch
+/// of `ensure_batch` jobs. Every image lookup still re-verifies guest identity
+/// before and after the request inside `Observer::image`.
+struct BatchObserver<'a> {
+    observer: Mutex<Option<std::sync::Arc<engine::Observer<'a>>>>,
+}
+
+impl<'a> BatchObserver<'a> {
+    fn new() -> Self {
+        Self {
+            observer: Mutex::new(None),
+        }
+    }
+
+    fn get_or_connect(
+        &self,
+        candidate: &'a Candidate,
+    ) -> Result<std::sync::Arc<engine::Observer<'a>>, CandidateError> {
+        let mut slot = self.observer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        let connected = std::sync::Arc::new(connect_observer(candidate)?);
+        *slot = Some(std::sync::Arc::clone(&connected));
+        Ok(connected)
+    }
+}
+
+fn connect_observer(candidate: &Candidate) -> Result<engine::Observer<'_>, CandidateError> {
+    measure(
+        Step::ImageEnginePreflight,
+        None,
+        |_| -> Result<_, CandidateError> {
+            let observer = engine::Observer::connect(candidate)?;
+            observer.info()?;
+            Ok(observer)
+        },
+    )
+}
 
 /// Distinct references can prepare archives together. Only the existing loader imports.
 pub fn ensure_batch(
@@ -680,6 +720,7 @@ pub fn ensure_batch(
 ) -> Result<Vec<ImageBatchEntry>, CandidateError> {
     let _fence = super::image_build::wait_for_image_fence(candidate, policy)?;
     let cache = ImageCache::default();
+    let observer = BatchObserver::new();
     let queue = std::sync::atomic::AtomicUsize::new(0);
     let finished = Mutex::new(Vec::with_capacity(jobs.len()));
     std::thread::scope(|scope| {
@@ -703,7 +744,7 @@ pub fn ensure_batch(
                         policy,
                         *platform,
                         true,
-                        (&cache, Some(index)),
+                        (&cache, Some(&observer), Some(index)),
                     );
                     if report {
                         eprintln!("hack.image-wait:finished {index}");
@@ -736,22 +777,30 @@ pub fn cache(
         policy,
         platform,
         false,
-        (&ImageCache::default(), None),
+        (&ImageCache::default(), None, None),
     )
 }
 
-fn timed_acquire(
+fn timed_acquire<'a>(
     step: Step,
-    candidate: &Candidate,
+    candidate: &'a Candidate,
     reference: &str,
     policy: &ImagePolicy,
     platform: PlatformPolicy,
     import: bool,
-    (cache, index): (&ImageCache, Option<usize>),
+    (cache, shared_observer, index): (&ImageCache, Option<&BatchObserver<'a>>, Option<usize>),
 ) -> Result<EnsuredImage, CandidateError> {
     measure_attributed(step, None, |_, attrs| {
         let (result, count) = registry_image::count_requests(|| {
-            acquire_for_use(candidate, reference, policy, platform, import, cache)
+            acquire_for_use(
+                candidate,
+                reference,
+                policy,
+                platform,
+                import,
+                cache,
+                shared_observer,
+            )
         });
         attrs.registry_requests = Some(count);
         attrs.image_index = index.map(|index| index as u64);
@@ -766,13 +815,14 @@ fn timed_acquire(
     })
 }
 
-fn acquire_for_use(
-    candidate: &Candidate,
+fn acquire_for_use<'a>(
+    candidate: &'a Candidate,
     reference: &str,
     policy: &ImagePolicy,
     platform: PlatformPolicy,
     import: bool,
     cache: &ImageCache,
+    shared_observer: Option<&BatchObserver<'a>>,
 ) -> Result<EnsuredImage, CandidateError> {
     let content_id = reference.strip_prefix("sha256:").is_some_and(hex);
     if content_id && !import {
@@ -787,19 +837,14 @@ fn acquire_for_use(
         registry_image::tagged(reference, policy)?;
     }
     let observer = if import {
-        Some(measure(
-            Step::ImageEnginePreflight,
-            None,
-            |_| -> Result<_, CandidateError> {
-                let observer = engine::Observer::connect(candidate)?;
-                observer.info()?;
-                Ok(observer)
-            },
-        )?)
+        Some(match shared_observer {
+            Some(shared) => shared.get_or_connect(candidate)?,
+            None => std::sync::Arc::new(connect_observer(candidate)?),
+        })
     } else {
         None
     };
-    if let Some(observer) = observer.as_ref().filter(|_| content_id) {
+    if let Some(observer) = observer.as_deref().filter(|_| content_id) {
         let actual = observer.image(reference)?;
         let selected = platform
             .candidates()
@@ -829,7 +874,7 @@ fn acquire_for_use(
             reference,
             policy,
             platform,
-            observer.as_ref(),
+            observer.as_deref(),
         )?)
     };
     let previous = tag.as_mut().and_then(|tag| tag.previous_loaded.take());
@@ -838,7 +883,7 @@ fn acquire_for_use(
         reference,
         policy,
         platform,
-        observer.as_ref(),
+        observer.as_deref(),
         cache,
         tag,
     );
@@ -850,7 +895,7 @@ fn acquire_for_use(
                 reference,
                 policy,
                 platform,
-                observer.as_ref(),
+                observer.as_deref(),
                 cache,
                 Some(*previous),
             )

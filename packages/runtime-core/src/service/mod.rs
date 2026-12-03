@@ -1,8 +1,9 @@
 //! HACK-2460: one runtime service per native home, started on demand by its
 //! clients. The design model is `tests/models/tla/runtime-service`; this module
 //! implements its `TakeLock`, `LoseRace`, `Bind`, `IdleExit`, `Retire` and
-//! `ExitDrained` actions. Only `hello`, `service.status` and `service.retire` are
-//! served, and nothing in the CLI calls the service yet.
+//! `ExitDrained` actions. It serves `hello`, `service.status`, `service.retire`,
+//! and read-only/pure runtime and graph queries (`runtime.status`,
+//! `runtime.admit_images`, `graph.status`, `graph.observe`, `graph.owner_status`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
 //! directory `run/service/` and on `service.lock` (see `Ownership`), is the only
@@ -83,7 +84,16 @@ const QUEUED_WAIT: Duration = Duration::from_millis(50);
 /// The whole time shutdown spends refusing queued connections.
 const QUEUED_BUDGET: Duration = Duration::from_millis(500);
 #[cfg(not(feature = "service-test-hooks"))]
-const OPS: &[&str] = &["hello", "service.status", "service.retire"];
+const OPS: &[&str] = &[
+    "hello",
+    "service.status",
+    "service.retire",
+    "runtime.status",
+    "runtime.admit_images",
+    "graph.status",
+    "graph.observe",
+    "graph.owner_status",
+];
 /// With the test-only hooks: `test.hold` keeps a request in progress (to make a
 /// drain run out of time) and `test.env` names the service's environment.
 #[cfg(feature = "service-test-hooks")]
@@ -91,6 +101,11 @@ const OPS: &[&str] = &[
     "hello",
     "service.status",
     "service.retire",
+    "runtime.status",
+    "runtime.admit_images",
+    "graph.status",
+    "graph.observe",
+    "graph.owner_status",
     "test.hold",
     "test.env",
 ];
@@ -341,6 +356,26 @@ fn euid() -> u32 {
 pub fn serve(
     state_root: &Path,
     options: Options,
+    ready: Option<File>,
+) -> Result<Outcome, CandidateError> {
+    serve_with(state_root, None, options, ready)
+}
+
+/// Serve until idle or retired with a discovered candidate identity so
+/// read-only runtime and graph operations can execute inside the service.
+pub fn serve_candidate(
+    candidate: crate::Candidate,
+    options: Options,
+    ready: Option<File>,
+) -> Result<Outcome, CandidateError> {
+    let state_root = candidate.state_root.clone();
+    serve_with(&state_root, Some(candidate), options, ready)
+}
+
+fn serve_with(
+    state_root: &Path,
+    candidate: Option<crate::Candidate>,
+    options: Options,
     mut ready: Option<File>,
 ) -> Result<Outcome, CandidateError> {
     // "lost" and "refused" are best effort, and bounded: the starter may have
@@ -374,7 +409,7 @@ pub fn serve(
             return Err(error);
         }
     };
-    let (shared, wake) = match prepare(&paths, options, socket_id) {
+    let (shared, wake) = match prepare_with(&paths, candidate, options, socket_id) {
         Ok(prepared) => prepared,
         Err(error) => {
             // Still holding the lock: remove what this process created, then refuse.
@@ -560,9 +595,19 @@ fn start(paths: &Paths) -> Result<Option<Bound>, CandidateError> {
     )))
 }
 
-/// Everything fallible after bind, so "listening" is announced only once it all worked.
+#[cfg(test)]
 fn prepare(
     paths: &Paths,
+    options: Options,
+    socket_id: (u64, u64),
+) -> Result<(Arc<Shared>, UnixStream), CandidateError> {
+    prepare_with(paths, None, options, socket_id)
+}
+
+/// Everything fallible after bind, so "listening" is announced only once it all worked.
+fn prepare_with(
+    paths: &Paths,
+    candidate: Option<crate::Candidate>,
     options: Options,
     socket_id: (u64, u64),
 ) -> Result<(Arc<Shared>, UnixStream), CandidateError> {
@@ -577,6 +622,7 @@ fn prepare(
     write_record(&paths.record, &identity)?;
     let shared = Arc::new(Shared {
         identity,
+        candidate,
         idle: options.idle,
         signals: options.signals,
         #[cfg(test)]
@@ -821,6 +867,7 @@ struct State {
 
 struct Shared {
     identity: Identity,
+    candidate: Option<crate::Candidate>,
     idle: Duration,
     /// This is the one `serve` that stops on signals.
     signals: bool,
@@ -1315,6 +1362,52 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             "busy": shared.state().busy,
             "idle_seconds": shared.idle.as_secs(),
         })),
+        "runtime.status" => {
+            let candidate = require_candidate(shared)?;
+            encode_result(crate::provider::status(candidate))
+        }
+        "runtime.admit_images" => admit_images_rpc(&request.args),
+        "graph.status" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::status::inspect(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.observe" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::observe(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.owner_status" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::foreground::request(
+                    candidate, run_id, None,
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
         #[cfg(feature = "service-test-hooks")]
         "test.hold" => {
             std::thread::sleep(TEST_HOLD);
@@ -1328,11 +1421,90 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             names.sort();
             Ok(json!({"names": names}))
         }
-        _ => {
+        "service.retire" => {
             // `Retire`: everything after this reply is refused.
             shared.stop(Outcome::Retired);
             Ok(json!({"schema": "hack.runtime.service.retire.v1", "draining": true}))
         }
+        _ => Err(("E_UNKNOWN_OP", "Unknown operation.")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmitImagesArgs {
+    references: Vec<String>,
+    #[serde(default)]
+    policy_flags: Vec<String>,
+}
+
+fn admit_images_rpc(args: &Value) -> Result<Value, Refusal> {
+    let parsed: AdmitImagesArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.admit_images requires references and optional policy_flags arrays.",
+        )
+    })?;
+    if parsed.references.len() > 64 || parsed.policy_flags.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.admit_images batch exceeds its input bound.",
+        ));
+    }
+    let flags: Vec<&str> = parsed.policy_flags.iter().map(String::as_str).collect();
+    let policy = match crate::provider::image_policy::ImagePolicy::from_flags(&flags) {
+        Ok(policy) => policy,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::provider::registry_image::admit_batch(
+        &parsed.references,
+        &policy,
+    ))
+}
+
+fn require_candidate(shared: &Shared) -> Result<&crate::Candidate, Refusal> {
+    shared.candidate.as_ref().ok_or((
+        "E_SERVICE_UNAVAILABLE",
+        "This service has no candidate context.",
+    ))
+}
+
+fn parse_run_id(args: &Value) -> Result<&str, Refusal> {
+    let object = args
+        .as_object()
+        .ok_or(("E_BAD_REQUEST", "Operation requires an object with run_id."))?;
+    if object.len() != 1 {
+        return Err((
+            "E_BAD_REQUEST",
+            "Operation accepts only a 32-character hexadecimal run_id.",
+        ));
+    }
+    let run_id = object.get("run_id").and_then(Value::as_str).ok_or((
+        "E_BAD_REQUEST",
+        "Operation requires a 32-character hexadecimal run_id.",
+    ))?;
+    if run_id.len() == 32
+        && run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(run_id)
+    } else {
+        Err((
+            "E_BAD_REQUEST",
+            "Operation requires a 32-character hexadecimal run_id.",
+        ))
+    }
+}
+
+fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {
+    match result {
+        Ok(value) => serde_json::to_value(value)
+            .map(|value| json!({"ok": true, "value": value}))
+            .map_err(|_| ("E_INTERNAL", "Could not encode response.")),
+        Err(error) => serde_json::to_value(error)
+            .map(|error| json!({"ok": false, "error": error}))
+            .map_err(|_| ("E_INTERNAL", "Could not encode error.")),
     }
 }
 

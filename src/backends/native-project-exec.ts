@@ -17,7 +17,10 @@ import {
   nativeInteractiveRequested,
 } from "./native-interactive-exec.ts";
 import { refreshNativeProjectDependencies } from "./native-project-dependency-refresh.ts";
-import { nativeProjectPs } from "./native-project-observe.ts";
+import {
+  type NativeProjectPsResult,
+  nativeProjectPs,
+} from "./native-project-observe.ts";
 import type { NativeProjectRunScope } from "./native-project-run.ts";
 import { loadNativeProjectRun } from "./native-project-run.ts";
 import {
@@ -60,44 +63,19 @@ function decode(value: unknown): Buffer {
 }
 const GENERATION = /^[a-f0-9]{64}$/;
 async function freshDelivery(opts: {
-  readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeProjectRunScope;
   readonly service: string;
   readonly run: string;
   readonly container: string;
+  readonly generation: string;
   readonly composeFile: string;
-  readonly invoke?: typeof invokeNativeRuntime;
 }) {
-  const invoke = opts.invoke ?? invokeNativeRuntime;
   const extra: string[] = [];
   const mapping = await loadNativeProjectRun(opts.scope);
-  if (!mapping || mapping.run !== opts.run) {
-    throw refused();
-  }
-  const selected = await invoke({
-    runtime: opts.runtime,
-    cwd: opts.scope.projectRoot,
-    args: [
-      "graph",
-      "exec-selection",
-      "--run-id",
-      opts.run,
-      "--service",
-      opts.service,
-      "--json",
-    ],
-    timeoutMs: 30_000,
-  });
   if (
-    !isRecord(selected) ||
-    selected.run !== mapping.run ||
-    selected.owner !== mapping.owner ||
-    selected.namespace !== mapping.namespace ||
-    selected.plan !== mapping.planId ||
-    selected.service !== opts.service ||
-    selected.container !== opts.container ||
-    typeof selected.generation !== "string" ||
-    !GENERATION.test(selected.generation)
+    !mapping ||
+    mapping.run !== opts.run ||
+    !GENERATION.test(opts.generation)
   ) {
     throw refused();
   }
@@ -113,7 +91,7 @@ async function freshDelivery(opts: {
     throw refused();
   }
   if (Object.keys(values).length === 0) {
-    return { payload: undefined, extra, generation: selected.generation };
+    return { payload: undefined, extra, generation: opts.generation };
   }
   const payload = Buffer.from(
     JSON.stringify({
@@ -124,16 +102,18 @@ async function freshDelivery(opts: {
       services: { [opts.service]: values },
     })
   );
+  // `graph exec` re-checks these exact plan, container and generation pins
+  // inside the runtime before delivering private stdin to the container.
   extra.push(
     "--expect-plan",
     mapping.planId,
     "--expect-container",
     opts.container,
     "--expect-generation",
-    selected.generation,
+    opts.generation,
     "--environment-stdin"
   );
-  return { payload, extra, generation: selected.generation };
+  return { payload, extra, generation: opts.generation };
 }
 /**
  * The `graph exec` request, with its own expired lease wait reported as a plain
@@ -196,8 +176,18 @@ async function nativeProjectExecAttempt(opts: {
   }
   // `up` may have returned at started: wait for ready first, as scripts
   // written for `up -d && hack exec` expect (bounded by the start budget).
+  // Capture the final snapshot so we do not immediately re-query `graph status`
+  // (+ `graph owner-status`) when dependency refresh rebinds no slots.
+  let readyPs: NativeProjectPsResult | undefined;
   await waitForNativeProjectReady({
-    ps: () => nativeProjectPs({ ...opts, includeReadiness: true }),
+    ps: async () => {
+      const snapshot = await nativeProjectPs({
+        ...opts,
+        includeReadiness: true,
+      });
+      readyPs = snapshot;
+      return snapshot;
+    },
     budgetMs:
       resolveNativeStartTimeoutSeconds({
         env: process.env,
@@ -217,7 +207,13 @@ async function nativeProjectExecAttempt(opts: {
     command: "hack exec",
     onLeaseWait,
   });
-  const before = await nativeProjectPs(opts);
+  // When dependency refresh rebound one or more slots (or the initial wait did
+  // not capture an observed snapshot), re-read live container identities before
+  // exec; otherwise reuse the snapshot just observed above.
+  const before =
+    readyPs !== undefined && refreshed.changedSlots.length === 0
+      ? readyPs
+      : await nativeProjectPs(opts);
   if (before.status === "provider_pin_changed") {
     throw new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
@@ -256,13 +252,15 @@ async function nativeProjectExecAttempt(opts: {
   const invoke = withExecLeaseRefusal(opts.invoke ?? invokeNativeRuntime);
   const { payload, extra, generation } = opts.composeFile
     ? await freshDelivery({
-        ...opts,
+        scope: opts.scope,
+        service: opts.service,
         run: before.run,
         container: service.container,
+        generation: refreshed.generation,
         composeFile: opts.composeFile,
       })
     : { payload: undefined, extra: [], generation: undefined };
-  if (nativeInteractiveRequested()) {
+  if (!opts.invoke && nativeInteractiveRequested()) {
     try {
       const exitCode = await nativeInteractiveExec({
         runtime: opts.runtime,

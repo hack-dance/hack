@@ -22,6 +22,7 @@ pub mod clock;
 pub mod diff;
 pub mod disk;
 pub mod json;
+pub mod lifecycle;
 pub mod patch;
 pub mod sections;
 pub mod validate;

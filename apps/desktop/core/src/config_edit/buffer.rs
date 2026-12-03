@@ -73,6 +73,9 @@ pub enum SaveError {
     /// The path now resolves to a different file than the one that was
     /// opened (a symlink was re-pointed). Hack won't write through it.
     Moved,
+    /// The draft is larger than Config reads ([`disk::MAX_BYTES`]); saving
+    /// it would leave a file Config can't open again. Never written.
+    TooLarge,
     /// The write failed. The original file is unchanged.
     Write(io::Error),
 }
@@ -718,6 +721,9 @@ impl Buffer {
         }
         if let Some(error) = self.syntax_error() {
             return Err(SaveError::Invalid(error));
+        }
+        if self.draft.len() as u64 > disk::MAX_BYTES {
+            return Err(SaveError::TooLarge);
         }
         // The path must still lead to the file that was opened. A link that
         // now dangles, or a link that was removed, is not that file; only a
@@ -1396,6 +1402,18 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_draft_larger_than_config_reads_is_never_saved() {
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        let pad = "x".repeat(usize::try_from(disk::MAX_BYTES).unwrap());
+        buffer.set_text(&format!("{{\"pad\": \"{pad}\"}}"));
+        assert!(matches!(buffer.save(), Err(SaveError::TooLarge)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+        assert!(buffer.is_dirty());
+    }
+
     #[test]
     fn undo_history_is_bounded_by_bytes() {
         // A 4 MiB draft edited keystroke by keystroke keeps a few whole

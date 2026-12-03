@@ -76,6 +76,10 @@ const COMMANDS: Readonly<Record<string, Expectation>> = {
   use: { kind: "line", argv: ["use", "-p", "DIR"] },
   run: { kind: "line", argv: ["run", "-p", "DIR", "web", "true"] },
   exec: { kind: "line", argv: ["exec", "-p", "DIR", "web", "true"] },
+  "native prepare-share": {
+    kind: "envelope",
+    argv: ["native", "prepare-share", "-p", "DIR", "--json"],
+  },
   "files ls": {
     kind: "envelope",
     argv: ["files", "ls", "-p", "DIR", "--json", "web", "."],

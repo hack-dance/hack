@@ -483,10 +483,12 @@ fn requires(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> 
 /// before lowering.
 pub(crate) fn validate(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> {
     // dev_host becomes the project origin's host, so it must be a domain.
+    // Case is folded as legacy branch hosts fold it; a trailing dot has no
+    // single meaning across routing and admission, so it is refused.
     if project
         .dev_host
         .as_deref()
-        .is_some_and(|host| !crate::routing::domain(host))
+        .is_some_and(|host| !crate::routing::domain(&host.to_ascii_lowercase()))
     {
         return Err(at("invalid_domain", "/dev_host"));
     }

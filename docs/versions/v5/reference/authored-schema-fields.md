@@ -58,7 +58,7 @@ Hack reads these settings through one accessor that accepts either format. For a
 | `sessions.mux` | Used for native host processes. |
 | `native.sourceLimitMiB` | Used by the native backend, from `hack.project.json` or `hack.config.json`. |
 | `localDirectories` | Accepted. As before, Hack says that native projects do not apply it yet. |
-| `dev_host` | Sets the project origin (`https://<dev_host>`, and `https://<branch>.<dev_host>` for a branch instance), as in the legacy file. `routes.origin` wins when both are set; `config validate` and `config plan` say which one set the origin. It shapes the origins of declared `routes`; without `routes` nothing is served, as before. Must be a domain. |
+| `dev_host` | Sets the project origin (`https://<dev_host>`, and `https://<branch>.<dev_host>` for a branch instance), as in the legacy file, and the `HACK_DEV_HOST` runtime value. `routes.origin` wins when both are set; `config validate` and `config plan` say which one set the origin. Without `routes` it still sets `HACK_DEV_HOST`, but nothing is served, as before. Case is folded; it must be a domain, with no trailing dot. OAuth alias hosts are not derived from it: native aliases come from `routes.aliases` and `routes.oauth_alias`, and `oauth` is not applied yet. |
 | `oauth`, `internal`, `logs`, `tools`, `requires`, `min_cli_version`, `native.startTimeoutSeconds` | Accepted and validated, but not applied yet. Native routing, startup and logs use the native document's own `routes`, `open` and workload settings. |
 
 Not carried over:

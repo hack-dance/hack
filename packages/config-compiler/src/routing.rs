@@ -144,7 +144,11 @@ pub struct RoutingResolution {
     pub domain: String,
     pub domain_origin: DomainOrigin,
     pub project_origin: String,
-    pub project_origin_source: ProjectOriginSource,
+    /// Present only when the project sets `dev_host`, so saved resolutions
+    /// of other projects keep their earlier shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "ProjectOriginSource")]
+    pub project_origin_source: Option<ProjectOriginSource>,
     /// Set when `dev_host` is set but `routes.origin` wins over it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "string")]
@@ -635,7 +639,22 @@ pub(crate) fn resolve(
     if let Some(routes) = &plan.routes {
         for (name, route) in &routes.http {
             let pointer = child("/routes/http", name);
-            let origin = expand(&project_origin, &route.hostname).ok_or_else(|| {
+            // As legacy branch hosts: under dev_host, a hostname already
+            // ending in `.<branch>` is not qualified again.
+            let unqualified = match (&plan.dev_host, ctx.request.branch.as_deref()) {
+                (Some(host), Some(branch))
+                    if project_origin_source == ProjectOriginSource::DevHost
+                        && route.hostname.ends_with(&format!(".{branch}")) =>
+                {
+                    Some(format!("https://{host}"))
+                }
+                _ => None,
+            };
+            let origin = expand(
+                unqualified.as_ref().unwrap_or(&project_origin),
+                &route.hostname,
+            )
+            .ok_or_else(|| {
                 at(
                     &ctx.compiled.positions,
                     DocumentRole::Project,
@@ -698,7 +717,7 @@ pub(crate) fn resolve(
         domain: domain_value,
         domain_origin,
         project_origin,
-        project_origin_source,
+        project_origin_source: plan.dev_host.as_ref().map(|_| project_origin_source),
         overridden_dev_host,
         aliases,
         oauth_alias,

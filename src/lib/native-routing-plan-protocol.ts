@@ -421,7 +421,13 @@ export function nativeRoutingSelectionMatches(opts: {
     return false;
   }
   return (
-    selectedRoutesMatch({ declaredRoutes, aliases, selected, resolution }) &&
+    selectedRoutesMatch({
+      declaredRoutes,
+      aliases,
+      selected,
+      resolution,
+      devHost: opts.plan.dev_host,
+    }) &&
     routingOriginsMatch({
       routes,
       aliases,
@@ -438,6 +444,7 @@ function selectedRoutesMatch(opts: {
   readonly aliases: Record<string, unknown>;
   readonly selected: Record<string, unknown>;
   readonly resolution: NativeRoutingResolution;
+  readonly devHost: unknown;
 }): boolean {
   const { declaredRoutes, aliases, selected, resolution } = opts;
   const expected = Object.entries(declaredRoutes).filter(
@@ -458,7 +465,13 @@ function selectedRoutesMatch(opts: {
       item.port !== route.port ||
       item.protocol !== route.protocol ||
       !sameNames(aliases, item.aliases) ||
-      !scopedOriginsMatch({ route, item, resolution, seen })
+      !scopedOriginsMatch({
+        route,
+        item,
+        resolution,
+        seen,
+        devHost: opts.devHost,
+      })
     ) {
       return false;
     }
@@ -471,11 +484,19 @@ function scopedOriginsMatch(opts: {
   readonly item: NativeResolvedRoute;
   readonly resolution: NativeRoutingResolution;
   readonly seen: Set<string>;
+  readonly devHost: unknown;
 }): boolean {
   if (
     typeof opts.route.hostname !== "string" ||
     opts.item.origin !==
-      scopedOrigin(opts.route.hostname, opts.resolution.project_origin)
+      scopedOrigin(
+        opts.route.hostname,
+        routeBase({
+          hostname: opts.route.hostname,
+          resolution: opts.resolution,
+          devHost: opts.devHost,
+        })
+      )
   ) {
     return false;
   }
@@ -491,6 +512,27 @@ function scopedOriginsMatch(opts: {
     opts.seen.add(value);
   }
   return true;
+}
+
+/**
+ * The origin a route hostname expands under. As legacy branch hosts, under
+ * dev_host a hostname already ending in `.<branch>` is not qualified again.
+ */
+function routeBase(opts: {
+  readonly hostname: string;
+  readonly resolution: NativeRoutingResolution;
+  readonly devHost: unknown;
+}): string {
+  const { resolution } = opts;
+  if (
+    resolution.project_origin_source === "dev_host" &&
+    typeof opts.devHost === "string" &&
+    resolution.branch !== undefined &&
+    opts.hostname.endsWith(`.${resolution.branch}`)
+  ) {
+    return `https://${opts.devHost}`;
+  }
+  return resolution.project_origin;
 }
 
 /** Verify the fixed wire relation only; Rust owns route admission and domain precedence. */
@@ -659,4 +701,16 @@ export function projectOriginSourceLine(routing: {
     return `Project origin: ${routing.project_origin} from dev_host.`;
   }
   return null;
+}
+
+/**
+ * The human line for a dev_host that no routing uses: it still sets the
+ * development host in runtime metadata, as in the legacy file, but no route
+ * serves it. Null when the plan has no dev_host.
+ */
+export function unroutedDevHostLine(plan: unknown): string | null {
+  if (!(isRecord(plan) && typeof plan.dev_host === "string")) {
+    return null;
+  }
+  return `dev_host ${plan.dev_host} sets HACK_DEV_HOST; no routes are declared, so nothing is served at it.`;
 }

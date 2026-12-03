@@ -433,21 +433,60 @@ fn dev_host_alone_does_not_require_routing_and_plans_without_it_keep_their_hash(
         out["routing_resolution"]["project_origin_source"],
         "dev_host"
     );
+    // Without dev_host the resolution keeps its earlier shape.
     let mut plain = p.clone();
     plain["routes"] = json!({});
+    let out = result(&request(&plain));
+    assert!(
+        out["routing_resolution"]
+            .get("project_origin_source")
+            .is_none()
+    );
+    assert!(
+        out["routing_resolution"]
+            .get("overridden_dev_host")
+            .is_none()
+    );
+}
+#[test]
+fn dev_host_folds_case_and_keeps_an_already_branch_qualified_route_as_legacy_does() {
+    let mut p = project();
+    p["dev_host"] = json!("Web.Example.Test");
+    p["routes"] = json!({"http":{
+        "web":route("web","project"),
+        "api":route("web","api"),
+        "pinned":route("web","api.feature")
+    }});
+    assert_eq!(compile_value(&p)["plan"]["dev_host"], "web.example.test");
+    let mut r = request(&p);
+    r["branch"] = json!("feature");
+    // Legacy leaves api.feature.<dev_host> as is on the feature branch, where
+    // api also becomes api.feature.<dev_host>: the two collide, as their
+    // legacy hosts would.
+    assert_eq!(result(&r)["diagnostics"][0]["code"], "route_collision");
+    p["routes"]["http"].as_object_mut().unwrap().remove("api");
+    r["project"] = json!(p.to_string());
+    let routes = result(&r)["routing_resolution"]["routes"].clone();
+    assert_eq!(routes["web"]["origin"], "https://feature.web.example.test");
     assert_eq!(
-        result(&request(&plain))["routing_resolution"]["project_origin_source"],
-        "generated"
+        routes["pinned"]["origin"],
+        "https://api.feature.web.example.test"
+    );
+    // Without a branch the hostname is an ordinary subdomain.
+    let base = result(&request(&p))["routing_resolution"]["routes"].clone();
+    assert_eq!(
+        base["pinned"]["origin"],
+        "https://api.feature.web.example.test"
     );
 }
 #[test]
 fn dev_host_must_be_a_domain() {
     for value in [
-        "Acme.example.test",
         "acme",
         "acme.example.123",
         "https://acme.example.test",
         "a..b",
+        "acme.example.test.",
     ] {
         let mut p = project();
         p["dev_host"] = json!(value);

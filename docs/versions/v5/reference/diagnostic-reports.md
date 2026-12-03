@@ -814,7 +814,7 @@ Source: `packages/config-compiler/generated/native-config.ts` (RoutingResolution
 | `domain` | `string` | required |
 | `domain_origin` | `DomainOrigin` | required |
 | `project_origin` | `string` | required |
-| `project_origin_source` | `ProjectOriginSource` | required |
+| `project_origin_source` | `ProjectOriginSource` | optional; present only when the project sets `dev_host` |
 | `overridden_dev_host` | `string` | optional; set when `routes.origin` wins over `dev_host` |
 | `aliases` | `{ [key in string]: string }` | required |
 | `oauth_alias` | `string \| null` | required |

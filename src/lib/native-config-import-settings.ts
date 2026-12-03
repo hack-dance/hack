@@ -30,10 +30,9 @@ const SETTINGS: Readonly<Record<string, readonly string[] | "value">> = {
  * Each setting's application PR removes it from this set.
  */
 export const NATIVE_APPLICATION_PENDING = "native_application_pending";
-const APPLICATION_PENDING: ReadonlySet<string> = new Set([
-  "dev_host",
-  ...Object.keys(SETTINGS),
-]);
+// dev_host is applied by native projects (project origin and HACK_DEV_HOST),
+// so it converts as is.
+const APPLICATION_PENDING: ReadonlySet<string> = new Set(Object.keys(SETTINGS));
 
 type Mark = (
   document: ImportDocument,
@@ -109,6 +108,7 @@ export function mapLegacySettings(ctx: SettingsContext): void {
     }
   }
   if (Object.hasOwn(ctx.config, "dev_host")) {
+    ctx.candidate.dev_host = ctx.config.dev_host;
     ctx.mark("config", "/dev_host", "/dev_host");
     pending("dev_host");
   }

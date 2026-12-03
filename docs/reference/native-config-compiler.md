@@ -314,9 +314,14 @@ disabling branch isolation.
 local or `--domain`) only changes generated hosts. When both are set,
 `routes.origin` wins, the routing report names the `dev_host` it overrode
 (`overridden_dev_host`), and `config validate` and `config plan` say so. Without
-either, the origin is generated from `name` and the domain. `dev_host` alone does
-not add routing: without `routes` or `open` nothing is served. `dev_host` must be a
-domain (`invalid_domain` at `/dev_host`). An alias selects exactly
+either, the origin is generated from `name` and the domain. As legacy branch hosts,
+under `dev_host` a route hostname that already ends in `.<branch>` is not qualified
+again. `dev_host` alone does not add routing: without `routes` or `open` nothing is
+served, though it still sets `HACK_DEV_HOST`. Case is folded; `dev_host` must be a
+domain with no trailing dot (`invalid_domain` at `/dev_host`). Unlike legacy, it
+does not derive an OAuth alias host; declare aliases under `routes`. The report
+fields `project_origin_source` and `overridden_dev_host` appear only when `dev_host`
+is set. An alias selects exactly
 one `domain` or `origin`; generated domain aliases follow the same branch namespace,
 while explicit origins remain pinned. Origins normalize scheme/host case and
 default ports. Credentials, paths (including `/`), queries, fragments, wildcards,

@@ -43,7 +43,12 @@ export type DomainOrigin = "default" | "global" | "project" | "primary_local" | 
 export type OpenPreferenceOrigin = "default" | "project" | "primary_local" | "checkout_local";
 export type ProjectOriginSource = "route_origin" | "dev_host" | "generated";
 export type ResolvedHttpRoute = { service: string, port: number, protocol: HttpProtocol, origin: string, aliases: { [key in string]: string }, };
-export type RoutingResolution = { domain: string, domain_origin: DomainOrigin, project_origin: string, project_origin_source: ProjectOriginSource, 
+export type RoutingResolution = { domain: string, domain_origin: DomainOrigin, project_origin: string, 
+/**
+ * Present only when the project sets `dev_host`, so saved resolutions
+ * of other projects keep their earlier shape.
+ */
+project_origin_source?: ProjectOriginSource, 
 /**
  * Set when `dev_host` is set but `routes.origin` wins over it.
  */

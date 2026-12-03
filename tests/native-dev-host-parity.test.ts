@@ -184,6 +184,17 @@ test(
       }
       expect(outcomes[0]).toBe(outcomes[1]);
       expect(outcomes[0]).not.toContain("routing");
+      // The plan carries dev_host but asks for no routing, and the human
+      // report says what dev_host still does.
+      const root = await project(format, { routes: undefined });
+      const plan = run(root, ["config", "plan", "--json"]);
+      expect(plan.exit).toBe(0);
+      expect(json(plan).plan).toMatchObject({ dev_host: DEV_HOST });
+      expect(json(plan).routing_resolution).toBeUndefined();
+      const human = run(root, ["config", "plan"]);
+      expect(human.stdout).toContain(
+        `dev_host ${DEV_HOST} sets HACK_DEV_HOST; no routes are declared, so nothing is served at it.`
+      );
     }
   },
   CLI_TEST_TIMEOUT_MS

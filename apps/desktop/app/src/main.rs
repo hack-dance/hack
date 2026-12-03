@@ -24,7 +24,10 @@ mod clipboard;
 #[cfg(hack_terminal)]
 mod command_control;
 mod config_view;
+mod configuration_view;
 mod copies_view;
+#[cfg(target_os = "macos")]
+pub(crate) mod dock_icon;
 mod doctor_view;
 #[cfg(hack_terminal)]
 mod drive;
@@ -68,6 +71,7 @@ pub(crate) struct Args {
     pub fixture: Option<Fixture>,
     pub logs_fixture: Option<hack_desktop_core::logs::fixtures::LogsFixture>,
     pub theme: Option<ThemeMode>,
+    pub config_screenshots: Option<std::path::PathBuf>,
     pub screenshots: Option<std::path::PathBuf>,
     pub service_screenshots: Option<std::path::PathBuf>,
     pub setup_frames: Option<std::path::PathBuf>,
@@ -86,7 +90,7 @@ pub(crate) struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: hack-desktop [--fixtures <state> | --logs-fixture <state>] [--theme light|dark] [--list-fixtures] [--screenshots <dir> | --command-screenshots <dir>] [--drive <steps> [--hidden]]"
+        "usage: hack-desktop [--fixtures <state> | --logs-fixture <state>] [--theme light|dark] [--list-fixtures] [--screenshots <dir> | --command-screenshots <dir> | --config-screenshots <dir>] [--drive <steps> [--hidden]]"
     );
     std::process::exit(2)
 }
@@ -97,6 +101,7 @@ fn parse_args() -> Args {
         logs_fixture: None,
         theme: None,
         screenshots: None,
+        config_screenshots: None,
         service_screenshots: None,
         setup_frames: None,
         command_screenshots: None,
@@ -152,6 +157,9 @@ fn parse_args() -> Args {
                     Some("dark") => ThemeMode::Dark,
                     _ => usage(),
                 });
+            }
+            "--config-screenshots" => {
+                a.config_screenshots = Some(it.next().unwrap_or_else(|| usage()).into())
             }
             "--screenshots" => a.screenshots = Some(it.next().unwrap_or_else(|| usage()).into()),
             "--service-screenshots" => {
@@ -235,6 +243,11 @@ fn main() {
         std::process::exit(2);
     }
     #[cfg(feature = "screenshots")]
+    if let Some(dir) = &args.config_screenshots {
+        config_view::screenshots::run(dir);
+        return;
+    }
+    #[cfg(feature = "screenshots")]
     if let Some(dir) = &args.setup_frames {
         screenshots::run_setup(dir);
         return;
@@ -270,12 +283,11 @@ fn main() {
     #[cfg(not(feature = "screenshots"))]
     if args.screenshots.is_some()
         || args.sequence.is_some()
+        || args.config_screenshots.is_some()
         || args.service_screenshots.is_some()
         || args.setup_frames.is_some()
     {
-        eprintln!(
-            "--screenshots, --service-screenshots, --setup-frames and --sequence need a build with --features screenshots"
-        );
+        eprintln!("Screenshot options need a build with --features screenshots");
         std::process::exit(2);
     }
     gpui_kit::application()
@@ -307,6 +319,8 @@ fn main() {
                 health_fixtures::window_options(fixture)
             };
             let (window, app) = gpui_kit::open_window(options, cx, move |window, cx| {
+                #[cfg(target_os = "macos")]
+                dock_icon::set(window.appearance());
                 match theme {
                     Some(mode) => Theme::change(mode, Some(window), cx),
                     None => Theme::sync_system_appearance(Some(window), cx),

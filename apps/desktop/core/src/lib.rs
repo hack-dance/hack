@@ -12,8 +12,10 @@
 //! history for the current session. Every action is one CLI command.
 
 pub mod cli_choice;
+pub mod config;
 pub mod config_form;
 pub mod daemon;
+pub mod docker_engine;
 pub mod doctor;
 mod doctor_acl;
 mod doctor_plugins;
@@ -34,6 +36,7 @@ pub mod setup;
 pub mod setup_fixtures;
 pub mod setup_io;
 mod setup_login;
+mod signed_docker;
 pub mod source;
 pub mod state;
 pub mod stats;

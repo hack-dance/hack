@@ -10,6 +10,8 @@ not share a project root, `hack up` restarts the pool to add it when nothing use
 the pool (one line says so). When another project is running there, or
 the pool is starting or stopping, `hack up` refuses the start and names up to three
 of those projects: run `hack down` in them first. A pool accepts up to eight project shares.
+Use [`native prepare-share`](setup.md#https-routes-and-source-sharing) to add
+several granted folders before the next boot without starting each project.
 
 Each route and published port uses one application bridge socket. A new
 development project pool normally has 16 application sockets and eight host
@@ -52,12 +54,3 @@ fills, the oldest receipts expire as new ones are added.
 
 If all 64 attempts need their active directories, startup reports the attempt
 limit. Run `hack doctor --native-cleanup inspect` for cleanup guidance.
-
-After an attempt has been archived, exported and pruned, run
-`hack-local graph retire-pruned-host-roots --run-id <id> --json` from the same
-native candidate to dispose of its proven host owner roots on macOS. The
-command is retryable after an interruption. Older relay roots without a recorded
-ownership identity are left alone. If any of the run's recorded roots holds
-uncertain evidence, such as a relay owner that may still run or a relay
-lifecycle journal that is not confirmed and acknowledged, the command refuses
-and removes nothing for that run.

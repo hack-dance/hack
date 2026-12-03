@@ -15,11 +15,13 @@ import {
 import { inspectTempAliases } from "../backends/native-temp-aliases.ts";
 import { defineCommand, defineOption, withHandler } from "../cli/command.ts";
 import { optJson } from "../cli/options.ts";
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
 import { canPrompt, confirmSafe } from "../lib/interactivity.ts";
 import { offerNativeProjectShare } from "../lib/native-project-share-consent.ts";
 import { nativeDiskUsage } from "./native-disk-usage.ts";
+import { nativePrepareShare } from "./native-prepare-share.ts";
 
 const setupSpec = defineCommand({
   name: "setup",
@@ -191,7 +193,7 @@ const recoverSpec = defineCommand({
     "Recover this home's native runtime after an interrupted or failed start",
   group: "Global",
   description:
-    "Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind, records the stopped state, and then a normal hack up starts again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.",
+    "Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind and records the stopped state so you can start the project again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.",
   options: [optJson],
   positionals: [],
   subcommands: [],
@@ -258,11 +260,11 @@ export async function runNativeRecover(opts: {
     opts.write("Native runtime has nothing to recover in this home.\n");
   } else if (before === phase && STOPPED_PHASES.has(phase)) {
     opts.write(
-      `Native runtime has nothing to recover; its state is ${phase}. Run hack up to start.\n`
+      `Native runtime has nothing to recover; its state is ${phase}. Run ${currentLauncherCommand(["up"])} to start.\n`
     );
   } else {
     opts.write(
-      `Native runtime recovered; its state is now ${phase}. Run hack up to start again.\n`
+      `Native runtime recovered; its state is now ${phase}. Run ${currentLauncherCommand(["up"])} to start again.\n`
     );
   }
   return 0;
@@ -347,10 +349,16 @@ const tempAliases = withHandler(tempAliasesSpec, async ({ ctx, args }) => {
 /** Explicit native operations never change the project's Compose backend. */
 export const nativeCommand = defineCommand({
   name: "native",
-  summary: "Set up or recover the opt-in native runtime",
+  summary: "Set up or recover the native runtime",
   group: "Global",
   options: [],
   positionals: [],
-  subcommands: [setup, recover, tempAliases, nativeDiskUsage],
+  subcommands: [
+    setup,
+    nativePrepareShare,
+    recover,
+    tempAliases,
+    nativeDiskUsage,
+  ],
   expandInRootHelp: true,
 } as const);

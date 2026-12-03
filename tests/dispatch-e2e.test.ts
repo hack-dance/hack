@@ -44,8 +44,18 @@ type FakeGatewayState = {
 
 const trackedAuthRefs: string[] = [];
 let tempHome: string | null = null;
+let previousHackHome: string | undefined;
 let previousHome: string | undefined;
 let previousGlobalConfigPath: string | undefined;
+
+function isolateRegistryHome(home: string): void {
+  previousHome = process.env.HOME;
+  previousHackHome = process.env.HACK_HOME;
+  previousGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
+  process.env.HOME = home;
+  process.env.HACK_HOME = join(home, ".hack");
+  restoreEnv("HACK_GLOBAL_CONFIG_PATH", undefined);
+}
 
 afterEach(async () => {
   for (const authRef of trackedAuthRefs.splice(0)) {
@@ -55,6 +65,7 @@ afterEach(async () => {
     await rm(tempHome, { recursive: true, force: true });
     tempHome = null;
   }
+  restoreEnv("HACK_HOME", previousHackHome);
   restoreEnv("HOME", previousHome);
   if (previousGlobalConfigPath !== undefined) {
     restoreEnv("HACK_GLOBAL_CONFIG_PATH", previousGlobalConfigPath);
@@ -67,10 +78,7 @@ runTest(
   "dispatch run executes against remote node and persists artifacts",
   async () => {
     tempHome = await mkdtemp(join(tmpdir(), "hack-dispatch-e2e-"));
-    previousHome = process.env.HOME;
-    previousGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
-    process.env.HOME = tempHome;
-    process.env.HACK_GLOBAL_CONFIG_PATH = "";
+    isolateRegistryHome(tempHome);
 
     const workspace = join(tempHome, "workspace");
     await mkdir(workspace, { recursive: true });
@@ -208,10 +216,7 @@ runTest(
   "dispatch run flushes mutagen sync for local_edit_remote_run mode",
   async () => {
     tempHome = await mkdtemp(join(tmpdir(), "hack-dispatch-e2e-sync-"));
-    previousHome = process.env.HOME;
-    previousGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
-    process.env.HOME = tempHome;
-    process.env.HACK_GLOBAL_CONFIG_PATH = "";
+    isolateRegistryHome(tempHome);
 
     const workspace = join(tempHome, "workspace");
     await mkdir(workspace, { recursive: true });
@@ -340,10 +345,7 @@ runTest(
   "dispatch run prints remote-upgrade hint when node lacks git probe endpoint",
   async () => {
     tempHome = await mkdtemp(join(tmpdir(), "hack-dispatch-e2e-upgrade-"));
-    previousHome = process.env.HOME;
-    previousGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
-    process.env.HOME = tempHome;
-    process.env.HACK_GLOBAL_CONFIG_PATH = "";
+    isolateRegistryHome(tempHome);
 
     const workspace = join(tempHome, "workspace");
     await mkdir(workspace, { recursive: true });
@@ -512,7 +514,11 @@ function childEnv(
   if (tempHome === null) {
     throw new Error("dispatch E2E child env requires a temporary HOME");
   }
-  return privateCliEnv({ root: tempHome, home: tempHome, env });
+  return privateCliEnv({
+    root: tempHome,
+    home: tempHome,
+    env: { HACK_HOME: join(tempHome, ".hack"), HACK_LOGGER: "console", ...env },
+  });
 }
 
 async function runGit(input: {

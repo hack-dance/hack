@@ -1455,6 +1455,20 @@ test("Linux pins are separate, so the macOS pins stay the reviewed pairs", () =>
           "831ff286a819ad1ac0368f6ffff88dc2a9c69bd93d9a60cebf632df4d09a40ed",
       },
     },
+    "5.0.0-next.35": {
+      "linux-x86_64": {
+        manager:
+          "95adb0550a8da554c13b8a676e8ea15718a7bedca7be0f522ce0ab8344770a73",
+        archive:
+          "cb449de02324ba59fc0986763e35805b56bc766ac4f03ef15b44b61c9a2515e9",
+      },
+      "linux-arm64": {
+        manager:
+          "a11036a7742335069e24c0ec0189dc559782902d21ac22d467136efd427a0432",
+        archive:
+          "8b5976784f95c360ddb69d140eda872b03d7cee499723196aa7c76ce9a4322db",
+      },
+    },
   });
   for (const [version, pins] of Object.entries(PUBLISHED_RELEASES)) {
     expect(Object.keys(pins).sort()).toEqual(["archive", "manager"]);
@@ -1758,6 +1772,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
     "plan",
     "build-linux",
     "build",
+    "desktop",
     "publish",
   ]);
   const linux = workflow.jobs["build-linux"] as Job;
@@ -1826,7 +1841,8 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
 
   // Publication uses macOS signature verification and keeps the same approval gate.
   const publish = workflow.jobs.publish as Job;
-  expect(publish.needs).toEqual(["plan", "build"]);
+  expect(workflow.jobs.desktop?.needs).toBe("plan");
+  expect(publish.needs).toEqual(["plan", "build", "desktop"]);
   expect(publish.environment).toBe("v5-prerelease");
   expect(publish["runs-on"]).toBe("macos-15");
   expect(publish.if).toContain("inputs.publish");
@@ -1842,7 +1858,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
       name,
       name === "publish" ? "write" : "read",
     ]);
-    for (const step of job.steps) {
+    for (const step of job.steps ?? []) {
       expect(step.run ?? "").not.toContain("${{");
       expect(step.run ?? "").not.toMatch(/gh release|git tag|git push/);
     }
@@ -2147,10 +2163,9 @@ test("the guides list the Linux platforms apart from the native platform and say
   for (const fact of [LINUX_SUMS, "hack-next-manager-linux-x86_64", "glibc"]) {
     expect(guide).toContain(fact);
   }
-  for (const page of [
-    "docs/versions/v5/install.md",
-    "docs/guides/candidate-install.md",
-  ]) {
+  // The v5 install page covers the stable channel; the hack-next channel's
+  // Linux details live in its own guide.
+  for (const page of ["docs/guides/candidate-install.md"]) {
     const text = (await Bun.file(page).text()).replaceAll("\n", " ");
     // The installer's closing line, word for word.
     expect(text).toContain(LINUX_INSTALLED_NOTE);

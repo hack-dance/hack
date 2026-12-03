@@ -1,6 +1,6 @@
 # Machine-readable output
 
-New `--json` outputs added for HACK-2218 use one success envelope:
+Newer `--json` outputs use one success envelope:
 
 ```json
 {"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}
@@ -50,10 +50,8 @@ Unknown/offline state in an observation is still a successful observation;
 it is not a claim that the runtime is healthy.
 
 The version, Activity, observe-only project/status and admin-plan outputs
-follow this rule from next.18. They first shipped in 5.0.0-next.17 with other
-shapes; the [next.18 release notes](../guides/v5-release-notes.md) say how to
-migrate. Plain `projects --json` and other older legacy outputs keep their
-shapes. A consumer must not use the new observe-only parser for a plain projects
+follow this rule. Plain `projects --json` and other older legacy outputs keep
+their shapes. A consumer must not use the new observe-only parser for a plain projects
 result. Streaming interfaces remain NDJSON and have their own event contracts.
 
 ![JSON command boundary](./machine-readable-output.svg)
@@ -115,9 +113,11 @@ success behavior stays covered by command-specific suites.
 | `hack commands read --json` | NDJSON events / terminal event, not a single envelope |
 | `hack commands show --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config adopt --json` | Legacy bare object (no `data` envelope) |
+| `hack config apply --json` | Envelope; versioned `data.schema`: `hack.config.v1` |
 | `hack config import --json` | Legacy bare object (no `data` envelope) |
 | `hack config plan --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
-| `hack config validate --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
+| `hack config show --json` | Envelope; versioned `data.schema`: `hack.config.v1` |
+| `hack config validate --json` | Envelope with `data.schema: hack.config.v1` for a Compose patch on stdin when `--file`, `--profile` and `--domain` are omitted. Otherwise a file validation object with `transport_version` |
 | `hack daemon install --json` | Envelope; versioned `data.schema`: `hack.daemon-install.v1` |
 | `hack daemon restart --json` | Envelope; versioned `data.schema`: `hack.daemon-restart.v1` |
 | `hack daemon start --json` | Envelope; versioned `data.schema`: `hack.daemon-start.v1` |
@@ -153,6 +153,7 @@ success behavior stays covered by command-specific suites.
 | `hack host ps --json` | Legacy bare object (no `data` envelope) |
 | `hack logs --json` | NDJSON logs; finite native modes may return a legacy snapshot object |
 | `hack native disk-usage --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
+| `hack native prepare-share --json` | Envelope; versioned `data.schema`: `hack.native.prepare-share.v1` |
 | `hack native recover --json` | Native runtime result passed through unchanged, with no `data` envelope (setup: `status`, `builder`, `files`, `probe`; recover: the runtime status, such as `phase`) |
 | `hack native setup --json` | Native runtime result passed through unchanged, with no `data` envelope (setup: `status`, `builder`, `files`, `probe`; recover: the runtime status, such as `phase`) |
 | `hack native temp-aliases --json` | Legacy bare object (no `data` envelope) |
@@ -244,6 +245,88 @@ combining `--dry-run` with `--confirm` return `E_USAGE`.
 | `confirmation_stale`, `resource_changed` | The preview token or final identity check no longer matches. |
 | `engine_refused` | Docker declined the non-forced removal. |
 
+
+## Compose Config patches
+
+`hack config show --json [--path <checkout>] [--branch <branch>] [--env <overlay>]`
+reads one Compose checkout and overlay without starting a runtime. Omit
+`--env` to use the configured default. Use `--env default` for base layers.
+A branch name matching a linked worktree selects that checkout. A branch
+instance without its own worktree resolves against the requested checkout.
+The `checkout` field reports the canonical path, including when `--path` names
+a symlink. Selecting the same checkout through a symlink gives the same layer
+revisions. A credential-shaped branch is displayed as `[redacted]`. Credential-bearing
+components of the checkout and layer file paths use the same marker. Branch
+selection and layer revisions still use the original values.
+
+The payload contains `project`, `services`, `env`, `layers`, `issues` and
+`state` (`ready`, `invalid` or `missing`). Every layer has an `id`, path,
+kind, ownership, writability and a revision. The base files use IDs `1`
+through `6`. Named env overlays use IDs such as `3:qa`, `4:qa` and
+`5:qa`. Route `from` and env `winning` fields reference those IDs.
+Env rows identify the stored scope. To resolve a service, use layers in
+the reported order and apply global before the service within each layer.
+Explicit unsets remove earlier values. The host scope applies only to host
+commands. Secure entries are emitted as markers. Config also masks JWTs,
+personal access tokens, and recognized cloud access key IDs in values, even
+under names such as `SESSION`. Source can be redacted
+or withheld. A YAML layer with a recognized credential in a node tag or tag
+directive returns `source: null`. Use the Env layers grid or the existing
+env writer to edit env values.
+
+The default overlay uses the same names as `--env`. Use `default` to select
+base layers. `default_overlay` reports the resolved project default, including
+legacy keys, independently of the selected `overlay`. It is `"default"` for
+base layers and `"[redacted]"` when the authored value contains credentials.
+A missing checkout or malformed project settings report `null`. A failure
+to read the file returns an `E_PERMISSION` error envelope.
+When an existing env layer or legacy dotenv filename was derived from a private
+setting, move or rename that file before replacing the setting in Config.
+If a legacy encrypted store could still supply the overlay, migrate the env
+before replacing the setting.
+During implicit migration, affected private overlays use `3:[redacted]` or
+`5:[redacted]` in `changed`. Migration diagnostics redact known private overlay
+names.
+Config honors the env migration journal for the selected checkout and any
+inherited layers. On the first env write to a project
+with a legacy contract, apply migrates that contract through the same
+path as `hack env add`. Validation checks the patch against declared legacy
+dotenv inputs and project settings without decrypting the legacy store. Apply
+checks the complete migration and records the patch's file revisions in the
+migration journal so rollback can restore the original files and remove newly
+created layers.
+
+Pass the same checkout and overlay flags to `config validate --json` and
+`config apply --json`. Omit `--file`, `--profile` and `--domain` when validating
+a patch. Read revisions from a fresh `show` and send the patch on stdin.
+Each revision identifies the resolved checkout, layer file and its
+contents or absence. The minimum base includes every edited layer. Additional
+revisions can protect inputs the client used to prepare the patch.
+
+```json
+{
+  "base": { "1": "<revision from config show>" },
+  "changes": [
+    { "layer": "1", "kind": "project", "path": "internal.dns", "value": true }
+  ]
+}
+```
+
+Changes can set a project field, a simple route (`service`, `sites`,
+`port`), a service field (`service`, `field`, `value`), an env entry
+(`scope`, `key`, `value`, optional `secret`), or replace editable
+`source` (`text`). Use a null env value to unset the entry through the
+same writer as `hack env unset`. Secrets submitted by clients must use
+`secret: true` and travel on stdin.
+
+Validation returns `valid`, `issues` and safe source `previews`. An issue
+has a layer ID, path segments, a one-based line when available, a code and
+message. Apply rejects invalid changes and returns `E_CONFLICT` for a stale
+revision or `E_LAYER_READ_ONLY` for an inherited or generated layer.
+Files are committed individually. If a later write fails after an earlier
+one committed, `error.detail.changed` identifies the committed layers.
+Reload before retrying. A successful apply reports changed layers and
+whether to offer a restart. The caller starts or restarts services separately.
 
 ## Additive fields
 

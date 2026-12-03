@@ -8,9 +8,10 @@ Plain `hack version` and `hack --version` keep their text output.
 {
   "ok": true,
   "data": {
-    "version": "5.0.0-next.1",
-    "channel": "next",
+    "version": "5.0.0",
+    "channel": "stable",
     "install_kind": "standalone",
+    "backend": "compose",
     "binary_path": "/example/bin/hack",
     "schema": "hack.version.v1"
   }
@@ -27,12 +28,13 @@ Plain `hack version` and `hack --version` keep their text output.
   reports `standalone`. The classifier can return `symlink` only when the OS
   exposes an unresolved path; this has not been verified on macOS. A source
   invocation never looks for a different installed Hack.
+- `backend` is the runtime selected for this invocation after launcher defaults and environment overrides. Older CLIs may omit it.
 - `binary_path` is the absolute running executable path. For source invocations
   this is the Bun executable. It identifies the process, not an update target.
   The OS may already have resolved a launch symlink, so its original spelling
   is not guaranteed.
 
-The four identity fields and `schema: "hack.version.v1"` are inside `data`
+The identity fields and `schema: "hack.version.v1"` are inside `data`
 in the standard success envelope. See [Machine-readable output](./machine-readable-output.md).
 
 The report inspects only local executable metadata and, for compiled installs,

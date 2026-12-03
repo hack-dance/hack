@@ -41,7 +41,7 @@ import { composeServiceReadiness } from "./compose-service-readiness.ts";
 // biome-ignore lint/performance/noBarrelFile: Preserve the existing project policy serializer import contract.
 export { serializeProjectAutostart } from "./autostart-view.ts";
 
-import { pathExists, readTextFile } from "./fs.ts";
+import { pathExists, pathIsMissing, readTextFile } from "./fs.ts";
 import {
   type GitWorktreeListEntry,
   listGitWorktrees,
@@ -246,13 +246,19 @@ export async function buildProjectViews(
       name: opts.filter,
     });
   }
-  const names = new Set<string>();
-  for (const p of opts.registryProjects) {
-    names.add(p.name);
+  const registrationsByName = new Map<string, number>();
+  for (const project of opts.registryProjects) {
+    registrationsByName.set(
+      project.name,
+      (registrationsByName.get(project.name) ?? 0) + 1
+    );
   }
+  const rows: { name: string; catalog?: CheckoutCatalog }[] = [];
   if (opts.includeUnregistered) {
     for (const runtimeProject of opts.runtime) {
-      names.add(runtimeProject.project);
+      if (!registrationsByName.has(runtimeProject.project)) {
+        rows.push({ name: runtimeProject.project });
+      }
     }
   }
   const muxSessions = opts.muxSessions ?? (await listMuxSessions());
@@ -260,27 +266,25 @@ export async function buildProjectViews(
   // The desktop daemon request has a 3-second budget. Share one smaller
   // Git deadline across projects so a slow checkout cannot starve the list.
   const gitDeadline = performance.now() + 800;
-  const catalogs = new Map<string, CheckoutCatalog>();
   const checkoutOwners = new Map<string, string>();
   // A checkout registered directly takes precedence over a linked checkout
   // recorded by another registration.
   for (const registration of opts.registryProjects) {
-    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.name);
-    checkoutOwners.set(
-      canonicalPath(registration.projectDir),
-      registration.name
-    );
+    checkoutOwners.set(canonicalPath(registration.repoRoot), registration.id);
+    checkoutOwners.set(canonicalPath(registration.projectDir), registration.id);
   }
   for (const registration of opts.registryProjects) {
     const catalog = await describeCheckoutCatalog({
       registration,
       deadline: gitDeadline,
     });
-    catalogs.set(registration.name, catalog);
+    rows.push({ name: registration.name, catalog });
     indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: true });
   }
-  for (const catalog of catalogs.values()) {
-    indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+  for (const { catalog } of rows) {
+    if (catalog) {
+      indexLinkedCheckoutOwners({ catalog, checkoutOwners, current: false });
+    }
   }
   const runtimeOwners = new Map(
     opts.runtime.map((runtime) => [
@@ -294,7 +298,9 @@ export async function buildProjectViews(
   // entire snapshot, independently of the Git discovery budget.
   const composeDeadline = Date.now() + COMPOSE_PROJECT_NAME_TIMEOUT_MS;
   const out: ProjectView[] = [];
-  for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
+  for (const { name, catalog } of rows.sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )) {
     if (
       opts.filter &&
       normalizeProjectName(name) !== normalizeProjectName(opts.filter)
@@ -302,7 +308,6 @@ export async function buildProjectViews(
       continue;
     }
 
-    const catalog = catalogs.get(name);
     if (catalog) {
       out.push(
         await buildRegisteredProjectView({
@@ -313,10 +318,12 @@ export async function buildProjectViews(
             runtimeByProjectDir.get(
               canonicalPath(catalog.registration.projectDir)
             ) ?? [],
-          runtimeByName,
           allRuntime: opts.runtime.filter((runtime) => {
             const owner = runtimeOwners.get(runtime);
-            return owner === undefined || owner === name;
+            // Preserve legacy name matching only when the registration is unique.
+            return owner === undefined
+              ? registrationsByName.get(name) === 1
+              : owner === catalog.registration.id;
           }),
           runtimeOk: opts.runtimeOk,
           muxSessions,
@@ -386,13 +393,15 @@ function resolveRegisteredRuntime(opts: {
   readonly registration: RegisteredProject;
   readonly baseName: string | null;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
+  readonly allRuntime: readonly RuntimeProject[];
 }): RuntimeProject | null {
   for (const name of new Set([opts.baseName, opts.registration.name])) {
     if (name === null) {
       continue;
     }
-    const runtime = opts.runtimeByName.get(name);
+    const runtime = opts.allRuntime.find(
+      (candidate) => candidate.project === name
+    );
     if (
       runtime &&
       (!runtime.workingDir ||
@@ -417,7 +426,6 @@ async function buildRegisteredProjectView(opts: {
   readonly catalog: CheckoutCatalog;
   readonly composeDeadline: number;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
-  readonly runtimeByName: ReadonlyMap<string, RuntimeProject>;
   readonly allRuntime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
   readonly muxSessions: readonly MuxSession[];
@@ -802,10 +810,20 @@ function indexLinkedCheckoutOwners(opts: {
     for (const path of [checkout.root, checkout.projectDir]) {
       const key = canonicalPath(path);
       if (!opts.checkoutOwners.has(key)) {
-        opts.checkoutOwners.set(key, registration.name);
+        opts.checkoutOwners.set(key, registration.id);
       }
     }
   }
+}
+
+/** Used by fresh and cached listings to recognize a missing checkout. */
+export async function registeredProjectDirPresent(
+  registration: RegisteredProject
+): Promise<boolean> {
+  return (
+    !(await pathIsMissing(registration.repoRoot)) &&
+    (await pathExists(registration.projectDir))
+  );
 }
 
 /** Extend only this observation's checkout catalog. The registry payload stays as saved. */
@@ -814,7 +832,7 @@ async function describeCheckoutCatalog(opts: {
   readonly deadline: number;
 }): Promise<CheckoutCatalog> {
   const { registration } = opts;
-  const projectDirOk = await pathExists(registration.projectDir);
+  const projectDirOk = await registeredProjectDirPresent(registration);
   const timeoutMs = remainingGitTime(opts.deadline);
   const gitWorktrees =
     projectDirOk && timeoutMs > 0

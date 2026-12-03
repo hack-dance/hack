@@ -38,7 +38,11 @@ import {
   selectNativeDnsCommandDomain,
   sha256,
 } from "../src/lib/native-hack-local-route.ts";
-import { createHackLocalRouteFileDependencies } from "../src/lib/native-hack-local-route-host.ts";
+import {
+  createHackLocalRouteFileDependencies,
+  hackLocalRouteReceiptPath,
+  nativeDoctorHackLocalDependencies,
+} from "../src/lib/native-hack-local-route-host.ts";
 
 const ORIGINAL = [
   "# Managed by hack",
@@ -61,6 +65,28 @@ const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("doctor skips an unused brew-free home and reports a saved DNS repair even when brew is missing", async () => {
+  const home = await mkdtemp(join(tmpdir(), "dns-doctor-"));
+  roots.push(home);
+  const runtime = { home, binary: join(home, "unused") };
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = home;
+    expect(await nativeDoctorHackLocalDependencies(runtime)).toBeNull();
+    await mkdir(join(home, "native-dns"));
+    await writeFile(hackLocalRouteReceiptPath(home), "{}");
+    await expect(nativeDoctorHackLocalDependencies(runtime)).rejects.toThrow(
+      "saved hack.local DNS repair receipt"
+    );
+  } finally {
+    if (path === undefined) {
+      Reflect.deleteProperty(process.env, "PATH");
+    } else {
+      process.env.PATH = path;
+    }
   }
 });
 

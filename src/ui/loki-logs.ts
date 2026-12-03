@@ -16,6 +16,8 @@ import {
 } from "./log-stream.ts";
 
 export interface LokiLogsParams {
+  /** Compose already emitted the start event and will close the stream. */
+  readonly withinOpenStream?: boolean;
   readonly baseUrl: string;
   readonly query: string;
   readonly follow: boolean;
@@ -219,6 +221,19 @@ function linePrefix(opts: {
   return `${project}/${service}`;
 }
 
+function writeLokiEvent(
+  opts: LokiLogsParams,
+  payload: Parameters<typeof writeLogStreamEvent>[0]
+): void {
+  if (
+    opts.withinOpenStream &&
+    (payload.event.type === "start" || payload.event.type === "end")
+  ) {
+    return;
+  }
+  writeLogStreamEvent(payload);
+}
+
 async function lokiQueryRange(
   opts: LokiLogsParams
 ): Promise<LokiSnapshotOutcome> {
@@ -243,13 +258,13 @@ async function lokiQueryRange(
     if (!(opts.json && opts.streamContext)) {
       return;
     }
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamStartEvent({ context: opts.streamContext }),
     });
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamErrorEvent({ context: opts.streamContext, message }),
     });
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamEndEvent({
         context: opts.streamContext,
         reason: "error",
@@ -314,7 +329,7 @@ async function lokiQueryRange(
   }
 
   if (opts.json && opts.streamContext) {
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamStartEvent({ context: opts.streamContext }),
     });
   }
@@ -328,7 +343,7 @@ async function lokiQueryRange(
         line: e.line,
       });
       if (opts.streamContext) {
-        writeLogStreamEvent({
+        writeLokiEvent(opts, {
           event: buildLogStreamLogEvent({ context: opts.streamContext, entry }),
         });
       } else {
@@ -349,7 +364,7 @@ async function lokiQueryRange(
   }
 
   if (opts.json && opts.streamContext) {
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamEndEvent({ context: opts.streamContext }),
     });
   }
@@ -397,7 +412,7 @@ async function lokiTail(opts: LokiLogsParams): Promise<number> {
   ws.addEventListener("error", () => {
     exitCode = 1;
     if (opts.json && opts.streamContext) {
-      writeLogStreamEvent({
+      writeLokiEvent(opts, {
         event: buildLogStreamErrorEvent({
           context: opts.streamContext,
           message: "Loki WebSocket error",
@@ -421,7 +436,7 @@ async function lokiTail(opts: LokiLogsParams): Promise<number> {
   }
 
   if (opts.json && opts.streamContext) {
-    writeLogStreamEvent({
+    writeLokiEvent(opts, {
       event: buildLogStreamStartEvent({ context: opts.streamContext }),
     });
   }
@@ -452,7 +467,7 @@ async function lokiTail(opts: LokiLogsParams): Promise<number> {
             line,
           });
           if (opts.streamContext) {
-            writeLogStreamEvent({
+            writeLokiEvent(opts, {
               event: buildLogStreamLogEvent({
                 context: opts.streamContext,
                 entry,
@@ -486,7 +501,7 @@ async function lokiTail(opts: LokiLogsParams): Promise<number> {
   try {
     await closedSocket;
     if (opts.json && opts.streamContext) {
-      writeLogStreamEvent({
+      writeLokiEvent(opts, {
         event: buildLogStreamEndEvent({
           context: opts.streamContext,
           reason: exitCode === 0 ? "closed" : "error",

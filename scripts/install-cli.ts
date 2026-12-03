@@ -244,7 +244,7 @@ async function desiredInstall(opts: {
   const exists = await fileExists(linkTarget);
   if (!exists) {
     throw new Error(
-      `Missing compiled binary at ${linkTarget}\nRun: bun run build`
+      `Missing compiled binary at ${linkTarget}. Run bun run build for dist/ or select a directory with both binaries.`
     );
   }
 

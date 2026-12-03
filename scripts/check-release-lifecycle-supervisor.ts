@@ -7,6 +7,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readlink,
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -105,6 +106,14 @@ try {
             (info.mode & 0o777) === 0o755,
       "independent executable install"
     );
+    if (kind === "local-bin") {
+      for (const binary of ["hack", name]) {
+        assert(
+          (await readlink(join(bin, binary))) === join(bundle, binary),
+          `${kind}: archive symlink for ${binary}`
+        );
+      }
+    }
     assert(
       Buffer.from(await Bun.file(installed).bytes()).equals(Buffer.from(bytes)),
       `${kind}: installed bytes`

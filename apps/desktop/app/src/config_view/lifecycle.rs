@@ -91,17 +91,11 @@ impl HackApp {
         Some((root, kind, steps))
     }
 
-    /// Apply lifecycle operations to the draft as one edit each.
+    /// Apply lifecycle operations to the draft as one undoable edit; nothing
+    /// changes unless all of them apply.
     fn apply_lifecycle(&mut self, ops: Vec<Op>, cx: &mut Context<Self>) -> bool {
         let mut ok = true;
-        self.edit_config(cx, |buffer| {
-            for op in ops {
-                if buffer.edit(op).is_err() {
-                    ok = false;
-                    break;
-                }
-            }
-        });
+        self.edit_config(cx, |buffer| ok = buffer.edit_all(ops).is_ok());
         ok
     }
 

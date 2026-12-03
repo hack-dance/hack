@@ -397,6 +397,31 @@ impl Buffer {
         Ok(())
     }
 
+    /// Apply several form edits as one: one undo step, and nothing changes
+    /// unless every edit applies (moving a step is a remove and an add).
+    pub fn edit_all(&mut self, ops: Vec<Op>) -> Result<(), PatchError> {
+        if self.format != Format::Json {
+            return Err(PatchError::Missing(
+                ops.first().map(Op::anchor).unwrap_or_else(JsonPath::root),
+            ));
+        }
+        let mut text = self.draft.clone();
+        let mut created = Vec::new();
+        for op in &ops {
+            let patched = patch::apply(&text, op)?;
+            text = patched.text;
+            created.extend(patched.created);
+        }
+        if text == self.draft {
+            return Ok(());
+        }
+        self.remember();
+        self.draft = text;
+        self.created.extend(created);
+        self.ops.extend(ops);
+        Ok(())
+    }
+
     /// Remove a value, then any object the app created for it that is now
     /// empty. Objects the user wrote stay, even when empty.
     pub fn remove(&mut self, path: &JsonPath) -> Result<(), PatchError> {
@@ -1282,6 +1307,41 @@ mod tests {
         assert_eq!(buffer.draft(), ODD);
         assert!(buffer.undo());
         assert_eq!(buffer.draft(), after_form);
+    }
+
+    #[test]
+    fn several_edits_are_one_undo_step_and_all_or_nothing() {
+        let dir = Dir::new();
+        let mut buffer = Buffer::open(&dir.file(ODD), Format::Json).unwrap();
+        buffer
+            .edit_all(vec![
+                Op::Set {
+                    path: JsonPath::parse("/name"),
+                    value: json!("shop"),
+                },
+                Op::Remove {
+                    path: JsonPath::parse("/dev_host"),
+                },
+            ])
+            .unwrap();
+        assert!(buffer.draft().contains("\"shop\"") && !buffer.draft().contains("dev_host"));
+        assert!(buffer.undo());
+        assert_eq!(buffer.draft(), ODD);
+        // A failing edit leaves the draft untouched.
+        assert!(
+            buffer
+                .edit_all(vec![
+                    Op::Set {
+                        path: JsonPath::parse("/name"),
+                        value: json!("x"),
+                    },
+                    Op::Remove {
+                        path: JsonPath::parse("/nope"),
+                    },
+                ])
+                .is_err()
+        );
+        assert_eq!(buffer.draft(), ODD);
     }
 
     #[test]

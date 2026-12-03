@@ -25,6 +25,7 @@ import {
 import {
   type HeldDirectory,
   holdProjectDirectory,
+  isDirectoryModeRefusal,
   recheckDirectories,
   sameFile,
 } from "./native-compose-private-state.ts";
@@ -417,6 +418,9 @@ export async function acquireNativeComposeFileSources(opts: {
       error instanceof NativeConfigCompilerError &&
       error.code === "E_NATIVE_PROJECT_UNSUPPORTED"
     ) {
+      throw error;
+    }
+    if (isDirectoryModeRefusal(error)) {
       throw error;
     }
     return refuseNativeComposeFile();

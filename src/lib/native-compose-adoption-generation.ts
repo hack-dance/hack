@@ -96,8 +96,9 @@ import {
   hasCode,
   holdDirectory,
   holdProjectDirectory,
+  isDirectoryModeRefusal,
   keys,
-  NativeComposeDirectoryModeError,
+  markDirectoryModeRefusal,
   NativeComposeGenerationError,
   privateDirectory,
   privateIgnore,
@@ -354,14 +355,16 @@ function translate(
     ) {
       refuse("E_LEGACY_ADOPTION_BUSY");
     }
+    const modeRefusal = isDirectoryModeRefusal(error);
     const translated = new LegacyComposeAdoptedGenerationError(
-      deadlineExpiry(error, deadline)
+      !modeRefusal && deadlineExpiry(error, deadline)
         ? "E_LEGACY_ADOPTION_DEADLINE"
         : "E_LEGACY_ADOPTION_STATE"
     );
-    if (error instanceof NativeComposeDirectoryModeError) {
+    if (modeRefusal) {
       // Keep the folder and the chmod that fixes it.
       translated.message = error.message;
+      markDirectoryModeRefusal(translated);
     }
     const diagnostic = legacyComposeOrderedRefusal(error);
     if (diagnostic) {

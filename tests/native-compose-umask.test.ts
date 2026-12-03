@@ -2,6 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { HackCliError } from "../src/lib/cli-result.ts";
+import { acquireLegacyComposeAdoptionCheckout } from "../src/lib/native-compose-adoption-checkout.ts";
 import {
   inspectLegacyComposeAdoptionSelection,
   LegacyComposeAdoptionSelectionError,
@@ -10,12 +12,18 @@ import {
   type NativeComposeGenerationStore,
   openNativeComposeGenerationStore,
 } from "../src/lib/native-compose-generation.ts";
+import { tryNativeComposeOpen } from "../src/lib/native-compose-open.ts";
 import {
+  isDirectoryModeRefusal,
+  markDirectoryModeRefusal,
   NativeComposeDirectoryModeError,
   NativeComposeGenerationError,
 } from "../src/lib/native-compose-private-state.ts";
+import { writePrivateEnvFileIfChanged } from "../src/lib/private-env-file.ts";
+import { ensurePrivateDirectory } from "../src/lib/private-file.ts";
 import { ensureHackDirGitignore } from "../src/lib/project-env-config.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
+import { restoreEnv } from "./helpers/env.ts";
 
 // HACK-2857: a default Ubuntu umask (002) makes a user's new folders 775.
 // Project folders stay strict (no group or world write); every refusal names
@@ -178,4 +186,60 @@ test("Hack creates .hack without group write under umask 002", async () => {
   await mkdir(root, { mode: 0o755 });
   await ensureHackDirGitignore({ projectDir: join(root, ".hack") });
   expect(await modeOf(join(root, ".hack"))).toBe(0o755);
+});
+
+test("a group-writable .git keeps its named fix through the adoption checkout", async () => {
+  const root = join(await parent(), "acme-web");
+  await mkdir(join(root, ".git"), { recursive: true });
+  await chmod(root, 0o755);
+  expect(await modeOf(join(root, ".git"))).toBe(0o775);
+  try {
+    await acquireLegacyComposeAdoptionCheckout({ projectRoot: root });
+    throw new Error("expected a refusal");
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(NativeComposeDirectoryModeError);
+    expect((error as Error).message).toContain(
+      `Project folder ${join(root, ".git")} `
+    );
+  }
+});
+
+test("hack open in saved mode keeps the folder and its fix", async () => {
+  const root = await project();
+  const saved = process.env.HACK_RUNTIME_BACKEND;
+  process.env.HACK_RUNTIME_BACKEND = "compose";
+  try {
+    await tryNativeComposeOpen({ cwd: root, path: root });
+    throw new Error("expected a refusal");
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(HackCliError);
+    expect((error as Error).message).toContain(`Project folder ${root} `);
+    expect((error as Error).message).toContain("chmod go-w");
+  } finally {
+    restoreEnv("HACK_RUNTIME_BACKEND", saved);
+  }
+});
+
+test("wrapper errors marked as mode refusals keep their message", () => {
+  const wrapped = markDirectoryModeRefusal(new Error("named fix"));
+  expect(isDirectoryModeRefusal(wrapped)).toBe(true);
+  expect(isDirectoryModeRefusal(new Error("other"))).toBe(false);
+});
+
+test("Hack's lifecycle and env-file paths create .hack and .internal without group write", async () => {
+  const root = join(await parent(), "acme-web");
+  await mkdir(root, { mode: 0o755 });
+  await ensurePrivateDirectory(join(root, ".hack", ".internal", "lifecycle"));
+  expect(await modeOf(join(root, ".hack"))).toBe(0o755);
+  expect(await modeOf(join(root, ".hack", ".internal"))).toBe(0o755);
+  expect(await modeOf(join(root, ".hack", ".internal", "lifecycle"))).toBe(
+    0o700
+  );
+  const other = join(await parent(), "acme-api");
+  await mkdir(other, { mode: 0o755 });
+  await writePrivateEnvFileIfChanged({
+    envFile: join(other, ".hack", ".env"),
+    text: "A=1\n",
+  });
+  expect(await modeOf(join(other, ".hack"))).toBe(0o755);
 });

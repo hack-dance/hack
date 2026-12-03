@@ -450,6 +450,26 @@ export class NativeComposeDirectoryModeError extends NativeComposeGenerationErro
     this.message = messages[opts.kind];
   }
 }
+const DIRECTORY_MODE_REFUSAL = Symbol("hack.directoryModeRefusal");
+
+/**
+ * Mark a wrapper error that carries a {@link NativeComposeDirectoryModeError}
+ * message, so outer catch sites keep the folder and its fix instead of
+ * replacing it with their own fixed text.
+ */
+export function markDirectoryModeRefusal<T extends Error>(error: T): T {
+  Object.defineProperty(error, DIRECTORY_MODE_REFUSAL, { value: true });
+  return error;
+}
+
+/** A mode-only refusal, or a wrapper marked as carrying one. */
+export function isDirectoryModeRefusal(error: unknown): error is Error {
+  return (
+    error instanceof NativeComposeDirectoryModeError ||
+    (error instanceof Error && Object.hasOwn(error, DIRECTORY_MODE_REFUSAL))
+  );
+}
+
 export function token(): string {
   return randomUUID().replaceAll("-", "");
 }

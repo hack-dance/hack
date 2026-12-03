@@ -9,7 +9,8 @@ import {
   hasCode,
   holdDirectory,
   holdProjectDirectory,
-  NativeComposeDirectoryModeError,
+  isDirectoryModeRefusal,
+  markDirectoryModeRefusal,
   readPrivate,
   recheckDirectories,
   sameFile,
@@ -262,11 +263,11 @@ export async function inspectLegacyComposeAdoptionSelectionDetail(opts: {
     }
     return detail;
   } catch (error: unknown) {
-    if (error instanceof NativeComposeDirectoryModeError) {
+    if (isDirectoryModeRefusal(error)) {
       // Same refusal, but keep the folder and the chmod that fixes it.
       const refusal = new LegacyComposeAdoptionSelectionError();
       refusal.message = error.message;
-      throw refusal;
+      throw markDirectoryModeRefusal(refusal);
     }
     if (stateRootFailure !== null) {
       throw new LegacyComposeAdoptionSelectionError(

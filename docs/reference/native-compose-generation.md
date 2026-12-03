@@ -20,9 +20,9 @@ not accepted because the store writes its private files by path. Another user
 who could write the project folder could swap `.hack/.internal` for a link
 between Hack's check and its write, and redirect those writes. `.hack/.internal`
 must also have no group or world write, and every store directory Hack creates
-is `0700`. Hack creates `.hack` as `0755` and `.hack/.internal` and its
-contents as `0700` whatever the umask, so only folders that existed before
-Hack can need fixing. A refusal names the folder, its mode and the `chmod`
+is `0700`. Whatever the umask, Hack creates `.hack` and the parents of its
+state folders as `0755` and its state folders as `0700`, so only folders
+that existed before Hack can need fixing. A refusal names the folder, its mode and the `chmod`
 that fixes it. Current/pending receipts anchor
 the exact manifest and document device, inode and digest. Input revisions and
 document digests stay in private files. The private generation handle exposes its

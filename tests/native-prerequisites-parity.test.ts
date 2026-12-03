@@ -173,6 +173,19 @@ test("restart --wait on Compose is the same usage error in both formats", async 
     expect(after.exit).toBe(before.exit);
     expect(JSON.parse(after.stdout)).toEqual(JSON.parse(before.stdout));
   }
+  // Project selection still comes first: an unregistered --project is
+  // reported as such, not as the --wait usage error.
+  const missing = run(legacy, [
+    "restart",
+    "--wait",
+    "--json",
+    "--project",
+    "missing-project",
+  ]);
+  expect(missing.exit).toBe(1);
+  expect(JSON.parse(missing.stdout)).toMatchObject({
+    error: { code: "E_PROJECT_NOT_FOUND" },
+  });
 });
 
 test("without remotes, a missing tool does not stop up in either format (legacy checks requires per remote)", async () => {

@@ -208,6 +208,12 @@ export type NativeComposeCommandOptions = {
   readonly timestamps?: boolean;
   readonly logFormat?: LogOutputFormat;
   readonly unsupportedOptions?: boolean;
+  /**
+   * A usage refusal the legacy Compose path raises right after project
+   * selection (for example restart --wait). On the Compose backend the
+   * authored path raises it at the same point, before prerequisites.
+   */
+  readonly composeUsageRefusal?: string;
 };
 
 type PrivateDocument = Readonly<Record<string, unknown>>;
@@ -2718,6 +2724,9 @@ async function dispatchNativeComposeCommand(
     }
   };
   const composeBackend = isComposeBackend();
+  if (composeBackend && options.composeUsageRefusal !== undefined) {
+    throw new CliUsageError(options.composeUsageRefusal);
+  }
   if (!composeBackend) {
     await warnLocalDirectories();
   }

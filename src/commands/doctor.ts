@@ -92,7 +92,10 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
-import { inspectComposePlugin } from "../lib/compose-engine-preflight.ts";
+import {
+  inspectComposePlugin,
+  stoppedGlobalProxyError,
+} from "../lib/compose-engine-preflight.ts";
 import {
   adoptedComposeEnvOverrideNextStep,
   composeEnvAtRestRepairs,
@@ -6686,13 +6689,24 @@ async function runCheck(
   }
 }
 
-async function checkProxyNetwork(): Promise<CheckResult> {
+export async function checkProxyNetwork(): Promise<CheckResult> {
   const composeFile = getGlobalPaths().caddyCompose;
   if (!(await pathExists(composeFile))) {
     return {
       name: PROXY_NETWORK_CHECK,
       status: "warn",
       message: `Missing ${composeFile} (run: hack global install)`,
+    };
+  }
+  const stopped = await stoppedGlobalProxyError({
+    run: (argv, timeoutMs) =>
+      exec(argv, { stdin: "ignore", timeoutMs: Math.min(timeoutMs, 3000) }),
+  });
+  if (stopped) {
+    return {
+      name: PROXY_NETWORK_CHECK,
+      status: "error",
+      message: stopped.message,
     };
   }
   const issues = await inspectProxyNetwork({ composeFile });

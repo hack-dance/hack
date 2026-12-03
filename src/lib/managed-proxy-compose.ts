@@ -33,6 +33,14 @@ import { exec } from "./shell.ts";
 const CONTAINER_ID = /^[0-9a-f]{12,64}$/;
 const FRACTIONAL_SECONDS = /\.\d+Z$/;
 
+/** The previous managed templates omitted restart policies on all services. */
+function matchesManagedCompose(text: string, rendered: string): boolean {
+  return (
+    text === rendered ||
+    text === rendered.replaceAll("    restart: unless-stopped\n", "")
+  );
+}
+
 /** Whether `text` is exactly one of the files Hack renders for this template. */
 export function isHackRenderedProxyCompose(text: string): boolean {
   const bindAddress = readProxyBindFromCompose(text);
@@ -46,7 +54,7 @@ export function isHackRenderedProxyCompose(text: string): boolean {
           bindAddress,
           startInterval,
         });
-        if (rendered === text) {
+        if (matchesManagedCompose(text, rendered)) {
           return true;
         }
       }
@@ -57,8 +65,8 @@ export function isHackRenderedProxyCompose(text: string): boolean {
 
 /** Whether `text` is exactly one of the logging Compose files Hack renders. */
 export function isHackRenderedLoggingCompose(text: string): boolean {
-  return [false, true].some(
-    (startInterval) => renderGlobalLoggingCompose({ startInterval }) === text
+  return [false, true].some((startInterval) =>
+    matchesManagedCompose(text, renderGlobalLoggingCompose({ startInterval }))
   );
 }
 

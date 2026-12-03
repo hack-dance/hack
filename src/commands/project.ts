@@ -317,6 +317,8 @@ import {
   type ComposeEnginePreflightDeps,
   preflightComposeEngine,
   preflightSharedNetworks,
+  sharedExternalNetworks,
+  stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
   composeEnvOverridePath,
@@ -9610,6 +9612,13 @@ async function runResolvedComposeUp({
         },
         deps: preflightDeps,
         redactValues: preflightRedactValues,
+      })) ??
+      (await projectStoppedProxyError({
+        cfg,
+        composeFile: project.composeFile,
+        services: requestedServices,
+        profiles,
+        env: envOverrides.env,
       }));
     if (preflightRefusal !== null) {
       throw preflightRefusal;
@@ -10180,6 +10189,32 @@ export function composeEnginePreflightDeps(
   };
 }
 
+async function projectStoppedProxyError(opts: {
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
+  readonly composeFile: string;
+  readonly services: readonly string[];
+  readonly profiles: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+}) {
+  const internal = resolveInternalSettings(opts.cfg);
+  if (!(internal.dns || internal.tls)) {
+    const networks = sharedExternalNetworks(
+      await readTextFile(opts.composeFile),
+      {
+        requested: opts.services,
+        profiles: resolveEffectiveComposeProfiles({
+          cliProfiles: opts.profiles,
+          composeEnv: opts.env,
+        }),
+      }
+    );
+    if (!networks.includes(DEFAULT_INGRESS_NETWORK)) {
+      return null;
+    }
+  }
+  return await stoppedGlobalProxyError(composeEnginePreflightDeps(opts.env));
+}
+
 async function maybePromptToStartGlobal(opts: {
   readonly internal: { readonly dns: boolean; readonly tls: boolean };
 }): Promise<void> {
@@ -10215,7 +10250,7 @@ async function maybePromptToStartGlobal(opts: {
   if (exitCode !== 0) {
     logger.warn({
       message:
-        "Global infra failed to start; continuing without internal DNS/TLS.",
+        "Global infra failed to start. Run `hack global up` to restore internal DNS/TLS.",
     });
   }
 }
@@ -13094,6 +13129,16 @@ async function runTargetedServiceRestart(opts: {
     env: envOverrides.env,
   });
   await engine.capture();
+  const stoppedProxy = await projectStoppedProxyError({
+    cfg: opts.cfg,
+    composeFile: opts.project.composeFile,
+    services: opts.services,
+    profiles: opts.profiles,
+    env: envOverrides.env,
+  });
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   await assertRegistryCredentialsAvailable({
     projectRoot: opts.project.projectRoot,
     composeFile: opts.project.composeFile,
@@ -13692,6 +13737,16 @@ async function runLocalRestart({
     projectDir: project.projectDir,
   });
   const captured = await engine.capture();
+  const stoppedProxy = await projectStoppedProxyError({
+    cfg,
+    composeFile: project.composeFile,
+    services: requestedServices,
+    profiles,
+    env: preflightEnv.env,
+  });
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   const assertEngine = engine.verify;
   await assertRegistryCredentialsAvailable({
     projectRoot: project.projectRoot,

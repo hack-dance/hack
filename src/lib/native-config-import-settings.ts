@@ -44,6 +44,46 @@ type Mark = (
 ) => void;
 type Refuse = (document: ImportDocument, pointer: string, code: string) => void;
 
+type SettingsContext = {
+  readonly config: Record<string, unknown>;
+  readonly candidate: Record<string, unknown>;
+  readonly mark: Mark;
+  readonly refuse: Refuse;
+  /** Keys another mapper owns in this purpose (routing: dev_host and oauth; branch storage: dev_host). */
+  readonly ownedElsewhere: ReadonlySet<string>;
+};
+
+function mapSetting(
+  ctx: SettingsContext,
+  key: string,
+  shape: readonly string[] | "value"
+): void {
+  const value = ctx.config[key];
+  const pointer = `/${key}`;
+  if (shape === "value" || !isRecord(value)) {
+    ctx.candidate[key] = value;
+    ctx.mark("config", pointer, pointer, "exact", true);
+    return;
+  }
+  const copied: Record<string, unknown> = {};
+  for (const field of shape.filter((name) => Object.hasOwn(value, name))) {
+    copied[field] = value[field];
+    const path = `${pointer}/${field}`;
+    ctx.mark("config", path, path, "exact", true);
+  }
+  ctx.candidate[key] = copied;
+  ctx.mark("config", pointer, pointer);
+}
+
+function mapRemotes(ctx: SettingsContext): void {
+  const remotes = ctx.config.remotes;
+  if (isRecord(remotes) && Object.keys(remotes).length === 0) {
+    ctx.mark("config", "/remotes", "", "empty_remotes_dropped");
+  } else {
+    ctx.refuse("config", "/remotes", "remotes_unsupported");
+  }
+}
+
 /**
  * Map the legacy settings keys into the candidate:
  * - each known key and known sub-key goes to the same native path, and
@@ -57,64 +97,29 @@ type Refuse = (document: ImportDocument, pointer: string, code: string) => void;
  * `dev_host` and `oauth` are left to the routing and branch mappers in the
  * purposes that own them.
  */
-export function mapLegacySettings(opts: {
-  readonly config: Record<string, unknown>;
-  readonly candidate: Record<string, unknown>;
-  readonly mark: Mark;
-  readonly refuse: Refuse;
-  /** Keys another mapper owns in this purpose (routing: dev_host and oauth; branch storage: dev_host). */
-  readonly ownedElsewhere: ReadonlySet<string>;
-}): void {
-  const { config, candidate, mark, refuse } = opts;
-  for (const [key, shape] of Object.entries(SETTINGS)) {
-    if (opts.ownedElsewhere.has(key)) {
-      continue;
-    }
-    if (!Object.hasOwn(config, key)) {
-      continue;
-    }
-    const value = config[key];
-    const pointer = `/${key}`;
-    if (shape === "value" || !isRecord(value)) {
-      candidate[key] = value;
-      mark("config", pointer, pointer, "exact", true);
-    } else {
-      const copied: Record<string, unknown> = {};
-      for (const field of shape) {
-        if (Object.hasOwn(value, field)) {
-          copied[field] = value[field];
-          mark(
-            "config",
-            `${pointer}/${field}`,
-            `${pointer}/${field}`,
-            "exact",
-            true
-          );
-        }
-      }
-      candidate[key] = copied;
-      mark("config", pointer, pointer);
-    }
+export function mapLegacySettings(ctx: SettingsContext): void {
+  const pending = (key: string) => {
     if (APPLICATION_PENDING.has(key)) {
-      refuse("config", pointer, NATIVE_APPLICATION_PENDING);
+      ctx.refuse("config", `/${key}`, NATIVE_APPLICATION_PENDING);
+    }
+  };
+  for (const [key, shape] of Object.entries(SETTINGS)) {
+    if (!ctx.ownedElsewhere.has(key) && Object.hasOwn(ctx.config, key)) {
+      mapSetting(ctx, key, shape);
+      pending(key);
     }
   }
   if (
-    Object.hasOwn(config, "dev_host") &&
-    !opts.ownedElsewhere.has("dev_host")
+    Object.hasOwn(ctx.config, "dev_host") &&
+    !ctx.ownedElsewhere.has("dev_host")
   ) {
-    mark("config", "/dev_host", "/dev_host");
-    refuse("config", "/dev_host", NATIVE_APPLICATION_PENDING);
+    ctx.mark("config", "/dev_host", "/dev_host");
+    pending("dev_host");
   }
-  if (Object.hasOwn(config, "compose")) {
-    mark("config", "/compose", "", "used_during_conversion", true);
+  if (Object.hasOwn(ctx.config, "compose")) {
+    ctx.mark("config", "/compose", "", "used_during_conversion", true);
   }
-  if (Object.hasOwn(config, "remotes")) {
-    const remotes = config.remotes;
-    if (isRecord(remotes) && Object.keys(remotes).length === 0) {
-      mark("config", "/remotes", "", "empty_remotes_dropped");
-    } else {
-      refuse("config", "/remotes", "remotes_unsupported");
-    }
+  if (Object.hasOwn(ctx.config, "remotes")) {
+    mapRemotes(ctx);
   }
 }

@@ -344,8 +344,10 @@ async function inputPresent(path: string): Promise<boolean> {
 /**
  * Whether `.hack/hack.config.json` is in the native format: a regular file
  * (links followed, as legacy readers do) whose JSON is an object with an own
- * `schema_version` key. Absence, a non-regular entry, invalid JSON or a
- * non-object stays legacy, so the legacy reader keeps reporting it as before.
+ * `schema_version` key. Absence, a non-regular entry, an unreadable file,
+ * invalid JSON or a non-object stays legacy and never throws here: the
+ * legacy presence scan still classifies the entry with its existing access
+ * rules, and the legacy reader keeps reporting its contents as before.
  * Native acquisition later applies its own strict, no-follow file checks.
  */
 export async function nativeConfigMarked(path: string): Promise<boolean> {
@@ -356,14 +358,8 @@ export async function nativeConfigMarked(path: string): Promise<boolean> {
       return false;
     }
     text = await Bun.file(path).text();
-  } catch (error: unknown) {
-    if (
-      isRecord(error) &&
-      (error.code === "ENOENT" || error.code === "ENOTDIR")
-    ) {
-      return false;
-    }
-    throw projectInputAccessFault(error);
+  } catch {
+    return false;
   }
   let parsed: unknown;
   try {

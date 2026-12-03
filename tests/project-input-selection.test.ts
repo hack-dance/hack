@@ -701,3 +701,24 @@ test("legacy hack.config.json reads and writes are unchanged", async () => {
   });
   expect((await findProjectContext(root))?.projectRoot).toBe(root);
 });
+
+test.skipIf(process.getuid?.() === 0)(
+  "an unreadable legacy hack.config.json beside Compose is still discovered as legacy",
+  async () => {
+    const root = await fixture();
+    const compose = await file(root, ".hack/docker-compose.yml");
+    const config = await file(root, ".hack/hack.config.json", '{"name":"x"}');
+    await chmod(config, 0o000);
+    try {
+      const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+      expect(selected.kind).toBe("legacy");
+      expect(selected.legacyFiles).toEqual([compose, config]);
+      expect((await discoverProjectInputs({ startDir: root }))?.kind).toBe(
+        "legacy"
+      );
+      expect((await findProjectContext(root))?.projectRoot).toBe(root);
+    } finally {
+      await chmod(config, 0o600);
+    }
+  }
+);

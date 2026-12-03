@@ -213,6 +213,8 @@ pub struct Step {
     pub keeps_running: bool,
     /// A legacy `startup[]` entry.
     pub startup: bool,
+    /// The step is a bare command string, not an object.
+    pub plain: bool,
     /// Why the row is listed only, for the Edit in Source link.
     pub read_only: Option<&'static str>,
 }
@@ -391,10 +393,15 @@ fn step(
         reuse: false,
         keeps_running: false,
         startup: false,
+        plain: false,
         read_only: None,
     };
     if let Kind::String(line) = &node.kind {
         step.command = Command::Shell(line.clone());
+        step.plain = true;
+        if kind == DocKind::Native {
+            step.read_only = Some("Not a step the native format reads. Edit it in Source.");
+        }
         return step;
     }
     if step.name.is_empty() {
@@ -493,7 +500,7 @@ impl NewStep {
                 message: format!("Another step is already called {name}."),
             });
         }
-        if self.command.trim().is_empty() {
+        if self.command(kind, doc).is_empty() {
             errors.push(FieldError {
                 field: "command",
                 message: "Add a command.".into(),
@@ -672,9 +679,10 @@ pub fn edit(step: &Step, doc: DocKind, field: Field) -> Option<Vec<Op>> {
             path: at("env_target"),
             value: json!({ "kind": "workload", "name": service }),
         }],
+        // The first guard port; any others stay as they are.
         Field::Port(port) => vec![Op::Set {
-            path: at("singleton").key("ports"),
-            value: json!([port]),
+            path: at("singleton").key("ports").index(0),
+            value: json!(port),
         }],
         Field::Reuse(reuse) => {
             let key = match doc {
@@ -688,7 +696,7 @@ pub fn edit(step: &Step, doc: DocKind, field: Field) -> Option<Vec<Op>> {
         }
     };
     // A plain-string legacy step is turned into an object first.
-    if step.origin == Origin::Hook && step.name.is_empty() && doc == DocKind::Legacy {
+    if step.plain {
         return Some(
             std::iter::once(Op::Set {
                 path: step.path.clone(),
@@ -765,6 +773,110 @@ pub fn duplicate(root: &Node, step: &Step, taken: &[String]) -> Option<(Op, Json
             ))
         }
     }
+}
+
+/// Move a step to another stage, keeping every field the target stage can
+/// hold (the raw value, not just the fields the form shows). Returns the ops
+/// and the moved step's new path.
+pub fn move_to(
+    root: &Node,
+    step: &Step,
+    target: Stage,
+    doc: DocKind,
+    taken: &[String],
+) -> Option<(Vec<Op>, JsonPath)> {
+    if step.read_only.is_some() || step.stage == target {
+        return None;
+    }
+    let mut value = if step.plain {
+        json!({ "command": step.command.line() })
+    } else {
+        root.get(&step.path)?.to_value()
+    };
+    let map = value.as_object_mut()?;
+    // A free name: the step's own, unless the target already uses it.
+    // Every other step's name: drop one occurrence of this step's own.
+    let mut others: Vec<&String> = taken.iter().collect();
+    if let Some(own) = others.iter().position(|name| **name == step.name) {
+        others.remove(own);
+    }
+    let base = if step.name.is_empty() {
+        "step".to_owned()
+    } else {
+        step.name.clone()
+    };
+    let name = (1..)
+        .map(|n| {
+            if n == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{n}")
+            }
+        })
+        .find(|name| !others.contains(&name))?;
+    let to_native_process = doc == DocKind::Native && target == Stage::KeepsRunning;
+    if to_native_process {
+        map.remove("name");
+    } else {
+        map.insert("name".into(), Value::String(name.clone()));
+    }
+    // Drop what the target can't hold: hooks run once, so no singleton,
+    // startup or exit; legacy processes have no `persistent`.
+    if target != Stage::KeepsRunning {
+        for key in ["singleton", "startup", "exit"] {
+            map.remove(key);
+        }
+    }
+    if doc == DocKind::Legacy && target == Stage::KeepsRunning {
+        map.remove("persistent");
+    }
+    let remove = delete(step)?;
+    let (add, path) = match (target.hooks(doc), doc) {
+        (Some(array), _) => append_op(root, array, value),
+        (None, DocKind::Legacy) => append_op(root, Stage::processes(doc), value),
+        (None, DocKind::Native) => {
+            let path = Stage::processes(doc).key(name);
+            (
+                Op::Set {
+                    path: path.clone(),
+                    value,
+                },
+                path,
+            )
+        }
+    };
+    // Stages are different arrays, so adding first keeps both paths valid.
+    Some((vec![add, remove], path))
+}
+
+fn append_op(root: &Node, array: JsonPath, value: Value) -> (Op, JsonPath) {
+    match root.get(&array) {
+        Some(node) => {
+            let path = array.index(node.items().len());
+            (
+                Op::Set {
+                    path: path.clone(),
+                    value,
+                },
+                path,
+            )
+        }
+        None => (
+            Op::Set {
+                path: array.clone(),
+                value: Value::Array(vec![value]),
+            },
+            array.index(0),
+        ),
+    }
+}
+
+/// How many items share the step's array, for Move up / Move down.
+pub fn siblings(root: &Node, step: &Step) -> usize {
+    step.path
+        .parent()
+        .and_then(|(array, _)| root.get(&array))
+        .map_or(0, |array| array.items().len())
 }
 
 /// Every step name in use, for uniqueness checks.
@@ -1135,6 +1247,93 @@ mod tests {
         let text = apply(NATIVE, &[delete(&steps[3]).unwrap()]);
         assert!(!text.contains("dev-proxy"));
         json::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn a_nameless_object_step_keeps_its_fields_and_only_strings_convert() {
+        let text = r#"{"lifecycle": {"up": {"before": [{"command": "run it", "cwd": "apps/web", "persistent": true}]}}}"#;
+        let steps = read(&root(text), DocKind::Legacy);
+        assert!(!steps[0].plain);
+        let out = apply(
+            text,
+            &edit(&steps[0], DocKind::Legacy, Field::Name("named".into())).unwrap(),
+        );
+        let value = json::parse(&out).unwrap().to_value();
+        assert_eq!(
+            value["lifecycle"]["up"]["before"][0],
+            json!({ "command": "run it", "cwd": "apps/web", "persistent": true, "name": "named" })
+        );
+        // A native bare string isn't a native step: Source only.
+        let native = r#"{"schema_version": 1, "host": {"up": {"before": ["echo hi"]}}}"#;
+        assert!(read(&root(native), DocKind::Native)[0].read_only.is_some());
+    }
+
+    #[test]
+    fn move_to_another_stage_keeps_fields_and_picks_a_free_name() {
+        let text = r#"{
+  "schema_version": 1,
+  "host": {
+    "up": { "before": [{ "name": "migrate", "command": { "shell": "x" }, "env_target": { "kind": "workload", "name": "api" }, "environment": { "A": { "literal": "1" } } }] },
+    "processes": { "migrate": { "command": { "shell": "y" } }, "tunnel": { "command": { "shell": "z" }, "singleton": { "ports": [1] }, "exit": "stop_on_down" } }
+  }
+}"#;
+        let tree = root(text);
+        let steps = read(&tree, DocKind::Native);
+        let taken = names(&steps);
+        let (ops, path) = move_to(
+            &tree,
+            &steps[0],
+            Stage::KeepsRunning,
+            DocKind::Native,
+            &taken,
+        )
+        .unwrap();
+        assert_eq!(path.to_string(), "/host/processes/migrate-2");
+        let value = json::parse(&apply(text, &ops)).unwrap().to_value();
+        let moved = &value["host"]["processes"]["migrate-2"];
+        assert_eq!(moved["env_target"]["name"], "api");
+        assert_eq!(moved["environment"]["A"]["literal"], "1");
+        assert!(moved.get("name").is_none());
+        assert_eq!(value["host"]["up"]["before"], json!([]));
+        // A process becoming a hook gets a name and loses process-only keys.
+        let tunnel = steps.iter().find(|step| step.name == "tunnel").unwrap();
+        let (ops, path) =
+            move_to(&tree, tunnel, Stage::AfterStop, DocKind::Native, &taken).unwrap();
+        assert_eq!(path.to_string(), "/host/down/after/0");
+        let value = json::parse(&apply(text, &ops)).unwrap().to_value();
+        assert_eq!(
+            value["host"]["down"]["after"][0],
+            json!({ "command": { "shell": "z" }, "name": "tunnel" })
+        );
+        assert!(value["host"]["processes"].get("tunnel").is_none());
+    }
+
+    #[test]
+    fn a_port_edit_keeps_the_other_guard_ports() {
+        let text = r#"{"schema_version": 1, "host": {"processes": {"p": {"command": {"shell": "x"}, "singleton": {"ports": [4010, 4011]}}}}}"#;
+        let steps = read(&root(text), DocKind::Native);
+        let out = apply(
+            text,
+            &edit(&steps[0], DocKind::Native, Field::Port(4020)).unwrap(),
+        );
+        assert_eq!(
+            json::parse(&out).unwrap().to_value()["host"]["processes"]["p"]["singleton"]["ports"],
+            json!([4020, 4011])
+        );
+    }
+
+    #[test]
+    fn an_empty_program_is_not_a_command() {
+        let new = NewStep {
+            name: "p".into(),
+            command: "   ".into(),
+            ..NewStep::default()
+        };
+        assert!(
+            new.errors(AddKind::Stage(Stage::KeepsRunning), DocKind::Native, &[])
+                .iter()
+                .any(|e| e.field == "command")
+        );
     }
 
     #[test]

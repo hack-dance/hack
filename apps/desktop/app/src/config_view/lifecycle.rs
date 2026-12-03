@@ -10,8 +10,8 @@ use gpui_kit::component::{
     menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, Focusable as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Subscription, Window, div, prelude::*, px,
 };
 use hack_desktop_core::config_edit::{
     JsonPath, Op,
@@ -63,6 +63,8 @@ pub(super) struct AddDialog {
     /// Fields the user has left (or typed in); only these show errors.
     touched: BTreeSet<&'static str>,
     attempted: bool,
+    /// The draft refused the new step.
+    failed: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -166,16 +168,21 @@ impl HackApp {
         if let Some(inputs) = self.config.step_inputs.as_mut()
             && inputs.path == step.path
         {
-            // A change from Source or undo: show it, unless it's the user's
-            // own typing (the inputs already hold it).
+            // The draft changed (Source, undo, another field). A field the
+            // user is typing in keeps what they typed, even when the draft
+            // couldn't take it yet (a half-typed port or quote); the others
+            // show the draft.
             let states = [&inputs.name, &inputs.command, &inputs.cwd, &inputs.port];
             for (index, value) in values.iter().enumerate() {
-                if inputs.shown[index] != *value {
-                    let state = states[index].clone();
-                    let typed = state.read(cx).value().to_string();
-                    if typed != *value {
-                        state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
-                    }
+                if inputs.shown[index] == *value {
+                    continue;
+                }
+                let state = states[index].clone();
+                let focused = state.read(cx).focus_handle(cx).is_focused(window);
+                if !focused && state.read(cx).value().as_ref() != value.as_str() {
+                    state.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                }
+                if !focused {
                     inputs.shown[index].clone_from(value);
                 }
             }
@@ -202,9 +209,6 @@ impl HackApp {
                         return;
                     }
                     let value = state.read(cx).value().to_string();
-                    if let Some(inputs) = app.config.step_inputs.as_mut() {
-                        inputs.shown[index].clone_from(&value);
-                    }
                     let field = match index {
                         0 => Field::Name(value.trim().to_owned()),
                         1 => {
@@ -363,12 +367,10 @@ impl HackApp {
                     .child(muted("Nothing runs here.", ui)),
             );
         }
-        let count = steps.len();
-        for (position, step) in steps.iter().enumerate() {
+        for step in steps {
             let expanded = self.config.expanded.as_ref() == Some(&step.path);
-            list = list.child(self.lifecycle_row(
-                step, position, count, expanded, kind, read_only, services, ui, cx,
-            ));
+            list =
+                list.child(self.lifecycle_row(step, expanded, kind, read_only, services, ui, cx));
         }
         list.into_any_element()
     }
@@ -377,8 +379,6 @@ impl HackApp {
     fn lifecycle_row(
         &self,
         step: &Step,
-        position: usize,
-        count: usize,
         expanded: bool,
         kind: DocKind,
         read_only: bool,
@@ -471,7 +471,7 @@ impl HackApp {
             row = row
                 .cursor_pointer()
                 .when(!expanded, |row| row.hover(|row| row.bg(ui.p.surface_1)))
-                .child(self.step_menu(step, position, count, kind, cx))
+                .child(self.step_menu(step, kind, cx))
                 .on_click(
                     cx.listener(move |app, _, _, cx| app.expand_step(Some(path.clone()), cx)),
                 );
@@ -501,17 +501,16 @@ impl HackApp {
         Some(hack_desktop_core::config_edit::json::line_col(buffer.draft(), node.span.start).0)
     }
 
-    fn step_menu(
-        &self,
-        step: &Step,
-        position: usize,
-        count: usize,
-        kind: DocKind,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn step_menu(&self, step: &Step, kind: DocKind, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         let step = step.clone();
         let reorderable = lifecycle::reorder(&step, 0).is_some();
+        // Peers in the same array; other rows in the stage (read-only
+        // startup or proxy entries) don't count.
+        let peers = self
+            .lifecycle_steps()
+            .map_or(0, |(root, _, _)| lifecycle::siblings(&root, &step));
+        let at = step.index.unwrap_or(0);
         Button::new(SharedString::from(format!(
             "config-step-menu-{}",
             step.path
@@ -541,30 +540,30 @@ impl HackApp {
                     }
                 }),
             ));
-            if reorderable && position > 0 {
+            if reorderable && at > 0 {
                 let s = step.clone();
                 menu = menu.item(action(
                     "Move up",
                     Box::new(move |app, cx| {
                         if let Some(op) =
                             s.index.and_then(|index| lifecycle::reorder(&s, index - 1))
+                            && app.apply_lifecycle(vec![op], cx)
                         {
-                            app.apply_lifecycle(vec![op], cx);
                             app.config.expanded = None;
                             app.config.step_inputs = None;
                         }
                     }),
                 ));
             }
-            if reorderable && position + 1 < count {
+            if reorderable && at + 1 < peers {
                 let s = step.clone();
                 menu = menu.item(action(
                     "Move down",
                     Box::new(move |app, cx| {
                         if let Some(op) =
                             s.index.and_then(|index| lifecycle::reorder(&s, index + 1))
+                            && app.apply_lifecycle(vec![op], cx)
                         {
-                            app.apply_lifecycle(vec![op], cx);
                             app.config.expanded = None;
                             app.config.step_inputs = None;
                         }
@@ -585,8 +584,9 @@ impl HackApp {
             menu.item(action(
                 "Delete",
                 Box::new(move |app, cx| {
-                    if let Some(op) = lifecycle::delete(&s) {
-                        app.apply_lifecycle(vec![op], cx);
+                    if let Some(op) = lifecycle::delete(&s)
+                        && app.apply_lifecycle(vec![op], cx)
+                    {
                         app.config.expanded = None;
                         app.config.step_inputs = None;
                     }
@@ -596,36 +596,18 @@ impl HackApp {
         .into_any_element()
     }
 
-    /// Move a step to another stage: add it there, then remove it here.
+    /// Move a step to another stage, keeping all its fields.
     fn move_step_to(&mut self, step: &Step, target: Stage, kind: DocKind, cx: &mut Context<Self>) {
-        let Some((root, _, _)) = self.lifecycle_steps() else {
+        let Some((root, _, steps)) = self.lifecycle_steps() else {
             return;
         };
-        let new = NewStep {
-            name: if step.name.is_empty() {
-                "step".into()
-            } else {
-                step.name.clone()
-            },
-            command: step.command.line(),
-            shell: step.command.is_shell(),
-            cwd: step.cwd.clone().unwrap_or_default(),
-            port: String::new(),
-        };
-        let (add, path) = lifecycle::add(&root, AddKind::Stage(target), kind, &new);
-        let Some(remove) = lifecycle::delete(step) else {
+        let Some((ops, path)) =
+            lifecycle::move_to(&root, step, target, kind, &lifecycle::names(&steps))
+        else {
             return;
-        };
-        // Remove first when both live in one array, so the added index holds.
-        let same_array =
-            step.path.parent().map(|(parent, _)| parent) == path.parent().map(|(parent, _)| parent);
-        let ops = if same_array {
-            vec![remove, add]
-        } else {
-            vec![add, remove]
         };
         if self.apply_lifecycle(ops, cx) {
-            self.config.expanded = None;
+            self.config.expanded = Some(path);
             self.config.step_inputs = None;
         }
     }
@@ -810,6 +792,7 @@ impl HackApp {
             port,
             touched: BTreeSet::new(),
             attempted: false,
+            failed: None,
             _subs: subs,
         });
         cx.notify();
@@ -832,12 +815,18 @@ impl HackApp {
             return;
         }
         let (op, path) = lifecycle::add(&root, dialog.kind, kind, &new);
-        self.config.add = None;
+        // Close only once the step is in the draft; otherwise keep what was
+        // typed and say why.
         if self.apply_lifecycle(vec![op], cx) {
+            self.config.add = None;
             self.config.section = super::Section::Lifecycle;
             self.config.expanded = Some(path);
             self.config.step_inputs = None;
             self.config.focus_step_name = true;
+        } else if let Some(dialog) = self.config.add.as_mut() {
+            dialog.failed = Some(
+                "Hack couldn't add the step here. The lifecycle in this file has a shape the form doesn't edit; use Source.".into(),
+            );
         }
         cx.notify();
     }
@@ -994,7 +983,10 @@ impl HackApp {
                         .child(muted(format!("in {}", self.config.file_name()), ui)),
                 ),
         );
-        fields = fields.child(second).children(chips);
+        fields = fields
+            .child(second)
+            .children(chips)
+            .children(dialog.failed.clone().map(|message| error_line(message, ui)));
         let foot = div()
             .flex()
             .items_center()

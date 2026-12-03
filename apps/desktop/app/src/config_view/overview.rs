@@ -56,7 +56,15 @@ impl HackApp {
                 })
                 .collect()
         };
-        let detail = self.model.detail();
+        // Live routes and state belong to the sidebar's instance; use them
+        // only when Config is showing that same checkout and branch.
+        let same_instance = self
+            .selected_root()
+            .is_some_and(|(root, _)| root == self.config.selection.root);
+        let detail = self
+            .model
+            .detail()
+            .filter(|detail| same_instance && detail.branch == self.config.selection.branch);
         let live: Vec<(String, Option<String>, bool)> = detail
             .as_ref()
             .map(|detail| {

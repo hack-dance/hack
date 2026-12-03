@@ -482,6 +482,14 @@ fn requires(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> 
 /// (`src/lib/project-remotes-config.ts`) so native is never wider; checked
 /// before lowering.
 pub(crate) fn validate(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> {
+    // dev_host becomes the project origin's host, so it must be a domain.
+    if project
+        .dev_host
+        .as_deref()
+        .is_some_and(|host| !crate::routing::domain(host))
+    {
+        return Err(at("invalid_domain", "/dev_host"));
+    }
     match &project.min_cli_version {
         None if project.tools.is_some() || project.requires.is_some() => {
             return Err(at("missing_min_cli_version", "/min_cli_version"));

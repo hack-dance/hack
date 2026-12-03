@@ -814,6 +814,8 @@ Source: `packages/config-compiler/generated/native-config.ts` (RoutingResolution
 | `domain` | `string` | required |
 | `domain_origin` | `DomainOrigin` | required |
 | `project_origin` | `string` | required |
+| `project_origin_source` | `ProjectOriginSource` | required |
+| `overridden_dev_host` | `string` | optional; set when `routes.origin` wins over `dev_host` |
 | `aliases` | `{ [key in string]: string }` | required |
 | `oauth_alias` | `string \| null` | required |
 | `open_preference` | `OpenPreference` | required |
@@ -867,6 +869,7 @@ Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTargets).
 | `HostBindingOrigin` | `"project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts (HostBindingOrigin)` |
 | `DomainOrigin` | `"default" \| "global" \| "project" \| "primary_local" \| "checkout_local" \| "explicit"` | `packages/config-compiler/generated/native-config.ts (DomainOrigin)` |
 | `OpenPreferenceOrigin` | `"default" \| "project" \| "primary_local" \| "checkout_local"` | `packages/config-compiler/generated/native-config.ts (OpenPreferenceOrigin)` |
+| `ProjectOriginSource` | `"route_origin" \| "dev_host" \| "generated"` | `packages/config-compiler/generated/native-config.ts (ProjectOriginSource)` |
 
 ## Contract boundaries
 

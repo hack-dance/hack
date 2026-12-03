@@ -114,6 +114,15 @@ pub enum DomainOrigin {
     CheckoutLocal,
     Explicit,
 }
+/// Which input set the project origin: `routes.origin` wins over
+/// `dev_host`, which wins over the host generated from `name` and the domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectOriginSource {
+    RouteOrigin,
+    DevHost,
+    Generated,
+}
 #[derive(Debug, Clone, Copy, Serialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenPreferenceOrigin {
@@ -135,6 +144,11 @@ pub struct RoutingResolution {
     pub domain: String,
     pub domain_origin: DomainOrigin,
     pub project_origin: String,
+    pub project_origin_source: ProjectOriginSource,
+    /// Set when `dev_host` is set but `routes.origin` wins over it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub overridden_dev_host: Option<String>,
     pub aliases: BTreeMap<String, String>,
     pub oauth_alias: Option<String>,
     pub open_preference: OpenPreference,
@@ -294,6 +308,13 @@ pub(crate) fn hostname(value: &str) -> bool {
 fn origin(value: &str) -> Option<String> {
     Some(parse_origin(value)?.text())
 }
+fn dev_host_origin(host: &str, branch: Option<&str>) -> Option<String> {
+    let hostname = match branch {
+        Some(branch) => format!("{branch}.{host}"),
+        None => host.to_owned(),
+    };
+    (dns_labels(&hostname) && !numeric_last_label(&hostname)).then(|| format!("https://{hostname}"))
+}
 fn generated(project: &str, suffix: &str, branch: Option<&str>) -> Option<String> {
     if !label(project) {
         return None;
@@ -446,6 +467,8 @@ pub(crate) fn required(ctx: &Context<'_>) -> bool {
     } else {
         None
     };
+    // dev_host alone does not require routing: it only shapes the origins of
+    // declared routes, and a plan without routes or open serves none.
     plan.routes.is_some()
         || plan.open.is_some()
         || ctx.request.global_domain.is_some()
@@ -534,18 +557,35 @@ pub(crate) fn resolve(
         domain_value = value.clone();
         domain_origin = DomainOrigin::Explicit;
     }
-    let project_origin = if let Some(value) = plan.routes.as_ref().and_then(|r| r.origin.as_ref()) {
-        value.clone()
-    } else {
-        generated(&plan.name, &domain_value, ctx.request.branch.as_deref()).ok_or_else(|| {
-            at(
-                &ctx.compiled.positions,
-                DocumentRole::Project,
-                "invalid_origin",
-                "/name",
-            )
-        })?
-    };
+    let (project_origin, project_origin_source) =
+        if let Some(value) = plan.routes.as_ref().and_then(|r| r.origin.as_ref()) {
+            (value.clone(), ProjectOriginSource::RouteOrigin)
+        } else if let Some(host) = &plan.dev_host {
+            // As legacy: a branch instance is `<branch>.<dev_host>`.
+            let value = dev_host_origin(host, ctx.request.branch.as_deref()).ok_or_else(|| {
+                at(
+                    &ctx.compiled.positions,
+                    DocumentRole::Project,
+                    "invalid_origin",
+                    "/dev_host",
+                )
+            })?;
+            (value, ProjectOriginSource::DevHost)
+        } else {
+            let value = generated(&plan.name, &domain_value, ctx.request.branch.as_deref())
+                .ok_or_else(|| {
+                    at(
+                        &ctx.compiled.positions,
+                        DocumentRole::Project,
+                        "invalid_origin",
+                        "/name",
+                    )
+                })?;
+            (value, ProjectOriginSource::Generated)
+        };
+    let overridden_dev_host = (project_origin_source == ProjectOriginSource::RouteOrigin)
+        .then(|| plan.dev_host.clone())
+        .flatten();
     budget.charge(
         project_origin.len() * 2 + domain_value.len() + 128,
         &ctx,
@@ -658,6 +698,8 @@ pub(crate) fn resolve(
         domain: domain_value,
         domain_origin,
         project_origin,
+        project_origin_source,
+        overridden_dev_host,
         aliases,
         oauth_alias,
         open_preference: preference,

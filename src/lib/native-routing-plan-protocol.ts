@@ -27,6 +27,14 @@ export type NativeRoutingResolution = {
     | "checkout_local"
     | "explicit";
   readonly project_origin: string;
+  /**
+   * `routes.origin` wins over `dev_host`, which wins over the generated host.
+   * Absent in resolutions saved before dev_host was applied; those plans
+   * never carry `dev_host`.
+   */
+  readonly project_origin_source?: "route_origin" | "dev_host" | "generated";
+  /** The `dev_host` that `routes.origin` overrode, when both are set. */
+  readonly overridden_dev_host?: string;
   readonly aliases: Readonly<Record<string, string>>;
   readonly oauth_alias: string | null;
   readonly open_preference: OpenPreference;
@@ -227,6 +235,30 @@ function routeDeclarationsValid(
   return true;
 }
 
+function projectOriginSource(
+  value: unknown
+): value is NativeRoutingResolution["project_origin_source"] {
+  return (
+    value === "route_origin" || value === "dev_host" || value === "generated"
+  );
+}
+
+/** Both fields are optional on read: resolutions saved before dev_host lack them. */
+function originSourceFields(value: Record<string, unknown>): value is Record<
+  string,
+  unknown
+> & {
+  readonly project_origin_source?: NativeRoutingResolution["project_origin_source"];
+  readonly overridden_dev_host?: string;
+} {
+  return (
+    (value.project_origin_source === undefined ||
+      projectOriginSource(value.project_origin_source)) &&
+    (value.overridden_dev_host === undefined ||
+      domain(value.overridden_dev_host))
+  );
+}
+
 export function parseNativeRoutingResolution(
   value: unknown
 ): NativeRoutingResolution | null {
@@ -237,6 +269,8 @@ export function parseNativeRoutingResolution(
         "domain",
         "domain_origin",
         "project_origin",
+        "project_origin_source",
+        "overridden_dev_host",
         "aliases",
         "oauth_alias",
         "open_preference",
@@ -248,6 +282,7 @@ export function parseNativeRoutingResolution(
       domain(value.domain) &&
       domainOrigin(value.domain_origin) &&
       origin(value.project_origin) &&
+      originSourceFields(value) &&
       preference(value.open_preference) &&
       openPreferenceOrigin(value.open_preference_origin) &&
       origin(value.open_origin) &&
@@ -314,6 +349,12 @@ export function parseNativeRoutingResolution(
     domain: value.domain,
     domain_origin: value.domain_origin,
     project_origin: value.project_origin,
+    ...(value.project_origin_source === undefined
+      ? {}
+      : { project_origin_source: value.project_origin_source }),
+    ...(typeof value.overridden_dev_host === "string"
+      ? { overridden_dev_host: value.overridden_dev_host }
+      : {}),
     aliases,
     oauth_alias: value.oauth_alias,
     open_preference: value.open_preference,
@@ -386,6 +427,7 @@ export function nativeRoutingSelectionMatches(opts: {
       aliases,
       resolution,
       projectName: opts.plan.name,
+      devHost: opts.plan.dev_host,
     }) &&
     openSelectionMatches(opts.plan.open, resolution)
   );
@@ -469,6 +511,7 @@ function routingOriginsMatch(opts: {
   readonly aliases: Record<string, unknown>;
   readonly resolution: NativeRoutingResolution;
   readonly projectName: unknown;
+  readonly devHost: unknown;
 }): boolean {
   const { routes, aliases, resolution } = opts;
   const oauthAlias = isRecord(routes) ? (routes.oauth_alias ?? null) : null;
@@ -485,8 +528,12 @@ function routingOriginsMatch(opts: {
   }
   const namespace = `${resolution.branch === undefined ? "" : `${resolution.branch}.`}${opts.projectName}`;
   if (
-    (!isRecord(routes) || routes.origin === undefined) &&
-    resolution.project_origin !== `https://${namespace}.${resolution.domain}`
+    !projectOriginMatches({
+      routes,
+      resolution,
+      namespace,
+      devHost: opts.devHost,
+    })
   ) {
     return false;
   }
@@ -513,6 +560,56 @@ function routingOriginsMatch(opts: {
     }
   }
   return true;
+}
+
+function legacyOriginSource(
+  routeOrigin: unknown
+): "route_origin" | "generated" {
+  return routeOrigin === undefined ? "generated" : "route_origin";
+}
+
+/** routes.origin, then dev_host (branch-qualified as legacy), then generated. */
+function projectOriginMatches(opts: {
+  readonly routes: unknown;
+  readonly resolution: NativeRoutingResolution;
+  readonly namespace: string;
+  readonly devHost: unknown;
+}): boolean {
+  const { resolution } = opts;
+  const routeOrigin = isRecord(opts.routes) ? opts.routes.origin : undefined;
+  const devHost = typeof opts.devHost === "string" ? opts.devHost : undefined;
+  if (opts.devHost !== undefined && devHost === undefined) {
+    return false;
+  }
+  // A resolution without a source predates dev_host: valid only for a plan
+  // without dev_host, under the earlier origin-or-generated rule.
+  const source =
+    resolution.project_origin_source ??
+    (devHost === undefined ? legacyOriginSource(routeOrigin) : undefined);
+  if (source === undefined) {
+    return false;
+  }
+  if (routeOrigin !== undefined) {
+    return (
+      source === "route_origin" && resolution.overridden_dev_host === devHost
+    );
+  }
+  if (resolution.overridden_dev_host !== undefined) {
+    return false;
+  }
+  if (devHost !== undefined) {
+    const branch =
+      resolution.branch === undefined ? "" : `${resolution.branch}.`;
+    return (
+      source === "dev_host" &&
+      resolution.project_origin === `https://${branch}${devHost}`
+    );
+  }
+  return (
+    source === "generated" &&
+    resolution.project_origin ===
+      `https://${opts.namespace}.${resolution.domain}`
+  );
 }
 
 function openSelectionMatches(
@@ -543,4 +640,23 @@ function openSelectionMatches(
     !(resolution.open_preference === "alias" && aliasOrigin === undefined) &&
     resolution.open_origin === expectedOpen
   );
+}
+
+/**
+ * The human line that says which input set the project origin, when the
+ * project sets dev_host (HACK-2854): dev_host itself, or routes.origin
+ * winning over it. Null for projects without dev_host.
+ */
+export function projectOriginSourceLine(routing: {
+  readonly project_origin: string;
+  readonly project_origin_source?: string;
+  readonly overridden_dev_host?: string;
+}): string | null {
+  if (routing.overridden_dev_host !== undefined) {
+    return `Project origin: ${routing.project_origin} from routes.origin, which wins over dev_host ${routing.overridden_dev_host}.`;
+  }
+  if (routing.project_origin_source === "dev_host") {
+    return `Project origin: ${routing.project_origin} from dev_host.`;
+  }
+  return null;
 }

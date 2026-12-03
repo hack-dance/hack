@@ -308,7 +308,15 @@ namespace rules. Primary checkouts, non-Git projects, CI, slim mode and
 when a branch is required. `inherit_local:false` disables primary settings without
 disabling branch isolation.
 
-`routes.origin` pins an explicit HTTP(S) project origin. An alias selects exactly
+`routes.origin` pins an explicit HTTP(S) project origin. Without it, a top-level
+`dev_host` sets the project origin to `https://<dev_host>`, and a branch instance to
+`https://<branch>.<dev_host>`, as in the legacy file; a domain (`routes.domain`,
+local or `--domain`) only changes generated hosts. When both are set,
+`routes.origin` wins, the routing report names the `dev_host` it overrode
+(`overridden_dev_host`), and `config validate` and `config plan` say so. Without
+either, the origin is generated from `name` and the domain. `dev_host` alone does
+not add routing: without `routes` or `open` nothing is served. `dev_host` must be a
+domain (`invalid_domain` at `/dev_host`). An alias selects exactly
 one `domain` or `origin`; generated domain aliases follow the same branch namespace,
 while explicit origins remain pinned. Origins normalize scheme/host case and
 default ports. Credentials, paths (including `/`), queries, fragments, wildcards,

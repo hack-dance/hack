@@ -611,6 +611,12 @@ pub struct Plan {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "OpenConfig")]
     pub open: Option<crate::routing::OpenConfig>,
+    /// The project's dev host, used for the project origin when
+    /// `routes.origin` is not set (HACK-2854). Absent when unset, so plans
+    /// without it keep their shape and semantic hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "string")]
+    pub dev_host: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "{ [key in string]: HostBindingTarget }")]
     pub host_bindings: Option<BTreeMap<String, crate::endpoint::HostBindingTarget>>,

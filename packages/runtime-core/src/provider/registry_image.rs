@@ -1739,6 +1739,20 @@ pub fn admit(value: &str, policy: &ImagePolicy) -> Result<AdmittedImage, Candida
     }
 }
 
+/// Pure batch admission for authored image references. Normalizes and validates each
+/// reference in input order under `policy`, refusing on the first invalid reference
+/// without candidate discovery, network, credentials, or runtime effects.
+pub fn admit_batch(
+    references: &[String],
+    policy: &ImagePolicy,
+) -> Result<Vec<AdmittedImage>, CandidateError> {
+    let mut admitted = Vec::with_capacity(references.len());
+    for reference in references {
+        admitted.push(admit(reference, policy)?);
+    }
+    Ok(admitted)
+}
+
 #[derive(Debug, Serialize)]
 pub struct ResolvedImage {
     #[serde(skip)]

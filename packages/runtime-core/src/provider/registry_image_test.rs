@@ -2585,3 +2585,23 @@ fn stored_index_proof_binds_raw_metadata_and_the_selected_platform() {
         assert!(verify(&changed).is_err(), "changed component {field}");
     }
 }
+
+#[test]
+fn admit_batch_normalizes_in_order_and_refuses_invalid_references() {
+    let references = vec!["alpine:3.21".to_owned(), "ghcr.io/example/app:1".to_owned()];
+    let admitted = admit_batch(&references, &ImagePolicy::default()).unwrap();
+    assert_eq!(admitted.len(), 2);
+    assert_eq!(admitted[0].reference, "docker.io/library/alpine:3.21");
+    assert_eq!(admitted[1].reference, "ghcr.io/example/app:1");
+
+    let empty = admit_batch(&[], &ImagePolicy::default()).unwrap();
+    assert!(empty.is_empty());
+
+    let bad = vec![
+        "alpine:3.21".to_owned(),
+        "localhost:5000/private-canary:1".to_owned(),
+    ];
+    let error = admit_batch(&bad, &ImagePolicy::default()).unwrap_err();
+    assert_eq!(error.code, "registry_image");
+    assert!(!error.message.contains("canary"));
+}

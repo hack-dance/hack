@@ -202,7 +202,7 @@ fn requests_are_refused_before_admission_for_every_protocol_error() {
                 "E_FRAME_VERSION",
             ),
             (
-                json!({"v": 1, "id": "1", "op": "graph.status"}),
+                json!({"v": 1, "id": "1", "op": "graph.unknown"}),
                 "E_UNKNOWN_OP",
             ),
             (
@@ -1270,5 +1270,96 @@ fn no_refusal_starts_after_shutdown_closed_the_sessions() {
         );
         drop(stream);
         drop((listener, lock));
+    });
+}
+
+#[test]
+fn runtime_admit_images_rpc_evaluates_batches_and_bounds() {
+    within(move || {
+        let root = Root::new();
+        let (handle, _) = spawn(&root.0, Duration::from_secs(30));
+        let admitted = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["alpine:3.20", "nginx:1.27"],
+                "policy_flags": []
+            }),
+        )
+        .unwrap();
+        assert_eq!(admitted["ok"], true);
+        let items = admitted["value"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["reference"], "docker.io/library/alpine:3.20");
+        assert_eq!(items[0]["kind"], "docker_hub");
+        assert_eq!(items[1]["reference"], "docker.io/library/nginx:1.27");
+        assert_eq!(items[1]["kind"], "docker_hub");
+
+        // Local registry without allowlist returns structured CandidateError envelope.
+        let refused = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["localhost:5000/private-canary:latest"],
+                "policy_flags": []
+            }),
+        )
+        .unwrap();
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["error"]["code"], "registry_image");
+        assert!(!refused.to_string().contains("canary"));
+
+        // Local registry succeeds when allowed via policy_flags.
+        let allowed = call(
+            &root.0,
+            "runtime.admit_images",
+            json!({
+                "references": ["localhost:5000/app:latest"],
+                "policy_flags": ["--allow-local-registry", "http://localhost:5000"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(allowed["ok"], true);
+        assert_eq!(allowed["value"][0]["kind"], "registry");
+
+        // Oversized batch is refused at the protocol boundary.
+        let mut stream = connect(&root.0);
+        hello(&mut stream);
+        let too_many: Vec<String> = (0..65).map(|i| format!("alpine:{i}")).collect();
+        let over = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "over",
+                "op": "runtime.admit_images",
+                "args": {"references": too_many}
+            }),
+        );
+        assert_eq!(code(&over), "E_BAD_REQUEST");
+        // Candidate-dependent ops validate run_id first and refuse without candidate context.
+        let bad_run = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "bad-run",
+                "op": "graph.status",
+                "args": {"run_id": "not-a-run-id"}
+            }),
+        );
+        assert_eq!(code(&bad_run), "E_BAD_REQUEST");
+        let missing_candidate = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "no-cand",
+                "op": "graph.status",
+                "args": {"run_id": "a".repeat(32)}
+            }),
+        );
+        assert_eq!(code(&missing_candidate), "E_SERVICE_UNAVAILABLE");
+
+        drop(stream);
+        call(&root.0, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
     });
 }

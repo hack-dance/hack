@@ -2221,3 +2221,328 @@ bunTest(
     ).not.toContain("fresh volumes");
   }
 );
+
+bunTest(
+  "hack-runtime-service Unix-socket fast-path serves read-only RPCs without spawning the CLI binary",
+  async () => {
+    const { mkdir } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const seenOps: string[] = [];
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    const server = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+            args?: Record<string, unknown>;
+          };
+          buf = buf.subarray(4 + len);
+          seenOps.push(req.op);
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  schema: "hack.runtime.service.hello.v1",
+                  frame: 1,
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "runtime.status", versions: [1] },
+                    { name: "runtime.admit_images", versions: [1] },
+                    { name: "graph.status", versions: [1] },
+                  ],
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "runtime.status") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: true,
+                  value: { phase: "running", via: "service" },
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "graph.status") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: true,
+                  value: { phase: "ready-observed", run: req.args?.run_id },
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "runtime.admit_images") {
+            const refs = (req.args?.references ?? []) as string[];
+            if (refs.includes("localhost:5000/secret:1")) {
+              socket.write(
+                encodeFrame({
+                  id: req.id,
+                  ok: true,
+                  result: {
+                    ok: false,
+                    error: {
+                      code: "registry_image",
+                      message: "Local registry refused.",
+                    },
+                  },
+                })
+              );
+              continue;
+            }
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ok: true,
+                  value: refs.map((reference) => ({
+                    reference: `docker.io/library/${reference}`,
+                    kind: "docker_hub",
+                  })),
+                },
+              })
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    try {
+      // Non-existent binary proves the CLI subprocess was never spawned.
+      const unspawnable = { binary: join(home, "does-not-exist"), home };
+      const status = await invokeNativeRuntime({
+        runtime: unspawnable,
+        cwd: home,
+        args: ["runtime", "status", "--json"],
+      });
+      expect(status).toEqual({ phase: "running", via: "service" });
+
+      const runId = "a".repeat(32);
+      const graphStatus = await invokeNativeRuntime({
+        runtime: unspawnable,
+        cwd: home,
+        args: ["graph", "status", "--run-id", runId, "--json"],
+      });
+      expect(graphStatus).toEqual({ phase: "ready-observed", run: runId });
+
+      const singleAdmit = await invokeNativeRuntime({
+        runtime: unspawnable,
+        cwd: home,
+        args: [
+          "runtime",
+          "admit-image",
+          "--reference",
+          "alpine:3.21",
+          "--json",
+        ],
+      });
+      expect(singleAdmit).toEqual({
+        reference: "docker.io/library/alpine:3.21",
+        kind: "docker_hub",
+      });
+
+      const batchAdmit = await invokeNativeRuntime({
+        runtime: unspawnable,
+        cwd: home,
+        args: ["runtime", "admit-images", "--json"],
+        privateInput: new TextEncoder().encode(
+          JSON.stringify(["alpine:3.21", "nginx:1.27"])
+        ),
+      });
+      expect(batchAdmit).toEqual([
+        { reference: "docker.io/library/alpine:3.21", kind: "docker_hub" },
+        { reference: "docker.io/library/nginx:1.27", kind: "docker_hub" },
+      ]);
+
+      // CandidateError from service propagates as NativeRuntimeRequestError.
+      const refusal = await invokeNativeRuntime({
+        runtime: unspawnable,
+        cwd: home,
+        args: [
+          "runtime",
+          "admit-image",
+          "--reference",
+          "localhost:5000/secret:1",
+          "--json",
+        ],
+      }).catch((error: unknown) => error);
+      expect(refusal).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((refusal as NativeRuntimeRequestError).nativeCode).toBe(
+        "registry_image"
+      );
+
+      expect(seenOps).toContain("runtime.status");
+      expect(seenOps).toContain("graph.status");
+      expect(seenOps).toContain("runtime.admit_images");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);
+
+bunTest(
+  "hack-runtime-service client transparently falls back to CLI on draining, unsupported op, insecure perms, or disable flag",
+  async () => {
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-fb-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    // Stand-in CLI binary that echoes fallback JSON.
+    const binary = join(home, "fake-runtime.sh");
+    await writeFile(
+      binary,
+      '#!/bin/sh\nprintf \'{"via":"cli-fallback"}\n\'\n',
+      { mode: 0o700 }
+    );
+    await chmod(binary, 0o700);
+
+    let mode: "draining" | "no-op" = "draining";
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+    const server = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+          };
+          buf = buf.subarray(4 + len);
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ops:
+                    mode === "no-op"
+                      ? [{ name: "hello", versions: [1] }]
+                      : [
+                          { name: "hello", versions: [1] },
+                          { name: "runtime.status", versions: [1] },
+                        ],
+                },
+              })
+            );
+            continue;
+          }
+          socket.write(
+            encodeFrame({
+              id: req.id,
+              ok: false,
+              error: {
+                code: "E_SERVICE_DRAINING",
+                message: "The service is stopping.",
+                admitted: false,
+              },
+            })
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    const runtime = { binary, home };
+    const previousDisable = process.env.HACK_NATIVE_SERVICE_DISABLE;
+    try {
+      // 1. Draining refusal -> fallback to CLI.
+      mode = "draining";
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "cli-fallback" });
+
+      // 2. Service does not advertise op -> fallback to CLI.
+      mode = "no-op";
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "cli-fallback" });
+
+      // 3. Insecure directory permissions (0o755) -> ignored, falls back to CLI.
+      await chmod(serviceDir, 0o755);
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "cli-fallback" });
+      await chmod(serviceDir, 0o700);
+
+      // 4. Explicit disable env -> skips socket, uses CLI.
+      process.env.HACK_NATIVE_SERVICE_DISABLE = "1";
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "cli-fallback" });
+    } finally {
+      if (previousDisable === undefined) {
+        Reflect.deleteProperty(process.env, "HACK_NATIVE_SERVICE_DISABLE");
+      } else {
+        process.env.HACK_NATIVE_SERVICE_DISABLE = previousDisable;
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);

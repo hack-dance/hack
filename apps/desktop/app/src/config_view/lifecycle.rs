@@ -151,6 +151,7 @@ impl HackApp {
         }
         self.config.step_inputs = None;
         self.config.step_error = None;
+        self.config.step_invalid = None;
         cx.notify();
     }
 
@@ -203,8 +204,24 @@ impl HackApp {
         let port = make(&values[3], "4010", window, cx);
         let mut subs = Vec::new();
         for (index, state) in [&name, &command, &cwd, &port].into_iter().enumerate() {
-            subs.push(
-                cx.subscribe(state, move |app, state, event: &InputEvent, cx| {
+            subs.push(cx.subscribe_in(
+                state,
+                window,
+                move |app, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Blur) {
+                        // Leaving a field shows what the draft holds: text the
+                        // draft couldn't take (an out-of-range port) is gone,
+                        // and so is its error.
+                        if let Some(inputs) = app.config.step_inputs.as_mut() {
+                            let shown = inputs.shown[index].clone();
+                            if state.read(cx).value().as_ref() != shown.as_str() {
+                                state.update(cx, |state, cx| state.set_value(shown, window, cx));
+                            }
+                        }
+                        app.config.step_invalid = None;
+                        cx.notify();
+                        return;
+                    }
                     if !matches!(event, InputEvent::Change) {
                         return;
                     }
@@ -227,13 +244,23 @@ impl HackApp {
                         }
                         2 => Field::Cwd(value.trim().to_owned()),
                         _ => match lifecycle::parse_port(&value) {
-                            Some(port) => Field::Port(port),
-                            None => return,
+                            Some(port) => {
+                                app.config.step_invalid = None;
+                                Field::Port(port)
+                            }
+                            None => {
+                                // The draft keeps its port; Save waits until
+                                // this field holds a real one or is left.
+                                app.config.step_invalid =
+                                    Some("Use a port from 1 to 65535.".into());
+                                cx.notify();
+                                return;
+                            }
                         },
                     };
                     app.lifecycle_field(field, cx);
-                }),
-            );
+                },
+            ));
         }
         if self.config.focus_step_name {
             self.config.focus_step_name = false;
@@ -272,6 +299,7 @@ impl HackApp {
                 _ => {
                     self.config.expanded = None;
                     self.config.step_inputs = None;
+                    self.config.step_invalid = None;
                 }
             }
         }
@@ -639,7 +667,11 @@ impl HackApp {
         };
         let name_error = self.config.step_error.clone().or_else(|| issue_at("name"));
         let command_error = issue_at("command");
-        let port_error = issue_at("singleton");
+        let port_error = self
+            .config
+            .step_invalid
+            .clone()
+            .or_else(|| issue_at("singleton"));
         let name_hint = (kind == DocKind::Native)
             .then_some(hack_desktop_core::config_edit::validate::NAME_HINT);
         let mut editor = div()

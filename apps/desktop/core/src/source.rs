@@ -3225,21 +3225,32 @@ fn native_project_file(dir: &Path) -> Option<PathBuf> {
 
 /// Mirror of `discoverProjectInputs`: native or .hack Compose at this root
 /// wins; .dev Compose may lose to an ancestor .hack before a native boundary.
+///
+/// A schema-versioned `.hack/hack.config.json` is native only to CLIs that
+/// read `schema_version`; an older selected CLI treats it as a legacy file and
+/// keeps searching ancestors. Where that difference could pick another
+/// project, this fails closed: such a root is accepted only with no ancestor
+/// Compose project, and such an ancestor never serves as a boundary.
 fn cli_selects_exactly(root: &Path) -> bool {
-    let native = |d: &Path| native_project_file(d).is_some();
+    let native = |d: &Path| d.join(".hack/hack.project.json").exists();
+    let config_native = |d: &Path| !native(d) && native_project_file(d).is_some();
     let hack_compose = |d: &Path| d.join(".hack/docker-compose.yml").is_file();
     let dev_compose = |d: &Path| d.join(".dev/docker-compose.yml").is_file();
     if native(root) || hack_compose(root) {
         return true;
     }
-    if !dev_compose(root) {
+    let config_root = config_native(root);
+    if !config_root && !dev_compose(root) {
         return false;
     }
     for a in root.ancestors().skip(1) {
         if native(a) {
             return true;
         }
-        if hack_compose(a) {
+        if config_native(a) {
+            return false;
+        }
+        if hack_compose(a) || (config_root && dev_compose(a)) {
             return false;
         }
     }
@@ -5921,6 +5932,51 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
             untrusted(trusted_root(&legacy)),
             "legacy config alone is not selected"
         );
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn native_hack_config_json_fails_closed_where_cli_versions_could_disagree() {
+        let b = base("config-boundary");
+        let write = |dir: &Path, rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let native_config = r#"{"schema_version":1,"name":"acme-web"}"#;
+        // Grandparent .hack Compose, parent native hack.config.json, checkout .dev Compose.
+        let grand = b.join("grand");
+        write(&grand, ".hack/docker-compose.yml", "services: {}\n");
+        let parent = grand.join("parent");
+        write(&parent, ".hack/hack.config.json", native_config);
+        let child = parent.join("child");
+        write(&child, ".dev/docker-compose.yml", "services: {}\n");
+        assert!(
+            !cli_selects_exactly(&child),
+            "parent is not a boundary for every CLI"
+        );
+        // A native hack.config.json root under any Compose ancestor refuses.
+        assert!(!cli_selects_exactly(&parent));
+        let dev_grand = b.join("dev-grand");
+        write(&dev_grand, ".dev/docker-compose.yml", "services: {}\n");
+        let lone = dev_grand.join("lone");
+        write(&lone, ".hack/hack.config.json", native_config);
+        assert!(!cli_selects_exactly(&lone));
+        // With no ancestor project it is selected; hack.project.json stays a boundary.
+        let free = b.join("free");
+        write(&free, ".hack/hack.config.json", native_config);
+        let real_free = std::fs::canonicalize(&free).unwrap();
+        let ancestor_project = real_free.ancestors().skip(1).any(|a| {
+            a.join(".hack/docker-compose.yml").is_file()
+                || a.join(".dev/docker-compose.yml").is_file()
+                || a.join(".hack/hack.config.json").exists()
+        });
+        assert_eq!(cli_selects_exactly(&real_free), !ancestor_project);
+        let boundary = grand.join("boundary");
+        write(&boundary, ".hack/hack.project.json", "{}");
+        let below = boundary.join("below");
+        write(&below, ".dev/docker-compose.yml", "services: {}\n");
+        assert!(cli_selects_exactly(&below));
         let _ = std::fs::remove_dir_all(&b);
     }
 

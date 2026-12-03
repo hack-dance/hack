@@ -81,6 +81,27 @@ exit 1
   return { stdout, stderr, code, binary, home };
 }
 
+function nativeChecks(envelope: unknown): unknown[] {
+  if (typeof envelope !== "object" || envelope === null) {
+    return [];
+  }
+  const data: unknown = Reflect.get(envelope, "data");
+  if (typeof data !== "object" || data === null) {
+    return [];
+  }
+  const checks: unknown = Reflect.get(data, "checks");
+  if (!Array.isArray(checks)) {
+    return [];
+  }
+  return checks.filter((check: unknown) => {
+    if (typeof check !== "object" || check === null) {
+      return false;
+    }
+    const id: unknown = Reflect.get(check, "id");
+    return typeof id === "string" && id.startsWith("native ");
+  });
+}
+
 test("native Doctor reports unknown owner without consulting Docker-era CA state", async () => {
   const result = await invoke(
     ["doctor", "--json"],
@@ -119,7 +140,10 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
       scope: "machine",
     });
   }
-  expect(envelope).toMatchObject({ ok: true, data: { checks } });
+  expect(envelope).toMatchObject({ ok: true });
+  // Doctor also reports machine-wide install and project registry checks.
+  // This test owns the native rows: their exact set, order and content.
+  expect(nativeChecks(envelope)).toMatchObject(checks);
   expect(result.stdout).not.toContain("caddy local ca");
   expect(result.stdout).not.toContain("docker daemon");
 });

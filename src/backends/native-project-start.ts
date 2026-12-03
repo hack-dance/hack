@@ -64,6 +64,7 @@ import {
   NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
   nativePoolBootProvenEnded,
 } from "./native-ended-boot-owner.ts";
+import { nativeExecutableDigests } from "./native-executable-hash.ts";
 import {
   adaptNativeGcloudEnvironment,
   hasNativeGcloudCredentialMount,
@@ -261,6 +262,10 @@ import {
   requireNativeSourceWithinLimit,
 } from "./native-project-source-size.ts";
 import { requireNativeStaticStartReview } from "./native-project-start-preflight.ts";
+import {
+  nativePublishedPortReached,
+  waitPublishedPortsForward,
+} from "./native-published-port-ready.ts";
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   reportNativeManagedRestartNotices,
@@ -548,6 +553,12 @@ type Dependencies = {
   classifyLostProvider: typeof classifyNativeLostProvider;
   /** How long a start waits for such an owner to go (HACK-2572). */
   endedBootOwnerWaitMs: number;
+  /**
+   * Whether a connection through one published loopback port reaches its
+   * service now, from the guest relay's acknowledgement; the ready line and
+   * `--wait` wait for it on every port (HACK-2860).
+   */
+  publishedPortReached: typeof nativePublishedPortReached;
 };
 const DEFAULTS: Dependencies = {
   prepare: prepareNativeProjectInput,
@@ -586,6 +597,7 @@ const DEFAULTS: Dependencies = {
   watchPool: watchNativeStartPool,
   classifyLostProvider: classifyNativeLostProvider,
   endedBootOwnerWaitMs: NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
+  publishedPortReached: nativePublishedPortReached,
 };
 /**
  * Reports forwarded source names and unset-reference notices for active services.
@@ -3842,45 +3854,58 @@ async function startNativeProjectAttempt(
     // A detached owner hands the line to the launcher, as image notices do.
     notice: imageNoticeOr(deps.warn),
   });
-  if (!extension) {
-    await deps.prepareStorage(opts.scope);
-  }
   // A graph that captures source (bind mounts or a dependency cache) measures it
   // before hooks, image work or runtime start, so an oversized project refuses with
   // its size and largest paths. An image-only graph never reads source content.
-  await requireCapturedNativeSourceWithinLimit({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    services: specs,
-    profiles,
-    signal: opts.signal,
-    invoke: deps.invoke,
-    check: deps.sourceSize,
-  });
+  await Promise.all([
+    extension ? Promise.resolve() : deps.prepareStorage(opts.scope),
+    requireCapturedNativeSourceWithinLimit({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      services: specs,
+      profiles,
+      signal: opts.signal,
+      invoke: deps.invoke,
+      check: deps.sourceSize,
+    }),
+  ]);
+  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
+  const hashRelayArtifact = async (): Promise<string> => {
+    const artifactFile = Bun.file(artifact);
+    if (
+      !(await artifactFile.exists()) ||
+      artifactFile.size > 16 * 1024 * 1024 ||
+      artifactFile.size === 0
+    ) {
+      throw new ClosedCliError(
+        "Native foreground up requires the bundled hack-relay-guest artifact."
+      );
+    }
+    return createHash("sha256")
+      .update(new Uint8Array(await artifactFile.arrayBuffer()))
+      .digest("hex");
+  };
   // Refuse malformed or unacquirable references before hooks, VM or provider start.
-  const canonicalImages = await admitNativeProjectImages({
-    runtime: opts.runtime,
-    projectRoot: opts.scope.projectRoot,
-    specs,
-    signal: opts.signal,
-    invoke: deps.invoke,
-  });
+  const [imagesResult, artifactHashResult] = await Promise.allSettled([
+    admitNativeProjectImages({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      specs,
+      signal: opts.signal,
+      invoke: deps.invoke,
+    }),
+    hashRelayArtifact(),
+  ]);
+  if (imagesResult.status === "rejected") {
+    throw imagesResult.reason;
+  }
+  const canonicalImages = imagesResult.value;
   requireActiveStartup(opts.signal);
   const minimumBridges = initialized ? activeBridges : bridgeCapacity;
-  const artifact = join(dirname(opts.runtime.binary), "hack-relay-guest");
-  const artifactFile = Bun.file(artifact);
-  if (
-    !(await artifactFile.exists()) ||
-    artifactFile.size > 16 * 1024 * 1024 ||
-    artifactFile.size === 0
-  ) {
-    throw new ClosedCliError(
-      "Native foreground up requires the bundled hack-relay-guest artifact."
-    );
+  if (artifactHashResult.status === "rejected") {
+    throw artifactHashResult.reason;
   }
-  const artifactHash = createHash("sha256")
-    .update(new Uint8Array(await artifactFile.arrayBuffer()))
-    .digest("hex");
+  const artifactHash = artifactHashResult.value;
   preflightTiming?.();
   const stopSignals = nativeForegroundStopSignals(opts);
   opts.onStopSignals?.();
@@ -4625,6 +4650,26 @@ async function startNativeProjectAttempt(
               invoke: deps.invoke,
             });
           };
+          // Ready requires each published port to reach its service, proven by
+          // the guest relay's acknowledgement, within the start's own budget.
+          const publishedPortsReached = (stopped: () => boolean) =>
+            waitPublishedPortsForward({
+              ports: reviewedNativeLoopbackPorts(review.report.plan),
+              stopped,
+              signal: controller.signal,
+              deadlineMs: Math.max(
+                0,
+                servicesRequestedAt + budgetSeconds * 1000 - performance.now()
+              ),
+              probe: (port, signal) =>
+                deps.publishedPortReached({
+                  runtime: opts.runtime,
+                  invoke: deps.invoke,
+                  run,
+                  port,
+                  signal,
+                }),
+            });
           // After a started return: the owner reported every goal met and
           // released the provider lease, so HTTPS is taken now, the routes are
           // checked and the run is reported ready.
@@ -4672,6 +4717,15 @@ async function startNativeProjectAttempt(
                 review.report.plan,
                 routes.services
               );
+              // A started container and a bound host publisher do not prove the
+              // service listens: ready waits for one connection to reach it.
+              const stopped = () =>
+                serveSettled || httpsClosing || controller.signal.aborted;
+              const reached = await publishedPortsReached(stopped);
+              // A run that went down meanwhile is not reported ready.
+              if (!reached || stopped()) {
+                return;
+              }
               progress({
                 phase: "all-ready",
                 elapsedMs: performance.now() - servicesRequestedAt,
@@ -4701,6 +4755,23 @@ async function startNativeProjectAttempt(
             servicesRequested = true;
             graph.onRequested?.();
             reviewTiming?.();
+            // Warm the TLA-checked executable digest cache while the runtime
+            // starts containers so HTTPS lease acquisition hits warm entries.
+            if (opts.https && routes.services.size > 0) {
+              const warmRefused = () => new Error("native_https_digest_warm");
+              void Promise.allSettled([
+                nativeExecutableDigests.sha256(process.execPath, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.runtime.binary, {
+                  refused: warmRefused,
+                }),
+                nativeExecutableDigests.sha256(opts.https.caddyBinary, {
+                  refused: warmRefused,
+                  singleLink: true,
+                }),
+              ]);
+            }
             code = await deps.serve({
               runtime: opts.runtime,
               projectRoot: opts.scope.projectRoot,
@@ -4826,6 +4897,10 @@ async function startNativeProjectAttempt(
                     review.report.plan,
                     routes.services
                   );
+                  // `--wait` is ready only once each published port reaches its
+                  // service, not when its host publisher is bound (HACK-2860).
+                  await publishedPortsReached(() => controller.signal.aborted);
+                  requireActiveStartup(controller.signal);
                 }
                 if (httpsFailure) {
                   throw httpsFailure;

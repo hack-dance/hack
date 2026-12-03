@@ -69,6 +69,7 @@ async function ensureEnvFileDirectory(opts: {
     if (!(isRecord(error) && error.code === "ENOENT")) {
       throw error;
     }
-    await mkdir(opts.directory, { recursive: true });
+    // Owner-only write whatever the umask: Hack never creates a group-writable .hack.
+    await mkdir(opts.directory, { recursive: true, mode: 0o755 });
   }
 }

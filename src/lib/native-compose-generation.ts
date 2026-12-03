@@ -15,6 +15,7 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
+  holdProjectDirectory,
   jsonPrivate,
   keys,
   NativeComposeGenerationError,
@@ -1347,7 +1348,7 @@ export async function openNativeComposeGenerationStore(opts: {
     ) {
       refuse();
     }
-    directories.push(await holdDirectory(checkoutRoot, false));
+    directories.push(await holdProjectDirectory(checkoutRoot));
     const checkout = directories[0];
     if (!checkout) {
       refuse();
@@ -1363,9 +1364,8 @@ export async function openNativeComposeGenerationStore(opts: {
       }
       throw error;
     });
-    const projectDirectory = await holdDirectory(
-      join(checkoutRoot, ".hack"),
-      false
+    const projectDirectory = await holdProjectDirectory(
+      join(checkoutRoot, ".hack")
     );
     directories.push(projectDirectory);
     const checkoutAnchor: CheckoutAnchor = {

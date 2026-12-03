@@ -1926,6 +1926,128 @@ test("a started return reports the published loopback address before publisher o
   expect(closingAddresses).toEqual([`127.0.0.1:${published}`]);
 });
 
+/**
+ * A published port as the runtime reports it (HACK-2860): the host publisher
+ * is bound, but `publication-port-reach` answers `service-refused` (the guest
+ * relay's connect was refused, no acknowledgement) until it has refused two
+ * probes, then `service-reached`. A ready line that never asked therefore
+ * always sees `reached: false`, however slow the start is.
+ */
+function refusingBeforeReached() {
+  const probe = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () => new Response(),
+  });
+  const port = probe.port!;
+  probe.stop(true);
+  return { port, state: { reached: false, refused: 0 } };
+}
+
+function withPublishedPort(
+  opts: Awaited<ReturnType<typeof fixture>>["opts"],
+  publisher: ReturnType<typeof refusingBeforeReached>
+): void {
+  const review = opts.dependencies.review!;
+  opts.dependencies.review = (request) =>
+    review({
+      ...request,
+      run: (reviewed) =>
+        request.run({
+          ...reviewed,
+          report: {
+            plan: {
+              enrollment_compatible: true,
+              services: {
+                web: {
+                  active: true,
+                  ports: [
+                    {
+                      protocol: "tcp",
+                      proposed_host_ip: "127.0.0.1",
+                      published: publisher.port,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }),
+    });
+  const invoke = opts.dependencies.invoke!;
+  opts.dependencies.invoke = async (request) => {
+    if (request.args[1] !== "publication-port-reach") {
+      return await invoke(request);
+    }
+    const run = request.args[request.args.indexOf("--run-id") + 1];
+    if (!publisher.state.reached) {
+      publisher.state.refused += 1;
+      publisher.state.reached = publisher.state.refused >= 2;
+      return { state: "service-refused", port: publisher.port, run };
+    }
+    return { state: "service-reached", port: publisher.port, run };
+  };
+}
+
+test("All services ready waits for the service to accept a connection on each published port", async () => {
+  const { opts } = await fixture(false);
+  const port = refusingBeforeReached();
+  withPublishedPort(opts, port);
+  const controller = new AbortController();
+  const original = opts.dependencies.serve;
+  let allReady: () => void = () => undefined;
+  const sawAllReady = new Promise<void>((resolve) => {
+    allReady = resolve;
+  });
+  opts.dependencies.serve = async (args) => {
+    await original?.(args);
+    // The owner runs on; the ready line may only follow the reached answer.
+    await Promise.race([sawAllReady, Bun.sleep(5000)]);
+    controller.abort();
+    throw new Error("cancelled after all-ready");
+  };
+  const progress: { phase: string; reached: boolean }[] = [];
+  expect(
+    await startNativeProject({
+      ...opts,
+      waitForReady: false,
+      signal: controller.signal,
+      onProgress: (event) => {
+        progress.push({ phase: event.phase, reached: port.state.reached });
+        if (event.phase === "all-ready") {
+          allReady();
+        }
+      },
+    })
+  ).toBe(130);
+  expect(progress.find((event) => event.phase === "all-ready")).toEqual({
+    phase: "all-ready",
+    reached: true,
+  });
+  expect(port.state.refused).toBe(2);
+});
+
+test("up --wait reports ready only once the service accepted a connection on the published port", async () => {
+  const { opts } = await fixture(false);
+  const port = refusingBeforeReached();
+  withPublishedPort(opts, port);
+  const progress: { phase: string; reached: boolean }[] = [];
+  expect(
+    await startNativeProject({
+      ...opts,
+      waitForReady: true,
+      onProgress: (event) => {
+        progress.push({ phase: event.phase, reached: port.state.reached });
+      },
+    })
+  ).toBe(0);
+  expect(progress.find((event) => event.phase === "ready")).toEqual({
+    phase: "ready",
+    reached: true,
+  });
+  expect(port.state.refused).toBe(2);
+});
+
 test("projects without managed values omit the private environment envelope", async () => {
   const { opts, events } = await fixture(false);
   expect(await startNativeProject(opts)).toBe(0);

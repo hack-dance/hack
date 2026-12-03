@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+  mapLegacyNativeAdoptionBaseline,
   mapLegacyNativeImport,
   mapLegacyNativeRetainedRouting,
 } from "../src/lib/native-config-import-plan.ts";
@@ -101,19 +102,37 @@ test("tools and requires map whole, with min_cli_version", () => {
   });
 });
 
-test("compose start budgets are used during conversion, never carried", () => {
-  const result = map({ compose: { startupTimeoutMs: 90_000 } });
-  expect(row(result, "/compose")).toMatchObject({
-    status: "normalized",
-    code: "used_during_conversion",
-    target: "",
-  });
-  expect(row(result, "/compose/startupTimeoutMs")).toMatchObject({
-    status: "normalized",
-    code: "used_during_conversion",
-  });
-  expect(result.report.complete).toBe(true);
-  expect(result.candidate).not.toHaveProperty("compose");
+test("compose start/stop budgets refuse rather than being dropped", () => {
+  for (const compose of [
+    { startupTimeoutMs: 90_000 },
+    { downTimeoutSeconds: 600 },
+    { futureSetting: 1 },
+  ]) {
+    const result = map({ compose });
+    expect(row(result, "/compose")).toMatchObject({
+      status: "refused",
+      code: "compose_budgets_not_carried",
+    });
+    expect(result.report.complete).toBe(false);
+    expect(result.candidate).toBeUndefined();
+  }
+});
+
+test("adoption purposes keep their existing refusals for settings keys", () => {
+  for (const extra of [
+    { compose: { startupTimeoutMs: 90_000 } },
+    { remotes: {} },
+  ]) {
+    const result = mapLegacyNativeAdoptionBaseline({
+      configText: JSON.stringify({ name: "acme-web", ...extra }),
+      composeText: JSON.stringify(COMPOSE),
+    });
+    const key = Object.keys(extra)[0];
+    expect(row(result, `/${key}`)).toMatchObject({
+      status: "refused",
+      code: "unsupported_field",
+    });
+  }
 });
 
 test("remotes are refused because v5 does not support them; an empty map is dropped", () => {

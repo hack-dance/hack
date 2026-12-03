@@ -49,8 +49,6 @@ type SettingsContext = {
   readonly candidate: Record<string, unknown>;
   readonly mark: Mark;
   readonly refuse: Refuse;
-  /** Keys another mapper owns in this purpose (routing: dev_host and oauth; branch storage: dev_host). */
-  readonly ownedElsewhere: ReadonlySet<string>;
 };
 
 function mapSetting(
@@ -91,11 +89,12 @@ function mapRemotes(ctx: SettingsContext): void {
  *   strict, so nothing is dropped silently);
  * - a setting native projects do not apply yet is refused at its key with
  *   `native_application_pending`, keeping its target;
- * - `compose` start budgets are used during conversion and not carried;
+ * - `compose` start/stop budgets refuse (`compose_budgets_not_carried`):
+ *   they change behaviour and have no native key yet;
  * - a non-empty `remotes` is refused: remotes are unsupported in v5.
  *
- * `dev_host` and `oauth` are left to the routing and branch mappers in the
- * purposes that own them.
+ * Used by the Convert preview only; adoption purposes keep their own
+ * contracts (routing and branch storage own dev_host/oauth there).
  */
 export function mapLegacySettings(ctx: SettingsContext): void {
   const pending = (key: string) => {
@@ -104,20 +103,21 @@ export function mapLegacySettings(ctx: SettingsContext): void {
     }
   };
   for (const [key, shape] of Object.entries(SETTINGS)) {
-    if (!ctx.ownedElsewhere.has(key) && Object.hasOwn(ctx.config, key)) {
+    if (Object.hasOwn(ctx.config, key)) {
       mapSetting(ctx, key, shape);
       pending(key);
     }
   }
-  if (
-    Object.hasOwn(ctx.config, "dev_host") &&
-    !ctx.ownedElsewhere.has("dev_host")
-  ) {
+  if (Object.hasOwn(ctx.config, "dev_host")) {
     ctx.mark("config", "/dev_host", "/dev_host");
     pending("dev_host");
   }
   if (Object.hasOwn(ctx.config, "compose")) {
-    ctx.mark("config", "/compose", "", "used_during_conversion", true);
+    // Compose start/stop budgets change how the project starts and stops on
+    // the Compose backend. Nothing consumes them during conversion and native
+    // has no equivalent key yet, so carrying or dropping them needs a
+    // decision: refuse rather than lose behaviour.
+    ctx.refuse("config", "/compose", "compose_budgets_not_carried");
   }
   if (Object.hasOwn(ctx.config, "remotes")) {
     mapRemotes(ctx);

@@ -179,13 +179,6 @@ type NativeImportPurpose =
  * Completeness here describes mapping coverage; the preview owner separately requires
  * authoritative compiler validation before exposing a complete public preview.
  */
-/** Settings keys another mapper owns in a purpose; the settings mapper leaves them alone. */
-const HOST_KEYS_OWNED_BY_PURPOSE: Partial<
-  Record<NativeImportPurpose, readonly string[]>
-> = {
-  "retained-routing": ["dev_host", "oauth"],
-  "branch-storage-adoption": ["dev_host"],
-};
 
 function mapLegacyNativeInput(opts: {
   readonly configText: string;
@@ -248,13 +241,12 @@ function mapLegacyNativeInput(opts: {
   }
   mapOverlay(context);
   mapWorktree(context);
-  mapLegacySettings({
-    config: config.value,
-    candidate,
-    mark,
-    refuse,
-    ownedElsewhere: new Set(HOST_KEYS_OWNED_BY_PURPOSE[opts.purpose] ?? []),
-  });
+  // Convert preview only: adoption purposes keep their existing contracts
+  // (including routing's and branch storage's own dev_host/oauth handling)
+  // until the convert apply path is widened.
+  if (opts.purpose === "preview") {
+    mapLegacySettings({ config: config.value, candidate, mark, refuse });
+  }
   if (opts.purpose === "branch-storage-adoption") {
     if (
       typeof config.value.dev_host === "string" &&

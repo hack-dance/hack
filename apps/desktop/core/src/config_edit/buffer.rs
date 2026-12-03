@@ -152,6 +152,8 @@ impl Outside {
 pub struct Buffer {
     path: PathBuf,
     target: PathBuf,
+    /// The opened path was itself a symlink.
+    linked: bool,
     format: Format,
     base: String,
     base_hash: Option<Hash>,
@@ -184,9 +186,11 @@ impl Buffer {
         };
         let text = String::from_utf8(bytes).map_err(|_| OpenError::NotText)?;
         let target = fs::canonicalize(path).map_err(OpenError::Io)?;
+        let linked = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
         Ok(Self {
             path: path.to_owned(),
             target,
+            linked,
             format,
             base: text.clone(),
             base_hash: Some(hash),
@@ -217,6 +221,7 @@ impl Buffer {
         Self {
             path: path.to_owned(),
             target: path.to_owned(),
+            linked: false,
             format,
             base: text.to_owned(),
             base_hash: Some(disk::hash(text.as_bytes())),
@@ -641,8 +646,23 @@ impl Buffer {
         if let Some(error) = self.syntax_error() {
             return Err(SaveError::Invalid(error));
         }
-        if fs::canonicalize(&self.path).is_ok_and(|target| target != self.target) {
-            return Err(SaveError::Moved);
+        // The path must still lead to the file that was opened. A link that
+        // now dangles, or a link that was removed, is not that file; only a
+        // plain file that was deleted may be recreated in place.
+        match fs::canonicalize(&self.path) {
+            Ok(target) if target != self.target => return Err(SaveError::Moved),
+            Ok(_) => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && !self.linked
+                    && fs::symlink_metadata(&self.path).is_err()
+                    && self
+                        .path
+                        .parent()
+                        .and_then(|dir| fs::canonicalize(dir).ok())
+                        .as_deref()
+                        == self.target.parent() => {}
+            Err(_) => return Err(SaveError::Moved),
         }
         // Re-read the file right before writing, so a change made since the
         // last check is never overwritten.
@@ -1230,6 +1250,44 @@ mod tests {
         set(&mut buffer, "/name", json!("shop"));
         assert!(matches!(buffer.save(), Err(SaveError::ReadOnly)));
         assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deleted_file_under_a_linked_folder_can_be_recreated() {
+        // As on macOS, where /var and /tmp are links to /private.
+        let dir = Dir::new();
+        let via = dir.0.join("via");
+        std::os::unix::fs::symlink(dir.0.join(".hack"), &via).unwrap();
+        let path = via.join("hack.config.json");
+        fs::write(&path, ODD).unwrap();
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Deleted);
+        assert!(buffer.recreate());
+        buffer.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), buffer.draft());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_repointed_to_a_missing_file_refuses_the_save() {
+        let dir = Dir::new();
+        let real = dir.0.join("real.json");
+        fs::write(&real, ODD).unwrap();
+        let link = dir.0.join(".hack/hack.config.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut buffer = Buffer::open(&link, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("not-yet.json"), &link).unwrap();
+        assert!(matches!(buffer.save(), Err(SaveError::Moved)));
+        assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
+        // The link itself removed: still not the opened file.
+        fs::remove_file(&link).unwrap();
+        assert!(matches!(buffer.save(), Err(SaveError::Moved)));
+        assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
     }
 
     #[cfg(unix)]

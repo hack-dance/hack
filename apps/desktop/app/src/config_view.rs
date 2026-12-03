@@ -323,6 +323,18 @@ fn candidates(root: &Path) -> Vec<(PathBuf, Format)> {
         .collect()
 }
 
+/// The draft to reuse for this checkout: the one for the file discovery
+/// picks now. A draft for a file that discovery no longer picks is kept but
+/// not shown; with no file on disk at all, a draft for the first candidate
+/// stays (to show it was deleted and offer Recreate).
+fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let files: Vec<PathBuf> = candidates(root).into_iter().map(|(file, _)| file).collect();
+    match files.iter().find(|file| file.is_file()) {
+        Some(active) => cached(active).then(|| active.clone()),
+        None => files.into_iter().find(|file| cached(file)),
+    }
+}
+
 /// Open the first config file that exists. With none, the Missing result
 /// names `hack.config.json` in the project folder.
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
@@ -423,11 +435,7 @@ impl HackApp {
         if !self.live || root.as_os_str().is_empty() {
             return;
         }
-        if let Some(file) = candidates(&root)
-            .into_iter()
-            .map(|(file, _)| file)
-            .find(|file| self.config.buffers.contains_key(file))
-        {
+        if let Some(file) = cached_file(&root, |file| self.config.buffers.contains_key(file)) {
             self.config.file = file;
             self.config.load = Load::Ready;
             self.config.editor = None;
@@ -2380,6 +2388,27 @@ mod tests {
         let (file, opened) = open_file(&root);
         assert_eq!(file, root.join(".hack/hack.config.json"));
         assert!(matches!(opened, Err(OpenError::Missing)));
+    }
+
+    #[test]
+    fn a_cached_draft_never_overrides_discovery() {
+        let root = std::env::temp_dir().join(format!(
+            "hack-config-cache-{}-{}",
+            std::process::id(),
+            next_read()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        let toml = root.join(".hack/hack.toml");
+        let json = root.join(".hack/hack.config.json");
+        std::fs::write(&toml, "name = 'x'\n").unwrap();
+        let cached = |file: &Path| file == toml;
+        assert_eq!(cached_file(&root, cached), Some(toml.clone()));
+        // hack.config.json appears: it wins, so the TOML draft isn't reused.
+        std::fs::write(&json, "{}\n").unwrap();
+        assert_eq!(cached_file(&root, cached), None);
+        // Nothing on disk: the draft stays reachable to show it was deleted.
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(cached_file(&root, cached), Some(toml));
     }
 
     #[test]

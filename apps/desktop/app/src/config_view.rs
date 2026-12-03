@@ -496,12 +496,14 @@ impl HackApp {
     /// read-only while it fails.
     fn refresh_checkout_trust(&mut self) {
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        // Recreating a deleted file or repairing one that no longer parses
-        // skips the CLI-selection check (the marker is the file being fixed).
+        // Recreating a deleted file, or repairing one whose disk copy no
+        // longer marks a native project (broken, or saved without
+        // schema_version), skips only the CLI-selection check: the marker
+        // is the file being fixed. Ownership and permissions still apply.
         let repairing = self
             .config
             .buffer()
-            .is_some_and(|buffer| buffer.recreating() || buffer.base_broken());
+            .is_some_and(|buffer| buffer.recreating() || buffer.base_unmarked());
         let verdict = source
             .config_trust(&self.config.selection.root, repairing)
             .err();

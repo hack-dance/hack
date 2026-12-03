@@ -489,7 +489,8 @@ pub trait Source: Send + Sync {
     /// Whether Config may write into this checkout: the same trust gate
     /// every other project action uses. `Err` carries a calm reason.
     /// `repairing`: the open config was deleted (the user is recreating it)
-    /// or no longer parses on disk (the user is fixing it), so the marker
+    /// or its disk copy no longer marks a native project (broken, or saved
+    /// without `schema_version`; the user is fixing it), so the marker
     /// the CLI selects by may be missing or unrecognizable; ownership and
     /// permission checks still apply.
     fn config_trust(&self, _root: &Path, _repairing: bool) -> Result<(), String> {
@@ -3136,8 +3137,8 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
 /// The project trust gate for Config's direct writes, with the refusal as a
 /// short reason ("the project folder is not yours alone (...)"). While the
-/// user recreates a deleted config or repairs one that no longer parses on
-/// disk, the CLI-selection check is skipped (its marker may be the file
+/// user recreates a deleted config or repairs one whose disk copy no longer
+/// marks a native project, the CLI-selection check is skipped (its marker may be the file
 /// being repaired); ownership and permissions stay.
 pub fn config_trust(root: &Path, repairing: bool) -> Result<(), String> {
     trusted_checkout(root, !repairing)
@@ -5915,6 +5916,14 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
         std::fs::write(
             project.join(".hack/hack.config.json"),
             "{\"schema_version\": 1,",
+        )
+        .unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
+        // Saved without schema_version: no marker either, same rule.
+        std::fs::write(
+            project.join(".hack/hack.config.json"),
+            "{\"name\": \"shop\"}",
         )
         .unwrap();
         assert!(config_trust(&project, false).is_err());

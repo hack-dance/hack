@@ -317,10 +317,15 @@ impl Buffer {
         self.draft != self.base || self.overwrite.is_some()
     }
 
-    /// The open file's disk copy no longer parses (JSON only), so the CLI
-    /// can't recognize it as the project's config until the draft is saved.
-    pub fn base_broken(&self) -> bool {
-        self.format == Format::Json && json::parse(&self.base).is_err()
+    /// The open JSON file's disk copy doesn't mark a native project: it no
+    /// longer parses, or its top-level object has no `schema_version`. If
+    /// that file was the checkout's only marker, the CLI can't recognize the
+    /// project until the draft (which may restore it) is saved.
+    pub fn base_unmarked(&self) -> bool {
+        self.format == Format::Json
+            && json::parse(&self.base).map_or(true, |root| {
+                root.get(&JsonPath::parse("/schema_version")).is_none()
+            })
     }
 
     /// The file was deleted, or Recreate is armed for it.
@@ -1433,12 +1438,20 @@ mod tests {
     }
 
     #[test]
-    fn a_disk_copy_that_does_not_parse_marks_the_buffer_as_a_repair() {
+    fn a_disk_copy_without_its_native_marker_marks_the_buffer_as_a_repair() {
         let dir = Dir::new();
-        let buffer = Buffer::open(&dir.file(ODD), Format::Json).unwrap();
-        assert!(!buffer.base_broken());
+        let native = Buffer::open(&dir.file("{\"schema_version\": 1}"), Format::Json).unwrap();
+        assert!(!native.base_unmarked());
+        // Broken on disk, or saved without schema_version: either way the
+        // draft may be what restores the marker.
         let broken = Buffer::open(&dir.file("{\"schema_version\": 1,"), Format::Json).unwrap();
-        assert!(broken.base_broken());
+        assert!(broken.base_unmarked());
+        let unmarked = Buffer::open(&dir.file("{\"name\": \"shop\"}"), Format::Json).unwrap();
+        assert!(unmarked.base_unmarked());
+        // Nested schema_version isn't the marker.
+        let nested =
+            Buffer::open(&dir.file("{\"x\": {\"schema_version\": 1}}"), Format::Json).unwrap();
+        assert!(nested.base_unmarked());
     }
 
     #[test]

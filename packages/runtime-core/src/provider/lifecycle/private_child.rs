@@ -2,17 +2,16 @@
 #[cfg(target_os = "macos")]
 use super::OwnedGuest;
 use super::RelayProcess;
-#[cfg(target_os = "macos")]
-use super::backend::smolvm_cli;
 use crate::CandidateError;
 #[cfg(target_os = "macos")]
 use crate::provider::relay_auth::PrivateInput;
+#[cfg(test)]
+use std::os::fd::AsRawFd;
 #[cfg(any(target_os = "macos", test))]
 use std::time::{Duration, Instant};
 use std::{
     io::{self, Read},
     net::Ipv4Addr,
-    os::fd::AsRawFd,
     process::{Child, ChildStderr, ChildStdout, ExitStatus},
 };
 
@@ -64,6 +63,7 @@ pub(crate) struct RelayChild {
     gid: u32,
     process: Option<RelayProcess>,
 }
+#[cfg(test)]
 fn nonblocking(fd: i32) -> Result<(), CandidateError> {
     // SAFETY: callers retain ownership of this live pipe descriptor.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -150,6 +150,7 @@ impl RelayChild {
     fn stop_user(&self) -> String {
         format!("{}:{}", self.uid, self.gid)
     }
+    #[cfg(test)]
     fn from_child(
         mut child: Child,
         launch: RelayLaunch<'_>,
@@ -333,77 +334,17 @@ impl OwnedGuest<'_> {
         child: &mut RelayChild,
         budget: Duration,
     ) -> Result<(), CandidateError> {
-        if budget.is_zero()
-            || budget > Duration::from_secs(30)
-            || child.runtime != self.incarnation()
-            || child.boot != self.boot_id()
-        {
-            return Err(refused());
-        }
-        self.verify()?;
-        let process = child.process.ok_or_else(refused)?;
-        if process.address != child.address
-            || process.port != child.port
-            || !valid_address(child.slot, child.address)
-        {
-            return Err(refused());
-        }
-        let deadline = Instant::now() + budget;
-        let script = STOP;
-        let guarded = format!(
-            "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\nshift 2\n{script}"
-        );
-        let stop = smolvm_cli::spawn_exec(
-            self.candidate,
-            &self.owner,
-            &[
-                "/bin/sh",
-                "-c",
-                &guarded,
-                "sh",
-                self.boot_id(),
-                self.incarnation(),
-                &child.container,
-                &process.pid.to_string(),
-                &process.start.to_string(),
-                &child.slot.to_string(),
-                &process.address.to_string(),
-                &process.port.to_string(),
-                &child.stop_user(),
-            ],
-        )
-        .map_err(|_| refused())?;
-        let mut stop = RelayChild::from_child(
-            stop,
-            RelayLaunch {
-                container: &child.container,
-                uid: child.uid,
-                gid: child.gid,
-                slot: child.slot,
-                port: child.port,
-                address: child.address,
-            },
+        stop_relay_listener_with(
             self.incarnation(),
             self.boot_id(),
-        )?;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(refused());
-            }
-            if let Some(status) = stop.poll_exit()? {
-                if !status.success() || stop.out != b"relay-guest-absent-v1\n" {
-                    return Err(refused());
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        self.verify()?;
-        // Guest absence is independently established above. Reap the owned host
-        // transport even if its exit was nonzero or Docker retained its connection.
-        // This signal is not used as evidence of guest process death.
-        child.reap_after_absence()?;
-        Ok(())
+            child,
+            budget,
+            || self.verify(),
+            |script, args, deadline| {
+                let path = super::socket(self.candidate, &self.owner, "agent.sock")?;
+                crate::provider::agent::exec_until(&path, script, args, deadline)
+            },
+        )
     }
 
     /// Stop an orphan selected by a durable ready graph under its provider and
@@ -465,10 +406,68 @@ impl OwnedGuest<'_> {
         child.reap_after_absence()
     }
 }
+
+#[cfg(any(target_os = "macos", test))]
+fn stop_relay_listener_with(
+    runtime: &str,
+    boot: &str,
+    child: &mut RelayChild,
+    budget: Duration,
+    verify: impl Fn() -> Result<(), CandidateError>,
+    execute: impl FnOnce(&str, &[&str], Instant) -> Result<String, CandidateError>,
+) -> Result<(), CandidateError> {
+    if budget.is_zero()
+        || budget > Duration::from_secs(30)
+        || child.runtime != runtime
+        || child.boot != boot
+    {
+        return Err(refused());
+    }
+    verify()?;
+    let process = child.process.ok_or_else(refused)?;
+    if process.address != child.address
+        || process.port != child.port
+        || !valid_address(child.slot, child.address)
+    {
+        return Err(refused());
+    }
+    let deadline = Instant::now() + budget;
+    let guarded = format!(
+        "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\nshift 2\n{STOP}"
+    );
+    let pid = process.pid.to_string();
+    let start = process.start.to_string();
+    let slot = child.slot.to_string();
+    let address = process.address.to_string();
+    let port = process.port.to_string();
+    let user = child.stop_user();
+    let args = [
+        boot,
+        runtime,
+        child.container.as_str(),
+        pid.as_str(),
+        start.as_str(),
+        slot.as_str(),
+        address.as_str(),
+        port.as_str(),
+        user.as_str(),
+    ];
+    let output = execute(&guarded, &args, deadline).map_err(|_| refused())?;
+    if output != "relay-guest-absent-v1\n" {
+        return Err(refused());
+    }
+    verify()?;
+    // Guest absence is independently established above. Reap the owned host
+    // transport even if its exit was nonzero or Docker retained its connection.
+    // This signal is not used as evidence of guest process death.
+    child.reap_after_absence()?;
+    Ok(())
+}
+
 // Container absence is not inferred from a failed Docker request. A stopped
 // container must still have its exact immutable identity and zero host PID.
 // A reused process identity refuses without signalling the replacement.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const STOP: &str = r#"
 set -eu
 id=$1; p=$2; s=$3; slot=$4; address=$5; port=$6; user=$7
@@ -721,5 +720,278 @@ mod tests {
         assert_eq!(ready.start, 9);
         assert_eq!(handle.process, Some(ready));
         // Drop owns and reaps this fixture transport; no guest is running.
+    }
+
+    fn sleeping_relay_child(
+        container: &str,
+        runtime: &str,
+        boot: &str,
+        slot: u8,
+        address: Ipv4Addr,
+        port: u16,
+    ) -> RelayChild {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec /bin/sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut handle = RelayChild::from_child(
+            child,
+            RelayLaunch {
+                container,
+                uid: 1001,
+                gid: 1002,
+                slot,
+                port,
+                address,
+            },
+            runtime,
+            boot,
+        )
+        .unwrap();
+        handle.process = Some(RelayProcess {
+            pid: 42,
+            start: 9,
+            port,
+            address,
+        });
+        handle
+    }
+
+    fn mock_agent_socket(
+        name: &str,
+        response: serde_json::Value,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        std::thread::JoinHandle<serde_json::Value>,
+    ) {
+        use std::io::Write;
+        use std::os::unix::net::UnixListener;
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "hack-priv-stop-{name}-{}-{}",
+            std::process::id(),
+            crate::next_test_scratch()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("agent.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut header = [0u8; 4];
+            stream.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header) as usize;
+            let mut body = vec![0u8; length];
+            stream.read_exact(&mut body).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let encoded = serde_json::to_vec(&response).unwrap();
+            stream
+                .write_all(&(encoded.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&encoded).unwrap();
+            request
+        });
+        (root, path, worker)
+    }
+
+    #[test]
+    fn stop_relay_listener_runs_over_agent_socket_and_requires_exact_absence_proof() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let container = "a".repeat(64);
+        let address = Ipv4Addr::new(127, 0, 0, 2);
+        let (root, socket_path, worker) = mock_agent_socket(
+            "ok",
+            serde_json::json!({
+                "status": "completed",
+                "exit_code": 0,
+                "stdout": STANDARD.encode("relay-guest-absent-v1\n"),
+                "stderr": "",
+            }),
+        );
+        let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+        let verifies = AtomicUsize::new(0);
+        stop_relay_listener_with(
+            "owner-1",
+            "boot-1",
+            &mut handle,
+            Duration::from_secs(5),
+            || {
+                verifies.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |script, args, deadline| {
+                crate::provider::agent::exec_until(&socket_path, script, args, deadline)
+            },
+        )
+        .unwrap();
+        let request = worker.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(verifies.load(Ordering::SeqCst), 2);
+        assert!(handle.child.is_none());
+        assert!(handle.status.is_some());
+        assert_eq!(request["method"], "vm_exec");
+        assert_eq!(request["background"], false);
+        assert!(request["timeout_ms"].as_u64().unwrap() <= 5000);
+        let command = request["command"].as_array().unwrap();
+        assert_eq!(command[0], "/bin/sh");
+        assert_eq!(command[1], "-c");
+        let script = command[2].as_str().unwrap();
+        assert!(script.contains("/proc/sys/kernel/random/boot_id"));
+        assert!(script.contains("/storage/.hack-local-owner"));
+        assert!(script.contains("relay-guest-absent-v1"));
+        assert_eq!(
+            &command[4..],
+            &[
+                serde_json::json!("boot-1"),
+                serde_json::json!("owner-1"),
+                serde_json::json!(container),
+                serde_json::json!("42"),
+                serde_json::json!("9"),
+                serde_json::json!("0"),
+                serde_json::json!("127.0.0.2"),
+                serde_json::json!("443"),
+                serde_json::json!("1001:1002"),
+            ]
+        );
+
+        // Wrong stdout or nonzero exit refuses and does not reap the host transport.
+        for (label, response) in [
+            (
+                "bad-marker",
+                serde_json::json!({
+                    "status": "completed",
+                    "exit_code": 0,
+                    "stdout": STANDARD.encode("wrong-marker\n"),
+                    "stderr": "",
+                }),
+            ),
+            (
+                "nonzero-exit",
+                serde_json::json!({
+                    "status": "completed",
+                    "exit_code": 1,
+                    "stdout": STANDARD.encode("relay-guest-absent-v1\n"),
+                    "stderr": "",
+                }),
+            ),
+        ] {
+            let (root, socket_path, worker) = mock_agent_socket(label, response);
+            let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+            let err = stop_relay_listener_with(
+                "owner-1",
+                "boot-1",
+                &mut handle,
+                Duration::from_secs(5),
+                || Ok(()),
+                |script, args, deadline| {
+                    crate::provider::agent::exec_until(&socket_path, script, args, deadline)
+                },
+            )
+            .unwrap_err();
+            let _ = worker.join().unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(err.code, "relay_private_child", "{label}");
+            assert!(
+                handle.child.is_some(),
+                "{label} must not reap host transport without absence proof"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_relay_listener_refuses_invalid_budget_identity_and_verify_failure_before_reaping() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let container = "a".repeat(64);
+        let address = Ipv4Addr::LOCALHOST;
+        let never_exec = |_: &str, _: &[&str], _: Instant| -> Result<String, CandidateError> {
+            panic!("guest stop must not execute on invalid inputs or failed pre-verify")
+        };
+        // Zero and over-30s budgets refuse before verify or exec.
+        for budget in [Duration::ZERO, Duration::from_secs(31)] {
+            let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+            let err = stop_relay_listener_with(
+                "owner-1",
+                "boot-1",
+                &mut handle,
+                budget,
+                || panic!("verify must not run for invalid budget"),
+                never_exec,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "relay_private_child");
+            assert!(handle.child.is_some());
+        }
+        // Mismatched runtime or boot refuses before verify or exec.
+        for (runtime, boot) in [("other-owner", "boot-1"), ("owner-1", "other-boot")] {
+            let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+            let err = stop_relay_listener_with(
+                runtime,
+                boot,
+                &mut handle,
+                Duration::from_secs(5),
+                || panic!("verify must not run for mismatched runtime/boot"),
+                never_exec,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "relay_private_child");
+            assert!(handle.child.is_some());
+        }
+        // Missing process or mismatched process port/address refuses before exec.
+        let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+        handle.process = None;
+        assert_eq!(
+            stop_relay_listener_with(
+                "owner-1",
+                "boot-1",
+                &mut handle,
+                Duration::from_secs(5),
+                || Ok(()),
+                never_exec,
+            )
+            .unwrap_err()
+            .code,
+            "relay_private_child"
+        );
+        let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+        handle.process.as_mut().unwrap().port = 444;
+        assert_eq!(
+            stop_relay_listener_with(
+                "owner-1",
+                "boot-1",
+                &mut handle,
+                Duration::from_secs(5),
+                || Ok(()),
+                never_exec,
+            )
+            .unwrap_err()
+            .code,
+            "relay_private_child"
+        );
+        // Post-exec verify failure propagates and does not reap the host transport.
+        let mut handle = sleeping_relay_child(&container, "owner-1", "boot-1", 0, address, 443);
+        let calls = AtomicUsize::new(0);
+        let err = stop_relay_listener_with(
+            "owner-1",
+            "boot-1",
+            &mut handle,
+            Duration::from_secs(5),
+            || {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    Err(CandidateError::new("runtime_changed", "post-verify failed"))
+                }
+            },
+            |_, _, _| Ok("relay-guest-absent-v1\n".into()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "runtime_changed");
+        assert!(handle.child.is_some());
     }
 }

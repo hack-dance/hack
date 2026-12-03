@@ -660,6 +660,7 @@ pub(super) struct OwnedGuest<'a> {
     _lock: state::Lock,
     lease_root: (u64, u64),
     allocation_allowed: bool,
+    had_live_runs_at_connect: bool,
     guard: Option<operating_guard::OperatingGuard>,
 }
 
@@ -687,6 +688,7 @@ impl<'a> OwnedGuest<'a> {
             _lock: lock,
             lease_root: (directory.dev(), directory.ino()),
             allocation_allowed: false,
+            had_live_runs_at_connect: false,
             guard: None,
         })
     }
@@ -850,12 +852,16 @@ impl<'a> OwnedGuest<'a> {
         };
         lock.verify_path(&root(candidate))?;
         let lease_root = fs::symlink_metadata(root(candidate)).map_err(io)?;
+        let had_live_runs_at_connect = !enforce_budget
+            && pool_users::live_graph_runs(&candidate.state_root)
+                .is_some_and(|runs| !runs.is_empty());
         Ok(Self {
             candidate,
             owner: current,
             _lock: lock,
             lease_root: (lease_root.dev(), lease_root.ino()),
             allocation_allowed: enforce_budget,
+            had_live_runs_at_connect,
             guard,
         })
     }
@@ -1010,6 +1016,33 @@ impl<'a> OwnedGuest<'a> {
         )?;
         self.verify()?;
         Ok(result)
+    }
+}
+
+impl Drop for OwnedGuest<'_> {
+    fn drop(&mut self) {
+        if !self.had_live_runs_at_connect || std::thread::panicking() {
+            return;
+        }
+        #[cfg(all(test, target_os = "macos"))]
+        if self.owner.process.is_none() || super::engine::fixture::active(self.candidate) {
+            return;
+        }
+        let now_idle = pool_users::live_graph_runs(&self.candidate.state_root)
+            .is_some_and(|runs| runs.is_empty())
+            && super::image_build::require_no_active_build(self.candidate).is_ok();
+        if !now_idle || self.verify().is_err() {
+            return;
+        }
+        trigger_memory_return_if_idle(
+            self.had_live_runs_at_connect,
+            now_idle,
+            &self.owner,
+            |script, args, deadline| {
+                let path = socket(self.candidate, &self.owner, "agent.sock")?;
+                agent::exec_until(&path, script, args, deadline)
+            },
+        );
     }
 }
 /// The host's Rosetta 2 Linux runtime, which SmolVM shares into the guest for x86_64
@@ -2679,6 +2712,61 @@ fn start_memory_return(
         include_str!("guest-memory-return.sh"),
         &[&owner.token, boot],
         true,
+    );
+}
+
+/// Hard deadline for waking `guest-memory-return.sh` after a project stops cleanly and the
+/// pool becomes idle. The trigger script only touches a tmpfs file and signals the verified
+/// daemon PID, so it normally completes in a few milliseconds and never delays `hack down`.
+const MEMORY_RETURN_TRIGGER_BUDGET: Duration = Duration::from_millis(1500);
+
+/// Lightweight guest trigger for `guest-memory-return.sh`. Checks owner and boot identity
+/// first, touches `/run/hack-local/memory-return.trigger` on tmpfs, and sends `SIGUSR1` to
+/// the daemon only after verifying its kernel start time in `/proc/$pid/stat`.
+const MEMORY_RETURN_TRIGGER_SCRIPT: &str = r#"
+set -u
+test "$(cat /storage/.hack-local-owner 2>/dev/null)" = "${1-}" || exit 0
+test "$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)" = "${2-}" || exit 0
+trigger_file=/run/hack-local/memory-return.trigger
+marker_file=/run/hack-local/memory-return.started
+(: > "$trigger_file") 2>/dev/null || true
+if test -r "$marker_file" && read -r pid start rest < "$marker_file"; then
+  case "$pid" in ''|*[!0-9]*|0|1) pid= ;; esac
+  case "$start" in ''|*[!0-9]*|0) start= ;; esac
+  if test -n "$pid" && test -n "$start" && test -r "/proc/$pid/stat" && read -r proc_stat < "/proc/$pid/stat"; then
+    proc_stat=${proc_stat##*) }
+    set -- $proc_stat
+    if test "$#" -ge 20; then
+      shift 19
+      if test "$1" = "$start"; then
+        kill -USR1 "$pid" 2>/dev/null || true
+      fi
+    fi
+  fi
+fi
+printf 'memory-return-triggered-v1\n'
+"#;
+
+/// Wake `guest-memory-return.sh` immediately after a cleanup connection transitions the
+/// pool from having live graph runs to idle. Best-effort and fail-open: errors and timeouts
+/// are ignored so `hack down` never blocks or fails on reclaim.
+fn trigger_memory_return_if_idle(
+    had_live_runs: bool,
+    now_idle: bool,
+    owner: &Owner,
+    run: impl FnOnce(&str, &[&str], Instant) -> Result<String, CandidateError>,
+) {
+    if !had_live_runs || !now_idle || owner.phase != "running" {
+        return;
+    }
+    let Some(boot) = owner.guest_boot_id.as_deref() else {
+        return;
+    };
+    let deadline = Instant::now() + MEMORY_RETURN_TRIGGER_BUDGET;
+    let _ = run(
+        MEMORY_RETURN_TRIGGER_SCRIPT,
+        &[&owner.token, boot],
+        deadline,
     );
 }
 
@@ -5938,5 +6026,305 @@ printf 'status=%s%s\n' "$status" "$left"
         assert!(!engine_was_not_started("provisioning", Some("boot"), None));
         assert!(!engine_was_not_started("running", Some("boot"), Some(42)));
         assert!(!engine_was_not_started("unknown", None, None));
+    }
+
+    #[test]
+    fn post_down_memory_return_trigger_fires_only_on_live_to_idle_transition() {
+        use std::cell::RefCell;
+        let owner_with = |phase: &str, boot: Option<&str>| -> Owner {
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "checkout": "/fixture", "token": "fixture-token",
+                "machine": "fixture", "short_home": "/fixture", "created": true,
+                "phase": phase, "process": null, "storage": null, "overlay": null,
+                "guest_boot_id": boot, "daemon_pid": null, "daemon_start": null,
+                "rootfs_digest": null
+            }))
+            .unwrap()
+        };
+        let running = owner_with("running", Some("boot-1"));
+        let calls = RefCell::new(Vec::new());
+        let before = Instant::now();
+        trigger_memory_return_if_idle(true, true, &running, |script, args, deadline| {
+            calls.borrow_mut().push((
+                script == MEMORY_RETURN_TRIGGER_SCRIPT,
+                args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>(),
+                deadline,
+            ));
+            // Fail-open: errors and timeouts never propagate to `hack down`.
+            Err(CandidateError::new("agent_protocol_uncertain", "timeout"))
+        });
+        let recorded = calls.into_inner();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].0);
+        assert_eq!(recorded[0].1, ["fixture-token", "boot-1"]);
+        assert!(recorded[0].2 >= before + MEMORY_RETURN_TRIGGER_BUDGET);
+        assert!(recorded[0].2 <= Instant::now() + MEMORY_RETURN_TRIGGER_BUDGET);
+        assert_eq!(MEMORY_RETURN_TRIGGER_BUDGET, Duration::from_millis(1500));
+
+        // No call if not transitioning live -> idle, not running, or missing boot ID.
+        for (had_live, now_idle, owner) in [
+            (false, true, owner_with("running", Some("boot-1"))),
+            (true, false, owner_with("running", Some("boot-1"))),
+            (false, false, owner_with("running", Some("boot-1"))),
+            (true, true, owner_with("stopping", Some("boot-1"))),
+            (true, true, owner_with("running", None)),
+        ] {
+            trigger_memory_return_if_idle(had_live, now_idle, &owner, |_, _, _| {
+                panic!("memory return trigger must not fire for ({had_live}, {now_idle})")
+            });
+        }
+    }
+
+    #[test]
+    fn guest_memory_return_immediate_reclaim_handles_trigger_file_and_sigusr1() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let make_fixture = |name: &str, window_seconds: &str| {
+            let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
+                "hack-mem-trigger-{name}-{}-{}",
+                std::process::id(),
+                crate::next_test_scratch()
+            ));
+            state::private_directory(&root).unwrap();
+            let bin = root.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let sync_log = root.join("sync.log");
+            let sync_stub = bin.join("sync");
+            fs::write(
+                &sync_stub,
+                format!("#!/bin/sh\nprintf 'sync\\n' >> '{}'\n", sync_log.display()),
+            )
+            .unwrap();
+            fs::set_permissions(&sync_stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let owner = root.join("owner");
+            let boot = root.join("boot");
+            let order = root.join("order");
+            let compact = root.join("compact");
+            let drop_caches = root.join("drop_caches");
+            let stat = root.join("stat");
+            let status = root.join("status");
+            let marker = root.join("started");
+            let trigger = root.join("trigger");
+            fs::write(&owner, "owner-token\n").unwrap();
+            fs::write(&boot, "boot-id\n").unwrap();
+            fs::write(&order, "9\n").unwrap();
+            fs::write(&compact, "").unwrap();
+            fs::write(&drop_caches, "").unwrap();
+            fs::write(&stat, "cpu  100 0 100 100000 0 0 0 0 0 0\n").unwrap();
+
+            let mut script = include_str!("guest-memory-return.sh").to_owned();
+            for (from, to) in [
+                (
+                    "order_file=/sys/module/page_reporting/parameters/page_reporting_order",
+                    format!("order_file={}", order.display()),
+                ),
+                (
+                    "compact_file=/proc/sys/vm/compact_memory",
+                    format!("compact_file={}", compact.display()),
+                ),
+                (
+                    "drop_caches_file=/proc/sys/vm/drop_caches",
+                    format!("drop_caches_file={}", drop_caches.display()),
+                ),
+                (
+                    "stat_file=/proc/stat",
+                    format!("stat_file={}", stat.display()),
+                ),
+                (
+                    "status_file=/run/hack-local/memory-return.status",
+                    format!("status_file={}", status.display()),
+                ),
+                (
+                    "marker_file=/run/hack-local/memory-return.started",
+                    format!("marker_file={}", marker.display()),
+                ),
+                (
+                    "trigger_file=/run/hack-local/memory-return.trigger",
+                    format!("trigger_file={}", trigger.display()),
+                ),
+                ("/storage/.hack-local-owner", owner.display().to_string()),
+                (
+                    "/proc/sys/kernel/random/boot_id",
+                    boot.display().to_string(),
+                ),
+                (
+                    "window_seconds=15",
+                    format!("window_seconds={window_seconds}"),
+                ),
+                ("max_cycles=0", "max_cycles=1".into()),
+            ] {
+                assert_eq!(script.matches(from).count(), 1, "missing {from}");
+                script = script.replacen(from, &to, 1);
+            }
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+            );
+            (
+                Cleanup(root),
+                script,
+                path_env,
+                sync_log,
+                drop_caches,
+                compact,
+                status,
+                marker,
+                trigger,
+                owner,
+                boot,
+            )
+        };
+
+        // 1. Pre-existing trigger file triggers sync + drop_caches=3 + compact_memory=1 without sleeping.
+        {
+            let (
+                _cleanup,
+                script,
+                path_env,
+                sync_log,
+                drop_caches,
+                compact,
+                status,
+                marker,
+                trigger,
+                owner,
+                boot,
+            ) = make_fixture("file", "60");
+            // Verify MEMORY_RETURN_TRIGGER_SCRIPT enforces owner and boot identity.
+            let trigger_script = MEMORY_RETURN_TRIGGER_SCRIPT
+                .replace("/storage/.hack-local-owner", &owner.display().to_string())
+                .replace(
+                    "/proc/sys/kernel/random/boot_id",
+                    &boot.display().to_string(),
+                )
+                .replace(
+                    "trigger_file=/run/hack-local/memory-return.trigger",
+                    &format!("trigger_file={}", trigger.display()),
+                )
+                .replace(
+                    "marker_file=/run/hack-local/memory-return.started",
+                    &format!("marker_file={}", marker.display()),
+                );
+            let wrong = std::process::Command::new("/bin/sh")
+                .args(["-c", &trigger_script, "trigger", "wrong-owner", "boot-id"])
+                .output()
+                .unwrap();
+            assert!(wrong.status.success());
+            assert!(wrong.stdout.is_empty());
+            assert!(!trigger.exists());
+            let right = std::process::Command::new("/bin/sh")
+                .args(["-c", &trigger_script, "trigger", "owner-token", "boot-id"])
+                .output()
+                .unwrap();
+            assert!(right.status.success());
+            assert_eq!(
+                String::from_utf8(right.stdout).unwrap(),
+                "memory-return-triggered-v1\n"
+            );
+            assert!(trigger.exists());
+
+            let started = Instant::now();
+            let output = std::process::Command::new("/bin/sh")
+                .env("PATH", &path_env)
+                .args([
+                    "-c",
+                    &script,
+                    "guest-memory-return",
+                    "owner-token",
+                    "boot-id",
+                ])
+                .output()
+                .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "memory-return-v1 order=2 compaction=triggered windows=0\n"
+            );
+            assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
+            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+            assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
+            assert_eq!(
+                fs::read_to_string(&status).unwrap(),
+                "memory-return-v1 order=2 compaction=triggered windows=0\n"
+            );
+            assert!(!trigger.exists());
+            let marker_text = fs::read_to_string(&marker).unwrap();
+            let parts: Vec<&str> = marker_text.split_whitespace().collect();
+            assert_eq!(parts.len(), 2);
+            assert!(parts[0].parse::<u32>().unwrap() > 1);
+        }
+
+        // 2. Live SIGUSR1 interrupts a 60s sleep immediately and runs sync + drop_caches + compact.
+        {
+            let (
+                _cleanup,
+                script,
+                path_env,
+                sync_log,
+                drop_caches,
+                compact,
+                status,
+                marker,
+                _trigger,
+                _owner,
+                _boot,
+            ) = make_fixture("sigusr1", "60");
+            let started = Instant::now();
+            let child = std::process::Command::new("/bin/sh")
+                .env("PATH", &path_env)
+                .args([
+                    "-c",
+                    &script,
+                    "guest-memory-return",
+                    "owner-token",
+                    "boot-id",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let pid = loop {
+                if let Ok(text) = fs::read_to_string(&marker)
+                    && let Some(first) = text.split_whitespace().next()
+                    && let Ok(pid) = first.parse::<i32>()
+                    && pid > 1
+                {
+                    break pid;
+                }
+                assert!(Instant::now() < deadline, "daemon did not write marker");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // Wait briefly so the daemon is inside `wait` on its 60s sleep child.
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: `pid` is the live child shell we just spawned above.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "SIGUSR1 did not interrupt the 60s sleep: {:?}",
+                started.elapsed()
+            );
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                "memory-return-v1 order=2 compaction=triggered windows=0\n"
+            );
+            assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
+            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+            assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
+            assert_eq!(
+                fs::read_to_string(&status).unwrap(),
+                "memory-return-v1 order=2 compaction=triggered windows=0\n"
+            );
+        }
     }
 }

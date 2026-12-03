@@ -31,6 +31,7 @@ import {
   legacyRoutingStorageDocument,
   mapLegacyComposeRouting,
 } from "./native-config-import-routing.ts";
+import { mapLegacySettings } from "./native-config-import-settings.ts";
 import {
   mapLegacyComposeSourceBindStorage,
   mapLegacyComposeStorage,
@@ -178,6 +179,14 @@ type NativeImportPurpose =
  * Completeness here describes mapping coverage; the preview owner separately requires
  * authoritative compiler validation before exposing a complete public preview.
  */
+/** Settings keys another mapper owns in a purpose; the settings mapper leaves them alone. */
+const HOST_KEYS_OWNED_BY_PURPOSE: Partial<
+  Record<NativeImportPurpose, readonly string[]>
+> = {
+  "retained-routing": ["dev_host", "oauth"],
+  "branch-storage-adoption": ["dev_host"],
+};
+
 function mapLegacyNativeInput(opts: {
   readonly configText: string;
   readonly composeText: string;
@@ -239,6 +248,13 @@ function mapLegacyNativeInput(opts: {
   }
   mapOverlay(context);
   mapWorktree(context);
+  mapLegacySettings({
+    config: config.value,
+    candidate,
+    mark,
+    refuse,
+    ownedElsewhere: new Set(HOST_KEYS_OWNED_BY_PURPOSE[opts.purpose] ?? []),
+  });
   if (opts.purpose === "branch-storage-adoption") {
     if (
       typeof config.value.dev_host === "string" &&

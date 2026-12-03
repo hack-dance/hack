@@ -1,0 +1,158 @@
+import { expect, test } from "bun:test";
+import {
+  mapLegacyNativeImport,
+  mapLegacyNativeRetainedRouting,
+} from "../src/lib/native-config-import-plan.ts";
+import { NATIVE_APPLICATION_PENDING } from "../src/lib/native-config-import-settings.ts";
+
+const COMPOSE = { services: { web: { image: "acme/web:1" } } };
+
+function map(config: Record<string, unknown>) {
+  return mapLegacyNativeImport({
+    configText: JSON.stringify({ name: "acme-web", ...config }),
+    composeText: JSON.stringify(COMPOSE),
+  });
+}
+
+function row(
+  result: ReturnType<typeof mapLegacyNativeImport>,
+  pointer: string
+) {
+  return result.report.fields.find(
+    (field) => field.document === "config" && field.pointer === pointer
+  );
+}
+
+test("each setting maps to the same native key and is held as pending until native applies it", () => {
+  for (const [key, value] of Object.entries({
+    min_cli_version: "0.1.0",
+    dev_host: "acme-web.example.test",
+    internal: {
+      dns: true,
+      tls: false,
+      extra_hosts: { "db.example.test": "10.0.0.5" },
+    },
+    oauth: { enabled: true, tld: "example.test" },
+    sessions: { mux: "tmux" },
+    logs: { follow_backend: "loki", clear_on_down: true },
+    native: { sourceLimitMiB: 256, startTimeoutSeconds: 120 },
+    localDirectories: ["node_modules"],
+  })) {
+    const result = map({ [key]: value });
+    const top = row(result, `/${key}`);
+    expect(top).toMatchObject({
+      status: "refused",
+      code: NATIVE_APPLICATION_PENDING,
+      target: `/${key}`,
+    });
+    // Never a partial conversion: a pending setting blocks the whole Convert.
+    expect(result.report.complete).toBe(false);
+    expect(result.candidate).toBeUndefined();
+  }
+});
+
+test("known sub-keys map exactly; unknown legacy passthrough keys stay refused one by one", () => {
+  const result = map({
+    internal: {
+      dns: true,
+      proxy: "x",
+      extra_hosts: { "db.example.test": "10.0.0.5" },
+    },
+    logs: { follow_backend: "loki", colour: "red" },
+  });
+  expect(row(result, "/internal/dns")).toMatchObject({
+    status: "exact",
+    target: "/internal/dns",
+  });
+  // Descendant rows carry their mapped parent's target (planner convention).
+  expect(row(result, "/internal/extra_hosts/db.example.test")).toMatchObject({
+    status: "exact",
+    target: "/internal/extra_hosts",
+  });
+  expect(row(result, "/internal/proxy")).toMatchObject({
+    status: "refused",
+    code: "unsupported_field",
+  });
+  expect(row(result, "/logs/colour")).toMatchObject({
+    status: "refused",
+    code: "unsupported_field",
+  });
+  expect(row(result, "/logs/follow_backend")).toMatchObject({
+    status: "exact",
+  });
+});
+
+test("tools and requires map whole, with min_cli_version", () => {
+  const result = map({
+    min_cli_version: "0.1.0",
+    tools: { node: { bins: ["node"] } },
+    requires: { vpn: { check: ["vpn", "status"], login: ["vpn", "up"] } },
+  });
+  for (const pointer of ["/tools", "/requires", "/min_cli_version"]) {
+    expect(row(result, pointer)).toMatchObject({
+      status: "refused",
+      code: NATIVE_APPLICATION_PENDING,
+      target: pointer,
+    });
+  }
+  expect(row(result, "/tools/node/bins/0")).toMatchObject({
+    status: "exact",
+    target: "/tools",
+  });
+});
+
+test("compose start budgets are used during conversion, never carried", () => {
+  const result = map({ compose: { startupTimeoutMs: 90_000 } });
+  expect(row(result, "/compose")).toMatchObject({
+    status: "normalized",
+    code: "used_during_conversion",
+    target: "",
+  });
+  expect(row(result, "/compose/startupTimeoutMs")).toMatchObject({
+    status: "normalized",
+    code: "used_during_conversion",
+  });
+  expect(result.report.complete).toBe(true);
+  expect(result.candidate).not.toHaveProperty("compose");
+});
+
+test("remotes are refused because v5 does not support them; an empty map is dropped", () => {
+  const refused = map({
+    min_cli_version: "0.1.0",
+    remotes: { prod: { default: "a", targets: {} } },
+  });
+  expect(row(refused, "/remotes")).toMatchObject({
+    status: "refused",
+    code: "remotes_unsupported",
+  });
+  const empty = map({ remotes: {} });
+  expect(row(empty, "/remotes")).toMatchObject({
+    status: "normalized",
+    code: "empty_remotes_dropped",
+  });
+  expect(empty.report.complete).toBe(true);
+});
+
+test("the routing purpose keeps owning dev_host and oauth", () => {
+  const result = mapLegacyNativeRetainedRouting({
+    configText: JSON.stringify({
+      name: "acme-web",
+      dev_host: "acme-web.example.test",
+      oauth: { enabled: true },
+    }),
+    composeText: JSON.stringify(COMPOSE),
+  });
+  for (const pointer of ["/dev_host", "/oauth"]) {
+    expect(row(result, pointer)?.code).not.toBe(NATIVE_APPLICATION_PENDING);
+  }
+});
+
+test("a project without settings converts exactly as before", () => {
+  const result = map({});
+  expect(result.report.complete).toBe(true);
+  expect(Object.keys(result.candidate ?? {}).sort()).toEqual([
+    "name",
+    "schema_version",
+    "services",
+  ]);
+});

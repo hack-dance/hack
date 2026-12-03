@@ -338,7 +338,9 @@ impl Checker<'_> {
             .get(&processes)
             .map_or(0, |node| node.items().len());
         // Processes are started by name: a second one with the same name
-        // never starts.
+        // never starts. Persistent `startup[]` entries run after these under
+        // their own or a generated name, so a clash disables the older entry.
+        let startup: BTreeSet<String> = startup_process_names(self.root).into_iter().collect();
         let mut seen = BTreeSet::new();
         for index in 0..count {
             let path = processes.index(index);
@@ -352,6 +354,10 @@ impl Checker<'_> {
                 Some(name) if !seen.insert(name.clone()) => self.error(
                     path.key("name"),
                     format!("Another process is already called {name}."),
+                ),
+                Some(name) if startup.contains(&name) => self.error(
+                    path.key("name"),
+                    format!("An older startup entry already runs as {name}."),
                 ),
                 Some(_) => {}
                 None => {
@@ -548,6 +554,30 @@ pub fn blocks_save(issues: &[Issue]) -> bool {
     issues.iter().any(|issue| issue.severity == Severity::Error)
 }
 
+/// The process names the CLI gives persistent legacy `startup[]` entries
+/// (`mapStartupEntriesToLifecycle`): the entry's own name, else
+/// `startup-{k}` where k counts persistent entries from 1.
+pub fn startup_process_names(root: &Node) -> Vec<String> {
+    let mut generated = 0;
+    root.get(&JsonPath::parse("/startup"))
+        .map(Node::items)
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| {
+            entry
+                .get(&JsonPath::parse("/persistent"))
+                .is_some_and(|flag| flag.to_value() == serde_json::Value::Bool(true))
+        })
+        .map(|entry| {
+            generated += 1;
+            entry
+                .get(&JsonPath::parse("/name"))
+                .and_then(Node::as_str)
+                .map_or_else(|| format!("startup-{generated}"), ToOwned::to_owned)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -645,6 +675,19 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(found[0].0, "/lifecycle/processes/1/name");
         assert!(found[0].2.contains("already called dev"));
+    }
+
+    #[test]
+    fn a_legacy_process_cannot_take_a_startup_entrys_name() {
+        // The CLI runs persistent startup entries after lifecycle processes,
+        // as `startup-{k}` when unnamed; a clash means the entry never runs.
+        let text = r#"{"startup": [{"run": "a"}, {"run": "b", "persistent": true}, {"run": "c", "persistent": true, "name": "web"}],
+          "lifecycle": {"processes": [{"name": "startup-1", "command": "x"}, {"name": "web", "command": "y"}, {"name": "startup-2", "command": "z"}]}}"#;
+        let found = messages(text);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+        assert!(found[0].2.contains("already runs as startup-1"));
+        assert_eq!(found[1].0, "/lifecycle/processes/1/name");
     }
 
     #[test]

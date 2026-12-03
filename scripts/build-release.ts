@@ -449,6 +449,64 @@ function installExecutableFunction(): readonly string[] {
   ];
 }
 
+/**
+ * Copy the bundled assets into the install directory.
+ *
+ * With a native bundle, `assets/native` is installed file by file instead of by
+ * the recursive copy. A reinstall must replace `hack-storage-root-witness`,
+ * which is installed without owner write permission, and may run while the
+ * previous `hack-native` is still executing. Each file is staged beside its
+ * destination with the source mode and renamed into place, so the copy never
+ * opens an installed file for writing and a running runtime keeps its old file.
+ * The native directory is flat by construction (`stageNativeRelease`); anything
+ * else in it fails the install instead of being copied half-way.
+ */
+function installAssetsLines(opts: {
+  readonly nativeBundle: boolean;
+}): readonly string[] {
+  if (!opts.nativeBundle) {
+    return [
+      'if [ -d "$ASSETS_DIR" ]; then',
+      '  mkdir -p "$INSTALL_ASSETS"',
+      '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
+      "fi",
+    ];
+  }
+  return [
+    "install_native_assets() {",
+    '  local source="$ASSETS_DIR/native"',
+    '  local dest="$INSTALL_ASSETS/native"',
+    "  local entry name staged",
+    '  mkdir -p "$dest"',
+    '  chmod 700 "$dest"',
+    '  for entry in "$source"/*; do',
+    '    name="$(basename "$entry")"',
+    '    if [ -L "$entry" ] || [ ! -f "$entry" ]; then',
+    '      echo "Unexpected native asset: $name" >&2',
+    "      return 1",
+    "    fi",
+    '    staged="$(mktemp "$dest/.$name.XXXXXX")"',
+    '    if cp -p "$entry" "$staged" && mv -f "$staged" "$dest/$name"; then',
+    "      continue",
+    "    fi",
+    '    rm -f "$staged"',
+    '    echo "Failed to install $dest/$name" >&2',
+    "    return 1",
+    "  done",
+    "}",
+    "",
+    'if [ -d "$ASSETS_DIR" ]; then',
+    '  mkdir -p "$INSTALL_ASSETS"',
+    '  for entry in "$ASSETS_DIR"/* "$ASSETS_DIR"/.[!.]*; do',
+    '    [ -e "$entry" ] || continue',
+    '    [ "$(basename "$entry")" = native ] && continue',
+    '    cp -R "$entry" "$INSTALL_ASSETS/"',
+    "  done",
+    "  install_native_assets",
+    "fi",
+  ];
+}
+
 export function renderInstallScript(
   opts: { readonly nativeBundle?: boolean } = {}
 ): string {
@@ -468,11 +526,7 @@ export function renderInstallScript(
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$INSTALL_BIN/hack"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
-    ...(opts.nativeBundle ? ['chmod 700 "$INSTALL_ASSETS/native"'] : []),
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -602,11 +656,7 @@ export function renderCodexSlimInstallScript(
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$REAL_BIN"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
-    ...(opts.nativeBundle ? ['chmod 700 "$INSTALL_ASSETS/native"'] : []),
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',

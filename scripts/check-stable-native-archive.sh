@@ -30,9 +30,14 @@ mkdir -p "$HOME"
 # The slim installer skips host dependency setup and installs the same relative
 # runtime files as the standard archive installer. Verify the installed bytes.
 bash "$release/install-codex-slim.sh"
+# Install a second time: a reinstall must replace the installed files, including
+# the witness that has no owner write permission, and keep bytes and modes.
+bash "$release/install-codex-slim.sh"
 for name in hack-native hack-relay-guest hack-storage-root-witness native-storage-tool.json provider-pins.json native-provider.tar.gz; do
   cmp "$release/assets/native/$name" "$HACK_INSTALL_ASSETS/native/$name"
+  test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native/$name")" = "$(stat -f %Lp "$release/assets/native/$name")"
 done
+test "$(find "$HACK_INSTALL_ASSETS/native" -mindepth 1 | wc -l | tr -d ' ')" = 6
 test "$(stat -f %Lp "$HACK_INSTALL_ASSETS/native")" = 700
 bun -e '
   import { join } from "node:path";

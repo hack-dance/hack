@@ -30,9 +30,17 @@ const SETTINGS: Readonly<Record<string, readonly string[] | "value">> = {
  * Each setting's application PR removes it from this set.
  */
 export const NATIVE_APPLICATION_PENDING = "native_application_pending";
-// dev_host is applied by native projects (project origin and HACK_DEV_HOST),
-// so it converts as is.
-const APPLICATION_PENDING: ReadonlySet<string> = new Set(Object.keys(SETTINGS));
+const APPLIED: ReadonlySet<string> = new Set([
+  // Checked before native up/restart/run like legacy (HACK-2854).
+  "min_cli_version",
+  "tools",
+  "requires",
+  // Sets the project origin and HACK_DEV_HOST like legacy (HACK-2854).
+  "dev_host",
+]);
+const APPLICATION_PENDING: ReadonlySet<string> = new Set(
+  Object.keys(SETTINGS).filter((key) => !APPLIED.has(key))
+);
 
 type Mark = (
   document: ImportDocument,

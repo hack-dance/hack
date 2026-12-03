@@ -148,7 +148,13 @@ It also runs the portable `open --json` subprocess contract in
 its macOS hint checks in the macOS pool. A change to CLI commands or shared
 output modules therefore checks this contract before integration. This adds no
 macOS minutes per PR; the duration table budgets about four Linux seconds when
-the file is selected. The deferral report separates files already run on Linux
+the file is selected. `DOCTOR_OUTPUT_TESTS` does the same for the Doctor test
+files that the platform pattern would keep on macOS: a pull request that adds or
+rewords a Doctor row runs every Doctor test on its Linux shards, where the cases
+that need macOS skip themselves. Together they take about two Linux minutes when
+all are selected, most of it in `tests/doctor-fix-noninteractive.test.ts`. A
+test fails when a Doctor test file would run only on macOS. The
+deferral report separates files already run on Linux
 from files awaiting all execution; both still await macOS qualification.
 Each file retains its suite
 working directory and Bun preload.

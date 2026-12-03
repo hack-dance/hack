@@ -149,6 +149,11 @@ pub(super) fn fake_filesystem_type(name: Option<&'static str>) {
     FILESYSTEM_TYPE.with(|fake| *fake.borrow_mut() = name);
 }
 
+#[cfg(test)]
+pub(super) fn current_fake_filesystem_type() -> Option<&'static str> {
+    FILESYSTEM_TYPE.with(|fake| *fake.borrow())
+}
+
 /// The filesystem type of `path` as the kernel names it, or None when unknown.
 fn filesystem_type(path: &Path) -> Option<String> {
     #[cfg(test)]
@@ -312,22 +317,32 @@ fn metadata_with(
     Ok((format!("{:x}", crate::Hex(hash.finalize())), walk.qualified))
 }
 
+/// All trees the boot of exactly `process` witnessed, if a valid witness for this build
+/// was recorded. A missing, unreadable or foreign witness returns None.
+pub(super) fn load_for_process(
+    candidate: &Candidate,
+    process: &ProcessIdentity,
+) -> Option<BTreeMap<String, Proven>> {
+    let witness: Witness = state::read(&path(candidate)).ok()?;
+    let build = runtime_build();
+    (witness.version == VERSION && witness.build == build && witness.process == *process)
+        .then_some(witness.trees)
+}
+
 /// What the boot of exactly `process` witnessed for `tree`, if anything was recorded.
 /// A missing, unreadable or foreign witness is no witness: the caller proves by content.
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn witnessed(
     candidate: &Candidate,
     process: &ProcessIdentity,
     tree: &str,
 ) -> Option<Proven> {
-    let witness: Witness = state::read(&path(candidate)).ok()?;
-    let build = runtime_build();
-    (witness.version == VERSION && witness.build == build && witness.process == *process)
-        .then(|| witness.trees.get(tree).cloned())
-        .flatten()
+    load_for_process(candidate, process)?.remove(tree)
 }
 
 /// Whether the boot of `process` witnessed `tree` with exactly this metadata digest, proven
 /// against exactly this content anchor.
+#[cfg(any(test, target_os = "macos"))]
 pub(super) fn matches(
     candidate: &Candidate,
     process: &ProcessIdentity,

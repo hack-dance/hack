@@ -213,6 +213,11 @@ test.each([
   if (kind === "unsafe mode") {
     await mkdir(join(root, "ignored"), { mode: 0o755 });
     await chmod(join(root, "ignored"), 0o777);
+    // HACK-2857: a mode-only refusal names the folder and its fix.
+    await expect(acquire()).rejects.toThrow(
+      `Project folder ${join(root, "ignored")} is writable by other users (mode 777)`
+    );
+    return;
   }
   await red(acquire());
   if (kind === "missing") {

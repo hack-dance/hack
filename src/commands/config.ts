@@ -440,13 +440,13 @@ async function writeAuthoredEngine(
   const previous = await compileNativeConfig({ input: bytes });
   if (!previous.ok) {
     throw new CliUsageError(
-      "Validate and fix hack.project.json before setting its engine."
+      "Validate and fix the native project file before setting its engine."
     );
   }
   const text = new TextDecoder().decode(bytes);
   const read = parseJsonObject({ text, path });
   if (!read.ok) {
-    throw new CliUsageError("Cannot parse hack.project.json.");
+    throw new CliUsageError("Cannot parse the native project file.");
   }
   if (readEngineSetting(read.value) === engine) {
     return false;
@@ -464,7 +464,7 @@ async function writeAuthoredEngine(
     !(await compileNativeConfig({ input: new TextEncoder().encode(next) })).ok
   ) {
     throw new CliUsageError(
-      "Cannot validate the updated engine in hack.project.json."
+      "Cannot validate the updated engine in the native project file."
     );
   }
   return (

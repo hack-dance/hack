@@ -6465,5 +6465,441 @@
         }
       }
     }
+  },
+  {
+    "name": "settings-all-keys",
+    "valid": true,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "dev_host": "acme-web.example.test",
+      "internal": {
+        "dns": true,
+        "tls": true,
+        "extra_hosts": {
+          "db.example.test": "10.0.0.5"
+        }
+      },
+      "oauth": {
+        "enabled": true,
+        "tld": "example.test"
+      },
+      "sessions": {
+        "mux": "tmux"
+      },
+      "logs": {
+        "follow_backend": "compose",
+        "snapshot_backend": "loki",
+        "clear_on_down": false,
+        "retention_period": "24h"
+      },
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "version": ">=22",
+          "install": "mise use node@22",
+          "optional": true,
+          "os": {
+            "darwin": {
+              "bins": ["node"]
+            }
+          }
+        }
+      },
+      "requires": {
+        "aws": {
+          "kind": "aws-sso",
+          "profile": "acme-dev",
+          "tools": ["node"]
+        },
+        "gcloud": {
+          "kind": "gcloud-adc"
+        },
+        "vpn": {
+          "check": ["vpn", "status"],
+          "login": ["vpn", "up"]
+        }
+      },
+      "native": {
+        "sourceLimitMiB": 256,
+        "startTimeoutSeconds": 120
+      },
+      "localDirectories": ["node_modules", "apps/web/.next"]
+    }
+  },
+  {
+    "name": "settings-tools-without-min-cli-version",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "tools": {
+        "node": {
+          "bins": ["node"]
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requires-without-min-cli-version",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "requires": {
+        "gcloud": {
+          "kind": "gcloud-adc"
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-logs-unknown-key",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "logs": {
+        "follow_backend": "compose",
+        "extra": 1
+      }
+    }
+  },
+  {
+    "name": "settings-internal-unknown-key",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "internal": {
+        "dns": true,
+        "proxy": true
+      }
+    }
+  },
+  {
+    "name": "settings-sessions-bad-mux",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "sessions": {
+        "mux": "screen"
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-mixed-variants",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "aws": {
+          "kind": "aws-sso",
+          "profile": "p",
+          "check": ["x"],
+          "login": ["y"]
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-aws-without-profile",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "aws": {
+          "kind": "aws-sso"
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-tool-empty-bins",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": []
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-tool-unknown-key",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "path": "/x"
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-native-source-limit-out-of-range",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "native": {
+        "sourceLimitMiB": 513
+      }
+    }
+  },
+  {
+    "name": "settings-native-start-timeout-out-of-range",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "native": {
+        "startTimeoutSeconds": 59
+      }
+    }
+  },
+  {
+    "name": "settings-native-unknown-key",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "native": {
+        "cpus": 2
+      }
+    }
+  },
+  {
+    "name": "settings-local-directories-parent",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "localDirectories": ["../x"]
+    }
+  },
+  {
+    "name": "settings-local-directories-hack",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "localDirectories": [".hack/cache"]
+    }
+  },
+  {
+    "name": "settings-local-directories-duplicate",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "localDirectories": ["a", "a"]
+    }
+  },
+  {
+    "name": "settings-dev-host-null",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "dev_host": null
+    }
+  },
+  {
+    "name": "settings-oauth-array",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "oauth": ["enabled"]
+    }
+  },
+  {
+    "name": "settings-remotes-not-in-schema",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "remotes": {
+        "prod": {
+          "default": "a",
+          "targets": {}
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-compose-not-in-schema",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "compose": {
+        "startupTimeoutMs": 90000
+      }
+    }
+  },
+  {
+    "name": "settings-default-env-config-not-in-schema",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "default_env_config": "qa"
+    }
+  },
+  {
+    "name": "settings-tool-os-array",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "os": {
+            "linux": []
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-tool-os-not-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "os": []
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-kind-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "aws": {
+          "kind": {
+            "aws-sso": null
+          },
+          "profile": "dev"
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-gcloud-kind-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "g": {
+          "kind": {
+            "gcloud-adc": null
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-sessions-mux-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "sessions": {
+        "mux": {
+          "tmux": null
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-logs-backend-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "logs": {
+        "follow_backend": {
+          "loki": null
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-internal-extra-hosts-array",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "internal": {
+        "extra_hosts": []
+      }
+    }
+  },
+  {
+    "name": "runtime-engine-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "runtime": {
+        "engine": {
+          "native": null
+        }
+      }
+    }
+  },
+  {
+    "name": "open-prefer-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "open": {
+        "prefer": {
+          "auto": null
+        }
+      }
+    }
+  },
+  {
+    "name": "source-mode-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "source": {
+        "mode": {
+          "host-mounted": null
+        }
+      }
+    }
   }
 ]

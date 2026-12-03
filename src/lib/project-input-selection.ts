@@ -1,4 +1,5 @@
-import { lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { type FileHandle, lstat, open } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
 import {
   HACK_PROJECT_DIR_LEGACY,
@@ -351,14 +352,8 @@ async function inputPresent(path: string): Promise<boolean> {
  * Native acquisition later applies its own strict, no-follow file checks.
  */
 export async function nativeConfigMarked(path: string): Promise<boolean> {
-  let text: string;
-  try {
-    const info = await Bun.file(path).stat();
-    if (!info.isFile()) {
-      return false;
-    }
-    text = await Bun.file(path).text();
-  } catch {
+  const text = await readBoundedText(path);
+  if (text === null) {
     return false;
   }
   let parsed: unknown;
@@ -368,6 +363,46 @@ export async function nativeConfigMarked(path: string): Promise<boolean> {
     return false;
   }
   return isRecord(parsed) && Object.hasOwn(parsed, "schema_version");
+}
+
+/**
+ * Native project documents are at most 1 MiB (the compiler's input limit). A
+ * larger, unreadable or non-regular entry is not read past that bound and
+ * stays legacy here; native acquisition refuses an oversized document itself.
+ */
+const NATIVE_CONFIG_MARKER_LIMIT = 1024 * 1024;
+
+async function readBoundedText(path: string): Promise<string | null> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > NATIVE_CONFIG_MARKER_LIMIT) {
+      return null;
+    }
+    const buffer = Buffer.alloc(NATIVE_CONFIG_MARKER_LIMIT + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        size,
+        buffer.length - size,
+        size
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      size += bytesRead;
+    }
+    if (size > NATIVE_CONFIG_MARKER_LIMIT) {
+      return null;
+    }
+    return buffer.subarray(0, size).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 }
 
 /** The selected native file's name (`hack.project.json` or `hack.config.json`). */

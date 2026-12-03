@@ -722,3 +722,17 @@ test.skipIf(process.getuid?.() === 0)(
     }
   }
 );
+
+test("an oversized hack.config.json is never read past the bound and stays legacy", async () => {
+  const root = await fixture();
+  const padding = " ".repeat(1024 * 1024);
+  const config = await file(
+    root,
+    ".hack/hack.config.json",
+    `{"schema_version":1,"name":"acme-web"}${padding}`
+  );
+  const compose = await file(root, ".hack/docker-compose.yml");
+  const selected = await inspectProjectInputsAtRoot({ projectRoot: root });
+  expect(selected.kind).toBe("legacy");
+  expect(selected.legacyFiles).toEqual([compose, config]);
+});

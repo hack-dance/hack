@@ -347,7 +347,10 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 /// choosing one (`E_NATIVE_PROJECT_CONFLICT`), so Config refuses too.
 fn native_conflict(root: &Path) -> Option<String> {
     let dir = root.join(CONFIG_DIR);
-    (dir.join(PROJECT_FILE).exists() && dir.join(CONFIG_FILE).exists()).then(|| {
+    // Present means anything at the name, a link included (dangling or
+    // not), as the CLI's lstat-based check counts it.
+    let present = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
+    (present(PROJECT_FILE) && present(CONFIG_FILE)).then(|| {
         format!(
             "{CONFIG_DIR} has both {PROJECT_FILE} and {CONFIG_FILE}. Hack won't pick one; keep one of them."
         )
@@ -2490,6 +2493,14 @@ mod tests {
         assert_eq!(native_conflict(&root), None);
         std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
         assert!(native_conflict(&root).unwrap().contains("both"));
+        // A dangling link still counts as present.
+        std::fs::remove_file(root.join(".hack/hack.project.json")).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join(".hack/hack.project.json"))
+                .unwrap();
+            assert!(native_conflict(&root).is_some());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

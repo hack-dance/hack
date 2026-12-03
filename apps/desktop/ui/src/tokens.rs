@@ -267,7 +267,8 @@ impl Palette {
             text_primary: c(rgb(0x1C1C1A)),
             text_secondary: c(rgb(0x5C5B57)),
             text_muted: c(rgb(0x8B8A85)),
-            accent: c(rgb(0x2F6FDB)),
+            // Chrome is ink: focus ring, caret, switch and primary are never blue.
+            accent: c(rgb(0x1C1C1A)),
             states: States {
                 running: StateColors {
                     dot: c(rgb(0x1D9E75)),

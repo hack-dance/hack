@@ -38,10 +38,11 @@ in the Stats charts while the app is open.
 | Project header | Start, Stop, Restart and Open, with live phases for local Compose lifecycle actions. Native projects can start when the project is stopped or the native runtime is off. Failed actions show the CLI code, diagnostic and any recovery guidance. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
 | Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. | Native `hack up --json`, `data.timings` |
 | Resources | Registered project containers and observed attachments, plus allocated and logical host file totals for the selected native home. Partial scans are labeled. | `hackd`; `hack ps --json`; `hack native disk-usage --json` |
-| Services tab | Each service, its state and its routes. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
+| Project header | The project name, an instance switcher, the state, the URL and Open, Restart and Stop (Start when stopped), on one row. Tabs: **Services**, **Instances**, **Env**, **Config** (Cmd-1 to 4); **Files** (Cmd-B) opens a side panel and **Logs** (Cmd-L) the drawer. One line under the tabs says what is wrong or in progress. | `hackd`, `hack ps --json` |
+| Services tab | Each service, its state and its routes, with a filter and **Add service**. Finished one-shot services fold into one row. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
 | Logs | In the bottom drawer: one pill per service (or **All**), **Pause**, and find with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab instead. | `hack logs --pretty [<service>]` |
-| Files tab | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
+| Files panel | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
 | Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
@@ -97,9 +98,10 @@ When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
 details** to see each check's result and diagnostic.
 
-## The Files tab
+## The Files panel
 
-Choose a Compose service to start in its working directory. Click a directory
+Press **Cmd-B** (Ctrl-Shift-B on Linux), or the panel button at the right
+of the tabs, to open Files beside the current tab. Choose a Compose service to start in its working directory. Click a directory
 to browse it, or enter a relative or absolute path under **Go to file**.
 **Show hidden** includes filenames that start with a dot.
 

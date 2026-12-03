@@ -74,6 +74,14 @@ from `items[].state` and `items[].health` (`readiness` is not in ordinary `ps` o
 
 Header: name, state pill (+ uptime when known), backend pill, URL, buttons,
 "Always on" switch. Tabs: Services · Env · Instances · Changes · Add service · Files.
+
+Since Dec 2026 the project header is one 48 px row (name, instance
+switcher, state, URL, Open/Restart/Stop or Start, and a menu with Always on,
+Copy path, Open in terminal and Show in Finder) plus a 36 px tab row:
+Services · Instances │ Env · Config, with a Files toggle (Cmd-B) that opens a
+side panel. Logs open in the drawer (Cmd-L). Add service is a button on
+Services; uncommitted Hack files show as a count on the Config tab. Anything
+wrong or busy shows on one notice line under the tabs, worst first.
 With the terminal drawer (always on macOS), logs live only in the drawer; a
 build without it keeps a Logs tab. Projects whose folder is gone and
 worktrees that were removed are listed under a collapsed Archived group.

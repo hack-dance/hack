@@ -1,6 +1,6 @@
 use gpui_kit::base::{Popover, TestSupportExt as _};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::{AnyElement, Context, Div, Stateful, Window, div, prelude::*, px};
+use gpui_kit::{Context, Div, Stateful, Window, div, prelude::*, px};
 use hack_desktop_core::state::{Action, ProjectState, ServiceView};
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey, ListView, Row};
 
@@ -8,7 +8,7 @@ use crate::service_view::ServiceTab;
 use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, dot, icon, icon_button};
 use hack_desktop_ui::icons::Glyph;
-use hack_desktop_ui::status::{Status, project_label};
+use hack_desktop_ui::status::Status;
 use hack_desktop_ui::tokens::{radius, size, space, text};
 
 use crate::view::HackApp;
@@ -120,8 +120,6 @@ struct CopyItem<'a> {
     glyph: Glyph,
     key: Option<&'a InstanceKey>,
     state: Option<&'a ProjectState>,
-    route: Option<&'a str>,
-    not_started: bool,
 }
 
 fn copies(row: &Row) -> impl Iterator<Item = CopyItem<'_>> {
@@ -131,8 +129,6 @@ fn copies(row: &Row) -> impl Iterator<Item = CopyItem<'_>> {
         glyph: Glyph::Branch,
         key: Some(&row.key),
         state: Some(&row.state),
-        route: row.url.as_deref(),
-        not_started: false,
     })
     .chain(row.branches.iter().map(|branch| {
         CopyItem {
@@ -150,8 +146,6 @@ fn copies(row: &Row) -> impl Iterator<Item = CopyItem<'_>> {
             },
             key: Some(&branch.key),
             state: Some(&branch.state),
-            route: branch.url.as_deref(),
-            not_started: branch.not_started,
         }
     }))
     .chain(row.unaddressed_worktrees.iter().map(|worktree| CopyItem {
@@ -166,41 +160,10 @@ fn copies(row: &Row) -> impl Iterator<Item = CopyItem<'_>> {
         glyph: Glyph::Worktree,
         key: None,
         state: None,
-        route: None,
-        not_started: false,
     }))
 }
 
 impl HackApp {
-    pub(crate) fn copy_menu(&self, ui: &Ui, cx: &mut Context<Self>) -> impl IntoElement {
-        let app = cx.entity().downgrade();
-        let p = ui.p;
-        let trigger =
-            action_icon("copy-more", Glyph::More, "Instance actions", ui).into_any_element();
-        Popover::new("copy-menu")
-            .anchor(gpui_kit::Anchor::TopRight)
-            .trigger_with(move |_, _, _| trigger)
-            .content(move |_, _, cx| {
-                let popover = cx.entity().downgrade();
-                div()
-                    .id("copies-details")
-                    .px(space::S5)
-                    .py(space::S4)
-                    .bg(p.surface_1)
-                    .hairline(p.border)
-                    .rounded(radius::CONTROL)
-                    .hover(move |row| row.bg(p.surface_2))
-                    .cursor_pointer()
-                    .child("Show instances")
-                    .on_click(move |_, window, cx| {
-                        let _ = popover.update(cx, |popover, cx| popover.dismiss(window, cx));
-                        let _ = app.update(cx, |app, cx| {
-                            app.set_tab(crate::copies_view::COPIES_TAB, cx)
-                        });
-                    })
-            })
-    }
-
     pub(crate) fn project_tree(&self, list: &ListView, ui: &Ui, cx: &mut Context<Self>) -> Div {
         let selected_key = self.model.selected_key();
         let mut rows: Vec<_> = list
@@ -731,114 +694,6 @@ impl HackApp {
             ServiceCommand::Stop => self.run_service_action(key, &service, Action::Stop, cx),
         }
         cx.notify();
-    }
-
-    pub(crate) fn other_copies(
-        &self,
-        list: &ListView,
-        detail: &DetailView,
-        ui: &Ui,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let project = list
-            .running
-            .iter()
-            .chain(&list.stopped)
-            .find(|row| row.name == detail.name)?;
-        let p = ui.p;
-        let column = gpui_kit::relative(size::SERVICE_COL_FRACTION);
-        let mut entries = copies(project)
-            .filter(|copy| copy.key != Some(&detail.key))
-            .peekable();
-        entries.peek()?;
-        let mut section = div().pt(space::S9).flex().flex_col().child(
-            div()
-                .pb(space::S4)
-                .type_step(text::SMALL_STRONG)
-                .text_color(p.text_muted)
-                .child(format!(
-                    "OTHER INSTANCES OF {}",
-                    project.name.to_uppercase()
-                )),
-        );
-        for (i, copy) in entries.enumerate() {
-            let status = copy.state.map_or(Status::Unknown, Status::of);
-            let label = match copy.state {
-                Some(ProjectState::FailedStart { services }) if !services.is_empty() => {
-                    format!("failed to start: {}", services.join(", "))
-                }
-                _ if copy.not_started => "not started".into(),
-                Some(state) => project_label(state),
-                None => "unknown".into(),
-            };
-            let mut row = div()
-                .id(("other-copy", i))
-                .h(size::TABLE_ROW)
-                .flex()
-                .items_center()
-                .when(i > 0, |row| row.hairline_t(p.border))
-                .type_step(text::BODY)
-                .text_color(p.text_secondary)
-                .child(
-                    div()
-                        .w(column)
-                        .flex_none()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(space::S4)
-                        .child(icon(copy.glyph, size::ICON, p.text_secondary))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(p.text_primary)
-                                .child(copy.name.to_owned()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(column)
-                        .flex_none()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(space::S4)
-                        .when(
-                            status == Status::Failed || status == Status::Running,
-                            |row| row.child(tree_dot(status, ui)),
-                        )
-                        .child(div().truncate().child(label)),
-                )
-                .child(div().w(size::CPU_COL + size::MEMORY_COL).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .pl(space::S4)
-                        .min_w_0()
-                        .truncate()
-                        .font_family(ui.mono.clone())
-                        .type_step(text::MONO)
-                        .child(
-                            copy.route
-                                .map(|url| {
-                                    url.trim_start_matches("https://")
-                                        .trim_start_matches("http://")
-                                })
-                                .unwrap_or("—")
-                                .to_owned(),
-                        ),
-                );
-            if let Some(key) = copy.key.cloned() {
-                row = row
-                    .cursor_pointer()
-                    .hover(move |row| row.bg(p.surface_1))
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.select_instance(key.clone(), cx)),
-                    );
-            }
-            section = section.child(row.test_support());
-        }
-        Some(section.into_any_element())
     }
 }
 

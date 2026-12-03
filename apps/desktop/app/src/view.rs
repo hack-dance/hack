@@ -32,17 +32,16 @@ use crate::setup_view::{evidence_status, routing_evidence};
 use hack_desktop_core::doctor::DoctorState as DoctorStateView;
 
 use hack_desktop_core::source::target_keys;
-use hack_desktop_core::state::{Action, ProjectState, ServiceView};
+use hack_desktop_core::state::{Action, ServiceView};
 use hack_desktop_core::viewmodel::{
     AppModel, Banner, DetailView, Event, InstanceKey, ListView, Phase, RefreshToken, Row,
 };
 use hack_desktop_ui::components::{
-    ServiceRow, StyledExt as _, Ui, action_button, always_on_switch, caption, count_pill, dot,
-    empty_pane, icon_button, machine_row, neutral_pill, primary_button, services_table_with_rows,
-    skeleton, state_pill, status_bar,
+    ServiceRow, StyledExt as _, Ui, caption, count_pill, dot, empty_pane, machine_row,
+    neutral_pill, services_table_with_rows, skeleton, status_bar,
 };
 use hack_desktop_ui::icons::Glyph;
-use hack_desktop_ui::status::{Status, project_label, service_label};
+use hack_desktop_ui::status::{Status, service_label};
 use hack_desktop_ui::tokens::{Mode, Palette, radius, size, space, text};
 
 gpui_kit::actions!(hack_desktop, [FocusSearch]);
@@ -61,12 +60,14 @@ const SEARCH_CONTEXT: Option<&str> = None;
 const SEARCH_CONTEXT: Option<&str> = Some("!Terminal");
 
 /// Why the always-on switch is disabled.
-const ALWAYS_ON_REASON: &str = "Read-only here: change always-on with hack autostart add or remove";
+pub(crate) const ALWAYS_ON_REASON: &str =
+    "Read-only here: change always-on with hack autostart add or remove";
 
 /// The window's key bindings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(SEARCH_KEY, FocusSearch, SEARCH_CONTEXT)]);
     crate::service_view::bind_keys(cx);
+    crate::project_header::bind_keys(cx);
     #[cfg(hack_terminal)]
     bind_terminal_keys(cx);
 }
@@ -144,6 +145,13 @@ pub struct HackApp {
     pub(crate) sidebar_menu: Option<(InstanceKey, String)>,
     /// The sidebar's Archived group is expanded.
     pub(crate) archived_open: bool,
+    /// The Files side panel is open (Cmd-B); kept across tabs.
+    pub(crate) files_panel_open: bool,
+    /// The Services tab's filter field and its lowercased text.
+    pub(crate) service_filter: Entity<InputState>,
+    pub(crate) service_filter_text: String,
+    /// Finished one-shot services are listed instead of folded.
+    pub(crate) show_exited: bool,
     /// Open project and copy rows in the sidebar, apart from the selection.
     pub(crate) sidebar_open: hack_desktop_core::sidebar::SidebarOpen,
     pub(crate) changes: crate::changes_view::ChangesPane,
@@ -171,7 +179,7 @@ pub struct HackApp {
     search: Entity<InputState>,
     pub(crate) filter: String,
     /// When the URL was last copied, for the check mark.
-    copied: Option<Instant>,
+    pub(crate) copied: Option<Instant>,
     pub(crate) pane: Pane,
     pub(crate) doctor: DoctorPane,
     pub(crate) health: crate::health_model::Health,
@@ -216,7 +224,7 @@ pub struct HackApp {
     /// When each project's running action started, for the slow-action
     /// warning. Display only: the app never terminates a lifecycle command.
     action_started: std::collections::HashMap<InstanceKey, Instant>,
-    action_progress: std::collections::HashMap<InstanceKey, String>,
+    pub(crate) action_progress: std::collections::HashMap<InstanceKey, String>,
     startup_timelines:
         std::collections::HashMap<InstanceKey, hack_desktop_core::models::StartupTimeline>,
 }
@@ -233,6 +241,18 @@ impl HackApp {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search projects, branches, services")
         });
+        let service_filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter services"));
+        cx.subscribe(
+            &service_filter,
+            |this: &mut HackApp, state, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.service_filter_text = state.read(cx).value().trim().to_lowercase();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
         cx.subscribe(&search, |this: &mut HackApp, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.filter = state.read(cx).value().trim().to_lowercase();
@@ -267,6 +287,10 @@ impl HackApp {
             resource_inventory: Default::default(),
             sidebar_menu: None,
             archived_open: false,
+            files_panel_open: false,
+            service_filter,
+            service_filter_text: String::new(),
+            show_exited: false,
             sidebar_open: Default::default(),
             changes: Default::default(),
             resource_disk_pending: false,
@@ -1733,345 +1757,6 @@ impl HackApp {
         }
     }
 
-    fn header(
-        &self,
-        list: &ListView,
-        d: &DetailView,
-        compact: bool,
-        ui: &Ui,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = ui.p;
-        let status = Status::of(&d.state);
-        let mut actions = div().flex().items_center().gap(space::S3);
-        for a in [Action::Open, Action::Restart, Action::Stop, Action::Start] {
-            if !d.actions.contains(&a) {
-                continue;
-            }
-            let enabled = !d.busy && !self.machine.busy();
-            let (glyph, id) = match a {
-                Action::Open => (Glyph::ExternalLink, "open"),
-                Action::Restart => (Glyph::Restart, "restart"),
-                Action::Stop => (Glyph::Stop, "stop"),
-                Action::Start => (Glyph::Play, "start"),
-            };
-            let button = if a == Action::Start && enabled {
-                primary_button(id, glyph, a.label(), ui)
-            } else {
-                action_button(id, glyph, a.label(), enabled, ui)
-            };
-            actions = actions.child(if enabled {
-                button.on_click(cx.listener(move |this, _, _, cx| this.run_action(a, cx)))
-            } else {
-                button
-            });
-        }
-        if !compact {
-            actions = actions.child(self.copy_menu(ui, cx));
-        }
-        let project = list
-            .running
-            .iter()
-            .chain(&list.stopped)
-            .find(|row| row.key.project == d.name);
-        let branch = project.and_then(|row| row.branches.iter().find(|b| b.key == d.key));
-        let root = branch.and_then(|b| b.checkout.as_deref()).or_else(|| {
-            project
-                .filter(|_| d.branch.is_none())
-                .and_then(|row| row.root.as_deref())
-        });
-        let title = if compact {
-            d.name.clone()
-        } else {
-            branch.map_or_else(|| "main".into(), |b| b.branch.clone())
-        };
-        let kind = branch.map_or(d.backend.as_str(), |b| {
-            if b.worktree { "worktree" } else { "branch" }
-        });
-        let breadcrumb = root.map_or_else(
-            || format!("{} · {kind}", d.name),
-            |root| {
-                format!(
-                    "{} · {kind} · {}",
-                    d.name,
-                    crate::sidebar_view::short_path(root)
-                )
-            },
-        );
-        let daemon_banner = list
-            .banners
-            .iter()
-            .any(|b| matches!(b, Banner::DaemonOff | Banner::DaemonMismatch { .. }));
-        let reason = match (&d.state, &d.last_error) {
-            (ProjectState::NeedsAttention { reason }, None) => Some(reason.clone()),
-            // A daemon banner already explains an unobserved project.
-            (ProjectState::Unknown { reason }, None) if !daemon_banner => Some(reason.clone()),
-            _ => None,
-        };
-        let url_row = div()
-            .flex()
-            .items_center()
-            .gap(space::S3)
-            .min_h(px(22.))
-            .children(d.url.clone().map(|u| {
-                let copied = self.copied.is_some();
-                let to_copy = u.clone();
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S2)
-                    .child(
-                        div()
-                            .font_family(ui.mono.clone())
-                            .type_step(text::MONO)
-                            .text_color(p.text_secondary)
-                            .child(u),
-                    )
-                    .child(
-                        icon_button(
-                            "copy-url",
-                            if copied { Glyph::Check } else { Glyph::Copy },
-                            ui,
-                        )
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(if copied {
-                                "Copied"
-                            } else {
-                                "Copy URL"
-                            })
-                            .build(window, cx)
-                        })
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.copy_url(to_copy.clone(), cx)),
-                        ),
-                    )
-            }))
-            .child(div().flex_1())
-            .child(always_on_switch(d.always_on, Some(ALWAYS_ON_REASON), ui));
-        div()
-            .flex()
-            .flex_col()
-            .gap(space::S4)
-            .when(!compact, |header| {
-                header.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(space::S2)
-                        .text_color(p.text_muted)
-                        .child(hack_desktop_ui::components::icon(
-                            Glyph::Container,
-                            size::ICON,
-                            p.text_muted,
-                        ))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(ui.mono.clone())
-                                .type_step(text::MONO)
-                                .child(breadcrumb),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space::S4)
-                    .child(
-                        div()
-                            .type_step(if compact {
-                                text::BODY_STRONG
-                            } else {
-                                text::TITLE
-                            })
-                            .text_color(p.text_primary)
-                            .child(title),
-                    )
-                    .children(d.branch.clone().filter(|_| compact).map(|b| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(space::S2)
-                            .type_step(text::BODY)
-                            .text_color(p.text_secondary)
-                            .child(hack_desktop_ui::components::icon(
-                                Glyph::Branch,
-                                size::ICON,
-                                p.text_muted,
-                            ))
-                            .child(b)
-                    }))
-                    .child(if compact {
-                        state_pill(status, project_label(&d.state), ui)
-                    } else {
-                        let running = d.services.iter().filter(|s| s.running).count();
-                        let label = if matches!(d.state, ProjectState::Running { .. })
-                            && !d.services.is_empty()
-                        {
-                            format!("Running · {running} of {}", d.services.len())
-                        } else {
-                            d.state.label()
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(space::S2)
-                            .px(space::S3)
-                            .rounded(radius::CONTROL)
-                            .hairline(p.border)
-                            .type_step(text::SMALL)
-                            .text_color(p.text_secondary)
-                            .child(dot(status, ui))
-                            .child(label)
-                    })
-                    .when(compact, |row| {
-                        row.child(neutral_pill(d.backend.clone(), ui))
-                    })
-                    .children(self.usage_total_label().filter(|_| !compact).map(|t| {
-                        div()
-                            .type_step(text::SMALL)
-                            .text_color(p.text_secondary)
-                            .child(t)
-                    }))
-                    .child(div().flex_1())
-                    .child(if self.tab == crate::config_view::TAB && !compact {
-                        self.config_checkout_picker(cx)
-                    } else {
-                        actions.into_any_element()
-                    }),
-            )
-            .when(!compact, |col| {
-                col.child(url_row).children(
-                    self.changes_badge(ui)
-                        .map(|badge| div().flex().child(badge)),
-                )
-            })
-            .children(
-                d.always_on_note
-                    .clone()
-                    .filter(|_| !compact)
-                    .map(|(tone, note)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(space::S3)
-                            .type_step(text::BODY)
-                            .text_color(p.text_secondary)
-                            .child(dot(crate::machine_view::status_of(tone), ui))
-                            .child(note)
-                    }),
-            )
-            .children(d.last_error.as_ref().map(|error| {
-                div()
-                    .id("project-action-refusal")
-                    .flex()
-                    .flex_col()
-                    .gap(space::S2)
-                    .max_h(px(if compact { 100. } else { 180. }))
-                    .overflow_y_scroll()
-                    .rounded(radius::PANEL)
-                    .bg(p.states.failed.bg)
-                    .px(space::S4)
-                    .py(space::S3)
-                    .type_step(text::BODY)
-                    .text_color(p.text_primary)
-                    .child(
-                        div()
-                            .type_step(text::BODY_STRONG)
-                            .text_color(p.states.failed.fg)
-                            .child("Last action failed"),
-                    )
-                    .children(error.lines().map(|line| div().child(line.to_owned())))
-            }))
-            .children((!compact).then_some(()).and(reason).map(|r| {
-                let c = if status == Status::Failed {
-                    p.states.failed.fg
-                } else {
-                    p.text_secondary
-                };
-                div().type_step(text::BODY).text_color(c).child(r)
-            }))
-            .children(
-                (!compact)
-                    .then(|| self.doctor_link(&d.name, ui, cx))
-                    .flatten(),
-            )
-            .children(
-                (!compact)
-                    .then(|| self.slow_action_warning(&d.key))
-                    .flatten()
-                    .map(|w| {
-                        div()
-                            .type_step(text::BODY)
-                            .text_color(p.states.degraded.fg)
-                            .child(w)
-                    }),
-            )
-            .children(
-                self.action_progress
-                    .get(&d.key)
-                    .filter(|_| d.busy)
-                    .map(|message| {
-                        div()
-                            .type_step(text::BODY)
-                            .text_color(p.text_secondary)
-                            .child(message.clone())
-                    }),
-            )
-            .children(
-                self.startup_timelines
-                    .get(&d.key)
-                    .filter(|_| !compact)
-                    .map(|timeline| {
-                        let seconds =
-                            |us| format!("{:.2} s", Duration::from_micros(us).as_secs_f64());
-                        let milestone = |observed: Option<u64>| {
-                            observed.map_or_else(|| "not observed".to_owned(), seconds)
-                        };
-                        div().type_step(text::BODY).text_color(p.text_secondary).child(format!(
-                    "Last native startup · {} total · Containers started: {} · Services ready: {}",
-                    seconds(timeline.total_us),
-                    milestone(timeline.containers_started_us),
-                    milestone(timeline.services_ready_us),
-                ))
-                    }),
-            )
-            .children(d.note.clone().filter(|_| !compact).map(|n| {
-                div()
-                    .type_step(text::SMALL)
-                    .text_color(p.text_muted)
-                    .child(n)
-            }))
-    }
-
-    /// "Doctor: N findings for this project", linking to the Doctor pane
-    /// filtered on the project. A link only: it never changes the state pill.
-    fn doctor_link(&self, project: &str, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let n = self.doctor.findings_for(project);
-        if n == 0 {
-            return None;
-        }
-        let name = project.to_owned();
-        Some(
-            div()
-                .id("doctor-link")
-                .type_step(text::BODY)
-                .text_color(ui.p.accent)
-                .cursor_pointer()
-                .hover(|d| d.underline())
-                .child(format!(
-                    "Doctor: {n} finding{} for this project",
-                    if n == 1 { "" } else { "s" }
-                ))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_doctor(Some(name.clone()), cx);
-                }))
-                .into_any_element(),
-        )
-    }
-
     fn remote_targets(d: &DetailView, ui: &Ui) -> Option<gpui_kit::Div> {
         if d.remotes.is_empty() {
             return None;
@@ -2176,66 +1861,48 @@ impl HackApp {
                 }
             })
             .collect();
-        let mut tabs =
-            div()
-                .flex()
-                .items_center()
-                .gap(space::S7)
-                .children(DETAIL_TABS.into_iter().map(|(i, label)| {
-                    let selected = self.tab == i;
-                    div()
-                        .id(("detail-tab", i))
-                        .pb(space::S2)
-                        .border_b_2()
-                        .border_color(if selected {
-                            ui.p.text_primary
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .type_step(if selected {
-                            text::BODY_STRONG
-                        } else {
-                            text::BODY
-                        })
-                        .text_color(if selected {
-                            ui.p.text_primary
-                        } else {
-                            ui.p.text_secondary
-                        })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_tab(i, cx)))
-                        .child(label)
-                }));
-        if self.tab == crate::files_view::FILES_TAB {
-            tabs = tabs.child(self.project_files_picker(d, cx));
-        }
+        // Finished one-shot services fold into one row unless shown.
+        let filter = self.service_filter_text.clone();
+        let matching: Vec<&ServiceRow> = rows
+            .iter()
+            .filter(|row| filter.is_empty() || row.name.to_lowercase().contains(&filter))
+            .collect();
+        let finished: Vec<String> = d
+            .services
+            .iter()
+            .filter(|s| s.completed && !s.running)
+            .map(|s| s.name.clone())
+            .filter(|name| matching.iter().any(|row| &row.name == name))
+            .collect();
+        let shown: Vec<ServiceRow> = matching
+            .into_iter()
+            .filter(|row| self.show_exited || !finished.contains(&row.name))
+            .cloned()
+            .collect();
         let body: AnyElement = match self.tab {
             crate::config_view::TAB => self.config_view(ui, window, cx),
-            5 => div()
+            crate::project_header::TAB_CATALOG => div()
                 .id("service-catalog")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(space::S8)
+                .px(space::S7)
                 .pb(space::S5)
                 .child(self.service_catalog(d, ui, cx))
                 .into_any_element(),
-            6 => self.changes_view(ui, cx).into_any_element(),
-            crate::files_view::FILES_TAB => {
-                self.project_files(d, ui, window, cx).into_any_element()
-            }
+            crate::project_header::TAB_CHANGES => self.changes_view(ui, cx).into_any_element(),
             crate::copies_view::COPIES_TAB => self.copies_view(list, d, ui, cx).into_any_element(),
             1 => {
-                // The Logs tab scrolls inside its own virtualized list.
+                // The Logs tab (builds without the drawer only).
                 let names: Vec<String> = d.services.iter().map(|s| s.name.clone()).collect();
                 self.render_logs(&names, cx).into_any_element()
             }
-            2 => div()
+            crate::project_header::TAB_ENV => div()
                 .id("detail-body")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(space::S8)
+                .px(space::S7)
                 .pb(space::S5)
                 .child(self.env_tab(ui, cx))
                 .into_any_element(),
@@ -2244,8 +1911,9 @@ impl HackApp {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .px(space::S8)
+                .px(space::S7)
                 .pb(space::S5)
+                .child(self.services_toolbar(ui, cx))
                 .child(if rows.is_empty() {
                     div()
                         .pt(space::S5)
@@ -2253,7 +1921,7 @@ impl HackApp {
                         .text_color(ui.p.text_muted)
                         .child("No services reported for this project")
                 } else {
-                    services_table_with_rows(&rows, ui, |row, service| {
+                    services_table_with_rows(&shown, ui, |row, service| {
                         let key = d.key.clone();
                         let service = service.name.clone();
                         let p = ui.p;
@@ -2264,8 +1932,9 @@ impl HackApp {
                             }))
                     })
                 })
-                .children(self.other_copies(list, d, ui, cx))
+                .children(self.finished_row(&finished, d, ui, cx))
                 .children(Self::remote_targets(d, ui))
+                .children(self.services_footer(d, ui))
                 .into_any_element(),
         };
         #[cfg(hack_terminal)]
@@ -2279,6 +1948,10 @@ impl HackApp {
         };
         #[cfg(not(hack_terminal))]
         let (maximized, panel): (bool, Option<AnyElement>) = (false, None);
+        let notice = self.project_notice(d, ui, cx);
+        let files = self
+            .files_panel_open
+            .then(|| self.files_side_panel(d, ui, window, cx));
         div()
             .flex_1()
             .min_w_0()
@@ -2287,22 +1960,215 @@ impl HackApp {
             .flex_col()
             .child(
                 div()
-                    .px(space::S8)
-                    .pt(if maximized { space::S5 } else { space::S7 })
-                    .pb(space::S5)
                     .when(maximized, |d| d.hairline_b(ui.p.border))
-                    .child(self.header(list, d, maximized, ui, cx)),
+                    .child(self.project_identity(list, d, ui, cx)),
             )
             .when(!maximized, |col| {
-                col.child(div().px(space::S8).pb(space::S3).child(tabs))
-                    .child(body)
+                col.child(self.project_tabs(list, d, ui, cx))
+                    .children(notice)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .pt(space::S6)
+                                    .child(body),
+                            )
+                            .children(files),
+                    )
             })
             .children(panel)
     }
 
+    /// The Services toolbar: a filter field on the left, Add service on
+    /// the right (it opens the service catalog).
+    fn services_toolbar(&self, ui: &Ui, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ui.p;
+        div()
+            .flex()
+            .items_center()
+            .gap(space::S6)
+            .pb(space::S6)
+            .child(
+                div()
+                    .w(px(240.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .rounded(radius::CONTROL)
+                    .bg(p.surface)
+                    .hairline(p.border_strong)
+                    .child(
+                        Input::new(&self.service_filter)
+                            .appearance(false)
+                            .small()
+                            .cleanable(true)
+                            .prefix(hack_desktop_ui::components::icon(
+                                Glyph::Search,
+                                size::ICON,
+                                p.text_muted,
+                            )),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                hack_desktop_ui::components::action_button(
+                    "add-service",
+                    Glyph::Plus,
+                    "Add service",
+                    true,
+                    ui,
+                )
+                .h(px(28.))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.set_tab(crate::project_header::TAB_CATALOG, cx);
+                })),
+            )
+    }
+
+    /// "2 exited · migrate and seed finished · exit 0" with Show.
+    fn finished_row(
+        &self,
+        finished: &[String],
+        d: &DetailView,
+        ui: &Ui,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        if finished.is_empty() || d.services.is_empty() {
+            return None;
+        }
+        let p = ui.p;
+        let names = match finished {
+            [one] => one.clone(),
+            many => format!(
+                "{} and {}",
+                many[..many.len() - 1].join(", "),
+                many[many.len() - 1]
+            ),
+        };
+        let column = gpui_kit::relative(size::SERVICE_COL_FRACTION);
+        Some(
+            div()
+                .id("finished-services")
+                .h(size::TABLE_ROW)
+                .flex()
+                .items_center()
+                .hairline_t(p.border)
+                .type_step(text::BODY)
+                .text_color(p.text_secondary)
+                .child(
+                    div()
+                        .w(column)
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .child(hack_desktop_ui::components::dot(Status::Stopped, ui))
+                        .child(format!("{} exited", finished.len())),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{names} finished · exit 0")),
+                )
+                .child(
+                    div()
+                        .id("toggle-finished")
+                        .flex_none()
+                        .text_color(p.text_primary)
+                        .underline()
+                        .cursor_pointer()
+                        .child(if self.show_exited { "Hide" } else { "Show" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_exited = !this.show_exited;
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    /// Muted facts that used to stack under the header: the last native
+    /// startup's timing and the project's note.
+    fn services_footer(&self, d: &DetailView, ui: &Ui) -> Option<impl IntoElement> {
+        let p = ui.p;
+        let timing = self.startup_timelines.get(&d.key).map(|timeline| {
+            let seconds = |us| format!("{:.2} s", Duration::from_micros(us).as_secs_f64());
+            let milestone =
+                |observed: Option<u64>| observed.map_or_else(|| "not observed".to_owned(), seconds);
+            format!(
+                "Last native startup · {} total · Containers started: {} · Services ready: {}",
+                seconds(timeline.total_us),
+                milestone(timeline.containers_started_us),
+                milestone(timeline.services_ready_us),
+            )
+        });
+        let lines: Vec<String> = self
+            .usage_total_label()
+            .map(|total| format!("This instance · {total}"))
+            .into_iter()
+            .chain(timing)
+            .chain(d.note.clone())
+            .collect();
+        (!lines.is_empty()).then(|| {
+            div()
+                .pt(space::S6)
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+                .type_step(text::SMALL)
+                .text_color(p.text_muted)
+                .children(lines)
+        })
+    }
+
+    /// The Files side panel, 264 px, beside the tab body (Cmd-B).
+    fn files_side_panel(
+        &mut self,
+        d: &DetailView,
+        ui: &Ui,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = ui.p;
+        div()
+            .id("files-panel")
+            .w(px(264.))
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .h(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(space::S4)
+                    .px(space::S6)
+                    .type_step(text::BODY_STRONG)
+                    .text_color(p.text_primary)
+                    .child("Files")
+                    .child(div().flex_1())
+                    .child(self.project_files_picker(d, cx)),
+            )
+            .child(self.project_files(d, ui, window, cx))
+            .into_any_element()
+    }
+
     /// Shown, never acted on, once an action has run past
     /// `LiveSource::LIFECYCLE_WARN_AFTER`.
-    fn slow_action_warning(&self, key: &InstanceKey) -> Option<String> {
+    pub(crate) fn slow_action_warning(&self, key: &InstanceKey) -> Option<String> {
         let started = self.action_started.get(key)?;
         (started.elapsed() >= hack_desktop_core::source::LiveSource::LIFECYCLE_WARN_AFTER).then(|| {
             "Still running after 6 hours. Hack owns this command and its timeouts; the app has not stopped it.".to_owned()
@@ -2349,30 +2215,6 @@ impl HackApp {
         items
     }
 }
-
-/// The project detail tabs, by index. Builds with the bottom drawer show
-/// logs only there (one log surface); builds without it keep a Logs tab.
-#[cfg(hack_terminal)]
-pub(crate) const DETAIL_TABS: [(usize, &str); 7] = [
-    (0, "Services"),
-    (2, "Env"),
-    (crate::copies_view::COPIES_TAB, "Instances"),
-    (crate::config_view::TAB, "Config"),
-    (6, "Changes"),
-    (5, "Add service"),
-    (crate::files_view::FILES_TAB, "Files"),
-];
-#[cfg(not(hack_terminal))]
-pub(crate) const DETAIL_TABS: [(usize, &str); 8] = [
-    (0, "Services"),
-    (1, "Logs"),
-    (2, "Env"),
-    (crate::copies_view::COPIES_TAB, "Instances"),
-    (crate::config_view::TAB, "Config"),
-    (6, "Changes"),
-    (5, "Add service"),
-    (crate::files_view::FILES_TAB, "Files"),
-];
 
 fn machine_status_label(status: Status) -> &'static str {
     match status {
@@ -2532,6 +2374,36 @@ impl Render for HackApp {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ShowServices, _, cx| {
+                    this.set_tab(crate::project_header::TAB_SERVICES, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ShowInstances, _, cx| {
+                    this.set_tab(crate::copies_view::COPIES_TAB, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ShowEnv, _, cx| {
+                    this.set_tab(crate::project_header::TAB_ENV, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ShowConfig, _, cx| {
+                    this.set_tab(crate::config_view::TAB, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ToggleLogs, window, cx| {
+                    this.show_logs_surface(window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::project_header::ToggleFiles, _, cx| {
+                    this.toggle_files_panel(cx);
+                }),
+            )
             .map(|root| self.service_handlers(root, cx))
             .map(|root| self.terminal_handlers(root, cx))
             .size_full()

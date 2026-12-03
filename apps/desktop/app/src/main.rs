@@ -36,6 +36,7 @@ mod doctor_view;
 #[cfg(hack_terminal)]
 mod drive;
 mod env_view;
+mod files_panel;
 mod files_view;
 mod follow_up_view;
 mod health_commands;

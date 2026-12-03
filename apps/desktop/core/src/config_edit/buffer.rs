@@ -172,7 +172,10 @@ pub struct Buffer {
     overwrite: Option<Overwrite>,
     previous: Option<String>,
     deleted: bool,
-    read_only: bool,
+    /// Read-only by the caller's choice (`set_read_only`).
+    forced_read_only: bool,
+    /// The file or its folder isn't writable on disk, as last checked.
+    fs_read_only: bool,
 }
 
 const HISTORY: usize = 200;
@@ -210,14 +213,14 @@ impl Buffer {
             overwrite: None,
             previous: None,
             deleted: false,
-            read_only: false,
+            forced_read_only: false,
+            fs_read_only: false,
         }
         .with_read_only())
     }
 
     fn with_read_only(mut self) -> Self {
-        self.untrusted = disk::untrusted(&self.path);
-        self.read_only = self.untrusted.is_some() || !disk::writable(&self.target);
+        self.recheck_access();
         self
     }
 
@@ -243,7 +246,8 @@ impl Buffer {
             overwrite: None,
             previous: None,
             deleted: false,
-            read_only: false,
+            forced_read_only: false,
+            fs_read_only: false,
         }
     }
 
@@ -273,23 +277,14 @@ impl Buffer {
         self.outside.as_ref()
     }
 
-    /// Apply the trust rule again. A file that failed it earlier and passes
-    /// now becomes savable again (unless it isn't writable); a read-only flag
-    /// set for other reasons is left alone.
-    pub fn recheck_trust(&mut self) -> Option<String> {
-        match disk::untrusted(&self.path) {
-            Some(why) => {
-                self.untrusted = Some(why.clone());
-                self.read_only = true;
-                Some(why)
-            }
-            None => {
-                if self.untrusted.take().is_some() {
-                    self.read_only = !disk::writable(&self.target);
-                }
-                None
-            }
-        }
+    /// Check the trust rule and the file's writability again (on reopen and
+    /// before every save). A file that was untrusted or read-only on disk and
+    /// is fine now becomes savable; a caller's `set_read_only` stays.
+    /// Returns why the file is untrusted, if it is.
+    pub fn recheck_access(&mut self) -> Option<String> {
+        self.untrusted = disk::untrusted(&self.path);
+        self.fs_read_only = !disk::writable(&self.target);
+        self.untrusted.clone()
     }
 
     /// Why this file opened read-only for trust reasons, if it did.
@@ -298,11 +293,11 @@ impl Buffer {
     }
 
     pub fn read_only(&self) -> bool {
-        self.read_only
+        self.forced_read_only || self.fs_read_only || self.untrusted.is_some()
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {
-        self.read_only = read_only;
+        self.forced_read_only = read_only;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -675,10 +670,10 @@ impl Buffer {
 
     pub fn save_with(&mut self, faults: &dyn Faults) -> Result<Saved, SaveError> {
         // Checked again at save: the folder may have changed since open.
-        if let Some(why) = self.recheck_trust() {
+        if let Some(why) = self.recheck_access() {
             return Err(SaveError::Untrusted(why));
         }
-        if self.read_only {
+        if self.read_only() {
             return Err(SaveError::ReadOnly);
         }
         if self.outside.is_some() {
@@ -1292,6 +1287,31 @@ mod tests {
             .remove(&JsonPath::parse("/worktree/auto_branch"))
             .unwrap();
         assert!(buffer.draft().contains("\"worktree\" :{}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_made_writable_after_open_becomes_savable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root can write a 0444 file, so there's nothing to test
+        }
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        fs::set_permissions(&path, Permissions::from_mode(0o444)).unwrap();
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        assert!(buffer.read_only());
+        assert_eq!(buffer.untrusted(), None);
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(buffer.recheck_access(), None);
+        assert!(!buffer.read_only());
+        set(&mut buffer, "/name", json!("shop"));
+        assert_eq!(buffer.save().unwrap(), Saved::Written { verified: true });
+        // A caller's own read-only choice survives the recheck.
+        buffer.set_read_only(true);
+        buffer.recheck_access();
+        assert!(buffer.read_only());
     }
 
     #[cfg(unix)]

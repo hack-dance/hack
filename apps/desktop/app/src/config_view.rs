@@ -468,7 +468,7 @@ impl HackApp {
             .retain(|_, buffer| buffer.is_dirty() || !buffer.moved());
         if let Some(file) = cached_file(&root, |file| self.config.buffers.contains_key(file)) {
             if let Some(buffer) = self.config.buffers.get_mut(&file) {
-                buffer.recheck_trust();
+                buffer.recheck_access();
             }
             self.config.file = file;
             self.config.load = Load::Ready;

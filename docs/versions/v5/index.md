@@ -59,14 +59,14 @@ which runs the same project in a Linux VM without a Docker app.
 tunnels and cleanup. Their footers identify the example source revision, and
 each page distinguishes the compatibility audit from its original execution notes.
 
-## Native backend (beta)
+## Native engine (preview)
 
-An opt-in preview for Apple Silicon Macs, installed through the separate
-`hack-next` channel. It runs the same Compose file in a lightweight Linux VM
+An opt-in preview included in the standard Apple Silicon install. It runs the
+same Compose file in a lightweight Linux VM
 that Hack manages, without a Docker app. Compose stays the default. We make no
 speed, memory or battery claim for native.
 
-- [Try native on Apple Silicon](native/start.md): install, prepare, start and return to Compose.
+- [Try native on Apple Silicon](native/start.md): enable, prepare, start and return to Compose.
 - [Overview](native/overview.md): what it is, what it is not, and why to try it.
 - [Native preflight](native/preflight.md): list blockers before starting a Compose project on native.
 - [Run an existing Compose project on native](native/existing-compose-project.md): the settings file, opt-ins, HTTPS beside the Compose proxy and the native CA.

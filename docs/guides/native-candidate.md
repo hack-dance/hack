@@ -9,7 +9,7 @@ The [overview](../native/README.md) and
 Stable v5 runs projects on the Compose backend through `hack`. The native backend
 is an opt-in beta for Apple Silicon macOS only, delivered by the separate
 `hack-next` channel; see
-[Try the native preview](https://hack.foo/docs/v5/install#try-the-native-preview).
+[Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
 `hack-native` is its executor. It does not replace `hack`, select a Docker context,
 migrate projects, or install DNS or trust automatically. Its graph commands support a
 bounded subset of Compose; it is not full application parity.

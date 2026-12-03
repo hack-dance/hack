@@ -60,6 +60,8 @@ export const JSON_COMMAND_SHAPES = {
   "env backend status": "legacy-object",
   "env backend use": "legacy-object",
   "host ps": "legacy-object",
+  "config get": "envelope",
+  "config set": "envelope",
   "config show": "schema-envelope",
   "config apply": "schema-envelope",
   "config validate": "config-validation",

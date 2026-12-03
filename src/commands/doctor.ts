@@ -339,6 +339,11 @@ import {
   resolveProxyLoopbackAddresses,
 } from "../lib/proxy-loopback.ts";
 import { diagnoseProxyPortConflict } from "../lib/proxy-port-listeners.ts";
+import {
+  activeEngineLabel,
+  activeRuntimeEngine,
+  type EngineSelection,
+} from "../lib/runtime-engine.ts";
 import { readRuntimeProjects } from "../lib/runtime-projects.ts";
 import {
   applySecretsHygieneFixes,
@@ -965,6 +970,9 @@ async function runDoctorAudit(
     args.options.includeUnverifiedVolumes === true;
   if (includeUnverifiedVolumes && args.options.fix !== true) {
     throw new CliUsageError("--include-unverified-volumes requires --fix.");
+  }
+  if (!json) {
+    process.stdout.write(`Engine: ${activeEngineLabel()}\n`);
   }
   const native = resolveNativeRuntimeSelection();
   if (native) {
@@ -2276,7 +2284,7 @@ export type DoctorJsonCheck = DoctorMetadata & {
   readonly nativeBuilder?: NativeBuilderReport;
 };
 
-export type DoctorJsonData = {
+export type DoctorJsonData = EngineSelection & {
   /**
    * Plain `doctor --json` keeps its R7a numeric schema. The HACK-2218
    * machine-only audit is a schema-tagged flag variant with a stable id.
@@ -2337,6 +2345,7 @@ export function buildDoctorJsonData(opts: {
     counts[result.status] += 1;
   }
   return {
+    ...activeRuntimeEngine(),
     schema: opts.machine === true ? MACHINE_SCHEMAS.doctorMachine : 1,
     checks: opts.results.map((result) => ({
       id: result.name,

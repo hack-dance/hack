@@ -381,6 +381,8 @@ pub fn artifacts() -> Result<(String, String), serde_json::Error> {
         Dependency::decl(&cfg),
         Readiness::decl(&cfg),
         Workload::decl(&cfg),
+        model::RuntimeEngine::decl(&cfg),
+        model::RuntimeSettings::decl(&cfg),
         Project::decl(&cfg),
         Plan::decl(&cfg),
         Diagnostic::decl(&cfg),

@@ -36,6 +36,7 @@ macro_rules! integer {
         }
     };
 }
+integer!(U8, u8);
 integer!(U16, u16);
 integer!(I32, i32);
 integer!(U32, u32);
@@ -200,3 +201,5 @@ checked!(FrameSize, U32, |n: &u32| (128..=super::MAX_FRAME as u32)
     .contains(n));
 
 checked!(Retention, U32, |n: &u32| (1..=65536).contains(n));
+checked!(DropCaches, U8, |n: &u8| *n <= 3);
+checked!(PsiPercent, U32, |n: &u32| *n <= 10_000);

@@ -116,6 +116,36 @@ impl Write for Exchange<'_> {
     }
 }
 
+/// Guest memory telemetry returned by `Session::memory_stats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryStats {
+    /// Total guest RAM in KiB.
+    pub total_kib: u64,
+    /// Estimated available guest RAM in KiB.
+    pub available_kib: u64,
+    /// Unused guest RAM in KiB.
+    pub free_kib: u64,
+    /// Kernel buffer memory in KiB.
+    pub buffers_kib: u64,
+    /// Page cache memory in KiB.
+    pub cached_kib: u64,
+    /// Reclaimable kernel slab memory in KiB.
+    pub reclaimable_kib: u64,
+    /// 10-second memory PSI `some` average in hundredths of a percent (`0..=10000`).
+    pub psi_some_avg10_x100: u32,
+    /// 10-second memory PSI `full` average in hundredths of a percent (`0..=10000`).
+    pub psi_full_avg10_x100: u32,
+}
+
+/// Guest memory reclaim outcome returned by `Session::memory_reclaim`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryReclaimed {
+    /// Observed increase in available guest RAM in KiB.
+    pub reclaimed_kib: u64,
+    /// Available guest RAM in KiB after reclaim.
+    pub available_after_kib: u64,
+}
+
 /// Host-side command transport. Each call uses a new channel on the session.
 pub trait GuestClient {
     /// Submit one command and collect its final response.
@@ -142,9 +172,13 @@ pub struct Session<'a> {
     pub output_retention: u32,
 }
 impl<'a> Session<'a> {
-    /// Offer all implemented versions and no optional extensions.
+    /// Capabilities offered by default when negotiating with a v2 peer.
+    pub const DEFAULT_CAPABILITIES: u64 = CAP_MEMORY | CAP_POWER;
+
+    /// Offer all implemented versions and default client capabilities (`CAP_MEMORY | CAP_POWER`).
+    /// Falls back cleanly to version 1 with zero capabilities against v1 peers.
     pub fn negotiate(stream: &'a UnixStream, timeout: Duration) -> Result<Self, Error> {
-        Self::offer(stream, timeout, (1, VERSION), 0)
+        Self::offer(stream, timeout, (1, VERSION), Self::DEFAULT_CAPABILITIES)
     }
     /// Open a command session only after Facts confirms the negotiated guest identity.
     /// Negotiation and Facts share one timeout. Subsequent commands each get the full timeout.
@@ -223,9 +257,89 @@ impl<'a> Session<'a> {
             output_retention,
         })
     }
+
+    /// Returns true if the negotiated session supports v2 and every bit in `cap`.
+    pub fn has_capability(&self, cap: u64) -> bool {
+        self.version >= 2 && (self.capabilities & cap) == cap
+    }
+
+    /// Read guest memory usage and PSI telemetry (`CAP_MEMORY`).
+    /// Returns `Error::Invalid` without sending if `CAP_MEMORY` was not negotiated.
+    pub fn memory_stats(&mut self) -> Result<MemoryStats, Error> {
+        match self.execute(&Request::MemoryStats {})? {
+            Response::MemoryStats {
+                total_kib,
+                available_kib,
+                free_kib,
+                buffers_kib,
+                cached_kib,
+                reclaimable_kib,
+                psi_some_avg10_x100,
+                psi_full_avg10_x100,
+            } => Ok(MemoryStats {
+                total_kib,
+                available_kib,
+                free_kib,
+                buffers_kib,
+                cached_kib,
+                reclaimable_kib,
+                psi_some_avg10_x100,
+                psi_full_avg10_x100,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Reclaim guest page cache and slab memory (`CAP_MEMORY`).
+    /// `drop_caches` must be in `0..=3`. Returns `Error::Invalid` before sending if
+    /// `CAP_MEMORY` was not negotiated or `drop_caches > 3`.
+    pub fn memory_reclaim(
+        &mut self,
+        sync_first: bool,
+        drop_caches: u8,
+        compact: bool,
+    ) -> Result<MemoryReclaimed, Error> {
+        match self.execute(&Request::MemoryReclaim {
+            sync_first,
+            drop_caches,
+            compact,
+        })? {
+            Response::MemoryReclaimed {
+                reclaimed_kib,
+                available_after_kib,
+            } => Ok(MemoryReclaimed {
+                reclaimed_kib,
+                available_after_kib,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Synchronize guest `CLOCK_REALTIME` to host Unix nanoseconds (`CAP_POWER`).
+    /// Returns the guest wall clock in Unix nanoseconds after synchronization, or
+    /// `Error::Invalid` before sending if `CAP_POWER` was not negotiated.
+    pub fn sync_clock(&mut self, host_unix_ns: u64) -> Result<u64, Error> {
+        match self.execute(&Request::SyncClock { host_unix_ns })? {
+            Response::ClockSynced { guest_unix_ns } => Ok(guest_unix_ns),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Flush optional filesystem buffers and request graceful guest-agent exit (`CAP_POWER`).
+    /// Returns `Error::Invalid` before sending if `CAP_POWER` was not negotiated.
+    pub fn shutdown(&mut self, sync_first: bool) -> Result<(), Error> {
+        match self.execute(&Request::Shutdown { sync_first })? {
+            Response::ShuttingDown {} => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 impl GuestClient for Session<'_> {
     fn execute(&mut self, req: &Request) -> Result<Response, Error> {
+        let required = req.required_capability();
+        if required != 0 && !self.has_capability(required) {
+            return Err(Error::Invalid);
+        }
         let handle = match req {
             Request::Start { handle, .. }
             | Request::Signal { handle, .. }
@@ -233,7 +347,15 @@ impl GuestClient for Session<'_> {
             | Request::Output { handle, .. }
             | Request::Release { handle } => Some(handle),
             Request::Hello { .. } => return Err(Error::Invalid),
-            Request::Facts {} | Request::List {} => None,
+            Request::MemoryReclaim { drop_caches, .. } if *drop_caches > 3 => {
+                return Err(Error::Invalid);
+            }
+            Request::Facts {}
+            | Request::List {}
+            | Request::MemoryStats {}
+            | Request::MemoryReclaim { .. }
+            | Request::Shutdown { .. }
+            | Request::SyncClock { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

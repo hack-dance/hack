@@ -1,7 +1,7 @@
 #![cfg(unix)]
 use hack_vm_protocol::{
-    Error, Frame, Handle, Request, Response, VERSION,
-    client::{Exchange, GuestClient, Session},
+    CAP_MEMORY, CAP_POWER, Error, Frame, Handle, Request, Response, VERSION,
+    client::{Exchange, GuestClient, MemoryReclaimed, MemoryStats, Session},
     read_frame, write_frame,
 };
 use std::{
@@ -13,6 +13,9 @@ use std::{
 
 const UUID: &str = "12345678-0000-4000-a000-000000000001";
 fn welcome(s: &mut UnixStream, version: u16) {
+    welcome_with_caps(s, version, 0);
+}
+fn welcome_with_caps(s: &mut UnixStream, version: u16, capabilities: u64) {
     let hello = read_frame::<Request>(&mut *s).unwrap();
     assert!(matches!(
         hello,
@@ -32,7 +35,7 @@ fn welcome(s: &mut UnixStream, version: u16) {
         true,
         &Response::Welcome {
             version,
-            capabilities: 0,
+            capabilities,
             max_frame: 65536,
             max_jobs: 16,
             output_retention: 65536,
@@ -135,7 +138,7 @@ fn stalled_and_partial_frames_have_distinct_errors() {
 }
 #[test]
 fn incompatible_selection_or_reply_channel_is_refused() {
-    for version in [1, 2] {
+    for version in [1, VERSION + 1] {
         let (host, mut peer) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             welcome(&mut peer, version);
@@ -144,7 +147,7 @@ fn incompatible_selection_or_reply_channel_is_refused() {
                 write_frame(&mut peer, 99, true, &Response::Ack {}).unwrap();
             }
         });
-        let session = Session::offer(&host, Duration::from_secs(2), (1, 2), u64::MAX);
+        let session = Session::offer(&host, Duration::from_secs(2), (1, VERSION + 1), u64::MAX);
         if version == 1 {
             let mut session = session.unwrap();
             assert_eq!(session.execute(&Request::List {}), Err(Error::Invalid));
@@ -241,6 +244,196 @@ fn readiness_requires_facts_from_the_negotiated_guest() {
         } else {
             assert!(matches!(session, Err(Error::Invalid)));
         }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn v2_client_negotiates_v1_and_refuses_v2_rpcs_before_sending() {
+    let (host, mut guest) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        // v1 server ignores offered v2 capabilities and replies with version 1, capabilities 0.
+        welcome(&mut guest, 1);
+        // Client refuses all v2 calls locally without sending frames; only List arrives on channel 1.
+        let req = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            req,
+            Frame {
+                channel: 1,
+                end: true,
+                message: Request::List {}
+            }
+        );
+        write_frame(&mut guest, 1, true, &Response::Handles { handles: vec![] }).unwrap();
+    });
+    let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+    assert_eq!(session.version, 1);
+    assert_eq!(session.capabilities, 0);
+    assert!(!session.has_capability(CAP_MEMORY));
+    assert!(!session.has_capability(CAP_POWER));
+
+    assert_eq!(session.memory_stats(), Err(Error::Invalid));
+    assert_eq!(session.memory_reclaim(true, 3, true), Err(Error::Invalid));
+    assert_eq!(
+        session.sync_clock(1_700_000_000_000_000_000),
+        Err(Error::Invalid)
+    );
+    assert_eq!(session.shutdown(true), Err(Error::Invalid));
+
+    // Session remained intact and consumed no channels for locally rejected v2 requests.
+    assert_eq!(
+        session.execute(&Request::List {}),
+        Ok(Response::Handles { handles: vec![] })
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn v2_session_capability_gating_and_typed_rpcs() {
+    // 1. Server advertising only CAP_MEMORY allows memory RPCs and refuses power RPCs before send.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_MEMORY);
+            let r1 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                r1,
+                Frame {
+                    channel: 1,
+                    end: true,
+                    message: Request::MemoryStats {}
+                }
+            );
+            write_frame(
+                &mut guest,
+                1,
+                true,
+                &Response::MemoryStats {
+                    total_kib: 8_388_608,
+                    available_kib: 6_291_456,
+                    free_kib: 4_194_304,
+                    buffers_kib: 131_072,
+                    cached_kib: 1_572_864,
+                    reclaimable_kib: 262_144,
+                    psi_some_avg10_x100: 125,
+                    psi_full_avg10_x100: 5,
+                },
+            )
+            .unwrap();
+            let r2 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                r2,
+                Frame {
+                    channel: 2,
+                    end: true,
+                    message: Request::MemoryReclaim {
+                        sync_first: true,
+                        drop_caches: 3,
+                        compact: true,
+                    }
+                }
+            );
+            write_frame(
+                &mut guest,
+                2,
+                true,
+                &Response::MemoryReclaimed {
+                    reclaimed_kib: 524_288,
+                    available_after_kib: 6_815_744,
+                },
+            )
+            .unwrap();
+        });
+        let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(session.version, 2);
+        assert!(session.has_capability(CAP_MEMORY));
+        assert!(!session.has_capability(CAP_POWER));
+
+        // Power calls and invalid drop_caches are rejected locally before consuming a channel.
+        assert_eq!(session.sync_clock(1234), Err(Error::Invalid));
+        assert_eq!(session.shutdown(false), Err(Error::Invalid));
+        assert_eq!(session.memory_reclaim(true, 4, false), Err(Error::Invalid));
+
+        assert_eq!(
+            session.memory_stats().unwrap(),
+            MemoryStats {
+                total_kib: 8_388_608,
+                available_kib: 6_291_456,
+                free_kib: 4_194_304,
+                buffers_kib: 131_072,
+                cached_kib: 1_572_864,
+                reclaimable_kib: 262_144,
+                psi_some_avg10_x100: 125,
+                psi_full_avg10_x100: 5,
+            }
+        );
+        assert_eq!(
+            session.memory_reclaim(true, 3, true).unwrap(),
+            MemoryReclaimed {
+                reclaimed_kib: 524_288,
+                available_after_kib: 6_815_744,
+            }
+        );
+        server.join().unwrap();
+    }
+
+    // 2. Server advertising CAP_POWER allows sync_clock and shutdown while refusing memory RPCs.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_POWER);
+            let r1 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                r1,
+                Frame {
+                    channel: 1,
+                    end: true,
+                    message: Request::SyncClock {
+                        host_unix_ns: 1_765_000_000_000_000_000
+                    }
+                }
+            );
+            write_frame(
+                &mut guest,
+                1,
+                true,
+                &Response::ClockSynced {
+                    guest_unix_ns: 1_765_000_000_000_000_123,
+                },
+            )
+            .unwrap();
+            let r2 = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(
+                r2,
+                Frame {
+                    channel: 2,
+                    end: true,
+                    message: Request::Shutdown { sync_first: true }
+                }
+            );
+            write_frame(&mut guest, 2, true, &Response::ShuttingDown {}).unwrap();
+        });
+        let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert!(!session.has_capability(CAP_MEMORY));
+        assert!(session.has_capability(CAP_POWER));
+
+        assert_eq!(session.memory_stats(), Err(Error::Invalid));
+        assert_eq!(
+            session.sync_clock(1_765_000_000_000_000_000),
+            Ok(1_765_000_000_000_000_123)
+        );
+        assert_eq!(session.shutdown(true), Ok(()));
+        server.join().unwrap();
+    }
+
+    // 3. Server advertising unoffered capabilities is rejected at handshake.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_MEMORY | CAP_POWER);
+        });
+        let result = Session::offer(&host, Duration::from_secs(2), (1, 2), CAP_MEMORY);
+        assert!(matches!(result, Err(Error::Invalid)));
         server.join().unwrap();
     }
 }

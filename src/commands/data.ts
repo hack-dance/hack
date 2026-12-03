@@ -46,6 +46,7 @@ import {
   scopedHackCommand,
 } from "../lib/printed-shell-command.ts";
 import { resolveEffectiveProjectName } from "../lib/project.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   type ComposeRuntimeModel,
   resolveComposeRuntimeModel,
@@ -158,7 +159,7 @@ async function resolveDataContext(opts: {
 }) {
   requireComposeBackendForData({
     command: opts.command,
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
   });
   const project = await resolveProjectForArgs({
     ctx: opts.ctx,
@@ -400,7 +401,7 @@ const handleCleanup: CommandHandlerFor<typeof cleanupSpec> = async ({
 }) => {
   requireComposeBackendForData({
     command: "cleanup",
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
   });
   const json = args.options.json === true;
   const nonce = args.options.nonce;

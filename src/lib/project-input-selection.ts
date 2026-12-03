@@ -1,5 +1,6 @@
-import { lstat } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { constants } from "node:fs";
+import { type FileHandle, lstat, open } from "node:fs/promises";
+import { basename, dirname, resolve } from "node:path";
 import {
   HACK_PROJECT_DIR_LEGACY,
   HACK_PROJECT_DIR_PRIMARY,
@@ -17,6 +18,18 @@ import {
 } from "./value-free-diagnostic.ts";
 
 export const NATIVE_PROJECT_FILENAME = "hack.project.json";
+/**
+ * The single project file name. It is native when its JSON object has an own
+ * `schema_version` key, and legacy otherwise (including when it is not valid
+ * JSON or not a regular file), so legacy projects keep their behavior.
+ */
+export const NATIVE_CONFIG_FILENAME = PROJECT_CONFIG_FILENAME;
+/** Names a native project file may have, in selection order. */
+export const NATIVE_PROJECT_FILENAMES = [
+  NATIVE_PROJECT_FILENAME,
+  NATIVE_CONFIG_FILENAME,
+] as const;
+export type NativeProjectFilename = (typeof NATIVE_PROJECT_FILENAMES)[number];
 type ProjectDirName =
   | typeof HACK_PROJECT_DIR_PRIMARY
   | typeof HACK_PROJECT_DIR_LEGACY;
@@ -33,6 +46,11 @@ const LEGACY_FILES = [
 export interface ProjectInputSelection {
   readonly kind: "none" | "legacy" | "native" | "conflict";
   readonly projectRoot: string;
+  /**
+   * The selected native file: `.hack/hack.project.json` when present,
+   * otherwise a native `.hack/hack.config.json`, otherwise the
+   * `hack.project.json` path (absent).
+   */
   readonly nativeFile: string;
   readonly legacyFiles: readonly string[];
   readonly composeDirectories: readonly ProjectDirName[];
@@ -53,8 +71,8 @@ export class ProjectInputSelectionError extends HackCliError {
       code,
       message:
         kind === "conflict"
-          ? `${code}: Native hack.project.json and active legacy Hack inputs coexist. Reconcile them before using project commands; no input was changed.`
-          : `${code}: Native hack.project.json marks this project. Runtime/adoption support is not available yet. Use explicit hack config validate --file for offline validation.`,
+          ? `${code}: A native project file (.hack/hack.project.json, or .hack/hack.config.json with schema_version) and other Hack project inputs coexist. Keep one project file and reconcile the rest before using project commands; no input was changed.`
+          : `${code}: A native project file (.hack/hack.project.json, or .hack/hack.config.json with schema_version) marks this project. This command reads only the legacy format. Use hack config validate for the native file.`,
     });
     this.name = "ProjectInputSelectionError";
     this.code = code;
@@ -139,27 +157,29 @@ export async function inspectProjectInputsAtRoot(opts: {
   const adoption = await assertLegacyComposeAdoptionSelectionStable({
     projectRoot,
   });
-  const nativeFile = resolve(
+  const projectFile = resolve(
     projectRoot,
     HACK_PROJECT_DIR_PRIMARY,
     NATIVE_PROJECT_FILENAME
   );
+  const configFile = resolve(
+    projectRoot,
+    HACK_PROJECT_DIR_PRIMARY,
+    NATIVE_CONFIG_FILENAME
+  );
+  const projectFilePresent = await inputPresent(projectFile);
+  const configNative = await nativeConfigMarked(configFile);
+  const nativeFile =
+    !projectFilePresent && configNative ? configFile : projectFile;
   const nativePresent =
-    adoption === "active" || (await inputPresent(nativeFile));
-  const legacyFiles: string[] = [];
-  const composeDirectories: ProjectDirName[] = [];
-  for (const directory of PROJECT_DIRECTORIES) {
-    for (const name of LEGACY_FILES) {
-      const file = resolve(projectRoot, directory, name);
-      if (await inputPresent(file)) {
-        legacyFiles.push(file);
-        // Presence still conflicts with native input, but legacy discovery keeps
-        // its existing stat-based behavior for dangling Compose links.
-        if (name === PROJECT_COMPOSE_FILENAME && (await targetPresent(file))) {
-          composeDirectories.push(directory);
-        }
-      }
-    }
+    adoption === "active" || projectFilePresent || configNative;
+  const { legacyFiles, composeDirectories } = await scanLegacyInputs({
+    projectRoot,
+    nativeConfigFile: configNative ? configFile : null,
+  });
+  if (projectFilePresent && configNative) {
+    // Two native project files: neither is authoritative.
+    legacyFiles.push(configFile);
   }
   let kind: ProjectInputSelection["kind"] = "none";
   if (nativePresent) {
@@ -168,6 +188,33 @@ export async function inspectProjectInputsAtRoot(opts: {
     kind = "legacy";
   }
   return { kind, projectRoot, nativeFile, legacyFiles, composeDirectories };
+}
+
+/**
+ * Present legacy inputs at one root. `nativeConfigFile` is skipped: the
+ * single project file in the native format is not a legacy input.
+ */
+async function scanLegacyInputs(opts: {
+  readonly projectRoot: string;
+  readonly nativeConfigFile: string | null;
+}): Promise<{ legacyFiles: string[]; composeDirectories: ProjectDirName[] }> {
+  const legacyFiles: string[] = [];
+  const composeDirectories: ProjectDirName[] = [];
+  for (const directory of PROJECT_DIRECTORIES) {
+    for (const name of LEGACY_FILES) {
+      const file = resolve(opts.projectRoot, directory, name);
+      if (file === opts.nativeConfigFile || !(await inputPresent(file))) {
+        continue;
+      }
+      legacyFiles.push(file);
+      // Presence still conflicts with native input, but legacy discovery keeps
+      // its existing stat-based behavior for dangling Compose links.
+      if (name === PROJECT_COMPOSE_FILENAME && (await targetPresent(file))) {
+        composeDirectories.push(directory);
+      }
+    }
+  }
+  return { legacyFiles, composeDirectories };
 }
 
 /**
@@ -217,16 +264,25 @@ export async function assertLegacyProjectInputFamily(opts: {
   if ((await assertLegacyComposeAdoptionSelectionStable(opts)) === "active") {
     throw new ProjectInputSelectionError("native");
   }
-  // Legacy reads/writes need only one strict marker check on their common path.
-  // Full authored-family classification is needed when the marker is present.
+  // Legacy reads/writes need only the marker checks on their common path.
+  // Full authored-family classification is needed when a marker is present.
   if (
-    !(await inputPresent(
-      resolve(
-        opts.projectRoot,
-        HACK_PROJECT_DIR_PRIMARY,
-        NATIVE_PROJECT_FILENAME
-      )
-    ))
+    !(
+      (await inputPresent(
+        resolve(
+          opts.projectRoot,
+          HACK_PROJECT_DIR_PRIMARY,
+          NATIVE_PROJECT_FILENAME
+        )
+      )) ||
+      (await nativeConfigMarked(
+        resolve(
+          opts.projectRoot,
+          HACK_PROJECT_DIR_PRIMARY,
+          NATIVE_CONFIG_FILENAME
+        )
+      ))
+    )
   ) {
     return;
   }
@@ -284,4 +340,88 @@ async function inputPresent(path: string): Promise<boolean> {
     }
     throw projectInputAccessFault(error);
   }
+}
+
+/**
+ * Whether `.hack/hack.config.json` is in the native format: a regular file
+ * (links followed, as legacy readers do) whose JSON is an object with an own
+ * `schema_version` key. Absence, a non-regular entry, an unreadable file,
+ * invalid JSON or a non-object stays legacy and never throws here: the
+ * legacy presence scan still classifies the entry with its existing access
+ * rules, and the legacy reader keeps reporting its contents as before.
+ * Native acquisition later applies its own strict, no-follow file checks.
+ */
+export async function nativeConfigMarked(path: string): Promise<boolean> {
+  const text = await readBoundedText(path);
+  if (text === null) {
+    return false;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  return isRecord(parsed) && Object.hasOwn(parsed, "schema_version");
+}
+
+/**
+ * Native project documents are at most 1 MiB (the compiler's input limit). A
+ * larger, unreadable or non-regular entry is not read past that bound and
+ * stays legacy here; native acquisition refuses an oversized document itself.
+ */
+const NATIVE_CONFIG_MARKER_LIMIT = 1024 * 1024;
+
+async function readBoundedText(path: string): Promise<string | null> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > NATIVE_CONFIG_MARKER_LIMIT) {
+      return null;
+    }
+    const buffer = Buffer.alloc(NATIVE_CONFIG_MARKER_LIMIT + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        size,
+        buffer.length - size,
+        size
+      );
+      if (bytesRead === 0) {
+        break;
+      }
+      size += bytesRead;
+    }
+    if (size > NATIVE_CONFIG_MARKER_LIMIT) {
+      return null;
+    }
+    return buffer.subarray(0, size).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/** The selected native file's name (`hack.project.json` or `hack.config.json`). */
+export function nativeProjectFilename(
+  selection: Pick<ProjectInputSelection, "nativeFile">
+): NativeProjectFilename {
+  return basename(selection.nativeFile) === NATIVE_CONFIG_FILENAME
+    ? NATIVE_CONFIG_FILENAME
+    : NATIVE_PROJECT_FILENAME;
+}
+
+/**
+ * The native project file at an exact root, or null when the root is not a
+ * native project. For name and display reads only: execution acquires bytes
+ * through the strict native input boundary instead.
+ */
+export async function nativeProjectFileAtRoot(opts: {
+  readonly projectRoot: string;
+}): Promise<string | null> {
+  const selected = await inspectProjectInputsAtRoot(opts);
+  return selected.kind === "native" ? selected.nativeFile : null;
 }

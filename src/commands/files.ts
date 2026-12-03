@@ -9,6 +9,7 @@ import { optBranch, optJson, optPath, optProject } from "../cli/options.ts";
 import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { readProjectConfig } from "../lib/project.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { readServiceFiles } from "../lib/service-files.ts";
 import { TARGET_SERVICE_PATTERN } from "../lib/target-inspect.ts";
 import {
@@ -60,7 +61,7 @@ async function runFiles(
       message: "Provide a Compose service name and a container path.",
     });
   }
-  if (process.env.HACK_RUNTIME_BACKEND === "native") {
+  if (activeRuntimeEngine().engine === "native") {
     throw new HackCliError({
       code: "E_NATIVE_PROJECT_UNSUPPORTED",
       message: "Files are available for running Compose services.",

@@ -7,9 +7,9 @@ on:
         description: 'Release tag (e.g., v0.1.0)'
         required: false
       channel:
-        description: Stable on main, prerelease on next, desktop-dry-run on either protected branch
+        description: Stable on main, prerelease on next, desktop-dry-run on either protected branch, stable-dry-run builds and signs without publishing
         type: choice
-        options: [stable, prerelease, desktop-dry-run]
+        options: [stable, prerelease, desktop-dry-run, stable-dry-run]
         default: stable
       prerelease_version:
         description: 'Candidate version, or version to package for desktop-dry-run'
@@ -67,7 +67,9 @@ jobs:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
   plan-stable:
-    if: ${{ github.event_name == 'push' || inputs.channel == 'stable' }}
+    # Also plans stable-dry-run, so build has one upstream job and the publish
+    # jobs below never sit behind a skipped one.
+    if: ${{ github.event_name == 'push' || inputs.channel == 'stable' || inputs.channel == 'stable-dry-run' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -89,13 +91,23 @@ jobs:
         env:
           RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
           RELEASE_TAG_INPUT: ${{ inputs.tag }}
-        run: bun scripts/prerelease-plan.ts stable
+        run: |
+          set -euo pipefail
+          if [[ $RELEASE_CHANNEL == stable-dry-run ]]; then
+            tag=${RELEASE_TAG_INPUT:-v5.0.0}
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
+          else
+            bun scripts/prerelease-plan.ts stable
+          fi
       - name: Resolve the release source
         id: source
         env:
+          RELEASE_CHANNEL: ${{ inputs.channel || 'stable' }}
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+          # A dry run packages the dispatched commit, never an existing tag.
+          if [[ $RELEASE_CHANNEL != stable-dry-run ]] && git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
             revision=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
           else
             revision=$GITHUB_SHA
@@ -143,6 +155,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.plan-stable.outputs.revision }}
+          persist-credentials: false
       - name: Setup Bun
         uses: oven-sh/setup-bun@v1
         with:
@@ -150,13 +163,61 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Verify the pinned VM provider
+        if: matrix.os == 'macos-15'
+        run: |
+          mkdir "$RUNNER_TEMP/stable-provider"
+          bash scripts/stage-stable-native-provider.sh "$RUNNER_TEMP/stable-provider"
+      - name: Install native guest toolchain
+        if: matrix.os == 'macos-15'
+        run: rustup target add aarch64-unknown-linux-musl
+      - name: Set up mise for the pinned Zig build
+        if: matrix.os == 'macos-15'
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4
+        with:
+          version: '2026.11.14'
+          install: false
+          add_shims_to_path: false
+          cache: false
+          env: false
+      - name: Build the native runtime
+        if: matrix.os == 'macos-15'
+        run: |
+          set -euo pipefail
+          sh scripts/mise-install-retry.sh zig
+          zig_dir=$(MISE_OFFLINE=1 mise where zig)
+          export PATH="$zig_dir/bin:$PATH"
+          scripts/build-native-candidate.sh "$RUNNER_TEMP/stable-native" --runtime-only
+          mv "$RUNNER_TEMP/stable-provider/native-provider.tar.gz" "$RUNNER_TEMP/stable-native/"
+      - name: Build the Apple Silicon release with the native runtime
+        if: matrix.os == 'macos-15'
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun run build:release "--version=$RELEASE_VERSION" --skip-tests "--native-bundle=$RUNNER_TEMP/stable-native"
+      - name: Sign and notarize the Apple Silicon release
+        if: matrix.os == 'macos-15'
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash scripts/sign-stable-native.sh "dist/release/hack-$RELEASE_VERSION-release"
+      - name: Repack and verify the signed Apple Silicon archive
+        if: matrix.os == 'macos-15'
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: |
+          bun -e 'import { finalizeStableNativeArchive } from "./scripts/build-release.ts"; await finalizeStableNativeArchive("dist/release", process.env.RELEASE_VERSION)'
+          bash scripts/check-stable-native-archive.sh "dist/release/hack-$RELEASE_VERSION-darwin-arm64.tar.gz"
       - name: Build release artifacts
-        if: ${{ !matrix.skip_tests }}
+        if: ${{ matrix.os != 'macos-15' && !matrix.skip_tests }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun run build:release "--version=$RELEASE_VERSION"
       - name: Build release artifacts (skip tests)
-        if: ${{ matrix.skip_tests }}
+        if: ${{ matrix.os != 'macos-15' && matrix.skip_tests }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun run build:release "--version=$RELEASE_VERSION" --skip-tests
@@ -164,7 +225,16 @@ jobs:
         run: bun scripts/check-release-config-compiler.ts dist/release
       - name: Qualify installed lifecycle supervisor
         run: bun scripts/check-release-lifecycle-supervisor.ts dist/release
+      - name: Retain signed stable Apple Silicon dry-run artifacts
+        if: ${{ matrix.os == 'macos-15' && inputs.channel == 'stable-dry-run' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hack-stable-darwin-arm64-dry-run
+          path: dist/release/hack-*-darwin-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - name: Stage qualified CLI downloads
+        if: ${{ inputs.channel != 'stable-dry-run' }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
           INCLUDE_INSTALLERS: ${{ matrix.upload_install }}
@@ -177,6 +247,7 @@ jobs:
               "hack-$RELEASE_VERSION-codex-install.sh" hack-codex-install.sh "$RUNNER_TEMP/cli/"
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ inputs.channel != 'stable-dry-run' }}
         with:
           name: stable-cli-${{ matrix.os }}
           path: ${{ runner.temp }}/cli/

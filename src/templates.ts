@@ -27,6 +27,7 @@ import {
 } from "./constants.ts";
 import { parseDefaultDomain } from "./lib/default-domain.ts";
 import { PROXY_PORTS, renderProxyPortMapping } from "./lib/proxy-bind.ts";
+import { ENGINE_VALUES } from "./lib/runtime-engine.ts";
 import projectPrivateFiles from "./project-private-files.json";
 
 /**
@@ -667,6 +668,15 @@ export function renderProjectConfigSchemaJson(): string {
     },
     properties: {
       $schema: { type: "string" },
+      runtime: {
+        type: "object",
+        properties: {
+          engine: {
+            enum: ENGINE_VALUES,
+            description: "Runtime engine. Native is an Apple Silicon preview.",
+          },
+        },
+      },
       min_cli_version: {
         type: "string",
         description: "Minimum Hack CLI SemVer for this project.",

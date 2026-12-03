@@ -70,6 +70,13 @@ test("pretty log reads a leading plain-text level word", () => {
     ["[warn] cache miss", "[WARN] [api] cache miss"],
     ["INFO listening on :3000", "[INFO] [api] listening on :3000"],
     ["DEBUG - tick", "[DEBUG] [api] tick"],
+    // The message keeps its own leading punctuation.
+    [
+      "ERROR: -42 returned by upstream",
+      "[ERROR] [api] -42 returned by upstream",
+    ],
+    ["[warn] --insecure was supplied", "[WARN] [api] --insecure was supplied"],
+    ["INFO: ::1 accepted connection", "[INFO] [api] ::1 accepted connection"],
   ];
   for (const [payload, expected] of cases) {
     const out = formatDockerComposeLogLineForTests({

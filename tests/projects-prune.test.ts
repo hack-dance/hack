@@ -286,7 +286,7 @@ test("prune removes missing worktree records of a project that stays", async () 
       path: entry.worktree.path,
     })),
   });
-  expect(removed).toBe(1);
+  expect(removed).toEqual([{ id: "live00000001", path: gone }]);
   const after = await readProjectsRegistry();
   expect(after.projects).toHaveLength(1);
   expect(after.projects[0]?.worktrees?.map((w) => w.path)).toEqual([kept]);
@@ -323,9 +323,41 @@ test("a worktree restored after the preview keeps its record", async () => {
       path: entry.worktree.path,
     })),
   });
-  expect(removed).toBe(0);
+  expect(removed).toEqual([]);
   const after = await readProjectsRegistry();
   expect(after.projects[0]?.worktrees?.map((w) => w.path)).toEqual([back]);
+});
+
+test("prune reports only the worktree records it actually removed", async () => {
+  const liveRoot = await createLiveRepo("live-repo-reported");
+  const root = requireFixtureRoot(tempDir, "projects-prune fixture");
+  const back = join(root, "gone", "live-repo-wt-reported-back");
+  const gone = join(root, "gone", "live-repo-wt-reported-gone");
+  const live: RegisteredProject = {
+    ...buildRegistration({
+      id: "live00000003",
+      name: "live-reported",
+      repoRoot: liveRoot,
+    }),
+    worktrees: [
+      { path: back, branch: "back", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+      { path: gone, branch: "gone", lastSeenAt: "2026-01-01T00:00:00.000Z" },
+    ],
+  };
+  await writeRegistry([live]);
+  const worktrees = await findMissingWorktreeRecords({
+    projects: (await readProjectsRegistry()).projects,
+  });
+  expect(worktrees).toHaveLength(2);
+
+  // One checkout comes back between the preview and the confirmed prune.
+  await mkdir(back, { recursive: true });
+  const removed = await __testOnlyProjectsCommand.applyPrune({
+    candidates: [],
+    worktrees,
+    orphaned: [],
+  });
+  expect(removed.worktrees.map((entry) => entry.worktree.path)).toEqual([gone]);
 });
 
 test("a project being pruned contributes no separate worktree records", async () => {

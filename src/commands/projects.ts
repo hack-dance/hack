@@ -362,15 +362,22 @@ async function applyPrune(opts: {
   readonly candidates: readonly PruneRegistryCandidate[];
   readonly worktrees: readonly MissingWorktreeRecord[];
   readonly orphaned: readonly OrphanedRuntimeProject[];
-}): Promise<readonly PruneRegistryCandidate[]> {
-  if (opts.worktrees.length > 0) {
-    await removeWorktreeRecords({
-      records: opts.worktrees.map((entry) => ({
-        id: entry.project.id,
-        path: entry.worktree.path,
-      })),
-    });
-  }
+}): Promise<{
+  readonly registry: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
+}> {
+  // Only the records the under-lock recheck actually removed: a checkout
+  // restored after the preview keeps its record and is not reported.
+  const { removed: removedPaths } = await removeWorktreeRecords({
+    records: opts.worktrees.map((entry) => ({
+      id: entry.project.id,
+      path: entry.worktree.path,
+    })),
+  });
+  const gone = new Set(removedPaths.map((r) => `${r.id}\0${r.path}`));
+  const worktrees = opts.worktrees.filter((entry) =>
+    gone.has(`${entry.project.id}\0${entry.worktree.path}`)
+  );
   const { removed } = await removeProjectsById({
     ids: opts.candidates.map((entry) => entry.project.id),
     onlyMissingRoots: true,
@@ -379,7 +386,13 @@ async function applyPrune(opts: {
     const ids = opts.orphaned.flatMap((entry) => entry.containerIds);
     await removeContainerIds(ids);
   }
-  return removed.map((project) => ({ project, reason: "missing repo root" }));
+  return {
+    registry: removed.map((project) => ({
+      project,
+      reason: "missing repo root" as const,
+    })),
+    worktrees,
+  };
 }
 
 /**
@@ -459,14 +472,14 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
         data: {
           runtimeOk: runtimeResult.ok,
           runtimeError: runtimeResult.ok ? null : (runtimeResult.error ?? null),
-          removedRegistryEntries: removed.map((entry) => ({
+          removedRegistryEntries: removed.registry.map((entry) => ({
             id: entry.project.id,
             name: entry.project.name,
             repoRoot: entry.project.repoRoot,
             projectDir: entry.project.projectDir,
             reason: entry.reason,
           })),
-          removedWorktreeRecords: worktrees.map((entry) => ({
+          removedWorktreeRecords: removed.worktrees.map((entry) => ({
             id: entry.project.id,
             name: entry.project.name,
             path: entry.worktree.path,
@@ -529,8 +542,8 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     title: "Prune complete",
     tone: "success",
     lines: [
-      `Registry entries removed: ${removed.length}`,
-      `Worktree records removed: ${worktrees.length}`,
+      `Registry entries removed: ${removed.registry.length}`,
+      `Worktree records removed: ${removed.worktrees.length}`,
       `Orphaned containers removed: ${orphanedContainerCount}`,
     ],
   });
@@ -1936,6 +1949,7 @@ export const __testOnlyProjectsCommand = {
   filterPruneRuntimeProjects,
   collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
+  applyPrune,
 };
 
 /**

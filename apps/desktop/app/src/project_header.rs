@@ -624,6 +624,22 @@ impl HackApp {
             .find(|row| row.key.project == d.name)
             .map_or(0, |row| 1 + row.branches.len());
         let uncommitted = self.uncommitted_count();
+        // A worktree without an instance is only reachable from Config's
+        // own checkout picker.
+        let checkout_picker = (active == crate::config_view::TAB
+            && list
+                .running
+                .iter()
+                .chain(&list.stopped)
+                .find(|row| row.key.project == d.name)
+                .is_some_and(|row| !row.unaddressed_worktrees.is_empty()))
+        .then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .child(self.config_checkout_picker(cx))
+        });
         let mut row = div()
             .id("project-tabs")
             .h(px(TAB_ROW))
@@ -710,6 +726,7 @@ impl HackApp {
         }
         let open = self.files_panel_open;
         row.child(div().flex_1())
+            .children(checkout_picker)
             .child(
                 div()
                     .flex_none()

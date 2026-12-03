@@ -435,6 +435,11 @@ impl HackApp {
         if !self.live || root.as_os_str().is_empty() {
             return;
         }
+        // A clean draft for a link that now leads elsewhere is simply read
+        // again; a dirty one stays, and its dock offers Reopen.
+        self.config
+            .buffers
+            .retain(|_, buffer| buffer.is_dirty() || !buffer.moved());
         if let Some(file) = cached_file(&root, |file| self.config.buffers.contains_key(file)) {
             self.config.file = file;
             self.config.load = Load::Ready;
@@ -755,7 +760,7 @@ impl HackApp {
             }
             Err(SaveError::Moved) => {
                 self.config.error = Some(format!(
-                    "{} now points to a different file. Reopen Config to edit it.",
+                    "{} now points to a different file. Nothing was saved.",
                     self.config.file_name()
                 ));
             }
@@ -766,6 +771,24 @@ impl HackApp {
                 ));
             }
         }
+        cx.notify();
+    }
+
+    /// Load the file a re-pointed link now leads to. The edits made to the
+    /// old file are copied to the clipboard as a patch first.
+    fn reopen_moved_config(&mut self, cx: &mut Context<Self>) {
+        let file = self.config.file.clone();
+        if let Some(buffer) = self.config.buffers.remove(&file)
+            && buffer.is_dirty()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(buffer.edits_as_patch()));
+            self.config.copied_edits = true;
+        }
+        // The dock then says "Reloaded … · your edits were copied as a patch".
+        self.config.reloaded_at = Some(SystemTime::now());
+        self.config.error = None;
+        self.config.editor = None;
+        self.open_config(cx);
         cx.notify();
     }
 
@@ -1887,6 +1910,14 @@ impl HackApp {
                     .children(pane.error.clone().map(|error| error_line(error, ui)))
                     .children(check.filter(|_| errors == 0).map(|check| muted(check, ui)))
                     .child(div().flex_1())
+                    .when(buffer.moved(), |dock| {
+                        dock.child(
+                            action_button("config-reopen", Glyph::FileText, "Reopen", true, ui)
+                                .w(DOCK_BUTTON_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| app.reopen_moved_config(cx))),
+                        )
+                    })
                     .child(
                         action_button("config-revert", Glyph::Restart, "Revert", true, ui)
                             .w(DOCK_BUTTON_W)

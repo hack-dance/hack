@@ -240,6 +240,12 @@ impl Buffer {
         }
     }
 
+    /// The path now leads to a different existing file than the one opened
+    /// (a re-pointed link). Saving refuses; the app reopens the new file.
+    pub fn moved(&self) -> bool {
+        fs::canonicalize(&self.path).is_ok_and(|target| target != self.target)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -1305,6 +1311,7 @@ mod tests {
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&other, &link).unwrap();
         assert!(matches!(buffer.save(), Err(SaveError::Moved)));
+        assert!(buffer.moved());
         assert_eq!(fs::read_to_string(&other).unwrap(), ODD);
         assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
     }

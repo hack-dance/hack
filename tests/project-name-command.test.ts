@@ -299,7 +299,7 @@ for (const scoped of [false, true]) {
   test(`real prune refuses registry and runtime alias collisions without deleting (scoped=${scoped})`, async () => {
     const second = await fixture.createProject("other", "my-app");
     await fixture.writeRegistry([target.entry, second.entry]);
-    await rm(second.project.projectDir, { recursive: true });
+    await rm(second.project.projectRoot, { recursive: true });
     const calls = await stubDocker([
       { name: "my_app", directory: join(fixture.root, "missing", ".hack") },
     ]);
@@ -322,7 +322,7 @@ for (const scoped of [false, true]) {
   test(`real prune cross-checks runtime alias checkout ownership before any effects (scoped=${scoped})`, async () => {
     await fixture.writeRegistry([{ ...target.entry, name: "my-app" }]);
     // Both registry and container would otherwise be stale-prune candidates.
-    await rm(target.project.projectDir, { recursive: true });
+    await rm(target.project.projectRoot, { recursive: true });
     const calls = await stubDocker([
       { name: "my_app", directory: join(fixture.root, "independent", ".hack") },
     ]);
@@ -374,7 +374,7 @@ for (const scoped of [false, true]) {
 for (const directoryKind of ["foreign", "missing"] as const) {
   test(`real prune rejects a hidden same-name container with ${directoryKind} ownership`, async () => {
     await fixture.writeRegistry([{ ...target.entry, name: "my-app" }]);
-    await rm(target.project.projectDir, { recursive: true });
+    await rm(target.project.projectRoot, { recursive: true });
     const calls = await stubDocker([
       { name: "my_app", directory: target.project.projectDir },
       {
@@ -423,7 +423,7 @@ for (const checkout of ["primary", "worktree"] as const) {
           : {}),
       },
     ]);
-    await rm(target.project.projectDir, { recursive: true });
+    await rm(target.project.projectRoot, { recursive: true });
     const calls = await stubDocker([
       {
         name: checkout === "worktree" ? "my_app--feature" : "my_app",
@@ -443,7 +443,10 @@ for (const checkout of ["primary", "worktree"] as const) {
     expect(result.code, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({
       ok: true,
-      data: { removedContainerCount: 1 },
+      data: {
+        removedContainerCount: 1,
+        removedRegistryEntries: [{ id: target.entry.id }],
+      },
     });
     expect((await calls()).at(-1)).toEqual([
       "rm",
@@ -455,6 +458,32 @@ for (const checkout of ["primary", "worktree"] as const) {
     ).toEqual([]);
   });
 }
+
+test("real prune removes an orphaned alias but keeps its live checkout registered", async () => {
+  const entry = { ...target.entry, name: "my-app" };
+  await fixture.writeRegistry([entry]);
+  await rm(target.project.projectDir, { recursive: true });
+  const calls = await stubDocker([
+    { name: "my_app", directory: target.project.projectDir },
+  ]);
+
+  const result = await invoke([
+    "projects",
+    "prune",
+    "--json",
+    "--project",
+    "my-app",
+  ]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).data).toMatchObject({
+    removedContainerCount: 1,
+    removedRegistryEntries: [],
+  });
+  expect((await calls()).at(-1)).toEqual(["rm", "-f", "synthetic-container-0"]);
+  expect(
+    JSON.parse(await readFile(fixture.registryPath, "utf8")).projects
+  ).toEqual([entry]);
+});
 
 test("real prune refuses a grouped live worktree even when the aggregate primary is stale", async () => {
   const liveWorktree = await fixture.createProject("live-worktree", "my_app");
@@ -471,7 +500,7 @@ test("real prune refuses a grouped live worktree even when the aggregate primary
       ],
     },
   ]);
-  await rm(target.project.projectDir, { recursive: true });
+  await rm(target.project.projectRoot, { recursive: true });
   const calls = await stubDocker([
     { name: "my_app", directory: target.project.projectDir },
     { name: "my_app", directory: liveWorktree.project.projectDir },

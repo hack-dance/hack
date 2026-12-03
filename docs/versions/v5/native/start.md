@@ -204,7 +204,11 @@ the owner retires the ports it has already published. HTTPS requests can succeed
 Once HTTPS is ready for a project, starting or stopping another project in the
 same native home leaves its routes available.
 
-If the VM provider exits unexpectedly, run `hack up -d` again to recover the
+If `ps` reports `process_identity_unavailable`, it could not verify service status.
+Run `"$CANDIDATE" doctor` to inspect the pool. If the VM exited,
+`"$CANDIDATE" native recover` recovers the selected home.
+
+If the VM provider exits unexpectedly, run `"$CANDIDATE" up -d` again to recover the
 project with its data retained. The new start owns the replacement boot and
 keeps its HTTPS routes and loopback ports served after recovery.
 

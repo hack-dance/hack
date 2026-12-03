@@ -1755,7 +1755,7 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
       {
         if?: string;
         uses?: string;
-        secrets?: string;
+        secrets?: Record<string, string>;
         steps?: Array<{ run?: string }>;
       }
     >;
@@ -1771,7 +1771,13 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
   expect(release.jobs.prerelease?.if).toContain(
     "inputs.channel == 'prerelease'"
   );
-  expect(release.jobs.prerelease?.secrets).toBeUndefined();
+  expect(release.jobs.prerelease?.secrets).toEqual({
+    APPLE_CERTIFICATE_P12: "${{ secrets.APPLE_CERTIFICATE_P12 }}",
+    APPLE_CERTIFICATE_PASSWORD: "${{ secrets.APPLE_CERTIFICATE_PASSWORD }}",
+    APPLE_ID: "${{ secrets.APPLE_ID }}",
+    APPLE_ID_PASSWORD: "${{ secrets.APPLE_ID_PASSWORD }}",
+    APPLE_TEAM_ID: "${{ secrets.APPLE_TEAM_ID }}",
+  });
   expect(release.jobs["create-release"]?.if).toContain(
     "inputs.channel == 'stable'"
   );

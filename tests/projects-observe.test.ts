@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DAEMON_CLI_VERSION } from "../src/daemon/client.ts";
 import { machineData } from "./helpers/machine-output.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -344,4 +345,87 @@ test("published plain projects JSON retains its unwrapped shape", async () => {
   expect(payload).not.toHaveProperty("ok");
   expect(payload).not.toHaveProperty("data");
   expect(payload).not.toHaveProperty("schema");
+});
+
+test("plain projects lists missing checkouts even with a live namesake or stale daemon snapshot", async () => {
+  cwd = root;
+  const live = await project("twin");
+  const removed = { ...(await project("gone")), name: live.name };
+  await rm(removed.repoRoot, { recursive: true });
+  await writeFile(
+    registry,
+    JSON.stringify({ version: 1, projects: [removed, live] })
+  );
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  let requests = 0;
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch(request) {
+      if (new URL(request.url).pathname === "/v1/status") {
+        return Response.json({ version: DAEMON_CLI_VERSION });
+      }
+      requests++;
+      return Response.json({
+        projects: [removed, live].map((p) => ({
+          project_id: p.id,
+          repo_root: p.repoRoot,
+          name: p.name,
+          status: "running",
+        })),
+      });
+    },
+  });
+  try {
+    for (const flags of [[], ["--no-daemon", "--summary"]]) {
+      const result = await run(["--json", ...flags], { OFFLINE: "1" });
+      expect(result.code, result.stderr).toBe(0);
+      const rows = JSON.parse(result.stdout).projects;
+      expect(rows).toContainEqual(
+        expect.objectContaining({ project_id: removed.id, status: "missing" })
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({ project_id: live.id, status: "unknown" })
+      );
+    }
+    expect(requests).toBeGreaterThan(0);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a cached missing project directory under a live root avoids another engine read", async () => {
+  cwd = root;
+  const live = await project("no-config");
+  await rm(live.projectDir, { recursive: true });
+  await writeFile(registry, JSON.stringify({ version: 1, projects: [live] }));
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch: (request) =>
+      new URL(request.url).pathname === "/v1/status"
+        ? Response.json({ version: DAEMON_CLI_VERSION })
+        : Response.json({
+            projects: [
+              {
+                project_id: live.id,
+                name: live.name,
+                repo_root: live.repoRoot,
+                status: "missing",
+              },
+            ],
+          }),
+  });
+  try {
+    const result = await run(["--json"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).projects[0]).toMatchObject({
+      project_id: live.id,
+      status: "missing",
+    });
+    expect(await Bun.file(join(root, "calls")).exists()).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
 });

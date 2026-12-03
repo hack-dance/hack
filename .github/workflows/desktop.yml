@@ -1,6 +1,7 @@
 # Hack desktop app (HACK-2214): unsupported preview.
-# Separate from the default gates and the release workflow, and not a
-# required check. Linux and macOS builds plus isolated workspace tests.
+# Separate from the default gates and not a required check. Linux and macOS
+# builds plus isolated workspace tests. Desktop release packaging and signing
+# run separately in desktop-release.yml.
 # Each job installs the toolchain from apps/desktop/rust-toolchain.toml.
 name: Desktop app
 

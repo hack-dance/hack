@@ -2197,7 +2197,7 @@ hack resources remove <id> [options]
 
 ## `hack native`
 
-Set up or recover the opt-in native runtime
+Set up or recover the native runtime
 
 ### Usage
 
@@ -2210,6 +2210,7 @@ hack native <subcommand> [options]
 | Command | Summary |
 | --- | --- |
 | `hack native setup` | Download and prepare the pinned native runtime for this home |
+| `hack native prepare-share` | Prepare a project folder for the native pool's next boot |
 | `hack native recover` | Recover this home's native runtime after an interrupted or failed start |
 | `hack native temp-aliases` | List dangling native provider HOME aliases |
 | `hack native disk-usage` | Show host disk usage for the selected native home |
@@ -2248,6 +2249,28 @@ Verifies and resumes pinned downloads without starting a VM: the VM provider, th
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
+## `hack native prepare-share`
+
+Prepare a project folder for the native pool's next boot
+
+### Usage
+
+```bash
+hack native prepare-share [options]
+```
+
+Add this checkout's granted source share to an existing development pool without starting its services. Stops a running pool only if it is idle and the share is missing. Run once per additional folder before starting the projects together.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--json` | Output JSON (machine-readable) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
 ## `hack native recover`
 
 Recover this home's native runtime after an interrupted or failed start
@@ -2258,7 +2281,7 @@ Recover this home's native runtime after an interrupted or failed start
 hack native recover [options]
 ```
 
-Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind, records the stopped state, and then a normal hack up starts again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
+Runs the runtime's own recovery for this native home: it proves what a failed or interrupted start left behind and records the stopped state so you can start the project again. It never adopts or deletes data it cannot prove. --json passes the runtime result through unchanged.
 
 ### Options
 

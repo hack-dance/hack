@@ -304,6 +304,15 @@ impl Buffer {
         self.draft != self.base || self.overwrite.is_some()
     }
 
+    /// The file was deleted, or Recreate is armed for it.
+    pub fn recreating(&self) -> bool {
+        self.deleted
+            || self
+                .overwrite
+                .as_ref()
+                .is_some_and(|overwrite| overwrite.expected.is_none())
+    }
+
     /// Keep mine (or Recreate) is armed: the next save replaces what is on
     /// disk now.
     pub fn overwrite_armed(&self) -> bool {

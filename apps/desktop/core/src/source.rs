@@ -488,7 +488,10 @@ pub trait Source: Send + Sync {
 
     /// Whether Config may write into this checkout: the same trust gate
     /// every other project action uses. `Err` carries a calm reason.
-    fn config_trust(&self, _root: &Path) -> Result<(), String> {
+    /// `recreating`: the open config was deleted and the user is recreating
+    /// it, so the marker the CLI selects by may be missing; ownership and
+    /// permission checks still apply.
+    fn config_trust(&self, _root: &Path, _recreating: bool) -> Result<(), String> {
         Ok(())
     }
 
@@ -2830,8 +2833,8 @@ impl Source for LiveSource {
         crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
     }
 
-    fn config_trust(&self, root: &Path) -> Result<(), String> {
-        config_trust(root)
+    fn config_trust(&self, root: &Path, recreating: bool) -> Result<(), String> {
+        config_trust(root, recreating)
     }
 
     fn config_check_checkout(&self, root: &Path) -> crate::config_edit::validate::CliCheck {
@@ -3129,14 +3132,18 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 /// # Errors
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
 /// The project trust gate for Config's direct writes, with the refusal as a
-/// short reason ("the project folder is not yours alone (...)").
-pub fn config_trust(root: &Path) -> Result<(), String> {
-    trusted_root(root).map(|_| ()).map_err(|error| match error {
-        SourceError::Cli { message, .. } => message
-            .strip_prefix("Not running this action: ")
-            .map_or(message.clone(), |why| why.trim_end_matches('.').to_owned()),
-        _ => "this checkout could not be checked".to_owned(),
-    })
+/// short reason ("the project folder is not yours alone (...)"). While the
+/// user recreates a deleted config, the CLI-selection check is skipped (its
+/// marker may be the file being recreated); ownership and permissions stay.
+pub fn config_trust(root: &Path, recreating: bool) -> Result<(), String> {
+    trusted_checkout(root, !recreating)
+        .map(|_| ())
+        .map_err(|error| match error {
+            SourceError::Cli { message, .. } => message
+                .strip_prefix("Not running this action: ")
+                .map_or(message.clone(), |why| why.trim_end_matches('.').to_owned()),
+            _ => "this checkout could not be checked".to_owned(),
+        })
 }
 
 pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
@@ -5853,9 +5860,13 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
         let b = base("config-trust");
         let project = b.join("p");
         make_project(&project, ".hack", "docker-compose.yml");
-        assert_eq!(config_trust(&project), Ok(()));
+        assert_eq!(config_trust(&project, false), Ok(()));
+        // The only marker deleted: refused normally, allowed for Recreate.
+        std::fs::remove_file(project.join(".hack/docker-compose.yml")).unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let why = config_trust(&project).unwrap_err();
+        let why = config_trust(&project, true).unwrap_err();
         assert!(why.contains("not yours alone"), "{why}");
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&b);

@@ -456,7 +456,10 @@ impl HackApp {
     /// read-only while it fails.
     fn refresh_checkout_trust(&mut self) {
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        let verdict = source.config_trust(&self.config.selection.root).err();
+        let recreating = self.config.buffer().is_some_and(Buffer::recreating);
+        let verdict = source
+            .config_trust(&self.config.selection.root, recreating)
+            .err();
         self.config.checkout_untrusted = verdict.clone();
         if let Some(buffer) = self.config.buffer_mut() {
             buffer.set_read_only(verdict.is_some());

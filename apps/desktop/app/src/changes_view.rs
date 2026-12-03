@@ -20,7 +20,7 @@ impl HackApp {
         self.read_changes(cx);
     }
 
-    fn read_changes(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn read_changes(&mut self, cx: &mut Context<Self>) {
         let Some((root, _)) = self.selected_root() else {
             return;
         };

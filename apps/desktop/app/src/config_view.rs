@@ -31,6 +31,7 @@ use hack_desktop_core::{
         sections,
         validate::{self, CliCheck, DocKind, Issue, Severity},
     },
+    git_changes::Changes,
     viewmodel::InstanceKey,
 };
 use hack_desktop_ui::{
@@ -48,6 +49,8 @@ pub(crate) const TAB: usize = 7;
 /// The Env tab, where env values live.
 const ENV_TAB: usize = 2;
 const CONFIG_DIR: &str = ".hack";
+/// The older project folder, still found by CLI discovery.
+const LEGACY_DIR: &str = ".dev";
 const CONFIG_FILE: &str = "hack.config.json";
 /// The older TOML project file. Shown in Source as plain text.
 const TOML_FILE: &str = "hack.toml";
@@ -78,6 +81,8 @@ pub(crate) struct Selection {
     cli: Option<PathBuf>,
     root: PathBuf,
     branch: Option<String>,
+    /// The project runs on the native backend; Restart must keep it.
+    native: bool,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -138,6 +143,9 @@ pub(crate) struct ConfigPane {
     /// save started after it.
     disk_epoch: u64,
     revision: u64,
+    /// Git status of the checkout being edited, for Not committed.
+    changes: Option<Result<Changes, &'static str>>,
+    changes_task: Option<Task<()>>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -156,6 +164,18 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
+    }
+
+    fn not_committed(&self) -> usize {
+        self.changes
+            .as_ref()
+            .and_then(|changes| changes.as_ref().ok())
+            .map_or(0, |changes| changes.files.len())
+    }
+
+    /// No file is open yet: look again.
+    fn retry_open(&self) -> bool {
+        self.load_task.is_none() && matches!(self.load, Load::Missing | Load::Unreadable(_))
     }
 
     fn buffer(&self) -> Option<&Buffer> {
@@ -250,7 +270,13 @@ impl ConfigPane {
     }
 
     fn relative_path(&self) -> String {
-        format!("{CONFIG_DIR}/{}", self.file_name())
+        let dir = self
+            .file
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|dir| dir.to_str())
+            .unwrap_or(CONFIG_DIR);
+        format!("{dir}/{}", self.file_name())
     }
 }
 
@@ -265,25 +291,32 @@ fn config_path(root: &Path) -> PathBuf {
     root.join(CONFIG_DIR).join(CONFIG_FILE)
 }
 
-/// Open the project's config file: `hack.project.json` when a native project
-/// still uses that name, else `hack.config.json`, else the older `hack.toml`
-/// as plain text.
+/// Where a project's config can live, in the CLI's discovery order: the
+/// `.hack` folder before the older `.dev`, and in each the native
+/// `hack.project.json`, then `hack.config.json`, then `hack.toml`.
+fn candidates(root: &Path) -> Vec<(PathBuf, Format)> {
+    [CONFIG_DIR, LEGACY_DIR]
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                (root.join(dir).join(PROJECT_FILE), Format::Json),
+                (root.join(dir).join(CONFIG_FILE), Format::Json),
+                (root.join(dir).join(TOML_FILE), Format::Text),
+            ]
+        })
+        .collect()
+}
+
+/// Open the first config file that exists. With none, the Missing result
+/// names `.hack/hack.config.json`, the file `hack init` writes.
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
-    let project = root.join(CONFIG_DIR).join(PROJECT_FILE);
-    if project.is_file() {
-        return (project.clone(), Buffer::open(&project, Format::Json));
-    }
-    let json = config_path(root);
-    match Buffer::open(&json, Format::Json) {
-        Err(OpenError::Missing) => {
-            let toml = root.join(CONFIG_DIR).join(TOML_FILE);
-            match Buffer::open(&toml, Format::Text) {
-                Err(OpenError::Missing) => (json, Err(OpenError::Missing)),
-                other => (toml, other),
-            }
+    for (path, format) in candidates(root) {
+        match Buffer::open(&path, format) {
+            Err(OpenError::Missing) => {}
+            other => return (path, other),
         }
-        other => (json, other),
     }
+    (config_path(root), Err(OpenError::Missing))
 }
 
 impl HackApp {
@@ -292,7 +325,7 @@ impl HackApp {
             self.config.watch = None;
             return;
         }
-        let Some((root, _native)) = self.selected_root() else {
+        let Some((root, native)) = self.selected_root() else {
             return;
         };
         let key = self.model.selected_key();
@@ -308,14 +341,21 @@ impl HackApp {
             let mode = self.config.mode;
             self.config = ConfigPane {
                 project: key,
-                selection: Selection { cli, root, branch },
+                selection: Selection {
+                    cli,
+                    root,
+                    branch,
+                    native,
+                },
                 buffers,
                 mode,
                 ..ConfigPane::default()
             };
             self.open_config(cx);
             self.load_config_copies(cx);
-        } else if self.config.load == Load::Loading && self.config.load_task.is_none() {
+        } else if (self.config.load == Load::Loading || self.config.retry_open())
+            && self.config.load_task.is_none()
+        {
             self.open_config(cx);
         }
         self.watch_config(cx);
@@ -324,6 +364,7 @@ impl HackApp {
     fn load_config_copies(&mut self, cx: &mut Context<Self>) {
         let root = self.config.selection.root.clone();
         let cli = self.config.selection.cli.clone();
+        let native = self.config.selection.native;
         let epoch = self.model.source_epoch();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         self.config.copies_task = Some(cx.spawn(async move |this, cx| {
@@ -348,6 +389,7 @@ impl HackApp {
                                     cli: cli.clone(),
                                     root: PathBuf::from(copy.checkout.root),
                                     branch: copy.instance,
+                                    native,
                                 },
                             )
                         })
@@ -365,22 +407,23 @@ impl HackApp {
         if !self.live || root.as_os_str().is_empty() {
             return;
         }
-        if let Some(file) = [
-            root.join(CONFIG_DIR).join(PROJECT_FILE),
-            config_path(&root),
-            root.join(CONFIG_DIR).join(TOML_FILE),
-        ]
-        .into_iter()
-        .find(|file| self.config.buffers.contains_key(file))
+        if let Some(file) = candidates(&root)
+            .into_iter()
+            .map(|(file, _)| file)
+            .find(|file| self.config.buffers.contains_key(file))
         {
             self.config.file = file;
             self.config.load = Load::Ready;
             self.config.editor = None;
             self.config.refresh_issues();
             self.check_config_disk(cx);
+            self.read_config_changes(cx);
             return;
         }
-        self.config.load = Load::Loading;
+        // A retry keeps showing No config or Can't read until it finds one.
+        if !self.config.retry_open() {
+            self.config.load = Load::Loading;
+        }
         self.config.disk_epoch = next_read();
         let selection = self.config.selection.clone();
         self.config.load_task = Some(cx.spawn(async move |this, cx| {
@@ -414,6 +457,7 @@ impl HackApp {
                 self.config.load = Load::Ready;
                 self.config.refresh_issues();
                 self.queue_config_check(cx);
+                self.read_config_changes(cx);
             }
             Err(OpenError::Missing) => self.config.load = Load::Missing,
             Err(OpenError::NotText) => {
@@ -476,6 +520,29 @@ impl HackApp {
         .detach();
     }
 
+    /// Read Git status for the checkout Config is editing, which can differ
+    /// from the instance selected elsewhere in the window.
+    fn read_config_changes(&mut self, cx: &mut Context<Self>) {
+        if !self.live || self.config.changes_task.is_some() {
+            return;
+        }
+        let root = self.config.selection.root.clone();
+        let selection = self.config.selection.clone();
+        self.config.changes_task = Some(cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { Changes::read(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.config.changes_task = None;
+                if app.config.selection == selection {
+                    app.config.changes = Some(status);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn watch_config(&mut self, cx: &mut Context<Self>) {
         if self.config.watch.is_some() {
             return;
@@ -486,7 +553,12 @@ impl HackApp {
                 let Ok(open) = this.update(cx, |app, cx| {
                     let visible = app.tab == TAB && app.pane == crate::doctor_view::Pane::Project;
                     if visible {
-                        app.check_config_disk(cx);
+                        if app.config.retry_open() {
+                            // The file may have appeared or become readable.
+                            app.open_config(cx);
+                        } else {
+                            app.check_config_disk(cx);
+                        }
                     }
                     visible
                 }) else {
@@ -628,6 +700,7 @@ impl HackApp {
                 }
             }
             Ok(Saved::Written { verified: true }) => {
+                self.read_config_changes(cx);
                 self.config.saved_at = Some(SystemTime::now());
                 self.config.reloaded_at = None;
                 self.config.refresh_issues();
@@ -672,12 +745,27 @@ impl HackApp {
         };
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         let selection = self.config.selection.clone();
+        let native = selection.native;
         let epoch = self.model.source_epoch();
         self.config.restarting = true;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
-                .spawn(async move { source.config_restart(&root, &target) })
+                .spawn(async move {
+                    if native {
+                        // Keep the native backend, as the header's Restart does.
+                        source
+                            .act(
+                                &root,
+                                true,
+                                target.branch.as_deref(),
+                                hack_desktop_core::state::Action::Restart,
+                            )
+                            .map(|_| ())
+                    } else {
+                        source.config_restart(&root, &target).map(|_| ())
+                    }
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.model.source_epoch() != epoch || app.config.selection != selection {
@@ -814,7 +902,7 @@ impl HackApp {
             .then(|| self.config_cursor_section(cx))
             .flatten();
         let legacy = pane.kind() == DocKind::Legacy;
-        let not_committed = self.changes_count();
+        let not_committed = self.config.not_committed();
         let row = |section: Section, glyph: Glyph, meta: Option<String>, ui: &Ui| {
             let selected = if source {
                 cursor_section.unwrap_or(pane.section) == section
@@ -996,7 +1084,7 @@ impl HackApp {
     fn config_bar(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
         let pane = &self.config;
         let path = pane.file.clone();
-        let committed = if self.changes_count() == 0 {
+        let committed = if self.config.not_committed() == 0 {
             "committed"
         } else {
             "not committed"
@@ -1125,7 +1213,7 @@ impl HackApp {
                 .id("config-not-committed")
                 .flex_1()
                 .overflow_y_scroll()
-                .child(self.changes_view(ui, cx))
+                .child(self.config_changes(ui, cx))
                 .into_any_element();
         }
         if buffer.format() == Format::Text {
@@ -1320,6 +1408,67 @@ impl HackApp {
                     .child(muted(section_note(section, kind), ui)),
             )
             .child(rows)
+            .into_any_element()
+    }
+
+    fn config_changes(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        let pane = &self.config;
+        let reading = pane.changes_task.is_some();
+        let summary = match &pane.changes {
+            None => "Reading Git status…".to_owned(),
+            Some(Err(error)) => (*error).to_owned(),
+            Some(Ok(changes)) if changes.files.is_empty() => {
+                "No Hack files changed since the last commit.".to_owned()
+            }
+            Some(Ok(changes)) => format!(
+                "{} Hack file{} changed since the last commit. Review before you push.",
+                changes.files.len(),
+                if changes.files.len() == 1 { "" } else { "s" }
+            ),
+        };
+        let files = pane
+            .changes
+            .as_ref()
+            .and_then(|changes| changes.as_ref().ok())
+            .map(|changes| changes.files.as_slice())
+            .unwrap_or_default();
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S4)
+            .child(
+                div()
+                    .type_step(text::HEADLINE)
+                    .text_color(ui.p.text_primary)
+                    .child(Section::NotCommitted.title()),
+            )
+            .child(muted(summary, ui))
+            .children(files.iter().map(|file| {
+                div()
+                    .py(space::S4)
+                    .flex()
+                    .items_center()
+                    .gap(space::S6)
+                    .hairline_b(ui.p.border)
+                    .child(mono(file.path.clone(), ui).flex_1().min_w_0().truncate())
+                    .child(muted(file.state.clone(), ui))
+            }))
+            .child(
+                div().pt(space::S4).child(
+                    action_button(
+                        "config-check-git",
+                        Glyph::Restart,
+                        "Check again",
+                        !reading,
+                        ui,
+                    )
+                    .w(PAIRED_W)
+                    .justify_center()
+                    .when(!reading, |button| {
+                        button.on_click(cx.listener(|app, _, _, cx| app.read_config_changes(cx)))
+                    }),
+                ),
+            )
             .into_any_element()
     }
 
@@ -1829,8 +1978,9 @@ impl HackApp {
                 if completion.exit != CommandExit::Code(0) {
                     return;
                 }
-                let found = config_path(&selection.root).exists()
-                    || selection.root.join(CONFIG_DIR).join(TOML_FILE).exists();
+                let found = candidates(&selection.root)
+                    .iter()
+                    .any(|(file, _)| file.exists());
                 app.command_checked(
                     completion.run,
                     if found {
@@ -2169,6 +2319,42 @@ mod tests {
         pane.refresh_issues();
         assert!(!pane.blocks_save());
         assert!(pane.can_save());
+    }
+
+    #[test]
+    fn discovery_reads_hack_before_dev_and_native_first() {
+        let root = std::env::temp_dir().join(format!(
+            "hack-config-open-{}-{}",
+            std::process::id(),
+            next_read()
+        ));
+        std::fs::create_dir_all(root.join(".dev")).unwrap();
+        std::fs::write(root.join(".dev/hack.config.json"), "{}\n").unwrap();
+        let (file, opened) = open_file(&root);
+        assert_eq!(file, root.join(".dev/hack.config.json"));
+        assert!(opened.is_ok());
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        std::fs::write(root.join(".hack/hack.toml"), "name = 'x'\n").unwrap();
+        assert_eq!(open_file(&root).0, root.join(".hack/hack.toml"));
+        std::fs::write(root.join(".hack/hack.project.json"), "{}\n").unwrap();
+        assert_eq!(open_file(&root).0, root.join(".hack/hack.project.json"));
+        let _ = std::fs::remove_dir_all(&root);
+        let (file, opened) = open_file(&root);
+        assert_eq!(file, root.join(".hack/hack.config.json"));
+        assert!(matches!(opened, Err(OpenError::Missing)));
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_config_is_looked_for_again() {
+        let mut pane = ConfigPane {
+            load: Load::Missing,
+            ..ConfigPane::default()
+        };
+        assert!(pane.retry_open());
+        pane.load = Load::Unreadable("x".into());
+        assert!(pane.retry_open());
+        pane.load = Load::Ready;
+        assert!(!pane.retry_open());
     }
 
     #[test]

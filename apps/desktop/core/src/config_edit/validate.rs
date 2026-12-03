@@ -112,6 +112,17 @@ pub fn canonical_name(name: &str) -> bool {
         })
 }
 
+/// The native compiler's name rule (`packages/config-compiler` `validate::name`).
+pub fn compiler_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name.bytes().enumerate().all(|(index, byte)| {
+            byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || (index > 0 && matches!(byte, b'-' | b'_' | b'.'))
+        })
+}
+
 pub const NAME_HINT: &str = "Use lowercase letters, digits and single hyphens, such as migrate-db.";
 
 const HOOK_STAGES: [&str; 4] = [
@@ -135,13 +146,21 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn error(&mut self, path: JsonPath, message: impl Into<String>) {
+        self.issue(path, Severity::Error, message);
+    }
+
+    fn warning(&mut self, path: JsonPath, message: impl Into<String>) {
+        self.issue(path, Severity::Warning, message);
+    }
+
+    fn issue(&mut self, path: JsonPath, severity: Severity, message: impl Into<String>) {
         let line = self
             .root
             .get(&path)
             .map(|node| line_col(self.text, node.span.start).0);
         self.issues.push(Issue {
             layer: Layer::Local,
-            severity: Severity::Error,
+            severity,
             path: Some(path),
             line,
             message: message.into(),
@@ -168,14 +187,7 @@ impl Checker<'_> {
         if let Some(members) = self.root.get(&processes).map(Node::members) {
             for member in members {
                 let path = processes.key(member.key.clone());
-                if !canonical_name(&member.key) {
-                    self.error(path.clone(), NAME_HINT);
-                } else if !names.insert(member.key.clone()) {
-                    self.error(
-                        path.clone(),
-                        format!("Another step is already called {}.", member.key),
-                    );
-                }
+                self.step_name(&path, &member.key, &mut names);
                 self.native_command(&path, &member.value);
                 let ports = path.key("singleton").key("ports");
                 self.ports(&ports);
@@ -246,14 +258,22 @@ impl Checker<'_> {
             .unwrap_or_default()
     }
 
+    /// The compiler's own rule blocks Save. The stricter canonical form is a
+    /// hint only, so a file the compiler accepts can always be saved.
     fn step_name(&mut self, path: &JsonPath, name: &str, names: &mut BTreeSet<String>) {
-        if !canonical_name(name) {
-            self.error(path.clone(), NAME_HINT);
+        if !compiler_name(name) {
+            self.error(
+                path.clone(),
+                "Use up to 63 lowercase letters, digits, hyphens, underscores or dots, starting with a letter or digit.",
+            );
         } else if !names.insert(name.to_owned()) {
             self.error(
                 path.clone(),
                 format!("Another step is already called {name}."),
             );
+        }
+        if compiler_name(name) && !canonical_name(name) {
+            self.warning(path.clone(), NAME_HINT);
         }
     }
 
@@ -605,6 +625,21 @@ mod tests {
         assert!(write_new_private(&planted, "draft").is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_the_compiler_accepts_never_block_save() {
+        let text = r#"{"schema_version": 1, "name": "x", "host": {"up": {"before": [
+            {"name": "migrate_db", "command": {"shell": "bun run db:migrate"}}
+        ]}, "processes": {"watch.assets": {"command": {"shell": "bun run watch"}}}}}"#;
+        let issues = check(text);
+        assert!(!blocks_save(&issues), "{issues:#?}");
+        assert_eq!(issues.len(), 2);
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue.severity == Severity::Warning)
+        );
     }
 
     #[test]

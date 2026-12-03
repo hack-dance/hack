@@ -42,15 +42,6 @@ impl HackApp {
         cx.notify();
     }
 
-    /// Hack files changed since the last commit, or 0 while unknown.
-    pub(crate) fn changes_count(&self) -> usize {
-        self.changes
-            .result
-            .as_ref()
-            .and_then(|result| result.as_ref().ok())
-            .map_or(0, |changes| changes.files.len())
-    }
-
     pub(crate) fn changes_badge(&self, ui: &Ui) -> Option<Div> {
         let report = self.changes.result.as_ref()?.as_ref().ok()?;
         (!report.files.is_empty()).then(|| {

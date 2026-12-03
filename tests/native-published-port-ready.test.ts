@@ -12,7 +12,9 @@ import {
  * container does not listen yet. Once true, it keeps the connection open (a
  * service waiting for its client) or greets (a service that speaks first).
  */
-async function publisher(opts: { greet?: boolean } = {}) {
+async function publisher(
+  opts: { greet?: boolean; closeAfterMs?: number } = {}
+) {
   const state = { forwarding: false, connections: 0 };
   const sockets = new Set<Socket>();
   const server: Server = createServer((socket) => {
@@ -21,7 +23,12 @@ async function publisher(opts: { greet?: boolean } = {}) {
     socket.on("close", () => sockets.delete(socket));
     socket.on("error", () => undefined);
     if (!state.forwarding) {
-      socket.end();
+      // A slow guest handshake: silence first, then the refused upstream closes.
+      if (opts.closeAfterMs) {
+        setTimeout(() => socket.end(), opts.closeAfterMs);
+      } else {
+        socket.end();
+      }
       return;
     }
     if (opts.greet) {
@@ -127,4 +134,44 @@ test("no published ports is ready at once", async () => {
   expect(
     await waitPublishedPortsForward({ ports: [], stopped: () => false })
   ).toBe(true);
+});
+
+test("a refusal that comes back late, inside the quiet window, is not reached", async () => {
+  const { port } = await publisher({ closeAfterMs: 120 });
+  expect(await publishedPortForwards(port, { quietMs: 400 })).toBe(false);
+});
+
+test("the default quiet window outlasts a slow refusal round trip", async () => {
+  const { port } = await publisher({ closeAfterMs: 150 });
+  expect(await publishedPortForwards(port)).toBe(false);
+});
+
+test("a stop that arrives during the last successful probe is not reported ready", async () => {
+  let stop = false;
+  expect(
+    await waitPublishedPortsForward({
+      ports: [1],
+      stopped: () => stop,
+      probe: async () => {
+        stop = true;
+        return true;
+      },
+    })
+  ).toBe(false);
+});
+
+test("aborting closes the in-flight probe connection at once", async () => {
+  const { port, state } = await publisher();
+  state.forwarding = true;
+  const controller = new AbortController();
+  const started = performance.now();
+  const wait = waitPublishedPortsForward({
+    ports: [port],
+    stopped: () => false,
+    signal: controller.signal,
+    probe: (p, signal) => publishedPortForwards(p, { quietMs: 5000, signal }),
+  });
+  setTimeout(() => controller.abort(), 50);
+  expect(await wait).toBe(false);
+  expect(performance.now() - started).toBeLessThan(2000);
 });

@@ -1930,7 +1930,9 @@ test("a started return reports the published loopback address before publisher o
 /**
  * A published port whose host side accepts at once but, like the native
  * publisher and guest relay before the service listens, closes each
- * connection without a byte until `forwarding` is set (HACK-2860). It binds
+ * connection without a byte (HACK-2860). It starts forwarding only after it
+ * refused two connections, so a ready line that sent no request through the
+ * port always sees `forwarding: false`, however slow the start is. It binds
  * only in `bind()`, from the owner's serve, as the real publisher does after
  * the start's free-port preflight.
  */
@@ -1942,7 +1944,7 @@ async function acceptingBeforeForwarding() {
   });
   const port = probe.port!;
   await probe.stop(true);
-  const state = { forwarding: false };
+  const state = { forwarding: false, refused: 0 };
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -1950,6 +1952,8 @@ async function acceptingBeforeForwarding() {
     socket.on("error", () => undefined);
     if (!state.forwarding) {
       socket.end();
+      state.refused += 1;
+      state.forwarding = state.refused >= 2;
     }
   });
   return {
@@ -2004,9 +2008,6 @@ function withPublishedPort(
   opts.dependencies.serve = async (args) => {
     // Bound and observed, as at the owner's started line; not yet forwarding.
     await publisher.bind();
-    setTimeout(() => {
-      publisher.state.forwarding = true;
-    }, 300);
     return await serve(args);
   };
 }

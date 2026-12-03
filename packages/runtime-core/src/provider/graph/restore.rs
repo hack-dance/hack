@@ -555,8 +555,8 @@ fn restore_inputs(
     super::validate_dependency_processes(&prepared.configs, &dependency_processes)?;
     for resource in receipt.resources.values() {
         if resource.kind == Kind::Volume {
-            // Fresh restores already verified every retained and never-created volume
-            // under this exclusive engine lease via `restore_generation*`.
+            // Fresh restores verify every retained and never-created volume through
+            // `restore_generation*` below, after preflight and before any effect.
             if fresh.is_some() {
                 continue;
             }
@@ -593,6 +593,20 @@ fn restore_inputs(
     validate_private_delivery(&prepared.configs, &environments)?;
     if let Some(fresh) = &fresh {
         check_environment_deadline(fresh.deadline)?;
+        // The provider lease does not fence direct engine or guest changes: a
+        // retained volume replaced during source and image preflight must not be
+        // attached under the earlier selection. One batched volume read.
+        #[cfg(target_os = "macos")]
+        let generation =
+            restore_generation_with_source_rebind(&engine, &receipt, source_rebind.as_ref())?;
+        #[cfg(not(target_os = "macos"))]
+        let generation = restore_generation(&engine, &receipt)?;
+        if generation != fresh.generation {
+            return Err(error(
+                "graph_restore_refused",
+                "Retained restore selection changed before effects.",
+            ));
+        }
     }
     if let Some(driver) = startup.as_ref() {
         driver.check_cancelled()?;

@@ -4695,12 +4695,15 @@ async function startNativeProjectAttempt(
               );
               // A started container and a bound host publisher do not prove the
               // service listens: ready waits for one connection to reach it.
+              const stopped = () =>
+                serveSettled || httpsClosing || controller.signal.aborted;
               const reached = await deps.publishedPorts({
                 ports: reviewedNativeLoopbackPorts(review.report.plan),
-                stopped: () =>
-                  serveSettled || httpsClosing || controller.signal.aborted,
+                stopped,
+                signal: controller.signal,
               });
-              if (!reached) {
+              // A run that went down meanwhile is not reported ready.
+              if (!reached || stopped()) {
                 return;
               }
               progress({
@@ -4879,6 +4882,7 @@ async function startNativeProjectAttempt(
                   await deps.publishedPorts({
                     ports: reviewedNativeLoopbackPorts(review.report.plan),
                     stopped: () => controller.signal.aborted,
+                    signal: controller.signal,
                   });
                   requireActiveStartup(controller.signal);
                 }

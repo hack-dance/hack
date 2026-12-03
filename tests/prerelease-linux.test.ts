@@ -1772,6 +1772,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
     "plan",
     "build-linux",
     "build",
+    "desktop",
     "publish",
   ]);
   const linux = workflow.jobs["build-linux"] as Job;
@@ -1840,7 +1841,8 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
 
   // Publication uses macOS signature verification and keeps the same approval gate.
   const publish = workflow.jobs.publish as Job;
-  expect(publish.needs).toEqual(["plan", "build"]);
+  expect(workflow.jobs.desktop?.needs).toBe("plan");
+  expect(publish.needs).toEqual(["plan", "build", "desktop"]);
   expect(publish.environment).toBe("v5-prerelease");
   expect(publish["runs-on"]).toBe("macos-15");
   expect(publish.if).toContain("inputs.publish");
@@ -1856,7 +1858,7 @@ test("the prerelease workflow builds, installs and gates Linux before the macOS 
       name,
       name === "publish" ? "write" : "read",
     ]);
-    for (const step of job.steps) {
+    for (const step of job.steps ?? []) {
       expect(step.run ?? "").not.toContain("${{");
       expect(step.run ?? "").not.toMatch(/gh release|git tag|git push/);
     }

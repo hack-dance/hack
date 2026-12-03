@@ -175,6 +175,10 @@ if (process.argv.includes("lease-image-fixture")) {
 }
 if (process.argv.includes("hang")) await Bun.sleep(60_000);
 if (process.argv.includes("configuration-batch")) { console.error(JSON.stringify({code:"invalid_dependency_cache",message:"synthetic-secret-diagnostic",configuration_refusals:Array.from({length:128},(_,i)=>({text_fixed:true,service:"s"+i,field:"labels.hack.dependencies.lockfiles",message:"The file list is invalid.",fix:"Use relative paths without variables."})),startup_logs:[{service:"web",lines:["synthetic-secret-diagnostic"]}]})); process.exit(2); }
+if (process.argv.includes("b".repeat(32)) && process.argv.includes("control")) {
+  console.error(JSON.stringify({code:"native_graph_foreground",cause_code:"process_identity_unavailable"}));
+  process.exit(2);
+}
 if (process.argv.includes("old-provider")) { console.error(JSON.stringify({code:"provider_pin_changed",message:"synthetic-secret-diagnostic"})); process.exit(2); }
 if (process.argv.includes("provider-line")) { console.error(JSON.stringify({code:"provider_command_failed",message:"Provider command exited exit status: 1; no automatic retry. synthetic-secret-diagnostic",provider_line:"Error: machine not found"})); process.exit(2); }
 if (process.argv.includes("provider-line-stalled")) { console.error(JSON.stringify({code:"provider_boot_stalled",message:"The provider ended the start: the VM made no boot progress within the provider's limit.",message_fixed:true,provider_line:"Error: agent did not become ready within 30 seconds: no boot progress for 30 seconds"})); process.exit(2); }
@@ -1605,6 +1609,40 @@ test("run-service uses explicit command completion transport without accepting u
   ).rejects.toThrow("budget");
 });
 
+test("authored controls preserve an identity refusal and suggest recovery on status reads only", async () => {
+  const runtime = await fixture();
+  for (const action of ["observe", "cleanup"]) {
+    const error = await expectClosedRefusal(
+      invokeNativeRuntime({
+        runtime,
+        cwd: runtime.home,
+        args: [
+          "graph",
+          "native",
+          "control",
+          "--run-id",
+          "b".repeat(32),
+          "--action",
+          action,
+          "--json",
+        ],
+      }),
+      "process_identity_unavailable"
+    );
+    expect(error).toHaveProperty(
+      "nativeCauseCode",
+      "process_identity_unavailable"
+    );
+    if (action === "observe") {
+      expect(error.message).toContain(
+        "If the VM exited, run hack native recover"
+      );
+    } else {
+      expect(error.message).not.toContain("run hack native recover");
+    }
+  }
+});
+
 test("a different provider pin names the original release's recovery, without exposing dynamic native text", async () => {
   const f = await fixture();
   const error = await expectClosedRefusal(
@@ -1612,8 +1650,9 @@ test("a different provider pin names the original release's recovery, without ex
     "different provider version"
   );
   expect(error.message).toContain("release that started its pool");
-  expect(error.message).toContain("runtime down --json");
-  expect(error.message).toContain("runtime down");
+  expect(error.message).toContain("pool-stop command doctor prints");
+  expect(error.message).not.toContain("runtime down --json");
+  expect(error.message).toContain("Keep this home for its data");
   expect(error.message).not.toContain("PID file changed");
   expect(error.message).not.toContain("synthetic-secret-diagnostic");
 });

@@ -22,9 +22,9 @@ import type { NativeProjectRunScope } from "./native-project-run.ts";
 import { loadNativeProjectRun } from "./native-project-run.ts";
 import {
   invokeNativeRuntime,
-  NATIVE_PROVIDER_PIN_MESSAGE,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeProviderPinMessage,
 } from "./native-runtime-client.ts";
 
 /**
@@ -221,7 +221,7 @@ async function nativeProjectExecAttempt(opts: {
   if (before.status === "provider_pin_changed") {
     throw new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
-      message: NATIVE_PROVIDER_PIN_MESSAGE,
+      message: nativeProviderPinMessage(),
     });
   }
   if (!before.run) {
@@ -338,7 +338,7 @@ async function nativeProjectExecAttempt(opts: {
   if (after.status === "provider_pin_changed") {
     throw new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
-      message: NATIVE_PROVIDER_PIN_MESSAGE,
+      message: nativeProviderPinMessage(),
     });
   }
   if (

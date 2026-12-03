@@ -152,6 +152,77 @@ test("down persists pause before a failing runtime, and a later up clears it", a
   expect((await marker()).paused).toBe(false);
 });
 
+test("up and restart refuse a stopped global proxy before touching project containers", async () => {
+  await installComposeNameFixture({ startContainers: true });
+  const started = await run(["up", "-d", "--json"]);
+  expect(started.exitCode, started.stderr + started.stdout).toBe(0);
+  await installComposeNameFixture({
+    startContainers: true,
+    stoppedGlobalProxy: true,
+  });
+  for (const command of [["up", "-d"], ["restart"], ["restart", "app"]]) {
+    const result = await run([...command, "--json"]);
+    expect(result.exitCode, result.stderr + result.stdout).toBe(1);
+    expect(JSON.parse(result.stdout).error).toMatchObject({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: expect.stringContaining(
+        "Global proxy is stopped (caddy). Run `hack global up`"
+      ),
+    });
+  }
+  expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
+  expect(await Bun.file(join(root, "restart-stack")).exists()).toBe(false);
+  expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
+}, 40_000);
+
+test("an unrouted Compose project can start and restart while the global proxy is stopped", async () => {
+  await writeOwnedFixture(
+    join(root, "project", ".hack", "hack.config.json"),
+    JSON.stringify({ name: "sample", internal: { dns: false, tls: false } })
+  );
+  await installComposeNameFixture({
+    startContainers: true,
+    stoppedGlobalProxy: true,
+  });
+  for (const command of [["up", "-d"], ["restart"], ["restart", "app"]]) {
+    const result = await run([...command, "--json"]);
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+  }
+}, 40_000);
+
+test("Doctor names the recovery for a stopped global proxy", async () => {
+  await installComposeNameFixture({ stoppedGlobalProxy: true });
+  await Bun.write(
+    join(root, "home", ".hack", "caddy", "docker-compose.yml"),
+    "services: {}"
+  );
+  const module = resolve("src/commands/doctor.ts");
+  const probe = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import { checkProxyNetwork } from ${JSON.stringify(module)}; console.log(JSON.stringify(await checkProxyNetwork()))`,
+    ],
+    {
+      env: privateCliEnv({
+        root,
+        home: join(root, "home"),
+        env: { PATH: join(root, "bin") },
+      }),
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const stdout = await new Response(probe.stdout).text();
+  expect(await probe.exited, await new Response(probe.stderr).text()).toBe(0);
+  expect(JSON.parse(stdout)).toMatchObject({
+    name: "proxy network",
+    status: "error",
+    message: expect.stringContaining(
+      "Global proxy is stopped (caddy). Run `hack global up`"
+    ),
+  });
+});
 async function writeInterpolatedStack(projectRoot: string, variable: string) {
   const composeFile = join(projectRoot, ".hack", "docker-compose.yml");
   await writeOwnedFixture(
@@ -162,6 +233,7 @@ async function writeInterpolatedStack(projectRoot: string, variable: string) {
 }
 
 async function installComposeNameFixture(opts?: {
+  readonly stoppedGlobalProxy?: boolean;
   readonly failFirstProbe?: boolean;
   readonly holdStart?: boolean;
   readonly holdRestart?: boolean;
@@ -196,6 +268,10 @@ import { YAML } from "bun";
 const fixture = ${JSON.stringify(root)};
 const options = ${JSON.stringify(opts ?? {})};
 const args = process.argv.slice(2);
+if (args[0] === "ps" && args.includes("label=com.docker.compose.project=hack-dev-proxy")) {
+  if (options.stoppedGlobalProxy) process.stdout.write("caddy exited");
+  process.exit(0);
+}
 const mode = args.find((arg) => ["config", "ps", "inspect", "up", "down", "exec", "stop", "logs"].includes(arg));
 const created = fixture + "/compose-created";
 const containerId = "f".repeat(64);

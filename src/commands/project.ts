@@ -317,6 +317,8 @@ import {
   type ComposeEnginePreflightDeps,
   preflightComposeEngine,
   preflightSharedNetworks,
+  sharedExternalNetworks,
+  stoppedGlobalProxyError,
 } from "../lib/compose-engine-preflight.ts";
 import {
   composeEnvOverridePath,
@@ -651,7 +653,11 @@ import {
   renderProjectEnvConfigYaml,
 } from "../templates.ts";
 import { display } from "../ui/display.ts";
-import type { LogStreamContext } from "../ui/log-stream.ts";
+import {
+  buildLogStreamErrorEvent,
+  type LogStreamContext,
+  writeLogStreamEvent,
+} from "../ui/log-stream.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { canReachLoki, requestLokiDelete } from "../ui/loki-logs.ts";
 import {
@@ -9606,6 +9612,13 @@ async function runResolvedComposeUp({
         },
         deps: preflightDeps,
         redactValues: preflightRedactValues,
+      })) ??
+      (await projectStoppedProxyError({
+        cfg,
+        composeFile: project.composeFile,
+        services: requestedServices,
+        profiles,
+        env: envOverrides.env,
       }));
     if (preflightRefusal !== null) {
       throw preflightRefusal;
@@ -10176,6 +10189,32 @@ export function composeEnginePreflightDeps(
   };
 }
 
+async function projectStoppedProxyError(opts: {
+  readonly cfg: Awaited<ReturnType<typeof readProjectConfig>>;
+  readonly composeFile: string;
+  readonly services: readonly string[];
+  readonly profiles: readonly string[];
+  readonly env: Readonly<Record<string, string>>;
+}) {
+  const internal = resolveInternalSettings(opts.cfg);
+  if (!(internal.dns || internal.tls)) {
+    const networks = sharedExternalNetworks(
+      await readTextFile(opts.composeFile),
+      {
+        requested: opts.services,
+        profiles: resolveEffectiveComposeProfiles({
+          cliProfiles: opts.profiles,
+          composeEnv: opts.env,
+        }),
+      }
+    );
+    if (!networks.includes(DEFAULT_INGRESS_NETWORK)) {
+      return null;
+    }
+  }
+  return await stoppedGlobalProxyError(composeEnginePreflightDeps(opts.env));
+}
+
 async function maybePromptToStartGlobal(opts: {
   readonly internal: { readonly dns: boolean; readonly tls: boolean };
 }): Promise<void> {
@@ -10211,7 +10250,7 @@ async function maybePromptToStartGlobal(opts: {
   if (exitCode !== 0) {
     logger.warn({
       message:
-        "Global infra failed to start; continuing without internal DNS/TLS.",
+        "Global infra failed to start. Run `hack global up` to restore internal DNS/TLS.",
     });
   }
 }
@@ -13090,6 +13129,16 @@ async function runTargetedServiceRestart(opts: {
     env: envOverrides.env,
   });
   await engine.capture();
+  const stoppedProxy = await projectStoppedProxyError({
+    cfg: opts.cfg,
+    composeFile: opts.project.composeFile,
+    services: opts.services,
+    profiles: opts.profiles,
+    env: envOverrides.env,
+  });
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   await assertRegistryCredentialsAvailable({
     projectRoot: opts.project.projectRoot,
     composeFile: opts.project.composeFile,
@@ -13688,6 +13737,16 @@ async function runLocalRestart({
     projectDir: project.projectDir,
   });
   const captured = await engine.capture();
+  const stoppedProxy = await projectStoppedProxyError({
+    cfg,
+    composeFile: project.composeFile,
+    services: requestedServices,
+    profiles,
+    env: preflightEnv.env,
+  });
+  if (stoppedProxy) {
+    throw stoppedProxy;
+  }
   const assertEngine = engine.verify;
   await assertRegistryCredentialsAvailable({
     projectRoot: project.projectRoot,
@@ -16195,7 +16254,67 @@ async function runLogsWithLoki(opts: {
   });
 }
 
+async function readLokiAfterDriverFailure(
+  opts: Parameters<typeof lokiLogBackend.run>[0]
+): Promise<number> {
+  const availability = await resolveLokiAvailability({
+    shouldTryLoki: true,
+    baseUrl: opts.baseUrl,
+  });
+  if (!availability.lokiReachable) {
+    const fix = availability.loggingOff
+      ? "hack global up --logging"
+      : "hack global up";
+    const message = `Docker's logging driver cannot read these logs and Loki is ${availability.loggingOff ? "disabled" : "unreachable"}. Run \`${fix}\`, then retry.`;
+    process.stderr.write(`${message}\n`);
+    if (opts.streamContext) {
+      writeLogStreamEvent({
+        event: buildLogStreamErrorEvent({
+          context: opts.streamContext,
+          message,
+        }),
+      });
+    }
+    return 1;
+  }
+  process.stderr.write(
+    "Docker's logging driver cannot read these logs. Reading from Loki instead.\n"
+  );
+  const emptyNotice =
+    "Loki has no matching entries. The logging driver may not have forwarded these logs.";
+  let code: number;
+  if (opts.follow) {
+    code = await lokiLogBackend.run({
+      ...opts,
+      noEntriesNotice: {
+        afterMs: LOKI_FOLLOW_EMPTY_NOTICE_DELAY_MS,
+        notify: () => process.stderr.write(`${emptyNotice} Still following.\n`),
+      },
+    });
+  } else {
+    const result = await lokiLogBackend.snapshot({
+      ...opts,
+      deferEmpty: false,
+    });
+    code = result.exitCode;
+    if (code === 0 && result.entryCount === 0) {
+      process.stderr.write(`${emptyNotice}\n`);
+    }
+  }
+  if (code !== 0) {
+    process.stderr.write(
+      "Loki could not read these logs. Run `hack global up` and check Loki.\n"
+    );
+  }
+  return code;
+}
+
 async function runLogsWithCompose(opts: {
+  readonly fallbackLoki?: {
+    readonly baseUrl: string;
+    readonly start?: Date;
+    readonly end?: Date;
+  };
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectNameForPrefix: string;
   readonly composeProject: string | undefined;
@@ -16235,7 +16354,26 @@ async function runLogsWithCompose(opts: {
     maxLineBytes: opts.maxLineBytes,
   });
 
+  const fallback = opts.fallbackLoki;
   return await composeLogBackend.run({
+    onUnreadableDriver: fallback
+      ? () =>
+          readLokiAfterDriverFailure({
+            ...fallback,
+            query: buildLogSelector({
+              project: opts.projectNameForPrefix,
+              services: [...selection.composeServices],
+            }),
+            follow: opts.follow,
+            tail: opts.tail,
+            format: opts.format,
+            showProjectPrefix: true,
+            withinOpenStream: opts.json,
+            streamContext: streamContext
+              ? { ...streamContext, backend: "loki" }
+              : undefined,
+          })
+      : undefined,
     composeFile: opts.project.composeFile,
     cwd: dirname(opts.project.composeFile),
     follow: opts.follow,
@@ -16681,6 +16819,14 @@ async function handleLogs({
           })
         : lifecycle.lifecycleComposeProject;
     return await runLogsWithCompose({
+      fallbackLoki:
+        forceCompose || useLoki
+          ? undefined
+          : {
+              baseUrl,
+              start: timeRange.start ?? undefined,
+              end: timeRange.end ?? undefined,
+            },
       project,
       projectNameForPrefix: composeProjectName ?? base,
       // The already resolved name lets Compose read the stack by label.

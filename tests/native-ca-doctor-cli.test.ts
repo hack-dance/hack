@@ -30,9 +30,15 @@ async function fixtureRoot(): Promise<string> {
 async function invoke(
   args: string[],
   cwd?: string,
-  pool?: { graph_runs: number; pool_idle: boolean; live_runs: string[] }
+  pool?: { graph_runs: number; pool_idle: boolean; live_runs: string[] },
+  brew?: "present" | "absent"
 ) {
   const root = await fixtureRoot();
+  if (brew === "present") {
+    await writeFile(join(root, "brew"), `#!/bin/sh\nprintf '%s\\n' "$PWD"\n`, {
+      mode: 0o700,
+    });
+  }
   const binary = pool ? join(root, "hack-native") : "/nonexistent/hack-native";
   const home = pool ? join(root, "native home") : "/nonexistent/native-home";
   if (pool) {
@@ -55,6 +61,7 @@ exit 1
     env: privateCliEnv({
       root,
       env: {
+        ...(brew ? { PATH: `${root}:/usr/bin:/bin` } : {}),
         HACK_HOME: join(root, "home"),
         HACK_RUNTIME_BACKEND: "native",
         HACK_NATIVE_BINARY: binary,
@@ -96,7 +103,12 @@ function nativeChecks(envelope: unknown): unknown[] {
 }
 
 test("native Doctor reports unknown owner without consulting Docker-era CA state", async () => {
-  const result = await invoke(["doctor", "--json"]);
+  const result = await invoke(
+    ["doctor", "--json"],
+    undefined,
+    undefined,
+    "present"
+  );
   expect(result.code).toBe(0);
   const envelope: unknown = JSON.parse(result.stdout);
   const checks: Record<string, unknown>[] = [
@@ -135,6 +147,27 @@ test("native Doctor reports unknown owner without consulting Docker-era CA state
   expect(result.stdout).not.toContain("caddy local ca");
   expect(result.stdout).not.toContain("docker daemon");
 });
+
+test.skipIf(process.platform !== "darwin")(
+  "native doctor omits Homebrew DNS on a Mac without brew or a repair receipt",
+  async () => {
+    const result = await invoke(
+      ["doctor", "--json"],
+      undefined,
+      undefined,
+      "absent"
+    );
+    expect(result.code).toBe(0);
+    const checks = JSON.parse(result.stdout).data.checks;
+    expect(
+      checks.some((row: { id: string }) => row.id === "native pool idle")
+    ).toBe(true);
+    expect(
+      checks.some((row: { id: string }) => row.id === "native hack.local route")
+    ).toBe(false);
+    expect(result.stdout + result.stderr).not.toContain("brew --prefix");
+  }
+);
 
 test("plain native doctor prints the exact pool-stop action once after down, and omits it for a live project", async () => {
   for (const [graph_runs, live_runs] of [

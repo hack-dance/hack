@@ -15,9 +15,9 @@ import {
 import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
-  NATIVE_PROVIDER_PIN_MESSAGE,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
+  nativeProviderPinMessage,
 } from "./native-runtime-client.ts";
 
 const GENERATION = /^[a-f0-9]{64}$/;
@@ -88,7 +88,7 @@ function refused(cause?: unknown, command?: NativeLeaseCommand): Error {
   ) {
     return new NativeRuntimeRequestError({
       nativeCode: "provider_pin_changed",
-      message: `Native runtime request refused (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`,
+      message: `Native runtime request refused (provider_pin_changed); ${nativeProviderPinMessage()}`,
     });
   }
   if (isNativeRuntimeNotRunning(cause)) {

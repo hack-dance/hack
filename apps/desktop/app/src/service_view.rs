@@ -354,9 +354,12 @@ impl HackApp {
             ),
             ServiceTab::Logs => self.render_service_logs(detail, ui, cx),
             ServiceTab::Terminal => self.render_service_terminal(detail, ui, window, cx),
-            ServiceTab::Files => self
-                .project_files(detail, ui, window, cx)
-                .into_any_element(),
+            ServiceTab::Files => {
+                let view = self.project_files(detail, ui, window, cx);
+                // The side panel may have shown this pane narrow.
+                self.set_files_pane_stacked(false, cx);
+                view.into_any_element()
+            }
         };
         #[cfg(hack_terminal)]
         if self.service_pane.tab == ServiceTab::Terminal && self.panels.maximized(&detail.key) {

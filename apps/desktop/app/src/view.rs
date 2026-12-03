@@ -2179,7 +2179,12 @@ impl HackApp {
                     .child(div().flex_1())
                     .child(self.project_files_picker(d, cx)),
             )
-            .child(self.project_files(d, ui, window, cx))
+            .child({
+                let view = self.project_files(d, ui, window, cx);
+                // The narrow layout: list above preview, no size/age columns.
+                self.set_files_pane_stacked(true, cx);
+                view.px(space::S6)
+            })
             .into_any_element()
     }
 

@@ -20,6 +20,7 @@ import {
 } from "../lib/project-remote-selection.ts";
 import { formatProjectRemoteAddress } from "../lib/project-remote-status.ts";
 import { readProjectRuntimeStateEntry } from "../lib/project-runtime-state.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { isHostControlEnvKey } from "../lib/vetted-env.ts";
 
 import { resolveProjectForArgs } from "./project.ts";
@@ -37,7 +38,7 @@ const spec = defineCommand({
 } as const);
 
 export const useCommand = withHandler(spec, async ({ ctx, args }) => {
-  if (process.env.HACK_RUNTIME_BACKEND === "native") {
+  if (activeRuntimeEngine().engine === "native") {
     throw new HackCliError({
       code: "E_NATIVE_PROJECT_UNSUPPORTED",
       message: "Remote selection currently requires the Compose backend.",

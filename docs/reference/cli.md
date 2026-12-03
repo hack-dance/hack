@@ -1123,8 +1123,8 @@ hack config <subcommand> [options]
 
 | Command | Summary |
 | --- | --- |
-| `hack config get <key>` | Read a value from hack.config.json |
-| `hack config set <key> <value>` | Update a value in hack.config.json |
+| `hack config get <key>` | Read a config value |
+| `hack config set <key> <value>` | Update a config value |
 | `hack config show` | Show Compose project config, layers, routes and env provenance |
 | `hack config validate` | Validate project configuration without starting workloads |
 | `hack config apply` | Apply a validated Compose project config patch from stdin |
@@ -1142,13 +1142,15 @@ hack config <subcommand> [options]
 
 ## `hack config get <key>`
 
-Read a value from hack.config.json
+Read a config value
 
 ### Usage
 
 ```bash
 hack config get <key> [options]
 ```
+
+Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.
 
 ### Arguments
 
@@ -1163,19 +1165,22 @@ hack config get <key> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
 
 ## `hack config set <key> <value>`
 
-Update a value in hack.config.json
+Update a config value
 
 ### Usage
 
 ```bash
 hack config set <key> <value> [options]
 ```
+
+Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.
 
 ### Arguments
 
@@ -1191,6 +1196,7 @@ hack config set <key> <value> [options]
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--global` | Read/write global ~/.hack/hack.config.json |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -1227,7 +1233,7 @@ Validate project configuration without starting workloads
 hack config validate [options]
 ```
 
-Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With HACK_RUNTIME_BACKEND=native, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.
+Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.
 
 ### Options
 

@@ -170,6 +170,7 @@ import {
   scopedHackCommand,
 } from "./printed-shell-command.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
+import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
 import { run } from "./shell.ts";
 
 type Operation = "up" | "restart" | "down" | "ps" | "logs" | "exec" | "run";
@@ -177,10 +178,13 @@ export type NativeComposeCommandOptions = {
   /** Set by the service view; status callers omit it. */
   readonly psWide?: boolean;
   /** Add machine policy only for status callers; ordinary ps keeps its existing shape. */
-  readonly statusMetadata?: () => Promise<{
-    readonly autostart: ReturnType<typeof serializeProjectAutostart>;
-    readonly autostart_global: AutostartGlobalView;
-  }>;
+  readonly statusMetadata?: () => Promise<
+    EngineSelection & {
+      readonly provider: string | null;
+      readonly autostart: ReturnType<typeof serializeProjectAutostart>;
+      readonly autostart_global: AutostartGlobalView;
+    }
+  >;
   readonly cwd: string;
   readonly path?: string;
   readonly project?: string;
@@ -2669,7 +2673,7 @@ async function dispatchNativeComposeCommand(
   if (native !== null) {
     return native;
   }
-  requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+  requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   const prepare = validateNativeOptions(options);
   const controller = new AbortController();
   let signalExit: number | undefined;

@@ -1472,6 +1472,12 @@ fn connect_bounded(
     }
     // SAFETY: fd is a fresh descriptor this function owns.
     let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    // As UnixStream::connect does: a concurrently spawned child must not keep the
+    // probe's connection open. Set before connecting (macOS has no SOCK_CLOEXEC).
+    // SAFETY: fcntl on a descriptor this function owns.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(ServiceReach::Unconfirmed);
+    }
     if stream.set_nonblocking(true).is_err() {
         return Err(ServiceReach::Unconfirmed);
     }

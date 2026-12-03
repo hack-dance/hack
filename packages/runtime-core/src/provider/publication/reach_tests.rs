@@ -242,3 +242,17 @@ fn a_live_publisher_and_an_acknowledgement_are_reached() {
     let result = observed_reach(&entry(), |_| Ok(()), || ServiceReach::Reached);
     assert_eq!(result.unwrap(), ServiceReach::Reached);
 }
+
+#[test]
+fn the_probe_connection_is_close_on_exec() {
+    use std::os::fd::AsRawFd;
+    let root = scratch();
+    let path = root.join("cloexec");
+    let _listener = UnixListener::bind(&path).unwrap();
+    let stream = connect_bounded(&path, Instant::now() + Duration::from_secs(1)).unwrap();
+    // SAFETY: F_GETFD on a descriptor the stream owns.
+    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    drop(stream);
+    std::fs::remove_dir_all(root).unwrap();
+}

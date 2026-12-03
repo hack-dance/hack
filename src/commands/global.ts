@@ -1148,14 +1148,18 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     return slimExit;
   }
 
-  await requireGlobalBrewInstallConsent(installBrewDeps);
-  await preflightCustomDomainDnsClaim();
+  // HACK-2883: a native-only user has no Docker. Host DNS consent and the
+  // custom-domain claim serve the Docker proxy, so they are skipped with it.
+  const docker = Bun.which("docker") !== null;
+  if (docker) {
+    await requireGlobalBrewInstallConsent(installBrewDeps);
+    await preflightCustomDomainDnsClaim();
+  }
 
   const s = spinner();
   await ensureOptionalInstallDependencies({ spinner: s, installBrewDeps });
   await warnIfSessionsMuxUnavailable();
-  if (!Bun.which("docker")) {
-    // HACK-2883: a native-only user has no Docker; the rest is Docker-only.
+  if (!docker) {
     logger.info({ message: DOCKER_STEPS_SKIPPED_MESSAGE });
     return 0;
   }

@@ -13,6 +13,7 @@ import {
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 function refused(): never {
   throw new Error(
@@ -40,6 +41,8 @@ export type NativeAuthoredProjectStatus = {
    */
   readonly status:
     | "not_started"
+    /** `hack native setup` has not run and the project has no native state (HACK-2883). */
+    | "runtime_not_set_up"
     | "pending"
     | "runtime_busy"
     | "runtime_not_running"
@@ -78,6 +81,20 @@ export async function nativeAuthoredProjectPs(input: {
   active(signal);
   if (runtime.home !== scope.nativeHome) {
     return refused();
+  }
+  if (
+    await nativeRuntimeFirstRun({
+      home: scope.nativeHome,
+      projectDir: scope.projectDir,
+    })
+  ) {
+    return {
+      backend: "native",
+      status: "runtime_not_set_up",
+      run: null,
+      phase: null,
+      items: [],
+    };
   }
   let result: NativeAuthoredProjectStatus;
   try {

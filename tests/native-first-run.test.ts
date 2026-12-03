@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { renderInstallScript } from "../scripts/build-release.ts";
+import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
 import { nativeProjectPs } from "../src/backends/native-project-observe.ts";
 import { loadNativeProjectRun } from "../src/backends/native-project-run.ts";
 import { NATIVE_RUNTIME_NOT_SET_UP_MESSAGE } from "../src/backends/native-runtime-setup-state.ts";
@@ -121,12 +122,47 @@ test("doctor's native source check before setup says the runtime is not set up",
   expect(check.message).not.toContain("ENOENT");
 });
 
-test("install.sh names the native path when Docker is missing and does not hide a failed global install", () => {
+test("install.sh names the native path only when the archive carries the native engine, and does not hide a failed global install", () => {
   for (const nativeBundle of [false, true]) {
     const script = renderInstallScript({ nativeBundle });
     expect(script).not.toContain("Install Docker before running hack.");
-    expect(script).toContain("native projects (Apple Silicon) do not");
+    expect(script.includes("native projects (Apple Silicon) do not")).toBe(
+      nativeBundle
+    );
     expect(script).not.toContain("global install || true");
     expect(script).toContain("hack global install did not finish.");
   }
+});
+
+test("a native-format project's status before setup says the runtime is not set up", async () => {
+  const { scope } = await notSetUpScope();
+  const status = await nativeAuthoredProjectPs({
+    runtime: { binary: "/nonexistent/hack-native", home: scope.nativeHome },
+    scope,
+    invoke: () => {
+      throw new Error("the runtime must not be invoked before setup");
+    },
+    withStatus: () => {
+      throw new Error("saved status must not be read before setup");
+    },
+  });
+  expect(status).toMatchObject({ status: "runtime_not_set_up", run: null });
+});
+
+test("saved native state under a missing home is not a first run: the earlier refusal stays", async () => {
+  const { scope } = await notSetUpScope();
+  await mkdir(join(scope.projectDir, ".internal/native-runs"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const error = await loadNativeProjectRun(scope).catch((caught) => caught);
+  expect(error).toBeInstanceOf(Error);
+  expect((error as Error).message).not.toBe(NATIVE_RUNTIME_NOT_SET_UP_MESSAGE);
+  const ps = await nativeProjectPs({
+    runtime: { binary: "/nonexistent/hack-native", home: scope.nativeHome },
+    scope,
+  }).catch((caught: unknown) => caught);
+  expect(ps instanceof Error || (ps as { status?: string }).status).not.toBe(
+    "runtime_not_set_up"
+  );
 });

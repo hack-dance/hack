@@ -32,7 +32,7 @@ import {
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
 import {
-  nativeRuntimeIsSetUp,
+  nativeRuntimeFirstRun,
   nativeRuntimeNotSetUpError,
 } from "./native-runtime-setup-state.ts";
 
@@ -2368,7 +2368,12 @@ export async function loadNativeProjectRun(
   } catch {
     // Before hack native setup the home does not exist and nothing can have
     // run: say so (HACK-2883) instead of reporting unsafe state.
-    if (!(await nativeRuntimeIsSetUp(opts.nativeHome))) {
+    if (
+      await nativeRuntimeFirstRun({
+        home: opts.nativeHome,
+        projectDir: opts.projectDir,
+      })
+    ) {
       throw nativeRuntimeNotSetUpError();
     }
     throw refused();

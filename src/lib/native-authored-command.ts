@@ -470,6 +470,8 @@ const STATUS_NOTES: Readonly<
   Record<Exclude<NativeAuthoredProjectStatus["status"], "observed">, string>
 > = {
   not_started: "Native project has not been started.",
+  runtime_not_set_up:
+    "The native runtime is not set up yet. Run hack native setup, then hack up.",
   pending:
     "Native project startup is pending: a start reserved its intent but has not reached Ready (it is still starting, or it failed and its startup evidence is retained). No current service status is confirmed. Stop a live foreground start there; after it exits, `hack down` attempts exact-proof recovery of settled runtime state or retirement of an unreserved attempt.",
   runtime_not_running:

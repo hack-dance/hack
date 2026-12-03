@@ -587,7 +587,9 @@ export function renderInstallScript(
     "if has_cmd docker; then",
     "  :",
     "else",
-    '  echo "Docker not found. Compose projects need Docker; native projects (Apple Silicon) do not: run hack native setup."',
+    opts.nativeBundle
+      ? '  echo "Docker not found. Compose projects need Docker; native projects (Apple Silicon) do not: run hack native setup."'
+      : '  echo "Docker not found. Install Docker to run Compose projects with hack."',
     "fi",
     "",
     'ensure_brew_pkg "chafa" "used for hack the planet" "y"',

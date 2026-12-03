@@ -34,7 +34,7 @@ import {
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
-import { nativeRuntimeIsSetUp } from "./native-runtime-setup-state.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 const SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const CONTAINER = /^[a-f0-9]{64}$/;
@@ -449,7 +449,12 @@ function ownerJournalChanged(owner: unknown): boolean {
 async function nativeRuntimeNotSetUpPs(
   opts: Options
 ): Promise<NativeProjectPsResult | null> {
-  if (await nativeRuntimeIsSetUp(opts.scope.nativeHome)) {
+  if (
+    !(await nativeRuntimeFirstRun({
+      home: opts.scope.nativeHome,
+      projectDir: opts.scope.projectDir,
+    }))
+  ) {
     return null;
   }
   return {

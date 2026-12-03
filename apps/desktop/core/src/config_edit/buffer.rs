@@ -182,6 +182,10 @@ pub struct Buffer {
 }
 
 const HISTORY: usize = 200;
+/// Undo keeps whole drafts, so it is bounded by bytes as well as steps:
+/// a large file edited keystroke by keystroke keeps fewer steps. The most
+/// recent step is always kept.
+const HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
 impl Buffer {
     pub fn open(path: &Path, format: Format) -> Result<Self, OpenError> {
@@ -387,10 +391,21 @@ impl Buffer {
 
     fn remember(&mut self) {
         self.undo.push(self.snapshot());
-        if self.undo.len() > HISTORY {
-            self.undo.remove(0);
-        }
+        self.trim_history();
         self.redo.clear();
+    }
+
+    /// Drop the oldest undo steps beyond the step and byte budgets.
+    fn trim_history(&mut self) {
+        let mut bytes: usize = self.undo.iter().map(|step| step.draft.len()).sum();
+        let mut drop = 0;
+        while self.undo.len() - drop > 1
+            && (self.undo.len() - drop > HISTORY || bytes > HISTORY_BYTES)
+        {
+            bytes -= self.undo[drop].draft.len();
+            drop += 1;
+        }
+        self.undo.drain(..drop);
     }
 
     /// Apply a form edit as a text patch.
@@ -496,6 +511,7 @@ impl Buffer {
             return false;
         };
         self.undo.push(self.snapshot());
+        self.trim_history();
         self.restore(snapshot);
         true
     }
@@ -1440,6 +1456,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn undo_history_is_bounded_by_bytes() {
+        // A 4 MiB draft edited keystroke by keystroke keeps a few whole
+        // copies, not 200; the latest step still undoes.
+        let dir = Dir::new();
+        let pad = "x".repeat(4 * 1024 * 1024 - 64);
+        let mut buffer =
+            Buffer::open(&dir.file(&format!("{{\"pad\": \"{pad}\"}}")), Format::Json).unwrap();
+        for n in 0..40 {
+            buffer.set_text(&format!("{{\"pad\": \"{pad}\", \"n\": {n}}}"));
+        }
+        let kept: usize = buffer.undo.iter().map(|step| step.draft.len()).sum();
+        assert!(kept <= HISTORY_BYTES, "{kept}");
+        assert!(buffer.undo.len() < 40);
+        assert!(buffer.undo());
+        assert!(buffer.draft().ends_with("\"n\": 38}"));
+    }
+
     #[test]
     fn a_disk_copy_that_does_not_parse_marks_the_buffer_as_a_repair() {
         let dir = Dir::new();

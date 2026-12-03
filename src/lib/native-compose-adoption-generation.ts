@@ -95,6 +95,7 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
+  holdProjectDirectory,
   keys,
   NativeComposeGenerationError,
   privateDirectory,
@@ -3424,7 +3425,7 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
       routingRoot = join(resolveGlobalHackDir(), "compose-routing");
     cancelled(signal);
     for (const path of [root, join(root, ".hack")]) {
-      directories.push(await holdDirectory(path, false));
+      directories.push(await holdProjectDirectory(path));
     }
     const gitCheckout = await acquireLegacyComposeAdoptionCheckout({
       projectRoot: root,

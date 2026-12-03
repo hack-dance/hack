@@ -28,6 +28,13 @@ export type HeldDirectory = {
   readonly file: FileHandle;
   readonly info: Stats;
   readonly private: boolean;
+  /**
+   * A user-owned project directory (checkout root, `.hack`). Its mode is the
+   * user's choice: group write is allowed, world write is not. Group members
+   * who can write it can already rewrite the authored project file, which is
+   * trusted as code, so refusing group write here protects nothing extra.
+   */
+  readonly project?: boolean;
 };
 /** Private identity of the actual held mutation lock; an identity is not authority. */
 export type NativeComposeMutationLease = {
@@ -415,6 +422,33 @@ export class NativeComposeInspectionError extends NativeComposeGenerationError {
 function refuse(): never {
   throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
 }
+
+/** Write bits a held directory may carry: world never, group only for project directories. */
+function forbiddenWrite(project: boolean): number {
+  return project ? 0o002 : 0o022;
+}
+
+/**
+ * A directory whose only fault is its mode. The message names the path and the
+ * fix, since the path is the user's own and the remedy is one chmod.
+ */
+export class NativeComposeDirectoryModeError extends NativeComposeGenerationError {
+  constructor(opts: {
+    readonly path: string;
+    readonly mode: number;
+    readonly kind: "private" | "shared" | "project";
+  }) {
+    super("E_NATIVE_COMPOSE_STATE");
+    const octal = (opts.mode & 0o777).toString(8).padStart(3, "0");
+    const quoted = `'${opts.path}'`;
+    const messages = {
+      private: `Hack's private state directory ${opts.path} has mode ${octal}; it must be 700. Run \`chmod 700 ${quoted}\` and retry.`,
+      project: `Project directory ${opts.path} is writable by all users (mode ${octal}). Run \`chmod o-w ${quoted}\` and retry.`,
+      shared: `Hack directory ${opts.path} is writable by other users (mode ${octal}). Run \`chmod go-w ${quoted}\` and retry.`,
+    } as const;
+    this.message = messages[opts.kind];
+  }
+}
 export function token(): string {
   return randomUUID().replaceAll("-", "");
 }
@@ -454,9 +488,16 @@ function fileSafe(info: Stats, limit: number): boolean {
     info.size <= limit
   );
 }
+/** Hold a user-owned project directory (checkout root or `.hack`); see {@link HeldDirectory.project}. */
+export async function holdProjectDirectory(
+  path: string
+): Promise<HeldDirectory> {
+  return await holdDirectory(path, false, true);
+}
 export async function holdDirectory(
   path: string,
-  privateDirectory: boolean
+  privateDirectory: boolean,
+  project = false
 ): Promise<HeldDirectory> {
   const file = await open(
     path,
@@ -469,13 +510,18 @@ export async function holdDirectory(
       !(info.isDirectory() && sameFile(info, named)) ||
       named.isSymbolicLink() ||
       info.uid !== process.getuid?.() ||
-      (info.mode & 0o022) !== 0 ||
-      (privateDirectory && (info.mode & 0o777) !== 0o700) ||
       (await realpath(path)) !== path
     ) {
       refuse();
     }
-    return { path, file, info, private: privateDirectory };
+    requireDirectoryMode({ path, mode: info.mode, privateDirectory, project });
+    return {
+      path,
+      file,
+      info,
+      private: privateDirectory,
+      ...(project ? { project } : {}),
+    };
   } catch (error) {
     await file.close();
     throw error;
@@ -501,13 +547,29 @@ export async function recheckDirectories(
     if (
       !(named.isDirectory() && sameFile(named, held.info)) ||
       named.uid !== process.getuid?.() ||
-      (named.mode & 0o022) !== 0 ||
+      (named.mode & forbiddenWrite(held.project === true)) !== 0 ||
       (held.private && (named.mode & 0o777) !== 0o700) ||
       (!canonicalCoveredByDescendant(held, directories) &&
         (await realpath(held.path)) !== held.path)
     ) {
       refuse();
     }
+  }
+}
+function requireDirectoryMode(opts: {
+  readonly path: string;
+  readonly mode: number;
+  readonly privateDirectory: boolean;
+  readonly project: boolean;
+}): void {
+  if (opts.privateDirectory && (opts.mode & 0o777) !== 0o700) {
+    throw new NativeComposeDirectoryModeError({ ...opts, kind: "private" });
+  }
+  if ((opts.mode & forbiddenWrite(opts.project)) !== 0) {
+    throw new NativeComposeDirectoryModeError({
+      ...opts,
+      kind: opts.project ? "project" : "shared",
+    });
   }
 }
 /** Whether another directory in this batch lies strictly beneath `held`. */

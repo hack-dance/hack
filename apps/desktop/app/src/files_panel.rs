@@ -75,9 +75,13 @@ impl HackApp {
         if self.files_panel.key.as_ref() != Some(key) {
             let filter = std::mem::take(&mut self.files_panel.filter);
             let fixture_root = self.files_panel.fixture_root.take();
+            // Never reset: a read from an earlier visit to the same instance
+            // must not match the fresh panel.
+            let generation = self.files_panel.generation + 1;
             self.files_panel = FilesPanel::fresh(key.clone());
             self.files_panel.filter = filter;
             self.files_panel.fixture_root = fixture_root;
+            self.files_panel.generation = generation;
         }
     }
 
@@ -725,6 +729,24 @@ mod window_tests {
         let listed = paths(&mut cx, &app);
         assert!(listed.contains(&"src/later.ts".to_owned()), "{listed:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn switching_instances_never_reuses_a_read_generation() {
+        let (mut cx, app) = open();
+        let seen = cx.update(|cx| {
+            app.update(cx, |a, _| {
+                let a_key = a.files_panel.key.clone().unwrap();
+                let start = a.files_panel.generation;
+                a.panel_for(&hack_desktop_core::viewmodel::InstanceKey::project("other"));
+                a.panel_for(&a_key);
+                (start, a.files_panel.generation)
+            })
+        });
+        assert!(
+            seen.1 > seen.0,
+            "back on A, an older read of A cannot land: {seen:?}"
+        );
     }
 
     #[test]

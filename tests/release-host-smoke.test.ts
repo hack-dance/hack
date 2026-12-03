@@ -96,7 +96,7 @@ test("CI and the release build use the same pins, build and installed-archive ac
     "bun scripts/check-release-config-compiler.ts dist/release"
   );
   const uploaded = release.steps.findIndex((step) =>
-    (step.run ?? "").includes("gh release upload")
+    step.uses?.startsWith("actions/upload-artifact@")
   );
   expect(accepted).toBeGreaterThan(-1);
   expect(uploaded).toBeGreaterThan(accepted);

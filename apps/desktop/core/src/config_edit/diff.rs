@@ -12,8 +12,10 @@ enum Line<'a> {
 const MAX_CELLS: usize = 4_000_000;
 
 fn lines<'a>(a: &'a str, b: &'a str) -> Vec<Line<'a>> {
-    let a: Vec<&str> = a.lines().collect();
-    let b: Vec<&str> = b.lines().collect();
+    // Each line keeps its own terminator, so a missing final newline or a
+    // CRLF/LF change is a difference too.
+    let a: Vec<&str> = a.split_inclusive('\n').collect();
+    let b: Vec<&str> = b.split_inclusive('\n').collect();
     // Trim the common head and tail first; most edits touch a few lines.
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let tail = a[head..]
@@ -133,10 +135,15 @@ pub fn unified(name: &str, a: &str, b: &str) -> String {
             new_start + 1
         ));
         for line in hunk {
-            match line {
-                Line::Same(text) => out.push_str(&format!(" {text}\n")),
-                Line::Removed(text) => out.push_str(&format!("-{text}\n")),
-                Line::Added(text) => out.push_str(&format!("+{text}\n")),
+            let (mark, text) = match line {
+                Line::Same(text) => (' ', *text),
+                Line::Removed(text) => ('-', *text),
+                Line::Added(text) => ('+', *text),
+            };
+            out.push(mark);
+            out.push_str(text);
+            if !text.ends_with('\n') {
+                out.push_str("\n\\ No newline at end of file\n");
             }
         }
         index += 1;
@@ -160,5 +167,19 @@ mod tests {
             "--- a/hack.config.json\n+++ b/hack.config.json\n@@ -1,8 +1,9 @@\n a\n b\n c\n-d\n+D\n e\n f\n g\n h\n+i\n"
         );
         assert_eq!(changed_lines(a, a), 0);
+    }
+
+    #[test]
+    fn final_newlines_and_line_endings_are_part_of_the_patch() {
+        assert_eq!(
+            unified("f", "{}", "{}\n"),
+            "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-{}\n\\ No newline at end of file\n+{}\n"
+        );
+        assert_eq!(changed_lines("{}", "{}\n"), 1);
+        assert_eq!(changed_lines("a\nb\n", "a\r\nb\n"), 1);
+        let patch = unified("f", "a\nb", "a\nc");
+        assert!(
+            patch.ends_with("-b\n\\ No newline at end of file\n+c\n\\ No newline at end of file\n")
+        );
     }
 }

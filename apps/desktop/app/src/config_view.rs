@@ -51,6 +51,7 @@ const ENV_TAB: usize = 2;
 const CONFIG_DIR: &str = ".hack";
 /// The older project folder, still found by CLI discovery.
 const LEGACY_DIR: &str = ".dev";
+const COMPOSE_FILE: &str = "docker-compose.yml";
 const CONFIG_FILE: &str = "hack.config.json";
 /// The older TOML project file. Shown in Source as plain text.
 const TOML_FILE: &str = "hack.toml";
@@ -289,27 +290,41 @@ fn next_read() -> u64 {
     READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "screenshots")]
 fn config_path(root: &Path) -> PathBuf {
     root.join(CONFIG_DIR).join(CONFIG_FILE)
 }
 
-/// Where a project's config can live, in the CLI's discovery order: the
-/// native `.hack/hack.project.json`, then `hack.config.json` and `hack.toml`
-/// in `.hack` before the older `.dev`.
+/// The project folder the CLI uses: the one holding `docker-compose.yml`,
+/// `.hack` before the older `.dev`; `.hack` when neither has one (a native
+/// project, or none yet). Config never falls back to the other folder.
+fn project_dir(root: &Path) -> PathBuf {
+    [CONFIG_DIR, LEGACY_DIR]
+        .into_iter()
+        .map(|dir| root.join(dir))
+        .find(|dir| dir.join(COMPOSE_FILE).is_file())
+        .unwrap_or_else(|| root.join(CONFIG_DIR))
+}
+
+/// The config files that project folder can hold, in discovery order: the
+/// native `hack.project.json` (only in `.hack`), `hack.config.json`, then
+/// `hack.toml`.
 fn candidates(root: &Path) -> Vec<(PathBuf, Format)> {
-    // The native marker lives only in `.hack`.
-    std::iter::once((root.join(CONFIG_DIR).join(PROJECT_FILE), Format::Json))
-        .chain([CONFIG_DIR, LEGACY_DIR].into_iter().flat_map(|dir| {
-            [
-                (root.join(dir).join(CONFIG_FILE), Format::Json),
-                (root.join(dir).join(TOML_FILE), Format::Text),
-            ]
-        }))
+    let dir = project_dir(root);
+    let native = dir
+        .ends_with(CONFIG_DIR)
+        .then(|| (dir.join(PROJECT_FILE), Format::Json));
+    native
+        .into_iter()
+        .chain([
+            (dir.join(CONFIG_FILE), Format::Json),
+            (dir.join(TOML_FILE), Format::Text),
+        ])
         .collect()
 }
 
 /// Open the first config file that exists. With none, the Missing result
-/// names `.hack/hack.config.json`, the file `hack init` writes.
+/// names `hack.config.json` in the project folder.
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
     for (path, format) in candidates(root) {
         match Buffer::open(&path, format) {
@@ -317,7 +332,7 @@ fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
             other => return (path, other),
         }
     }
-    (config_path(root), Err(OpenError::Missing))
+    (project_dir(root).join(CONFIG_FILE), Err(OpenError::Missing))
 }
 
 impl HackApp {
@@ -2334,24 +2349,32 @@ mod tests {
     }
 
     #[test]
-    fn discovery_reads_hack_before_dev_and_native_first() {
+    fn discovery_uses_the_compose_folder_and_never_falls_back() {
         let root = std::env::temp_dir().join(format!(
             "hack-config-open-{}-{}",
             std::process::id(),
             next_read()
         ));
-        std::fs::create_dir_all(root.join(".dev")).unwrap();
-        std::fs::write(root.join(".dev/hack.config.json"), "{}\n").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // A .dev project: its Compose file picks the folder.
+        write(".dev/docker-compose.yml", "services: {}\n");
+        write(".dev/hack.config.json", "{}\n");
+        write(".dev/hack.project.json", "{}\n");
         let (file, opened) = open_file(&root);
         assert_eq!(file, root.join(".dev/hack.config.json"));
         assert!(opened.is_ok());
-        // A native marker in .dev isn't one the CLI reads.
-        std::fs::write(root.join(".dev/hack.project.json"), "{}\n").unwrap();
-        assert_eq!(open_file(&root).0, root.join(".dev/hack.config.json"));
-        std::fs::create_dir_all(root.join(".hack")).unwrap();
-        std::fs::write(root.join(".hack/hack.toml"), "name = 'x'\n").unwrap();
+        // .hack with Compose wins, and a leftover .dev config is ignored.
+        write(".hack/docker-compose.yml", "services: {}\n");
+        let (file, opened) = open_file(&root);
+        assert_eq!(file, root.join(".hack/hack.config.json"));
+        assert!(matches!(opened, Err(OpenError::Missing)));
+        write(".hack/hack.toml", "name = 'x'\n");
         assert_eq!(open_file(&root).0, root.join(".hack/hack.toml"));
-        std::fs::write(root.join(".hack/hack.project.json"), "{}\n").unwrap();
+        write(".hack/hack.project.json", "{}\n");
         assert_eq!(open_file(&root).0, root.join(".hack/hack.project.json"));
         let _ = std::fs::remove_dir_all(&root);
         let (file, opened) = open_file(&root);

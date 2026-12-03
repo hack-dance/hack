@@ -86,6 +86,46 @@ process.exit(1);\n`
 }
 
 for (const native of [false, true]) {
+  test(`machine ${native ? "native" : "Compose"} audit aggregates missing checkout roots`, async () => {
+    const f = await fixture();
+    try {
+      await Bun.write(
+        join(f.root, "state/projects.json"),
+        JSON.stringify({
+          version: 1,
+          projects: [
+            f.project,
+            join(f.root, "gone-one"),
+            join(f.root, "gone-two"),
+          ].map((repoRoot, i) => ({
+            id: `id-${i}`,
+            name: `project-${i}`,
+            repoRoot,
+            projectDir: join(repoRoot, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00.000Z",
+          })),
+        })
+      );
+      const result = await f.invoke(["--machine", "--json"], native);
+      expect(
+        result.json.data.checks.filter(
+          (row: { id: string }) => row.id === "project registry"
+        )
+      ).toEqual([
+        expect.objectContaining({
+          scope: "machine",
+          status: "warn",
+          detail: expect.stringContaining("2 stale project entries"),
+          fix: expect.objectContaining({
+            args: ["projects", "prune", "--dry-run"],
+          }),
+        }),
+      ]);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  });
   test(`machine-only ${native ? "native" : "Compose"} audit bypasses invalid project and starts nothing`, async () => {
     const f = await fixture();
     try {

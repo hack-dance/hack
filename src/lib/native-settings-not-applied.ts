@@ -1,8 +1,7 @@
+import { isRecord } from "./guards.ts";
+import { readNativeConfigInput } from "./native-config-compiler.ts";
+import { parseImportDocument } from "./native-config-import-parser.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
-import {
-  type ProjectSettings,
-  readProjectSettings,
-} from "./project-settings.ts";
 
 /**
  * Project settings a native-format project accepts and validates but does
@@ -10,17 +9,23 @@ import {
  * reported, never silently ignored": until each is applied, `up`, `restart`
  * and `config validate` say so in one line per setting. Each setting's
  * application PR removes it here. Legacy projects never reach this.
+ *
+ * Presence is read from the authored document, not the parsed settings: the
+ * shared parser drops explicit defaults such as `oauth: { enabled: false }`,
+ * and an authored value is reported even when it matches a default.
  */
 const NOT_APPLIED: readonly {
   readonly key: string;
-  readonly set: (settings: ProjectSettings) => boolean;
+  readonly set: (document: Record<string, unknown>) => boolean;
 }[] = [
-  { key: "internal", set: (settings) => settings.internal !== undefined },
-  { key: "oauth", set: (settings) => settings.oauth !== undefined },
-  { key: "logs", set: (settings) => settings.logs !== undefined },
+  { key: "internal", set: (document) => Object.hasOwn(document, "internal") },
+  { key: "oauth", set: (document) => Object.hasOwn(document, "oauth") },
+  { key: "logs", set: (document) => Object.hasOwn(document, "logs") },
   {
     key: "native.startTimeoutSeconds",
-    set: (settings) => settings.native?.startTimeoutSeconds !== undefined,
+    set: (document) =>
+      isRecord(document.native) &&
+      Object.hasOwn(document.native, "startTimeoutSeconds"),
   },
 ];
 
@@ -28,21 +33,21 @@ export type NativeSettingsBackend = "compose" | "native";
 
 /** The settings a native-format document sets that are not applied yet. */
 export function nativeSettingsNotApplied(
-  settings: ProjectSettings
+  document: Record<string, unknown>
 ): readonly string[] {
-  return NOT_APPLIED.filter((entry) => entry.set(settings)).map(
+  return NOT_APPLIED.filter((entry) => entry.set(document)).map(
     (entry) => entry.key
   );
 }
 
 /** One line per setting, naming the backend that does not apply it. */
 export function nativeSettingsNotAppliedLines(opts: {
-  readonly settings: ProjectSettings;
+  readonly document: Record<string, unknown>;
   readonly backend: NativeSettingsBackend;
 }): readonly string[] {
   const engine =
     opts.backend === "compose" ? "the Compose backend" : "the native engine";
-  return nativeSettingsNotApplied(opts.settings).map(
+  return nativeSettingsNotApplied(opts.document).map(
     (key) =>
       `${key} is set, not applied by ${engine} for a native-format project yet.`
   );
@@ -50,7 +55,7 @@ export function nativeSettingsNotAppliedLines(opts: {
 
 /**
  * Report the not-applied settings of the native-format project at
- * `projectRoot`. Silent for a legacy project or when the settings cannot be
+ * `projectRoot`. Silent for a legacy project or when the document cannot be
  * read (the command's own read reports that).
  */
 export async function warnNativeSettingsNotApplied(opts: {
@@ -58,16 +63,25 @@ export async function warnNativeSettingsNotApplied(opts: {
   readonly backend: NativeSettingsBackend;
   readonly warn: (line: string) => void;
 }): Promise<void> {
-  const read = await inspectProjectInputsAtRoot({
+  const document = await inspectProjectInputsAtRoot({
     projectRoot: opts.projectRoot,
   })
-    .then(readProjectSettings)
+    .then(async (selected) =>
+      selected?.kind === "native"
+        ? parseImportDocument({
+            text: new TextDecoder().decode(
+              await readNativeConfigInput({ path: selected.nativeFile })
+            ),
+            document: "config",
+          }).value
+        : null
+    )
     .catch(() => null);
-  if (read?.format !== "native") {
+  if (!isRecord(document)) {
     return;
   }
   for (const line of nativeSettingsNotAppliedLines({
-    settings: read.settings,
+    document,
     backend: opts.backend,
   })) {
     opts.warn(line);

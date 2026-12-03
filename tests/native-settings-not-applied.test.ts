@@ -3,7 +3,6 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeSettingsNotAppliedLines } from "../src/lib/native-settings-not-applied.ts";
-import { parseProjectConfigRecord } from "../src/lib/project.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -138,13 +137,29 @@ test(
 test("the native engine is named when it is the backend", () => {
   expect(
     nativeSettingsNotAppliedLines({
-      settings: parseProjectConfigRecord(
-        { logs: { clear_on_down: true } },
-        "/fixture/.hack/hack.project.json"
-      ),
+      document: { logs: { clear_on_down: true } },
       backend: "native",
     })
   ).toEqual([
     "logs is set, not applied by the native engine for a native-format project yet.",
   ]);
 });
+
+test(
+  "an explicit default is still reported: presence comes from the authored document",
+  async () => {
+    for (const [settings, key] of [
+      [{ oauth: { enabled: false } }, "oauth"],
+      [{ logs: { clear_on_down: false } }, "logs"],
+      [{ internal: {} }, "internal"],
+    ] as const) {
+      const root = await project("hack.project.json", settings);
+      const validate = run(root, ["config", "validate"]);
+      expect(validate.exit).toBe(0);
+      expect(validate.stdout).toContain(
+        `${key} is set, not applied by the Compose backend for a native-format project yet.`
+      );
+    }
+  },
+  CLI_TEST_TIMEOUT_MS
+);

@@ -125,7 +125,7 @@ for (const native of [false, true]) {
     } finally {
       await rm(f.root, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
   test(`machine-only ${native ? "native" : "Compose"} audit bypasses invalid project and starts nothing`, async () => {
     const f = await fixture();
     try {

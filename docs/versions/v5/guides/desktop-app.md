@@ -136,8 +136,8 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   `env_ref`. Click it for every service and the path each `env_ref` sits at.
   It lists declarations only: a service also gets stored keys under their own
   name unless its config unsets them, so **not declared** does not mean the
-  service never receives the key. The list is read-only; edit the config file
-  (or `hack config`) to declare a key.
+  service never receives the key. The list is read-only: to declare a key,
+  edit the config file.
 
 Some things still need the CLI: creating an overlay
 (`hack env overlay add <name>`) and, when the key is missing, choosing another

@@ -20,6 +20,7 @@ import {
   withAutostartProjectLock,
 } from "../src/lib/autostart-project-lock.ts";
 import { resolveDesktopComposeProjectName } from "../src/lib/compose-project-name.ts";
+import { dockerDaemonIdentityFingerprint } from "../src/lib/docker-helper-environment.ts";
 import { readLifecycleState } from "../src/lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
 import { sanitizeProjectSlug } from "../src/lib/project.ts";
@@ -31,6 +32,7 @@ import {
 } from "../src/lib/project-runtime-state.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { restoreEnv } from "./helpers/env.ts";
+import { lifecycleSupervisorTestBinary } from "./helpers/lifecycle-supervisor-binary.ts";
 import {
   mkdirOwnedFixture,
   writeOwnedFixture,
@@ -174,6 +176,7 @@ async function installComposeNameFixture(opts?: {
   readonly failAfterCreate?: boolean;
   readonly requireEngineHook?: boolean;
   readonly daemonProbeFailures?: number;
+  readonly slowDaemonProbes?: number;
   readonly daemonAfterStart?: string;
   readonly daemonDuringOwnershipCheck?: string;
   readonly refuseStagedServiceMutation?: boolean;
@@ -219,7 +222,8 @@ if (args[0] === "info" && args.includes("{{.ID}}")) {
   const countFile = Bun.file(fixture + "/daemon-probe-count");
   const count = (await countFile.exists() ? Number(await countFile.text()) : 0) + 1;
   await Bun.write(countFile, String(count));
-  if (count <= (options.daemonProbeFailures ?? 0)) process.exit(124);
+  if (count <= (options.slowDaemonProbes ?? 0)) await Bun.sleep(30_000);
+  if (count <= (options.daemonProbeFailures ?? 0)) process.exit(1);
   const identity = Bun.file(fixture + "/daemon-id");
   if (options.refuseStagedServiceMutation) {
     const state = Bun.file(fixture + "/project/.hack/.internal/runtime-state.json");
@@ -2077,7 +2081,7 @@ test("ordinary Down refuses an interpolated branch stack owned by another checko
   expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
 });
 
-const supervisorBinary = process.env.HACK_TEST_SUPERVISOR_BINARY;
+const supervisorBinary = lifecycleSupervisorTestBinary();
 for (const { action, hookExit } of [
   { action: "up", hookExit: 0 },
   { action: "up", hookExit: 23 },
@@ -2587,6 +2591,45 @@ test("an up hook cannot repoint the original Docker context or replace its launc
   expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
 }, 40_000);
 
+test.each([
+  { slowDaemonProbes: 1, daemonProbeFailures: 0, outcome: "recovered" },
+  { slowDaemonProbes: 2, daemonProbeFailures: 0, outcome: "timeout" },
+  { slowDaemonProbes: 0, daemonProbeFailures: 2, outcome: "failed" },
+])("Down handles an inconclusive daemon probe ($outcome)", async (scenario) => {
+  await Bun.write(join(root, "daemon-id"), "fixture-engine-one");
+  await installComposeNameFixture({ startContainers: true });
+  const started = await run(["up", "-d", "--json"]);
+  expect(started.exitCode, started.stderr + started.stdout).toBe(0);
+  const probeCount = Bun.file(join(root, "daemon-probe-count"));
+  await Bun.write(probeCount, "0");
+  await installComposeNameFixture({ startContainers: true, ...scenario });
+  const launch = {
+    projectDir: join(root, "project", ".hack"),
+    composeProject: "sample",
+  };
+  const before = await readProjectRuntimeStateEntry(launch);
+  const down = await run(["down", "--json"]);
+  if (scenario.outcome === "recovered") {
+    expect(down.exitCode, down.stderr + down.stdout).toBe(0);
+    expect(await Bun.file(join(root, "compose-running")).exists()).toBe(false);
+    return;
+  }
+  expect(down.exitCode).toBe(1);
+  expect(await probeCount.text()).toBe("2");
+  const { message } = JSON.parse(down.stdout).error;
+  expect(message).toContain(
+    "Could not verify the Docker daemon after two attempts"
+  );
+  expect(message).toContain(
+    `timeout 1500 ms per attempt, last result: ${scenario.outcome}`
+  );
+  expect(message).toContain("docker info --format '{{.ID}}'");
+  expect(message).not.toContain("different Docker daemon");
+  expect(await readProjectRuntimeStateEntry(launch)).toEqual(before);
+  expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
+  expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
+}, 25_000);
+
 test("Down and bound readers reject a replacement Docker daemon at the same connection", async () => {
   const projectDir = join(root, "project", ".hack");
   const daemon = join(root, "daemon-id");
@@ -2604,6 +2647,13 @@ test("Down and bound readers reject a replacement Docker daemon at the same conn
   const launch = { projectDir, composeProject: "sample" };
   const before = await readProjectRuntimeStateEntry(launch);
   expect(before?.dockerDaemonIdentity).toMatch(/^[a-f0-9]{64}$/);
+  if (!before?.launchId) {
+    throw new Error("Missing fixture launch ID");
+  }
+  const replacement = dockerDaemonIdentityFingerprint(
+    "fixture-engine-two",
+    before.launchId
+  );
   await Bun.write(daemon, "fixture-engine-two");
   const expectProject = ["--expect-compose-project", "sample"];
   for (const command of [
@@ -2612,11 +2662,14 @@ test("Down and bound readers reject a replacement Docker daemon at the same conn
     ["files", "ls", ...expectProject, "--json", "app", "/app"],
     ["logs", ...expectProject, "--no-follow", "app"],
   ]) {
+    const count = Bun.file(join(root, "daemon-probe-count"));
+    await Bun.write(count, "0");
     const refused = await run(command);
     expect(refused.exitCode, refused.stderr + refused.stdout).toBe(1);
     expect(refused.stdout + refused.stderr).toContain(
-      "different Docker daemon"
+      `different Docker daemon (recorded fingerprint: ${before.dockerDaemonIdentity}, observed fingerprint: ${replacement})`
     );
+    expect(await count.text()).toBe("1");
   }
   expect(await readProjectRuntimeStateEntry(launch)).toEqual(before);
   expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);

@@ -29,7 +29,7 @@ stateDiagram-v2
 ## Prepare the runtime
 
 Install `hack-next` first: see [Try the native preview](../install.md#try-the-native-preview).
-Its launcher selects native, the installed version and that version's private
+Its launcher selects native, the installed version and its receipt-owned
 native home:
 
 ```sh
@@ -54,7 +54,7 @@ A matching install is checked and reused. Noninteractive
 same consent and continue after success. For offline inputs or an interrupted
 download, use [setup and recovery details](setup.md).
 
-`hack-next` keeps its version's receipt-owned home and refuses a differing
+`hack-next` keeps its receipt-owned home and refuses a differing
 `HACK_NATIVE_HOME`. For manual bundles and moving homes, see
 [home selection](setup.md#manual-homes).
 
@@ -251,6 +251,12 @@ owner already made, or recovers an owner that died before or after its stop, and
 it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
 
+If a native-authored project's recovery was interrupted and its pool stopped,
+`"$CANDIDATE" ps` reports the stopped pool and pending recovery. In JSON,
+`status` is `runtime_not_running`, `recovery_pending` is true, and `items`
+is empty. Run the printed `down --recover` command to resume the selected
+project and branch. Reading status leaves the pool stopped.
+
 If the foreground owner exited during startup, run the same `down --recover`
 while the original pool is still running. Recovery retains project data and
 requires matching records for this run. If it refuses, run `hack ps --json`:
@@ -272,11 +278,17 @@ If startup was interrupted just after creating a container, cleanup records
 the container it verified before removing it. Once cleanup finishes with data
 retained, `hack up` can restore the run with its existing named volumes.
 This applies when cleanup records the ID. Runs already stopped with a missing
-container ID still refuse restore. Native homes are per version.
+container ID still refuse restore. Earlier builds cannot read receipts that
+contain the new cleanup observation field.
 
-After installing a newer version, its native home is new, but the project still
-records its last run in the old one. If you did not stop the project with the old
-version first, `hack up`, `hack ps` and `hack down` from the new version refuse with
+With a manager that supports shared homes, stop the project and pool, then
+upgrade normally. The new bundle uses the original home, volumes and run
+mapping. On macOS, `hack-next --manager status` reports `native_home`.
+[Upgrade the manager](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md#upgrade-roll-back-and-return-to-stable) before switching
+bundles if your manager still creates a home per release.
+
+When switching between independently installed homes, the project may still
+record a run in the other home. In that case, `hack up`, `hack ps` and `hack down` from the new version refuse with
 `E_NATIVE_RUN_MAPPING_FOREIGN_HOME`. When the old home proves a clean stop, the
 message names the exact command that releases the old mapping
 (`hack doctor --native-run-mapping release --expect-selection <sha> [--branch <name>]`);

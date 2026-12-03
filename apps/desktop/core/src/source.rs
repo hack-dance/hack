@@ -433,7 +433,49 @@ impl From<RunError> for CopiesError {
     }
 }
 
+use crate::config::{
+    ConfigError, ConfigPatch, ConfigReport, ConfigSaved, ConfigTarget, ConfigValidation, run_config,
+};
+
 pub trait Source: Send + Sync {
+    fn config_show(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+    ) -> Result<ConfigReport, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_validate(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+        _patch: &ConfigPatch,
+    ) -> Result<ConfigValidation, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_apply(
+        &self,
+        _root: &Path,
+        _target: &ConfigTarget,
+        _patch: &ConfigPatch,
+    ) -> Result<ConfigSaved, ConfigError> {
+        Err(ConfigError::unavailable())
+    }
+
+    fn config_restart(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+    ) -> Result<ActionOutcome, SourceError> {
+        self.act(root, false, target.branch.as_deref(), Action::Restart)
+    }
+
+    fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
+        Err("The Hack CLI is unavailable.".into())
+    }
+
     fn resource_inventory(&self) -> Result<crate::resource_inventory::InventoryReport, String> {
         Err("Resource inventory is unavailable for this source.".into())
     }
@@ -880,6 +922,55 @@ fn is_plain_host(h: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
+pub(crate) struct DoctorOptions {
+    pub browser_url: bool,
+    pub install_checks: bool,
+}
+
+impl DoctorOptions {
+    pub fn missing_setup_option(&self) -> Option<&'static str> {
+        if !self.browser_url {
+            Some("--browser-url")
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn doctor_options(
+    runner: &CliRunner,
+    timeout: Duration,
+) -> Result<DoctorOptions, String> {
+    let (out, err, code) = runner
+        .run_raw(&["doctor", "--help"], None, timeout)
+        .map_err(|e| format!("Doctor help failed: {e}"))?;
+    if code != Some(0) {
+        return Err(doctor_exit(code, &out, &err));
+    }
+    let has = |flag: &str| {
+        out.lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(|word| word.trim_end_matches(',') == flag)
+    };
+    Ok(DoctorOptions {
+        browser_url: has("--browser-url"),
+        install_checks: has("--install-checks"),
+    })
+}
+
+fn doctor_exit(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let output = if stderr.trim().is_empty() {
+        stdout
+    } else {
+        stderr
+    };
+    format!(
+        "Doctor exited with {}: {}",
+        code.map_or_else(|| "a signal".into(), |c| c.to_string()),
+        output.trim().chars().take(2048).collect::<String>()
+    )
+}
+
 fn read_doctor(
     runner: &CliRunner,
     root: Option<&Path>,
@@ -888,7 +979,32 @@ fn read_doctor(
 ) -> Result<crate::models::DoctorReport, String> {
     // Doctor invokes Git read commands. Repository config must never turn
     // those observations into fsmonitor or hook execution.
-    let v: serde_json::Value = runner
+    let began = std::time::Instant::now();
+    if browser_url.is_some()
+        && !doctor_options(runner, timeout.min(Duration::from_secs(5)))?.browser_url
+    {
+        return Err(
+            "Desktop requires doctor --browser-url. Select a compatible Hack CLI in Setup.".into(),
+        );
+    }
+    read_doctor_report(
+        runner,
+        &match browser_url {
+            Some(url) => vec!["doctor", "--json", "--browser-url", url],
+            None => vec!["doctor", "--json"],
+        },
+        root,
+        timeout.saturating_sub(began.elapsed()),
+    )
+}
+
+pub(crate) fn read_doctor_report(
+    runner: &CliRunner,
+    args: &[&str],
+    root: Option<&Path>,
+    timeout: Duration,
+) -> Result<crate::models::DoctorReport, String> {
+    let (out, err, code) = runner
         .clone()
         .with_env("GIT_CONFIG_PARAMETERS", "")
         .with_env("GIT_CONFIG_COUNT", "2")
@@ -896,20 +1012,24 @@ fn read_doctor(
         .with_env("GIT_CONFIG_VALUE_0", "false")
         .with_env("GIT_CONFIG_KEY_1", "core.hooksPath")
         .with_env("GIT_CONFIG_VALUE_1", "/dev/null")
-        .run_json(
-            &match browser_url {
-                Some(url) => vec!["doctor", "--json", "--browser-url", url],
-                None => vec!["doctor", "--json"],
-            },
-            root,
-            timeout,
-        )
-        .map_err(|e| e.to_string())?;
+        .run_raw(args, root, timeout)
+        .map_err(|e| format!("Doctor failed: {e}"))?;
+    let v = crate::runner::parse_result(&out, &err, code).map_err(|e| match e {
+        crate::runner::RunError::Exit { .. } => doctor_exit(code, &out, &err),
+        other => format!("Doctor failed: {other}"),
+    })?;
+    if !matches!(code, Some(0 | 1)) {
+        return Err(doctor_exit(code, &out, &err));
+    }
     if !v
         .get("checks")
         .is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty()))
     {
-        return Err("doctor printed no checks list".into());
+        return Err(if code == Some(0) {
+            "doctor printed no checks list".into()
+        } else {
+            doctor_exit(code, &out, &err)
+        });
     }
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
@@ -970,11 +1090,11 @@ pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Optio
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
 
-fn trusted_tool_path_with(
+pub(crate) fn trusted_tool_path_with(
     path: &Path,
     uid: u32,
     directory: bool,
-    writable_dir: fn(&Path, &std::fs::Metadata) -> bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     if !crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir) {
@@ -1062,14 +1182,33 @@ pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path
 /// Wrappers exec the original absolute path so shims keep their normal $0.
 /// No credential/context values are stored. Drop removes only this owned scratch.
 #[derive(Debug)]
-struct ProbeTools {
+pub(crate) struct ProbeTools {
     dir: PathBuf,
     coverage: Option<&'static str>,
     unchecked: std::collections::BTreeSet<&'static str>,
+    docker_discovery_refused: bool,
+    refusals: std::collections::BTreeMap<&'static str, String>,
 }
 
 impl ProbeTools {
-    fn path(&self) -> &std::ffi::OsStr {
+    fn refused(&mut self, tool: &'static str, path: &Path, why: &str) {
+        self.unchecked.insert(tool);
+        self.refusals.entry(tool).or_insert_with(|| {
+            let name = if tool == "docker" { "Docker" } else { tool };
+            let fix = match why {
+                "the code signature verifier could not finish" | "Doctor could not pin the Docker executable" | "the application changed during verification" | "the signature cache is unavailable" =>
+                    "Check again after the application finishes installing or updating.",
+                "the application is not Docker Desktop or OrbStack" =>
+                    "Select a supported Docker CLI or an owner-controlled standalone CLI, then check again.",
+                "the code signature is missing or invalid" | "the code signature does not match the expected Developer ID" =>
+                    "Restore the signed installation from the publisher and check again.",
+                _ => "Choose an owner-controlled installation and check its permissions, then check again.",
+            };
+            format!("Found {name} at {} but didn’t run it because {why}. {fix}", path.display())
+        });
+    }
+
+    pub(crate) fn path(&self) -> &std::ffi::OsStr {
         self.dir.as_os_str()
     }
 }
@@ -1088,6 +1227,20 @@ fn trusted_probe_path_with_limits(
     path: &std::ffi::OsStr,
     max_dirs: usize,
     max_entries: usize,
+) -> Result<ProbeTools, String> {
+    scan_probe_path(
+        path,
+        max_dirs,
+        max_entries,
+        crate::signed_docker::pin_if_bundled,
+    )
+}
+
+pub(crate) fn scan_probe_path(
+    path: &std::ffi::OsStr,
+    max_dirs: usize,
+    max_entries: usize,
+    pin_docker: impl Fn(&Path, u32, &Path) -> Option<Result<(), &'static str>>,
 ) -> Result<ProbeTools, String> {
     use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1114,6 +1267,8 @@ fn trusted_probe_path_with_limits(
         dir,
         coverage: None,
         unchecked: std::collections::BTreeSet::new(),
+        docker_discovery_refused: false,
+        refusals: Default::default(),
     };
     if trusted_tool_path(&tools.dir, uid, true).is_none() {
         return Err("Doctor tool scratch is not private".into());
@@ -1140,7 +1295,11 @@ fn trusted_probe_path_with_limits(
                 }
                 if !matches!(std::fs::symlink_metadata(p.join(tool)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
                 {
-                    tools.unchecked.insert(tool);
+                    tools.refused(
+                        tool,
+                        &p.join(tool),
+                        "its PATH directory is not owner-controlled",
+                    );
                 }
             }
             continue;
@@ -1167,6 +1326,17 @@ fn trusted_probe_path_with_limits(
             if names.contains(&name) {
                 continue;
             }
+            if name == "docker"
+                && let Some(result) = pin_docker(&p.join(&name), uid, &tools.dir)
+            {
+                match result {
+                    Ok(()) => {
+                        names.insert(name);
+                    }
+                    Err(reason) => tools.refused("docker", &p.join(&name), reason),
+                }
+                continue;
+            }
             if trusted_tool_path(&entry.path(), uid, false)
                 .is_none_or(|real| !trusted_interpreter(&real, uid, 4, true))
             {
@@ -1174,7 +1344,11 @@ fn trusted_probe_path_with_limits(
                     .iter()
                     .find(|tool| name == std::ffi::OsStr::new(**tool))
                 {
-                    tools.unchecked.insert(tool);
+                    tools.refused(
+                        tool,
+                        &p.join(&name),
+                        "its executable, link target or interpreter is not owner-controlled",
+                    );
                 }
                 continue;
             }
@@ -1229,6 +1403,72 @@ fn write_wrapper(dir: &Path, name: &std::ffi::OsStr, target: &Path) -> Result<()
     file.write_all(&script).map_err(|e| e.to_string())
 }
 
+/// Only the Docker child receives the private discovery config. Keep its
+/// original basename for multicall vendors and preserve default TLS paths.
+pub(crate) fn install_docker_config(
+    docker: &Path,
+    config: &Path,
+    original: &Path,
+) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let bin = config.join("bin");
+    let pinned = bin.join("docker");
+    let quoted = |p: &Path| {
+        p.to_str()
+            .map(|s| format!("'{}'", s.replace('\'', "'\\''")))
+            .ok_or("Docker path is not UTF-8")
+    };
+    let script = format!(
+        "#!/bin/sh\nexport DOCKER_CONFIG={}\nif [ -z \"$DOCKER_CERT_PATH\" ]; then export DOCKER_CERT_PATH={}; fi\nexec {} \"$@\"\n",
+        quoted(config)?,
+        quoted(original)?,
+        quoted(&pinned)?
+    );
+    std::fs::create_dir(&bin)
+        .and_then(|()| std::fs::rename(docker, pinned))
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o700)
+                .open(docker)
+        })
+        .and_then(|mut f| f.write_all(script.as_bytes()))
+        .map_err(|e| format!("Could not isolate Docker plugin discovery: {e}"))
+}
+
+fn apply_plugin_coverage(
+    runs: &mut [DoctorRun],
+    refused: &std::collections::BTreeMap<String, String>,
+) {
+    for (name, why) in refused {
+        let id = if name == "docker-compose" {
+            "docker compose".to_owned()
+        } else {
+            format!("docker plugin: {name}")
+        };
+        for run in runs.iter_mut() {
+            let Ok(report) = &mut run.result else {
+                continue;
+            };
+            if let Some(check) = report.checks.iter_mut().find(|check| check.id == id) {
+                check.status = "unknown".into();
+                check.detail.clone_from(why);
+                check.fix = None;
+            } else if run.project.is_none() && report.checks.iter().any(|c| c.id == "docker daemon")
+            {
+                report.checks.push(crate::models::DoctorCheck {
+                    id: id.clone(),
+                    status: "unknown".into(),
+                    detail: why.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
 fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
     if tools.unchecked.is_empty() {
         return;
@@ -1239,9 +1479,13 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
         .copied()
         .collect::<Vec<_>>()
         .join(", ");
-    let note = format!(
+    let mut note = format!(
         "Doctor did not check tools: {names}; install location/target permissions or bounded PATH scan prevented validation"
     );
+    for message in tools.refusals.values() {
+        note.push('\n');
+        note.push_str(message);
+    }
     for run in runs.iter_mut() {
         if let Ok(report) = &mut run.result {
             for check in &mut report.checks {
@@ -1251,23 +1495,49 @@ fn apply_tool_coverage(runs: &mut Vec<DoctorRun>, tools: &ProbeTools) {
                     .any(|tool| crate::doctor_tools::affected(tool, &check.id))
                 {
                     check.status = "unknown".into();
-                    check.detail = "A required tool was filtered or not searched; this check could not be established".into();
+                    check.detail = tools.refusals.iter()
+                        .find(|(tool, _)| crate::doctor_tools::affected(tool, &check.id))
+                        .map(|(_, message)| message.clone())
+                        .unwrap_or_else(|| "A required tool was filtered or not searched; this check could not be established".into());
                 }
             }
         }
     }
+    let docker_only = tools.unchecked.len() == 1 && tools.docker_discovery_refused;
     let mut coverage = DoctorRun::machine(Ok(crate::models::DoctorReport {
-        checks: vec![crate::models::DoctorCheck {
-            native_pool: None,
-            id: "desktop tool coverage".into(),
-            status: "unknown".into(),
-            detail: note,
-            fix: None,
-        }],
+        checks: (!docker_only)
+            .then_some(crate::models::DoctorCheck {
+                native_pool: None,
+                id: "desktop tool coverage".into(),
+                status: "unknown".into(),
+                detail: note,
+                fix: None,
+            })
+            .into_iter()
+            .collect(),
         summary: vec![],
     }));
+    // A CLI with no usable Docker may omit the engine row entirely. Keep
+    // the refusal on the coverage run, separate from native backend evidence.
+    if let Some(reason) = tools.refusals.get("docker")
+        && !runs
+            .iter()
+            .filter(|r| r.project.is_none())
+            .filter_map(|r| r.result.as_ref().ok())
+            .any(|report| report.checks.iter().any(|c| c.id == "docker daemon"))
+        && let Ok(report) = &mut coverage.result
+    {
+        report.checks.push(crate::models::DoctorCheck {
+            id: "docker daemon".into(),
+            status: "unknown".into(),
+            detail: reason.clone(),
+            ..Default::default()
+        });
+    }
     coverage.probe_started = false;
-    runs.push(coverage);
+    if coverage.result.as_ref().is_ok_and(|r| !r.checks.is_empty()) {
+        runs.push(coverage);
+    }
 }
 
 /// Live data from a matching hackd. CLI listing fallback needs R18:
@@ -1396,32 +1666,9 @@ impl LiveSource {
         discovery: &crate::doctor_plugins::Discovery,
     ) -> Vec<DoctorRun> {
         let deadline = std::time::Instant::now() + budget;
-        let native_pin = match crate::doctor_plugins::validate_helpers(&self.runner)
-            .and_then(|pin| crate::doctor_plugins::validate(discovery).map(|()| pin))
-        {
-            Ok(pin) => pin,
-            Err(reason) => {
-                let why = format!("Could not check Doctor executable discovery: {reason}");
-                let report = crate::models::DoctorReport {
-                    checks: vec![crate::models::DoctorCheck {
-                        native_pool: None,
-                        id: "desktop preflight".into(),
-                        status: "unknown".into(),
-                        detail: why.clone(),
-                        fix: None,
-                    }],
-                    summary: vec![],
-                };
-                let mut machine = DoctorRun::machine(Ok(report));
-                machine.probe_started = false;
-                return std::iter::once(machine)
-                    .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
-                    .collect();
-            }
-        };
         // Resolve once per refresh, not once per project. The private PATH
         // stays alive until every bounded child has completed.
-        let tools = match trusted_probe_path(
+        let mut tools = match trusted_probe_path(
             self.runner
                 .env_value("PATH")
                 .unwrap_or_default()
@@ -1434,11 +1681,76 @@ impl LiveSource {
                     .collect();
             }
         };
+        // Docker discovery controls only Docker. The selected Hack CLI can
+        // still measure DNS, certificates and project files with Docker absent.
+        let docker = tools.dir.join("docker");
+        let mut refused_plugins = Default::default();
+        let discovery_result =
+            crate::doctor_plugins::prepare(discovery, &tools.dir).and_then(|plugins| {
+                if let Some(config) = plugins.config
+                    && docker.is_file()
+                {
+                    install_docker_config(
+                        &docker,
+                        &config,
+                        discovery.config_dir.as_deref().unwrap(),
+                    )?;
+                }
+                refused_plugins = plugins.refused;
+                Ok(())
+            });
+        if let Err(why) = discovery_result {
+            let original =
+                crate::runner::resolve_on_path("docker", self.runner.env_value("PATH").as_deref());
+            if let Err(e) = std::fs::remove_file(&docker)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                let why = format!("Could not isolate Docker for Doctor: {e}");
+                return std::iter::once(DoctorRun::machine(Err(why.clone())))
+                    .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
+                    .collect();
+            }
+            tools.docker_discovery_refused = true;
+            tools.unchecked.insert("docker");
+            tools.refusals.entry("docker").or_insert_with(|| {
+                original.map_or_else(
+                    || format!("Docker discovery: {why}"),
+                    |p| {
+                        format!(
+                            "Found Docker at {} but didn’t run it because {why}.",
+                            p.display()
+                        )
+                    },
+                )
+            });
+        }
         let Some(tool_path) = tools.path().to_str() else {
             let why = "Doctor tool PATH is not UTF-8".to_owned();
             return std::iter::once(DoctorRun::machine(Err(why.clone())))
                 .chain(projects.iter().map(|t| t.run(Err(why.clone()))))
                 .collect();
+        };
+        let dirs = crate::doctor_plugins::companion_dirs(&self.runner);
+        let supervisor = crate::doctor_plugins::validate_supervisor(&dirs);
+        let mutagen = crate::doctor_plugins::validate_mutagen(&self.runner);
+        let native = crate::doctor_plugins::validate_native(&self.runner, &dirs);
+        let native_pin = native
+            .clone()
+            .unwrap_or(crate::doctor_plugins::NativePin::Unavailable);
+        let probe_runner = |runner: CliRunner| {
+            let mut runner = native_pin
+                .apply(runner, &tools.dir)
+                .with_env("PATH", tool_path)
+                .without_interpreter_startup()
+                .with_term_grace(DOCTOR_TERM_GRACE);
+            if mutagen.is_err() {
+                // Explicit absolute override wins over both managed and PATH selections.
+                runner = runner.with_env(
+                    "HACK_MUTAGEN_PATH",
+                    &format!("{tool_path}/.unavailable/mutagen"),
+                );
+            }
+            runner
         };
         // Each call's timeout leaves room for its SIGTERM grace, so stopping
         // a slow check also finishes within the overall budget.
@@ -1465,12 +1777,7 @@ impl LiveSource {
         candidates.push(std::path::PathBuf::from("/"));
         let machine = match crate::doctor::neutral_dir(&candidates) {
             Some(dir) if !left().is_zero() => read(
-                &native_pin
-                    .apply(self.runner.clone(), &tools.dir)
-                    .with_env("PATH", tool_path)
-                    .without_interpreter_startup()
-                    .with_cwd(dir)
-                    .with_term_grace(DOCTOR_TERM_GRACE),
+                &probe_runner(self.runner.clone()).with_cwd(dir),
                 None,
                 None,
                 per_call.min(left()),
@@ -1484,11 +1791,8 @@ impl LiveSource {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|t| {
-                        let runner = native_pin
-                            .apply(self.runner_for(t.native), &tools.dir)
-                            .with_env("PATH", tool_path)
-                            .without_interpreter_startup()
-                            .with_term_grace(DOCTOR_TERM_GRACE);
+                        let runner = probe_runner(self.runner_for(t.native));
+                        let probe_runner = &probe_runner;
                         let timeout = per_call.min(left());
                         s.spawn(move || {
                             let before = (t.native && !t.missing)
@@ -1496,6 +1800,8 @@ impl LiveSource {
                                 .flatten();
                             let result = if t.missing {
                                 Err("not checked (checkout missing)".into())
+                            } else if let Err(why) = supervisor {
+                                Err(format!("Could not run project Doctor because its lifecycle supervisor was refused: {why}"))
                             } else if timeout.is_zero() {
                                 Err(NOT_CHECKED_BUDGET.to_owned())
                             } else {
@@ -1521,11 +1827,7 @@ impl LiveSource {
                             {
                                 let timeout = per_call.min(left());
                                 if !timeout.is_zero() {
-                                    let compose = self
-                                        .runner_for(false)
-                                        .with_env("PATH", tool_path)
-                                        .without_interpreter_startup()
-                                        .with_term_grace(DOCTOR_TERM_GRACE);
+                                    let compose = probe_runner(self.runner_for(false));
                                     if let Ok(report) =
                                         read(&compose, Some(&t.repo_root), None, timeout)
                                         && crate::doctor::adopted_project_evidence(
@@ -1554,6 +1856,27 @@ impl LiveSource {
             });
             runs.extend(chunk_runs);
         }
+        for check in runs
+            .iter_mut()
+            .filter_map(|r| r.result.as_mut().ok())
+            .flat_map(|r| &mut r.checks)
+        {
+            let refused = match check.id.as_str() {
+                "mutagen" => mutagen.err().map(|why| ("Mutagen", why)),
+                "native runtime setup" | "native pool idle" => {
+                    native.as_ref().err().map(|why| ("native runtime", *why))
+                }
+                _ => None,
+            };
+            if let Some((name, why)) = refused {
+                check.status = "unknown".into();
+                check.detail = format!(
+                    "Doctor did not run the {name} helper: {why}. Check its path and permissions."
+                );
+                check.fix = None;
+            }
+        }
+        apply_plugin_coverage(&mut runs, &refused_plugins);
         apply_tool_coverage(&mut runs, &tools);
         runs
     }
@@ -2401,6 +2724,73 @@ impl Source for LiveSource {
         Self::read_native_ps(&Self::native_runner(&self.runner.fixed()), repo_root)
     }
 
+    fn config_show(&self, root: &Path, target: &ConfigTarget) -> Result<ConfigReport, ConfigError> {
+        if root.is_absolute() && root.is_dir() && !cli_selects_exactly(root) {
+            return Ok(ConfigReport::default());
+        }
+        let root = trusted_root(root).map_err(|_| ConfigError::unavailable())?;
+        run_config(self.runner_for(false), &root, target, "show", None)
+    }
+
+    fn config_validate(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigValidation, ConfigError> {
+        let root = env_root(root).ok_or_else(ConfigError::unavailable)?;
+        run_config(
+            self.runner_for(false),
+            &root,
+            target,
+            "validate",
+            Some(patch),
+        )
+    }
+
+    fn config_apply(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+        patch: &ConfigPatch,
+    ) -> Result<ConfigSaved, ConfigError> {
+        let root = env_root(root).ok_or_else(ConfigError::unavailable)?;
+        run_config(self.runner_for(false), &root, target, "apply", Some(patch))
+    }
+
+    fn config_restart(
+        &self,
+        root: &Path,
+        target: &ConfigTarget,
+    ) -> Result<ActionOutcome, SourceError> {
+        let Some(overlay) = target.overlay.as_deref() else {
+            return self.act(root, false, target.branch.as_deref(), Action::Restart);
+        };
+        let branch = target.branch.as_deref().map(validate_branch).transpose()?;
+        let root = trusted_root(root)?;
+        let mut args = with_branch(Action::Restart.cli_args(), branch);
+        args.extend(["--env", overlay]);
+        Ok(ActionOutcome::Lifecycle(
+            self.runner_for(false)
+                .run_json_to_completion(&args, Some(&root))?,
+        ))
+    }
+
+    fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
+        let runner = self.runner_for(false);
+        let program = runner
+            .resolve_program()
+            .map_err(|_| "The Hack CLI is unavailable.")?;
+        let context = crate::execution::ExecutionContext::capture(&runner)?;
+        context.bind(&crate::terminal::CommandSpec {
+            program: program
+                .to_str()
+                .ok_or("The Hack CLI path is unavailable.")?
+                .into(),
+            args: vec!["init".into()],
+        })
+    }
+
     fn copies(&self, root: &Path, native: bool) -> Result<CopiesReport, CopiesError> {
         let root = trusted_root(root).map_err(|error| CopiesError {
             reason: describe_error(&error),
@@ -2685,6 +3075,28 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 /// # Errors
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
 pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
+    trusted_checkout(root, true)
+}
+
+/// Init starts from a checkout before a Hack project marker exists.
+pub fn trusted_init_root(root: &Path) -> Result<PathBuf, SourceError> {
+    let root = trusted_checkout(root, false)?;
+    let repo = root
+        .ancestors()
+        .find(|ancestor| ancestor.join("package.json").exists() || ancestor.join(".git").exists());
+    if repo.is_some_and(|repo| repo != root) {
+        return Err(SourceError::Cli {
+            code: "E_APP_UNTRUSTED_ROOT".into(),
+            message:
+                "Hack init would configure a parent repository. Select that repository to continue."
+                    .into(),
+            failed: vec![],
+        });
+    }
+    Ok(root)
+}
+
+fn trusted_checkout(root: &Path, require_config: bool) -> Result<PathBuf, SourceError> {
     use std::os::unix::fs::MetadataExt;
     let refuse = |why: String| SourceError::Cli {
         code: "E_APP_UNTRUSTED_ROOT".into(),
@@ -2738,7 +3150,7 @@ pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
         Ok(())
     };
     // The CLI must select exactly this root (see `discoverProjectInputs`).
-    if !cli_selects_exactly(&real) {
+    if require_config && !cli_selects_exactly(&real) {
         return Err(refuse(
             "the project folder is not the project the CLI would select from it".into(),
         ));
@@ -4284,6 +4696,43 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
     }
 
     #[test]
+    fn setup_names_a_refused_docker_even_if_machine_doctor_omitted_the_engine_row() {
+        for reason in [
+            "the code signature is missing or invalid",
+            "the code signature does not match the expected Developer ID",
+        ] {
+            let mut tools = trusted_probe_path(std::ffi::OsStr::new("")).unwrap();
+            tools.refused("docker", Path::new("/fixture/bin/docker"), reason);
+            let mut runs = vec![DoctorRun::machine(Ok(Default::default()))];
+            apply_tool_coverage(&mut runs, &tools);
+            let report = crate::setup::derive(
+                Ok("5.0.0"),
+                None,
+                None,
+                None,
+                &runs,
+                crate::setup::Platform::Mac,
+            );
+            let docker = report.cards.iter().find(|c| c.id == "docker").unwrap();
+            assert_eq!(docker.status, crate::setup::Status::Unknown);
+            assert!(
+                docker
+                    .detail
+                    .contains("Found Docker at /fixture/bin/docker")
+                    && docker.detail.contains(reason)
+                    && docker.detail.contains("publisher")
+            );
+            assert!(
+                runs.iter()
+                    .filter_map(|run| run.result.as_ref().ok())
+                    .flat_map(|r| &r.checks)
+                    .any(|check| check.id == "desktop tool coverage"
+                        && check.detail.contains(reason))
+            );
+        }
+    }
+
+    #[test]
     fn rejected_later_path_directory_cannot_invalidate_selected_tool() {
         use std::os::unix::fs::PermissionsExt;
         let hack = fake_hack("doctor-path-priority", "echo '{}'");
@@ -4666,17 +5115,14 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         let refused_runs =
             source.doctor_runs_with_discovery(&[], DOCTOR_BUDGET, DOCTOR_TIMEOUT, &refused);
         assert!(
-            !refused_runs[0].probe_started,
-            "stage=negative-preflight-control"
+            refused_runs[0].probe_started,
+            "independent checks still run"
         );
+        let docker = &refused_runs[0].result.as_ref().unwrap().checks[0];
+        assert_eq!(docker.status, "unknown");
+        assert!(docker.detail.contains("DOCKER_CLI_PLUGIN_EXTRA_DIRS"));
         let refused_view = crate::doctor::aggregate(&refused_runs);
-        assert!(!refused_view.machine_checked);
-        assert!(
-            !refused_view
-                .cards()
-                .any(|card| card.id == "desktop tool coverage"),
-            "stage=preflight-must-not-masquerade-as-scan"
-        );
+        assert!(refused_view.machine_checked);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -4796,11 +5242,46 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
     }
 
     #[test]
+    fn refused_absolute_helpers_leave_independent_machine_checks_available() {
+        let hack = fake_hack(
+            "isolated-helpers",
+            r#"
+[ ! -e "$HACK_MUTAGEN_PATH" ] && [ ! -e "$HACK_NATIVE_BINARY" ] || exit 7
+echo '{"checks":[{"id":"mutagen","status":"error"},{"id":"native runtime setup","status":"error"},{"id":"local ca trust","status":"ok","detail":"CLI observed trust"}]}'
+"#,
+        );
+        let root = hack.parent().unwrap();
+        let source = LiveSource::new(
+            fixture_runner(&hack)
+                .with_env("HACK_MUTAGEN_PATH", "relative/mutagen")
+                .with_env("HACK_NATIVE_BINARY", "relative/hack-native"),
+            None,
+        );
+        let runs = source.fixture_doctor_runs(&[]);
+        assert!(runs[0].probe_started);
+        let checks = &runs[0].result.as_ref().unwrap().checks;
+        assert_eq!(checks[0].status, "unknown");
+        assert!(checks[0].detail.contains("Mutagen"));
+        assert_eq!(checks[1].status, "unknown");
+        assert!(checks[1].detail.contains("native runtime"));
+        assert_eq!(
+            (&*checks[2].status, &*checks[2].detail),
+            ("ok", "CLI observed trust")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn docker_plugin_preflight_preserves_context_and_blocks_untrusted_or_unknown_discovery() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let hack = fake_hack(
             "plugin-context",
-            "printf called > \"$HACK_HOME/hack-ran\"\ndocker compose ps >/dev/null || exit 7\necho '{\"ok\":true,\"data\":{\"checks\":[{\"id\":\"docker daemon\",\"status\":\"ok\",\"detail\":\"fixture\"}]}}'",
+            r#"printf called > "$HACK_HOME/hack-ran"
+engine=error
+compose=error
+docker info && engine=ok
+docker compose ps && compose=ok
+printf '{"checks":[{"id":"docker daemon","status":"%s","detail":"engine observation"},{"id":"docker compose","status":"%s","detail":"compose observation"},{"id":"local ca trust","status":"ok","detail":"CA observation"},{"id":"host tls trust","status":"ok","detail":"TLS observation"},{"id":"resolver:hack","status":"ok","detail":"DNS observation"}]}' "$engine" "$compose""#,
         );
         let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
         let client = root.join("client");
@@ -4825,7 +5306,20 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         symlink(&target, plugins.join("docker-compose")).unwrap();
         symlink(&target, mutable_alias.join("plugin-hop")).unwrap();
         let docker = bin.join("docker");
-        std::fs::write(&docker, "#!/bin/sh\n[ \"$DOCKER_CONFIG\" = \"$HACK_HOME/client\" ] || exit 91\n[ \"$HOME\" = \"$HACK_HOME/home\" ] || exit 92\n[ \"$DOCKER_CONTEXT\" = fixture-context ] || exit 93\nexec \"$DOCKER_CONFIG/cli-plugins/docker-compose\" \"$@\"\n").unwrap();
+        std::fs::write(
+            &docker,
+            r#"#!/bin/sh
+[ "$HOME" = "$HACK_HOME/home" ] || exit 92
+[ "$DOCKER_CONTEXT" = fixture-context ] || exit 93
+if [ "$DOCKER_CONFIG" != "$HACK_HOME/client" ]; then
+    [ -f "$DOCKER_CONFIG/contexts/meta/$FIXTURE_CONTEXT_HASH/meta.json" ] || exit 94
+    [ "$DOCKER_CERT_PATH" = "$HACK_HOME/client" ] || exit 95
+fi
+[ "$1" = info ] && exit 0
+exec "$DOCKER_CONFIG/cli-plugins/docker-compose" "$@"
+"#,
+        )
+        .unwrap();
         std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = serde_json::json!({"currentContext":"fixture-context", "cliPluginsExtraDirs":[extra_link], "auths":{"example.invalid":{"auth":"NOT_A_REAL_CREDENTIAL"}}});
         std::fs::write(
@@ -4846,6 +5340,7 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         let source = LiveSource {
             cache: Default::default(),
             runner: fixture_runner(&hack)
+                .with_env("FIXTURE_CONTEXT_HASH", &context_dir("fixture-context"))
                 .with_env("PATH", &bin.to_string_lossy())
                 .with_env("HACK_HOME", &root.to_string_lossy())
                 .with_env("HOME", &home.to_string_lossy())
@@ -4922,17 +5417,82 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
                 }
                 _ => {}
             }
-            let runs =
-                source.doctor_runs_with_discovery(&[], DOCTOR_BUDGET, DOCTOR_TIMEOUT, &discovery);
+            let mut projects = targets(1);
+            projects[0].repo_root = root.clone();
+            let runs = source.doctor_runs_with_discovery(
+                &projects,
+                DOCTOR_BUDGET,
+                DOCTOR_TIMEOUT,
+                &discovery,
+            );
+            assert!(
+                runs.iter()
+                    .any(|run| run.project.is_some() && run.result.is_ok())
+            );
             let view = crate::doctor::aggregate(&runs);
             assert!(!view.is_clean());
-            assert!(!view.machine_checked, "preflight did not invoke the CLI");
-            let card = view.cards().next().unwrap();
-            assert_eq!(card.severity, crate::doctor::Severity::CouldNotCheck);
-            assert!(card.detail.contains(reason), "{case}: {}", card.detail);
-            assert!(!card.detail.contains("NOT_A_REAL_CREDENTIAL"));
-            assert!(card.authored_remedy.is_none());
-            assert!(!root.join("hack-ran").exists() && !root.join("plugin-ran").exists());
+            assert!(
+                view.machine_checked,
+                "the Hack CLI still supplies machine evidence"
+            );
+            let report = runs[0].result.as_ref().unwrap();
+            let row = |id| report.checks.iter().find(|c| c.id == id).unwrap();
+            for (id, detail) in [
+                ("local ca trust", "CA observation"),
+                ("host tls trust", "TLS observation"),
+                ("resolver:hack", "DNS observation"),
+            ] {
+                assert_eq!((&*row(id).status, &*row(id).detail), ("ok", detail));
+            }
+            let plugin_only = matches!(case, "file" | "symlink-hop");
+            let setup = crate::setup::derive(
+                Ok("5.0.0-next.35"),
+                None,
+                None,
+                None,
+                &runs,
+                crate::setup::Platform::Mac,
+            );
+            let card = |id| setup.cards.iter().find(|c| c.id == id).unwrap();
+            assert_eq!(card("trust").status, crate::setup::Status::Passed);
+            assert_eq!(card("trust").detail, "CA observation");
+            assert!(
+                card("docker")
+                    .checks
+                    .iter()
+                    .all(|c| c.id.starts_with("docker"))
+            );
+            assert_eq!(card("docker").status, crate::setup::Status::Unknown);
+            let problem = if plugin_only {
+                row("docker compose")
+            } else {
+                row("docker daemon")
+            };
+            assert_eq!(problem.status, "unknown");
+            assert!(
+                problem.detail.contains(reason),
+                "{case}: {}",
+                problem.detail
+            );
+            if plugin_only {
+                assert_eq!(row("docker daemon").status, "ok");
+                assert!(
+                    problem
+                        .detail
+                        .contains(&plugins.join("docker-compose").display().to_string())
+                );
+            } else {
+                assert!(
+                    problem
+                        .detail
+                        .contains(&format!("Found Docker at {}", docker.display()))
+                );
+            }
+            assert!(!problem.detail.contains("NOT_A_REAL_CREDENTIAL"));
+            assert!(problem.fix.is_none());
+            assert!(root.join("hack-ran").exists());
+            assert!(!root.join("plugin-ran").exists());
+            assert!(!view.cards().any(|c| c.id == "desktop preflight"));
         }
         assert_eq!(
             source.runner.env_value("DOCKER_CONTEXT").unwrap(),
@@ -5260,6 +5820,25 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
             std::fs::canonicalize(&compose).unwrap()
         );
         let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn init_checkout_cannot_resolve_to_a_parent_repository() {
+        if !host_temp_is_trustworthy() {
+            return;
+        }
+        let root = base("init-root");
+        let checkout = root.join("checkout");
+        let child = checkout.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(checkout.join("package.json"), "{}").unwrap();
+        assert!(untrusted(trusted_init_root(&child)));
+        assert_eq!(
+            trusted_init_root(&checkout).unwrap(),
+            checkout.canonicalize().unwrap()
+        );
+        assert!(untrusted(trusted_root(&checkout)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -5718,7 +6297,7 @@ exit 1
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            "#!/bin/sh\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
+            "#!/bin/sh\nif [ \"$*\" = 'doctor --help' ]; then echo --browser-url; exit; fi\necho \"$*\" > \"$HACK_HOME/args\"\necho '{\"checks\":[{\"id\":\"x\",\"status\":\"ok\"}]}'\n",
         );
         let runner = fixture_runner(&hack);
         read_doctor(
@@ -5732,6 +6311,26 @@ exit 1
             std::fs::read_to_string(dir.join("args")).unwrap().trim(),
             "doctor --json --browser-url https://nat.hack"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn doctor_reports_usage_output_and_timeout() {
+        let dir = private_temp_dir("doctor-errors");
+        let cli = dir.join("hack");
+        crate::test_support::script(
+            &cli,
+            "#!/bin/sh\necho 'Unknown option --browser-url'\nexit 2\n",
+        );
+        let runner = fixture_runner(&cli);
+        let usage = read_doctor(&runner, None, None, Duration::from_secs(5)).unwrap_err();
+        assert!(
+            usage.contains("exited with 2") && usage.contains("Unknown option --browser-url"),
+            "{usage}"
+        );
+        crate::test_support::script(&cli, "#!/bin/sh\nexec /bin/sleep 5\n");
+        let timeout = read_doctor(&runner, None, None, Duration::from_millis(100)).unwrap_err();
+        assert!(timeout.contains("did not answer within"), "{timeout}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5899,7 +6498,7 @@ exit 1
         let hack = dir.join("hack");
         crate::test_support::script(
             &hack,
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HACK_HOME/argv\"\nif [ \"$1\" = logs ]; then echo '{\"type\":\"start\"}'; echo '{\"type\":\"end\",\"reason\":\"eof\"}'; exit 0; fi\necho '{\"ok\":true,\"data\":{\"action\":\"up\",\"url\":\"https://fix-login.storefront.hack\",\"services\":{\"failed\":[]}}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HACK_HOME/argv\"\nprintf '%s\\n' \"$HACK_RUNTIME_BACKEND\" > \"$HACK_HOME/backend\"\nif [ \"$1\" = logs ]; then echo '{\"type\":\"start\"}'; echo '{\"type\":\"end\",\"reason\":\"eof\"}'; exit 0; fi\necho '{\"ok\":true,\"data\":{\"action\":\"up\",\"url\":\"https://fix-login.storefront.hack\",\"services\":{\"failed\":[]}}}'\n",
         );
         hack
     }
@@ -6007,6 +6606,29 @@ exit 1
             }
             src.act(&p, false, None, Action::Start).unwrap();
             assert!(!argv(&b).iter().any(|a| a == "--branch"));
+            let native = LiveSource::new(
+                fixture_runner(&hack).with_env("HACK_RUNTIME_BACKEND", "native"),
+                None,
+            );
+            for overlay in [Some("qa"), Some("default"), None] {
+                native
+                    .config_restart(
+                        &p,
+                        &ConfigTarget {
+                            branch: Some("fix-login".into()),
+                            overlay: overlay.map(str::to_owned),
+                        },
+                    )
+                    .unwrap();
+                let got = argv(&b);
+                assert_eq!(got[..3], ["restart", "--branch", "fix-login"]);
+                let passed = got.windows(2).find(|args| args[0] == "--env");
+                assert_eq!(passed.map(|args| args[1].as_str()), overlay);
+                assert_eq!(
+                    std::fs::read_to_string(b.join("backend")).unwrap().trim(),
+                    "compose"
+                );
+            }
         } else {
             eprintln!("skipped actions: temp dir ancestors are not private on this host");
         }

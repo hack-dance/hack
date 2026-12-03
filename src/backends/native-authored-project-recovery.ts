@@ -38,6 +38,7 @@ import {
   type NativeAuthoredProjectRunScope,
   type NativeAuthoredProjectRunSelection,
   type NativeAuthoredProjectStartSelection,
+  nativeAuthoredProjectNamespace,
   parseNativeAuthoredProjectRunSelection,
   parseNativeAuthoredProjectStartSelection,
   withNativeAuthoredProjectRecoveryStorage,
@@ -627,6 +628,12 @@ async function bindings(
     }
     await store.assertPreReadyHosts(record.native.run);
   }
+  await checkRecoveryFiles(store, record);
+  await admissionBinding(store, record, held);
+}
+
+/** Check exactly the files this phase may still retain, without acquiring recovery. */
+async function checkRecoveryFiles(store: Store, record: Intent): Promise<void> {
   const phase = rank(record);
   for (const [path, expected, retirement] of [
     [store.ready, record.ready?.identity ?? null, 2],
@@ -641,7 +648,6 @@ async function bindings(
       await expectedFile(path, expected, phase === retirement);
     }
   }
-  await admissionBinding(store, record, held);
 }
 
 async function admissionBinding(
@@ -2014,6 +2020,39 @@ async function recoverUsing(
           return await primaryRun(lease);
         }
       );
+    }
+  );
+}
+
+/** Read-only status of a pending recovery. Hold its scope and check the selected
+ * files and intent on both sides of the pool observation. */
+export async function nativeAuthoredStoppedRecoveryRun(
+  scope: NativeAuthoredProjectRunScope,
+  poolStopped: () => Promise<boolean>
+): Promise<string | null> {
+  return await withNativeAuthoredProjectRecoveryStorage(
+    scope,
+    async (store) => {
+      const saved = await readIntent(store);
+      if (
+        !saved ||
+        recoveryCompleted(saved.record) ||
+        saved.record.start.record.review.provenance.namespace !==
+          nativeAuthoredProjectNamespace(scope)
+      ) {
+        return null;
+      }
+      await store.check();
+      await checkRecoveryFiles(store, saved.record);
+      if (!(await poolStopped())) {
+        return null;
+      }
+      await checkRecoveryFiles(store, saved.record);
+      const current = await readIntent(store);
+      await store.check();
+      return JSON.stringify(current) === JSON.stringify(saved)
+        ? saved.record.native.run
+        : null;
     }
   );
 }

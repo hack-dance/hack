@@ -29,11 +29,17 @@ import {
 
 let tempDir: string | null = null;
 let originalHome: string | undefined;
+let priorHackHome: string | undefined;
+let priorGlobalConfigPath: string | undefined;
 
 beforeEach(async () => {
   originalHome = process.env.HOME;
   tempDir = await mkdtemp(join(tmpdir(), "hack-registry-"));
+  priorHackHome = process.env.HACK_HOME;
+  priorGlobalConfigPath = process.env.HACK_GLOBAL_CONFIG_PATH;
   process.env.HOME = tempDir;
+  process.env.HACK_HOME = join(tempDir, ".hack");
+  restoreEnv("HACK_GLOBAL_CONFIG_PATH", undefined);
 });
 
 afterEach(async () => {
@@ -42,6 +48,8 @@ afterEach(async () => {
     tempDir = null;
   }
   restoreEnv("HOME", originalHome);
+  restoreEnv("HACK_HOME", priorHackHome);
+  restoreEnv("HACK_GLOBAL_CONFIG_PATH", priorGlobalConfigPath);
 });
 
 async function writeJson(path: string, value: unknown): Promise<void> {

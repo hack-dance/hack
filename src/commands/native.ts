@@ -21,6 +21,7 @@ import { isRecord } from "../lib/guards.ts";
 import { canPrompt, confirmSafe } from "../lib/interactivity.ts";
 import { offerNativeProjectShare } from "../lib/native-project-share-consent.ts";
 import { nativeDiskUsage } from "./native-disk-usage.ts";
+import { nativePrepareShare } from "./native-prepare-share.ts";
 
 const setupSpec = defineCommand({
   name: "setup",
@@ -352,6 +353,12 @@ export const nativeCommand = defineCommand({
   group: "Global",
   options: [],
   positionals: [],
-  subcommands: [setup, recover, tempAliases, nativeDiskUsage],
+  subcommands: [
+    setup,
+    nativePrepareShare,
+    recover,
+    tempAliases,
+    nativeDiskUsage,
+  ],
   expandInRootHelp: true,
 } as const);

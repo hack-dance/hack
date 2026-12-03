@@ -19,7 +19,7 @@ import {
   type NativeProjectRun,
   saveNativeProjectRun,
 } from "../src/backends/native-project-run.ts";
-import { NATIVE_PROVIDER_PIN_MESSAGE } from "../src/backends/native-runtime-client.ts";
+import { nativeProviderPinMessage } from "../src/backends/native-runtime-client.ts";
 import { NATIVE_HOOK_OUTPUT_TERMINAL_ONLY } from "../src/lib/native-detached-up.ts";
 import { installNext13Frontend } from "./helpers/native-next13-state.ts";
 import { nativeSetupShellReply } from "./helpers/native-setup-inspection.ts";
@@ -223,6 +223,7 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 async function cli(opts: {
   readonly fixture: Fixture;
+  readonly machineCommand?: boolean;
   readonly args: readonly string[];
   readonly env?: Record<string, string>;
 }) {
@@ -230,8 +231,7 @@ async function cli(opts: {
     [
       process.execPath,
       entrypoint,
-      "--path",
-      opts.fixture.project,
+      ...(opts.machineCommand ? [] : ["--path", opts.fixture.project]),
       ...opts.args,
     ],
     {
@@ -934,6 +934,71 @@ const stoppedGraph = {
 };
 
 test(
+  "managed native help and the recovery result name the selected launcher",
+  async () => {
+    const f = await fixture();
+    const env = { HACK_CANDIDATE_ENTRYPOINT: "hack-next" };
+    const help = await cli({
+      fixture: f,
+      args: ["native", "--help"],
+      machineCommand: true,
+      env,
+    });
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("~/.hack-next/bin/hack-next native setup");
+    expect(help.stdout).not.toContain("opt-in");
+    const recoverHelp = await cli({
+      fixture: f,
+      args: ["help", "native", "recover"],
+      machineCommand: true,
+      env,
+    });
+    expect(recoverHelp.stdout).toContain(
+      "~/.hack-next/bin/hack-next native recover"
+    );
+    expect(recoverHelp.stdout).not.toContain("hack up");
+    await f.reply("runtime recover", { phase: "recovered-unclean" });
+    const recovered = await cli({
+      fixture: f,
+      args: ["native", "recover"],
+      machineCommand: true,
+      env,
+    });
+    expect(recovered.code, recovered.output).toBe(0);
+    expect(recovered.stdout).toContain("Run ~/.hack-next/bin/hack-next up");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
+  "ps keeps unknown process identity unconfirmed and names the candidate recovery",
+  async () => {
+    const f = await fixture();
+    await savedRun(f);
+    await f.fail("graph status", {
+      code: "process_identity_unavailable",
+      message: "synthetic-private-process",
+    });
+    for (const args of [["ps"], ["ps", "--json"]]) {
+      const result = await cli({
+        fixture: f,
+        args,
+        env: { HACK_CANDIDATE_ENTRYPOINT: "hack-next" },
+      });
+      expect(result.code).toBe(1);
+      expect(result.output).toContain("process_identity_unavailable");
+      expect(result.output).toContain("~/.hack-next/bin/hack-next doctor");
+      expect(result.output).toContain(
+        "If the VM exited, run ~/.hack-next/bin/hack-next native recover"
+      );
+      expect(result.output).not.toContain("synthetic-private-process");
+    }
+    expect(await f.calls()).not.toContain("runtime recover");
+  },
+  SPAWN_TIMEOUT_MS
+);
+
+test(
   "provider version refusal survives ps JSON, detached up and exec through the source CLI",
   async () => {
     const f = await fixture();
@@ -951,7 +1016,7 @@ test(
     });
     expect(detached.code).toBe(1);
     expect(detached.output).toContain("provider_pin_changed");
-    expect(detached.output).toContain(NATIVE_PROVIDER_PIN_MESSAGE);
+    expect(detached.output).toContain(nativeProviderPinMessage());
     expect(detached.output).not.toContain("synthetic-private");
     await savedRun(f);
     await f.fail("graph status", pin);
@@ -965,7 +1030,7 @@ test(
     const exec = await cli({ fixture: f, args: ["exec", "web", "--", "true"] });
     expect(exec.code).toBe(1);
     expect(exec.output).toContain("provider_pin_changed");
-    expect(exec.output).toContain(NATIVE_PROVIDER_PIN_MESSAGE);
+    expect(exec.output).toContain(nativeProviderPinMessage());
     expect(exec.output).not.toContain("identity or outcome is unconfirmed");
     expect(exec.output).not.toContain("synthetic-private");
     expect(await f.calls()).not.toContain("graph exec");
@@ -1991,7 +2056,8 @@ test(
     expect(refused.code).toBe(1);
     expect(refused.output).toContain("different provider version");
     expect(refused.output).toContain("release that started its pool");
-    expect(refused.output).toContain("runtime down --json");
+    expect(refused.output).toContain("pool-stop command doctor prints");
+    expect(refused.output).not.toContain("runtime down --json");
     expect(refused.output).not.toContain("PID file changed");
     // Select the matching release's stub against the unchanged home. This is a
     // CLI guidance check, not qualification of a cross-version provider migration.
@@ -2364,3 +2430,108 @@ test(
   },
   SPAWN_TIMEOUT_MS
 );
+
+test("native prepare-share batches a granted root on the idle pool without starting it", async () => {
+  const f = await fixture();
+  await f.reply("runtime status", { phase: "running", process_alive: true });
+  await f.reply("runtime check-project-share", {
+    source_admitted: true,
+    pool_initialized: true,
+  });
+  await f.reply("runtime project-share", {
+    kind: "project_share_added",
+    project: f.project,
+    disks_preserved: true,
+    restarted: false,
+    stopped_idle_pool: true,
+  });
+  const result = await cli({
+    fixture: f,
+    args: ["native", "prepare-share", "--json"],
+    env: SHARED,
+  });
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({
+    ok: true,
+    data: {
+      schema: "hack.native.prepare-share.v1",
+      share_prepared: true,
+      project_root: f.project,
+      stopped_idle_pool: true,
+    },
+  });
+  expect(await f.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime check-project-share",
+  ]);
+  expect((await f.argv())[1]).toContain(
+    `--project-share ${f.project} --unfiltered-source --stop-idle-pool --json`
+  );
+});
+
+test("native prepare-share requires the exact checkout grant and an existing pool", async () => {
+  const f = await fixture();
+  const args = ["native", "prepare-share", "--json"];
+  const denied = await cli({ fixture: f, args });
+  expect(denied.code).not.toBe(0);
+  expect(denied.output).toContain("E_PERMISSION");
+  expect(await f.calls()).toEqual([]);
+  await f.reply("runtime status", {
+    phase: "uninitialized",
+    process_alive: false,
+  });
+  const fresh = await cli({ fixture: f, args, env: SHARED });
+  expect(fresh.code).not.toBe(0);
+  expect(fresh.output).toContain("no project pool");
+  expect(await f.calls()).toEqual(["runtime status"]);
+});
+
+test("native prepare-share refuses an active peer and a changed directory after journal replay", async () => {
+  const args = ["native", "prepare-share", "--json"];
+  const busy = await fixture();
+  await busy.reply("runtime status", {
+    phase: "running",
+    process_alive: true,
+    live_runs: [],
+  });
+  await busy.fail("runtime project-share", {
+    code: "project_share_pool_in_use",
+  });
+  const refused = await cli({ fixture: busy, args, env: SHARED });
+  expect(refused.code).not.toBe(0);
+  expect(refused.output).toContain("mounts never change");
+  expect(await busy.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime status",
+  ]);
+
+  const moved = await fixture();
+  await moved.reply("runtime status", {
+    phase: "stopped",
+    process_alive: false,
+  });
+  await moved.reply("runtime project-share", {
+    kind: "project_share_added",
+    project: moved.project,
+    restarted: false,
+    disks_preserved: true,
+  });
+  await moved.fail("runtime check-project-share", {
+    code: "project_share_extension_required",
+  });
+  const stale = await cli({ fixture: moved, args, env: SHARED });
+  expect(stale.code).not.toBe(0);
+  expect(JSON.parse(stale.stdout)).toMatchObject({
+    ok: false,
+    error: {
+      message: expect.stringContaining("project_share_extension_required"),
+    },
+  });
+  expect(await moved.calls()).toEqual([
+    "runtime status",
+    "runtime project-share",
+    "runtime check-project-share",
+  ]);
+});

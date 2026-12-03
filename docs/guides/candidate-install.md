@@ -1,10 +1,9 @@
-# Install the native preview (hack-next)
+# Install a Hack prerelease (hack-next)
 
-Stable v5 `hack` runs on Compose. The native backend is an opt-in preview for
-Apple Silicon macOS. It is not part of stable `hack`: the separate `hack-next`
-channel installs it, and neither the stable release archives nor the Homebrew
-formula contain it. Its current limits are listed under
-[candidate capability limits](prereleases.md#candidate-capability-limits).
+Use the `hack-next` channel to test a specific `next.N` build alongside stable
+Hack. The standard stable Apple Silicon install also includes the native engine
+as a preview. See [turn on the native engine](../versions/v5/install.md#turn-on-the-native-engine-preview)
+for the stable install and engine setting.
 
 On Linux the candidate runs the Compose backend only; see
 [Linux: the Compose-only candidate](#linux-the-compose-only-candidate). The rest

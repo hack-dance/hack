@@ -92,7 +92,10 @@ import {
   resolveGlobalCaddyIp,
 } from "../lib/caddy-hosts.ts";
 import { emitCliResult, okResult } from "../lib/cli-result.ts";
-import { inspectComposePlugin } from "../lib/compose-engine-preflight.ts";
+import {
+  inspectComposePlugin,
+  stoppedGlobalProxyError,
+} from "../lib/compose-engine-preflight.ts";
 import {
   adoptedComposeEnvOverrideNextStep,
   composeEnvAtRestRepairs,
@@ -277,7 +280,7 @@ import {
   repairHackLocalRoute,
   reportHackLocalRoute,
 } from "../lib/native-hack-local-route.ts";
-import { createNativeHackLocalRouteDependencies } from "../lib/native-hack-local-route-host.ts";
+import { nativeDoctorHackLocalDependencies } from "../lib/native-hack-local-route-host.ts";
 import {
   NATIVE_PROCESS_CHECK,
   type NativeProcessReport,
@@ -324,7 +327,11 @@ import {
   findOrphanRuntimeProjects,
   scopeRuntimeHygieneToProject,
 } from "../lib/project-runtime-hygiene.ts";
-import { readProjectsRegistry } from "../lib/projects-registry.ts";
+import {
+  findDeadProjectRegistrations,
+  readProjectsRegistry,
+  readProjectsRegistryStrict,
+} from "../lib/projects-registry.ts";
 import { readProxyBindFromCompose } from "../lib/proxy-bind.ts";
 import { withIngressChange } from "../lib/proxy-ingress-addresses.ts";
 import {
@@ -332,6 +339,11 @@ import {
   resolveProxyLoopbackAddresses,
 } from "../lib/proxy-loopback.ts";
 import { diagnoseProxyPortConflict } from "../lib/proxy-port-listeners.ts";
+import {
+  activeEngineLabel,
+  activeRuntimeEngine,
+  type EngineSelection,
+} from "../lib/runtime-engine.ts";
 import { readRuntimeProjects } from "../lib/runtime-projects.ts";
 import {
   applySecretsHygieneFixes,
@@ -959,6 +971,9 @@ async function runDoctorAudit(
   if (includeUnverifiedVolumes && args.options.fix !== true) {
     throw new CliUsageError("--include-unverified-volumes requires --fix.");
   }
+  if (!json) {
+    process.stdout.write(`Engine: ${activeEngineLabel()}\n`);
+  }
   const native = resolveNativeRuntimeSelection();
   if (native) {
     noteNativeBackendBeta({ json });
@@ -1086,6 +1101,8 @@ async function runDoctorAudit(
       }
     )
   );
+
+  results.push(await runCheck(s, "project registry", checkStaleProjectEntries));
 
   // Global files
   results.push(await runCheck(s, "global files", () => checkGlobalFiles()));
@@ -1768,8 +1785,7 @@ async function handleNativeDoctor(opts: {
       ...(await checkNativeHackLocalRoute({
         progress,
         fix: opts.fix,
-        dependencies: () =>
-          createNativeHackLocalRouteDependencies({ runtime: opts.runtime }),
+        dependencies: () => nativeDoctorHackLocalDependencies(opts.runtime),
       }))
     );
   }
@@ -1928,11 +1944,38 @@ async function nativeDoctorProject(opts: {
     : await findProjectContext(opts.startDir).catch(() => null);
 }
 
+async function checkStaleProjectEntries(): Promise<CheckResult> {
+  const name = "project registry";
+  const read = await readProjectsRegistryStrict();
+  if (read.kind === "invalid" || (read.kind === "valid" && read.rejected > 0)) {
+    return {
+      name,
+      status: "warn",
+      message: "Could not verify all project registry entries.",
+    };
+  }
+  const missing =
+    read.kind === "valid"
+      ? await findDeadProjectRegistrations({ projects: read.registry.projects })
+      : [];
+  if (!missing.length) {
+    return { name, status: "ok", message: "No stale project entries." };
+  }
+  return {
+    name,
+    status: "warn",
+    message: `${missing.length} stale project ${missing.length === 1 ? "entry" : "entries"}. Preview with \`hack projects prune --dry-run\`, then run \`hack projects prune\`.`,
+  };
+}
+
 async function appendNativeMachineChecks(opts: {
   readonly machine: boolean;
   readonly progress: DoctorProgress;
   readonly results: TimedCheckResult[];
 }): Promise<void> {
+  opts.results.push(
+    await runCheck(opts.progress, "project registry", checkStaleProjectEntries)
+  );
   if (!opts.machine) {
     return;
   }
@@ -2121,12 +2164,16 @@ export async function repairNativeCaTrustCheck(opts: {
 export async function checkNativeHackLocalRoute(opts: {
   readonly progress: DoctorProgress;
   readonly fix: boolean;
-  readonly dependencies: () => Promise<HackLocalRouteDependencies>;
+  readonly dependencies: () => Promise<HackLocalRouteDependencies | null>;
 }): Promise<readonly TimedCheckResult[]> {
   const results: TimedCheckResult[] = [];
   let deps: HackLocalRouteDependencies;
   try {
-    deps = await opts.dependencies();
+    const dependencies = await opts.dependencies();
+    if (!dependencies) {
+      return [];
+    }
+    deps = dependencies;
   } catch (error) {
     return [
       {
@@ -2237,7 +2284,7 @@ export type DoctorJsonCheck = DoctorMetadata & {
   readonly nativeBuilder?: NativeBuilderReport;
 };
 
-export type DoctorJsonData = {
+export type DoctorJsonData = EngineSelection & {
   /**
    * Plain `doctor --json` keeps its R7a numeric schema. The HACK-2218
    * machine-only audit is a schema-tagged flag variant with a stable id.
@@ -2298,6 +2345,7 @@ export function buildDoctorJsonData(opts: {
     counts[result.status] += 1;
   }
   return {
+    ...activeRuntimeEngine(),
     schema: opts.machine === true ? MACHINE_SCHEMAS.doctorMachine : 1,
     checks: opts.results.map((result) => ({
       id: result.name,
@@ -6650,13 +6698,24 @@ async function runCheck(
   }
 }
 
-async function checkProxyNetwork(): Promise<CheckResult> {
+export async function checkProxyNetwork(): Promise<CheckResult> {
   const composeFile = getGlobalPaths().caddyCompose;
   if (!(await pathExists(composeFile))) {
     return {
       name: PROXY_NETWORK_CHECK,
       status: "warn",
       message: `Missing ${composeFile} (run: hack global install)`,
+    };
+  }
+  const stopped = await stoppedGlobalProxyError({
+    run: (argv, timeoutMs) =>
+      exec(argv, { stdin: "ignore", timeoutMs: Math.min(timeoutMs, 3000) }),
+  });
+  if (stopped) {
+    return {
+      name: PROXY_NETWORK_CHECK,
+      status: "error",
+      message: stopped.message,
     };
   }
   const issues = await inspectProxyNetwork({ composeFile });

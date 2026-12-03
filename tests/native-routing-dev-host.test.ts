@@ -1,7 +1,14 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { isRecord } from "../src/lib/guards.ts";
 import { nativeAuthoredRuntimeMetadata } from "../src/lib/native-authored-runtime-metadata.ts";
-import { resolveNativeConfig } from "../src/lib/native-config-compiler.ts";
+import {
+  compileNativeConfig,
+  NativeConfigCompilerError,
+  resolveNativeConfig,
+} from "../src/lib/native-config-compiler.ts";
 import {
   nativeRoutingSelectionMatches,
   parseNativeRoutingResolution,
@@ -142,4 +149,66 @@ test("without routes, dev_host is still the development host in runtime metadata
     });
     expect(runtime.web?.HACK_DEV_HOST).toBe(host);
   }
+});
+
+const scratch: string[] = [];
+afterEach(async () => {
+  for (const dir of scratch.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** A compiler that predates dev_host: accepts the key, drops it from the plan. */
+async function olderCompiler(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "hack-old-compiler-"));
+  scratch.push(dir);
+  const wrapper = join(dir, "compiler");
+  await writeFile(
+    wrapper,
+    `#!${process.execPath}
+const child=Bun.spawn([${JSON.stringify(binary)},...process.argv.slice(2)],{stdin:"inherit",stdout:"pipe",stderr:"inherit"});
+const text=await new Response(child.stdout).text();
+const code=await child.exited;
+let out=text;
+try{const v=JSON.parse(text);if(v&&v.plan){delete v.plan.dev_host;out=JSON.stringify(v);}}catch{}
+process.stdout.write(out);
+process.exit(code);
+`
+  );
+  await chmod(wrapper, 0o700);
+  return wrapper;
+}
+
+test("a compiler that drops an authored dev_host is refused, not silently accepted", async () => {
+  const older = await olderCompiler();
+  const input = new TextEncoder().encode(
+    JSON.stringify({
+      schema_version: 1,
+      name: "acme-web",
+      dev_host: "acme-web.example.test",
+      services: { web: { image: IMAGE } },
+    })
+  );
+  for (const call of [
+    () => compileNativeConfig({ input, binary: older }),
+    () => resolveNativeConfig({ input, binary: older }),
+  ]) {
+    const error = await call().catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NativeConfigCompilerError);
+    expect((error as NativeConfigCompilerError).message).toContain(
+      "does not apply dev_host"
+    );
+  }
+  // The same older compiler is still fine for a project without dev_host.
+  const plain = await compileNativeConfig({
+    input: new TextEncoder().encode(
+      JSON.stringify({
+        schema_version: 1,
+        name: "acme-web",
+        services: { web: { image: IMAGE } },
+      })
+    ),
+    binary: older,
+  });
+  expect(plain.ok).toBe(true);
 });

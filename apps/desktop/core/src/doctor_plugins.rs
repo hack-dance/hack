@@ -206,7 +206,7 @@ pub(crate) fn guarded_names_with(
                 && meta.is_dir()
                 && meta.uid() == 0
                 && meta.mode() & 0o1000 != 0;
-            let allowed_dir = (index > 0 || as_ancestor) && writable_dir(component, &meta)
+            let allowed_dir = ((index > 0 || as_ancestor) && writable_dir(component, &meta))
                 || crate::source::admin_group_dir(&meta);
             if (index > 0 && !meta.is_dir())
                 || (meta.mode() & 0o022 != 0 && !sticky_root && !allowed_dir)

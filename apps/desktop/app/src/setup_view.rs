@@ -365,33 +365,52 @@ impl HackApp {
                 .spawn(async move { source.install_preflight(&checked) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.setup.source_epoch() != epoch {
-                    return;
-                }
-                this.setup.action_busy = false;
-                if let Err(why) = preflight {
-                    this.setup_flow.terminal_notice =
-                        Some(format!("Did not run hack daemon install: {why}"));
-                    cx.notify();
-                    return;
-                }
-                let started = this.run_drawer_command(
-                    props,
-                    move |app, completion, cx| {
-                        app.setup_drawer_finished(epoch, Step::Login, completion, cx);
-                    },
-                    window,
-                    cx,
-                );
-                if !started {
-                    this.setup_flow.terminal_notice = Some(
-                        "Could not open the terminal drawer: another command is running. Try again when it finishes.".into(),
-                    );
-                }
-                cx.notify();
+                this.finish_install_preflight(epoch, preflight, props, window, cx);
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// After the preflight: start the drawer only if it passed and the step
+    /// still offers the command now (the user may have checked again, left
+    /// the step, or started something else meanwhile). Otherwise say why.
+    #[cfg(hack_terminal)]
+    pub(crate) fn finish_install_preflight(
+        &mut self,
+        epoch: u64,
+        preflight: Result<(), String>,
+        props: hack_desktop_core::terminal::CommandControl,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.setup.source_epoch() != epoch {
+            return;
+        }
+        self.setup.action_busy = false;
+        if let Err(why) = preflight {
+            self.setup_flow.terminal_notice =
+                Some(format!("Did not run hack daemon install: {why}"));
+            cx.notify();
+            return;
+        }
+        if let Some(why) = self.setup_action_blocker(SafeAction::InstallDaemon) {
+            self.setup_flow.terminal_notice = Some(why);
+            cx.notify();
+            return;
+        }
+        let started = self.run_drawer_command(
+            props,
+            move |app, completion, cx| {
+                app.setup_drawer_finished(epoch, Step::Login, completion, cx);
+            },
+            window,
+            cx,
+        );
+        if !started {
+            self.setup_flow.terminal_notice =
+                Some("Could not open the terminal drawer. Check again, then press Run.".into());
+        }
         cx.notify();
     }
 
@@ -1052,7 +1071,7 @@ mod gate_tests {
             blocker(&mut cx, &app).as_deref(),
             Some("The last check does not offer this command. Check again.")
         );
-        let (mut cx, _, app) = login_offered();
+        let (mut cx, window, app) = login_offered();
 
         // The Hack home does not own the login service (ownership guard).
         cx.update(|cx| {
@@ -1068,10 +1087,19 @@ mod gate_tests {
         let why = blocker(&mut cx, &app).expect("refused");
         assert!(why.contains("does not own the login service"), "{why}");
 
-        // A click while blocked shows the reason on the step.
+        // A click while blocked shows the reason on the step, through the
+        // path this build uses.
+        #[cfg(hack_terminal)]
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                a.run_install_daemon_in_drawer(blocked_control(), window, cx);
+            });
+        })
+        .unwrap();
+        #[cfg(not(hack_terminal))]
         cx.update(|cx| {
             app.update(cx, |a, cx| {
-                a.run_setup_action(SafeAction::InstallDaemon, cx)
+                a.run_setup_action(SafeAction::InstallDaemon, cx);
             })
         });
         assert_eq!(
@@ -1114,5 +1142,87 @@ mod gate_tests {
         );
         cx.update(|cx| app.update(cx, |a, _| a.setup.loading = false));
         assert_eq!(run(&mut cx).as_deref(), Some("Fixture: no action executed"));
+    }
+
+    /// A control the drawer cannot start, for paths that must stop first.
+    fn blocked_control() -> hack_desktop_core::terminal::CommandControl {
+        hack_desktop_core::terminal::CommandControl {
+            id: "setup:login".into(),
+            label: "hack daemon install".into(),
+            title: "Terminal".into(),
+            availability: hack_desktop_core::terminal::CommandAvailability::Blocked(
+                "unused".into(),
+            ),
+            size: hack_desktop_core::terminal::CommandControlSize::Standard,
+            cwd: None,
+            expects_password: false,
+        }
+    }
+
+    /// After the preflight: a refusal is a line and no drawer; a pass on a
+    /// step that no longer offers the command starts nothing and says why;
+    /// a pass on a step that still offers it asks the drawer to run it.
+    #[cfg(hack_terminal)]
+    #[test]
+    fn the_preflight_result_decides_whether_the_drawer_runs() {
+        let finish = |cx: &mut HeadlessAppContext,
+                      window: gpui_kit::AnyWindowHandle,
+                      app: &gpui_kit::Entity<HackApp>,
+                      result: Result<(), String>| {
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |a, cx| {
+                    let epoch = a.setup.source_epoch();
+                    a.setup.action_busy = true;
+                    a.finish_install_preflight(epoch, result, blocked_control(), window, cx);
+                });
+            })
+            .unwrap();
+            cx.update(|cx| {
+                let a = app.read(cx);
+                (
+                    a.setup_flow.terminal_notice.clone(),
+                    a.setup.action_busy,
+                    a.panels.command.visible() || a.panels.command.running_control().is_some(),
+                )
+            })
+        };
+        let (mut cx, window, app) = login_offered();
+        let (notice, busy, drawer) =
+            finish(&mut cx, window, &app, Err("refused for the test".into()));
+        assert_eq!(
+            notice.as_deref(),
+            Some("Did not run hack daemon install: refused for the test")
+        );
+        assert!(!busy && !drawer, "no drawer after a refused preflight");
+
+        // The user checked again meanwhile and the step no longer offers it.
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.setup
+                    .report
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.id == Step::Login.id())
+                    .unwrap()
+                    .status = Status::Passed;
+            })
+        });
+        let (notice, _, drawer) = finish(&mut cx, window, &app, Ok(()));
+        assert_eq!(
+            notice.as_deref(),
+            Some("The last check does not offer this command. Check again.")
+        );
+        assert!(!drawer, "a stale pass starts nothing");
+
+        // Still offered and live: the drawer is asked to run it. This
+        // control cannot start, so the step says the drawer did not open.
+        let (mut cx, window, app) = login_offered();
+        cx.update(|cx| app.update(cx, |a, _| a.live = true));
+        let (notice, busy, _) = finish(&mut cx, window, &app, Ok(()));
+        assert_eq!(
+            notice.as_deref(),
+            Some("Could not open the terminal drawer. Check again, then press Run.")
+        );
+        assert!(!busy);
     }
 }

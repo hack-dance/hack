@@ -5432,11 +5432,16 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
         let why = tool_path_refusal(&dir, uid, true);
         assert!(why.contains("writable by everyone (mode 777)"), "{why}");
 
-        // Owned by another user.
+        // Owned by another user (root-owned directories are always allowed,
+        // so this case needs a non-root test user).
         mode(0o775);
-        let other = uid.wrapping_add(1);
-        assert!(trusted_tool_path(&dir, other, true).is_none());
-        assert!(tool_path_refusal(&dir, other, true).contains(&format!("is owned by user {uid}")));
+        if uid != 0 {
+            let other = uid.wrapping_add(1);
+            assert!(trusted_tool_path(&dir, other, true).is_none());
+            assert!(
+                tool_path_refusal(&dir, other, true).contains(&format!("is owned by user {uid}"))
+            );
+        }
 
         admin(None);
         let _ = std::fs::remove_dir_all(&base);

@@ -188,20 +188,62 @@ fn optional_metadata(path: &Path) -> Result<Option<Metadata>, CandidateError> {
         Err(_) => Err(refused()),
     }
 }
-fn family(root: &Path) -> Result<(), CandidateError> {
+/// The earlier native project file name, still accepted.
+const NATIVE_PROJECT_FILE: &str = ".hack/hack.project.json";
+/// The single project file; native only when its JSON object has an own
+/// `schema_version` key, otherwise it is the legacy file and refuses.
+const NATIVE_CONFIG_FILE: &str = ".hack/hack.config.json";
+
+/// Verify an exact native input family and return the native project file
+/// (relative to `root`). Exactly one native file may exist. Any legacy input
+/// refuses, including a `.hack/hack.config.json` without `schema_version`; a
+/// candidate `hack.config.json` is read through the same strict `document`
+/// boundary as the project file.
+fn family(root: &Path) -> Result<&'static str, CandidateError> {
     directory(root)?;
     directory(&root.join(".hack"))?;
     if optional_metadata(&root.join(".dev"))?.is_some() {
         directory(&root.join(".dev"))?;
     }
-    for dirname in [".hack", ".dev"] {
-        for filename in ["docker-compose.yml", "hack.config.json", "hack.toml"] {
+    for (dirname, filenames) in [
+        (".hack", &["docker-compose.yml", "hack.toml"][..]),
+        (
+            ".dev",
+            &["docker-compose.yml", "hack.config.json", "hack.toml"][..],
+        ),
+    ] {
+        for filename in filenames {
             if optional_metadata(&root.join(dirname).join(filename))?.is_some() {
                 return Err(refused());
             }
         }
     }
-    Ok(())
+    let project = optional_metadata(&root.join(NATIVE_PROJECT_FILE))?.is_some();
+    if optional_metadata(&root.join(NATIVE_CONFIG_FILE))?.is_none() {
+        return Ok(NATIVE_PROJECT_FILE);
+    }
+    if project {
+        // A native or legacy hack.config.json beside hack.project.json conflicts.
+        return Err(refused());
+    }
+    let (_, text) = document(&root.join(NATIVE_CONFIG_FILE), true)?;
+    if native_config_marked(text.as_deref().unwrap_or_default()) {
+        Ok(NATIVE_CONFIG_FILE)
+    } else {
+        Err(refused())
+    }
+}
+/// Whether a `hack.config.json` text is the native format: a JSON object with
+/// an own `schema_version` key. Invalid JSON or any other shape is legacy.
+fn native_config_marked(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_object()
+                .map(|object| object.contains_key("schema_version"))
+        })
+        .unwrap_or(false)
 }
 fn document(
     path: &Path,
@@ -313,6 +355,7 @@ pub struct Selected {
     branch: Option<String>,
     root_identity: Identity,
     hack_identity: Identity,
+    project_file: &'static str,
     project: Document,
     local: Option<Document>,
     git: GitMarker,
@@ -331,6 +374,7 @@ pub(super) struct ReadPin {
     branch: Option<String>,
     root_identity: Identity,
     hack_identity: Identity,
+    project_file: &'static str,
     project: Document,
     local: Option<Document>,
     git: GitMarker,
@@ -343,7 +387,9 @@ impl ReadPin {
                 return Err(refused());
             }
         }
-        family(&self.root)?;
+        if family(&self.root)? != self.project_file {
+            return Err(refused());
+        }
         let workspace = candidate
             .plan_with_branch(&self.root, self.branch.as_deref())
             .map_err(|_| refused())?;
@@ -352,7 +398,7 @@ impl ReadPin {
             || workspace.namespace != self.review.scope().namespace
             || directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
-            || document(&self.root.join(".hack/hack.project.json"), true)?
+            || document(&self.root.join(self.project_file), true)?
                 .0
                 .as_ref()
                 != Some(&self.project)
@@ -361,7 +407,9 @@ impl ReadPin {
         {
             return Err(refused());
         }
-        family(&self.root)?;
+        if family(&self.root)? != self.project_file {
+            return Err(refused());
+        }
         if directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
         {
@@ -383,6 +431,7 @@ impl Selected {
             branch: self.branch.clone(),
             root_identity: self.root_identity.clone(),
             hack_identity: self.hack_identity.clone(),
+            project_file: self.project_file,
             project: self.project.clone(),
             local: self.local.clone(),
             git: self.git.clone(),
@@ -500,7 +549,7 @@ fn select_frontend(
     {
         return Err(refused());
     }
-    family(root)?;
+    let project_file = family(root)?;
     let root_identity = directory(root)?;
     let hack_identity = directory(&root.join(".hack"))?;
     let workspace = candidate
@@ -509,7 +558,7 @@ fn select_frontend(
     if workspace.source != root {
         return Err(refused());
     }
-    let (project, text) = document(&root.join(".hack/hack.project.json"), true)?;
+    let (project, text) = document(&root.join(project_file), true)?;
     let (local, checkout_local) = document(&root.join(".hack/hack.local.json"), false)?;
     let git = git_marker(root)?;
     let mut writer = Bounded(Vec::new());
@@ -563,6 +612,7 @@ fn select_frontend(
         branch: options.branch.map(str::to_owned),
         root_identity,
         hack_identity,
+        project_file,
         project: project.ok_or_else(refused)?,
         local,
         git,

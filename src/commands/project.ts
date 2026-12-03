@@ -56,6 +56,10 @@ import {
   recordComposeResourceReceipts,
   recordResourceCheckout,
 } from "../lib/resource-receipts.ts";
+import {
+  activeRuntimeEngine,
+  selectRuntimeEngine,
+} from "../lib/runtime-engine.ts";
 import { printUpTimings } from "../lib/up-timings-output.ts";
 import {
   selectLifecycleAddress,
@@ -5784,15 +5788,13 @@ export interface ComposeWizardInput {
   readonly backend?: InitComposeBackend;
 }
 
-/**
- * The backend `hack init` scaffolds for. Native is chosen only by the same
- * explicit `HACK_RUNTIME_BACKEND=native` selection `hack up` reads (the
- * `hack-next` launcher sets it); anything else keeps the Compose scaffold.
- */
+/** The engine used to scaffold a new project. */
 export function resolveInitComposeBackend(
-  env: Readonly<Record<string, string | undefined>> = process.env
+  env?: Readonly<Record<string, string | undefined>>
 ): InitComposeBackend {
-  return env.HACK_RUNTIME_BACKEND === "native" ? "native" : "compose";
+  return env
+    ? selectRuntimeEngine({ environment: env.HACK_RUNTIME_BACKEND }).engine
+    : activeRuntimeEngine().engine;
 }
 
 /**
@@ -8245,7 +8247,7 @@ async function handleUp(
   validateComposeExpectation(input.args.options);
   const { json, timings, timingsFile } = input.args.options;
   if (timings || timingsFile !== undefined || json) {
-    const native = process.env.HACK_RUNTIME_BACKEND === "native";
+    const native = activeRuntimeEngine().engine === "native";
     if (!native && (timings || timingsFile !== undefined)) {
       throw new CliUsageError(
         "--timings and --timings-file require the native backend."
@@ -8383,7 +8385,7 @@ async function handleUpUnlocked({
     action: "up",
     progress: args.options.progress,
     json: args.options.json,
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
   });
   // Refuse a malformed --target before any project or runtime work.
   parseRequestedTarget({ raw: args.options.target });
@@ -10421,7 +10423,7 @@ async function handleDownSelected(
         ),
     });
   }
-  const isNativeBackend = resolveInitComposeBackend(process.env) === "native";
+  const isNativeBackend = activeRuntimeEngine().engine === "native";
   if (isNativeBackend && input.args.options.timeout !== undefined) {
     refuseNativeDownOptions(input.args.options);
   }
@@ -11576,7 +11578,7 @@ async function handleDownUnlocked({
     action: "down",
     progress: args.options.progress,
     json: args.options.json,
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
   });
   // Refuse a malformed --target before any project or runtime work.
   parseRequestedTarget({ raw: args.options.target });
@@ -13383,7 +13385,7 @@ async function handleRestart({
     action: "restart",
     progress: args.options.progress,
     json: args.options.json,
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
   });
   // Refuse a malformed --target before any project or runtime work.
   validateComposeExpectation(args.options);
@@ -14998,7 +15000,7 @@ function runBackendSelection(
  * an empty `--env` selects the base layers.
  */
 function refuseEmptyNativeRunSelection(args: RunArgs): void {
-  if (process.env.HACK_RUNTIME_BACKEND !== "native") {
+  if (activeRuntimeEngine().engine !== "native") {
     return;
   }
   requireNonEmptyNativeRunOptions({
@@ -15317,7 +15319,7 @@ async function refreshStaleInternalOverride(
  * that same line, authored projects with their E_NATIVE_PROJECT_UNSUPPORTED.
  */
 function refuseEmptyNativeExecSelection(args: ExecArgs): void {
-  if (process.env.HACK_RUNTIME_BACKEND !== "native") {
+  if (activeRuntimeEngine().engine !== "native") {
     return;
   }
   requireNonEmptyNativeRunOptions({
@@ -15338,7 +15340,7 @@ async function handleExec({
   const background = parseBackgroundRequest(args.options);
   if (
     args.options.expectComposeProject !== undefined &&
-    (background || process.env.HACK_RUNTIME_BACKEND === "native")
+    (background || activeRuntimeEngine().engine === "native")
   ) {
     throw new CliUsageError(
       "--expect-compose-project requires foreground Compose exec."
@@ -15611,7 +15613,7 @@ async function startNativeBackgroundIfRequested(opts: {
   if (existing !== null) {
     return existing;
   }
-  if (process.env.HACK_RUNTIME_BACKEND !== "native") {
+  if (activeRuntimeEngine().engine !== "native") {
     return await opts.otherwise();
   }
   // The synchronous refusals of the foreground native command, before any
@@ -16615,7 +16617,7 @@ function writeNativeAllLogs(opts: {
 function logsHaveUnsupportedNativeOptions(
   options: LogsArgs["options"]
 ): boolean {
-  if (process.env.HACK_RUNTIME_BACKEND === "native") {
+  if (activeRuntimeEngine().engine === "native") {
     return Boolean(
       options.loki ||
         options.compose ||
@@ -16649,13 +16651,10 @@ async function handleLogs({
     throw new CliUsageError("--expect-compose-project requires Compose.");
   }
   const forceCompose = args.options.compose === true || expected !== undefined;
-  if (process.env.HACK_RUNTIME_BACKEND === "native") {
+  if (activeRuntimeEngine().engine === "native") {
     assertNativeLogFlags(args.options);
   }
-  if (
-    process.env.HACK_RUNTIME_BACKEND !== "native" &&
-    args.options.timestamps
-  ) {
+  if (activeRuntimeEngine().engine !== "native" && args.options.timestamps) {
     throw new CliUsageError("--timestamps currently requires native --follow.");
   }
   const authored = await tryNativeComposeCommand({

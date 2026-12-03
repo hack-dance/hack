@@ -9,6 +9,7 @@ import {
   selectNativeComposeProject,
 } from "./native-compose-selection.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 
 export type NativeComposeOpenOptions = {
   readonly cwd: string;
@@ -111,7 +112,7 @@ export async function tryNativeComposeOpen(
   const opts = { ...input };
   const adopted = await selectLegacyComposeAdoptedRoot(opts);
   if (adopted) {
-    requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+    requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
     if (opts.instance !== undefined) {
       return unsupported();
     }
@@ -151,7 +152,7 @@ export async function tryNativeComposeOpen(
   if (!selected) {
     return null;
   }
-  requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+  requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   try {
     const store = await openNativeComposeGenerationStore({
       projectRoot: selected.projectRoot,

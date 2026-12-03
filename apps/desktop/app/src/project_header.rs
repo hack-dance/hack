@@ -665,8 +665,9 @@ impl HackApp {
                 .find(|row| row.key.project == d.name)
                 .is_some_and(|row| !row.unaddressed_worktrees.is_empty()))
         .then(|| {
-            div()
-                .flex_none()
+            shrink_first(div())
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .child(self.config_checkout_picker(cx))
@@ -758,15 +759,16 @@ impl HackApp {
         let open = self.files_panel_open;
         row.child(div().flex_1())
             .children(checkout_picker)
+            // The hint gives way first, so the Files toggle stays in reach.
             .child(
-                div()
-                    .flex_none()
+                shrink_first(div())
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .font_family(ui.mono.clone())
                     .type_step(text::SMALL)
                     .text_color(p.text_muted)
-                    .child(key_hint()),
+                    .child(div().min_w_0().truncate().child(key_hint())),
             )
             .child(
                 div().flex_none().flex().items_center().child(
@@ -1136,16 +1138,18 @@ mod tests {
                 })
             })
             .expect("open a headless window");
-        let (more, width) = cx
+        let (more, files, width) = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
                 (
                     window.find("header-more".to_owned()).bounds(),
+                    window.find("files-toggle".to_owned()).bounds(),
                     window.viewport_size().width,
                 )
             })
             .unwrap();
         assert!(more.right() <= width, "{more:?} past {width:?}");
+        assert!(files.right() <= width, "{files:?} past {width:?}");
     }
 
     #[test]

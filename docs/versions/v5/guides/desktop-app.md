@@ -100,11 +100,22 @@ details** to see each check's result and diagnostic.
 ## The Files panel
 
 Press **Cmd-B** (Ctrl-Shift-B on Linux), or the panel button at the right
-of the tabs, to open Files beside the current tab. Choose a Compose service to start in its working directory. Click a directory
-to browse it, or enter a relative or absolute path under **Go to file**.
-**Show hidden** includes filenames that start with a dot.
+of the tabs, to open Files beside the current tab. It starts at the selected
+instance's checkout, as a tree with `.hack` open:
 
-Each row shows where the file lives. **Worktree** files come from the checkout
+- Hack's own files (`.hack/…`) open in **Config**. Generated files under
+  `.hack/.internal` are read-only. Any other file opens in your editor.
+- **Filter files** narrows the tree. Symbolic links are listed but never
+  followed or opened, so the tree stays inside the checkout.
+- The tree reads the disk again when you open the panel or a folder; **Read
+  again** rereads all of it.
+
+The picker at the top switches the panel to one Compose service instead, which
+starts in its working directory. Click a directory to browse it, or enter a
+relative or absolute path under **Go to file**. **Show hidden** includes
+filenames that start with a dot.
+
+For a service, each row shows where the file lives. **Worktree** files come from the checkout
 and can open in your host editor. **Container** files and files in a named
 **volume** have read-only previews. **Copy path** copies the container path.
 The preview shows up to 64 KiB of text. The tab needs a CLI that exposes

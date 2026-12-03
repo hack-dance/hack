@@ -28,6 +28,7 @@ import { YAML } from "bun";
 import {
   DEFAULT_INGRESS_NETWORK,
   DEFAULT_LOGGING_NETWORK,
+  GLOBAL_CADDY_PROJECT_NAME,
 } from "../constants.ts";
 import { HackCliError } from "./cli-result.ts";
 import {
@@ -141,6 +142,45 @@ export async function preflightComposePlugin(opts: {
 }): Promise<HackCliError | null> {
   const inspection = await inspectComposePlugin(opts);
   return inspection.ok ? null : inspection.error;
+}
+
+/** Only a known stopped managed service is a refusal. A host may have no global stack. */
+export async function stoppedGlobalProxyError(
+  deps: Pick<ComposeEnginePreflightDeps, "run">
+): Promise<HackCliError | null> {
+  const ps = await runDocker(deps, [
+    "docker",
+    "ps",
+    "--all",
+    "--filter",
+    `label=com.docker.compose.project=${GLOBAL_CADDY_PROJECT_NAME}`,
+    "--filter",
+    "label=com.docker.compose.oneoff=False",
+    "--format",
+    '{{.Label "com.docker.compose.service"}} {{.State}}',
+  ]);
+  if (ps?.exitCode !== 0) {
+    return null;
+  }
+  const rows = new Set(
+    ps.stdout
+      .trim()
+      .split("\n")
+      .map((row) => row.trim())
+  );
+  const stopped = ["caddy", "coredns"].filter(
+    (service) =>
+      !rows.has(`${service} running`) &&
+      ["exited", "dead", "created"].some((state) =>
+        rows.has(`${service} ${state}`)
+      )
+  );
+  return stopped.length
+    ? new HackCliError({
+        code: "E_GLOBAL_INFRA_DOWN",
+        message: `Global proxy is stopped (${stopped.join(", ")}). Run \`hack global up\`, then retry.`,
+      })
+    : null;
 }
 
 function noComposePluginError(): HackCliError {

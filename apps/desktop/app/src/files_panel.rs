@@ -45,6 +45,10 @@ pub(crate) struct FilesPanel {
     reading: BTreeSet<String>,
     /// Bumped when the cache is dropped, so a late read is discarded.
     generation: u64,
+    /// The checkout the cached listings were read from. The same instance
+    /// can move (another CLI install registers it elsewhere); a new root
+    /// drops the cache.
+    read_root: Option<PathBuf>,
     selected: Option<String>,
     /// Why the last file did not open in the editor.
     notice: Option<String>,
@@ -114,6 +118,7 @@ impl HackApp {
             let listing = checkout_tree::list(root, &rel);
             self.files_panel.children.insert(rel, listing);
         }
+        self.files_panel.read_root = Some(root.to_path_buf());
     }
 
     fn checkout_root(&self, d: &DetailView) -> Option<PathBuf> {
@@ -133,6 +138,10 @@ impl HackApp {
         rel: &str,
         cx: &mut Context<Self>,
     ) -> Option<&Result<Vec<TreeEntry>, String>> {
+        if self.files_panel.read_root.as_deref() != Some(root) {
+            self.reread_files_tree();
+            self.files_panel.read_root = Some(root.to_path_buf());
+        }
         if !self.files_panel.children.contains_key(rel)
             && self.files_panel.reading.insert(rel.to_owned())
         {
@@ -747,6 +756,22 @@ mod window_tests {
             seen.1 > seen.0,
             "back on A, an older read of A cannot land: {seen:?}"
         );
+    }
+
+    #[test]
+    fn a_moved_checkout_is_read_again() {
+        let (mut cx, app) = open();
+        let first = cx.update(|cx| app.read(cx).files_panel.fixture_root.clone().unwrap());
+        assert!(paths(&mut cx, &app).contains(&"src".to_owned()));
+        // Same instance, another checkout root (another CLI install).
+        let moved = first.with_extension("moved");
+        let _ = std::fs::remove_dir_all(&moved);
+        std::fs::create_dir_all(moved.join("elsewhere")).unwrap();
+        cx.update(|cx| app.update(cx, |a, _| a.files_panel.fixture_root = Some(moved.clone())));
+        let listed = paths(&mut cx, &app);
+        assert_eq!(listed, ["elsewhere"], "no listing from the old checkout");
+        let _ = std::fs::remove_dir_all(&moved);
+        let _ = std::fs::remove_dir_all(&first);
     }
 
     #[test]

@@ -213,6 +213,9 @@ pub struct Step {
     pub keeps_running: bool,
     /// A legacy `startup[]` entry.
     pub startup: bool,
+    /// The generated name an unnamed persistent legacy hook starts under
+    /// (`hook-{n}`); reserved like a name but never written.
+    pub runs_as: Option<String>,
     /// The step is a bare command string, not an object.
     pub plain: bool,
     /// Why the row is listed only, for the Edit in Source link.
@@ -236,6 +239,11 @@ impl Step {
 /// Every lifecycle step in the draft, in stage order and file order.
 pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
     let mut steps = Vec::new();
+    let hook_names = if kind == DocKind::Legacy {
+        super::validate::lifecycle_hook_names(root)
+    } else {
+        Vec::new()
+    };
     for stage in Stage::ALL {
         if let Some(array) = stage.hooks(kind) {
             for (index, item) in root
@@ -245,7 +253,7 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
                 .iter()
                 .enumerate()
             {
-                steps.push(step(
+                let mut hook = step(
                     stage,
                     Origin::Hook,
                     array.index(index),
@@ -253,7 +261,14 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
                     None,
                     item,
                     kind,
-                ));
+                );
+                if stage == Stage::BeforeStart && hook.name.trim().is_empty() {
+                    hook.runs_as = hook_names
+                        .iter()
+                        .find(|(at, _)| *at == index)
+                        .map(|(_, name)| name.clone());
+                }
+                steps.push(hook);
             }
         } else {
             let processes = Stage::processes(kind);
@@ -400,6 +415,7 @@ fn step(
         reuse: false,
         keeps_running: false,
         startup: false,
+        runs_as: None,
         plain: false,
         read_only: None,
     };
@@ -924,8 +940,13 @@ fn fitted(base: &str, suffix: &str) -> String {
 pub fn names(steps: &[Step]) -> Vec<String> {
     steps
         .iter()
-        .filter(|step| !step.name.is_empty())
-        .map(|step| step.name.clone())
+        .filter_map(|step| {
+            if step.name.is_empty() {
+                step.runs_as.clone()
+            } else {
+                Some(step.name.clone())
+            }
+        })
         .collect()
 }
 
@@ -1089,6 +1110,14 @@ mod tests {
         // An unnamed persistent entry runs as `startup-1`; that name is taken.
         assert_eq!(steps[4].name, "startup-1");
         assert!(names(&steps).contains(&"startup-1".to_owned()));
+        // So is the generated name of an unnamed persistent hook.
+        let hooks = read(
+            &root(r#"{"lifecycle": {"up": {"before": [{"command": "a", "persistent": true}]}}}"#),
+            DocKind::Legacy,
+        );
+        assert_eq!(hooks[0].name, "");
+        assert_eq!(hooks[0].runs_as.as_deref(), Some("hook-1"));
+        assert_eq!(names(&hooks), ["hook-1"]);
     }
 
     #[test]

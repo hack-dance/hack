@@ -73,7 +73,7 @@ beforeEach(async () => {
   const docker = join(bin, "docker");
   await writeFile(
     docker,
-    `#!${process.execPath}\nconst args=process.argv.slice(2);\nawait Bun.write(Bun.file(process.env.CALLS), (await Bun.file(process.env.CALLS).text().catch(()=>""))+JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("OrbStack");\nelse if(args[0]==="context") console.log("orbstack");\nelse if(args[0]!=="inspect") process.exit(99);\n`
+    `#!${process.execPath}\nconst args=process.argv.slice(2);\n// One append per call: the CLI may run two docker commands at once.\nrequire("node:fs").appendFileSync(process.env.CALLS, JSON.stringify(args)+"\\n");\nif(args[0]==="ps") {\n if(process.env.OFFLINE==="1") process.exit(1);\n const row={ID:"fixture-container",State:"running",Status:"Up",Names:"fixture-web",Labels:${JSON.stringify(`com.docker.compose.project=unregistered-app,com.docker.compose.service=web,com.docker.compose.project.working_dir=${unregistered.projectDir}`)}};\n console.log(JSON.stringify(row));\n if(process.env.MIXED==="1") console.log(JSON.stringify({...row,ID:"fixture-replica",State:"exited"}));\n} else if(args[0]==="info") console.log("OrbStack");\nelse if(args[0]==="context") console.log("orbstack");\nelse if(args[0]!=="inspect") process.exit(99);\n`
   );
   await chmod(docker, 0o755);
   for (const name of [
@@ -425,6 +425,48 @@ test("a cached missing project directory under a live root avoids another engine
       status: "missing",
     });
     expect(await Bun.file(join(root, "calls")).exists()).toBe(false);
+  } finally {
+    await server.stop(true);
+  }
+});
+
+test("a cached Compose row gets the provider label from one read of the engine", async () => {
+  const registered = JSON.parse(await readFile(registry, "utf8")).projects;
+  const daemonDir = join(state, "daemon");
+  await mkdir(daemonDir);
+  const server = Bun.serve({
+    unix: join(daemonDir, "hackd.sock"),
+    fetch: (request) =>
+      new URL(request.url).pathname === "/v1/status"
+        ? Response.json({ version: DAEMON_CLI_VERSION })
+        : Response.json({
+            projects: registered.map(
+              (p: { id: string; name: string; repoRoot: string }) => ({
+                project_id: p.id,
+                name: p.name,
+                repo_root: p.repoRoot,
+                status: "running",
+                engine: p.name === "compose-app" ? "compose" : "native",
+              })
+            ),
+          }),
+  });
+  try {
+    const result = await run(["--json"]);
+    expect(result.code, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout).projects;
+    expect(
+      rows.find((row: { name: string }) => row.name === "compose-app").provider
+    ).toBe("OrbStack");
+    expect(
+      rows.find((row: { name: string }) => row.name === "native-app").provider
+    ).toBeNull();
+    const calls = (await readFile(join(root, "calls"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line)[0])
+      .sort();
+    expect(calls).toEqual(["context", "info"]);
   } finally {
     await server.stop(true);
   }

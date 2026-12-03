@@ -678,10 +678,16 @@ async function runProjects(opts: {
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
-  const provider =
-    opts.json && (!opts.observe || opts.observeRuntime)
-      ? readComposeProvider()
-      : Promise.resolve(null);
+  // Read on first use. A daemon snapshot with no Compose row answers without
+  // an engine read, so the label must not cost one either.
+  let providerRead: Promise<string | null> | undefined;
+  const provider = (): Promise<string | null> => {
+    providerRead ??=
+      opts.json && (!opts.observe || opts.observeRuntime)
+        ? readComposeProvider()
+        : Promise.resolve(null);
+    return providerRead;
+  };
   const daemonRuntimeMeta =
     opts.json || opts.noDaemon ? null : await readDaemonRuntimeRecoveryMeta();
 
@@ -701,6 +707,8 @@ async function runProjects(opts: {
   ) {
     return 0;
   }
+  // The direct listing reads the runtime anyway; start the label beside it.
+  const directProvider = provider();
 
   const runtime = await readListingRuntime(opts, profiler);
 
@@ -733,7 +741,7 @@ async function runProjects(opts: {
   if (opts.json) {
     outputProjectsJson({
       status: opts.status === true,
-      provider: await provider,
+      provider: await directProvider,
       autostartGlobal: global,
       observe: opts.observe === true,
       observeRuntime: opts.observeRuntime === true,
@@ -887,7 +895,8 @@ async function outputDaemonProjects({
   readonly filterLabel: string | null;
   readonly profiler: OperationTimings;
   readonly started: number;
-  readonly provider: Promise<string | null>;
+  /** Starts the Compose provider read on first call. */
+  readonly provider: () => Promise<string | null>;
 }): Promise<boolean> {
   const daemon = await profiler.measure("daemon_request_ms", () =>
     requestDaemonJson({
@@ -929,7 +938,8 @@ async function outputDaemonProjects({
         await readAutostartServiceReady()
       ),
     });
-    const composeProvider = await provider;
+    const composeProvider =
+      opts.status || hasComposeRow(payload.projects) ? await provider() : null;
     writeProfiledProjects({
       payload: {
         ...payload,
@@ -956,6 +966,14 @@ async function outputDaemonProjects({
     return true;
   }
   return false;
+}
+
+/** Whether any listed row runs on Compose, the only rows that carry a provider label. */
+function hasComposeRow(rows: unknown): boolean {
+  return (
+    Array.isArray(rows) &&
+    rows.some((row: unknown) => isRecord(row) && row.engine === "compose")
+  );
 }
 
 /** Discard a snapshot that predates checkout deletion, restoration or pruning. */

@@ -74,6 +74,24 @@ impl HackApp {
         }
     }
 
+    /// The service Files pane is shared by the panel (narrow, stacked) and
+    /// the service's Files tab (full width); each sets its own layout.
+    pub(crate) fn set_files_pane_stacked(&mut self, stacked: bool, cx: &mut Context<Self>) {
+        if let Some((_, _, pane)) = &self.files.pane {
+            pane.update(cx, |pane, cx| {
+                if pane.stacked != stacked {
+                    pane.stacked = stacked;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Drop every cached listing so the tree reads the disk again.
+    pub(crate) fn reread_files_tree(&mut self) {
+        self.files_panel.children.clear();
+    }
+
     fn checkout_root(&self, d: &DetailView) -> Option<PathBuf> {
         if let Some(root) = &self.files_panel.fixture_root {
             return Some(root.clone());
@@ -117,6 +135,8 @@ impl HackApp {
         self.files_panel.selected = Some(entry.path.clone());
         if entry.dir {
             if !self.files_panel.expanded.remove(&entry.path) {
+                // Opening a folder reads it again: files change outside.
+                self.files_panel.children.remove(&entry.path);
                 self.files_panel.expanded.insert(entry.path.clone());
             }
         } else {
@@ -151,9 +171,7 @@ impl HackApp {
             PanelRoot::Service(service) => {
                 self.files.service = Some((d.key.clone(), service.clone()));
                 let view = self.project_files(d, ui, window, cx);
-                if let Some((_, _, pane)) = &self.files.pane {
-                    pane.update(cx, |pane, _| pane.stacked = true);
-                }
+                self.set_files_pane_stacked(true, cx);
                 view.px(space::S6).into_any_element()
             }
         };
@@ -176,6 +194,14 @@ impl HackApp {
                     .type_step(text::BODY_STRONG)
                     .text_color(p.text_primary)
                     .child(div().flex_1().child("Files"))
+                    .child(
+                        icon_button("files-reread", Glyph::Restart, ui)
+                            .tooltip(|window, cx| Tooltip::new("Read again").build(window, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reread_files_tree();
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         icon_button("files-collapse", Glyph::ChevronUp, ui)
                             .tooltip(|window, cx| Tooltip::new("Collapse all").build(window, cx))
@@ -503,5 +529,98 @@ mod tests {
         let panel = FilesPanel::fresh(InstanceKey::project("acme-web"));
         assert_eq!(panel.root, Some(PanelRoot::Checkout));
         assert!(panel.expanded.contains(".hack"));
+    }
+}
+
+#[cfg(all(test, feature = "screenshots"))]
+mod window_tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext as _, Entity, HeadlessAppContext, WindowOptions};
+    use hack_desktop_core::fixtures::{self, Fixture};
+    use hack_desktop_core::source::FixtureSource;
+
+    use crate::view::HackApp;
+
+    fn open() -> (HeadlessAppContext, Entity<HackApp>) {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_kit::NoopTextSystem::new()),
+            Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            ..WindowOptions::default()
+        };
+        let (_, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = HackApp::new(
+                            Arc::new(FixtureSource(Fixture::Running)),
+                            false,
+                            window,
+                            cx,
+                        );
+                        app.select(fixtures::selected(Fixture::Running));
+                        app.show_files_panel_fixture();
+                        app
+                    })
+                })
+            })
+            .expect("open a headless window");
+        (cx, app)
+    }
+
+    fn paths(cx: &mut HeadlessAppContext, app: &Entity<HackApp>) -> Vec<String> {
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                let root = a.files_panel.fixture_root.clone().unwrap();
+                a.tree_rows(&root)
+                    .into_iter()
+                    .map(|(_, e)| e.path)
+                    .collect()
+            })
+        })
+    }
+
+    #[test]
+    fn files_made_outside_show_after_opening_the_panel_or_the_folder() {
+        let (mut cx, app) = open();
+        let root = cx.update(|cx| app.read(cx).files_panel.fixture_root.clone().unwrap());
+        assert!(paths(&mut cx, &app).contains(&"src".to_owned()));
+        std::fs::write(root.join("NEW.md"), "new\n").unwrap();
+        std::fs::write(root.join("src/new.ts"), "\n").unwrap();
+        assert!(
+            !paths(&mut cx, &app).contains(&"NEW.md".to_owned()),
+            "the listing is cached between frames"
+        );
+        // Opening the panel reads the checkout again.
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.files_panel_open = false;
+                a.toggle_files_panel(cx);
+            })
+        });
+        assert!(paths(&mut cx, &app).contains(&"NEW.md".to_owned()));
+        // Opening a folder reads that folder again.
+        let src = cx.update(|cx| {
+            app.update(cx, |a, _| {
+                let root = a.files_panel.fixture_root.clone().unwrap();
+                let _ = a.tree_children(&root, "src");
+                a.tree_rows(&root)
+                    .into_iter()
+                    .find(|(_, e)| e.path == "src")
+                    .unwrap()
+                    .1
+            })
+        });
+        std::fs::write(root.join("src/later.ts"), "\n").unwrap();
+        cx.update(|cx| app.update(cx, |a, cx| a.open_tree_entry(root.clone(), src, cx)));
+        let listed = paths(&mut cx, &app);
+        assert!(listed.contains(&"src/later.ts".to_owned()), "{listed:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

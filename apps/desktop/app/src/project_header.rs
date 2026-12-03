@@ -833,6 +833,10 @@ impl HackApp {
 
     pub(crate) fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
         self.files_panel_open = !self.files_panel_open;
+        if self.files_panel_open {
+            // Opening the panel reads the checkout again.
+            self.reread_files_tree();
+        }
         cx.notify();
     }
 

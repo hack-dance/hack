@@ -2635,10 +2635,16 @@ function refuseEmptyAuthoredRunSelection(
   }
 }
 
+/** The backend `requireNativeComposeBackend` accepts: compose, or unset. */
+function isComposeBackend(): boolean {
+  const backend = activeRuntimeEngine().engine;
+  return backend === undefined || backend === "compose";
+}
+
 /**
  * `tools`, `requires` and `min_cli_version` for a native-format project on
- * the Compose backend: checked before up/restart/run, before any other
- * output, with the legacy codes and messages (HACK-2854). Legacy projects
+ * the Compose backend: checked before up/restart/run after usage errors and
+ * before any other output, with the legacy codes and messages (HACK-2854). Legacy projects
  * check these only on the Compose path, so the native backend is left as it
  * is for both formats. Native projects have no remotes, so as in a legacy
  * project without selected remotes, `requires` checks run no host commands.
@@ -2648,14 +2654,13 @@ async function composeBackendPrerequisitesMet(
   options: NativeComposeCommandOptions,
   projectRoot: string
 ): Promise<boolean> {
-  const backend = activeRuntimeEngine().engine;
   if (
     !(
-      options.operation === "up" ||
-      options.operation === "restart" ||
-      options.operation === "run"
-    ) ||
-    (backend !== undefined && backend !== "compose")
+      (options.operation === "up" ||
+        options.operation === "restart" ||
+        options.operation === "run") &&
+      isComposeBackend()
+    )
   ) {
     return true;
   }
@@ -2703,15 +2708,18 @@ async function dispatchNativeComposeCommand(
   if (!selected) {
     return null;
   }
-  if (!(await composeBackendPrerequisitesMet(options, selected.projectRoot))) {
-    return 1;
-  }
-  if (options.operation === "up" || options.operation === "restart") {
-    await warnLocalDirectoriesNotApplied({
-      projectRoot: selected.projectRoot,
-      kind: "authored or imported",
-      warn: (line) => process.stderr.write(`${line}\n`),
-    });
+  const warnLocalDirectories = async () => {
+    if (options.operation === "up" || options.operation === "restart") {
+      await warnLocalDirectoriesNotApplied({
+        projectRoot: selected.projectRoot,
+        kind: "authored or imported",
+        warn: (line) => process.stderr.write(`${line}\n`),
+      });
+    }
+  };
+  const composeBackend = isComposeBackend();
+  if (!composeBackend) {
+    await warnLocalDirectories();
   }
   refuseEmptyAuthoredRunSelection(input);
   const native = await tryNativeAuthoredCommand({ options, selected });
@@ -2720,6 +2728,12 @@ async function dispatchNativeComposeCommand(
   }
   requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   const prepare = validateNativeOptions(options);
+  // Usage errors first, then prerequisites, then any other output: the
+  // legacy Compose order.
+  if (!(await composeBackendPrerequisitesMet(options, selected.projectRoot))) {
+    return 1;
+  }
+  await warnLocalDirectories();
   const controller = new AbortController();
   let signalExit: number | undefined;
   const cancel = (code: number) => {

@@ -135,7 +135,7 @@ test("an undeclared tool reference refuses up, restart and run identically in bo
   }
 });
 
-test("the refusal comes before any other native output", async () => {
+test("usage errors come first, then the refusal, before any other native output", async () => {
   const native = await project("hack.project.json", {
     ...SETTINGS,
     min_cli_version: "999.0.0",
@@ -145,7 +145,14 @@ test("the refusal comes before any other native output", async () => {
   expect(result.exit).toBe(1);
   // No localDirectories warning ahead of the refusal.
   expect(result.stderr).toBe("");
-  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false });
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    error: { code: "E_CLI_VERSION_TOO_OLD" },
+  });
+  // A usage error still wins over prerequisites, as in legacy.
+  const usage = run(native, ["up", "--wait"]);
+  expect(usage.exit).toBe(1);
+  expect(usage.stderr).not.toContain("E_CLI_VERSION_TOO_OLD");
+  expect(usage.stderr).toContain("hack up --help");
 });
 
 test("without remotes, a missing tool does not stop up in either format (legacy checks requires per remote)", async () => {
@@ -156,17 +163,29 @@ test("without remotes, a missing tool does not stop up in either format (legacy 
     "hack.config.json",
     "hack.project.json",
   ] as const) {
-    // Valid declarations change nothing: up gets as far, and ends the same
-    // way, as the same project without them.
+    // The same fixture with a newer min_cli_version refuses at the check, so
+    // up reaches it; valid declarations then change nothing: up ends exactly
+    // as for the same project without them, on stdout and stderr.
+    const gate = run(
+      await project(format, { ...SETTINGS, min_cli_version: "999.0.0" }),
+      ["up", "--json"]
+    );
+    expect(JSON.parse(gate.stdout)).toMatchObject({
+      error: { code: "E_CLI_VERSION_TOO_OLD" },
+    });
     const withSettings = run(await project(format), ["up", "--json"]);
     const without = run(await project(format, {}), ["up", "--json"]);
-    expect(withSettings.stdout + withSettings.stderr).not.toContain(
-      "E_PREREQUISITE_TOOL_MISSING"
-    );
+    const normal = (text: string) =>
+      text.replaceAll(/hack-prereq-\w+/g, "ROOT");
     expect(withSettings.exit).toBe(without.exit);
-    expect(withSettings.stdout.replaceAll(/hack-prereq-\w+/g, "ROOT")).toBe(
-      without.stdout.replaceAll(/hack-prereq-\w+/g, "ROOT")
-    );
+    expect({
+      stdout: normal(withSettings.stdout),
+      stderr: normal(withSettings.stderr),
+    }).toEqual({
+      stdout: normal(without.stdout),
+      stderr: normal(without.stderr),
+    });
+    expect(withSettings.stdout).not.toContain("E_CLI_VERSION_TOO_OLD");
   }
 });
 

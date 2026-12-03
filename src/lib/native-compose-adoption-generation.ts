@@ -95,7 +95,10 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
+  holdProjectDirectory,
+  isDirectoryModeRefusal,
   keys,
+  markDirectoryModeRefusal,
   NativeComposeGenerationError,
   privateDirectory,
   privateIgnore,
@@ -352,11 +355,17 @@ function translate(
     ) {
       refuse("E_LEGACY_ADOPTION_BUSY");
     }
+    const modeRefusal = isDirectoryModeRefusal(error);
     const translated = new LegacyComposeAdoptedGenerationError(
-      deadlineExpiry(error, deadline)
+      !modeRefusal && deadlineExpiry(error, deadline)
         ? "E_LEGACY_ADOPTION_DEADLINE"
         : "E_LEGACY_ADOPTION_STATE"
     );
+    if (modeRefusal) {
+      // Keep the folder and the chmod that fixes it.
+      translated.message = error.message;
+      markDirectoryModeRefusal(translated);
+    }
     const diagnostic = legacyComposeOrderedRefusal(error);
     if (diagnostic) {
       attachLegacyComposeOrderedRefusal(translated, diagnostic);
@@ -3424,7 +3433,7 @@ export async function openLegacyComposeAdoptedGenerationStore(input: {
       routingRoot = join(resolveGlobalHackDir(), "compose-routing");
     cancelled(signal);
     for (const path of [root, join(root, ".hack")]) {
-      directories.push(await holdDirectory(path, false));
+      directories.push(await holdProjectDirectory(path));
     }
     const gitCheckout = await acquireLegacyComposeAdoptionCheckout({
       projectRoot: root,

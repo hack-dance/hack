@@ -6760,5 +6760,120 @@
       "name": "example",
       "default_env_config": "qa"
     }
+  },
+  {
+    "name": "settings-tool-os-array",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "os": {
+            "linux": []
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-tool-os-not-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "tools": {
+        "node": {
+          "bins": ["node"],
+          "os": []
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-kind-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "aws": {
+          "kind": {
+            "aws-sso": null
+          },
+          "profile": "dev"
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-requirement-gcloud-kind-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "min_cli_version": "5.0.0",
+      "requires": {
+        "g": {
+          "kind": {
+            "gcloud-adc": null
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-sessions-mux-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "sessions": {
+        "mux": {
+          "tmux": null
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-logs-backend-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "logs": {
+        "follow_backend": {
+          "loki": null
+        }
+      }
+    }
+  },
+  {
+    "name": "settings-internal-extra-hosts-array",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "internal": {
+        "extra_hosts": []
+      }
+    }
+  },
+  {
+    "name": "runtime-engine-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "runtime": {
+        "engine": {
+          "native": null
+        }
+      }
+    }
   }
 ]

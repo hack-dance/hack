@@ -925,6 +925,12 @@ impl HackApp {
         window: &mut gpui_kit::Window,
         cx: &mut Context<Self>,
     ) {
+        // With a service selected, its own Logs view: the drawer is not
+        // shown on the service route.
+        if self.selected_service().is_some() {
+            self.set_service_tab(crate::service_view::ServiceTab::Logs, window, cx);
+            return;
+        }
         #[cfg(hack_terminal)]
         self.show_instance_terminal_logs(window, cx);
         #[cfg(not(hack_terminal))]
@@ -1154,6 +1160,52 @@ mod tests {
             .unwrap();
         assert!(more.right() <= width, "{more:?} past {width:?}");
         assert!(files.right() <= width, "{files:?} past {width:?}");
+    }
+
+    // A headless app needs GPUI's test support (the `screenshots` feature).
+    #[cfg(feature = "screenshots")]
+    #[test]
+    fn the_logs_key_on_a_service_shows_its_logs() {
+        use gpui_kit::{AppContext as _, WindowOptions};
+        use hack_desktop_core::fixtures::{self, Fixture};
+        use hack_desktop_core::source::FixtureSource;
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_kit::NoopTextSystem::new()),
+            std::sync::Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            ..WindowOptions::default()
+        };
+        let (window, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = crate::view::HackApp::new(
+                            std::sync::Arc::new(FixtureSource(Fixture::Running)),
+                            false,
+                            window,
+                            cx,
+                        );
+                        app.select(fixtures::selected(Fixture::Running));
+                        app
+                    })
+                })
+            })
+            .expect("open a headless window");
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |a, cx| {
+                let key = a.model.selected_key().expect("selected");
+                a.select_service(key, "api".into(), window, cx);
+                a.show_logs_surface(window, cx);
+            });
+        })
+        .unwrap();
+        let tab = cx.update(|cx| app.read(cx).service_pane.tab);
+        assert_eq!(tab, crate::service_view::ServiceTab::Logs);
     }
 
     #[test]

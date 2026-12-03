@@ -533,11 +533,15 @@ pub fn check_checkout(runner: &CliRunner, checkout: &Path) -> CliCheck {
     )
 }
 
+/// Run a check from `cwd`. The runner's own path argument would add
+/// `--path`, which `--file` refuses, so the folder is the working
+/// directory instead; callers pass any `--path` themselves.
 fn run(runner: &CliRunner, args: &[&str], cwd: &Path) -> CliCheck {
     let runner = runner
         .clone()
+        .with_cwd(cwd)
         .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1");
-    match runner.run_raw(args, Some(cwd), TIMEOUT) {
+    match runner.run_raw(args, None, TIMEOUT) {
         Ok((stdout, _, _)) => read_result(&stdout),
         Err(_) => {
             CliCheck::Unavailable("Hack couldn't run the check. Check the selected CLI.".into())
@@ -588,6 +592,50 @@ pub fn blocks_save(issues: &[Issue]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_run_from_the_folder_with_only_the_flags_they_pass() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "hack-validate-argv-{}-{}",
+            std::process::id(),
+            CHECKS.fetch_add(1, Ordering::Relaxed)
+        ));
+        let project = dir.join("p/.hack");
+        fs::create_dir_all(&project).unwrap();
+        let log = dir.join("argv");
+        let cli = dir.join("hack");
+        fs::write(
+            &cli,
+            format!(
+                "#!/bin/sh\n{{ pwd; printf '%s\\n' \"$@\"; }} > '{}'\necho '{{\"ok\":true}}'\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = CliRunner::new(&cli);
+        let target = project.join("hack.config.json");
+        assert_eq!(check_native_draft(&runner, &target, "{}"), CliCheck::Valid);
+        let seen = fs::read_to_string(&log).unwrap();
+        let mut lines = seen.lines();
+        assert_eq!(
+            fs::canonicalize(lines.next().unwrap()).unwrap(),
+            fs::canonicalize(&project).unwrap()
+        );
+        let args: Vec<&str> = lines.collect();
+        assert!(args.contains(&"--file"), "{args:?}");
+        assert!(!args.contains(&"--path"), "{args:?}");
+        let checkout = dir.join("p");
+        assert_eq!(check_checkout(&runner, &checkout), CliCheck::Valid);
+        let seen = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            seen.lines().filter(|line| *line == "--path").count(),
+            1,
+            "{seen}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn hints_past_the_cap_never_block_save() {

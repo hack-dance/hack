@@ -822,7 +822,8 @@ pub fn move_to(
     }
     // Drop what the target can't hold: hooks run once, so no singleton,
     // startup or exit; legacy processes have no `persistent`.
-    if target != Stage::KeepsRunning {
+    // Native hooks can't hold these; legacy hooks keep their singleton.
+    if doc == DocKind::Native && target != Stage::KeepsRunning {
         for key in ["singleton", "startup", "exit"] {
             map.remove(key);
         }
@@ -1306,6 +1307,26 @@ mod tests {
             json!({ "command": { "shell": "z" }, "name": "tunnel" })
         );
         assert!(value["host"]["processes"].get("tunnel").is_none());
+    }
+
+    #[test]
+    fn a_legacy_hook_keeps_its_singleton_when_moved() {
+        let text = r#"{"lifecycle": {"up": {"before": [{"name": "h", "command": "serve", "persistent": true, "singleton": {"ports": [4010], "onConflict": "adopt"}}]}}}"#;
+        let tree = root(text);
+        let steps = read(&tree, DocKind::Legacy);
+        let (ops, _) = move_to(
+            &tree,
+            &steps[0],
+            Stage::AfterStart,
+            DocKind::Legacy,
+            &names(&steps),
+        )
+        .unwrap();
+        let value = json::parse(&apply(text, &ops)).unwrap().to_value();
+        assert_eq!(
+            value["lifecycle"]["up"]["after"][0]["singleton"]["ports"],
+            json!([4010])
+        );
     }
 
     #[test]

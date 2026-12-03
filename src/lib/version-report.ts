@@ -13,6 +13,7 @@ export async function buildVersionReport(opts: {
   readonly channel: "stable" | "next" | "prerelease";
   readonly install_kind: PresentInstall["kind"] | "source" | "unknown";
   readonly binary_path: string;
+  readonly backend: "compose" | "native";
 }> {
   const binaryPath = resolve(opts.executable);
   const install = opts.compiled
@@ -30,5 +31,7 @@ export async function buildVersionReport(opts: {
     channel,
     install_kind: opts.compiled ? installKind : "source",
     binary_path: binaryPath,
+    backend:
+      process.env.HACK_RUNTIME_BACKEND === "native" ? "native" : "compose",
   };
 }

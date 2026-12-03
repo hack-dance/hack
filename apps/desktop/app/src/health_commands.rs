@@ -629,6 +629,8 @@ mod tests {
                 }
             };
             Report {
+                cli_version: Some("5.0.0".into()),
+                backend: Some("compose".into()),
                 cli_program: Some(self.home.join("hack").to_string_lossy().into_owned()),
                 context: ExecutionContext::from_values(&[(
                     "HOME".into(),

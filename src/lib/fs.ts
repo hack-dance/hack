@@ -326,6 +326,16 @@ export async function readOptionalTextFile(
   return text === null ? { kind: "unreadable" } : { kind: "text", text };
 }
 
+/** Only an absent path is eligible for registry pruning. */
+export async function pathIsMissing(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (error) {
+    return isMissingPathError(error);
+  }
+}
+
 function isMissingPathError(error: unknown): boolean {
   if (typeof error !== "object" || error === null || !("code" in error)) {
     return false;

@@ -75,6 +75,7 @@ pub enum Next {
     Prune,
     Doc(String),
     Recheck,
+    SetupCli,
     Review,
     ReviewRelease,
     None,
@@ -110,12 +111,6 @@ fn setup_summary(card: &hack_desktop_core::setup::Card) -> String {
         }
         ("trust", Status::NeedsAttention) => "Browsers may warn on HTTPS project URLs".into(),
         ("login", Status::NeedsAttention) => "Hack won’t start when you sign in".into(),
-        // The reason stays on the row, not only under Details.
-        (_, Status::Unknown) if card.detail.starts_with("Couldn") => card.detail.clone(),
-        (_, Status::Unknown) if !card.detail.is_empty() => {
-            format!("Couldn’t check: {}", card.detail)
-        }
-        (_, Status::Unknown) => "Couldn’t check".into(),
         _ => card.detail.clone(),
     }
 }
@@ -125,7 +120,17 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
     let mut machine = Vec::new();
     let mut projects = Vec::new();
     if app.doctor.filter.is_none() {
-        for (id, title) in MACHINE_ROWS {
+        for (id, title) in MACHINE_ROWS.into_iter().chain(
+            report
+                .cards
+                .iter()
+                .filter(|c| {
+                    c.id.starts_with("install-")
+                        || matches!(c.id.as_str(), "runtime-native" | "machine-doctor")
+                        || (c.id == "cli" && c.status != Status::Passed)
+                })
+                .map(|c| (c.id.as_str(), c.title.as_str())),
+        ) {
             let Some(card) = setup_card(report, id) else {
                 continue;
             };
@@ -134,7 +139,10 @@ pub fn rows(app: &HackApp, view: &DoctorView) -> (Vec<Row>, Vec<Row>) {
                 (Mark::Passed, Next::None)
             } else if card.status == Status::Unknown {
                 (Mark::Unknown, Next::Recheck)
-            } else if card.status == Status::NeedsAttention {
+            } else if matches!(
+                card.status,
+                Status::NeedsAttention | Status::VersionMismatch
+            ) {
                 let mark = if skipped {
                     Mark::Skipped
                 } else {
@@ -253,6 +261,12 @@ fn stale_for<'a>(view: &'a DoctorView, filter: Option<&str>) -> Vec<&'a str> {
 
 fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next {
     let report = app.health_report();
+    if matches!(
+        card.id.as_str(),
+        "cli" | "install-path" | "install-capabilities" | "install-shared-home"
+    ) {
+        return Next::SetupCli;
+    }
     if let Some(mut repair) = machine_repair(card, report) {
         if repair.control.label == "hack daemon restart"
             && app.model.daemon_recovery() != Some(DaemonRecovery::Restart)
@@ -268,6 +282,18 @@ fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next 
         return Next::Repair(repair);
     }
     match &card.remedy {
+        Remedy::Review(args) => match report.command(args.clone()) {
+            Ok(spec) => Next::Command(CommandControl {
+                id: format!("review-{}", card.id),
+                label: format!("hack {}", args.join(" ")),
+                title: "Terminal".into(),
+                availability: CommandAvailability::Ready(spec),
+                size: CommandControlSize::Compact,
+                cwd: None,
+                expects_password: false,
+            }),
+            Err(_) => Next::Recheck,
+        },
         Remedy::Doc(url) => Next::Doc(url.clone()),
         Remedy::Copy(cmd)
             if card.id == "daemon"
@@ -285,6 +311,9 @@ fn machine_action(app: &HackApp, card: &hack_desktop_core::setup::Card) -> Next 
 /// findings individually visible even when the corresponding setup row exists.
 fn covered(card: &Card, report: &hack_desktop_core::setup::Report) -> bool {
     let id = card.id.as_str();
+    if id.starts_with("install-") {
+        return setup_card(report, id).is_some();
+    }
     let step = match card.area {
         Area::RoutingDns
             if id == "coredns forwarding"
@@ -351,9 +380,7 @@ fn finding(
     };
     let title = project.map_or_else(|| card.area.label().into(), |p| p.name.clone());
     let summary = match (&card.severity, card.id.as_str()) {
-        (Severity::CouldNotCheck, _) if !card.detail.is_empty() => {
-            format!("Couldn’t check {}: {}", card.id, card.detail)
-        }
+        (Severity::CouldNotCheck, _) if !card.detail.is_empty() => card.detail.clone(),
         (Severity::CouldNotCheck, _) => format!("Couldn’t check {}", card.id),
         (_, "hack gitignore") => "Project ignore rules are out of date".into(),
         (_, "generated files") => "Generated files need attention".into(),
@@ -362,10 +389,8 @@ fn finding(
     Row {
         id,
         title,
+        details: (!card.detail.is_empty() && summary != card.detail).then(|| card.detail.clone()),
         summary,
-        // A could-not-check reason is already in the summary.
-        details: (!card.detail.is_empty() && card.severity != Severity::CouldNotCheck)
-            .then(|| card.detail.clone()),
         mark: match card.severity {
             Severity::Warn => Mark::Warning,
             Severity::Error => Mark::Error,
@@ -384,6 +409,14 @@ pub fn attention_count(app: &HackApp, view: &DoctorView) -> usize {
         })
         .count();
     machine
+        + report
+            .cards
+            .iter()
+            .filter(|c| {
+                (c.id.starts_with("install-") || matches!(c.id.as_str(), "cli" | "runtime-native"))
+                    && matches!(c.status, Status::NeedsAttention | Status::VersionMismatch)
+            })
+            .count()
         + view
             .cards()
             .filter(|card| !matches!(card.affected, Affected::Machine) || !covered(card, report))
@@ -507,7 +540,7 @@ pub fn render(app: &HackApp, ui: &Ui, window: &Window, cx: &mut Context<HackApp>
         )
         .into_any_element(),
         DoctorState::Error(why) => {
-            empty_pane(Glyph::CircleAlert, "Couldn’t check", why.clone(), None, ui)
+            empty_pane(Glyph::CircleAlert, "Doctor failed", why.clone(), None, ui)
                 .into_any_element()
         }
         DoctorState::Loaded(view) => groups(app, view, ui, window, cx),
@@ -521,6 +554,12 @@ pub fn render(app: &HackApp, ui: &Ui, window: &Window, cx: &mut Context<HackApp>
         .p(space::S7)
         .gap(space::S6)
         .child(header)
+        .children(app.health_report().selection_label().map(|label| {
+            div()
+                .type_step(text::SMALL)
+                .text_color(p.text_secondary)
+                .child(label)
+        }))
         .children(app.health.recent_failure.as_ref().map(|message| {
             div()
                 .type_step(text::SMALL)
@@ -679,34 +718,39 @@ fn groups(
             );
     }
     // Stale entries have their own row above; every other run that gave no
-    // report says why on the same line.
+    // report says why on its line, with the full text under Details.
     for (who, why) in view.unchecked_runs().filter(|(who, _)| {
         app.doctor
             .filter
             .as_ref()
             .is_none_or(|name| name == who || who == "machine")
     }) {
+        let id = format!("doctor-failed-{who}");
+        let open = app.health.details_open.as_ref() == Some(&id);
         body = body.child(
             div()
-                .id(format!("doctor-failed-{who}"))
                 .flex()
-                .items_start()
-                .gap(space::S4)
-                .type_step(text::SMALL)
-                .child(Mark::Unknown.icon(ui))
+                .flex_col()
+                .gap(space::S2)
                 .child(
                     div()
-                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .type_step(text::SMALL)
                         .text_color(p.states.degraded.fg)
-                        .child(format!("Couldn’t check {who}")),
+                        .child(format!(
+                            "{who}: {}",
+                            unchecked_reason(why.lines().next().unwrap_or("Doctor failed"))
+                        ))
+                        .child(details(id, false, ui, cx)),
                 )
-                .child(
+                .children(open.then(|| {
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(p.text_secondary)
-                        .child(unchecked_reason(why)),
-                ),
+                        .type_step(text::SMALL)
+                        .text_color(p.text_muted)
+                        .child(why.clone())
+                })),
         );
     }
     body = body.child(
@@ -912,6 +956,18 @@ fn row_action(
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
             .into_any_element()
         }
+        Next::SetupCli if !busy => button(
+            format!("doctor-setup-{id}"),
+            Glyph::Stethoscope,
+            "Choose CLI",
+            true,
+            ui,
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.open_setup(cx);
+            this.start_setup(cx);
+        }))
+        .into_any_element(),
         Next::Recheck if !busy => button(
             format!("doctor-check-{id}"),
             Glyph::Restart,
@@ -938,7 +994,7 @@ fn row_action(
             }))
             .into_any_element()
         }
-        Next::Recheck | Next::None => div().into_any_element(),
+        Next::Recheck | Next::SetupCli | Next::None => div().into_any_element(),
     };
     div()
         .flex()

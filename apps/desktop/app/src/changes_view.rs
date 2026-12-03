@@ -1,7 +1,7 @@
-use gpui_kit::{Context, Div, Task, div, prelude::*};
+use gpui_kit::{Context, Task, div, prelude::*};
 use hack_desktop_core::git_changes::{ChangedFile, Changes, REFUSED};
 use hack_desktop_ui::{
-    components::{StyledExt as _, Ui, action_button, pill},
+    components::{StyledExt as _, Ui, action_button},
     icons::Glyph,
     tokens::{space, text},
 };
@@ -42,15 +42,13 @@ impl HackApp {
         cx.notify();
     }
 
-    pub(crate) fn changes_badge(&self, ui: &Ui) -> Option<Div> {
-        let report = self.changes.result.as_ref()?.as_ref().ok()?;
-        (!report.files.is_empty()).then(|| {
-            pill(
-                "Not committed",
-                ui.p.states.degraded.bg,
-                ui.p.states.degraded.fg,
-            )
-        })
+    /// Hack files with uncommitted changes, once Git status was read.
+    pub(crate) fn changes_count(&self) -> usize {
+        self.changes
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |report| report.files.len())
     }
 
     pub(crate) fn changes_view(&self, ui: &Ui, cx: &mut Context<Self>) -> impl IntoElement {

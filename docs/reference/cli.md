@@ -2204,6 +2204,7 @@ hack native <subcommand> [options]
 | Command | Summary |
 | --- | --- |
 | `hack native setup` | Download and prepare the pinned native runtime for this home |
+| `hack native prepare-share` | Prepare a project folder for the native pool's next boot |
 | `hack native recover` | Recover this home's native runtime after an interrupted or failed start |
 | `hack native temp-aliases` | List dangling native provider HOME aliases |
 | `hack native disk-usage` | Show host disk usage for the selected native home |
@@ -2238,6 +2239,28 @@ Verifies and resumes pinned downloads without starting a VM: the VM provider, th
 | `--engine-archive <path>` | Offline pinned engine archive |
 | `--network-tools-directory <path>` | Private directory containing all pinned networking packages |
 | `--builder <path>` | Offline pinned image builder file (optional; with the offline input set) |
+| `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
+| `--help, -h` | Show help |
+| `--version, -v` | Show version |
+
+## `hack native prepare-share`
+
+Prepare a project folder for the native pool's next boot
+
+### Usage
+
+```bash
+hack native prepare-share [options]
+```
+
+Add this checkout's granted source share to an existing development pool without starting its services. Stops a running pool only if it is idle and the share is missing. Run once per additional folder before starting the projects together.
+
+### Options
+
+| Option | Description |
+| --- | --- |
+| `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
+| `--json` | Output JSON (machine-readable) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |
 | `--version, -v` | Show version |
@@ -2366,12 +2389,13 @@ hack doctor [options]
 
 | Option | Description |
 | --- | --- |
+| `--install-checks` | Inspect CLI selection, desktop compatibility, hackd and global stack ownership without starting services |
 | `--disk` | Audit host file usage for the selected native home without starting the pool |
 | `--path, -p <dir>` | Run a project command against a repo path (overrides cwd search) |
 | `--fix` | Attempt safe auto-remediations (network + CoreDNS + CA) |
 | `--include-unverified-volumes` | With --fix, include native aliases whose volume may be unmounted |
 | `--machine` | Observe machine checks only, without discovering a project or repairing state |
-| `--only <id>` | With --fix, select exactly one allowlisted repair: 'hack gitignore' (needs --yes) or 'polling watchers' (shows the diff; --yes applies it) |
+| `--only <id>` | With --fix, preview one install-* finding, 'hack gitignore' (needs --yes) or 'polling watchers' (preview; --yes applies). --yes can clear stale daemon files or reconcile an older owned hackd. |
 | `--yes` | Consent to the one repair selected with --fix --only |
 | `--migrate-env-config` | Migrate legacy hack.env.json/.env state to the new env config files |
 | `--accept-tracked-env-changes` | With --migrate-env-config and no prompt, allow deleting or editing git-tracked files (hack.env.json, the Compose file) |

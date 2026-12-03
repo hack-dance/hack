@@ -48,7 +48,7 @@ impl Step {
 
     pub(crate) fn title(self) -> &'static str {
         [
-            "Install Hack 5",
+            "Check the Hack CLI",
             "Start the Hack service",
             "Connect Docker",
             "Set up local domains",
@@ -59,13 +59,33 @@ impl Step {
 
     pub(crate) fn why(self) -> &'static str {
         [
-            "The app runs the hack command for everything it shows, so it needs Hack 5.",
+            "Desktop needs a Hack 5 CLI that supports the commands it runs.",
             "hackd runs in the background and keeps your projects, logs and URLs up to date.",
             "Compose projects run in Docker containers. Native projects don’t need it.",
             "So your local project URLs open in the browser.",
             "So HTTPS project URLs open without browser warnings.",
             "So hackd and your always-on projects come back after a restart.",
         ][self.index()]
+    }
+
+    pub(crate) fn native_runtime(self, report: &Report) -> bool {
+        self == Self::Docker && self.card(report).is_none() && self.cards(report).next().is_some()
+    }
+
+    pub(crate) fn display_name(self, report: &Report) -> &'static str {
+        if self.native_runtime(report) {
+            "Native runtime"
+        } else {
+            self.name()
+        }
+    }
+
+    pub(crate) fn display_title(self, report: &Report) -> &'static str {
+        if self.native_runtime(report) {
+            "Check the native runtime"
+        } else {
+            self.title()
+        }
     }
 
     pub(crate) fn check_scope(self) -> CheckScope {
@@ -90,7 +110,8 @@ impl Step {
     pub(crate) fn related(self, card: &Card) -> bool {
         self.id() == card.id
             || match self {
-                Self::Docker => card.id.starts_with("native:"),
+                Self::Cli => card.id.starts_with("install-"),
+                Self::Docker => card.id.starts_with("native:") || card.id == "runtime-native",
                 Self::Domains => card.id.starts_with("dns:"),
                 Self::Https => card.id.starts_with("trust:"),
                 _ => false,
@@ -105,7 +126,7 @@ impl Step {
         self.cards(report).find(|card| match card.status {
             Status::NeedsAttention => true,
             Status::Unknown | Status::VersionMismatch => {
-                matches!(card.remedy, Remedy::Doc(_))
+                matches!(card.remedy, Remedy::Doc(_) | Remedy::DockerEngines(_))
                     || (self == Self::Daemon && matches!(card.remedy, Remedy::Copy(_)))
             }
             Status::Passed | Status::Blocked => false,
@@ -296,7 +317,7 @@ impl Flow {
                         .cards(&pane.report)
                         .all(|card| card.id == step.id() || card.status == Status::Passed) =>
             {
-                "I only use native"
+                "Skip — I only use native projects"
             }
             Step::Login => "Not now",
             _ => "Skip for now",
@@ -592,7 +613,10 @@ mod tests {
             .unwrap()
             .status = Status::NeedsAttention;
         flow.enter(Screen::Step(Step::Docker));
-        assert_eq!(flow.skip_label(Step::Docker, &pane), "I only use native");
+        assert_eq!(
+            flow.skip_label(Step::Docker, &pane),
+            "Skip — I only use native projects"
+        );
 
         let native_only = hack_desktop_core::setup_fixtures::load("native-unknown").unwrap();
         pane.report.cards.extend(
@@ -611,7 +635,10 @@ mod tests {
             .find(|card| card.id.starts_with("native:"))
             .unwrap();
         native_card.status = Status::Passed;
-        assert_eq!(flow.skip_label(Step::Docker, &pane), "I only use native");
+        assert_eq!(
+            flow.skip_label(Step::Docker, &pane),
+            "Skip — I only use native projects"
+        );
         flow.skip(Step::Docker, &mut pane);
         assert_eq!(flow.state(Step::Docker, &pane), StepState::Skipped);
 

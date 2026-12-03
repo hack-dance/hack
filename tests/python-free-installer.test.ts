@@ -42,6 +42,11 @@ import {
   publishDirectoryExclusive,
 } from "../scripts/installer/publication.ts";
 
+import {
+  loadNativeProjectRun,
+  saveNativeProjectRun,
+} from "../src/backends/native-project-run.ts";
+
 // Filesystem fixtures may span several bounded subprocesses; the suite default is only 5 s.
 const fixtureTest = (name: string, run: () => void | Promise<void>) =>
   test(name, run, 30_000);
@@ -246,6 +251,184 @@ exit 7
         process.env.HACK_RUNTIME_BACKEND = previous;
       }
     }
+  }
+);
+
+fixtureTest(
+  "consecutive managed upgrades and rollback read the original project mapping and CLI state",
+  async () => {
+    const { root, source, channel } = fixture();
+    const projectRoot = join(root, "project");
+    const projectDir = join(projectRoot, ".hack");
+    mkdirSync(projectDir, { recursive: true, mode: 0o700 });
+    const [first, second, third] = [
+      "5.0.0-next.1",
+      "5.0.0-next.2",
+      "5.0.0-next.3",
+    ] as const;
+    const run = {
+      run: "a".repeat(32),
+      owner: "b".repeat(32),
+      namespace: "c".repeat(64),
+      planId: "d".repeat(64),
+      effectiveEnvName: null,
+      profiles: [],
+      aws: null,
+    };
+    const scope = { projectRoot, projectDir, branch: null };
+    const owner = join(channel.root, "versions", first);
+    for (const version of [first, second, third]) {
+      const input = fixtureArchive(
+        root,
+        version,
+        `#!/bin/sh
+test "$2" = '${owner}/native-home' || exit 9
+echo '{"phase":"stopped","process_alive":false}'
+`,
+        `#!/bin/sh
+test "$HACK_NATIVE_BINARY" = '${channel.root}/versions/${version}/bundle/hack-native' &&
+test "$HACK_NATIVE_HOME" = '${owner}/native-home' &&
+test "$(cat "$HACK_HOME/marker")" = original
+`
+      );
+      await channel.install(
+        version,
+        input.archive,
+        input.checksum,
+        version !== first
+      );
+      const manager = new Channel(channel.root, source, {
+        signatures: () => {},
+      });
+      manager.validate();
+      if (version === first) {
+        writeFileSync(join(owner, "cli-home/marker"), "original");
+        await saveNativeProjectRun({
+          ...scope,
+          nativeHome: manager.nativeHome(first),
+          run,
+        });
+      } else {
+        expect(
+          readdirSync(join(channel.root, "versions", version)).sort()
+        ).toEqual([".receipt.json", "bundle"]);
+      }
+      expect(await manager.run(["native", "status"])).toBe(0);
+      expect(
+        await loadNativeProjectRun({
+          ...scope,
+          nativeHome: manager.nativeHome(version),
+        })
+      ).toEqual(run);
+      manager.requireQuiescent(version);
+    }
+    for (const version of [second, first]) {
+      channel.select(version);
+      expect(
+        await loadNativeProjectRun({
+          ...scope,
+          nativeHome: channel.nativeHome(version),
+        })
+      ).toEqual(run);
+    }
+  }
+);
+
+fixtureTest(
+  "a missing upgraded bundle repairs against its original home; a missing data owner refuses",
+  async () => {
+    const { channel, root, source } = await installed();
+    const second = "5.0.0-next.2";
+    const input = fixtureArchive(root, second);
+    await channel.install(second, input.archive, input.checksum, true);
+    const third = "5.0.0-next.3";
+    const replacement = fixtureArchive(root, third);
+    await channel.install(
+      third,
+      replacement.archive,
+      replacement.checksum,
+      true
+    );
+    const original = channel.nativeHome(third);
+    writeFileSync(join(original, "marker"), "retained");
+    rmSync(join(channel.root, "versions", third), { recursive: true });
+    const inspected: string[] = [];
+    const repair = new Channel(
+      channel.root,
+      source,
+      {
+        signatures: () => {},
+        quiescence: (directory, environment) => {
+          expect(directory).toBe(join(channel.root, "versions", second));
+          inspected.push(String(environment.HACK_NATIVE_HOME));
+        },
+      },
+      undefined,
+      { command: "install", version: third }
+    );
+    repair.validate();
+    await repair.install(third, replacement.archive, replacement.checksum);
+    repair.validate();
+    expect(inspected).toEqual([original, original]);
+    expect(readFileSync(join(repair.nativeHome(third), "marker"), "utf8")).toBe(
+      "retained"
+    );
+    renameSync(
+      join(channel.root, "versions/5.0.0-next.1"),
+      join(root, "detached-owner")
+    );
+    expect(() => repair.validate()).toThrow(
+      "Restore its original version directory"
+    );
+  }
+);
+
+fixtureTest(
+  "upgrading one independently populated legacy home preserves both selections",
+  async () => {
+    const { channel, root } = await installed();
+    const a = "5.0.0-next.1";
+    const b = "5.0.0-next.2";
+    channel.select(null);
+    const second = fixtureArchive(root, b);
+    await channel.install(b, second.archive, second.checksum);
+    for (const version of [a, b]) {
+      writeFileSync(join(channel.nativeHome(version), "owner"), version);
+    }
+    const c = "5.0.0-next.3";
+    const third = fixtureArchive(root, c);
+    await channel.install(c, third.archive, third.checksum, true);
+    for (const [selected, expected] of [
+      [c, b],
+      [a, a],
+      [b, b],
+      [c, b],
+    ] as const) {
+      channel.select(selected);
+      expect(
+        readFileSync(join(channel.nativeHome(selected), "owner"), "utf8")
+      ).toBe(expected);
+    }
+    channel.select(a);
+    channel.select(c);
+    rmSync(join(channel.root, "versions", c), { recursive: true });
+    const rollback = new Channel(
+      channel.root,
+      channel.source,
+      {
+        signatures: () => {},
+        quiescence: (_directory, environment) => {
+          if (environment.HACK_NATIVE_HOME === channel.nativeHome(b)) {
+            throw new Error("shared home busy");
+          }
+        },
+      },
+      undefined,
+      { command: "rollback" }
+    );
+    rollback.validate();
+    expect(() => rollback.select(a)).toThrow("shared home busy");
+    expect(rollback.state.selected).toBe(c);
   }
 );
 

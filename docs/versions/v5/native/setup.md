@@ -6,7 +6,7 @@ or your application works. Use a disposable project and synthetic data. Read
 [the limits](limits.md) first.
 
 After [installing `hack-next`](../install.md#try-the-native-preview), use the
-same launcher for setup and project commands. It selects the version's private
+same launcher for setup and project commands. It selects the receipt-owned
 native home:
 
 ```sh
@@ -51,9 +51,23 @@ existing input set. Run `native setup --accept-downloads` to add Caddy later.
 
 Run setup from a Compose project in a terminal to grant its directory to the VM.
 Setup asks separately before creating the first machine settings file. A source
-share includes ignored files. For a second folder, stop the projects using the
-pool, start the second project, then start the first again. Both roots are then
-mounted on the same boot. If the two projects need more bridge sockets than the
+share includes ignored files.
+
+To run several granted checkouts together, prepare their folders before the next
+boot. Once the first project has created the development pool, run ordinary
+`down` in each running project to keep its data. Then, for each additional root:
+
+```sh
+"$CANDIDATE" native prepare-share --path "$PROJECT_B"
+"$CANDIDATE" native prepare-share --path "$PROJECT_C"
+```
+
+The first missing folder stops the pool if it is running and idle. Subsequent
+folders are added while it is stopped. Preparing a folder starts no services or
+hooks. A folder already in the share set can be prepared again while its peers
+are running. Start the prepared projects in any order with `up -d`; they can
+use the same boot. Adding an unprepared folder while a peer runs still requires
+a stop. If the two projects need more bridge sockets than the
 pool has free, stop a project using those sockets with `down`. Stopping a
 project releases its slots. It cannot increase the total number of sockets the
 pool was created with. A project that exceeds that total needs fewer routes or
@@ -133,7 +147,7 @@ for filenames and recovery details.
 Users of a manual bundle (see the [preview channel guide](../../guides/candidate-install.md)) run the adjacent `hack-v5 native setup`. Its default home is
 `$HACK_HOME/native-runtime` or `~/.hack/native-runtime`; an absolute
 `HACK_NATIVE_HOME` overrides that default. Managed `hack-next` instead keeps its
-version's receipt-owned home and refuses a differing override.
+receipt-owned home and refuses a differing override.
 
 To move a manual home, stop its projects and runtime with the old home and
 matching executor, preserve that home for retained data, then select a fresh

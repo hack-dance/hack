@@ -49,6 +49,7 @@ pub struct Choice {
     /// CLIs found but refused: another user can change them.
     pub rejected: Vec<PathBuf>,
     compatible: Vec<PathBuf>,
+    saved: Option<PathBuf>,
 }
 
 impl Choice {
@@ -66,10 +67,17 @@ impl Choice {
         Self {
             rejected,
             ..Self::pick(installs, saved.as_deref()).prefer_supported(|install| {
-                crate::runner::CliRunner::new(&install.path)
-                    .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
-                    .version(std::time::Duration::from_secs(5))
-                    .ok()
+                let runner = crate::runner::CliRunner::new(&install.path)
+                    .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1");
+                let timeout = std::time::Duration::from_secs(5);
+                let version = runner.version(timeout).ok()?;
+                if crate::setup::supported_cli(&version)
+                    && !crate::source::doctor_options(&runner, timeout)
+                        .is_ok_and(|options| options.missing_setup_option().is_none())
+                {
+                    return None;
+                }
+                Some(version)
             })
         }
     }
@@ -117,7 +125,15 @@ impl Choice {
             selected,
             rejected: Vec::new(),
             compatible: Vec::new(),
+            saved: saved.map(Path::to_owned),
         }
+    }
+
+    pub(crate) fn saved_selection(&self) -> Option<&Path> {
+        self.selected
+            .as_ref()
+            .map(|i| i.path.as_path())
+            .filter(|path| Some(*path) == self.saved.as_deref())
     }
 
     /// The other installs found on this machine.
@@ -146,7 +162,9 @@ impl Choice {
             .ok_or_else(|| format!("{} is not a Hack CLI the app found", path.display()))?;
         self.selected = Some(install);
         let file = settings_path().ok_or("no settings folder (HOME is unset)")?;
-        write_saved(&file, path).map_err(|e| format!("could not save the choice: {e}"))
+        write_saved(&file, path).map_err(|e| format!("could not save the choice: {e}"))?;
+        self.saved = Some(path.to_owned());
+        Ok(())
     }
 }
 
@@ -158,11 +176,26 @@ pub fn discover(
     is_trusted: impl Fn(&Path) -> bool,
 ) -> (Vec<Install>, Vec<PathBuf>) {
     let mut candidates: Vec<(String, Channel, PathBuf)> = Vec::new();
-    if let Some(p) = crate::runner::resolve_on_path("hack", path_env) {
-        candidates.push(("hack".into(), Channel::Stable, p));
-    }
-    if let Some(p) = crate::runner::resolve_on_path("hack-next", path_env) {
-        candidates.push(("hack-next".into(), Channel::Prerelease, p));
+    for (name, channel) in [
+        ("hack", Channel::Stable),
+        ("hack-next", Channel::Prerelease),
+    ] {
+        for dir in path_env
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|p| p.is_absolute())
+        {
+            if let Some(path) = crate::runner::resolve_on_path(name, Some(dir.as_os_str())) {
+                candidates.push((name.into(), channel, path));
+            }
+        }
+        if name == "hack"
+            && let Some(home) = home.filter(|h| h.is_absolute())
+            && let Some(path) =
+                crate::runner::resolve_on_path(name, Some(home.join(".hack/bin").as_os_str()))
+        {
+            candidates.push((name.into(), channel, path));
+        }
     }
     if let Some(home) = home.filter(|h| h.is_absolute()) {
         let p = home.join(".hack-next/bin/hack-next");
@@ -178,11 +211,11 @@ pub fn discover(
         if seen.contains(&real) {
             continue;
         }
-        seen.push(real);
         if !is_trusted(&path) {
             rejected.push(path);
             continue;
         }
+        seen.push(real);
         out.push(Install {
             name,
             channel,
@@ -310,6 +343,30 @@ mod tests {
         let gone = Choice::pick(found, Some(Path::new("/nowhere/hack-next")));
         assert_eq!(gone.selected.unwrap().channel, Channel::Stable);
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn shadowed_stable_binary_can_be_selected_from_setup() {
+        let tree = tree("shadowed");
+        let brew = tree.join("brew/bin");
+        let release = tree.join(".hack/bin");
+        exe(&brew.join("hack"));
+        exe(&release.join("hack"));
+        let path = std::env::join_paths([&brew, &release]).unwrap();
+        let (found, _) = discover(Some(&path), Some(&tree), |_| true);
+        assert_eq!(found.len(), 2);
+        let choice = Choice::pick(found, None).prefer_supported(|install| {
+            Some(
+                if install.path.starts_with(&brew) {
+                    "4.3.1"
+                } else {
+                    "5.0.0"
+                }
+                .into(),
+            )
+        });
+        assert_eq!(choice.selected.unwrap().path, release.join("hack"));
+        std::fs::remove_dir_all(tree).unwrap();
     }
 
     #[test]

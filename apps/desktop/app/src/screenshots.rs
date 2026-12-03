@@ -251,7 +251,9 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                         app.toggle_panel(_cx);
                     });
                     window.render_frame(cx);
-                    assert!(window.find(("other-copy", 2_usize)).visible());
+                    // Other instances moved to the Instances tab; the header's
+                    // switcher names the selected one.
+                    assert!(window.find("instance-switcher").visible());
                     window.hover("service-web", cx);
                 })
                 .expect("select worktree and hover a service");

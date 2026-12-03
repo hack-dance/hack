@@ -27,8 +27,6 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
-pub(crate) const FILES_TAB: usize = 4;
-
 #[derive(Default)]
 pub(crate) struct ProjectFiles {
     service: Option<(InstanceKey, String)>,
@@ -158,7 +156,8 @@ impl HackApp {
             "storefront",
             "feature-search",
         )));
-        self.tab = FILES_TAB;
+        // Files is a side panel now, not a tab.
+        self.files_panel_open = true;
         let Some(detail) = self.model.detail() else {
             return;
         };

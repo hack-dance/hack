@@ -917,6 +917,12 @@ impl HackApp {
                     self.config.file_name()
                 ));
             }
+            Err(SaveError::TooLarge) => {
+                self.config.error = Some(format!(
+                    "This draft is over 4 MiB, larger than Hack can open {} again. Nothing was saved.",
+                    self.config.file_name()
+                ));
+            }
             Err(SaveError::Write(_)) => {
                 self.config.error = Some(format!(
                     "Hack couldn't write {}. The file on disk is unchanged.",

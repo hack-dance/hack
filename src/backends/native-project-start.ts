@@ -262,7 +262,10 @@ import {
   requireNativeSourceWithinLimit,
 } from "./native-project-source-size.ts";
 import { requireNativeStaticStartReview } from "./native-project-start-preflight.ts";
-import { waitPublishedPortsForward } from "./native-published-port-ready.ts";
+import {
+  nativePublishedPortReached,
+  waitPublishedPortsForward,
+} from "./native-published-port-ready.ts";
 import { recordNativeResourceOwner } from "./native-resource-runs.ts";
 import {
   reportNativeManagedRestartNotices,
@@ -551,10 +554,11 @@ type Dependencies = {
   /** How long a start waits for such an owner to go (HACK-2572). */
   endedBootOwnerWaitMs: number;
   /**
-   * Waits until a real connection through every published loopback port
-   * reaches its service; the ready line and `--wait` follow it (HACK-2860).
+   * Whether a connection through one published loopback port reaches its
+   * service now, from the guest relay's acknowledgement; the ready line and
+   * `--wait` wait for it on every port (HACK-2860).
    */
-  publishedPorts: typeof waitPublishedPortsForward;
+  publishedPortReached: typeof nativePublishedPortReached;
 };
 const DEFAULTS: Dependencies = {
   prepare: prepareNativeProjectInput,
@@ -593,7 +597,7 @@ const DEFAULTS: Dependencies = {
   watchPool: watchNativeStartPool,
   classifyLostProvider: classifyNativeLostProvider,
   endedBootOwnerWaitMs: NATIVE_ENDED_BOOT_OWNER_WAIT_MS,
-  publishedPorts: waitPublishedPortsForward,
+  publishedPortReached: nativePublishedPortReached,
 };
 /**
  * Reports forwarded source names and unset-reference notices for active services.
@@ -4646,6 +4650,26 @@ async function startNativeProjectAttempt(
               invoke: deps.invoke,
             });
           };
+          // Ready requires each published port to reach its service, proven by
+          // the guest relay's acknowledgement, within the start's own budget.
+          const publishedPortsReached = (stopped: () => boolean) =>
+            waitPublishedPortsForward({
+              ports: reviewedNativeLoopbackPorts(review.report.plan),
+              stopped,
+              signal: controller.signal,
+              deadlineMs: Math.max(
+                0,
+                servicesRequestedAt + budgetSeconds * 1000 - performance.now()
+              ),
+              probe: (port, signal) =>
+                deps.publishedPortReached({
+                  runtime: opts.runtime,
+                  invoke: deps.invoke,
+                  run,
+                  port,
+                  signal,
+                }),
+            });
           // After a started return: the owner reported every goal met and
           // released the provider lease, so HTTPS is taken now, the routes are
           // checked and the run is reported ready.
@@ -4697,11 +4721,7 @@ async function startNativeProjectAttempt(
               // service listens: ready waits for one connection to reach it.
               const stopped = () =>
                 serveSettled || httpsClosing || controller.signal.aborted;
-              const reached = await deps.publishedPorts({
-                ports: reviewedNativeLoopbackPorts(review.report.plan),
-                stopped,
-                signal: controller.signal,
-              });
+              const reached = await publishedPortsReached(stopped);
               // A run that went down meanwhile is not reported ready.
               if (!reached || stopped()) {
                 return;
@@ -4879,11 +4899,7 @@ async function startNativeProjectAttempt(
                   );
                   // `--wait` is ready only once each published port reaches its
                   // service, not when its host publisher is bound (HACK-2860).
-                  await deps.publishedPorts({
-                    ports: reviewedNativeLoopbackPorts(review.report.plan),
-                    stopped: () => controller.signal.aborted,
-                    signal: controller.signal,
-                  });
+                  await publishedPortsReached(() => controller.signal.aborted);
                   requireActiveStartup(controller.signal);
                 }
                 if (httpsFailure) {

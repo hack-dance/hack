@@ -1,149 +1,109 @@
-import { afterEach, expect, test } from "bun:test";
-import { createServer, type Server, type Socket } from "node:net";
+import { expect, test } from "bun:test";
 import {
-  publishedPortForwards,
+  nativePublishedPortReached,
   waitPublishedPortsForward,
 } from "../src/backends/native-published-port-ready.ts";
 
-/**
- * A stand-in for the native publisher chain: it always accepts on loopback.
- * While `forwarding` is false it closes each connection at once without a
- * byte, as the host publisher and guest relay do when the service inside the
- * container does not listen yet. Once true, it keeps the connection open (a
- * service waiting for its client) or greets (a service that speaks first).
- */
-async function publisher(
-  opts: { greet?: boolean; closeAfterMs?: number } = {}
-) {
-  const state = { forwarding: false, connections: 0 };
-  const sockets = new Set<Socket>();
-  const server: Server = createServer((socket) => {
-    state.connections += 1;
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-    socket.on("error", () => undefined);
-    if (!state.forwarding) {
-      // A slow guest handshake: silence first, then the refused upstream closes.
-      if (opts.closeAfterMs) {
-        setTimeout(() => socket.end(), opts.closeAfterMs);
-      } else {
-        socket.end();
-      }
-      return;
-    }
-    if (opts.greet) {
-      socket.write("hello\n");
-    }
-  });
-  await new Promise<void>((resolve) =>
-    server.listen(0, "127.0.0.1", () => resolve())
-  );
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    throw new Error("no port");
-  }
-  const close = async () => {
-    for (const socket of sockets) {
-      socket.destroy();
-    }
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  };
-  servers.push(close);
-  return { port: address.port, state };
+const RUN = "a".repeat(32);
+const runtime = { binary: "/unused/hack-local", home: "/unused" };
+
+function answering(state: unknown) {
+  const calls: (readonly string[])[] = [];
+  const invoke = (async (request: { args: readonly string[] }) => {
+    calls.push(request.args);
+    return state;
+  }) as unknown as Parameters<typeof nativePublishedPortReached>[0]["invoke"];
+  return { invoke, calls };
 }
 
-const servers: (() => Promise<void>)[] = [];
-afterEach(async () => {
-  for (const close of servers.splice(0)) {
-    await close();
+test("only the runtime's service-reached answer for this run and port counts", async () => {
+  const reached = answering({
+    state: "service-reached",
+    port: 8080,
+    run: RUN,
+  });
+  expect(
+    await nativePublishedPortReached({
+      runtime,
+      invoke: reached.invoke,
+      run: RUN,
+      port: 8080,
+    })
+  ).toBe(true);
+  expect(reached.calls).toEqual([
+    [
+      "runtime",
+      "publication-port-reach",
+      "--run-id",
+      RUN,
+      "--port",
+      "8080",
+      "--json",
+    ],
+  ]);
+  for (const state of [
+    { state: "service-refused", port: 8080, run: RUN },
+    { state: "service-unconfirmed", port: 8080, run: RUN },
+    { state: "publication-observed", port: 8080, run: RUN },
+    { state: "service-reached", port: 8081, run: RUN },
+    { state: "service-reached", port: 8080, run: "b".repeat(32) },
+    {},
+  ]) {
+    expect(
+      await nativePublishedPortReached({
+        runtime,
+        invoke: answering(state).invoke,
+        run: RUN,
+        port: 8080,
+      })
+    ).toBe(false);
   }
 });
 
-test("a publisher that accepts and closes does not count as reaching the service", async () => {
-  const { port, state } = await publisher();
-  expect(await publishedPortForwards(port, { quietMs: 50 })).toBe(false);
-  state.forwarding = true;
-  expect(await publishedPortForwards(port, { quietMs: 50 })).toBe(true);
-});
-
-test("a service that speaks first is reached without waiting the quiet window", async () => {
-  const { port, state } = await publisher({ greet: true });
-  state.forwarding = true;
-  const started = performance.now();
-  expect(await publishedPortForwards(port, { quietMs: 5000 })).toBe(true);
-  expect(performance.now() - started).toBeLessThan(2000);
-});
-
-test("a refused port does not count as reaching the service", async () => {
-  const { port } = await publisher();
-  await servers.pop()?.();
-  expect(await publishedPortForwards(port, { quietMs: 50 })).toBe(false);
-});
-
-test("readiness waits until the published port forwards, not until it accepts", async () => {
-  const { port, state } = await publisher();
-  setTimeout(() => {
-    state.forwarding = true;
-  }, 150);
-  const started = performance.now();
+test("a runtime refusal is not reached and is retried, not thrown", async () => {
+  const invoke = (async () => {
+    throw new Error("publisher_intent");
+  }) as unknown as Parameters<typeof nativePublishedPortReached>[0]["invoke"];
   expect(
-    await waitPublishedPortsForward({
-      ports: [port],
-      stopped: () => false,
-      deadlineMs: 5000,
-      retryMs: 10,
-      probe: (p) => publishedPortForwards(p, { quietMs: 30 }),
-    })
-  ).toBe(true);
-  expect(performance.now() - started).toBeGreaterThanOrEqual(140);
-  // Several accepted-then-closed attempts came first.
-  expect(state.connections).toBeGreaterThan(1);
-});
-
-test("a port that never forwards fails at the deadline and names the port", async () => {
-  const { port } = await publisher();
-  await expect(
-    waitPublishedPortsForward({
-      ports: [port],
-      stopped: () => false,
-      deadlineMs: 120,
-      retryMs: 10,
-      probe: (p) => publishedPortForwards(p, { quietMs: 30 }),
-    })
-  ).rejects.toThrow(`127.0.0.1:${port} accepted connections but did not reach`);
-});
-
-test("a stop ends the wait without a verdict", async () => {
-  const { port } = await publisher();
-  let stop = false;
-  setTimeout(() => {
-    stop = true;
-  }, 50);
-  expect(
-    await waitPublishedPortsForward({
-      ports: [port],
-      stopped: () => stop,
-      deadlineMs: 5000,
-      retryMs: 10,
-      probe: (p) => publishedPortForwards(p, { quietMs: 30 }),
-    })
+    await nativePublishedPortReached({ runtime, invoke, run: RUN, port: 1 })
   ).toBe(false);
 });
 
-test("no published ports is ready at once", async () => {
+test("readiness waits for a reached answer on every port, retrying refusals", async () => {
+  const attempts = new Map<number, number>();
   expect(
-    await waitPublishedPortsForward({ ports: [], stopped: () => false })
+    await waitPublishedPortsForward({
+      ports: [10, 20],
+      stopped: () => false,
+      deadlineMs: 5000,
+      retryMs: 1,
+      probe: async (port) => {
+        const seen = (attempts.get(port) ?? 0) + 1;
+        attempts.set(port, seen);
+        return seen >= (port === 10 ? 3 : 1);
+      },
+    })
   ).toBe(true);
+  expect(attempts).toEqual(
+    new Map([
+      [10, 3],
+      [20, 1],
+    ])
+  );
 });
 
-test("a refusal that comes back late, inside the quiet window, is not reached", async () => {
-  const { port } = await publisher({ closeAfterMs: 120 });
-  expect(await publishedPortForwards(port, { quietMs: 400 })).toBe(false);
-});
-
-test("the default quiet window outlasts a slow refusal round trip", async () => {
-  const { port } = await publisher({ closeAfterMs: 150 });
-  expect(await publishedPortForwards(port)).toBe(false);
+test("a port that never reaches its service fails at the deadline and names the port", async () => {
+  await expect(
+    waitPublishedPortsForward({
+      ports: [4242],
+      stopped: () => false,
+      deadlineMs: 50,
+      retryMs: 5,
+      probe: async () => false,
+    })
+  ).rejects.toThrow(
+    "127.0.0.1:4242 did not reach the service before the readiness deadline"
+  );
 });
 
 test("a stop that arrives during the last successful probe is not reported ready", async () => {
@@ -152,6 +112,7 @@ test("a stop that arrives during the last successful probe is not reported ready
     await waitPublishedPortsForward({
       ports: [1],
       stopped: () => stop,
+      deadlineMs: 5000,
       probe: async () => {
         stop = true;
         return true;
@@ -160,18 +121,34 @@ test("a stop that arrives during the last successful probe is not reported ready
   ).toBe(false);
 });
 
-test("aborting closes the in-flight probe connection at once", async () => {
-  const { port, state } = await publisher();
-  state.forwarding = true;
+test("aborting ends the in-flight probe and the wait without a verdict", async () => {
   const controller = new AbortController();
-  const started = performance.now();
+  let probeAborted = false;
   const wait = waitPublishedPortsForward({
-    ports: [port],
+    ports: [1],
     stopped: () => false,
     signal: controller.signal,
-    probe: (p, signal) => publishedPortForwards(p, { quietMs: 5000, signal }),
+    deadlineMs: 60_000,
+    probe: (_port, signal) =>
+      new Promise<boolean>((resolve) => {
+        signal.addEventListener("abort", () => {
+          probeAborted = true;
+          resolve(false);
+        });
+      }),
   });
-  setTimeout(() => controller.abort(), 50);
+  setTimeout(() => controller.abort(), 20);
   expect(await wait).toBe(false);
-  expect(performance.now() - started).toBeLessThan(2000);
+  expect(probeAborted).toBe(true);
+});
+
+test("no published ports is ready at once", async () => {
+  expect(
+    await waitPublishedPortsForward({
+      ports: [],
+      stopped: () => false,
+      deadlineMs: 0,
+      probe: async () => false,
+    })
+  ).toBe(true);
 });

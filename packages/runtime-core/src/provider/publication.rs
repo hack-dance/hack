@@ -1,6 +1,8 @@
 //! Foreground host publications. Intent precedes staging/exec; cleanup never adopts unknown files.
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod reach_tests;
 pub mod recovery;
 #[cfg(test)]
 mod retirement_tests;
@@ -1367,6 +1369,116 @@ pub fn lookup_port(
         serde_json::json!({"host":"127.0.0.1","port":port,"run":entry.run,
         "reservation":entry.reservation,"state":"publication-observed",
         "scope":"point-in-time-host-publication"}),
+    )
+}
+
+/// What one reservation handshake through a published port's guest relay proved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceReach {
+    /// The guest relay acknowledged: its connect to the service succeeded.
+    Reached,
+    /// The bridge or relay closed or refused before acknowledging: no listener.
+    Refused,
+    /// No acknowledgement within the wait, or an unexpected reply. Not proof.
+    Unconfirmed,
+}
+
+/// How long one probe waits for the guest relay's acknowledgement. Longer than
+/// the relay's own 5 s handshake budget, so the relay's verdict decides and this
+/// wait only ends a stalled exchange as `Unconfirmed`; it never counts as reached.
+const SERVICE_REACH_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Run the same reservation handshake the host publisher runs for each client
+/// connection, against the slot's host-side bridge socket. A guarded guest relay
+/// queues its one-byte acknowledgement when the header matches and sends it only
+/// once its connect to the service inside the container's network namespace has
+/// succeeded; a refused connect closes the flow without it. So the byte is a
+/// positive signal that the service accepted a connection; nothing else is.
+/// Writes no byte to the service and closes the connection at once.
+pub(crate) fn reach_upstream(
+    upstream: &Path,
+    reservation: &str,
+    wait: std::time::Duration,
+) -> ServiceReach {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    let Ok(mut stream) = UnixStream::connect(upstream) else {
+        return ServiceReach::Refused;
+    };
+    if stream.set_read_timeout(Some(wait)).is_err() || stream.set_write_timeout(Some(wait)).is_err()
+    {
+        return ServiceReach::Unconfirmed;
+    }
+    let mut header = Vec::with_capacity(36);
+    header.extend_from_slice(b"HKR1");
+    header.extend_from_slice(reservation.as_bytes());
+    if stream.write_all(&header).is_err() {
+        return ServiceReach::Refused;
+    }
+    let mut ack = [0u8; 1];
+    let reach = match stream.read(&mut ack) {
+        Ok(1) if ack[0] == 1 => ServiceReach::Reached,
+        Ok(0) => ServiceReach::Refused,
+        Ok(_) => ServiceReach::Unconfirmed,
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            ServiceReach::Unconfirmed
+        }
+        Err(_) => ServiceReach::Refused,
+    };
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    reach
+}
+
+/// The host-side end of a bridge slot: the VM maps it to the guest relay's socket.
+fn bridge_upstream(
+    c: &Candidate,
+    owner: &state::Owner,
+    slot: u8,
+) -> Result<PathBuf, CandidateError> {
+    let layout = owner.socket_layout.bridge(slot);
+    let name = Path::new(&layout).file_name().ok_or_else(error)?.to_owned();
+    let real = owner.real_data_dir(c)?.join(&name);
+    let m = fs::symlink_metadata(&real).map_err(state::io)?;
+    if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(error());
+    }
+    // The short alias avoids sockaddr_un's limit; Owner::load verified its target.
+    Ok(owner.data_dir().join(name))
+}
+
+/// Whether a connection through the live publication of `run` on loopback `port`
+/// reaches its service now (HACK-2860). Lease-free like [`lookup_port`]: the entry
+/// must be live before the handshake and unchanged after it. `service-reached` is
+/// the only state that is proof; every other state means try again.
+pub fn reach_port(
+    c: &Candidate,
+    run: &str,
+    port: u16,
+) -> Result<serde_json::Value, CandidateError> {
+    if !hex(run, 32) || port == 0 {
+        return Err(error());
+    }
+    let owner = state::Owner::load(c)?;
+    let entries = load(c, &owner.token)?;
+    let entry = entries
+        .values()
+        .find(|e| !e.unix && e.port == port && e.run == run)
+        .ok_or_else(error)?;
+    observe_publication(entry)?;
+    let upstream = bridge_upstream(c, &owner, entry.slot)?;
+    let reach = reach_upstream(&upstream, &entry.reservation, SERVICE_REACH_WAIT);
+    let after_owner = state::Owner::load(c)?;
+    let after = load(c, &after_owner.token)?;
+    verify_claim_snapshot(entry, &after, &after_owner.token)?;
+    let state = match reach {
+        ServiceReach::Reached => "service-reached",
+        ServiceReach::Refused => "service-refused",
+        ServiceReach::Unconfirmed => "service-unconfirmed",
+    };
+    Ok(
+        serde_json::json!({"host":"127.0.0.1","port":port,"run":entry.run,
+        "reservation":entry.reservation,"state":state,
+        "scope":"point-in-time-service-connection"}),
     )
 }
 

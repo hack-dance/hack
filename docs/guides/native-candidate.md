@@ -842,7 +842,7 @@ Foreground image-project `up` prints each startup step (input, runtime, images,
 services) and one started line, `Project started (SERVICES; run RUN)`, once every
 container has started and its run mapping is published, then `All services ready`
 once every goal is met, every route answers and a connection through each published
-loopback port reaches its service (not only the host listener). With `--wait` it prints one ready
+loopback port reaches its service: the service accepted a connection, not only the host listener bound. With `--wait` it prints one ready
 line, `Project is ready (SERVICES; run RUN)`, at that point instead. Under it, `up` lists each routed
 service's reviewed hostnames as HTTPS URLs (with the `HACK_NATIVE_HTTPS_PORT`
 port unless it is 443) and the published loopback ports. Without the native

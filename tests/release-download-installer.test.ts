@@ -5,11 +5,12 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readlink,
   rm,
   stat,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   renderCodexSlimInstallScript,
@@ -79,6 +80,51 @@ async function run(opts: {
     await child.exited;
   }
 }
+
+test("local-bin installer links both binaries from the extracted release", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hack-local-bin-installer-"));
+  try {
+    const bundle = join(root, "extracted release");
+    const bin = join(root, "bin");
+    const home = join(root, "home");
+    await mkdir(bundle);
+    await mkdir(home);
+    const files = ["hack", "hack-lifecycle-supervisor"];
+    for (const file of files) {
+      const source = join(bundle, file);
+      await Bun.write(source, `staged release bytes for ${file}\n`);
+      await chmod(source, 0o755);
+    }
+
+    await run({
+      cmd: [
+        process.execPath,
+        "--no-env-file",
+        resolve(import.meta.dir, "../scripts/install-cli.ts"),
+        "--mode=bin",
+        `--bin-dir=${bundle}`,
+        `--dir=${bin}`,
+      ],
+      cwd: root,
+      env: {
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
+        HOME: home,
+        PATH: `${bin}:/usr/bin:/bin`,
+      },
+    });
+
+    for (const file of files) {
+      const installed = join(bin, file);
+      expect(await readlink(installed)).toBe(join(bundle, file));
+      expect(await Bun.file(installed).text()).toBe(
+        `staged release bytes for ${file}\n`
+      );
+    }
+    expect(await readdir(home)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 for (const [kind, render] of [
   ["standard", renderDownloadInstallScript],

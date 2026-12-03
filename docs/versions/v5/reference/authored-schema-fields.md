@@ -58,7 +58,7 @@ Hack reads these settings through one accessor that accepts either format. For a
 | `sessions.mux` | Used for native host processes. |
 | `native.sourceLimitMiB` | Used by the native backend, from `hack.project.json` or `hack.config.json`. |
 | `localDirectories` | Accepted. As before, Hack says that native projects do not apply it yet. |
-| `min_cli_version`, `tools`, `requires` | Checked before `up`, `restart` and `run`, at the same point and with the same codes and messages as the legacy file. A newer `min_cli_version` or a `requires` entry naming an undeclared tool refuses the command. As in legacy, `requires` checks run only for selected remote targets, and native projects have no remotes. |
+| `min_cli_version`, `tools`, `requires` | On the Compose backend, checked before `up`, `restart` and `run`, before any other output, with the same codes and messages as the legacy file. On the native backend, neither format checks them yet. A newer `min_cli_version` or a `requires` entry naming an undeclared tool refuses the command. As in legacy, `requires` checks run only for selected remote targets, and native projects have no remotes. |
 | `dev_host`, `oauth`, `internal`, `logs`, `native.startTimeoutSeconds` | Accepted and validated, but not applied yet. Native routing, startup and logs use the native document's own `routes`, `open` and workload settings. |
 
 Not carried over:

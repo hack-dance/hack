@@ -61,16 +61,21 @@ async function project(
   return root;
 }
 
-function run(root: string, argv: readonly string[]) {
+function run(
+  root: string,
+  argv: readonly string[],
+  opts: { readonly cwd?: string } = {}
+) {
   const cli = resolve(import.meta.dir, "../index.ts");
   const result = spawnSyncBounded([process.execPath, cli, ...argv], {
-    cwd: root,
+    cwd: opts.cwd ?? root,
     timeout: 60_000,
     env: privateCliEnv({
       root,
       env: {
         HACK_NO_INTERACTIVE: "1",
         HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        HACK_RUNTIME_BACKEND: "compose",
       },
     }),
   });
@@ -112,9 +117,35 @@ test("an undeclared tool reference refuses up, restart and run identically in bo
     const after = run(native, ["run", "web"]);
     expect(before.exit).toBe(1);
     expect(after.exit).toBe(1);
-    expect(before.stderr + before.stdout).toContain("E_UNKNOWN_HOST_TOOL");
-    expect(after.stderr + after.stdout).toContain("E_UNKNOWN_HOST_TOOL");
+    expect(before.stderr).toContain("E_UNKNOWN_HOST_TOOL");
+    expect({ stdout: after.stdout, stderr: after.stderr }).toEqual({
+      stdout: before.stdout,
+      stderr: before.stderr,
+    });
+    // Selecting the project by --path from elsewhere takes the same check.
+    const outside = await realpath(await mkdtemp(join(tmpdir(), "hack-cwd-")));
+    roots.push(outside);
+    const byPath = run(native, ["up", "--json", "--path", native], {
+      cwd: outside,
+    });
+    expect(byPath.exit).toBe(1);
+    expect(JSON.parse(byPath.stdout)).toEqual(
+      JSON.parse(run(legacy, ["up", "--json"]).stdout)
+    );
   }
+});
+
+test("the refusal comes before any other native output", async () => {
+  const native = await project("hack.project.json", {
+    ...SETTINGS,
+    min_cli_version: "999.0.0",
+    localDirectories: ["node_modules"],
+  });
+  const result = run(native, ["up", "--json"]);
+  expect(result.exit).toBe(1);
+  // No localDirectories warning ahead of the refusal.
+  expect(result.stderr).toBe("");
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: false });
 });
 
 test("without remotes, a missing tool does not stop up in either format (legacy checks requires per remote)", async () => {
@@ -125,10 +156,16 @@ test("without remotes, a missing tool does not stop up in either format (legacy 
     "hack.config.json",
     "hack.project.json",
   ] as const) {
-    const root = await project(format);
-    const result = run(root, ["up", "--json"]);
-    expect(result.stdout + result.stderr).not.toContain(
+    // Valid declarations change nothing: up gets as far, and ends the same
+    // way, as the same project without them.
+    const withSettings = run(await project(format), ["up", "--json"]);
+    const without = run(await project(format, {}), ["up", "--json"]);
+    expect(withSettings.stdout + withSettings.stderr).not.toContain(
       "E_PREREQUISITE_TOOL_MISSING"
+    );
+    expect(withSettings.exit).toBe(without.exit);
+    expect(withSettings.stdout.replaceAll(/hack-prereq-\w+/g, "ROOT")).toBe(
+      without.stdout.replaceAll(/hack-prereq-\w+/g, "ROOT")
     );
   }
 });
@@ -152,4 +189,19 @@ test("a newer min_cli_version refuses a native project with the legacy message",
   expect(after.exit).toBe(1);
   expect(JSON.parse(after.stdout)).toEqual(JSON.parse(before.stdout));
   expect(after.stdout).toContain("999.0.0");
+});
+
+test("an unreadable native file is refused as invalid config, not an unexpected error", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hack-prereq-")));
+  roots.push(root);
+  await mkdir(join(root, ".hack/hack.project.json"), {
+    recursive: true,
+    mode: 0o755,
+  });
+  const result = run(root, ["up", "--json"]);
+  expect(result.exit).toBe(1);
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    ok: false,
+    error: { code: "E_CONFIG_INVALID" },
+  });
 });

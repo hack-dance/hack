@@ -2635,6 +2635,45 @@ function refuseEmptyAuthoredRunSelection(
   }
 }
 
+/**
+ * `tools`, `requires` and `min_cli_version` for a native-format project on
+ * the Compose backend: checked before up/restart/run, before any other
+ * output, with the legacy codes and messages (HACK-2854). Legacy projects
+ * check these only on the Compose path, so the native backend is left as it
+ * is for both formats. Native projects have no remotes, so as in a legacy
+ * project without selected remotes, `requires` checks run no host commands.
+ * Returns false when the check refused (already reported).
+ */
+async function composeBackendPrerequisitesMet(
+  options: NativeComposeCommandOptions,
+  projectRoot: string
+): Promise<boolean> {
+  const backend = activeRuntimeEngine().engine;
+  if (
+    !(
+      options.operation === "up" ||
+      options.operation === "restart" ||
+      options.operation === "run"
+    ) ||
+    (backend !== undefined && backend !== "compose")
+  ) {
+    return true;
+  }
+  let read: Awaited<ReturnType<typeof readProjectSettings>>;
+  try {
+    read = await readProjectSettings(
+      await inspectProjectInputsAtRoot({ projectRoot })
+    );
+  } catch (error: unknown) {
+    return throwNativeComposeCommandError(error);
+  }
+  return await enforceProjectPrerequisites(
+    read?.settings.prerequisites,
+    options.json === true,
+    projectRoot
+  );
+}
+
 /** Dispatch native authored inputs before any legacy context or registry mutation. */
 export async function tryNativeComposeCommand(
   input: NativeComposeCommandOptions
@@ -2664,32 +2703,15 @@ async function dispatchNativeComposeCommand(
   if (!selected) {
     return null;
   }
+  if (!(await composeBackendPrerequisitesMet(options, selected.projectRoot))) {
+    return 1;
+  }
   if (options.operation === "up" || options.operation === "restart") {
     await warnLocalDirectoriesNotApplied({
       projectRoot: selected.projectRoot,
       kind: "authored or imported",
       warn: (line) => process.stderr.write(`${line}\n`),
     });
-  }
-  if (
-    options.operation === "up" ||
-    options.operation === "restart" ||
-    options.operation === "run"
-  ) {
-    // Same point and messages as legacy up/restart/run: tools, requires and
-    // min_cli_version from the project's settings, in either format.
-    const read = await readProjectSettings(
-      await inspectProjectInputsAtRoot({ projectRoot: selected.projectRoot })
-    );
-    if (
-      !(await enforceProjectPrerequisites(
-        read?.settings.prerequisites,
-        options.json === true,
-        selected.projectRoot
-      ))
-    ) {
-      return 1;
-    }
   }
   refuseEmptyAuthoredRunSelection(input);
   const native = await tryNativeAuthoredCommand({ options, selected });

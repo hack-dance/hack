@@ -106,6 +106,12 @@ pub struct ProjectRow {
     /// not clear a failed start or report shells.
     #[serde(skip)]
     pub native_pending: bool,
+    /// Worktree and branch checkouts (as reported) whose folder no longer
+    /// exists on this machine. Filled by the live source
+    /// ([`Self::mark_gone_checkouts`]); fixtures set it directly. The list
+    /// moves their not-running instances to its Archived group.
+    #[serde(skip)]
+    pub gone_checkouts: std::collections::BTreeSet<String>,
     /// Running branch instances (`hack up --branch <name>`), Compose only.
     /// Native branch instances are not reported here (design request R19).
     #[serde(deserialize_with = "null_default")]
@@ -287,6 +293,41 @@ impl ProjectRow {
     /// Touches the filesystem: call it off the UI thread (the live source
     /// does, while reading the snapshot). A path that cannot be resolved is
     /// compared as written.
+    /// Mark what is gone from disk: the project's own folder (`status`
+    /// becomes `missing`, as newer CLIs report it themselves) and each
+    /// worktree or branch checkout folder (into [`Self::gone_checkouts`]).
+    /// `exists` is the filesystem check, injectable for tests.
+    pub fn mark_gone_checkouts(&mut self, exists: impl Fn(&str) -> bool) {
+        if self.status != "missing"
+            && let Some(root) = self.repo_root.as_deref()
+            && !exists(root)
+        {
+            "missing".clone_into(&mut self.status);
+        }
+        let paths = self
+            .worktrees
+            .iter()
+            .filter_map(|w| w.path.clone())
+            .chain(self.branch_copies.iter().map(|c| c.checkout.root.clone()));
+        self.gone_checkouts = paths.filter(|path| !exists(path)).collect();
+    }
+
+    /// A worktree or branch checkout at `path` is gone from disk.
+    #[must_use]
+    pub fn checkout_gone(&self, path: &str) -> bool {
+        let path = trim_path(path);
+        self.gone_checkouts
+            .iter()
+            .any(|gone| trim_path(gone) == path)
+    }
+
+    /// The project's folder is gone: reported `missing` by the CLI, or
+    /// found missing by [`Self::mark_gone_checkouts`].
+    #[must_use]
+    pub fn folder_missing(&self) -> bool {
+        self.status == "missing"
+    }
+
     pub fn resolve_branch_owners(&mut self) {
         let canon = |p: &str| {
             std::fs::canonicalize(p)
@@ -1359,6 +1400,42 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn gone_checkouts_are_marked_from_the_filesystem_check() {
+        let mut row = ProjectRow {
+            name: "app".into(),
+            repo_root: Some("/tmp/T/capacity-1".into()),
+            status: "stopped".into(),
+            worktrees: vec![
+                Worktree {
+                    path: Some("/work/app/.worktrees/old/".into()),
+                    branch: Some("old".into()),
+                },
+                Worktree {
+                    path: Some("/work/app/.worktrees/live".into()),
+                    branch: Some("live".into()),
+                },
+            ],
+            ..ProjectRow::default()
+        };
+        row.mark_gone_checkouts(|path| path.ends_with("live"));
+        assert!(row.folder_missing());
+        assert!(
+            row.checkout_gone("/work/app/.worktrees/old"),
+            "trailing slash"
+        );
+        assert!(!row.checkout_gone("/work/app/.worktrees/live"));
+        // A folder that exists keeps the CLI's status.
+        let mut present = ProjectRow {
+            repo_root: Some("/work/app".into()),
+            status: "running".into(),
+            ..ProjectRow::default()
+        };
+        present.mark_gone_checkouts(|_| true);
+        assert_eq!(present.status, "running");
+        assert!(present.gone_checkouts.is_empty());
     }
 
     fn registered() -> ProjectRow {

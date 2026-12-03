@@ -40,6 +40,7 @@ use hack_desktop_term::panel::TerminalPanel;
 use hack_desktop_term::pty::PtyOptions;
 use hack_desktop_term::terminal::TerminalCore;
 use hack_desktop_term::view::{Status as TermStatus, TerminalView};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{StyledExt as _, Ui, icon};
 use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::panel::{PanelState, TabKind};
@@ -75,6 +76,19 @@ pub struct ProjectPanel {
     /// start follows again.
     logs_follow: bool,
     logs_scope: Option<ScopedLogs>,
+    /// The drawer's own service filter (its pills): `None` shows every
+    /// service. A service pane's scope, when set, wins.
+    logs_filter: Option<String>,
+}
+
+impl ProjectPanel {
+    /// The service the Logs stream is limited to, if any.
+    fn logs_service(&self) -> Option<&str> {
+        self.logs_scope
+            .as_ref()
+            .map(|scope| scope.service.as_str())
+            .or(self.logs_filter.as_deref())
+    }
 }
 
 struct ScopedLogs {
@@ -503,14 +517,14 @@ impl Drop for ServiceShellFixture {
     }
 }
 
-fn logs_should_follow(detail: &DetailView, scope: Option<&ScopedLogs>) -> bool {
-    scope.map_or_else(
+fn logs_should_follow(detail: &DetailView, service: Option<&str>) -> bool {
+    service.map_or_else(
         || detail.state.is_active(),
-        |scope| {
+        |service| {
             detail
                 .services
                 .iter()
-                .any(|row| row.name == scope.service && row.running)
+                .any(|row| row.name == service && row.running)
         },
     )
 }
@@ -620,6 +634,7 @@ impl HackApp {
                 was_active: d.state.is_active(),
                 logs_follow: false,
                 logs_scope: None,
+                logs_filter: None,
             },
         );
         self.open_tab(&d, NewTab::Logs, window, cx);
@@ -642,7 +657,16 @@ impl HackApp {
         if reset_scope {
             panel.logs_scope = None;
         }
-        let active = logs_should_follow(d, panel.logs_scope.as_ref());
+        // A filtered service that is no longer defined: show every service.
+        let reset_filter = panel
+            .logs_filter
+            .as_ref()
+            .is_some_and(|service| !d.services.iter().any(|row| &row.name == service));
+        if reset_filter {
+            panel.logs_filter = None;
+        }
+        let reset_scope = reset_scope || reset_filter;
+        let active = logs_should_follow(d, panel.logs_service());
         if panel.was_active && !active {
             // Stopped: whatever stream it had is over; follow on next start.
             panel.logs_follow = false;
@@ -679,7 +703,158 @@ impl HackApp {
             self.panels
                 .by_key
                 .get(&detail.key)
-                .and_then(|panel| panel.logs_scope.as_ref()),
+                .and_then(ProjectPanel::logs_service),
+        )
+    }
+
+    /// A drawer pill: limit the Logs stream to one service, or `None` for
+    /// all. Restarts the stream (`hack logs [<service>]`) and shows it.
+    pub(crate) fn set_logs_filter(
+        &mut self,
+        service: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(detail) = self.model.detail() else {
+            return;
+        };
+        let Some(panel) = self.panels.by_key.get_mut(&detail.key) else {
+            return;
+        };
+        if panel.logs_filter == service && panel.logs_scope.is_none() {
+            return;
+        }
+        panel.logs_scope = None;
+        panel.logs_filter = service;
+        panel.was_active = logs_should_follow(&detail, panel.logs_service());
+        self.open_tab(&detail, NewTab::Logs, window, cx);
+    }
+
+    /// The drawer's Pause: stop scrolling to new lines (the stream keeps
+    /// reading), or follow again.
+    pub(crate) fn toggle_logs_follow(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .selected_panel()
+            .and_then(|panel| panel.sessions.read(cx).tab(0).cloned())
+        else {
+            return;
+        };
+        view.update(cx, |view, cx| {
+            let follow = view.follow();
+            view.set_follow(!follow, cx);
+        });
+        cx.notify();
+    }
+
+    /// Pills (All, then each service) and Pause, over the Logs tab of a
+    /// project's drawer. Find stays on ⌘F / Ctrl+Shift+F and the strip.
+    fn logs_bar(
+        &self,
+        d: &DetailView,
+        panel: &ProjectPanel,
+        ui: &Ui,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sessions = panel.sessions.read(cx);
+        let logs = sessions.tab(0)?.read(cx);
+        if sessions.active_index() != Some(0)
+            || *logs.kind() != SessionKind::Logs
+            || panel.state == PanelState::Collapsed
+            || self.model.selected_row().is_some_and(|row| row.is_native())
+            || d.services.is_empty()
+        {
+            return None;
+        }
+        let following = logs.follow();
+        let p = ui.p;
+        let selected = panel.logs_service().map(str::to_owned);
+        let pill = |id: (&'static str, usize), label: String, sel: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .h(px(22.))
+                .px(space::S4)
+                .flex()
+                .items_center()
+                .gap(space::S2)
+                .rounded(radius::CONTROL)
+                .cursor_pointer()
+                .type_step(if sel { text::SMALL_STRONG } else { text::SMALL })
+                .text_color(if sel {
+                    p.text_primary
+                } else {
+                    p.text_secondary
+                })
+                .when(sel, |d| d.bg(p.selection))
+                .when(!sel, |d| d.hover(move |d| d.bg(p.surface_1)))
+                .child(label)
+        };
+        let mut pills = div()
+            .flex()
+            .items_center()
+            .gap(space::S1)
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                pill(("logs-pill", 0), "All".into(), selected.is_none())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_logs_filter(None, window, cx);
+                    }))
+                    .test_support(),
+            );
+        for (i, service) in d.services.iter().enumerate() {
+            let name = service.name.clone();
+            let sel = selected.as_deref() == Some(name.as_str());
+            pills = pills.child(
+                pill(("logs-pill", i + 1), name.clone(), sel)
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(service_hue(&name)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_logs_filter(Some(name.clone()), window, cx);
+                    }))
+                    .test_support(),
+            );
+        }
+        let pause = div()
+            .id("logs-pause")
+            .flex_none()
+            .h(px(22.))
+            .px(space::S4)
+            .flex()
+            .items_center()
+            .gap(space::S2)
+            .rounded(radius::CONTROL)
+            .hairline(p.border)
+            .cursor_pointer()
+            .hover(move |d| d.bg(p.surface_1))
+            .type_step(text::SMALL)
+            .text_color(p.text_secondary)
+            .child(icon(
+                if following { Glyph::Pause } else { Glyph::Play },
+                px(12.),
+                p.text_secondary,
+            ))
+            .child(if following { "Pause" } else { "Resume" })
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_logs_follow(cx)))
+            .test_support();
+        Some(
+            div()
+                .h(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .px(space::S4)
+                .bg(TermPalette::for_mode(p.mode).bg)
+                .hairline_b(p.border)
+                .child(pills.flex_1())
+                .child(pause)
+                .into_any_element(),
         )
     }
 
@@ -763,7 +938,7 @@ impl HackApp {
             route: Some(route),
             service,
         });
-        panel.was_active = logs_should_follow(&detail, panel.logs_scope.as_ref());
+        panel.was_active = logs_should_follow(&detail, panel.logs_service());
         self.open_tab(&detail, NewTab::Logs, window, cx);
     }
 
@@ -802,12 +977,10 @@ impl HackApp {
                             &cli_root(root)?,
                             branch.as_deref(),
                             self.panel_logs_follow(d),
-                            self.panels.by_key.get(&d.key).and_then(|panel| {
-                                panel
-                                    .logs_scope
-                                    .as_ref()
-                                    .map(|scope| scope.service.as_str())
-                            }),
+                            self.panels
+                                .by_key
+                                .get(&d.key)
+                                .and_then(ProjectPanel::logs_service),
                         )?,
                         expected.as_deref(),
                     ),
@@ -882,23 +1055,47 @@ impl HackApp {
         }
     }
 
-    /// Fixture log lines with the colours a service prints (fixtures only).
+    /// Fixture log lines as `hack logs --pretty` prints them (fixtures
+    /// only): dim time, level tag, the service in its hashed colour, and the
+    /// message in red or yellow for errors and warnings.
     fn fixture_log_text(&self) -> String {
-        const COLORS: [&str; 4] = ["36", "35", "34", "32"];
-        let mut out = String::new();
-        for e in
+        let mut entries: Vec<(String, String, String, String)> =
             hack_desktop_core::fixtures::log_tail(hack_desktop_core::fixtures::Fixture::Running)
-        {
-            let svc = e.service.clone().unwrap_or_default();
-            let c = COLORS[svc.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
-            let msg = match e.level.as_deref() {
-                Some("error" | "fatal") => format!("\x1b[31m{}\x1b[0m", e.message),
-                Some("warn" | "warning") => format!("\x1b[33m{}\x1b[0m", e.message),
-                _ => e.message.clone(),
+                .into_iter()
+                .map(|e| {
+                    (
+                        e.timestamp.unwrap_or_default(),
+                        e.level.unwrap_or_default(),
+                        e.service.unwrap_or_default(),
+                        e.message,
+                    )
+                })
+                .collect();
+        // The CLI also reads logfmt and plain-text levels; show one of each.
+        entries.push((
+            "09:00:02".into(),
+            "warn".into(),
+            "worker".into(),
+            "queue is slow, 42 jobs waiting".into(),
+        ));
+        entries.push((
+            "09:00:03".into(),
+            "error".into(),
+            "api".into(),
+            "payment provider timed out after 30s".into(),
+        ));
+        let mut out = String::new();
+        for (time, level, service, message) in entries {
+            let (tag, colour, msg) = match level.as_str() {
+                "error" | "fatal" => ("ERROR", "31", format!("\x1b[31m{message}\x1b[0m")),
+                "warn" | "warning" => ("WARN", "33", format!("\x1b[33m{message}\x1b[0m")),
+                "debug" => ("DEBUG", "2", message),
+                _ => ("INFO", "36", message),
             };
             out.push_str(&format!(
-                "\x1b[2m{}\x1b[0m \x1b[{c}m{svc:<7}|\x1b[0m {msg}\r\n",
-                e.timestamp.clone().unwrap_or_default()
+                "\x1b[2m[{time}]\x1b[0m \x1b[2m[\x1b[0m\x1b[{colour}m{tag}\x1b[0m\x1b[2m]\x1b[0m \
+                 \x1b[2m[\x1b[0m\x1b[1m\x1b[38;5;{}m{service}\x1b[0m\x1b[2m]\x1b[0m {msg}\r\n",
+                service_palette_index(&service)
             ));
         }
         out
@@ -1304,7 +1501,7 @@ impl HackApp {
                 .when(enabled, |d| {
                     d.cursor_pointer().hover(move |d| d.bg(p.surface_1))
                 })
-                .child(icon(glyph, size::ICON, p.text_secondary))
+                .child(glyph_icon(glyph, size::ICON, p.text_secondary))
                 .child(label)
         };
         match menu {
@@ -1447,9 +1644,7 @@ impl HackApp {
                 ))
                 .child(if i == 0 && (docked || panel.logs_scope.is_some()) {
                     let copy = panel
-                        .logs_scope
-                        .as_ref()
-                        .map(|scope| scope.service.as_str())
+                        .logs_service()
                         .or(d.branch.as_deref())
                         .unwrap_or("main");
                     format!("Logs · {copy}")
@@ -1588,7 +1783,7 @@ impl HackApp {
                         div()
                             .id("term-size")
                             .cursor_pointer()
-                            .child(icon(size_glyph, size::ICON, t.tab_fg))
+                            .child(glyph_icon(size_glyph, size::ICON, t.tab_fg))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let collapsed = this
                                     .model
@@ -1802,11 +1997,15 @@ impl HackApp {
         }
         let sessions = panel.sessions.clone();
         let strip = self.strip(d, panel, false, ui, cx).into_any_element();
+        let bar = self.logs_bar(d, panel, ui, cx);
         let surface = div()
             .flex_1()
             .min_h_0()
+            .flex()
+            .flex_col()
             .bg(TermPalette::for_mode(ui.p.mode).bg)
-            .child(sessions)
+            .children(bar)
+            .child(div().flex_1().min_h_0().child(sessions))
             .into_any_element();
         let base = div().flex().flex_col().min_h_0().relative();
         match state {
@@ -1825,6 +2024,39 @@ impl HackApp {
             PanelState::Maximized => base.flex_1().child(strip).child(surface).into_any_element(),
         }
     }
+}
+
+/// The xterm-256 entry `hack logs --pretty` gives a service's name.
+fn service_palette_index(service: &str) -> u8 {
+    const PALETTE: [u8; 20] = [
+        33, 39, 45, 69, 75, 81, 87, 93, 99, 105, 111, 141, 147, 153, 159, 165, 171, 177, 183, 189,
+    ];
+    // The CLI hashes UTF-16 code units, without a `#<n>` replica suffix.
+    let base = service
+        .rsplit_once('#')
+        .filter(|(base, n)| {
+            !base.is_empty() && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        .map_or(service, |(base, _)| base);
+    let mut hash: u32 = 0x811c_9dc5;
+    for unit in base.encode_utf16() {
+        hash ^= u32::from(unit);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    PALETTE[(hash % PALETTE.len() as u32) as usize]
+}
+
+/// The colour `hack logs --pretty` gives a service's name: FNV-1a over the
+/// name, into the same xterm-256 palette entries (src/ui/log-format.ts), so
+/// a pill's dot matches the prefix in the stream.
+pub(crate) fn service_hue(service: &str) -> gpui_kit::Hsla {
+    // The CLI hashes UTF-16 code units and drops a `#<n>` replica suffix.
+    let index = service_palette_index(service);
+    // xterm-256 colour cube: 16 + 36r + 6g + b.
+    let level = |v: u8| if v == 0 { 0 } else { 55 + 40 * u32::from(v) };
+    let cube = index - 16;
+    let rgb = (level(cube / 36) << 16) | (level((cube / 6) % 6) << 8) | level(cube % 6);
+    gpui_kit::rgb(rgb).into()
 }
 
 /// What `--drive` (see `drive.rs`) calls: each is what the matching click
@@ -2813,5 +3045,109 @@ mod window_tests {
             restarted.entity_id(),
             "not on every frame"
         );
+    }
+
+    #[test]
+    fn the_drawer_pills_filter_the_logs_stream_and_all_clears_it() {
+        let (mut cx, window, app) = open(false);
+        draw(&mut cx, window, &app);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                window.try_find(("logs-pill", 0_usize)).is_some(),
+                "All pill"
+            );
+            window.click(("logs-pill", 1_usize), cx);
+        })
+        .unwrap();
+        let filtered = cx.update(|cx| {
+            let a = app.read(cx);
+            let key = a.model.selected_key().unwrap();
+            let first = a.model.detail().unwrap().services[0].name.clone();
+            (a.panels.by_key[&key].logs_filter.clone(), first)
+        });
+        assert_eq!(filtered.0.as_deref(), Some(filtered.1.as_str()));
+        draw(&mut cx, window, &app);
+        cx.update_window(window, |_, window, cx| {
+            window.click(("logs-pill", 0_usize), cx)
+        })
+        .unwrap();
+        let cleared = cx.update(|cx| {
+            let a = app.read(cx);
+            a.panels.by_key[&a.model.selected_key().unwrap()]
+                .logs_filter
+                .clone()
+        });
+        assert_eq!(cleared, None);
+    }
+
+    #[test]
+    fn pause_stops_following_new_lines_and_resume_follows_again() {
+        let (mut cx, window, app) = open(false);
+        draw(&mut cx, window, &app);
+        let sessions = panel(&mut cx, &app);
+        let following = |cx: &mut HeadlessAppContext| {
+            cx.update(|cx| sessions.read(cx).tab(0).unwrap().read(cx).follow())
+        };
+        assert!(following(&mut cx));
+        cx.update_window(window, |_, window, cx| window.click("logs-pause", cx))
+            .unwrap();
+        assert!(!following(&mut cx));
+        draw(&mut cx, window, &app);
+        cx.update_window(window, |_, window, cx| window.click("logs-pause", cx))
+            .unwrap();
+        assert!(following(&mut cx));
+    }
+
+    #[test]
+    fn a_project_with_a_drawer_has_no_logs_tab() {
+        let (mut cx, window, app) = open(false);
+        draw(&mut cx, window, &app);
+        assert!(crate::project_header::tabs().iter().all(|(i, _)| *i != 1));
+        cx.update(|cx| {
+            app.update(cx, |a, cx| a.set_tab(1, cx));
+            assert_eq!(
+                app.read(cx).tab,
+                0,
+                "the Logs tab index falls back to Services"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod hue_tests {
+    #[test]
+    fn service_colours_match_the_cli_pretty_output() {
+        // `hack logs --pretty` under a TTY, src/ui/log-format.ts colorHashed.
+        for (service, index) in [
+            ("api", 93),
+            ("db", 69),
+            ("web", 81),
+            ("worker", 93),
+            ("caddy#2", 171),
+        ] {
+            assert_eq!(super::service_palette_index(service), index, "{service}");
+        }
+    }
+
+    #[test]
+    fn a_filtered_stream_follows_only_while_its_service_runs() {
+        use hack_desktop_core::fixtures::{self, Fixture};
+        use hack_desktop_core::viewmodel::{AppModel, Event};
+        let mut model = AppModel::new();
+        let refresh = model.begin_refresh();
+        assert!(model.finish_refresh(refresh, fixtures::snapshot(Fixture::Running)));
+        model.apply(Event::Select("storefront".into()));
+        let mut detail = model.detail().expect("storefront detail");
+        assert!(super::logs_should_follow(&detail, None));
+        assert!(super::logs_should_follow(&detail, Some("api")));
+        detail
+            .services
+            .iter_mut()
+            .find(|s| s.name == "api")
+            .unwrap()
+            .running = false;
+        assert!(!super::logs_should_follow(&detail, Some("api")));
+        assert!(super::logs_should_follow(&detail, Some("db")));
     }
 }

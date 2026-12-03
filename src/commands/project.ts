@@ -525,6 +525,7 @@ import {
   createNativeEnvFingerprintEntry,
   createNativeEnvFingerprintSession,
 } from "../lib/native-env-fingerprint-state.ts";
+import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { refuseUnsupportedNativeUpOptions } from "../lib/native-up-refusals.ts";
 import { nativeUpWaitsForReady } from "../lib/native-up-wait.ts";
 import { readNodesRegistry } from "../lib/nodes-registry.ts";
@@ -8563,6 +8564,14 @@ async function handleUpUnlocked({
         }
       },
     });
+    // A native-format project's settings that the native engine does not
+    // apply yet (HACK-2854): reported once here, by the launcher, for both a
+    // fresh launch and an already-running instance. The detached owner's
+    // output is not shown, and it stays quiet.
+    await reportAuthoredSettingsNotApplied({
+      scope: authoredScope,
+      json: args.options.json === true,
+    });
     if (alreadyRunning !== null) {
       const scope = authoredScope ?? launchScope;
       if (scope) {
@@ -12574,6 +12583,21 @@ export async function reportNativeLocalDirectoriesBeforeLaunch(opts: {
  * Where native `localDirectories` notices go: stderr under `--json`, so the
  * result envelope stays the only thing on stdout; the logger otherwise.
  */
+/** The not-applied settings of an authored project, when one was selected. */
+async function reportAuthoredSettingsNotApplied(opts: {
+  readonly scope: NativeOwnerDiagnosticScope | undefined;
+  readonly json: boolean;
+}): Promise<void> {
+  if (opts.scope === undefined) {
+    return;
+  }
+  await warnNativeSettingsNotApplied({
+    projectRoot: opts.scope.projectRoot,
+    backend: "native",
+    warn: nativeLocalDirectoriesWarn(opts.json),
+  });
+}
+
 export function nativeLocalDirectoriesWarn(
   json: boolean
 ): (message: string) => void {

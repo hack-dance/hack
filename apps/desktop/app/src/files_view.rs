@@ -18,6 +18,7 @@ use gpui_kit::{
 use hack_desktop_core::files::{Encoding, Entry, FileSource, Kind, Read, Report, Target};
 use hack_desktop_core::source::Source;
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
     components::{StyledExt as _, Ui, action_button, icon},
     icons::Glyph,
@@ -26,12 +27,10 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
-pub(crate) const FILES_TAB: usize = 4;
-
 #[derive(Default)]
 pub(crate) struct ProjectFiles {
-    service: Option<(InstanceKey, String)>,
-    pane: Option<(InstanceKey, u64, Entity<FilesPane>)>,
+    pub(crate) service: Option<(InstanceKey, String)>,
+    pub(crate) pane: Option<(InstanceKey, u64, Entity<FilesPane>)>,
 }
 
 impl HackApp {
@@ -109,55 +108,14 @@ impl HackApp {
             .or_else(|| services.first().map(|s| &s.name))
     }
 
-    pub(crate) fn project_files_picker(&self, detail: &DetailView, cx: &Context<Self>) -> Div {
-        let mut picker = div().ml_auto().flex().items_center();
-        if detail.services.len() > 1
-            && self
-                .model
-                .runtime_target(&detail.key)
-                .is_some_and(|target| target.compose_project.is_some())
-            && let Some(service) = self.files_service(detail).cloned()
-        {
-            let app = cx.entity().downgrade();
-            let names: Vec<_> = detail.services.iter().map(|s| s.name.clone()).collect();
-            let key = detail.key.clone();
-            picker = picker.child(
-                Button::new("files-service")
-                    .outline()
-                    .small()
-                    .label("Choose service")
-                    .dropdown_menu(move |menu, _, _| {
-                        names.iter().fold(menu, |menu, name| {
-                            let app = app.clone();
-                            let choice = name.clone();
-                            let key = key.clone();
-                            menu.item(
-                                PopupMenuItem::new(name.clone())
-                                    .checked(*name == service)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = app.update(cx, |app, cx| {
-                                            if app.model.selected_key().as_ref() == Some(&key) {
-                                                app.files.service =
-                                                    Some((key.clone(), choice.clone()));
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
-                        })
-                    }),
-            );
-        }
-        picker
-    }
-
     pub(crate) fn show_files_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use hack_desktop_core::viewmodel::Event;
         self.model.apply(Event::SelectInstance(InstanceKey::branch(
             "storefront",
             "feature-search",
         )));
-        self.tab = FILES_TAB;
+        // Files is a side panel now, not a tab.
+        self.files_panel_open = true;
         let Some(detail) = self.model.detail() else {
             return;
         };
@@ -171,6 +129,7 @@ impl HackApp {
         });
         self.files.service = Some((detail.key.clone(), "api".into()));
         self.files.pane = Some((detail.key, self.model.source_epoch(), pane));
+        self.show_files_panel_fixture();
     }
 }
 
@@ -198,6 +157,8 @@ pub(crate) struct FilesPane {
     notice: Option<String>,
     pending: Option<Task<()>>,
     reading: Option<Read>,
+    /// In the narrow Files panel: the list above the preview, no footnote.
+    pub(crate) stacked: bool,
 }
 
 impl FilesPane {
@@ -242,6 +203,7 @@ impl FilesPane {
             notice: None,
             pending: None,
             reading: None,
+            stacked: false,
         }
     }
 
@@ -429,6 +391,7 @@ impl FilesPane {
     }
 
     fn rows(&self, ui: &Ui, cx: &mut Context<Self>) -> Div {
+        let stacked = self.stacked;
         let mut rows = div().flex().flex_col();
         let Some(dir) = &self.directory else {
             return rows;
@@ -468,26 +431,30 @@ impl FilesPane {
                     .type_step(text::MICRO)
                     .child(entry.source.label()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(56.))
-                    .text_right()
-                    .text_color(ui.p.text_secondary)
-                    .child(
-                        entry
-                            .size_bytes
-                            .map_or_else(String::new, hack_desktop_core::usage::bytes),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(34.))
-                    .text_right()
-                    .text_color(ui.p.text_secondary)
-                    .child(age(now, entry.modified_at_ms)),
-            );
+            // The narrow panel keeps the name and source; size and age show
+            // in the preview header.
+            .when(!stacked, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .w(px(56.))
+                        .text_right()
+                        .text_color(ui.p.text_secondary)
+                        .child(
+                            entry
+                                .size_bytes
+                                .map_or_else(String::new, hack_desktop_core::usage::bytes),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(34.))
+                        .text_right()
+                        .text_color(ui.p.text_secondary)
+                        .child(age(now, entry.modified_at_ms)),
+                )
+            });
             let entry = entry.clone();
             row.on_click(cx.listener(move |pane, _, _, cx| pane.select(entry.clone(), cx)))
         }))
@@ -607,13 +574,16 @@ impl Render for FilesPane {
             .child(self.toolbar(&ui, cx))
             .children(status.map(|s| div().text_color(ui.p.text_secondary).child(s.to_owned())))
             .child(div().flex().flex_1().min_h_0().min_w_0().gap(space::S6)
-                .child(div().id("files-rows").w(relative(0.42)).min_w_0()
-                    .overflow_y_scroll().child(self.rows(&ui, cx)))
+                .when(self.stacked, |body| body.flex_col())
+                .child(div().id("files-rows").min_w_0().overflow_y_scroll()
+                    .when(!self.stacked, |rows| rows.w(relative(0.42)))
+                    .when(self.stacked, |rows| rows.w_full().max_h(relative(0.5)))
+                    .child(self.rows(&ui, cx)))
                 .child(self.preview(&ui, cx)))
-            .child(div().flex().items_center().gap(space::S4).type_step(text::SMALL)
+            .when(!self.stacked, |pane| pane.child(div().flex().items_center().gap(space::S4).type_step(text::SMALL)
                 .text_color(footnote_color)
                 .child(icon(Glyph::Info, size::ICON, footnote_color).flex_none())
-                .child("worktree files are your checkout, mounted in. container files outside mounts live only in the container and go away when it is rebuilt."))
+                .child("worktree files are your checkout, mounted in. container files outside mounts live only in the container and go away when it is rebuilt.")))
     }
 }
 
@@ -658,7 +628,7 @@ fn parent_path(path: &str) -> &str {
     }
 }
 
-fn open_text_file(path: &Path) -> Result<(), &'static str> {
+pub(crate) fn open_text_file(path: &Path) -> Result<(), &'static str> {
     const FAILED: &str = "Could not open the worktree file in your editor.";
     #[cfg(target_os = "macos")]
     let mut command = {
@@ -742,7 +712,7 @@ fn file_row(
         .when(selected, |row| {
             row.bg(selection).type_step(text::BODY_STRONG)
         })
-        .child(icon(glyph, size::ICON, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON, p.text_secondary))
         .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
 }
 

@@ -83,13 +83,16 @@ fn instance_key(row: &Row, copy: &ProjectCopy) -> Option<InstanceKey> {
     }
 }
 
+/// The report's state for an instance: its own words, plus the per-service
+/// states `hack ps` passes through (health, port checks, Docker exits).
 fn copy_status(state: &str) -> Status {
     match state {
-        "running" => Status::Running,
-        "degraded" => Status::Degraded,
-        "failed" | "failed_start" => Status::Failed,
-        "stopped" | "not_started" | "not_created" => Status::Stopped,
-        "starting" | "stopping" => Status::Busy,
+        "running" | "healthy" => Status::Running,
+        "degraded" | "unhealthy" | "port-down" => Status::Degraded,
+        "failed" | "failed_start" | "dead" => Status::Failed,
+        "stopped" | "not_started" | "not_created" | "created" | "exited (0)" => Status::Stopped,
+        "starting" | "stopping" | "restarting" => Status::Busy,
+        exited if exited.starts_with("exited (") => Status::Failed,
         _ => Status::Unknown,
     }
 }
@@ -558,6 +561,13 @@ mod tests {
         assert_eq!(copy_status("running"), Status::Running);
         assert_eq!(copy_status("not_started"), Status::Stopped);
         assert_eq!(copy_status("something new"), Status::Unknown);
+        // What `hack ps --copies` passes through from its services.
+        assert_eq!(copy_status("healthy"), Status::Running);
+        assert_eq!(copy_status("unhealthy"), Status::Degraded);
+        assert_eq!(copy_status("port-down"), Status::Degraded);
+        assert_eq!(copy_status("restarting"), Status::Busy);
+        assert_eq!(copy_status("exited (0)"), Status::Stopped);
+        assert_eq!(copy_status("exited (137)"), Status::Failed);
     }
 
     #[test]

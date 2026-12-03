@@ -50,7 +50,8 @@ jobs:
       - name: Build and qualify installed stable package
         shell: bash
         run: |
-          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Explicit exit: a bare failed [[ ]] does not stop bash 3.2 on the macOS runners.
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad release version: $RELEASE_VERSION" >&2; exit 1; }
           bun run build:release "--version=$RELEASE_VERSION" --skip-tests
           test "$(dist/release/hack-"$RELEASE_VERSION"-release/hack --version)" = "hack v$RELEASE_VERSION"
           bun scripts/check-release-config-compiler.ts dist/release

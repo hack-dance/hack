@@ -519,6 +519,13 @@ impl HackApp {
             return;
         }
         // The conflict probe reads files, so it runs off the UI thread.
+        // Meanwhile no earlier draft stays editable under the new
+        // selection; a retry keeps showing No config, Can't read or the
+        // conflict until it finds something else.
+        if !self.config.retry_open() {
+            self.config.load = Load::Loading;
+            self.config.editor = None;
+        }
         let selection = self.config.selection.clone();
         self.config.load_task = Some(cx.spawn(async move |this, cx| {
             let conflict = cx

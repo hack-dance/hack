@@ -488,10 +488,11 @@ pub trait Source: Send + Sync {
 
     /// Whether Config may write into this checkout: the same trust gate
     /// every other project action uses. `Err` carries a calm reason.
-    /// `recreating`: the open config was deleted and the user is recreating
-    /// it, so the marker the CLI selects by may be missing; ownership and
+    /// `repairing`: the open config was deleted (the user is recreating it)
+    /// or no longer parses on disk (the user is fixing it), so the marker
+    /// the CLI selects by may be missing or unrecognizable; ownership and
     /// permission checks still apply.
-    fn config_trust(&self, _root: &Path, _recreating: bool) -> Result<(), String> {
+    fn config_trust(&self, _root: &Path, _repairing: bool) -> Result<(), String> {
         Ok(())
     }
 
@@ -2833,8 +2834,8 @@ impl Source for LiveSource {
         crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
     }
 
-    fn config_trust(&self, root: &Path, recreating: bool) -> Result<(), String> {
-        config_trust(root, recreating)
+    fn config_trust(&self, root: &Path, repairing: bool) -> Result<(), String> {
+        config_trust(root, repairing)
     }
 
     fn config_check_checkout(&self, root: &Path) -> crate::config_edit::validate::CliCheck {
@@ -3133,10 +3134,11 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
 /// The project trust gate for Config's direct writes, with the refusal as a
 /// short reason ("the project folder is not yours alone (...)"). While the
-/// user recreates a deleted config, the CLI-selection check is skipped (its
-/// marker may be the file being recreated); ownership and permissions stay.
-pub fn config_trust(root: &Path, recreating: bool) -> Result<(), String> {
-    trusted_checkout(root, !recreating)
+/// user recreates a deleted config or repairs one that no longer parses on
+/// disk, the CLI-selection check is skipped (its marker may be the file
+/// being repaired); ownership and permissions stay.
+pub fn config_trust(root: &Path, repairing: bool) -> Result<(), String> {
+    trusted_checkout(root, !repairing)
         .map(|_| ())
         .map_err(|error| match error {
             SourceError::Cli { message, .. } => message
@@ -5896,6 +5898,15 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
         assert_eq!(config_trust(&project, false), Ok(()));
         // The only marker deleted: refused normally, allowed for Recreate.
         std::fs::remove_file(project.join(".hack/docker-compose.yml")).unwrap();
+        assert!(config_trust(&project, false).is_err());
+        assert_eq!(config_trust(&project, true), Ok(()));
+        // A native config that no longer parses isn't recognized as the
+        // marker: refused normally, allowed while the open draft repairs it.
+        std::fs::write(
+            project.join(".hack/hack.config.json"),
+            "{\"schema_version\": 1,",
+        )
+        .unwrap();
         assert!(config_trust(&project, false).is_err());
         assert_eq!(config_trust(&project, true), Ok(()));
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();

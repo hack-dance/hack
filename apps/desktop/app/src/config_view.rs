@@ -491,9 +491,14 @@ impl HackApp {
     /// read-only while it fails.
     fn refresh_checkout_trust(&mut self) {
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        let recreating = self.config.buffer().is_some_and(Buffer::recreating);
+        // Recreating a deleted file or repairing one that no longer parses
+        // skips the CLI-selection check (the marker is the file being fixed).
+        let repairing = self
+            .config
+            .buffer()
+            .is_some_and(|buffer| buffer.recreating() || buffer.base_broken());
         let verdict = source
-            .config_trust(&self.config.selection.root, recreating)
+            .config_trust(&self.config.selection.root, repairing)
             .err();
         self.config.checkout_untrusted = verdict.clone();
         if let Some(buffer) = self.config.buffer_mut() {
@@ -576,6 +581,12 @@ impl HackApp {
             Err(OpenError::NotText) => {
                 self.config.load = Load::Unreadable(format!(
                     "{} isn't a text file Hack can read.",
+                    self.config.file_name()
+                ));
+            }
+            Err(OpenError::Refused(why)) => {
+                self.config.load = Load::Unreadable(format!(
+                    "{} {why}, so Hack won't open it.",
                     self.config.file_name()
                 ));
             }

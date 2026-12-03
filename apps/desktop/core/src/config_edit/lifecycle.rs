@@ -727,7 +727,12 @@ pub fn delete(step: &Step) -> Option<Op> {
 }
 
 /// Copy a step into the same stage under a free name.
-pub fn duplicate(root: &Node, step: &Step, taken: &[String]) -> Option<(Op, JsonPath)> {
+pub fn duplicate(
+    root: &Node,
+    step: &Step,
+    doc: DocKind,
+    taken: &[String],
+) -> Option<(Op, JsonPath)> {
     if step.read_only.is_some() {
         return None;
     }
@@ -739,9 +744,9 @@ pub fn duplicate(root: &Node, step: &Step, taken: &[String]) -> Option<(Op, Json
     let name = (1..)
         .map(|n| {
             if n == 1 {
-                fitted(&base, "-copy")
+                named(doc, &base, "-copy")
             } else {
-                fitted(&base, &format!("-copy-{n}"))
+                named(doc, &base, &format!("-copy-{n}"))
             }
         })
         .find(|name| !taken.contains(name))?;
@@ -808,9 +813,9 @@ pub fn move_to(
     let name = (1..)
         .map(|n| {
             if n == 1 {
-                fitted(&base, "")
+                named(doc, &base, "")
             } else {
-                fitted(&base, &format!("-{n}"))
+                named(doc, &base, &format!("-{n}"))
             }
         })
         .find(|name| !others.contains(&name))?;
@@ -883,9 +888,22 @@ pub fn siblings(root: &Node, step: &Step) -> usize {
 /// The native compiler's name length limit.
 const NAME_MAX: usize = 63;
 
+/// A generated name: in the native format it must fit the compiler's limit;
+/// the legacy format has none, so its names are left as they are.
+fn named(doc: DocKind, base: &str, suffix: &str) -> String {
+    match doc {
+        DocKind::Native => fitted(base, suffix),
+        DocKind::Legacy => format!("{base}{suffix}"),
+    }
+}
+
 /// `base` plus `suffix`, shortening `base` so the whole name stays within the
-/// native name limit (and doesn't end in a separator).
+/// native name limit (and doesn't end in a separator). A name that already
+/// fits is returned unchanged.
 fn fitted(base: &str, suffix: &str) -> String {
+    if base.len() + suffix.len() <= NAME_MAX {
+        return format!("{base}{suffix}");
+    }
     let room = NAME_MAX.saturating_sub(suffix.len());
     let mut cut = base.len().min(room);
     while cut > 0 && !base.is_char_boundary(cut) {
@@ -1253,11 +1271,11 @@ mod tests {
         assert!(text.find("migrate").unwrap() < text.find("aws-login").unwrap());
         assert!(reorder(&steps[2], 0).is_none());
         let taken = names(&steps);
-        let (op, path) = duplicate(&native, &steps[0], &taken).unwrap();
+        let (op, path) = duplicate(&native, &steps[0], DocKind::Native, &taken).unwrap();
         assert_eq!(path.to_string(), "/host/up/before/1");
         let value = json::parse(&apply(NATIVE, &[op])).unwrap().to_value();
         assert_eq!(value["host"]["up"]["before"][1]["name"], "aws-login-copy");
-        let (op, path) = duplicate(&native, &steps[2], &taken).unwrap();
+        let (op, path) = duplicate(&native, &steps[2], DocKind::Native, &taken).unwrap();
         assert_eq!(path.to_string(), "/host/processes/tunnel-copy");
         json::parse(&apply(NATIVE, &[op])).unwrap();
         let text = apply(NATIVE, &[delete(&steps[3]).unwrap()]);
@@ -1366,7 +1384,7 @@ mod tests {
         );
         let tree = root(&text);
         let steps = read(&tree, DocKind::Native);
-        let (op, _) = duplicate(&tree, &steps[0], &names(&steps)).unwrap();
+        let (op, _) = duplicate(&tree, &steps[0], DocKind::Native, &names(&steps)).unwrap();
         let value = json::parse(&apply(&text, &[op])).unwrap().to_value();
         let copy = value["host"]["up"]["before"][1]["name"]
             .as_str()
@@ -1374,7 +1392,10 @@ mod tests {
             .to_owned();
         assert!(copy.len() <= 63 && copy.ends_with("-copy"), "{copy}");
         assert!(crate::config_edit::validate::compiler_name(&copy));
-        assert_eq!(fitted("ab-", "-copy"), "ab-copy");
+        // Names that fit, and legacy names, are left as they are.
+        assert_eq!(fitted("ab-", "-copy"), "ab--copy");
+        assert_eq!(fitted("build-", ""), "build-");
+        assert_eq!(named(DocKind::Legacy, &"b".repeat(70), "-copy").len(), 75);
     }
 
     #[test]

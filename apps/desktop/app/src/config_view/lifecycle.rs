@@ -566,7 +566,7 @@ impl HackApp {
                         return;
                     };
                     if let Some((op, path)) =
-                        lifecycle::duplicate(&root, &s, &lifecycle::names(&steps))
+                        lifecycle::duplicate(&root, &s, kind, &lifecycle::names(&steps))
                         && app.apply_lifecycle(vec![op], cx)
                     {
                         app.config.expanded = Some(path);

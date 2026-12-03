@@ -392,7 +392,9 @@ async function emptyProject() {
   );
   roots.push(root);
   const dir = join(root, "empty");
-  await mkdir(dir);
+  // Owner-only whatever the umask, so commands reach their missing-project
+  // refusal rather than a folder-mode refusal (HACK-2857).
+  await mkdir(dir, { mode: 0o755 });
   return { root, dir };
 }
 

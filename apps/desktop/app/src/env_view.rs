@@ -102,6 +102,7 @@ impl HackApp {
         let Some((root, native)) = self.selected_root() else {
             return;
         };
+        self.env_usage = hack_desktop_core::env_usage::read(&root);
         let target = self.env_target();
         if !self.live {
             let view = self.source.env_for(&root, native, &target);
@@ -859,9 +860,11 @@ impl HackApp {
             return body.child(line(report.empty_label().to_owned()));
         }
 
-        // Name, Value, actions.
+        // Name, Value, Declared by (with a native config file), actions.
         let name_w = px(260.);
         let actions_w = px(84.);
+        let declared_w = px(240.);
+        let usage = self.env_usage.clone();
         let mut table = div().flex().flex_col().child(
             div()
                 .h(px(26.))
@@ -872,6 +875,14 @@ impl HackApp {
                 .text_color(p.text_muted)
                 .child(div().w(name_w).flex_none().child("Name"))
                 .child(div().flex_1().child("Value"))
+                .children(usage.as_ref().map(|_| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(declared_w)
+                        .truncate()
+                        .child("Declared by")
+                }))
                 .child(div().w(actions_w).flex_none()),
         );
         let locked = matches!(report.key_state, KeyState::Missing | KeyState::Unreadable);
@@ -986,6 +997,11 @@ impl HackApp {
                     .hairline_t(p.border)
                     .child(name)
                     .child(value)
+                    .children(
+                        usage
+                            .as_ref()
+                            .map(|usage| declared_by_cell(i, &row.key, usage, declared_w, ui)),
+                    )
                     .child(actions),
             );
         }
@@ -1042,6 +1058,16 @@ mod tests {
         gpui_kit::AnyWindowHandle,
         gpui_kit::Entity<HackApp>,
     ) {
+        app_window_sized(None)
+    }
+
+    fn app_window_sized(
+        width: Option<f32>,
+    ) -> (
+        HeadlessAppContext,
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<HackApp>,
+    ) {
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_kit::NoopTextSystem::new()),
             Arc::new(hack_desktop_ui::icons::Assets),
@@ -1051,6 +1077,12 @@ mod tests {
         let options = WindowOptions {
             focus: false,
             show: false,
+            window_bounds: width.map(|w| {
+                gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                    gpui_kit::point(px(0.), px(0.)),
+                    gpui_kit::size(px(w), px(600.)),
+                ))
+            }),
             ..WindowOptions::default()
         };
         let (window, app) = cx
@@ -1280,6 +1312,56 @@ mod tests {
             command,
             "hack env add APP_MODE --value-stdin --env staging --service global"
         );
+    }
+
+    #[test]
+    fn declared_by_shows_the_declaring_services_and_opens_their_list() {
+        use gpui_kit::test::TestWindowExt as _;
+        let (mut cx, window, app) = app_window();
+        let (index, usage) = cx.update(|cx| {
+            let a = app.read(cx);
+            let EnvView::Report(r) = &a.env.view else {
+                panic!("no listing")
+            };
+            let index = r.vars.iter().position(|v| v.key == "APP_MODE").unwrap();
+            (index, a.env_usage.clone().expect("fixture declarations"))
+        });
+        let services: Vec<_> = usage
+            .of("APP_MODE")
+            .iter()
+            .map(|d| d.service.as_str())
+            .collect();
+        assert_eq!(services, ["api", "web"]);
+        assert!(usage.of("LOG_LEVEL").is_empty());
+        let opened = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                assert!(window.try_find("env-declarations".to_owned()).is_none());
+                window.click(format!("env-declared-by-{index}"), cx);
+                window.render_frame(cx);
+                window.try_find("env-declarations".to_owned()).is_some()
+            })
+            .unwrap();
+        assert!(opened, "clicking Declared by opens the declarations");
+    }
+
+    #[test]
+    fn declared_by_fits_beside_the_row_actions_at_the_narrowest_window() {
+        use gpui_kit::test::TestWindowExt as _;
+        // The window's minimum width.
+        let (mut cx, window, _app) = app_window_sized(Some(760.));
+        let (cell, width) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("env-declared-by-0".to_owned()).bounds(),
+                    window.viewport_size().width,
+                )
+            })
+            .unwrap();
+        assert!(cell.size.width <= px(240.), "{cell:?}");
+        // The 84 px of Edit/Reveal/Copy still fit to its right.
+        assert!(cell.right() + px(84.) <= width, "{cell:?} in {width:?}");
     }
 
     fn prefilled_editor() -> (
@@ -1562,4 +1644,172 @@ mod tests {
         assert!(!busy && saved.is_none(), "nothing was written");
         assert!(error.unwrap().contains("portable_backend"));
     }
+}
+
+/// The Declared by cell: a chip per service whose config takes this key
+/// through an `env_ref`, or "not declared". Declarations only: a service
+/// also gets stored keys under their own name from the managed baseline
+/// unless its config unsets them, so an empty cell never means "unused".
+/// It opens the list of declarations: each service
+/// and the path an `env_ref` sits at. Read-only for now: declaring writes
+/// the config file and arrives with Config's edit model.
+/// The tallest the declarations list's service rows grow before scrolling.
+const DECLARATIONS_MAX_H: f32 = 320.;
+
+/// Chips shown in the cell; the rest are a count, all are in the list.
+const INLINE_CHIPS: usize = 2;
+
+fn declared_by_cell(
+    i: usize,
+    key: &str,
+    usage: &hack_desktop_core::env_usage::EnvUsage,
+    width: gpui_kit::Pixels,
+    ui: &Ui,
+) -> AnyElement {
+    use gpui_kit::base::{Popover, TestSupportExt as _};
+    let p = ui.p;
+    let declared = usage.of(key).to_vec();
+    let mut services: Vec<String> = declared.iter().map(|d| d.service.clone()).collect();
+    services.dedup();
+    let trigger = div()
+        .id(SharedString::from(format!("env-declared-by-{i}")))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(space::S2)
+        .cursor_pointer()
+        .when(services.is_empty(), |cell| {
+            cell.type_step(text::BODY)
+                .text_color(p.text_muted)
+                .child("not declared")
+        })
+        .children(services.iter().take(INLINE_CHIPS).map(|service| {
+            div()
+                .flex_none()
+                .px(space::S3)
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .rounded(radius::CONTROL)
+                .hairline(p.border)
+                .type_step(text::SMALL)
+                .text_color(p.text_primary)
+                .child(service.clone())
+        }))
+        .when(services.len() > INLINE_CHIPS, |cell| {
+            cell.child(
+                div()
+                    .flex_none()
+                    .type_step(text::SMALL)
+                    .text_color(p.text_secondary)
+                    .child(format!("+{}", services.len() - INLINE_CHIPS)),
+            )
+        })
+        .test_support()
+        .into_any_element();
+    let key = key.to_owned();
+    let rows = usage.by_service(&key);
+    let file = usage.file.clone();
+    let ui = ui.clone();
+    // The popover's container is the cell: it shares the row with Value and
+    // shrinks, so the row's actions stay in reach at the narrowest window;
+    // chips clip inside it, never spill.
+    Popover::new(SharedString::from(format!("env-declarations-{i}")))
+        .flex_1()
+        .min_w_0()
+        .max_w(width)
+        .anchor(gpui_kit::Anchor::TopRight)
+        .trigger_with(move |_, _, _| trigger)
+        .content(move |_, _, _| {
+            let p = ui.p;
+            let mut list = div()
+                .id("env-declarations")
+                .w(px(420.))
+                .flex()
+                .flex_col()
+                .gap(space::S2)
+                .p(space::S6)
+                .rounded(radius::CONTROL)
+                .bg(p.surface)
+                .hairline(p.border)
+                .child(
+                    div()
+                        .type_step(text::BODY_STRONG)
+                        .text_color(p.text_primary)
+                        .child(format!("{key} is declared by")),
+                );
+            // The service rows scroll inside a bounded list, so every
+            // declaration stays reachable with many services.
+            let mut services = div()
+                .id("env-declarations-rows")
+                .max_h(px(DECLARATIONS_MAX_H))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+            for (service, paths) in &rows {
+                let declared = !paths.is_empty();
+                // Undeclared: where an env_ref for this key would go.
+                let paths = if declared {
+                    paths.clone()
+                } else {
+                    vec![format!("services.{service}.environment.{key}")]
+                };
+                services = services.child(
+                    div()
+                        .min_h(px(28.))
+                        .flex()
+                        .items_start()
+                        .py(space::S2)
+                        .gap(space::S4)
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(2.))
+                                .when(declared, |b| b.bg(p.text_primary))
+                                .when(!declared, |b| b.hairline(p.border_strong))
+                                .when(declared, |b| b.child(icon(Glyph::Check, px(10.), p.surface))),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_step(text::BODY)
+                                .text_color(p.text_primary)
+                                .child(service.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .font_family(ui.mono.clone())
+                                .type_step(text::MONO)
+                                .text_color(p.text_secondary)
+                                .children(
+                                    paths
+                                        .into_iter()
+                                        .map(|path| div().min_w_0().truncate().child(path)),
+                                ),
+                        ),
+                );
+            }
+            list = list.child(services);
+            list.test_support().child(
+                div()
+                    .pt(space::S2)
+                    .type_step(text::SMALL)
+                    .text_color(p.text_secondary)
+                    .child(format!(
+                        "Read from {file}. A declaration is an env_ref there; the value stays in Env. \
+                         Services also get stored keys under their own name unless their config \
+                         unsets them. Declaring from here comes with the Config editor."
+                    )),
+            )
+        })
+        .into_any_element()
 }

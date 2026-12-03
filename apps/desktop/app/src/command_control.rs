@@ -18,6 +18,7 @@ use hack_desktop_term::pty::PtyOptions;
 use hack_desktop_term::session::ExitInfo;
 use hack_desktop_term::terminal::{Status, TerminalCore};
 use hack_desktop_term::view::TerminalView;
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::components::{
     StyledExt as _, Ui, action_button, icon, icon_button, primary_button,
 };
@@ -1052,7 +1053,7 @@ impl HackApp {
                     .items_center()
                     .gap(space::S2)
                     .flex_none()
-                    .child(icon(status_glyph, px(12.), tint))
+                    .child(glyph_icon(status_glyph, px(12.), tint))
                     .child(div().text_color(p.text_secondary).child(status)),
             )
             .child(div().flex_1())
@@ -1188,7 +1189,7 @@ fn command_menu(
             .gap(space::S3)
             .rounded(radius::CONTROL)
             .text_color(fg)
-            .child(icon(glyph, px(14.), fg))
+            .child(glyph_icon(glyph, px(14.), fg))
             .child(label)
             .child(div().flex_1())
             .child(div().text_color(p.text_muted).child(key))

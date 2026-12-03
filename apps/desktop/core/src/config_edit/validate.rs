@@ -337,20 +337,31 @@ impl Checker<'_> {
             .root
             .get(&processes)
             .map_or(0, |node| node.items().len());
+        // Processes are started by name: a second one with the same name
+        // never starts.
+        let mut seen = BTreeSet::new();
         for index in 0..count {
             let path = processes.index(index);
-            let named = self
+            let name = self
                 .root
                 .get(&path.key("name"))
                 .and_then(Node::as_str)
-                .is_some_and(|name| !name.trim().is_empty());
-            if !named {
-                let at = if self.root.get(&path.key("name")).is_some() {
-                    path.key("name")
-                } else {
-                    path
-                };
-                self.error(at, "Add a name. Hack skips a process without one.");
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty());
+            match name {
+                Some(name) if !seen.insert(name.clone()) => self.error(
+                    path.key("name"),
+                    format!("Another process is already called {name}."),
+                ),
+                Some(_) => {}
+                None => {
+                    let at = if self.root.get(&path.key("name")).is_some() {
+                        path.key("name")
+                    } else {
+                        path
+                    };
+                    self.error(at, "Add a name. Hack skips a process without one.");
+                }
             }
         }
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
@@ -629,6 +640,11 @@ mod tests {
         );
         assert_eq!(found[0].0, "/lifecycle/processes/0/name");
         assert_eq!(found[1].0, "/lifecycle/processes/1");
+        let twice = r#"{"lifecycle": {"processes": [{"name": "dev", "command": "x"}, {"name": "dev", "command": "y"}]}}"#;
+        let found = messages(twice);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/1/name");
+        assert!(found[0].2.contains("already called dev"));
     }
 
     #[test]

@@ -340,12 +340,53 @@ pub(super) fn directory_identity_with(
     }
     Ok(identity)
 }
+pub(super) fn directory_identities_with(
+    execute: impl FnOnce(&str, &[&str]) -> Result<String, CandidateError>,
+    volumes: &[(&Resource, &Value)],
+) -> Result<Vec<String>, CandidateError> {
+    if volumes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if volumes.len() == 1 {
+        let (resource, inspected) = volumes[0];
+        return Ok(vec![directory_identity_with(execute, resource, inspected)?]);
+    }
+    let mut expected = Vec::with_capacity(volumes.len());
+    for (resource, inspected) in volumes {
+        let path = format!("/var/lib/docker/volumes/{}/_data", resource.name);
+        if inspected["Mountpoint"].as_str() != Some(path.as_str()) {
+            return Err(refused());
+        }
+        expected.push(path);
+    }
+    let args = expected.iter().map(String::as_str).collect::<Vec<_>>();
+    let output = execute(IDENTITY_EXISTING_BATCH, &args)?;
+    let lines = output.lines().collect::<Vec<_>>();
+    if lines.len() != volumes.len() {
+        return Err(refused());
+    }
+    let mut identities = Vec::with_capacity(volumes.len());
+    for line in lines {
+        if !valid_identity(line) {
+            return Err(refused());
+        }
+        identities.push(line.to_owned());
+    }
+    Ok(identities)
+}
 const IDENTITY: &str = r#"set -efu
 root=$1
 parent=$root
 while test "$parent" != /; do test ! -L "$parent"; test -d "$parent"; parent=${parent%/*}; test -n "$parent" || parent=/; done
 if test "${2:-fresh}" = fresh; then test -z "$(find "$root" -mindepth 1 -maxdepth 1 -print -quit)"; fi
 stat -c %d:%i "$root"
+"#;
+const IDENTITY_EXISTING_BATCH: &str = r#"set -efu
+for root do
+parent=$root
+while test "$parent" != /; do test ! -L "$parent"; test -d "$parent"; parent=${parent%/*}; test -n "$parent" || parent=/; done
+stat -c %d:%i "$root"
+done
 "#;
 // The directory descriptor remains locked across orphaned guest preparation.
 // Matching pending host authority is the only caller allowed to select recover.

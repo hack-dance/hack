@@ -100,6 +100,14 @@ impl HackApp {
                 empty: "Nothing runs here",
             },
             Tile {
+                title: "Keeps running",
+                items: names(Stage::KeepsRunning),
+                glyph: Glyph::Restart,
+                own: false,
+                count: None,
+                empty: "Nothing runs here",
+            },
+            Tile {
                 title: "Start services",
                 items: services.clone(),
                 glyph: Glyph::Container,
@@ -111,14 +119,6 @@ impl HackApp {
                 title: "After start",
                 items: names(Stage::AfterStart),
                 glyph: Glyph::Play,
-                own: false,
-                count: None,
-                empty: "Nothing runs here",
-            },
-            Tile {
-                title: "Keeps running",
-                items: names(Stage::KeepsRunning),
-                glyph: Glyph::Restart,
                 own: false,
                 count: None,
                 empty: "Nothing runs here",
@@ -168,7 +168,7 @@ impl HackApp {
             )
             .child(section_head(
                 "When you run hack up",
-                "Steps run on this computer. A failing step stops the run.",
+                "Steps run on this computer, left to right. A failing step stops the run.",
                 Some((
                     "config-overview-lifecycle",
                     "Edit lifecycle",

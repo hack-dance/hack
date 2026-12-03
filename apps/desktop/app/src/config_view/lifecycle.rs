@@ -159,15 +159,7 @@ impl HackApp {
 
     /// Build or refresh the expanded step's inputs.
     fn step_inputs(&mut self, step: &Step, window: &mut Window, cx: &mut Context<Self>) {
-        let values = [
-            step.name.clone(),
-            step.command.line(),
-            step.cwd.clone().unwrap_or_default(),
-            step.ports
-                .first()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        ];
+        let values: [String; 4] = std::array::from_fn(|index| field_value(step, index));
         if let Some(inputs) = self.config.step_inputs.as_mut()
             && inputs.path == step.path
         {
@@ -217,11 +209,21 @@ impl HackApp {
                         // Leaving a field shows what the draft holds: text the
                         // draft couldn't take (an out-of-range port) is gone,
                         // and so is its error.
-                        if let Some(inputs) = app.config.step_inputs.as_mut() {
-                            let shown = inputs.shown[index].clone();
-                            if state.read(cx).value().as_ref() != shown.as_str() {
-                                state.update(cx, |state, cx| state.set_value(shown, window, cx));
+                        let current = app.config.step_inputs.as_ref().and_then(|inputs| {
+                            let path = inputs.path.clone();
+                            let (_, _, steps) = app.lifecycle_steps()?;
+                            steps.into_iter().find(|step| step.path == path)
+                        });
+                        if let (Some(step), Some(inputs)) =
+                            (current, app.config.step_inputs.as_mut())
+                        {
+                            let value = field_value(&step, index);
+                            if state.read(cx).value().as_ref() != value.as_str() {
+                                state.update(cx, |state, cx| {
+                                    state.set_value(value.clone(), window, cx)
+                                });
                             }
+                            inputs.shown[index] = value;
                         }
                         if let Some(inputs) = app.config.step_inputs.as_mut() {
                             inputs.invalid = None;
@@ -1104,6 +1106,21 @@ impl HackApp {
             .with_priority(1)
             .into_any_element(),
         )
+    }
+}
+
+/// What the expanded step's input `index` shows for the draft's value:
+/// name, command, working folder, first guard port.
+fn field_value(step: &Step, index: usize) -> String {
+    match index {
+        0 => step.name.clone(),
+        1 => step.command.line(),
+        2 => step.cwd.clone().unwrap_or_default(),
+        _ => step
+            .ports
+            .first()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
     }
 }
 

@@ -2,7 +2,7 @@
 //! each section starts on in Source, and the section under the cursor.
 
 use super::{
-    json::{self, Node, line_col},
+    json::{self, Lines, Node},
     validate::DocKind,
 };
 
@@ -59,12 +59,13 @@ impl Section {
 /// Where each section starts in the draft (1-based line of its first key).
 pub fn start_lines(text: &str, root: &Node) -> Vec<(Section, usize)> {
     let kind = DocKind::detect(root);
+    let index = Lines::new(text);
     let mut lines: Vec<(Section, usize)> = Vec::new();
     for member in root.members() {
         let Some(section) = Section::of_key(&member.key, kind) else {
             continue;
         };
-        let line = line_col(text, member.key_span.start).0;
+        let line = index.line(member.key_span.start);
         match lines.iter_mut().find(|(known, _)| *known == section) {
             Some((_, first)) => *first = (*first).min(line),
             None => lines.push((section, line)),
@@ -95,6 +96,17 @@ pub fn keys(root: &Node, section: Section) -> Vec<&json::Member> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn section_lines_scale_with_the_file() {
+        // Each key's line comes from an index, not a rescan of the file.
+        let keys: Vec<String> = (0..60_000).map(|i| format!("\"k{i}\": {i}")).collect();
+        let text = format!("{{\"name\": \"x\",\n{}}}", keys.join(",\n"));
+        let root = json::parse(&text).unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(start_lines(&text, &root), [(Section::Settings, 1)]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
 
     #[test]
     fn sections_follow_the_format() {

@@ -249,6 +249,28 @@ pub fn line_col(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
+/// Line starts of a text, so many lookups cost O(log lines) each instead
+/// of a scan from the start of the text.
+pub struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        Self { text, starts }
+    }
+
+    /// 1-based line of a byte offset, as [`line_col`] counts it.
+    pub fn line(&self, offset: usize) -> usize {
+        let offset = floor_char(self.text, offset.min(self.text.len()));
+        self.starts.partition_point(|&start| start <= offset)
+    }
+}
+
 /// Byte offset where 1-based `line` starts, or the text length.
 pub fn line_start(text: &str, line: usize) -> usize {
     if line <= 1 {
@@ -609,6 +631,15 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_lines_match_line_col() {
+        let text = "{\n  \"a\": \"é\",\n\n  \"b\": 1\n}";
+        let lines = Lines::new(text);
+        for offset in 0..=text.len() + 2 {
+            assert_eq!(lines.line(offset), line_col(text, offset).0, "{offset}");
+        }
+    }
 
     #[test]
     fn duplicate_keys_are_found_in_linear_time() {

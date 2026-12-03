@@ -340,7 +340,10 @@ impl Checker<'_> {
         // Processes are started by name: a second one with the same name
         // never starts. Persistent `startup[]` entries run after these under
         // their own or a generated name, so a clash disables the older entry.
-        let startup: BTreeSet<String> = startup_process_names(self.root).into_iter().collect();
+        let startup: BTreeSet<String> = startup_process_names(self.root)
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
         let mut seen = BTreeSet::new();
         for index in 0..count {
             let path = processes.index(index);
@@ -554,28 +557,42 @@ pub fn blocks_save(issues: &[Issue]) -> bool {
     issues.iter().any(|issue| issue.severity == Severity::Error)
 }
 
-/// The process names the CLI gives persistent legacy `startup[]` entries
-/// (`mapStartupEntriesToLifecycle`): the entry's own name, else
-/// `startup-{k}` where k counts persistent entries from 1.
-pub fn startup_process_names(root: &Node) -> Vec<String> {
+/// The process names the CLI gives persistent legacy `startup[]` entries,
+/// by index in `startup[]`. Mirrors `parseStartupEntry` then
+/// `mapStartupEntriesToLifecycle`: an entry without a non-blank `run` (or,
+/// when `run` isn't a string, `command`) is dropped; the name is trimmed and
+/// kept only when non-empty, else `startup-{k}`, k counting the persistent
+/// entries kept so far from 1.
+pub fn startup_process_names(root: &Node) -> Vec<(usize, String)> {
+    let field = |entry: &Node, key: &str| {
+        entry
+            .get(&JsonPath::parse(&format!("/{key}")))
+            .and_then(Node::as_str)
+            .map(|value| value.trim().to_owned())
+    };
     let mut generated = 0;
-    root.get(&JsonPath::parse("/startup"))
+    let mut names = Vec::new();
+    for (index, entry) in root
+        .get(&JsonPath::parse("/startup"))
         .map(Node::items)
         .unwrap_or_default()
         .iter()
-        .filter(|entry| {
-            entry
-                .get(&JsonPath::parse("/persistent"))
-                .is_some_and(|flag| flag.to_value() == serde_json::Value::Bool(true))
-        })
-        .map(|entry| {
-            generated += 1;
-            entry
-                .get(&JsonPath::parse("/name"))
-                .and_then(Node::as_str)
-                .map_or_else(|| format!("startup-{generated}"), ToOwned::to_owned)
-        })
-        .collect()
+        .enumerate()
+    {
+        let persistent = entry
+            .get(&JsonPath::parse("/persistent"))
+            .is_some_and(|flag| flag.to_value() == serde_json::Value::Bool(true));
+        let run = field(entry, "run").or_else(|| field(entry, "command"));
+        if !persistent || run.is_none_or(|run| run.is_empty()) {
+            continue;
+        }
+        generated += 1;
+        let name = field(entry, "name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("startup-{generated}"));
+        names.push((index, name));
+    }
+    names
 }
 
 #[cfg(test)]
@@ -688,6 +705,20 @@ mod tests {
         assert_eq!(found[0].0, "/lifecycle/processes/0/name");
         assert!(found[0].2.contains("already runs as startup-1"));
         assert_eq!(found[1].0, "/lifecycle/processes/1/name");
+        // As the CLI parses them: a blank name is generated, a name is
+        // trimmed, and an entry with no command is dropped before counting.
+        let parsed = r#"{"startup": [{"run": " ", "persistent": true}, {"run": "a", "persistent": true, "name": "  "}, {"command": "b", "persistent": true, "name": " web "}],
+          "lifecycle": {"processes": [{"name": "startup-1", "command": "x"}, {"name": "web", "command": "y"}, {"name": "startup-2", "command": "z"}]}}"#;
+        let found = messages(parsed);
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert_eq!(found[0].0, "/startup/0/run");
+        assert_eq!(found[1].0, "/lifecycle/processes/0/name");
+        assert_eq!(found[2].0, "/lifecycle/processes/1/name");
+        let root = json::parse(parsed).unwrap();
+        assert_eq!(
+            startup_process_names(&root),
+            [(1, "startup-1".to_owned()), (2, "web".to_owned())]
+        );
     }
 
     #[test]

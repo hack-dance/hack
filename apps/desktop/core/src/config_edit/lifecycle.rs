@@ -322,7 +322,7 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
         }
     }
     if kind == DocKind::Legacy {
-        let mut effective = super::validate::startup_process_names(root).into_iter();
+        let effective = super::validate::startup_process_names(root);
         let startup = JsonPath::parse("/startup");
         for (index, item) in root
             .get(&startup)
@@ -351,7 +351,9 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
             entry.startup = true;
             if persistent {
                 // The name the CLI runs it under, reserved like any other.
-                entry.name = effective.next().unwrap_or_default();
+                if let Some((_, name)) = effective.iter().find(|(at, _)| *at == index) {
+                    entry.name.clone_from(name);
+                }
             }
             entry.read_only = Some("An older startup entry. Edit it in Source.");
             steps.push(entry);

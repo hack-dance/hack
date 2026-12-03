@@ -273,6 +273,25 @@ impl Buffer {
         self.outside.as_ref()
     }
 
+    /// Apply the trust rule again. A file that failed it earlier and passes
+    /// now becomes savable again (unless it isn't writable); a read-only flag
+    /// set for other reasons is left alone.
+    pub fn recheck_trust(&mut self) -> Option<String> {
+        match disk::untrusted(&self.path) {
+            Some(why) => {
+                self.untrusted = Some(why.clone());
+                self.read_only = true;
+                Some(why)
+            }
+            None => {
+                if self.untrusted.take().is_some() {
+                    self.read_only = !disk::writable(&self.target);
+                }
+                None
+            }
+        }
+    }
+
     /// Why this file opened read-only for trust reasons, if it did.
     pub fn untrusted(&self) -> Option<&str> {
         self.untrusted.as_deref()
@@ -656,9 +675,7 @@ impl Buffer {
 
     pub fn save_with(&mut self, faults: &dyn Faults) -> Result<Saved, SaveError> {
         // Checked again at save: the folder may have changed since open.
-        if let Some(why) = disk::untrusted(&self.path) {
-            self.untrusted = Some(why.clone());
-            self.read_only = true;
+        if let Some(why) = self.recheck_trust() {
             return Err(SaveError::Untrusted(why));
         }
         if self.read_only {
@@ -782,12 +799,25 @@ mod tests {
                     .as_nanos()
             ));
             fs::create_dir_all(dir.join(".hack")).unwrap();
+            // Private regardless of the shell's umask; only the shared-folder
+            // test opens it up.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+                fs::set_permissions(dir.join(".hack"), Permissions::from_mode(0o755)).unwrap();
+            }
             Self(dir)
         }
 
         fn file(&self, text: &str) -> PathBuf {
             let path = self.0.join(".hack/hack.config.json");
             fs::write(&path, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+            }
             path
         }
 
@@ -1288,6 +1318,11 @@ mod tests {
         std::os::unix::fs::symlink(&real, &via).unwrap();
         let path = via.join(".hack/hack.config.json");
         fs::write(&path, ODD).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(real.join(".hack"), Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        }
         let mut buffer = Buffer::open(&path, Format::Json).unwrap();
         assert_eq!(buffer.untrusted(), None);
         set(&mut buffer, "/name", json!("shop"));
@@ -1347,6 +1382,10 @@ mod tests {
         fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o777)).unwrap();
         assert!(matches!(buffer.save(), Err(SaveError::Untrusted(_))));
         assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+        // Private again: the same draft saves.
         fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(buffer.save().unwrap(), Saved::Written { verified: true });
+        assert_eq!(buffer.untrusted(), None);
+        assert!(fs::read_to_string(&path).unwrap().contains("\"shop\""));
     }
 }

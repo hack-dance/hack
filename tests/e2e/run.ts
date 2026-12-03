@@ -74,6 +74,7 @@ import { nativeConfigProcessPolicyScenario } from "./scenarios/native-config-pro
 import { nativeConfigProtectedFilesScenario } from "./scenarios/native-config-protected-files.ts";
 import { nativeConfigRoutingScenario } from "./scenarios/native-config-routing.ts";
 import { nativeConfigVmFilesScenario } from "./scenarios/native-config-vm-files.ts";
+import { nativeFormatComposeBackendScenario } from "./scenarios/native-format-compose-backend.ts";
 import { patternP01DependencyBootstrapScenario } from "./scenarios/pattern-p01-dependency-bootstrap.ts";
 import { patternP02PortableToolchainScenario } from "./scenarios/pattern-p02-portable-toolchain.ts";
 import { patternP07CapabilityOverlaysScenario } from "./scenarios/pattern-p07-capability-overlays.ts";
@@ -144,6 +145,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   composeForegroundSignalScenario,
   mcpLogsComposeScenario,
   backgroundCommandComposeScenario,
+  nativeFormatComposeBackendScenario,
   nativeConfigComposeScenario,
   nativeConfigBuildScenario,
   nativeConfigDownHooksScenario,

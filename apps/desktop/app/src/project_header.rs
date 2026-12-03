@@ -910,6 +910,20 @@ impl HackApp {
         self.changes_count()
     }
 
+    /// Cmd-B: the Files panel, or with a service selected (where the panel
+    /// is not shown) the service's own Files view.
+    pub(crate) fn show_files_surface(
+        &mut self,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_service().is_some() {
+            self.set_service_tab(crate::service_view::ServiceTab::Files, window, cx);
+        } else {
+            self.toggle_files_panel(cx);
+        }
+    }
+
     pub(crate) fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
         self.files_panel_open = !self.files_panel_open;
         if self.files_panel_open {
@@ -1165,7 +1179,7 @@ mod tests {
     // A headless app needs GPUI's test support (the `screenshots` feature).
     #[cfg(feature = "screenshots")]
     #[test]
-    fn the_logs_key_on_a_service_shows_its_logs() {
+    fn the_logs_and_files_keys_on_a_service_show_its_views() {
         use gpui_kit::{AppContext as _, WindowOptions};
         use hack_desktop_core::fixtures::{self, Fixture};
         use hack_desktop_core::source::FixtureSource;
@@ -1206,6 +1220,18 @@ mod tests {
         .unwrap();
         let tab = cx.update(|cx| app.read(cx).service_pane.tab);
         assert_eq!(tab, crate::service_view::ServiceTab::Logs);
+        // The files key likewise opens the service's Files view, and leaves
+        // the project's panel alone.
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |a, cx| a.show_files_surface(window, cx));
+        })
+        .unwrap();
+        let (tab, panel) = cx.update(|cx| {
+            let a = app.read(cx);
+            (a.service_pane.tab, a.files_panel_open)
+        });
+        assert_eq!(tab, crate::service_view::ServiceTab::Files);
+        assert!(!panel);
     }
 
     #[test]

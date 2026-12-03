@@ -68,12 +68,15 @@ try {
       PATH: `${bin}:/usr/bin:/bin`,
     };
     if (kind === "local-bin") {
+      // Release signing changes the staged binaries after the checkout build.
+      // Exercise the symlink installer with the same artifact as the copy installers.
       await run(
         [
           process.execPath,
           "--no-env-file",
           join(import.meta.dir, "install-cli.ts"),
           "--mode=bin",
+          `--bin-dir=${bundle}`,
           `--dir=${bin}`,
         ],
         env
@@ -104,7 +107,7 @@ try {
     );
     assert(
       Buffer.from(await Bun.file(installed).bytes()).equals(Buffer.from(bytes)),
-      "installed bytes"
+      `${kind}: installed bytes`
     );
     // The installed CLI must declare the same handshake its sibling answers;
     // its supervisor preflight refuses any other reply.

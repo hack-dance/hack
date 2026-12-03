@@ -8,12 +8,14 @@ import { ensureDir, readTextFile, writeTextFile } from "../src/lib/fs.ts";
 type InstallMode = "dev" | "bin";
 
 const CLI_NAME = "hack" as const;
+const SUPERVISOR_NAME = "hack-lifecycle-supervisor";
 const DEFAULT_INSTALL_DIR_RELATIVE = ".hack/bin" as const;
 
 interface ParseOk {
   readonly ok: true;
   readonly mode: InstallMode;
   readonly installDirRaw: string | null;
+  readonly binDirRaw: string | null;
   readonly force: boolean;
 }
 
@@ -45,6 +47,9 @@ async function main(parsed: ParseOk): Promise<number> {
     home,
     installDirRaw: parsed.installDirRaw,
   });
+  const binDir = parsed.binDirRaw
+    ? resolve(parsed.binDirRaw)
+    : resolve(repoRoot, "dist");
   await ensureDir(installDir);
 
   const targetPath = resolve(installDir, CLI_NAME);
@@ -53,6 +58,7 @@ async function main(parsed: ParseOk): Promise<number> {
     desired = await desiredInstall({
       mode: parsed.mode,
       repoRoot,
+      binDir,
       installDir,
       targetPath,
     });
@@ -64,13 +70,10 @@ async function main(parsed: ParseOk): Promise<number> {
 
   const desiredFiles: DesiredInstall[] = [desired];
   if (desired.kind === "symlink") {
-    const helper = "hack-lifecycle-supervisor";
-    const linkTarget = resolve(repoRoot, "dist", helper);
-    // Keep both symlinks bound to the same checkout's build output.
     desiredFiles.unshift({
       ...desired,
-      targetPath: resolve(installDir, helper),
-      linkTarget,
+      targetPath: resolve(installDir, SUPERVISOR_NAME),
+      linkTarget: resolve(binDir, SUPERVISOR_NAME),
     });
   }
   const installs = await Promise.all(
@@ -100,36 +103,27 @@ async function main(parsed: ParseOk): Promise<number> {
     }
     await applyInstall({ desired: install.desired });
   }
-  printSuccess({ mode: parsed.mode, installDir, targetPath, repoRoot });
+  printSuccess({
+    mode: parsed.mode,
+    installDir,
+    targetPath,
+    repoRoot,
+    usesDefaultBinDir: parsed.binDirRaw === null,
+  });
   return 0;
 }
 
 function parseArgs(argv: readonly string[]): ParseOk | ParseErr {
   let mode: InstallMode = "dev";
-  let installDirRaw: string | null = null;
+  const directories: Record<"--dir" | "--bin-dir", string | null> = {
+    "--dir": null,
+    "--bin-dir": null,
+  };
   let force = false;
 
   for (const arg of argv) {
     if (arg === "--force") {
       force = true;
-      continue;
-    }
-
-    if (arg.startsWith("--mode=")) {
-      const v = arg.slice("--mode=".length).trim();
-      if (v === "dev" || v === "bin") {
-        mode = v;
-        continue;
-      }
-      return { ok: false, message: `Invalid --mode: ${v} (expected dev|bin)` };
-    }
-
-    if (arg.startsWith("--dir=")) {
-      const v = arg.slice("--dir=".length).trim();
-      if (v.length === 0) {
-        return { ok: false, message: "Invalid --dir (empty)" };
-      }
-      installDirRaw = v;
       continue;
     }
 
@@ -140,20 +134,51 @@ function parseArgs(argv: readonly string[]): ParseOk | ParseErr {
           "Install hack-cli as a global `hack` command (writes into ~/.hack/bin by default).",
           "",
           "Usage:",
-          "  bun run scripts/install-cli.ts [--mode=dev|bin] [--dir=/path] [--force]",
+          "  bun run scripts/install-cli.ts [--mode=dev|bin] [--dir=/path] [--bin-dir=/path] [--force]",
           "",
           "Modes:",
           "  --mode=dev  Install a wrapper that runs this repo's source via Bun (fastest iteration).",
-          "  --mode=bin  Install a symlink to dist/hack (compiled binary).",
+          "  --mode=bin  Symlink the compiled CLI and supervisor from dist/.",
+          "  --bin-dir   Use this source directory for both binaries in bin mode.",
           "",
         ].join("\n"),
       };
     }
 
-    return { ok: false, message: `Unknown arg: ${arg}` };
+    const separator = arg.indexOf("=");
+    if (separator === -1) {
+      return { ok: false, message: `Unknown arg: ${arg}` };
+    }
+    const option = arg.slice(0, separator);
+    const value = arg.slice(separator + 1).trim();
+    switch (option) {
+      case "--mode":
+        if (value !== "dev" && value !== "bin") {
+          return {
+            ok: false,
+            message: `Invalid --mode: ${value} (expected dev|bin)`,
+          };
+        }
+        mode = value;
+        break;
+      case "--dir":
+      case "--bin-dir":
+        if (!value) {
+          return { ok: false, message: `Invalid ${option} (empty)` };
+        }
+        directories[option] = value;
+        break;
+      default:
+        return { ok: false, message: `Unknown arg: ${arg}` };
+    }
   }
 
-  return { ok: true, mode, installDirRaw, force };
+  const { "--dir": installDirRaw, "--bin-dir": binDirRaw } = directories;
+  if (binDirRaw !== null && mode !== "bin") {
+    return { ok: false, message: "--bin-dir requires --mode=bin" };
+  }
+
+  return { ok: true, mode, installDirRaw, binDirRaw, force };
 }
 
 function resolveInstallDir(opts: {
@@ -185,6 +210,7 @@ type DesiredInstall =
 async function desiredInstall(opts: {
   readonly mode: InstallMode;
   readonly repoRoot: string;
+  readonly binDir: string;
   readonly installDir: string;
   readonly targetPath: string;
 }): Promise<DesiredInstall> {
@@ -208,16 +234,13 @@ async function desiredInstall(opts: {
     };
   }
 
-  if (
-    !(await fileExists(
-      resolve(opts.repoRoot, "dist/hack-lifecycle-supervisor")
-    ))
-  ) {
+  const supervisor = resolve(opts.binDir, SUPERVISOR_NAME);
+  if (!(await fileExists(supervisor))) {
     throw new Error(
-      "Missing lifecycle supervisor. Run: bun run build:lifecycle-supervisor"
+      `Missing lifecycle supervisor at ${supervisor}. Build it with bun run build:lifecycle-supervisor or select a directory with both binaries.`
     );
   }
-  const linkTarget = resolve(opts.repoRoot, "dist/hack");
+  const linkTarget = resolve(opts.binDir, CLI_NAME);
   const exists = await fileExists(linkTarget);
   if (!exists) {
     throw new Error(
@@ -332,6 +355,7 @@ function printSuccess(opts: {
   readonly installDir: string;
   readonly targetPath: string;
   readonly repoRoot: string;
+  readonly usesDefaultBinDir: boolean;
   readonly note?: string;
 }): void {
   const note = opts.note ? `${opts.note}. ` : "";
@@ -355,6 +379,7 @@ function printSuccess(opts: {
     process.stdout.write(`  hack --help   # runs from ${opts.repoRoot}\n\n`);
   } else {
     process.stdout.write("Binary workflow:\n");
-    process.stdout.write("  bun run build && hack --help\n\n");
+    const command = opts.usesDefaultBinDir ? "bun run build && hack" : "hack";
+    process.stdout.write(`  ${command} --help\n\n`);
   }
 }

@@ -1016,6 +1016,26 @@
       },
       "type": "object"
     },
+    "RuntimeEngine": {
+      "enum": [
+        "compose",
+        "native"
+      ],
+      "type": "string"
+    },
+    "RuntimeSettings": {
+      "additionalProperties": false,
+      "description": "Frontend engine preference. The compiler validates it without choosing an engine.",
+      "properties": {
+        "engine": {
+          "$ref": "#/$defs/RuntimeEngine"
+        }
+      },
+      "required": [
+        "engine"
+      ],
+      "type": "object"
+    },
     "ServiceCondition": {
       "enum": [
         "started",
@@ -1323,6 +1343,9 @@
     },
     "routes": {
       "$ref": "#/$defs/Routes"
+    },
+    "runtime": {
+      "$ref": "#/$defs/RuntimeSettings"
     },
     "schema_version": {
       "format": "uint32",

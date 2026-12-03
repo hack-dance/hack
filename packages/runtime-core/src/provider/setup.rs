@@ -392,6 +392,8 @@ fn upgrade(
                 inputs.archive.to_path_buf(),
                 FileResult::new(pin, Outcome::Offline, 0)?,
             )
+        } else if let Some(archive) = bundled_provider_archive(candidate, pin)? {
+            (archive, FileResult::new(pin, Outcome::Offline, 0)?)
         } else {
             state::private_directory(&downloads)?;
             let result = download::acquire_provider_archive(&download::client()?, &downloads, pin)?;
@@ -407,7 +409,9 @@ fn upgrade(
                 ),
             )
         })?;
-        if inputs.is_none() && download::remove_provider_archive(&downloads, pin).is_err() {
+        if archive.starts_with(&downloads)
+            && download::remove_provider_archive(&downloads, pin).is_err()
+        {
             eprintln!(
                 "Native setup kept {} because safe archive removal could not be proven.",
                 pin.name().unwrap_or("provider archive")
@@ -540,15 +544,18 @@ fn install(
     } else {
         state::private_directory(&downloads)?;
         let client = client()?;
+        let bundled = bundled_provider_archive(candidate, &files[0])?;
         for (index, pin) in files.iter().enumerate() {
-            results.push(if index < 2 {
+            results.push(if index == 0 && bundled.is_some() {
+                FileResult::new(pin, Outcome::Offline, 0)?
+            } else if index < 2 {
                 download::acquire_provider_archive(&client, &downloads, pin)?
             } else {
                 download::acquire(&client, &downloads, pin)?
             });
         }
         (
-            downloads.join(files[0].name()?),
+            bundled.unwrap_or(downloads.join(files[0].name()?)),
             downloads.join(files[1].name()?),
             downloads.clone(),
         )
@@ -580,6 +587,30 @@ fn install(
         retire_downloads(candidate, files);
     }
     Ok(Installation::new("installed", results))
+}
+
+/// Stable installs put the pinned SmolVM archive beside the native binary.
+/// The installed binary verifies the compiled-in pin before preparation, just
+/// as it does for a manually supplied archive. A missing sibling means this
+/// install uses the regular download path.
+fn bundled_provider_archive(
+    candidate: &Candidate,
+    pin: &FilePin,
+) -> Result<Option<PathBuf>, CandidateError> {
+    if candidate.channel != "installed-candidate" {
+        return Ok(None);
+    }
+    let Some(directory) = candidate.executable.parent() else {
+        return Ok(None);
+    };
+    let archive = directory.join("native-provider.tar.gz");
+    match archive.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(state::io(error)),
+        Ok(_) => {}
+    }
+    download::verify_input(&archive, pin)?;
+    Ok(Some(archive))
 }
 
 /// A retry may have observed publication before the original setup synced it.

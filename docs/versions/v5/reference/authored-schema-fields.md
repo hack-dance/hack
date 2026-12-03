@@ -6,6 +6,20 @@ The authored schemas, published by the config compiler, describe project and loc
 
 A valid document shape does not establish runtime admission or provider availability. Defaults here are JSON-schema defaults, not promises of a running service. Requiredness is relative to the containing object or union variant: an optional parent remains optional. Dynamic maps are not a closed list of project-defined names. Definition names are authoring types, not internal transport APIs.
 
+## Where the project document lives
+
+A project has one native project document, in either file:
+
+- `.hack/hack.config.json` with a top-level `schema_version` key. Hack decides by that key, not by
+  the file name: a `hack.config.json` without `schema_version` is the legacy file and keeps working
+  exactly as before, including one that is not valid JSON.
+- `.hack/hack.project.json`, the earlier native file name, which Hack still reads.
+
+The native document stands alone. Hack refuses project commands with `E_NATIVE_PROJECT_CONFLICT`
+when both files are native, or when a native document sits beside an authored
+`docker-compose.yml`, a legacy `hack.config.json` or `hack.toml` in `.hack/` or `.dev/`. Only
+`.hack/` holds a native document; `.dev/hack.config.json` is always legacy.
+
 ## Project document
 
 [Machine schema](../../../packages/config-compiler/generated/hack.project.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.

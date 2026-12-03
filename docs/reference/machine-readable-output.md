@@ -114,8 +114,10 @@ success behavior stays covered by command-specific suites.
 | `hack commands show --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config adopt --json` | Legacy bare object (no `data` envelope) |
 | `hack config apply --json` | Envelope; versioned `data.schema`: `hack.config.v1` |
+| `hack config get --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config import --json` | Legacy bare object (no `data` envelope) |
 | `hack config plan --json` | Native compiler protocol object (`transport_version`, `ok`, result / diagnostics) |
+| `hack config set --json` | Envelope (`ok`, `data` / `error`); legacy payload has no required schema |
 | `hack config show --json` | Envelope; versioned `data.schema`: `hack.config.v1` |
 | `hack config validate --json` | Envelope with `data.schema: hack.config.v1` for a Compose patch on stdin when `--file`, `--profile` and `--domain` are omitted. Otherwise a file validation object with `transport_version` |
 | `hack daemon install --json` | Envelope; versioned `data.schema`: `hack.daemon-install.v1` |

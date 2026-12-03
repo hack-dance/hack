@@ -38,6 +38,7 @@ import {
   type ProjectSharedHelperConfig,
   parseProjectSharedHelpers,
 } from "./project-shared-helpers.ts";
+import { parseRuntimeEngine, readEngineSetting } from "./runtime-engine.ts";
 
 export type ProjectDirName =
   | typeof HACK_PROJECT_DIR_PRIMARY
@@ -283,6 +284,7 @@ export function resolveProjectDefaultEnvOverlay(
 }
 
 export interface ProjectConfig {
+  readonly runtimeEngineSetting?: unknown;
   readonly prerequisites?: ProjectPrerequisiteValidation;
   readonly name?: string;
   readonly devHost?: string;
@@ -777,6 +779,7 @@ export function parseProjectConfigRecord(
   const sessions = parseSessionsConfig(getRecord(value, "sessions"));
   const compose = parseComposeConfig(getRecord(value, "compose"));
   const native = parseNativeConfig(getRecord(value, "native"));
+  const runtimeEngineSetting = readEngineSetting(value);
   const localDirectories =
     value.localDirectories === undefined
       ? undefined
@@ -828,6 +831,10 @@ export function parseProjectConfigRecord(
     ...(parsedOpen.parseError ? [parsedOpen.parseError] : []),
     ...sharedHelpers.errors,
     ...(lifecycleRunnerError ? [lifecycleRunnerError] : []),
+    ...(runtimeEngineSetting !== undefined &&
+    !parseRuntimeEngine(runtimeEngineSetting)
+      ? ["Project runtime.engine must be compose or native."]
+      : []),
     // Kept in parseError so doctor, autostart and project views see an
     // invalid config; up, restart and run refuse before they print it.
     ...(localDirectoriesError ? [localDirectoriesError] : []),
@@ -850,6 +857,7 @@ export function parseProjectConfigRecord(
     ...(lifecycle ? { lifecycle } : {}),
     ...(compose ? { compose } : {}),
     ...(native ? { native } : {}),
+    ...(runtimeEngineSetting === undefined ? {} : { runtimeEngineSetting }),
     ...(localDirectories && "entries" in localDirectories
       ? { localDirectories: localDirectories.entries }
       : {}),

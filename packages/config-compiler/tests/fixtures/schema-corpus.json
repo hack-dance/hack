@@ -13,6 +13,29 @@
     }
   },
   {
+    "name": "native-engine",
+    "valid": true,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "runtime": { "engine": "native" }
+    }
+  },
+  {
+    "name": "invalid-engine",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "runtime": { "engine": "docker" }
+    }
+  },
+  {
+    "name": "array-runtime",
+    "valid": false,
+    "input": { "schema_version": 1, "name": "example", "runtime": ["native"] }
+  },
+  {
     "name": "exec",
     "valid": true,
     "input": {

@@ -457,6 +457,16 @@ fn step(
                 .unwrap_or_default(),
         ),
     };
+    // Per-step environment bindings (literals and env refs) change what the
+    // command runs with; the form doesn't show them, so such a step is
+    // edited in Source, where they are visible.
+    if kind == DocKind::Native
+        && node
+            .get(&JsonPath::parse("/environment"))
+            .is_some_and(|environment| !environment.members().is_empty())
+    {
+        step.read_only = Some("Sets its own environment variables. Edit it in Source.");
+    }
     if kind == DocKind::Native
         && let Some(target) = node.get(&JsonPath::parse("/env_target"))
         && text(target, "/kind").as_deref() == Some("workload")
@@ -1360,11 +1370,27 @@ mod tests {
     }
 
     #[test]
+    fn a_step_with_its_own_environment_is_edited_in_source() {
+        // Its env refs and literals aren't shown in the form, so the row is
+        // listed with Edit in Source rather than edited in place.
+        let steps = read(
+            &root(
+                r#"{"schema_version": 1, "host": {"up": {"before": [
+                  {"name": "install", "command": {"shell": "npm install"}, "environment": {"NPM_TOKEN": {"env_ref": "NPM_TOKEN"}}},
+                  {"name": "plain", "command": {"shell": "x"}, "environment": {}}]}}}"#,
+            ),
+            DocKind::Native,
+        );
+        assert!(steps[0].read_only.is_some());
+        assert!(steps[1].read_only.is_none());
+    }
+
+    #[test]
     fn move_to_another_stage_keeps_fields_and_picks_a_free_name() {
         let text = r#"{
   "schema_version": 1,
   "host": {
-    "up": { "before": [{ "name": "migrate", "command": { "shell": "x" }, "env_target": { "kind": "workload", "name": "api" }, "environment": { "A": { "literal": "1" } } }] },
+    "up": { "before": [{ "name": "migrate", "command": { "shell": "x" }, "env_target": { "kind": "workload", "name": "api" } }] },
     "processes": { "migrate": { "command": { "shell": "y" } }, "tunnel": { "command": { "shell": "z" }, "singleton": { "ports": [1] }, "exit": "stop_on_down" } }
   }
 }"#;
@@ -1383,7 +1409,6 @@ mod tests {
         let value = json::parse(&apply(text, &ops)).unwrap().to_value();
         let moved = &value["host"]["processes"]["migrate-2"];
         assert_eq!(moved["env_target"]["name"], "api");
-        assert_eq!(moved["environment"]["A"]["literal"], "1");
         assert!(moved.get("name").is_none());
         assert_eq!(value["host"]["up"]["before"], json!([]));
         // A process becoming a hook gets a name and loses process-only keys.

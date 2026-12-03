@@ -71,6 +71,7 @@ export const JSON_COMMAND_SHAPES = {
   "data cleanup": "schema-envelope",
   "setup sync": "error-only",
   "setup migrate": "envelope",
+  "native prepare-share": "schema-envelope",
   "native setup": "runtime-passthrough",
   "native recover": "runtime-passthrough",
   "native temp-aliases": "legacy-object",
@@ -114,6 +115,11 @@ export const JSON_COMMAND_SHAPES = {
 } as const;
 
 export const SCHEMA_JSON_VARIANTS = [
+  {
+    command: "native prepare-share",
+    flags: [],
+    schema: "hack.native.prepare-share.v1",
+  },
   { command: "activity", flags: [], schema: "hack.activity.v1" },
   { command: "autostart add", flags: [], schema: "hack.autostart.v1" },
   { command: "autostart list", flags: [], schema: "hack.autostart.v1" },

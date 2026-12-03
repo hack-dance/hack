@@ -8,7 +8,7 @@ import { assertAutostartFileAclsTrusted } from "./autostart-path-acl.ts";
 import { releasesAutostartClaim } from "./autostart-refusal.ts";
 import { HackCliError } from "./cli-result.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
-import { ensureDir, pathExists } from "./fs.ts";
+import { ensureDir, pathExists, pathIsMissing } from "./fs.ts";
 import {
   resolveGitCurrentBranch,
   resolveGitRegistrationMetadata,
@@ -1456,6 +1456,7 @@ async function assertObservedLegacyRepairProject(opts: {
 /** Validate every requested ID under ownership before removing any entry. */
 export async function removeProjectsById(opts: {
   readonly ids: readonly string[];
+  readonly onlyMissingRoots?: boolean;
   readonly signal?: AbortSignal;
 }): Promise<{ readonly removed: readonly RegisteredProject[] }> {
   if (opts.ids.length === 0) {
@@ -1468,12 +1469,18 @@ export async function removeProjectsById(opts: {
       for (const id of removeIds) {
         selectRegisteredProjectById({ projects: current.projects, id });
       }
-      const removed = current.projects.filter((p) => removeIds.has(p.id));
+      const selected = current.projects.filter((p) => removeIds.has(p.id));
+      const removed = opts.onlyMissingRoots
+        ? (await findDeadProjectRegistrations({ projects: selected })).map(
+            (entry) => entry.project
+          )
+        : selected;
       if (removed.length === 0) {
         return { removed: [] };
       }
 
-      const next = current.projects.filter((p) => !removeIds.has(p.id));
+      const removedIds = new Set(removed.map((project) => project.id));
+      const next = current.projects.filter((p) => !removedIds.has(p.id));
       await writeRegistryAtomic(
         getRegistryPath(),
         {
@@ -1572,10 +1579,10 @@ export async function findDeadProjectRegistrations(opts: {
   readonly projects: readonly RegisteredProject[];
 }): Promise<DeadProjectRegistration[]> {
   const checks = await Promise.all(
-    opts.projects.map((project) => pathExists(project.repoRoot))
+    opts.projects.map((project) => pathIsMissing(project.repoRoot))
   );
   return opts.projects
-    .filter((_, index) => checks[index] === false)
+    .filter((_, index) => checks[index])
     .map((project) => ({ project, reason: "missing repo root" as const }));
 }
 

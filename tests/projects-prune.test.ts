@@ -13,6 +13,7 @@ import {
 } from "../src/lib/projects-registry.ts";
 import type { RuntimeProject } from "../src/lib/runtime-projects.ts";
 import { requireFixtureRoot } from "./helpers/fixture-root.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 let tempDir: string | null = null;
 let originalHackHome: string | undefined;
@@ -314,4 +315,62 @@ test("a project being pruned contributes no separate worktree records", async ()
       removing: candidates,
     })
   ).toEqual([]);
+});
+
+test("CLI prune previews and removes only absent roots, preserving live non-Compose checkouts", async () => {
+  const root = requireFixtureRoot(tempDir, "projects-prune fixture");
+  const live = buildRegistration({
+    id: "live",
+    name: "native",
+    repoRoot: await createLiveRepo("native"),
+  });
+  const missing = buildRegistration({
+    id: "dead",
+    name: "gone",
+    repoRoot: join(root, "gone"),
+  });
+  await writeRegistry([live, missing]);
+  const invoke = async (flags: string[]) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "../index.ts"),
+        "projects",
+        "prune",
+        "--json",
+        ...flags,
+      ],
+      {
+        cwd: root,
+        env: privateCliEnv({ root, env: { HACK_HOME: process.env.HACK_HOME } }),
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    expect(code, stderr).toBe(0);
+    return JSON.parse(stdout).data;
+  };
+  expect(
+    (await invoke(["--dry-run"])).registryCandidates.map(
+      (p: { name: string }) => p.name
+    )
+  ).toEqual(["gone"]);
+  expect((await readProjectsRegistry()).projects).toHaveLength(2);
+  await mkdir(missing.repoRoot);
+  expect(
+    (await removeProjectsById({ ids: [missing.id], onlyMissingRoots: true }))
+      .removed
+  ).toEqual([]);
+  await rm(missing.repoRoot, { recursive: true });
+  expect(
+    (await invoke([])).removedRegistryEntries.map((p: { id: string }) => p.id)
+  ).toEqual(["dead"]);
+  expect((await readProjectsRegistry()).projects.map((p) => p.id)).toEqual([
+    "live",
+  ]);
 });

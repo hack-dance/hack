@@ -34,7 +34,7 @@ const DIRECTORY_DEPTH: usize = 2;
 fn invalid_limit() -> CandidateError {
     problem(
         "source_limit_config",
-        "native.sourceLimitMiB in .hack/hack.config.json must be a whole number of MiB from 1 to 512.",
+        "native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json) must be a whole number of MiB from 1 to 512.",
     )
 }
 

@@ -11,6 +11,7 @@ pub mod model;
 pub mod network;
 pub mod process;
 pub mod routing;
+pub mod settings;
 mod sha256_guard;
 mod shape;
 mod validate;
@@ -84,6 +85,18 @@ fn diagnostic_message(code: &str) -> &'static str {
         "duplicate_key" => "Duplicate JSON object keys are not allowed.",
         "unsupported_version" => "The authored schema version is not supported.",
         "unknown_field" => "This field is not supported by this compiler.",
+        "missing_min_cli_version" => {
+            "Set min_cli_version when the project declares tools or requires."
+        }
+        "invalid_version" => "min_cli_version must be a SemVer version such as 5.0.0.",
+        "invalid_setting" => {
+            "Use names of letters, digits, '.', '_' or '-' and non-empty values without control characters."
+        }
+        "unknown_tool" => "A required tool is not declared under tools.",
+        "invalid_range" => "The value is outside the allowed range.",
+        "invalid_local_directories" => {
+            "Use up to 32 distinct relative paths, not under .git or .hack, none inside another."
+        }
         "invalid_shape" => "The value does not match the supported configuration shape.",
         "invalid_name" => "Use a unique canonical name within the declared namespace.",
         "invalid_path" => "The path must use the required portable relative or absolute form.",
@@ -255,6 +268,7 @@ fn compile_inner(bytes: &[u8], profiles: &[String]) -> Result<Compiled, Diagnost
         )
         .collect();
     let endpoint_uses = endpoint::uses(&project);
+    settings::validate(&project, &at)?;
     let plan = validate::lower(project, profiles, &at)?;
     let encoded = serde_json::to_vec(&plan).map_err(|_| at("encoding_failed", ""))?;
     let semantic_hash = format!("{:x}", crate::Hex(Sha256::digest(encoded)));
@@ -383,6 +397,21 @@ pub fn artifacts() -> Result<(String, String), serde_json::Error> {
         Workload::decl(&cfg),
         model::RuntimeEngine::decl(&cfg),
         model::RuntimeSettings::decl(&cfg),
+        settings::InternalSettings::decl(&cfg),
+        settings::OauthSettings::decl(&cfg),
+        settings::SessionMux::decl(&cfg),
+        settings::SessionsSettings::decl(&cfg),
+        settings::LogBackend::decl(&cfg),
+        settings::LogsSettings::decl(&cfg),
+        settings::ToolOsSettings::decl(&cfg),
+        settings::ToolSettings::decl(&cfg),
+        settings::AwsSso::decl(&cfg),
+        settings::GcloudAdc::decl(&cfg),
+        settings::AwsSsoRequirement::decl(&cfg),
+        settings::GcloudAdcRequirement::decl(&cfg),
+        settings::CommandRequirement::decl(&cfg),
+        settings::Requirement::decl(&cfg),
+        settings::NativeSettings::decl(&cfg),
         Project::decl(&cfg),
         Plan::decl(&cfg),
         Diagnostic::decl(&cfg),

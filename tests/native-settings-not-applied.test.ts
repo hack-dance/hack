@@ -139,7 +139,7 @@ test("the native engine is named when it is the backend", () => {
   expect(
     nativeSettingsNotAppliedLines({
       settings: parseProjectConfigRecord(
-        { logs: {} },
+        { logs: { clear_on_down: true } },
         "/fixture/.hack/hack.project.json"
       ),
       backend: "native",

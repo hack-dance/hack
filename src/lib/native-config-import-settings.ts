@@ -30,10 +30,15 @@ const SETTINGS: Readonly<Record<string, readonly string[] | "value">> = {
  * Each setting's application PR removes it from this set.
  */
 export const NATIVE_APPLICATION_PENDING = "native_application_pending";
-const APPLICATION_PENDING: ReadonlySet<string> = new Set([
-  "dev_host",
-  ...Object.keys(SETTINGS),
+const APPLIED: ReadonlySet<string> = new Set([
+  // Checked before native up/restart/run like legacy (HACK-2854).
+  "min_cli_version",
+  "tools",
+  "requires",
 ]);
+const APPLICATION_PENDING: ReadonlySet<string> = new Set(
+  ["dev_host", ...Object.keys(SETTINGS)].filter((key) => !APPLIED.has(key))
+);
 
 type Mark = (
   document: ImportDocument,

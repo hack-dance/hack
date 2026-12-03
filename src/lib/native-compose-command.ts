@@ -169,6 +169,9 @@ import {
   canPrintStartSelection,
   scopedHackCommand,
 } from "./printed-shell-command.ts";
+import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
+import { enforceProjectPrerequisites } from "./project-prerequisites.ts";
+import { readProjectSettings } from "./project-settings.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
 import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
 import { run } from "./shell.ts";
@@ -2667,6 +2670,26 @@ async function dispatchNativeComposeCommand(
       kind: "authored or imported",
       warn: (line) => process.stderr.write(`${line}\n`),
     });
+  }
+  if (
+    options.operation === "up" ||
+    options.operation === "restart" ||
+    options.operation === "run"
+  ) {
+    // Same point and messages as legacy up/restart/run: tools, requires and
+    // min_cli_version from the project's settings, in either format.
+    const read = await readProjectSettings(
+      await inspectProjectInputsAtRoot({ projectRoot: selected.projectRoot })
+    );
+    if (
+      !(await enforceProjectPrerequisites(
+        read?.settings.prerequisites,
+        options.json === true,
+        selected.projectRoot
+      ))
+    ) {
+      return 1;
+    }
   }
   refuseEmptyAuthoredRunSelection(input);
   const native = await tryNativeAuthoredCommand({ options, selected });

@@ -62,6 +62,25 @@ fn plain(rel: &str) -> Option<PathBuf> {
         .then(|| path.to_path_buf())
 }
 
+/// `root/rel`, refused when `rel` is not plain or any part of it is a
+/// symlink (checked now, not when it was listed), so neither the listing
+/// nor an opened file reaches outside the checkout.
+fn contained(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = plain(rel)?;
+    let mut at = root.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+    }
+    Some(at)
+}
+
 /// The entries of `rel` (`""` for the root), directories first, then by
 /// name. Symlinks are listed as files and never followed, so the tree stays
 /// inside the checkout.
@@ -72,7 +91,7 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<TreeEntry>, String> {
     let dir = if rel.is_empty() {
         root.to_path_buf()
     } else {
-        root.join(plain(rel).ok_or("Not a path inside the checkout.")?)
+        contained(root, rel).ok_or("Not a path inside the checkout.")?
     };
     let read = std::fs::read_dir(&dir).map_err(|e| format!("Could not read {rel}: {e}"))?;
     let mut entries: Vec<TreeEntry> = read
@@ -97,10 +116,11 @@ pub fn list(root: &Path, rel: &str) -> Result<Vec<TreeEntry>, String> {
     Ok(entries)
 }
 
-/// The absolute path of a listed entry, refused outside the checkout.
+/// The absolute path of a listed entry, refused outside the checkout or
+/// through a symlink.
 #[must_use]
 pub fn absolute(root: &Path, rel: &str) -> Option<PathBuf> {
-    Some(root.join(plain(rel)?))
+    contained(root, rel)
 }
 
 #[cfg(test)]
@@ -146,5 +166,33 @@ mod tests {
         assert!(list(&root, "/etc").is_err());
         assert_eq!(absolute(&root, "../x"), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_never_listed_through_or_opened() {
+        let root = std::env::temp_dir().join(format!("hack-tree-link-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("hack-tree-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        std::fs::write(root.join("src/a.ts"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("file-link")).unwrap();
+        assert!(absolute(&root, "src/a.ts").is_some());
+        assert_eq!(
+            absolute(&root, "file-link"),
+            None,
+            "a linked file is not opened"
+        );
+        // A listed directory later replaced by a link is not read again.
+        assert!(list(&root, "src").is_ok());
+        std::fs::remove_dir_all(root.join("src")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src")).unwrap();
+        assert!(list(&root, "src").is_err());
+        assert_eq!(absolute(&root, "src/secret.txt"), None);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

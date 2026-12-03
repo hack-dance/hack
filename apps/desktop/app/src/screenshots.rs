@@ -34,6 +34,70 @@ pub(crate) fn run_command_drawer(dir: &Path) {
     crate::command_control::capture(dir, &mut fixture_context());
 }
 
+/// Proof that every loader turns: the Upgrade pane while it checks and the
+/// project list while it loads, each captured twice a quarter turn apart in
+/// light and dark (`spin-<view>-<mode>-a|b.png`), then with
+/// `App::reduce_motion` (`-still-a|b`). Panics if a moving pair is identical
+/// or a still pair differs.
+pub fn run_spinner_frames(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create spinner frame dir");
+    let mut cx = fixture_context();
+    let views: [(&str, Fixture); 2] =
+        [("upgrade", Fixture::Upgrade), ("loading", Fixture::Loading)];
+    for (view, f) in views {
+        for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            for still in [false, true] {
+                cx.update(|cx| {
+                    Theme::change(mode, None, cx);
+                    cx.set_reduce_motion(still);
+                });
+                let opts = WindowOptions {
+                    focus: false,
+                    show: false,
+                    ..crate::health_fixtures::window_options(Some(f))
+                };
+                let (handle, _app) = cx
+                    .update(|cx| {
+                        gpui_kit::open_window(opts, cx, |window, cx| {
+                            cx.new(|cx| {
+                                let mut app =
+                                    HackApp::new(crate::source_for(Some(f)), false, window, cx);
+                                app.select(fixtures::selected(f));
+                                if f == Fixture::Upgrade {
+                                    // "Checking for the upgrade…": no result yet.
+                                    app.show_upgrade_now();
+                                    app.upgrade.check = None;
+                                }
+                                app
+                            })
+                        })
+                    })
+                    .expect("open offscreen window");
+                let mut frames = Vec::new();
+                for frame in ["a", "b"] {
+                    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                        .expect("render");
+                    let img = cx.capture_screenshot(handle).expect("offscreen rendering");
+                    let still_tag = if still { "-still" } else { "" };
+                    let path = dir.join(format!("spin-{view}-{suffix}{still_tag}-{frame}.png"));
+                    img.save(&path).expect("write png");
+                    println!("{}", path.display());
+                    frames.push(img);
+                    // A quarter of a turn on the headless clock (the
+                    // window's executor runs on wall time in the app).
+                    cx.advance_clock(hack_desktop_ui::components::SPIN / 4);
+                }
+                let moved = frames[0].as_raw() != frames[1].as_raw();
+                assert_eq!(
+                    moved, !still,
+                    "{view} {suffix}: the loader must turn unless reduce motion is set"
+                );
+                cx.update(|cx| cx.set_reduce_motion(false));
+            }
+        }
+    }
+}
+
 pub fn run(dir: &Path, fixture: Option<Fixture>) {
     std::fs::create_dir_all(dir).expect("create screenshot dir");
     let mut cx = fixture_context();
@@ -169,6 +233,11 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
             if f == Fixture::GroupedSidebar {
                 cx.update_window(handle, |_, window, cx| {
                     window.click("copy-storefront-1", cx);
+                    // Copies stay open until collapsed (HACK-2848): close the
+                    // main copy opened at launch, so feature-search is the
+                    // only open copy.
+                    window.render_frame(cx);
+                    window.click("copy-caret-storefront-0", cx);
                     assert_eq!(
                         _app.read(cx)
                             .model
@@ -182,7 +251,9 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                         app.toggle_panel(_cx);
                     });
                     window.render_frame(cx);
-                    assert!(window.find(("other-copy", 2_usize)).visible());
+                    // Other instances moved to the Instances tab; the header's
+                    // switcher names the selected one.
+                    assert!(window.find("instance-switcher").visible());
                     window.hover("service-web", cx);
                 })
                 .expect("select worktree and hover a service");
@@ -198,7 +269,74 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
             let path = dir.join(format!("{name}-{suffix}.png"));
             img.save(&path).expect("write png");
             println!("{}", path.display());
+            if f == Fixture::Files {
+                // The same panel with a service as its root (read-only).
+                cx.update_window(handle, |_, window, cx| {
+                    _app.update(cx, |app, _| app.show_files_panel_service("api"));
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                })
+                .expect("service root");
+                let path = dir.join(format!("files-service-{suffix}.png"));
+                cx.capture_screenshot(handle)
+                    .expect("capture service root")
+                    .save(&path)
+                    .expect("write png");
+                println!("{}", path.display());
+            }
             if f == Fixture::GroupedSidebar {
+                // Archived: two projects whose folders are gone and a removed
+                // worktree, collapsed above; expanded here.
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("archived-toggle", cx);
+                    assert!(_app.read(cx).archived_open);
+                    window.render_frame(cx);
+                })
+                .expect("expand archived");
+                let path = dir.join(format!("archived-sidebar-{suffix}.png"));
+                cx.capture_screenshot(handle)
+                    .expect("capture archived")
+                    .save(&path)
+                    .expect("write archived png");
+                println!("{}", path.display());
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("archived-toggle", cx);
+                    window.render_frame(cx);
+                })
+                .expect("collapse archived");
+                // HACK-2848: carets toggle rows; the selection stays put.
+                let selected = cx.update(|cx| _app.read(cx).model.selected_key());
+                for (frame, clicks) in [
+                    ("sidebar-collapsed", &["project-caret-storefront"][..]),
+                    (
+                        "sidebar-two-open",
+                        &["project-caret-storefront", "project-caret-docs-site"][..],
+                    ),
+                ] {
+                    cx.update_window(handle, |_, window, cx| {
+                        for id in clicks {
+                            window.click(*id, cx);
+                        }
+                        window.render_frame(cx);
+                    })
+                    .expect("toggle sidebar rows");
+                    assert_eq!(
+                        cx.update(|cx| _app.read(cx).model.selected_key()),
+                        selected,
+                        "a caret never changes the selection"
+                    );
+                    let path = dir.join(format!("{frame}-{suffix}.png"));
+                    cx.capture_screenshot(handle)
+                        .expect("capture sidebar")
+                        .save(&path)
+                        .expect("write sidebar png");
+                    println!("{}", path.display());
+                }
+                cx.update_window(handle, |_, window, cx| {
+                    window.click("project-caret-docs-site", cx);
+                    window.render_frame(cx);
+                })
+                .expect("restore sidebar rows");
                 cx.update_window(handle, |_, window, cx| {
                     window.hover("service-api", cx);
                     window.within("service-api").click("select-service", cx);
@@ -234,7 +372,13 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                         app.set_service_tab(crate::service_view::ServiceTab::Info, window, cx);
                     });
                     window.within("service-api").click("service-more", cx);
-                    assert_eq!(_app.read(cx).sidebar_menu.as_deref(), Some("api"));
+                    assert_eq!(
+                        _app.read(cx)
+                            .sidebar_menu
+                            .as_ref()
+                            .map(|(_, name)| name.as_str()),
+                        Some("api")
+                    );
                     assert!(window.try_find(("service-command", 4_usize)).is_some());
                 })
                 .expect("open the service row menu");
@@ -268,7 +412,9 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     assert_eq!(app.files_service(&detail).map(String::as_str), Some("web"));
                     window.click("copy-storefront-3", cx);
                     assert!(_app.read(cx).model.selected_service().is_none());
-                    assert!(window.try_find("service-api").is_none());
+                    // Selecting release-2 opens it; feature-search stays open
+                    // until its caret closes it (HACK-2848).
+                    assert!(window.try_find("service-api").is_some());
                     assert!(window.try_find("service-deploy").is_some());
                     assert_eq!(
                         _app.read(cx).model.detail().and_then(|d| d.url),
@@ -466,7 +612,16 @@ pub fn sequence(dir: &Path) {
             app.select_project("storefront".into(), cx);
         }),
         ("tab-env", |app, _, cx| app.set_tab(2, cx)),
-        ("tab-logs", |app, _, cx| app.set_tab(1, cx)),
+        ("logs", |app, window, cx| {
+            // The drawer is the log view where there is one.
+            #[cfg(hack_terminal)]
+            app.show_instance_terminal_logs(window, cx);
+            #[cfg(not(hack_terminal))]
+            {
+                let _ = window;
+                app.set_tab(1, cx);
+            }
+        }),
         ("tab-services", |app, _, cx| app.set_tab(0, cx)),
         ("open-doctor", |app, _, cx| app.open_doctor(None, cx)),
     ];

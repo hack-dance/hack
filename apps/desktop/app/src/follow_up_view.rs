@@ -9,8 +9,9 @@ use hack_desktop_core::{
     terminal::{CommandAvailability, CommandControl},
     viewmodel::{Banner, ListView},
 };
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
-    components::{StyledExt as _, Ui, action_button, icon, icon_button},
+    components::{StyledExt as _, Ui, action_button, icon_button},
     icons::Glyph,
     tokens::{radius, space, text},
 };
@@ -371,7 +372,7 @@ pub fn banner(notice: &Notice, busy: bool, ui: &Ui, cx: &mut Context<HackApp>) -
         .hairline(p.border_strong)
         .child(status_icon.map_or_else(
             || notice.mark.icon(ui),
-            |glyph| icon(glyph, px(15.), p.text_muted).into_any_element(),
+            |glyph| glyph_icon(glyph, px(15.), p.text_muted),
         ))
         .child(
             div()

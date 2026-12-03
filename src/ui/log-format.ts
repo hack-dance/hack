@@ -27,22 +27,16 @@ export function formatPrettyLogLine(opts: {
   const rawPayload = parsed?.payload ?? opts.line;
   const { timestampIso, payload } = splitIsoTimestampPrefix(rawPayload);
 
-  const json = tryParseJson(payload);
   const tty = isColorEnabled();
+  const structured = parseStructuredPayload(payload);
 
   const timePrefix = timestampIso
     ? formatTimePrefix({ iso: timestampIso, tty })
     : "";
 
-  const level =
-    opts.stream === "stderr"
-      ? "error"
-      : (parseAnyLevel(json?.level) ??
-        parseAnyLevel(json?.lvl) ??
-        parseAnyLevel(json?.severity));
-  const msg = extractLogMessage({ json, payload });
-
-  const fields = json ? extractFields(json) : null;
+  const level = opts.stream === "stderr" ? "error" : (structured.level ?? null);
+  const msg = structured.message;
+  const fields = structured.fields;
 
   const prefix = service ? formatServicePrefix({ service, tty }) : "";
   const tail = fields ? ` ${formatFields({ fields, tty })}` : "";
@@ -51,8 +45,202 @@ export function formatPrettyLogLine(opts: {
     return `${timePrefix}${prefix}${msg}${tail}`;
   }
 
-  const head = `${timePrefix}${formatLevel({ level, tty })} ${prefix}${msg}`;
+  const head = `${timePrefix}${formatLevel({ level, tty })} ${prefix}${formatMessage({ level, msg, tty })}`;
   return head + tail;
+}
+
+type StructuredPayload = {
+  readonly level: LogLevel | null;
+  readonly message: string;
+  readonly fields: Readonly<Record<string, string>> | null;
+};
+
+/**
+ * Reads a level, message and extra fields from one service line: a JSON
+ * object, a logfmt line with a `level=`/`lvl=`/`severity=` key, or plain
+ * text that starts with a level word (`ERROR …`, `[warn] …`, `INFO: …`).
+ * Anything else is returned unchanged with no level.
+ */
+function parseStructuredPayload(payload: string): StructuredPayload {
+  const json = tryParseJson(payload);
+  if (json) {
+    return {
+      level:
+        parseAnyLevel(json.level) ??
+        parseAnyLevel(json.lvl) ??
+        parseAnyLevel(json.severity),
+      message: extractLogMessage({ json, payload }),
+      fields: extractFields(json),
+    };
+  }
+  const logfmt = tryParseLogfmt(payload);
+  if (logfmt) {
+    return logfmt;
+  }
+  const plain = payload.match(PLAIN_LEVEL_PREFIX_REGEX);
+  const word = plain?.[1] ?? plain?.[2];
+  if (plain && word) {
+    return {
+      level: normalizeLevel(word),
+      message: payload.slice(plain[0].length),
+      fields: null,
+    };
+  }
+  return { level: null, message: payload, fields: null };
+}
+
+/**
+ * A leading level word: bracketed in any case (`[warn]`, `[ERROR]`), or a bare
+ * upper-case word followed by `:`, ` -` or a space (`ERROR: …`, `WARN …`).
+ * Only the delimiter goes: one `:`, spaces, and a ` - ` separator. The
+ * message keeps its own punctuation (`-42`, `--flag`, `::1`).
+ */
+const PLAIN_LEVEL_PREFIX_REGEX =
+  /^(?:\[(trace|debug|info|notice|warn|warning|error|err|fatal|crit|critical|panic)\]|(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRIT|CRITICAL|PANIC)(?=[:\s])):?\s*(?:-\s+)?/i;
+
+const LOGFMT_LEVEL_KEYS = ["level", "lvl", "severity"] as const;
+const LOGFMT_MESSAGE_KEYS = ["msg", "message"] as const;
+const LOGFMT_OMIT_KEYS = new Set<string>([
+  ...LOGFMT_LEVEL_KEYS,
+  ...LOGFMT_MESSAGE_KEYS,
+  "ts",
+  "time",
+  "timestamp",
+]);
+const LOGFMT_KEY_REGEX = /^[A-Za-z_][\w.-]*$/;
+/** Longer lines are shown as plain text: service output is unbounded. */
+const LOGFMT_MAX_LINE = 16 * 1024;
+/** Distinct keys kept per line; scanning stops at this many. */
+const LOGFMT_MAX_KEYS = 64;
+
+type LogfmtPair = {
+  readonly key: string;
+  readonly raw: string;
+  /** The pair's span in the line, for removing it. */
+  readonly start: number;
+  readonly end: number;
+};
+
+function isSpace(ch: string | undefined): boolean {
+  return ch === " " || ch === "\t";
+}
+
+/** Index after a quoted value that opens at `from`, or the line's end. */
+function quotedEnd(line: string, from: number): number {
+  let i = from + 1;
+  while (i < line.length && line[i] !== '"') {
+    i += line[i] === "\\" ? 2 : 1;
+  }
+  return Math.min(i + 1, line.length);
+}
+
+/** Index of the next space or tab at or after `from`, or the line's end. */
+function tokenEnd(line: string, from: number): number {
+  let i = from;
+  while (i < line.length && !isSpace(line[i])) {
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * The first `key=value` pair of each key that starts a space-separated token,
+ * in one left-to-right pass. A log line is service output and may be
+ * adversarial: each character is read once, a duplicate key allocates
+ * nothing, and at most {@link LOGFMT_MAX_KEYS} pairs are kept.
+ */
+function logfmtPairs(line: string): Map<string, LogfmtPair> {
+  const pairs = new Map<string, LogfmtPair>();
+  let i = 0;
+  while (i < line.length && pairs.size < LOGFMT_MAX_KEYS) {
+    if (isSpace(line[i])) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < line.length && !isSpace(line[i]) && line[i] !== "=") {
+      i += 1;
+    }
+    if (line[i] !== "=") {
+      continue;
+    }
+    const key = line.slice(start, i);
+    const valueStart = i + 1;
+    const end =
+      line[valueStart] === '"'
+        ? quotedEnd(line, valueStart)
+        : tokenEnd(line, valueStart);
+    if (!pairs.has(key) && LOGFMT_KEY_REGEX.test(key)) {
+      pairs.set(key, { key, raw: line.slice(valueStart, end), start, end });
+    }
+    // A quoted value may end mid-token; skip what is left of the token.
+    i = tokenEnd(line, end);
+  }
+  return pairs;
+}
+
+/** A logfmt line counts only when it names its level with a known key. */
+function tryParseLogfmt(payload: string): StructuredPayload | null {
+  if (payload.length > LOGFMT_MAX_LINE) {
+    return null;
+  }
+  const pairs = logfmtPairs(payload);
+  const levelPair = LOGFMT_LEVEL_KEYS.map((key) => pairs.get(key)).find(
+    (pair) => pair !== undefined
+  );
+  const levelValue = levelPair ? unquoteLogfmt(levelPair.raw) : "";
+  if (!(levelPair && levelValue)) {
+    return null;
+  }
+  const messageKey = LOGFMT_MESSAGE_KEYS.find((key) => pairs.has(key));
+  if (!messageKey) {
+    // No message key: keep the line as written, minus its level pair.
+    return {
+      level: normalizeLevel(levelValue),
+      message:
+        `${payload.slice(0, levelPair.start)}${payload.slice(levelPair.end)}`
+          .replace(/ {2,}/g, " ")
+          .trim(),
+      fields: null,
+    };
+  }
+  const fields: Record<string, string> = {};
+  for (const [key, pair] of pairs) {
+    if (!LOGFMT_OMIT_KEYS.has(key)) {
+      fields[key] = unquoteLogfmt(pair.raw);
+    }
+  }
+  const message = pairs.get(messageKey);
+  return {
+    level: normalizeLevel(levelValue),
+    message: message ? unquoteLogfmt(message.raw) : "",
+    fields: Object.keys(fields).length > 0 ? fields : null,
+  };
+}
+
+function unquoteLogfmt(raw: string): string {
+  if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+    return raw.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  return raw;
+}
+
+/** Error and warning messages take their level's colour unless the service already coloured them. */
+function formatMessage(opts: {
+  readonly level: LogLevel;
+  readonly msg: string;
+  readonly tty: boolean;
+}): string {
+  if (!opts.tty || opts.msg.includes("\x1b[")) {
+    return opts.msg;
+  }
+  if (opts.level === "error") {
+    return color(opts.msg, "red");
+  }
+  if (opts.level === "warn") {
+    return color(opts.msg, "yellow");
+  }
+  return opts.msg;
 }
 
 function formatServicePrefix(opts: {
@@ -113,13 +301,20 @@ type LogLevel = "debug" | "info" | "warn" | "error";
 
 function normalizeLevel(raw: string): LogLevel {
   const v = raw.trim().toLowerCase();
-  if (v === "debug") {
+  if (v === "debug" || v === "trace") {
     return "debug";
   }
   if (v === "warn" || v === "warning") {
     return "warn";
   }
-  if (v === "error" || v === "fatal" || v === "panic") {
+  if (
+    v === "error" ||
+    v === "err" ||
+    v === "fatal" ||
+    v === "panic" ||
+    v === "crit" ||
+    v === "critical"
+  ) {
     return "error";
   }
   return "info";

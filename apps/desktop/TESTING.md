@@ -20,6 +20,16 @@ Mac, run `HACK_DESKTOP_TEST_REPETITIONS=200 bash scripts/test.sh`; preserve the
 complete output and exact commit. Three consecutive green hosted macOS desktop
 jobs are a separate acceptance gate.
 
+## Loader frames
+
+`target/debug/hack-desktop --spinner-frames <directory>` (screenshots build)
+renders the Upgrade pane while it checks and the project list while it loads,
+twice each, a quarter of the loader's turn apart on the headless clock, in
+light and dark, then again with `App::reduce_motion`. It fails if a moving
+pair is identical or a reduced-motion pair differs. On macOS the app sets
+`reduce_motion` from the system's Reduce Motion setting when the window opens
+and each time it becomes active.
+
 ## Service Stats screenshots
 
 From `apps/desktop`, run `bash scripts/build.sh --features screenshots`, then

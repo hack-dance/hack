@@ -167,6 +167,9 @@ pub struct HackApp {
     pub(crate) copies: crate::copies_view::CopiesPane,
     pub(crate) files: crate::files_view::ProjectFiles,
     pub(crate) env: hack_desktop_core::env::EnvModel,
+    /// Which services declare each stored key (`env_ref`), from the native config file
+    /// (`None` when the project has none, such as a Compose-only project).
+    pub(crate) env_usage: Option<hack_desktop_core::env_usage::EnvUsage>,
     /// The Env tab's open edit, if any (`env_view`).
     pub(crate) env_edit: Option<crate::env_view::EnvEdit>,
     /// "Saved NAME" after the last write, until the next edit or listing.
@@ -329,6 +332,7 @@ impl HackApp {
             #[cfg(target_os = "macos")]
             _appearance: None,
             env: Default::default(),
+            env_usage: None,
             env_edit: None,
             env_saved: None,
             env_edit_seq: 0,
@@ -649,6 +653,14 @@ impl HackApp {
         // The CLI does not report a running overlay per instance yet (R22).
         self.env.running = (name == "env-running").then(|| "staging".to_owned());
         self.read_env(cx);
+        // Example declarations: fixture checkouts are not on disk.
+        self.env_usage = hack_desktop_core::env_usage::parse(
+            ".hack/hack.project.json",
+            r#"{"services":{
+              "api":{"environment":{"APP_MODE":{"env_ref":"APP_MODE"},"API_TOKEN":{"env_ref":"API_TOKEN"},"DATABASE_URL":{"env_ref":"DATABASE_URL"}}},
+              "web":{"environment":{"APP_MODE":{"env_ref":"APP_MODE"}}},
+              "worker":{"environment":{"DATABASE_URL":{"env_ref":"DATABASE_URL"}}}}}"#,
+        );
         if name == "env-revealed"
             && let hack_desktop_core::env::EnvView::Report(r) = &self.env.view
             && let Some(row) = r.vars.iter().find(|v| v.key == "APP_MODE").cloned()

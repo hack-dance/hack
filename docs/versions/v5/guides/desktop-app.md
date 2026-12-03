@@ -141,6 +141,15 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   The value goes to the CLI on standard input. It is never a command argument.
 - **A missing key** is named on its own line. Without the key, secrets cannot be
   revealed, copied or edited.
+- **Declared by** appears when the checkout has a native config file
+  (`.hack/hack.project.json`, or a `.hack/hack.config.json` with a
+  `schema_version`).
+  It names each service whose `environment` takes the key through an
+  `env_ref`. Click it for every service and the path each `env_ref` sits at.
+  It lists declarations only: a service also gets stored keys under their own
+  name unless its config unsets them, so **not declared** does not mean the
+  service never receives the key. The list is read-only: to declare a key,
+  edit the config file.
 
 Some things still need the CLI: creating an overlay
 (`hack env overlay add <name>`) and, when the key is missing, choosing another

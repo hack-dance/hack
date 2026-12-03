@@ -109,7 +109,7 @@ record() {
 
 reclaim_requested=0
 sleep_pid=
-trap 'reclaim_requested=1' USR1
+trap 'reclaim_requested=1; if test -n "$sleep_pid"; then kill "$sleep_pid" 2>/dev/null; fi' USR1
 
 consume_trigger() {
   if test -e "$trigger_file"; then
@@ -127,14 +127,24 @@ wait_interval() {
   fi
   sleep "$1" &
   sleep_pid=$!
-  wait "$sleep_pid" 2>/dev/null
-  wait_status=$?
-  if test "$wait_status" -gt 128; then
-    kill "$sleep_pid" 2>/dev/null
-    while :; do
+  if test "$reclaim_requested" -eq 0; then
+    wait "$sleep_pid" 2>/dev/null
+  fi
+  if test "$reclaim_requested" -ne 0 || kill -0 "$sleep_pid" 2>/dev/null; then
+    kill "$sleep_pid" 2>/dev/null || true
+    # Bound reaping attempts and check liveness via `kill -0` rather than `wait`'s
+    # exit status: a SIGTERM'd sleep exits 143 (> 128), which caused BusyBox ash
+    # to spin forever on a `wait_status <= 128` loop.
+    reap_tries=0
+    while test "$reap_tries" -lt 4; do
       wait "$sleep_pid" 2>/dev/null
-      test "$?" -le 128 && break
+      kill -0 "$sleep_pid" 2>/dev/null || break
+      reap_tries=$((reap_tries + 1))
     done
+    if kill -0 "$sleep_pid" 2>/dev/null; then
+      kill -9 "$sleep_pid" 2>/dev/null || true
+      wait "$sleep_pid" 2>/dev/null
+    fi
   fi
   sleep_pid=
   consume_trigger

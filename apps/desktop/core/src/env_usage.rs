@@ -109,7 +109,9 @@ pub fn read(root: &Path) -> Option<EnvUsage> {
         return parse(PROJECT, &text);
     }
     let text = std::fs::read_to_string(root.join(CONFIG)).ok()?;
-    schema_versioned(&text).then(|| parse(CONFIG, &text)).flatten()
+    schema_versioned(&text)
+        .then(|| parse(CONFIG, &text))
+        .flatten()
 }
 
 fn schema_versioned(text: &str) -> bool {
@@ -198,7 +200,11 @@ mod tests {
         .unwrap();
         assert_eq!(read(&root).expect("native").file, CONFIG);
         std::fs::write(root.join(PROJECT), format!("{{ {services} }}")).unwrap();
-        assert_eq!(read(&root).expect("native").file, PROJECT, "the project file wins");
+        assert_eq!(
+            read(&root).expect("native").file,
+            PROJECT,
+            "the project file wins"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

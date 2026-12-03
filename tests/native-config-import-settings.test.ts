@@ -26,7 +26,6 @@ function row(
 
 test("each setting maps to the same native key and is held as pending until native applies it", () => {
   for (const [key, value] of Object.entries({
-    dev_host: "acme-web.example.test",
     internal: {
       dns: true,
       tls: false,
@@ -177,4 +176,15 @@ test("a project without settings converts exactly as before", () => {
     "schema_version",
     "services",
   ]);
+});
+
+test("dev_host converts as the same top-level key, since native projects apply it", () => {
+  const result = map({ dev_host: "acme-web.example.test" });
+  expect(row(result, "/dev_host")).toMatchObject({
+    status: "exact",
+    target: "/dev_host",
+  });
+  expect(result.report.complete).toBe(true);
+  expect(result.candidate).toMatchObject({ dev_host: "acme-web.example.test" });
+  expect(result.candidate).not.toHaveProperty("routes");
 });

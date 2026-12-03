@@ -94,12 +94,14 @@ function serviceHosts(
  * project, computed by the same shared builder Compose-backed and native image
  * projects use. The compiler's routing resolution supplies the effective
  * (already branch-applied) development, OAuth alias and service hosts; without
- * one, the development host is the compiler's generated `<name>.hack.local`
- * origin. Every declared workload receives the full key set: the compiler binds
+ * one, the development host is the plan's `dev_host` (branch-qualified as
+ * legacy), else the compiler's generated `<name>.hack.local` origin. Every declared workload receives the full key set: the compiler binds
  * these values below managed and authored env, so explicit values win there.
  */
 export function nativeAuthoredRuntimeMetadata(opts: {
   readonly projectName: string;
+  /** The plan's dev_host: the development host when no routing resolves. */
+  readonly devHost?: string;
   readonly declaredWorkloads: NativeDeclaredWorkloads;
   readonly routing: NativeRoutingResolution | undefined;
   readonly selection: NativeAuthoredRuntimeMetadataSelection;
@@ -108,6 +110,11 @@ export function nativeAuthoredRuntimeMetadata(opts: {
   const branch = routing ? (routing.branch ?? null) : selection.branch;
   const effectiveDevHost =
     originHost(routing?.project_origin) ??
+    (opts.devHost === undefined
+      ? undefined
+      : [branch, opts.devHost]
+          .filter((part): part is string => typeof part === "string")
+          .join(".")) ??
     [branch, opts.projectName, DEFAULT_NEW_PROJECT_TLD]
       .filter((part): part is string => typeof part === "string")
       .join(".");

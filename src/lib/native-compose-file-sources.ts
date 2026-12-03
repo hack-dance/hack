@@ -212,8 +212,10 @@ function runtimeValues(
   if (!declared || typeof name !== "string") {
     return refuseNativeComposeFile();
   }
+  const devHost = result.plan.dev_host;
   return nativeAuthoredRuntimeMetadata({
     projectName: name,
+    ...(typeof devHost === "string" ? { devHost } : {}),
     declaredWorkloads: declared,
     routing: result.routing_resolution,
     selection,

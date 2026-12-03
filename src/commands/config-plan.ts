@@ -18,6 +18,10 @@ import {
   nativeMissingEnvReferences,
 } from "../lib/native-missing-env-refs.ts";
 import { planNativeProject } from "../lib/native-project-validation.ts";
+import {
+  projectOriginSourceLine,
+  unroutedDevHostLine,
+} from "../lib/native-routing-plan-protocol.ts";
 
 const spec = defineCommand({
   name: "plan",
@@ -136,6 +140,15 @@ function renderPlan(opts: {
     process.stdout.write(
       `Routing preview: ${routing.open_origin}. Domain: ${routing.domain} (${routing.domain_origin}). DNS and TLS are not checked.\n`
     );
+    const source = projectOriginSourceLine(routing);
+    if (source) {
+      process.stdout.write(`${source}\n`);
+    }
+  } else {
+    const unrouted = unroutedDevHostLine(result.plan);
+    if (unrouted) {
+      process.stdout.write(`${unrouted}\n`);
+    }
   }
   for (const diagnostic of [
     ...envPlan.warnings,

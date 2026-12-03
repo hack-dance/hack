@@ -1,7 +1,7 @@
 import {
   type invokeNativeRuntime,
-  NATIVE_PROVIDER_PIN_MESSAGE,
   NativeRuntimeRequestError,
+  nativeProviderPinMessage,
 } from "./native-runtime-client.ts";
 
 /**
@@ -25,7 +25,7 @@ const LIVE_OWNER_RECOVERY_GUIDANCE = `Data and evidence are kept. Run hack ps --
 /** Name a usable next command without turning uncertainty into cleanup authority. */
 export function nativeRecoveryGuidance(code: string | undefined): string {
   if (code === "provider_pin_changed") {
-    return NATIVE_PROVIDER_PIN_MESSAGE;
+    return nativeProviderPinMessage();
   }
   if (code === "runtime_not_running") {
     // Follows the runtime's own sentence, which says only that it did not connect: a
@@ -58,7 +58,7 @@ export function withNativeRecoveryGuidance(
       throw new NativeRuntimeRequestError({
         message:
           error.nativeCode === "provider_pin_changed"
-            ? `Native runtime request failed (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`
+            ? `Native runtime request failed (provider_pin_changed); ${nativeProviderPinMessage()}`
             : `${error.message} ${nativeRecoveryGuidance(error.nativeCode)}`,
         nativeCode: error.nativeCode,
         nativeCauseCode: error.nativeCauseCode,

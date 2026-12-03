@@ -16,6 +16,7 @@ import {
 } from "./docker-helper-environment.ts";
 import { getString, isRecord } from "./guards.ts";
 import { readProjectConfigFiles } from "./project.ts";
+import { nativeProjectFileAtRoot } from "./project-input-selection.ts";
 import { readProjectRuntimeStateEntry } from "./project-runtime-state.ts";
 import {
   readResourceReferences,
@@ -386,9 +387,13 @@ async function nativeProjectName({ scope, store }: NativeRun) {
     return null;
   }
   if (store === "authored") {
-    const config: unknown = await Bun.file(
-      join(scope.projectDir, "hack.project.json")
-    ).json();
+    const file = await nativeProjectFileAtRoot({
+      projectRoot: scope.projectRoot,
+    });
+    if (!file) {
+      return null;
+    }
+    const config: unknown = await Bun.file(file).json();
     return isRecord(config) ? (getString(config, "name") ?? null) : null;
   }
   const cfg = await readProjectConfigFiles(scope.projectDir);

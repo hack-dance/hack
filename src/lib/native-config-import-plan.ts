@@ -36,6 +36,7 @@ import {
   mapLegacyComposeStorage,
 } from "./native-config-import-storage.ts";
 import { normalizeEnvConfigName } from "./project.ts";
+import { parseRuntimeEngine } from "./runtime-engine.ts";
 
 const NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -208,6 +209,15 @@ function mapLegacyNativeInput(opts: {
     typeof config.value.$schema === "string"
   ) {
     mark("config", "/$schema", "", "editor_metadata");
+  }
+  const runtime = config.value.runtime;
+  const engine = isRecord(runtime)
+    ? parseRuntimeEngine(runtime.engine)
+    : undefined;
+  if (engine) {
+    candidate.runtime = { engine };
+    mark("config", "/runtime", "/runtime");
+    mark("config", "/runtime/engine", "/runtime/engine");
   }
   if (Object.hasOwn(compose.value, "name")) {
     if (compose.value.name === name && typeof name === "string") {

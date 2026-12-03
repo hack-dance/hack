@@ -1,5 +1,6 @@
 import { CliUsageError } from "../cli/command.ts";
 import { withCommandTimings } from "./command-timings.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { printCommandTimeline } from "./up-timings-output.ts";
 
 const TITLES = {
@@ -23,7 +24,7 @@ export async function withNativeCommandTimings(opts: {
   if (!opts.timings && opts.timingsFile === undefined) {
     return await opts.run();
   }
-  if (process.env.HACK_RUNTIME_BACKEND !== "native") {
+  if (activeRuntimeEngine().engine !== "native") {
     throw new CliUsageError(
       "--timings and --timings-file require the native backend."
     );

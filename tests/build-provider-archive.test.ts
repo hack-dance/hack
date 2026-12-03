@@ -104,7 +104,7 @@ test("the system tar reads the written archive with root ownership and the long 
     expect(listing.stdout).toContain(`${"f".repeat(110)}.pub`);
     expect(listing.stdout).toContain("-> ld-musl-aarch64.so.1");
     for (const line of listing.stdout.trim().split("\n")) {
-      expect(line).toMatch(/ root +root /);
+      expect(line).toMatch(/ root(?:\/| +)root /);
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

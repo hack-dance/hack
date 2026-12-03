@@ -532,3 +532,94 @@ fn frontend_process_source5_binds_owner_ready_and_rechecks_replacement_without_s
     selection_refused(selected.prepare(&fixture.candidate, &native::ManagedValues::new()));
     assert!(!fixture.candidate.state_root.exists());
 }
+
+impl Fixture {
+    /// Move the native document from hack.project.json to hack.config.json.
+    fn use_config_file(&self) -> PathBuf {
+        let config = self.project.join(".hack/hack.config.json");
+        fs::rename(self.marker(), &config).unwrap();
+        config
+    }
+}
+
+#[test]
+fn native_hack_config_json_selects_by_schema_version_and_binds_the_same_review() {
+    let fixture = Fixture::new();
+    let from_project = select(&fixture.candidate, fixture.options())
+        .unwrap()
+        .review()
+        .review_id()
+        .to_owned();
+    fixture.use_config_file();
+    let selected = select(&fixture.candidate, fixture.options()).unwrap();
+    assert_eq!(selected.review().review_id(), from_project);
+    let prepared = selected
+        .prepare(&fixture.candidate, &native::ManagedValues::new())
+        .unwrap();
+    prepared.assert_fresh(&fixture.candidate).unwrap();
+    let configured =
+        super::super::configuration(prepared.input(), "cccccccccccccccccccccccccccccccc").unwrap();
+    assert_eq!(
+        configured.containers()["web"]["Cmd"],
+        json!(["/bin/echo", "authored-canary", "$RAW"])
+    );
+}
+
+#[test]
+fn legacy_or_conflicting_hack_config_json_refuses_native_selection() {
+    for text in [
+        json!({"name":"acme-web"}).to_string(),
+        json!([{"schema_version":1}]).to_string(),
+        json!({"meta":{"schema_version":1}}).to_string(),
+        "{ invalid json".to_owned(),
+    ] {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.marker()).unwrap();
+        fs::write(fixture.project.join(".hack/hack.config.json"), &text).unwrap();
+        selection_refused(select(&fixture.candidate, fixture.options()));
+    }
+    // A native hack.config.json beside hack.project.json, or a legacy one.
+    for text in [basic().to_string(), json!({"name":"acme-web"}).to_string()] {
+        let fixture = Fixture::new();
+        fs::write(fixture.project.join(".hack/hack.config.json"), &text).unwrap();
+        selection_refused(select(&fixture.candidate, fixture.options()));
+    }
+    // A native hack.config.json beside authored Compose, or in .dev only.
+    let fixture = Fixture::new();
+    fixture.use_config_file();
+    fs::write(
+        fixture.project.join(".hack/docker-compose.yml"),
+        "services: {}\n",
+    )
+    .unwrap();
+    selection_refused(select(&fixture.candidate, fixture.options()));
+    let fixture = Fixture::new();
+    let config = fixture.use_config_file();
+    fs::create_dir(fixture.project.join(".dev")).unwrap();
+    fs::rename(&config, fixture.project.join(".dev/hack.config.json")).unwrap();
+    selection_refused(select(&fixture.candidate, fixture.options()));
+}
+
+#[test]
+fn symlinked_native_hack_config_json_refuses_without_following() {
+    let fixture = Fixture::new();
+    let target = fixture.root.join("elsewhere.json");
+    fs::write(&target, basic().to_string()).unwrap();
+    fs::remove_file(fixture.marker()).unwrap();
+    symlink(&target, fixture.project.join(".hack/hack.config.json")).unwrap();
+    selection_refused(select(&fixture.candidate, fixture.options()));
+}
+
+#[test]
+fn switching_native_file_after_selection_refuses_before_private_preparation() {
+    let fixture = Fixture::new();
+    let selected = select(&fixture.candidate, fixture.options()).unwrap();
+    fixture.use_config_file();
+    selection_refused(selected.prepare(&fixture.candidate, &native::ManagedValues::new()));
+
+    let fixture = Fixture::new();
+    let config = fixture.use_config_file();
+    let selected = select(&fixture.candidate, fixture.options()).unwrap();
+    fs::rename(&config, fixture.marker()).unwrap();
+    selection_refused(selected.prepare(&fixture.candidate, &native::ManagedValues::new()));
+}

@@ -236,6 +236,24 @@ function codes(report: NativePreflightReport, gate: "cli" | "runtime") {
 }
 
 const GRANT = { HACK_NATIVE_SHARED_SOURCE: "1" };
+test(
+  "preflight reviews the runtime when the project selects native",
+  async () => {
+    const f = await fixture({ services: { web: { image: IMAGE } } });
+    await writeFile(
+      join(f.projectDir, "hack.config.json"),
+      '{"name":"preflight-fixture","runtime":{"engine":"native"}}'
+    );
+    await f.review([]);
+    const result = await preflight(f, {
+      ...GRANT,
+      HACK_NATIVE_BINARY: join(f.root, "native-runtime"),
+      HACK_NATIVE_HOME: join(f.root, "native-home"),
+    });
+    expect(result.report.runtime_review.status).toBe("completed");
+  },
+  SPAWN_TIMEOUT_MS
+);
 
 test(
   "an unreportable service name retains the foreign-platform refusal",
@@ -978,7 +996,9 @@ test(
     });
     expect(
       (await cli(clean, ["doctor", "--native-preflight"], incompleteEnv)).stdout
-    ).toContain("native is selected without a candidate");
+    ).toContain(
+      "Install Hack with its bundled native runtime on Apple Silicon macOS"
+    );
   },
   SPAWN_TIMEOUT_MS
 );

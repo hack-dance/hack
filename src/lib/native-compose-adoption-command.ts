@@ -27,6 +27,7 @@ import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
 } from "./projects-registry.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { run } from "./shell.ts";
 
 /**
@@ -389,7 +390,7 @@ export async function tryLegacyComposeAdoptedCommand(
     });
   }
   assertAutostartAdoptionAllowed();
-  requireNativeComposeBackend({ backend: process.env.HACK_RUNTIME_BACKEND });
+  requireNativeComposeBackend({ backend: activeRuntimeEngine().engine });
   validate(options);
   const controller = new AbortController(),
     cancel = () => controller.abort();

@@ -11,6 +11,7 @@ pub mod model;
 pub mod network;
 pub mod process;
 pub mod routing;
+pub mod settings;
 mod sha256_guard;
 mod shape;
 mod validate;
@@ -255,6 +256,7 @@ fn compile_inner(bytes: &[u8], profiles: &[String]) -> Result<Compiled, Diagnost
         )
         .collect();
     let endpoint_uses = endpoint::uses(&project);
+    settings::validate(&project, &at)?;
     let plan = validate::lower(project, profiles, &at)?;
     let encoded = serde_json::to_vec(&plan).map_err(|_| at("encoding_failed", ""))?;
     let semantic_hash = format!("{:x}", crate::Hex(Sha256::digest(encoded)));
@@ -383,6 +385,21 @@ pub fn artifacts() -> Result<(String, String), serde_json::Error> {
         Workload::decl(&cfg),
         model::RuntimeEngine::decl(&cfg),
         model::RuntimeSettings::decl(&cfg),
+        settings::InternalSettings::decl(&cfg),
+        settings::OauthSettings::decl(&cfg),
+        settings::SessionMux::decl(&cfg),
+        settings::SessionsSettings::decl(&cfg),
+        settings::LogBackend::decl(&cfg),
+        settings::LogsSettings::decl(&cfg),
+        settings::ToolOsSettings::decl(&cfg),
+        settings::ToolSettings::decl(&cfg),
+        settings::AwsSso::decl(&cfg),
+        settings::GcloudAdc::decl(&cfg),
+        settings::AwsSsoRequirement::decl(&cfg),
+        settings::GcloudAdcRequirement::decl(&cfg),
+        settings::CommandRequirement::decl(&cfg),
+        settings::Requirement::decl(&cfg),
+        settings::NativeSettings::decl(&cfg),
         Project::decl(&cfg),
         Plan::decl(&cfg),
         Diagnostic::decl(&cfg),

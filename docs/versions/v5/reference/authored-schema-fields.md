@@ -20,6 +20,34 @@ when both files are native, or when a native document sits beside an authored
 `docker-compose.yml`, a legacy `hack.config.json` or `hack.toml` in `.hack/` or `.dev/`. Only
 `.hack/` holds a native document; `.dev/hack.config.json` is always legacy.
 
+## Project settings
+
+The native document carries the legacy `hack.config.json` settings under the same top-level names. They have the meaning they have in the legacy file. The compiler checks their shape and leaves them out of the plan, so they never change workload identity or the semantic hash.
+
+| Key | Shape |
+| --- | --- |
+| `runtime` | `{ engine: "compose" \| "native" }` |
+| `min_cli_version` | string. Required when `tools` or `requires` is set. |
+| `dev_host` | string |
+| `internal` | `{ dns?, tls?: boolean, extra_hosts?: { [host]: address } }` |
+| `oauth` | `{ enabled?: boolean, tld?: string }` |
+| `sessions` | `{ mux?: "auto" \| "tmux" \| "none" }` |
+| `logs` | `{ follow_backend?, snapshot_backend?: "compose" \| "loki", clear_on_down?: boolean, retention_period?: string }` |
+| `tools` | `{ [tool]: { bins (at least one), version?, install?, optional?, lose?, always?, os?: { [os]: { bins?, version?, install? } } } }` |
+| `requires` | `{ [name]: { kind: "aws-sso", profile, tools? } \| { kind: "gcloud-adc", tools? } \| { check, login, tools? } }`, where `check` and `login` are non-empty argument lists |
+| `native` | `{ sourceLimitMiB?: 1–512, startTimeoutSeconds?: 60–600 }` |
+| `localDirectories` | Up to 32 distinct relative paths with no `.` or `..` segments, not under `.git` or `.hack`, none inside another (the legacy rule) |
+
+Every settings object is strict: an unknown key is refused with `unknown_field`, and `null` is not a value. The only exceptions are maps keyed by names the user chooses, which are open in the legacy schema too: tool names in `tools`, OS names in `tools.<name>.os`, requirement names in `requires`, and host names in `internal.extra_hosts`.
+
+Not carried over:
+
+- `default_env_config` becomes `environment.default_overlay`.
+- `compose` start budgets are used while converting and then dropped.
+- `remotes` is unsupported in v5 and has no native key.
+
+Each of these three is refused as an unknown key in a native document.
+
 ## Project document
 
 [Machine schema](../../../packages/config-compiler/generated/hack.project.schema.json). Each pointer identifies a field declaration in that schema, including definitions and union variants.

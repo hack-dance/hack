@@ -23,6 +23,13 @@ pub(crate) fn project(document: &json::Document) -> Result<(), Diagnostic> {
     object(document, "")?;
     for key in [
         "runtime",
+        "internal",
+        "oauth",
+        "sessions",
+        "logs",
+        "tools",
+        "requires",
+        "native",
         "source",
         "environment",
         "worktree",
@@ -35,7 +42,7 @@ pub(crate) fn project(document: &json::Document) -> Result<(), Diagnostic> {
     ] {
         optional_object(document, &json::child("", key))?;
     }
-    for namespace in ["configs", "secrets"] {
+    for namespace in ["configs", "secrets", "tools", "requires"] {
         if let Some(entries) = document.value.get(namespace).and_then(Value::as_object) {
             for name in entries.keys() {
                 object(document, &json::child(&format!("/{namespace}"), name))?;

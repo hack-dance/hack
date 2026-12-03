@@ -42,6 +42,9 @@ type MenuAction = Box<dyn Fn(&mut HackApp, &mut Context<HackApp>)>;
 /// The inputs of the one expanded step.
 pub(super) struct StepInputs {
     path: JsonPath,
+    /// Text in a field the draft can't take yet (a port out of range).
+    /// Save waits while it's there; it lives and dies with these inputs.
+    pub(super) invalid: Option<String>,
     name: Entity<InputState>,
     command: Entity<InputState>,
     cwd: Entity<InputState>,
@@ -151,7 +154,6 @@ impl HackApp {
         }
         self.config.step_inputs = None;
         self.config.step_error = None;
-        self.config.step_invalid = None;
         cx.notify();
     }
 
@@ -185,6 +187,9 @@ impl HackApp {
                 }
                 if !focused {
                     inputs.shown[index].clone_from(value);
+                    if index == 3 {
+                        inputs.invalid = None;
+                    }
                 }
             }
             return;
@@ -218,7 +223,9 @@ impl HackApp {
                                 state.update(cx, |state, cx| state.set_value(shown, window, cx));
                             }
                         }
-                        app.config.step_invalid = None;
+                        if let Some(inputs) = app.config.step_inputs.as_mut() {
+                            inputs.invalid = None;
+                        }
                         cx.notify();
                         return;
                     }
@@ -245,14 +252,17 @@ impl HackApp {
                         2 => Field::Cwd(value.trim().to_owned()),
                         _ => match lifecycle::parse_port(&value) {
                             Some(port) => {
-                                app.config.step_invalid = None;
+                                if let Some(inputs) = app.config.step_inputs.as_mut() {
+                                    inputs.invalid = None;
+                                }
                                 Field::Port(port)
                             }
                             None => {
                                 // The draft keeps its port; Save waits until
                                 // this field holds a real one or is left.
-                                app.config.step_invalid =
-                                    Some("Use a port from 1 to 65535.".into());
+                                if let Some(inputs) = app.config.step_inputs.as_mut() {
+                                    inputs.invalid = Some("Use a port from 1 to 65535.".into());
+                                }
                                 cx.notify();
                                 return;
                             }
@@ -273,6 +283,7 @@ impl HackApp {
             cwd,
             port,
             shown: values,
+            invalid: None,
             _subs: subs,
         });
     }
@@ -299,7 +310,6 @@ impl HackApp {
                 _ => {
                     self.config.expanded = None;
                     self.config.step_inputs = None;
-                    self.config.step_invalid = None;
                 }
             }
         }
@@ -667,11 +677,7 @@ impl HackApp {
         };
         let name_error = self.config.step_error.clone().or_else(|| issue_at("name"));
         let command_error = issue_at("command");
-        let port_error = self
-            .config
-            .step_invalid
-            .clone()
-            .or_else(|| issue_at("singleton"));
+        let port_error = inputs.invalid.clone().or_else(|| issue_at("singleton"));
         let name_hint = (kind == DocKind::Native)
             .then_some(hack_desktop_core::config_edit::validate::NAME_HINT);
         let mut editor = div()

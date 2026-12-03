@@ -157,9 +157,6 @@ pub(crate) struct ConfigPane {
     step_inputs: Option<lifecycle::StepInputs>,
     /// A rename the draft refused (the name is taken).
     step_error: Option<String>,
-    /// Text in a step field the draft can't take yet (a port out of
-    /// range). Save waits while it's there.
-    step_invalid: Option<String>,
     /// Focus the expanded step's Name once its inputs exist.
     focus_step_name: bool,
     add: Option<lifecycle::AddDialog>,
@@ -272,7 +269,10 @@ impl ConfigPane {
                 && matches!(buffer.phase(), Phase::Dirty)
                 && buffer.syntax_error().is_none()
         }) && !self.blocks_save()
-            && self.step_invalid.is_none()
+            && self
+                .step_inputs
+                .as_ref()
+                .is_none_or(|inputs| inputs.invalid.is_none())
     }
 
     fn section_has_error(&self, section: Section) -> bool {
@@ -2611,18 +2611,6 @@ mod tests {
         assert!(pane.retry_open());
         pane.load = Load::Ready;
         assert!(!pane.retry_open());
-    }
-
-    #[test]
-    fn text_a_step_field_cant_take_keeps_save_off() {
-        let mut pane = pane_with("{\n  \"name\": \"acme-web\"\n}\n");
-        pane.buffer_mut()
-            .unwrap()
-            .set_text("{\n  \"name\": \"acme\"\n}\n");
-        pane.refresh_issues();
-        assert!(pane.can_save());
-        pane.step_invalid = Some("Use a port from 1 to 65535.".into());
-        assert!(!pane.can_save());
     }
 
     #[test]

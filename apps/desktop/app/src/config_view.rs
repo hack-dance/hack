@@ -94,6 +94,8 @@ enum Load {
     Missing,
     /// The file exists but isn't text the app can show.
     Unreadable(String),
+    /// The checkout has two native config files; nothing is opened.
+    Conflict(String),
     Ready,
 }
 
@@ -178,7 +180,11 @@ impl ConfigPane {
 
     /// No file is open yet: look again.
     fn retry_open(&self) -> bool {
-        self.load_task.is_none() && matches!(self.load, Load::Missing | Load::Unreadable(_))
+        self.load_task.is_none()
+            && matches!(
+                self.load,
+                Load::Missing | Load::Unreadable(_) | Load::Conflict(_)
+            )
     }
 
     fn buffer(&self) -> Option<&Buffer> {
@@ -337,6 +343,17 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 
 /// Open the first config file that exists. With none, the Missing result
 /// names `hack.config.json` in the project folder.
+/// Two native files in `.hack`: the CLI refuses the project rather than
+/// choosing one (`E_NATIVE_PROJECT_CONFLICT`), so Config refuses too.
+fn native_conflict(root: &Path) -> Option<String> {
+    let dir = root.join(CONFIG_DIR);
+    (dir.join(PROJECT_FILE).exists() && dir.join(CONFIG_FILE).exists()).then(|| {
+        format!(
+            "{CONFIG_DIR} has both {PROJECT_FILE} and {CONFIG_FILE}. Hack won't pick one; keep one of them."
+        )
+    })
+}
+
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
     for (path, format) in candidates(root) {
         match Buffer::open(&path, format) {
@@ -433,6 +450,12 @@ impl HackApp {
     fn open_config(&mut self, cx: &mut Context<Self>) {
         let root = self.config.selection.root.clone();
         if !self.live || root.as_os_str().is_empty() {
+            return;
+        }
+        if let Some(conflict) = native_conflict(&root) {
+            self.config.load = Load::Conflict(conflict);
+            self.config.editor = None;
+            cx.notify();
             return;
         }
         // A clean draft for a link that now leads elsewhere is simply read
@@ -922,6 +945,12 @@ impl HackApp {
         let body = match self.config.load.clone() {
             Load::Loading => config_loading(&self.instance_label(), ui),
             Load::Missing => self.config_missing(ui, cx),
+            Load::Conflict(message) => {
+                state_block("Two config files", "Hack config can't be chosen", ui)
+                    .child(error_line(message, ui))
+                    .child(muted("Running copies keep the last good config.", ui))
+                    .into_any_element()
+            }
             Load::Unreadable(message) => state_block("Can't read", "Hack config can't be read", ui)
                 .child(error_line(message, ui))
                 .child(muted("Running copies keep the last good config.", ui))
@@ -2447,6 +2476,21 @@ mod tests {
         // Nothing on disk: the draft stays reachable to show it was deleted.
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(cached_file(&root, cached), Some(toml));
+    }
+
+    #[test]
+    fn two_native_files_are_a_conflict_not_a_choice() {
+        let root = std::env::temp_dir().join(format!(
+            "hack-config-conflict-{}-{}",
+            std::process::id(),
+            next_read()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        std::fs::write(root.join(".hack/hack.project.json"), "{}\n").unwrap();
+        assert_eq!(native_conflict(&root), None);
+        std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
+        assert!(native_conflict(&root).unwrap().contains("both"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -3,6 +3,10 @@ import { chmod, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  inspectLegacyComposeAdoptionSelection,
+  LegacyComposeAdoptionSelectionError,
+} from "../src/lib/native-compose-adoption-marker.ts";
+import {
   type NativeComposeGenerationStore,
   openNativeComposeGenerationStore,
 } from "../src/lib/native-compose-generation.ts";
@@ -10,9 +14,13 @@ import {
   NativeComposeDirectoryModeError,
   NativeComposeGenerationError,
 } from "../src/lib/native-compose-private-state.ts";
+import { ensureHackDirGitignore } from "../src/lib/project-env-config.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
-// HACK-2857: a default Ubuntu umask (002) makes new project folders 775.
+// HACK-2857: a default Ubuntu umask (002) makes a user's new folders 775.
+// Project folders stay strict (no group or world write); every refusal names
+// the folder and the command that fixes it, and Hack's own folders are never
+// created group-writable.
 let savedUmask = 0;
 const roots: string[] = [];
 const stores: NativeComposeGenerationStore[] = [];
@@ -25,18 +33,21 @@ afterEach(async () => {
   await Promise.all(stores.splice(0).map((store) => store.close()));
   process.umask(savedUmask);
   for (const root of roots.splice(0)) {
-    await chmod(root, 0o700).catch(() => undefined);
     await rm(root, { recursive: true, force: true });
   }
 });
 
-/** A native project created entirely under umask 002, as a user's shell would. */
-async function project(): Promise<string> {
-  const parent = await realpath(
+async function parent(): Promise<string> {
+  const dir = await realpath(
     await mkdtemp(join(tmpdir(), "native-compose-umask-"))
   );
-  roots.push(parent);
-  const root = join(parent, "acme-web");
+  roots.push(dir);
+  return dir;
+}
+
+/** A native project created by the user's shell under umask 002 (775 folders). */
+async function project(name = "acme-web"): Promise<string> {
+  const root = join(await parent(), name);
   await mkdir(join(root, ".hack"), { recursive: true });
   await Bun.write(
     join(root, ".hack", "hack.project.json"),
@@ -70,70 +81,101 @@ async function refusal(promise: Promise<unknown>): Promise<Error> {
   throw new Error("expected a directory mode refusal");
 }
 
-test("group-writable project folders open the store; Hack's own state stays 700", async () => {
+/** Run the command quoted in a refusal through the shell, as a user would. */
+function runPrintedFix(message: string): void {
+  const command = message.slice(
+    message.indexOf("`") + 1,
+    message.lastIndexOf("`")
+  );
+  const run = spawnSyncBounded(["sh", "-c", command]);
+  expect(run.exitCode).toBe(0);
+}
+
+test("group-writable project folders are refused with the folder and its fix", async () => {
   const root = await project();
   expect(await modeOf(root)).toBe(0o775);
-  expect(await modeOf(join(root, ".hack"))).toBe(0o775);
-  const store = await open(root);
-  await store.close();
+  const rootRefusal = await refusal(open(root));
+  expect(rootRefusal.message).toContain(`Project folder ${root} `);
+  expect(rootRefusal.message).toContain("(mode 775)");
+  expect(rootRefusal.message).toContain(`chmod go-w ${root}`);
+  runPrintedFix(rootRefusal.message);
+  expect(await modeOf(root)).toBe(0o755);
+
+  const hackDir = join(root, ".hack");
+  const hackRefusal = await refusal(open(root));
+  expect(hackRefusal.message).toContain(`Project folder ${hackDir} `);
+  runPrintedFix(hackRefusal.message);
+
+  await (await open(root)).close();
   stores.length = 0;
+  // Folders Hack creates are owner-only whatever the umask.
   for (const owned of [".hack/.internal", ".hack/.internal/native-compose"]) {
     expect(await modeOf(join(root, owned))).toBe(0o700);
   }
-  // Saved-mode reopen (ps/down) and a recheck after reopening also accept 775.
   await open(root, "saved");
 });
 
-test("a world-writable project folder still refuses and names the path and fix", async () => {
+test("a mode change after the store opened is refused with the same named fix", async () => {
   const root = await project();
-  await chmod(root, 0o777);
-  const error = await refusal(open(root));
-  expect(error.message).toContain(root);
-  expect(error.message).toContain("chmod o-w");
-  expect(error.message).toContain("777");
+  await chmod(root, 0o755);
+  await chmod(join(root, ".hack"), 0o755);
+  const store = await open(root);
+  await chmod(root, 0o775);
+  const error = await refusal(store.loadCurrent());
+  expect(error.message).toContain(`Project folder ${root} `);
+  expect(error.message).toContain("chmod go-w");
 });
 
 test("Hack's own directories keep the strict checks with a named fix", async () => {
   const root = await project();
+  await chmod(root, 0o755);
+  await chmod(join(root, ".hack"), 0o755);
   await (await open(root)).close();
   stores.length = 0;
   const internal = join(root, ".hack", ".internal");
   await chmod(internal, 0o775);
   const shared = await refusal(open(root, "saved"));
-  expect(shared.message).toContain(internal);
-  expect(shared.message).toContain("chmod go-w");
-  await chmod(internal, 0o700);
+  expect(shared.message).toContain(`Hack directory ${internal} `);
+  runPrintedFix(shared.message);
   const owned = join(internal, "native-compose");
   await chmod(owned, 0o770);
   const privateRefusal = await refusal(open(root, "saved"));
   expect(privateRefusal.message).toContain(owned);
   expect(privateRefusal.message).toContain("chmod 700");
-  await chmod(owned, 0o700);
+  runPrintedFix(privateRefusal.message);
   await open(root, "saved");
 });
 
-test("the printed chmod quotes a path with an apostrophe for the shell", async () => {
-  const parent = await realpath(
-    await mkdtemp(join(tmpdir(), "native-compose-umask-"))
-  );
-  roots.push(parent);
-  const root = join(parent, "it's acme");
-  await mkdir(join(root, ".hack"), { recursive: true });
-  await Bun.write(
-    join(root, ".hack", "hack.project.json"),
-    JSON.stringify({ schema_version: 1, name: "acme-web" })
-  );
-  await chmod(root, 0o777);
+test("the printed fix quotes a folder name with an apostrophe for the shell", async () => {
+  const root = await project("it's acme");
   const error = await refusal(open(root));
   expect(error.message).toContain(
-    `chmod o-w '${root.replaceAll("'", "'\\''")}'`
+    `chmod go-w '${root.replaceAll("'", "'\\''")}'`
   );
-  const command = error.message.slice(
-    error.message.indexOf("`") + 1,
-    error.message.lastIndexOf("`")
-  );
-  const run = spawnSyncBounded(["sh", "-c", command]);
-  expect(run.exitCode).toBe(0);
-  expect((await stat(root)).mode & 0o777).toBe(0o775);
-  await open(root);
+  runPrintedFix(error.message);
+  expect(await modeOf(root)).toBe(0o755);
+});
+
+test("legacy adoption selection keeps the folder and its fix in the refusal", async () => {
+  const root = join(await parent(), "acme-web");
+  await mkdir(join(root, ".hack", ".internal", "legacy-compose-adoption-v1"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await chmod(root, 0o775);
+  try {
+    await inspectLegacyComposeAdoptionSelection({ projectRoot: root });
+    throw new Error("expected a refusal");
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(LegacyComposeAdoptionSelectionError);
+    expect((error as Error).message).toContain(`Project folder ${root} `);
+    expect((error as Error).message).toContain("chmod go-w");
+  }
+});
+
+test("Hack creates .hack without group write under umask 002", async () => {
+  const root = join(await parent(), "acme-web");
+  await mkdir(root, { mode: 0o755 });
+  await ensureHackDirGitignore({ projectDir: join(root, ".hack") });
+  expect(await modeOf(join(root, ".hack"))).toBe(0o755);
 });

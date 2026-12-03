@@ -24,7 +24,7 @@ import {
 } from "./native-compose-inputs.ts";
 import {
   type HeldDirectory,
-  holdDirectory,
+  holdProjectDirectory,
   recheckDirectories,
   sameFile,
 } from "./native-compose-private-state.ts";
@@ -88,7 +88,7 @@ async function fileSource(opts: {
   for (const part of parts.slice(0, -1)) {
     parent = join(parent, part);
     if (!opts.directories.some((held) => held.path === parent)) {
-      opts.directories.push(await holdDirectory(parent, false));
+      opts.directories.push(await holdProjectDirectory(parent));
     }
   }
   return await holdNativeComposeFile({
@@ -283,7 +283,7 @@ export async function acquireNativeComposeFileSources(opts: {
     }
     assertNativeComposeFileSubset(prepared.input);
     await checkAuthority();
-    const checkout = await holdDirectory(prepared.projectRoot, false);
+    const checkout = await holdProjectDirectory(prepared.projectRoot);
     directories.push(checkout);
     if (!sameFile(checkout.info, binding.checkout)) {
       return refuseNativeComposeFile();

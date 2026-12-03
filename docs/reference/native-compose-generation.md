@@ -13,14 +13,17 @@ Preparation runs inside `withMutation`. `reserveGeneration` allocates a random
 generation ID before rendering so the renderer can stamp reserved labels. `publish`
 checks that reservation, reserved delivery identity and the document budget, then
 synchronizes one private immutable `compose.json` and its manifest. Directory
-permissions are `0700`; private files are `0600`. The user's checkout root and `.hack`
-directory are project directories: they must be owned by the user and not
-world-writable, but group write is allowed (umask 002 makes them 775). Group
-members who can write them can already rewrite the authored project file, which
-Hack trusts as code, so a stricter mode would protect nothing more.
-`.hack/.internal` must have no group or world write, and every store directory
-Hack creates is `0700`. A refusal names the directory, its mode and the
-`chmod` that fixes it. Current/pending receipts anchor
+permissions are `0700`; private files are `0600`. The user's checkout root,
+`.hack`, Git checkout directories and file-source folders must be owned by
+the user and writable only by them: no group or world write. Group write is
+not accepted because the store writes its private files by path. Another user
+who could write the project folder could swap `.hack/.internal` for a link
+between Hack's check and its write, and redirect those writes. `.hack/.internal`
+must also have no group or world write, and every store directory Hack creates
+is `0700`. Hack creates `.hack` as `0755` and `.hack/.internal` and its
+contents as `0700` whatever the umask, so only folders that existed before
+Hack can need fixing. A refusal names the folder, its mode and the `chmod`
+that fixes it. Current/pending receipts anchor
 the exact manifest and document device, inode and digest. Input revisions and
 document digests stay in private files. The private generation handle exposes its
 non-enumerable immutable input revision only for saved down-hook binding validation; public

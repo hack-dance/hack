@@ -97,6 +97,7 @@ import {
   holdDirectory,
   holdProjectDirectory,
   keys,
+  NativeComposeDirectoryModeError,
   NativeComposeGenerationError,
   privateDirectory,
   privateIgnore,
@@ -358,6 +359,10 @@ function translate(
         ? "E_LEGACY_ADOPTION_DEADLINE"
         : "E_LEGACY_ADOPTION_STATE"
     );
+    if (error instanceof NativeComposeDirectoryModeError) {
+      // Keep the folder and the chmod that fixes it.
+      translated.message = error.message;
+    }
     const diagnostic = legacyComposeOrderedRefusal(error);
     if (diagnostic) {
       attachLegacyComposeOrderedRefusal(translated, diagnostic);

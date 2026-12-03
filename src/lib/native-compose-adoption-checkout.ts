@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { isRecord } from "./guards.ts";
 import {
   type HeldDirectory,
-  holdDirectory,
+  holdProjectDirectory,
   recheckDirectories,
 } from "./native-compose-private-state.ts";
 import { readNativeConfigImportSourceFile } from "./native-config-import-inputs.ts";
@@ -79,7 +79,7 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
     const markerPath = join(opts.projectRoot, ".git");
     const marker = await lstat(markerPath);
     if (marker.isDirectory()) {
-      const held = await holdDirectory(markerPath, false);
+      const held = await holdProjectDirectory(markerPath);
       directories.push(held);
       return capability({
         identity: identity(held.info),
@@ -108,7 +108,7 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
       location.commonDir,
       location.primaryRoot,
     ]) {
-      directories.push(await holdDirectory(path, false));
+      directories.push(await holdProjectDirectory(path));
     }
     const [admin, common, primary] = directories;
     if (!(admin && common && primary)) {

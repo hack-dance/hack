@@ -30,10 +30,12 @@ export type HeldDirectory = {
   readonly info: Stats;
   readonly private: boolean;
   /**
-   * A user-owned project directory (checkout root, `.hack`). Its mode is the
-   * user's choice: group write is allowed, world write is not. Group members
-   * who can write it can already rewrite the authored project file, which is
-   * trusted as code, so refusing group write here protects nothing extra.
+   * A user-owned project folder (checkout root, `.hack`). It gets the same
+   * strict mode check as Hack's own directories (no group or world write);
+   * the flag only selects the refusal wording. Group write is not accepted:
+   * Hack writes its private state by path, so another user who can write the
+   * project folder could swap `.hack/.internal` for a link between a check
+   * and a write and redirect those writes.
    */
   readonly project?: boolean;
 };
@@ -424,10 +426,8 @@ function refuse(): never {
   throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_STATE");
 }
 
-/** Write bits a held directory may carry: world never, group only for project directories. */
-function forbiddenWrite(project: boolean): number {
-  return project ? 0o002 : 0o022;
-}
+/** No held directory may be writable by group or others. */
+const FORBIDDEN_WRITE = 0o022;
 
 /**
  * A directory whose only fault is its mode. The message names the path and the
@@ -444,8 +444,8 @@ export class NativeComposeDirectoryModeError extends NativeComposeGenerationErro
     const quoted = quoteShellWord(opts.path);
     const messages = {
       private: `Hack's private state directory ${opts.path} has mode ${octal}; it must be 700. Run \`chmod 700 ${quoted}\` and retry.`,
-      project: `Project directory ${opts.path} is writable by all users (mode ${octal}). Run \`chmod o-w ${quoted}\` and retry.`,
-      shared: `Hack directory ${opts.path} is writable by other users (mode ${octal}). Run \`chmod go-w ${quoted}\` and retry.`,
+      project: `Project folder ${opts.path} is writable by other users (mode ${octal}); Hack needs it writable only by you. Run \`chmod go-w ${quoted}\` and retry.`,
+      shared: `Hack directory ${opts.path} is writable by other users (mode ${octal}); it must be writable only by you. Run \`chmod go-w ${quoted}\` and retry.`,
     } as const;
     this.message = messages[opts.kind];
   }
@@ -489,7 +489,7 @@ function fileSafe(info: Stats, limit: number): boolean {
     info.size <= limit
   );
 }
-/** Hold a user-owned project directory (checkout root or `.hack`); see {@link HeldDirectory.project}. */
+/** Hold a user-owned project folder (checkout root or `.hack`) with the strict check and project wording; see {@link HeldDirectory.project}. */
 export async function holdProjectDirectory(
   path: string
 ): Promise<HeldDirectory> {
@@ -548,13 +548,18 @@ export async function recheckDirectories(
     if (
       !(named.isDirectory() && sameFile(named, held.info)) ||
       named.uid !== process.getuid?.() ||
-      (named.mode & forbiddenWrite(held.project === true)) !== 0 ||
-      (held.private && (named.mode & 0o777) !== 0o700) ||
       (!canonicalCoveredByDescendant(held, directories) &&
         (await realpath(held.path)) !== held.path)
     ) {
       refuse();
     }
+    // The same identity whose mode changed since it was held: name the fix.
+    requireDirectoryMode({
+      path: held.path,
+      mode: named.mode,
+      privateDirectory: held.private,
+      project: held.project === true,
+    });
   }
 }
 function requireDirectoryMode(opts: {
@@ -566,7 +571,7 @@ function requireDirectoryMode(opts: {
   if (opts.privateDirectory && (opts.mode & 0o777) !== 0o700) {
     throw new NativeComposeDirectoryModeError({ ...opts, kind: "private" });
   }
-  if ((opts.mode & forbiddenWrite(opts.project)) !== 0) {
+  if ((opts.mode & FORBIDDEN_WRITE) !== 0) {
     throw new NativeComposeDirectoryModeError({
       ...opts,
       kind: opts.project ? "project" : "shared",

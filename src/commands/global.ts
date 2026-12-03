@@ -1127,6 +1127,10 @@ async function warnIfSessionsMuxUnavailable(): Promise<void> {
   }
 }
 
+/** The one line `hack global install` prints when no docker executable is on PATH. */
+export const DOCKER_STEPS_SKIPPED_MESSAGE =
+  "Docker is not installed, so the Docker steps (networks, proxy, DNS and logging containers) were skipped. Native projects do not need them; for Compose projects, install Docker and rerun hack global install.";
+
 async function globalInstall(installBrewDeps: boolean): Promise<number> {
   if (resolveNativeRuntimeSelection()) {
     logger.error({
@@ -1150,6 +1154,11 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
   const s = spinner();
   await ensureOptionalInstallDependencies({ spinner: s, installBrewDeps });
   await warnIfSessionsMuxUnavailable();
+  if (!Bun.which("docker")) {
+    // HACK-2883: a native-only user has no Docker; the rest is Docker-only.
+    logger.info({ message: DOCKER_STEPS_SKIPPED_MESSAGE });
+    return 0;
+  }
   const useStaticIps = await ensureGlobalDockerNetworks({ spinner: s });
   const paths = getGlobalPaths();
   const logging = await settleGlobalLoggingSetting({ paths });

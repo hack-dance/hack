@@ -378,6 +378,18 @@ test.skipIf(!supported)(
       ]);
       expect(upgraded.stderr.toString()).toBe("");
       expect(upgraded.exitCode).toBe(0);
+      expect(JSON.parse(manage(["status"]).stdout.toString())).toMatchObject({
+        selected: "5.0.0-next.2",
+        native_home: selectedHome,
+      });
+      const afterUpgrade = Bun.spawnSync([launcher, "hello"], {
+        env: { ...nativeEnv, HACK_NATIVE_HOME: selectedHome },
+        timeout: 30_000,
+      });
+      expect(afterUpgrade.exitCode).toBe(0);
+      expect(afterUpgrade.stdout.toString()).toContain(
+        `selectors:${channel}/versions/5.0.0-next.2/bundle/hack-native:${selectedHome}:<absent>`
+      );
       expect(manage(["rollback"]).stdout.toString()).toContain(
         '"selected":"5.0.0-next.1"'
       );

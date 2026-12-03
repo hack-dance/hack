@@ -800,12 +800,19 @@ impl CliRunner {
     /// # Errors
     /// Any [`RunError`], including a malformed version or invalid envelope.
     pub fn version(&self, timeout: Duration) -> Result<String, RunError> {
+        self.version_selection(timeout).map(|(version, _)| version)
+    }
+
+    pub(crate) fn version_selection(
+        &self,
+        timeout: Duration,
+    ) -> Result<(String, Option<String>), RunError> {
         let started = Instant::now();
         let (stdout, stderr, code) = self.run_raw(&["version", "--json"], None, timeout)?;
         if code == Some(0)
             && let Some(version) = parse_version(&stdout)
         {
-            return Ok(version);
+            return Ok((version, None));
         }
         let invalid = || RunError::BadJson {
             error: "expected a Hack version".into(),
@@ -815,7 +822,15 @@ impl CliRunner {
             Ok(data) => data["version"]
                 .as_str()
                 .filter(|v| semver::Version::parse(v).is_ok())
-                .map(str::to_owned)
+                .map(|v| {
+                    (
+                        v.to_owned(),
+                        data["backend"]
+                            .as_str()
+                            .filter(|b| matches!(*b, "compose" | "native"))
+                            .map(str::to_owned),
+                    )
+                })
                 .ok_or_else(invalid),
             Err(RunError::Cli(error))
                 if error.code == "E_USAGE" && error.message.contains("--json") =>
@@ -828,10 +843,12 @@ impl CliRunner {
                 if code != Some(0) {
                     return Err(RunError::Exit { code, stderr });
                 }
-                parse_version(&stdout).ok_or_else(|| RunError::BadJson {
-                    error: "expected a Hack version".into(),
-                    stdout_head: head(&stdout),
-                })
+                parse_version(&stdout)
+                    .map(|v| (v, None))
+                    .ok_or_else(|| RunError::BadJson {
+                        error: "expected a Hack version".into(),
+                        stdout_head: head(&stdout),
+                    })
             }
             Err(error) => Err(error),
         }

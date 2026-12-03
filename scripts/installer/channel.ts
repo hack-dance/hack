@@ -119,6 +119,10 @@ export const REVIEWED_PREDECESSORS: readonly string[] = [
   "7594992d32a757631497b4b6f03e1129a19ede573d67840d6761ccf8298f9c58",
   "f2ac8989e4ffca8974cf17ee752240057f79e6a085d7ea1a4bfef4595b5686a3",
   "a04ce7cc98266dbac2b4b0599b17a84868d530bd8b89f4a1f97b53c678e50986",
+  // 5.0.0-next.35: darwin-arm64, then linux-x86_64 and linux-arm64
+  "231153d3e6d27db12d42a1019abdeedff0a981072a571f3b5966e79d51b5f872",
+  "95adb0550a8da554c13b8a676e8ea15718a7bedca7be0f522ce0ab8344770a73",
+  "a11036a7742335069e24c0ec0189dc559782902d21ac22d467136efd427a0432",
 ];
 export const launcherBytes = () =>
   Buffer.from(
@@ -181,9 +185,40 @@ function atomicJson(
 ) {
   atomicFile(path, jsonBytes(value), 0o600, checkpoint);
 }
+/** A legacy/owning version has just its receipt hash. Shared releases also keep
+ * the original owner in the selection, so reinstalling a missing bundle can
+ * recover its binding before that bundle's receipt is available again. */
+type InstalledReceipt = string | { sha256: string; home_owner: string };
+
+function receiptHash(entry: InstalledReceipt): string {
+  return typeof entry === "string" ? entry : entry.sha256;
+}
+
+function readInstalledReceipt(
+  value: unknown,
+  version: string
+): InstalledReceipt {
+  if (typeof value === "string") {
+    requireThat(SHA256.test(value), "Malformed receipt hash.");
+    return value;
+  }
+  const entry = object(value);
+  exact(entry, ["sha256", "home_owner"]);
+  requireThat(
+    typeof entry.sha256 === "string" && SHA256.test(entry.sha256),
+    "Malformed receipt hash."
+  );
+  requireThat(
+    typeof entry.home_owner === "string" &&
+      compareCandidateVersions(entry.home_owner, version) < 0,
+    "Invalid native home owner."
+  );
+  return { sha256: entry.sha256, home_owner: entry.home_owner };
+}
+
 interface State {
   schema: string;
-  installed: Record<string, string>;
+  installed: Record<string, InstalledReceipt>;
   selected: string | null;
   previous: string | null;
 }
@@ -239,6 +274,7 @@ export class Channel {
   private readonly hooks: Hooks;
   private readonly request?: ManagerRequest;
   private missing = new Set<string>();
+  private missingSelectedOwner?: string;
   constructor(
     root: string,
     source: string,
@@ -531,7 +567,8 @@ export class Channel {
     const state = privateJson(this.path(".selection.json"));
     exact(state, ["schema", "installed", "selected", "previous"]);
     requireThat(
-      state.schema === "hack.prerelease-selection/v1",
+      state.schema === "hack.prerelease-selection/v1" ||
+        state.schema === "hack.prerelease-selection/v2",
       "Malformed selection receipt."
     );
     const installed = object(state.installed);
@@ -539,28 +576,47 @@ export class Channel {
       Object.keys(installed).length <= 256,
       "Too many candidate versions."
     );
-    const validated: Record<string, string> = Object.create(null);
+    const validated: Record<string, InstalledReceipt> = Object.create(null);
     const verified = new Map<
       string,
       { readonly directory: string; readonly checksum: string }
     >();
     const present = new Set(readdirSync(this.path("versions")));
     const missing = new Set<string>();
-    for (const [version, checksum] of Object.entries(installed)) {
+    let missingSelectedOwner: string | undefined;
+    for (const [version, value] of Object.entries(installed)) {
       candidateVersion(version);
       requireThat(
-        typeof checksum === "string" && SHA256.test(checksum),
-        "Malformed receipt hash."
+        typeof value === "string" ||
+          state.schema === "hack.prerelease-selection/v2",
+        "Malformed selection receipt."
       );
+      const entry = readInstalledReceipt(value, version);
+      const owner = typeof entry === "string" ? version : entry.home_owner;
+      if (
+        typeof entry !== "string" &&
+        (present.has(version) || state.selected === version)
+      ) {
+        requireThat(
+          !composeOnly(this.platform) &&
+            typeof installed[owner] === "string" &&
+            present.has(owner),
+          `Native data belongs to retained version ${owner}. Restore its original version directory before continuing.`
+        );
+      }
       if (!present.has(version)) {
         missing.add(version);
+        if (version === state.selected && typeof entry !== "string") {
+          missingSelectedOwner = owner;
+        }
         continue;
       }
+      const checksum = receiptHash(entry);
       verified.set(version, {
-        directory: this.verifyVersion(version, checksum),
+        directory: this.verifyVersion(version, checksum, owner),
         checksum,
       });
-      validated[version] = checksum;
+      validated[version] = entry;
     }
     for (const key of ["selected", "previous"]) {
       requireThat(
@@ -621,6 +677,7 @@ export class Channel {
       this.requireSelectionRepair(selected, retainedPrevious);
     }
     this.missing = missing;
+    this.missingSelectedOwner = missingSelectedOwner;
     this.state = {
       schema: state.schema,
       installed: validated,
@@ -649,18 +706,39 @@ export class Channel {
         "."
     );
   }
-  verifyVersion(version: string, checksum: string) {
+  verifyVersion(version: string, checksum: string, expectedOwner?: string) {
     const directory = this.path(`versions/${version}`);
     owned(directory, true, 0o700);
+    const entries = readdirSync(directory).sort();
     requireThat(
-      sameJson(
-        readdirSync(directory).sort(),
-        ["bundle", ...versionHomes(this.platform), ".receipt.json"].sort()
-      ),
+      entries.includes(".receipt.json"),
       "Incomplete or foreign version installation."
     );
     const path = join(directory, ".receipt.json");
     const receipt = privateJson(path);
+    const shared = receipt.schema === "hack.prerelease-version/v2";
+    const owner = shared ? receipt.home_owner : version;
+    requireThat(
+      typeof owner === "string" &&
+        (!shared ||
+          (!composeOnly(this.platform) &&
+            compareCandidateVersions(owner, version) < 0)) &&
+        (expectedOwner === undefined || expectedOwner === owner),
+      "Candidate native home owner changed."
+    );
+    const homeDirectory = this.path(`versions/${owner}`);
+    owned(homeDirectory, true, 0o700);
+    requireThat(
+      sameJson(
+        entries,
+        [
+          "bundle",
+          ...(shared ? [] : versionHomes(this.platform)),
+          ".receipt.json",
+        ].sort()
+      ),
+      "Incomplete or foreign version installation."
+    );
     requireThat(
       digest(path) === checksum,
       "Candidate installation receipt changed."
@@ -671,9 +749,10 @@ export class Channel {
       "archive_sha256",
       "checksums",
       "homes",
+      ...(shared ? ["home_owner"] : []),
     ]);
     requireThat(
-      receipt.schema === "hack.prerelease-version/v1" &&
+      (shared || receipt.schema === "hack.prerelease-version/v1") &&
         typeof receipt.archive_sha256 === "string" &&
         SHA256.test(receipt.archive_sha256),
       "Malformed version receipt."
@@ -691,13 +770,20 @@ export class Channel {
     const homes = object(receipt.homes);
     exact(homes, versionHomes(this.platform));
     for (const name of versionHomes(this.platform)) {
-      const info = owned(join(directory, name), true, 0o700);
+      const info = owned(join(homeDirectory, name), true, 0o700);
       requireThat(
         sameJson(homes[name], { device: info.dev, inode: info.ino }),
         "Candidate home identity changed."
       );
     }
     return directory;
+  }
+  private homeOwner(version: string): string {
+    const entry = this.state.installed[version];
+    return entry && typeof entry !== "string" ? entry.home_owner : version;
+  }
+  nativeHome(version: string): string {
+    return this.path(`versions/${this.homeOwner(version)}/native-home`);
   }
   environment(version: string, backend = "native"): NodeJS.ProcessEnv {
     const environment: NodeJS.ProcessEnv = {
@@ -711,13 +797,13 @@ export class Channel {
       return environment;
     }
     Reflect.deleteProperty(environment, "HACK_GLOBAL_CONFIG_PATH");
-    const selectedHome = this.path(`versions/${version}/native-home`);
+    const selectedHome = this.nativeHome(version);
     return {
       ...environment,
       HACK_RUNTIME_BACKEND: "native",
       HACK_NATIVE_BINARY: this.path(`versions/${version}/bundle/hack-native`),
       HACK_NATIVE_HOME: selectedHome,
-      HACK_HOME: this.path(`versions/${version}/cli-home`),
+      HACK_HOME: this.path(`versions/${this.homeOwner(version)}/cli-home`),
     };
   }
   requireQuiescent(version: string | null, managerUpgrade = false) {
@@ -725,9 +811,13 @@ export class Channel {
       return;
     }
     this.validate(managerUpgrade);
-    const checksum = this.state.installed[version];
-    requireThat(checksum, "Unknown candidate version.");
-    const directory = this.verifyVersion(version, checksum);
+    const entry = this.state.installed[version];
+    requireThat(entry, "Unknown candidate version.");
+    const directory = this.verifyVersion(
+      version,
+      receiptHash(entry),
+      this.homeOwner(version)
+    );
     this.signatures(join(directory, "bundle"));
     if (this.hooks.quiescence) {
       this.hooks.quiescence(directory, this.environment(version));
@@ -744,7 +834,7 @@ export class Channel {
         [
           join(directory, "bundle/hack-native"),
           "--candidate-root",
-          join(directory, "native-home"),
+          this.nativeHome(version),
           "runtime",
           action,
           "--json",
@@ -769,7 +859,7 @@ export class Channel {
         "Candidate runtime is active or ambiguous; selection preserved."
       );
       if (status.phase === "uninitialized") {
-        this.requireSetupOnlyHome(directory);
+        this.requireSetupOnlyHome(directory, this.nativeHome(version));
       }
       this.validate(managerUpgrade);
     }
@@ -777,8 +867,7 @@ export class Channel {
   /** Setup artifacts alone own no VM. Unknown uninitialized state remains a
    * refusal, including old executors that cannot prove the setup-only predicate.
    */
-  private requireSetupOnlyHome(directory: string) {
-    const home = join(directory, "native-home");
+  private requireSetupOnlyHome(directory: string, home: string) {
     if (readdirSync(home).length === 0) {
       return;
     }
@@ -824,9 +913,21 @@ export class Channel {
     const { selected } = this.state;
     return selected !== null && this.missing.has(selected) ? null : selected;
   }
+  /** If the selected bundle is missing, another installed executor must still
+   * establish quiescence for its retained home before repair or rollback. */
+  private selectedExecutor(): string | null {
+    if (!this.missingSelectedOwner) {
+      return this.presentSelection();
+    }
+    const executor = this.newestVersions().find(
+      (version) => this.homeOwner(version) === this.missingSelectedOwner
+    );
+    requireThat(executor, "Missing native home owner.");
+    return executor;
+  }
   select(version: string | null) {
     const current = this.presentSelection();
-    this.requireQuiescent(current);
+    this.requireQuiescent(this.selectedExecutor());
     if (version !== null) {
       this.requireQuiescent(version);
     }
@@ -846,6 +947,27 @@ export class Channel {
     }
     atomicJson(this.path(".selection.json"), state, this.hooks.checkpoint);
     this.state = state;
+  }
+  private newestVersions(): string[] {
+    return Object.keys(this.state.installed).sort((a, b) =>
+      compareCandidateVersions(b, a)
+    );
+  }
+  /** A shared home may have moved to a newer provider pin. Inspect it with
+   * the selected executor (or the last selected one after deselection). */
+  private requireAllQuiescent(managerUpgrade = false) {
+    const seen = new Set<string>();
+    for (const version of [
+      this.selectedExecutor(),
+      this.state.previous,
+      ...this.newestVersions(),
+    ]) {
+      if (version === null || seen.has(this.homeOwner(version))) {
+        continue;
+      }
+      this.requireQuiescent(version, managerUpgrade);
+      seen.add(this.homeOwner(version));
+    }
   }
   /** Read-only by default; applying retains the complete channel and user homes for rollback. */
   uninstall(apply = false) {
@@ -868,9 +990,7 @@ export class Channel {
     if (!apply) {
       return { ...plan, applied: false };
     }
-    for (const version of plan.versions) {
-      this.requireQuiescent(version);
-    }
+    this.requireAllQuiescent();
     this.validate();
     const current = owned(this.root, true, 0o700);
     requireThat(
@@ -936,7 +1056,8 @@ export class Channel {
       digest(this.path("manager")) === digest(this.source),
       "Retained manager differs from this installer; use the retained manager (hack-next --manager), or replace it first: run this installer with --root <channel root> upgrade-manager. A separate --root also works."
     );
-    this.requireQuiescent(current);
+    const quiesceVersion = this.selectedExecutor();
+    this.requireQuiescent(quiesceVersion);
     // The exclusive manager lock excludes another installer. A killed download's
     // private stage is disposable; published versions and user homes are not.
     for (const name of readdirSync(this.root)) {
@@ -964,17 +1085,30 @@ export class Channel {
         platform: this.platform,
         signatures: (bundle) => this.signatures(bundle),
       });
+      // An upgrade inherits the selected lineage, including a legacy installation
+      // that already owns data. Independent old installations stay independent.
+      const homeOwner =
+        current === null ? this.missingSelectedOwner : this.homeOwner(current);
+      const shared = !composeOnly(this.platform) && homeOwner !== undefined;
+      const homeDirectory = shared
+        ? this.path(`versions/${homeOwner}`)
+        : installation;
       const homes: Record<string, { device: number; inode: number }> = {};
       for (const name of versionHomes(this.platform)) {
-        mkdirSync(join(installation, name), { mode: 0o700 });
-        const info = owned(join(installation, name), true, 0o700);
-        syncDirectory(join(installation, name));
+        const home = join(homeDirectory, name);
+        if (!shared) {
+          mkdirSync(home, { mode: 0o700 });
+          syncDirectory(home);
+        }
+        const info = owned(home, true, 0o700);
         homes[name] = { device: info.dev, inode: info.ino };
       }
       writeFile(
         join(installation, ".receipt.json"),
         jsonBytes({
-          schema: "hack.prerelease-version/v1",
+          ...(shared
+            ? { schema: "hack.prerelease-version/v2", home_owner: homeOwner }
+            : { schema: "hack.prerelease-version/v1" }),
           metadata: verified.identity,
           archive_sha256: input.checksum,
           checksums: verified.manifest,
@@ -982,18 +1116,20 @@ export class Channel {
         })
       );
       syncDirectory(installation);
-      this.requireQuiescent(current);
+      this.requireQuiescent(quiesceVersion);
       this.validate();
       const destination = this.path(`versions/${version}`);
       requireThat(
         !lexists(destination),
         "Refusing to overwrite a retained candidate version."
       );
+      const sha256 = digest(join(installation, ".receipt.json"));
       const state = {
         ...this.state,
+        schema: shared ? "hack.prerelease-selection/v2" : this.state.schema,
         installed: {
           ...this.state.installed,
-          [version]: digest(join(installation, ".receipt.json")),
+          [version]: shared ? { sha256, home_owner: homeOwner } : sha256,
         },
         selected: version,
         previous:
@@ -1005,7 +1141,7 @@ export class Channel {
       if (this.missing.has(version)) {
         atomicJson(
           this.path(".selection.json"),
-          { ...this.state, installed: state.installed },
+          { ...this.state, schema: state.schema, installed: state.installed },
           this.hooks.checkpoint
         );
       }
@@ -1023,6 +1159,7 @@ export class Channel {
       }
       this.state = state;
       this.missing.clear();
+      this.missingSelectedOwner = undefined;
     } finally {
       // Only this invocation's stage, with the identity recorded at creation, is ours.
       try {
@@ -1148,9 +1285,7 @@ export class Channel {
         "Custom launcher cannot be upgraded."
       );
     }
-    for (const version of Object.keys(this.state.installed)) {
-      this.requireQuiescent(version, true);
-    }
+    this.requireAllQuiescent(true);
     this.validate(true);
     if (!pending) {
       const stage = this.path(`.stage-${nonce()}`);
@@ -1260,13 +1395,14 @@ export class Channel {
     if (backend === "native") {
       const override = process.env.HACK_NATIVE_HOME?.trim();
       requireThat(
-        !override || override === this.path(`versions/${version}/native-home`),
+        !override || override === this.nativeHome(version),
         // Name the selected bundle's script by path: it is not on PATH (HACK-2251).
         `hack-next uses its receipt-owned native home for safe upgrades; for a custom HACK_NATIVE_HOME run the bundle's launcher directly: ${quoteShellWord(this.path(`versions/${version}/bundle/hack-v5`))}`
       );
     }
-    const checksum = this.state.installed[version];
-    requireThat(checksum, "Missing selected receipt.");
+    const entry = this.state.installed[version];
+    requireThat(entry, "Missing selected receipt.");
+    const checksum = receiptHash(entry);
     // `lock()` hashed every file of this version against this receipt
     // checksum, under the lock this launch still holds and with no change to
     // the channel since. Hashing it again here would only repeat that read.
@@ -1276,7 +1412,7 @@ export class Channel {
     const directory =
       verified?.checksum === checksum
         ? verified.directory
-        : this.verifyVersion(version, checksum);
+        : this.verifyVersion(version, checksum, this.homeOwner(version));
     this.signatures(join(directory, "bundle"));
     // The child takes its umask when it is spawned; the manager's own is put
     // back straight after, before anything else can create a file.

@@ -410,14 +410,16 @@ import {
 } from "../lib/disposable-cache-volumes.ts";
 import {
   createProjectDockerExec,
-  type DockerDaemonObservation,
   dockerDaemonIdentityFingerprint,
   dockerEngineSelectionFingerprint,
   dockerHelperEnvironment,
   dockerHelperRunEnvironment,
   projectDockerTransportEnvironment,
-  readDockerDaemonIdentity,
 } from "../lib/docker-helper-environment.ts";
+import {
+  type AdmittedDockerDaemon,
+  checkDockerLaunchIdentity,
+} from "../lib/docker-launch-identity.ts";
 import { parseDurationMs } from "../lib/duration.ts";
 import {
   isSlimExecutionMode,
@@ -526,10 +528,12 @@ import {
 } from "../lib/open-host.ts";
 import { openUrl, urlOpenerAvailable } from "../lib/os.ts";
 import {
+  defaultProjectDevHost,
   defaultProjectSlugFromPath,
   findProjectContext,
   findRepoRootForInit,
   type ProjectLifecycleCommand,
+  parseOauthTld,
   readProjectConfig,
   readProjectDevHost,
   resolveProjectOauthAliasHost,
@@ -4270,7 +4274,7 @@ async function resolveRuntimeDevHost(opts: {
   }
   return (
     (await readProjectDevHost(opts.project)) ??
-    `${defaultProjectSlugFromPath(opts.project.projectRoot)}.${DEFAULT_PROJECT_TLD}`
+    defaultProjectDevHost(opts.project.projectRoot)
   );
 }
 
@@ -5094,7 +5098,7 @@ function validateInitOauthTld(value: string | undefined): string | undefined {
   if (!v) {
     return "Required";
   }
-  if (!SLUG_LABEL_PATTERN.test(v)) {
+  if (!parseOauthTld(v)) {
     return "Invalid TLD label";
   }
   return undefined;
@@ -5757,7 +5761,7 @@ function validateOauthTld(opts: { readonly value: string }): string | null {
   if (!opts.value) {
     return "Required";
   }
-  if (!SLUG_LABEL_PATTERN.test(opts.value)) {
+  if (!parseOauthTld(opts.value)) {
     return "Invalid TLD label";
   }
   return null;
@@ -5822,14 +5826,7 @@ export function initNextSteps(opts: {
 }
 
 function normalizeOauthTld(raw: string): string {
-  const t = raw.trim().toLowerCase();
-  if (t.length === 0) {
-    return DEFAULT_OAUTH_ALIAS_TLD;
-  }
-  if (!SLUG_LABEL_PATTERN.test(t)) {
-    return DEFAULT_OAUTH_ALIAS_TLD;
-  }
-  return t;
+  return parseOauthTld(raw) ?? DEFAULT_OAUTH_ALIAS_TLD;
 }
 
 function buildCaddyHostLabelValue(opts: {
@@ -14139,7 +14136,7 @@ async function assertDockerLaunchEngine(opts: {
   readonly settingsOnly?: boolean;
   readonly captureIdentity?: boolean;
   readonly executeDocker?: typeof exec;
-}): Promise<DockerDaemonObservation | undefined> {
+}): Promise<AdmittedDockerDaemon | undefined> {
   const { record } = opts;
   if (
     record?.dockerEngineSelection &&
@@ -14171,28 +14168,17 @@ async function assertDockerLaunchEngine(opts: {
     env: opts.env,
     executeDocker: opts.executeDocker,
   };
-  let daemon = await readDockerDaemonIdentity(selection);
-  if (opts.captureIdentity && daemon.kind === "unverified") {
-    daemon = await readDockerDaemonIdentity(selection);
-  }
-  if (
-    record?.dockerDaemonIdentity &&
-    record.launchId &&
-    (daemon.kind !== "verified" ||
-      dockerDaemonIdentityFingerprint(daemon.id, record.launchId) !==
-        record.dockerDaemonIdentity)
-  ) {
-    throw new CliUsageError(
-      "This copy was started on a different Docker daemon or the daemon could not be verified."
-    );
+  const daemon = await checkDockerLaunchIdentity(
+    selection,
+    record?.dockerDaemonIdentity && record.launchId
+      ? { fingerprint: record.dockerDaemonIdentity, launchId: record.launchId }
+      : undefined
+  );
+  if (daemon.kind === "refused") {
+    throw new CliUsageError(daemon.message);
   }
   return daemon;
 }
-
-type AdmittedDockerDaemon = Exclude<
-  DockerDaemonObservation,
-  { readonly kind: "unverified" }
->;
 
 type CapturedDockerEngine = {
   readonly launchId: string;
@@ -14248,11 +14234,15 @@ function createDockerLaunchGuard(opts: {
     }
     await assertSettings(captured.settings);
     if (captured.daemon.kind === "verified") {
-      const daemon = await readDockerDaemonIdentity(selection);
-      if (daemon.kind !== "verified" || daemon.id !== captured.daemon.id) {
-        throw new DockerLaunchConnectionError(
-          "The operation now sees a different Docker daemon or the daemon could not be verified."
-        );
+      const daemon = await checkDockerLaunchIdentity(selection, {
+        fingerprint: dockerDaemonIdentityFingerprint(
+          captured.daemon.id,
+          captured.launchId
+        ),
+        launchId: captured.launchId,
+      });
+      if (daemon.kind === "refused") {
+        throw new DockerLaunchConnectionError(daemon.message);
       }
       await assertSettings(captured.settings);
     }
@@ -14267,7 +14257,7 @@ function createDockerLaunchGuard(opts: {
       ...opts,
       captureIdentity: true,
     });
-    if (!daemon || daemon.kind === "unverified") {
+    if (!daemon) {
       throw new CliUsageError(
         "Could not verify the Docker daemon before starting this copy. Check Docker and retry."
       );

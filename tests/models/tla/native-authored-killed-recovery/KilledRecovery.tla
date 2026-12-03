@@ -33,11 +33,13 @@
 \*                that run the named refusal and starts no pool
 \*   Follow       the user runs the command the refusal names
 EXTENDS TLC
-CONSTANTS GuardPending, StartForPending, NameRecover
-VARIABLES pool, intent, cli, why, killed, stoppedBy, kind
+CONSTANTS GuardPending, StartForPending, NameRecover, ReadPending, Recheck
+VARIABLES pool, intent, cli, why, killed, stoppedBy, kind, ps, sample
 vars == <<pool, intent, cli, why, killed, stoppedBy, kind>>
 
-Init == /\ pool = "running" /\ intent = "none" /\ cli = "idle" /\ why = "none"
+state == <<vars, ps, sample>>
+
+Init == /\ sample = "none" /\ ps = "none" /\ pool = "running" /\ intent = "none" /\ cli = "idle" /\ why = "none"
         /\ killed = FALSE /\ stoppedBy = "none" /\ kind \in {"plain", "data"}
 
 \* The lost-foreground recovery begins on the running pool it was started in.
@@ -82,10 +84,24 @@ Crash == /\ pool = "running" /\ stoppedBy = "none"
          /\ cli' = IF cli = "recovering" THEN "idle" ELSE cli
          /\ UNCHANGED <<intent, why, killed>>
 
-Next == /\ (Begin \/ Kill \/ Finish \/ PoolDown \/ PoolForce \/ Down \/ DownRecover
-           \/ Follow \/ Crash)
-        /\ UNCHANGED kind
-Spec == Init /\ [][Next]_vars
+\* Hold a selected pending intent through the stopped-pool read. Replacing
+\* its inode or changing the recovery invalidates the sample before return.
+PsRead == /\ pool = "stopped" /\ intent = "pending" /\ sample = "none"
+          /\ sample' = "held" /\ ps' = "none" /\ UNCHANGED vars
+ReplaceFile == /\ sample = "held" /\ sample' = "changed" /\ UNCHANGED <<vars, ps>>
+PsReply == /\ sample # "none" /\ sample' = "none"
+           /\ ps' = IF sample = "changed"
+                     THEN IF Recheck THEN "changed-refused" ELSE "stale-accepted"
+                     ELSE IF ReadPending THEN "stopped-pending" ELSE "refused"
+           /\ UNCHANGED vars
+
+Next == \/ /\ (Begin \/ Kill \/ Finish \/ PoolDown \/ PoolForce \/ Down \/ DownRecover
+                \/ Follow \/ Crash)
+           /\ UNCHANGED kind /\ ps' = "none"
+           /\ sample' = IF sample = "held" /\ intent' # intent
+                         THEN "changed" ELSE sample
+        \/ PsRead \/ ReplaceFile \/ PsReply
+Spec == Init /\ [][Next]_state
 \* Kill, PoolDown, PoolForce, DownRecover and Crash are never forced. The user runs
 \* `hack down` again after a kill, follows its refusal, and a recovery that runs
 \* goes to its end.
@@ -93,7 +109,12 @@ FairSpec == /\ Spec /\ WF_vars(Begin /\ UNCHANGED kind)
             /\ WF_vars(Finish /\ UNCHANGED kind) /\ WF_vars(Down /\ UNCHANGED kind)
             /\ WF_vars(Follow /\ UNCHANGED kind)
 
-TypeOK == /\ pool \in {"running", "stopped"}
+PsReadsPending == /\ ps # "refused"
+                  /\ (ps = "stopped-pending" => intent = "pending")
+NoStalePs == ps # "stale-accepted"
+TypeOK == /\ sample \in {"none", "held", "changed"}
+          /\ ps \in {"none", "stopped-pending", "refused", "changed-refused", "stale-accepted"}
+          /\ pool \in {"running", "stopped"}
           /\ intent \in {"none", "pending", "done"}
           /\ cli \in {"idle", "recovering", "refused", "done"}
           /\ why \in {"none", "recover", "again", "unnamed", "unsupported"}

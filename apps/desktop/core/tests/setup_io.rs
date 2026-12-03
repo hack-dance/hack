@@ -6,6 +6,15 @@ use hack_desktop_core::{
 };
 use std::os::unix::fs::PermissionsExt;
 use std::{path::PathBuf, time::Duration};
+const INSTALL_IDS: [&str; 7] = [
+    "install-path",
+    "install-capabilities",
+    "install-shared-home",
+    "install-daemon-version",
+    "install-home-version",
+    "install-global-stack",
+    "install-leftovers",
+];
 struct Tree(PathBuf);
 impl Tree {
     fn new() -> Self {
@@ -18,6 +27,12 @@ impl Tree {
                 .as_nanos()
         ));
         std::fs::create_dir(&p).unwrap();
+        let checks = INSTALL_IDS.map(|id| serde_json::json!({"id": id, "status": "ok"}));
+        std::fs::write(
+            p.join("install.json"),
+            serde_json::json!({"checks": checks}).to_string(),
+        )
+        .unwrap();
         Self(p)
     }
 }
@@ -47,6 +62,8 @@ case "$*" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}\n';;
 'projects --json --no-daemon') printf '{"projects":[],"runtime_ok":true}';;
 'daemon status --json') printf '{"running":false,"service":{"installed":false}}';;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[{"id":"linux dns route","status":"ok"},{"id":"caddy local ca","status":"ok"}]}}'; exit 1;;
 'daemon start --no-interactive'|'daemon install --no-interactive') printf 'accepted';;
 *) exit 98;;
@@ -59,7 +76,7 @@ esac
     // could make the Doctor preflight refuse before Doctor runs. An empty
     // value counts as unset.
     let runner = CliRunner::new(program)
-        .with_env("HACK_RUNTIME_BACKEND", "native")
+        .with_env("HACK_RUNTIME_BACKEND", "compose")
         .with_env("CALLS", calls.to_str().unwrap())
         .with_env("HOME", t.0.to_str().unwrap())
         .with_env("HACK_HOME", t.0.join("hack").to_str().unwrap())
@@ -79,21 +96,45 @@ esac
         cache: Default::default(),
     };
     for (scope, expected_cards, expected_calls) in [
-        (CheckScope::Cli, &["cli"][..], &["version --json"][..]),
+        (
+            CheckScope::Cli,
+            &["cli"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+            ][..],
+        ),
         (
             CheckScope::Daemon,
             &["cli", "daemon"][..],
-            &["version --json", "daemon status --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+            ][..],
         ),
         (
             CheckScope::Login,
             &["cli", "daemon", "login"][..],
-            &["version --json", "daemon status --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+            ][..],
         ),
         (
             CheckScope::Network,
             &["cli", "daemon", "docker", "routing", "trust"][..],
-            &["version --json", "daemon status --json", "doctor --json"][..],
+            &[
+                "version --json",
+                "doctor --help",
+                "doctor --install-checks --json",
+                "daemon status --json",
+                "doctor --json",
+            ][..],
         ),
     ] {
         std::fs::write(&calls, "").unwrap();
@@ -103,6 +144,12 @@ esac
             .cards
             .iter()
             .map(|card| card.id.as_str())
+            .collect::<Vec<_>>();
+        let expected_cards = expected_cards[..1]
+            .iter()
+            .copied()
+            .chain(INSTALL_IDS)
+            .chain(expected_cards[1..].iter().copied())
             .collect::<Vec<_>>();
         assert_eq!(cards, expected_cards, "{scope:?}");
         let calls = std::fs::read_to_string(&calls).unwrap();
@@ -151,7 +198,7 @@ esac
     let started = std::fs::read_to_string(t.0.join("calls")).unwrap();
     assert!(
         started.contains(&format!(
-            "daemon start --no-interactive backend=native self={}",
+            "daemon start --no-interactive backend=compose self={}",
             r.cli_program.as_deref().unwrap()
         )),
         "{started}"
@@ -170,6 +217,101 @@ esac
     assert!(!calls.contains("daemon install --no-interactive"));
     assert!(!calls.contains("sudo"));
 }
+#[test]
+fn native_default_next_30_uses_machine_runtime_evidence_without_a_docker_check() {
+    let t = Tree::new();
+    let program = t.0.join(".hack-next/bin/hack-next");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, r#"#!/bin/sh
+printf '%s backend=%s\n' "$*" "$HACK_RUNTIME_BACKEND" >> "$HOME/calls"
+case "$*" in
+'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0-next.30"}}';;
+'doctor --help') printf '%s\n' '--browser-url';;
+'daemon status --json') printf '{"running":false}';;
+'doctor --json')
+    [ -z "$HACK_RUNTIME_BACKEND" ] || exit 98
+    printf '{"checks":[{"id":"native runtime setup","status":"warn","detail":"Native runtime needs setup"},{"id":"native root trust","status":"ok"},{"id":"native hack.local route","status":"ok"}]}';;
+*) exit 98;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = LiveSource::new(
+        CliRunner::new(&program)
+            .with_env("HOME", t.0.to_str().unwrap())
+            .with_env("HACK_HOME", t.0.join("state").to_str().unwrap())
+            .with_env("PATH", "/usr/bin:/bin")
+            .with_env("HACK_RUNTIME_BACKEND", "")
+            .with_env("DOCKER_HOST", "")
+            .with_env("DOCKER_CONFIG", t.0.join("docker").to_str().unwrap())
+            .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1"),
+        None,
+    );
+    for scope in [CheckScope::Cli, CheckScope::Full, CheckScope::Docker] {
+        let report = source.setup_for(scope);
+        assert!(report.cli_ready());
+        assert_eq!(
+            report.selection_label().unwrap(),
+            format!(
+                "{} · Hack 5.0.0-next.30 · backend: native",
+                program.display()
+            )
+        );
+        assert!(report.cards.iter().all(|card| card.id != "docker"));
+        if scope != CheckScope::Cli {
+            let runtime = report
+                .cards
+                .iter()
+                .find(|card| card.id == "runtime-native")
+                .unwrap();
+            assert_eq!(runtime.status, Status::NeedsAttention);
+            assert_eq!(runtime.detail, "Native runtime needs setup");
+            for id in ["routing", "trust"] {
+                let card = report.cards.iter().find(|c| c.id == id).unwrap();
+                assert_eq!(card.status, Status::Passed);
+                assert!(matches!(
+                    card.remedy,
+                    hack_desktop_core::setup::Remedy::Doc(_)
+                ));
+            }
+        }
+    }
+    let calls = std::fs::read_to_string(t.0.join("calls")).unwrap();
+    assert!(
+        !calls.contains("--install-checks") && !calls.contains("backend=compose"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn missing_doctor_flag_blocks_the_cli_step_before_any_runtime_probe() {
+    let t = Tree::new();
+    let program = t.0.join("hack");
+    std::fs::write(&program, r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/calls"
+case "$*" in
+'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0-next.10"}}';;
+'doctor --help') printf '%s\n' '--json   help mentions --browser-url' '--browser-url-extra';;
+*) exit 98;;
+esac
+"#).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = LiveSource::new(
+        CliRunner::new(program)
+            .with_env("HOME", t.0.to_str().unwrap())
+            .with_env("HACK_HOME", t.0.to_str().unwrap()),
+        None,
+    );
+    let report = source.setup_for(CheckScope::Cli);
+    assert!(!report.cli_ready());
+    assert_eq!(report.cards[0].status, Status::VersionMismatch);
+    assert_eq!(report.cards[0].checks[0].id, "install-capabilities");
+    assert!(report.cards[0].detail.contains("doctor --browser-url"));
+    assert_eq!(
+        std::fs::read_to_string(t.0.join("calls")).unwrap(),
+        "version --json\ndoctor --help\n"
+    );
+}
+
 #[test]
 fn exhausted_budget_never_spawns_fake_cli() {
     let t = Tree::new();
@@ -216,6 +358,8 @@ fn shared_source_recovers_after_cli_install_and_actions_use_same_executable() {
 case "$1 $2" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0-next.16"}}';;
 'daemon status') printf '{"running":false,"service":{"installed":false}}';;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[]}}';;
 'daemon start') printf action > "$HOME/action";;
 *) exit 98;;
@@ -252,6 +396,8 @@ printf '%s\n' "$*" >> "$HOME/calls"
 case "$*" in
 'version --json') printf '{"ok":true,"data":{"schema":"hack.version.v1","version":"5.0.0"}}';;
 'daemon status --json') /bin/cat "$HOME/status";;
+'doctor --help') printf '%s\n' '--browser-url' '--install-checks';;
+'doctor --install-checks'*) /bin/cat "$HOME/install.json";;
 'doctor --json') printf '{"ok":true,"data":{"checks":[{"id":"linux dns route","status":"ok"}]}}';;
 'daemon install --no-interactive') printf installed > "$HOME/action";;
 *) exit 98;;
@@ -488,6 +634,7 @@ printf '%s\n' "$*" >> "$HOME/calls"
 case "$*" in
 'version --json') {version_json};;
 version) printf 'hack v4.3.1\n';;
+'doctor --help') printf '%s\n' '--json';;
 *) exit 98;;
 esac
 "#
@@ -506,10 +653,10 @@ esac
         let report = source.setup();
         assert!(report.force_cli_gate);
         assert!(!report.cli_ready());
-        assert_eq!(report.cards[0].status, Status::NeedsAttention);
+        assert_eq!(report.cards[0].status, Status::VersionMismatch);
         assert_eq!(
             report.cards[0].detail,
-            "Hack 4.3.1 is installed. This app needs Hack 5."
+            "Hack 4.3.1 does not support doctor --browser-url. Select or update the CLI for this app."
         );
         assert_eq!(
             report.cards[1..]
@@ -527,9 +674,9 @@ esac
             matches!(source.listing(), Err(hack_desktop_core::source::SourceError::CliUnsupported { version }) if version == "4.3.1")
         );
         let expected = if rejects_json {
-            "version --json\nversion\nversion --json\nversion\n"
+            "version --json\nversion\ndoctor --help\nversion --json\nversion\n"
         } else {
-            "version --json\nversion --json\n"
+            "version --json\ndoctor --help\nversion --json\n"
         };
         assert_eq!(
             std::fs::read_to_string(t.0.join("calls")).unwrap(),

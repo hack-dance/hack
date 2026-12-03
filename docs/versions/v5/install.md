@@ -52,10 +52,22 @@ the archive. It is, in order:
 3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
 
 `HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
-change where the digest comes from, so a mirror cannot swap the archive. On a
-host that cannot reach GitHub, set `HACK_INSTALL_SHA256` to the archive digest
-from the release's `hack-<version>-SHA256SUMS` file. Releases before this check
-have no such file; for those, set `HACK_INSTALL_SHA256` yourself.
+change where the digest comes from, so a mirror cannot swap the archive. This
+protects against a changed archive; it still trusts the GitHub release itself.
+
+On a host that cannot reach GitHub, set all three: the mirror, the version and
+the digest (lowercase hex) from the release's `hack-<version>-SHA256SUMS` file:
+
+```sh
+HACK_RELEASE_BASE_URL=https://mirror.example/hack \
+HACK_INSTALL_VERSION=<version> \
+HACK_INSTALL_SHA256=<sha256> \
+  bash hack-install.sh
+```
+
+Releases published before this check have no checksum file, and their own
+installers do not verify the archive. To install one, run the current installer
+with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
 
 Check the install:
 

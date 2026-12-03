@@ -241,7 +241,7 @@ test("update refuses a release whose archive has no out-of-archive digest", asyn
   expect(result.exitCode).toBe(1);
   expect(JSON.parse(result.stdout)).toEqual({
     ok: false,
-    error: `Release metadata has no SHA-256 digest for ${name}; installation unchanged. Retry later, or install v999.0.0 with the release installer.`,
+    error: `Release metadata has no SHA-256 digest for ${name}; installation unchanged. Retry later. To install it anyway, run the current hack-install.sh with HACK_INSTALL_VERSION=999.0.0 and HACK_INSTALL_SHA256 set to the archive's SHA-256 from a source you trust.`,
   });
   // Only the release lookup ran: the archive was never requested.
   expect(fetch).toHaveBeenCalledTimes(1);

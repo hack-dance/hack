@@ -214,7 +214,7 @@ const handleUpdate: CommandHandlerFor<Spec> = async ({
       json: args.options.json === true,
       result: {
         ok: false,
-        error: `Release metadata has no SHA-256 digest for ${asset.name}; installation unchanged. Retry later, or install v${latestVersion} with the release installer.`,
+        error: `Release metadata has no SHA-256 digest for ${asset.name}; installation unchanged. Retry later. To install it anyway, run the current hack-install.sh with HACK_INSTALL_VERSION=${latestVersion} and HACK_INSTALL_SHA256 set to the archive's SHA-256 from a source you trust.`,
       },
     });
   }

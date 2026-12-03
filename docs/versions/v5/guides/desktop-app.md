@@ -131,7 +131,8 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
 - **A missing key** is named on its own line. Without the key, secrets cannot be
   revealed, copied or edited.
 - **Declared by** appears when the checkout has a native config file
-  (`.hack/hack.project.json`, or a `.hack/hack.config.json` with `services`).
+  (`.hack/hack.project.json`, or a `.hack/hack.config.json` with a
+  `schema_version`).
   It names each service whose `environment` takes the key through an
   `env_ref`. Click it for every service and the path each `env_ref` sits at.
   It lists declarations only: a service also gets stored keys under their own

@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// The native config files, in the order they are tried.
-const FILES: [&str; 2] = [".hack/hack.project.json", ".hack/hack.config.json"];
+const PROJECT: &str = ".hack/hack.project.json";
+const CONFIG: &str = ".hack/hack.config.json";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnvUsage {
@@ -98,13 +98,25 @@ pub fn parse(file: &str, text: &str) -> Option<EnvUsage> {
     Some(usage)
 }
 
-/// Read the checkout's native config file, if it has one.
+/// Read the checkout's native config file, if it has one. Like the CLI's
+/// input selection: `.hack/hack.project.json` when it exists, otherwise a
+/// `.hack/hack.config.json` with an own `schema_version` key (without it,
+/// that file is the legacy settings file).
 #[must_use]
 pub fn read(root: &Path) -> Option<EnvUsage> {
-    FILES.iter().find_map(|file| {
-        let text = std::fs::read_to_string(root.join(file)).ok()?;
-        parse(file, &text)
-    })
+    if root.join(PROJECT).exists() {
+        let text = std::fs::read_to_string(root.join(PROJECT)).ok()?;
+        return parse(PROJECT, &text);
+    }
+    let text = std::fs::read_to_string(root.join(CONFIG)).ok()?;
+    schema_versioned(&text).then(|| parse(CONFIG, &text)).flatten()
+}
+
+fn schema_versioned(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|doc| doc.as_object().map(|o| o.contains_key("schema_version")))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -169,6 +181,25 @@ mod tests {
                 ("web".to_owned(), vec![])
             ]
         );
+    }
+
+    #[test]
+    fn a_config_file_is_native_only_with_schema_version() {
+        let root = std::env::temp_dir().join(format!("hack-env-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        let services = r#""services": { "api": { "environment": { "A": { "env_ref": "A" } } } }"#;
+        std::fs::write(root.join(CONFIG), format!("{{ {services} }}")).unwrap();
+        assert_eq!(read(&root), None, "no schema_version: the legacy file");
+        std::fs::write(
+            root.join(CONFIG),
+            format!("{{ \"schema_version\": 1, {services} }}"),
+        )
+        .unwrap();
+        assert_eq!(read(&root).expect("native").file, CONFIG);
+        std::fs::write(root.join(PROJECT), format!("{{ {services} }}")).unwrap();
+        assert_eq!(read(&root).expect("native").file, PROJECT, "the project file wins");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

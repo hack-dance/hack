@@ -36,7 +36,7 @@ import {
   type HackLocalRouteDependencies,
   type HackLocalRouteReceipt,
 } from "./native-hack-local-route.ts";
-import { exec } from "./shell.ts";
+import { exec, findExecutableInPath } from "./shell.ts";
 
 const IDENTITY = /^\d+:\d+$/;
 const IP_ADDRESS_LINE = /^ip_address:\s*(\S+)\s*$/gm;
@@ -459,6 +459,24 @@ async function confirmRouteChange(message: string): Promise<boolean> {
     initialValue: false,
     nonInteractive: "decline",
   });
+}
+
+/** Doctor inspects Homebrew DNS when available and always accounts for a saved repair. */
+export async function nativeDoctorHackLocalDependencies(
+  runtime: NativeRuntimeSelection
+): Promise<HackLocalRouteDependencies | null> {
+  if (findExecutableInPath("brew")) {
+    return await createNativeHackLocalRouteDependencies({ runtime });
+  }
+  if (
+    (await readStableNativeDnsFile(hackLocalRouteReceiptPath(runtime.home))) !==
+    null
+  ) {
+    throw new Error(
+      "This native home has a saved hack.local DNS repair receipt. Make Homebrew available on PATH and run doctor again to inspect it."
+    );
+  }
+  return null;
 }
 
 /**

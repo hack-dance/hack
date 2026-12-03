@@ -6470,6 +6470,10 @@
         "title": "OpenAI Codex cloud"
       },
       {
+        "slug": "guides/install-desktop",
+        "title": "Install Hack Desktop"
+      },
+      {
         "slug": "guides/desktop-app",
         "title": "Desktop app (preview)"
       },

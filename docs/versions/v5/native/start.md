@@ -28,21 +28,14 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-Install `hack-next` first: see [Try the native preview](../install.md#try-the-native-preview).
-Its launcher selects native, the installed version and its receipt-owned
-native home:
+From your project, choose native and prepare the runtime bundled with your
+[standard Hack install](../install.md#turn-on-the-native-engine-preview).
 
 ```sh
-CANDIDATE="$HOME/.hack-next/bin/hack-next"
-unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
-```
-
-Prepare the runtime with the same launcher, without another binary or a home argument.
-
-```sh
-"$CANDIDATE" native setup
+hack config set runtime.engine native
+hack native setup
 # Noninteractive downloads need explicit consent:
-"$CANDIDATE" native setup --accept-downloads --json
+hack native setup --accept-downloads --json
 ```
 
 Setup shows file sizes, download hosts, hashes and locations, then asks once for
@@ -64,7 +57,7 @@ download, use [setup and recovery details](setup.md).
 setup or runtime admission, so a clean result there is not permission to start. Run setup above and the full preflight below.
 
 ```sh
-"$CANDIDATE" doctor --native-preflight --path /absolute/project
+hack doctor --native-preflight --path /absolute/project
 ```
 
 Native `hack up` selects Compose profiles as Compose does: `--profile`, else
@@ -92,9 +85,9 @@ env files native reads, which declarations refuse and how to fix them.
 ## Start, check and stop
 
 ```sh
-"$CANDIDATE" up --detach --path /absolute/project
-"$CANDIDATE" ps --path /absolute/project
-"$CANDIDATE" logs api --no-follow --tail 50 --path /absolute/project
+hack up --detach --path /absolute/project
+hack ps --path /absolute/project
+hack logs api --no-follow --tail 50 --path /absolute/project
 ```
 
 Replace `api` with a service in your project. Start still checks images, source
@@ -187,12 +180,12 @@ confirmed in the running guest. It does not confirm that the named build base
 can be resolved offline.
 
 Use
-`"$CANDIDATE" exec api -- /bin/sh` from a foreground terminal for a live shell.
+`hack exec api -- /bin/sh` from a foreground terminal for a live shell.
 Terminal stdin and stdout are required; redirects or `HACK_NO_INTERACTIVE=1`
 select finite exec, which waits up to 30 seconds; with fresh per-command values, a command that
 finished on a busy host still returns its output and exit code. Use the matching runtime, and restart old managed-env
 launchers if requested. After an uncertain outcome, inspect
-`"$CANDIDATE" exec-sessions` and follow the
+`hack exec-sessions` and follow the
 [recovery instructions](https://github.com/hack-dance/hack/blob/5002cf87bb50686b17ceae8a4c835f524ee1b3a5/docs/guides/native-candidate.md#normal-native-exec).
 
 Native `up`, `up --detach` and `up --json` return once every container has started;
@@ -211,7 +204,11 @@ the owner retires the ports it has already published. HTTPS requests can succeed
 Once HTTPS is ready for a project, starting or stopping another project in the
 same native home leaves its routes available.
 
-If the VM provider exits unexpectedly, run `hack up -d` again to recover the
+If `ps` reports `process_identity_unavailable`, it could not verify service status.
+Run `"$CANDIDATE" doctor` to inspect the pool. If the VM exited,
+`"$CANDIDATE" native recover` recovers the selected home.
+
+If the VM provider exits unexpectedly, run `"$CANDIDATE" up -d` again to recover the
 project with its data retained. The new start owns the replacement boot and
 keeps its HTTPS routes and loopback ports served after recovery.
 
@@ -233,12 +230,12 @@ Retry after the stop is confirmed.
 Stop with the **same version and native home**:
 
 ```sh
-"$CANDIDATE" down --path /absolute/project
+hack down --path /absolute/project
 ```
 
 If a foreground `up` is lost (its terminal closed or the process was killed)
-while its services run, run `"$CANDIDATE" down --recover --path /absolute/project`,
-then `"$CANDIDATE" up` to start it again. The graph owner notices that its
+while its services run, run `hack down --recover --path /absolute/project`,
+then `hack up` to start it again. The graph owner notices that its
 frontend went and stops the services on its own, with data retained. `down
 --recover` stops an owner that is still running through its own cleanup,
 waits for one that is finishing its own stop (within the command's budget,
@@ -248,7 +245,7 @@ it finishes the lost frontend's shutdown. If the owner is still exiting when
 that wait ends, run the same command again once it has exited.
 
 If a native-authored project's recovery was interrupted and its pool stopped,
-`"$CANDIDATE" ps` reports the stopped pool and pending recovery. In JSON,
+`hack ps` reports the stopped pool and pending recovery. In JSON,
 `status` is `runtime_not_running`, `recovery_pending` is true, and `items`
 is empty. Run the printed `down --recover` command to resume the selected
 project and branch. Reading status leaves the pool stopped.
@@ -263,7 +260,7 @@ owner that died during its own stop, keeps its data in this home, and the
 [explicit dead-owner cleanup](https://github.com/hack-dance/hack/blob/next/docs/guides/native-candidate.md#explicit-cleanup-after-a-dead-foreground-owner)
 recovers it across a pool stop. That cleanup does not cover an owner that died
 while restoring or restarting a retained run; keep the home and its receipts.
-After a recovery that completed, `"$CANDIDATE" ps` reports `not_started` until
+After a recovery that completed, `hack ps` reports `not_started` until
 the next `up`.
 
 If stop reports retained or unknown cleanup, follow its inspection instructions
@@ -304,16 +301,14 @@ home afterwards.
 
 ## Back to Compose
 
-Once the native stop is confirmed, use the same `hack-next` launcher on Compose:
+After `hack down` confirms the native project has stopped, switch its setting:
 
 ```sh
-HACK_RUNTIME_BACKEND=compose "$CANDIDATE" up --detach --path /absolute/project
+hack config set --path /absolute/project runtime.engine compose
+hack up --detach --path /absolute/project
 ```
 
-This uses the shared `~/.hack` home of your `hack` install. If `hack` is
-installed, first follow the
-[daemon stop procedure](../../guides/candidate-install.md#stop-stable-hackd-before-a-compose-run). Native data stays in the native home; Compose data stays
-in Compose volumes. This switch does not copy either database.
+Native data stays in the native home. Compose uses its own volumes and images.
 
 [The command contract](authored-commands.md) and
 [full reference](full-reference.md) cover advanced configuration and recovery.

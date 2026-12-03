@@ -19,6 +19,14 @@ pub struct Project {
     #[ts(type = "1")]
     pub schema_version: u32,
     pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "RuntimeSettings")]
+    #[ts(optional, type = "RuntimeSettings")]
+    pub runtime: Option<RuntimeSettings>,
     #[serde(default)]
     #[ts(as = "Option<Source>", optional)]
     pub source: Source,
@@ -86,6 +94,20 @@ pub struct Project {
     #[schemars(with = "BTreeMap<String,crate::endpoint::HostBindingTarget>")]
     #[ts(optional, type = "{ [key in string]: HostBindingTarget }")]
     pub host_bindings: Option<BTreeMap<String, crate::endpoint::HostBindingTarget>>,
+}
+
+/// Frontend engine preference. The compiler validates it without choosing an engine.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeSettings {
+    pub engine: RuntimeEngine,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEngine {
+    Compose,
+    Native,
 }
 
 fn enabled() -> bool {

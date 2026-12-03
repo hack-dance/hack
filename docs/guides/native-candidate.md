@@ -9,7 +9,7 @@ The [overview](../native/README.md) and
 Stable v5 runs projects on the Compose backend through `hack`. The native backend
 is an opt-in beta for Apple Silicon macOS only, delivered by the separate
 `hack-next` channel; see
-[Try the native preview](https://hack.foo/docs/v5/install#try-the-native-preview).
+[Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
 `hack-native` is its executor. It does not replace `hack`, select a Docker context,
 migrate projects, or install DNS or trust automatically. Its graph commands support a
 bounded subset of Compose; it is not full application parity.
@@ -1779,8 +1779,10 @@ changed: its volumes and prepared tree stay in place, and a build that pins the
 recorded release still runs it. `runtime probe` and `runtime repair-provider-tree`
 refuse the same way, and so does `runtime down` while the old provider runs, so stop a
 running pool (`hack down`, then `runtime down`) before installing a build with a new pin; a pool left running must be
-stopped with the build that started it. For an incompatible stranded home, use the native executor from the release that
-started its pool to run `runtime down --json` on that home. Preserve the home for
+stopped with the build that started it. For an incompatible stranded home, stop its projects using the release that started
+the pool. Run that release's `doctor` and use the pool-stop command it prints.
+On an older release without that hint, run its native executor with
+`--candidate-root <original-native-home> runtime down --json`. Preserve the home for
 its retained data, then prepare a fresh home for the new build.
 
 A failed `up` can leave the native VM pool running, and the failure message says how to

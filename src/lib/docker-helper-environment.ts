@@ -367,10 +367,15 @@ const UNSUPPORTED_DOCKER_DAEMON_ID = new Set([
   "<nil>",
 ]);
 
+export const DOCKER_DAEMON_ID_TIMEOUT_MS = 1500;
+
 export type DockerDaemonObservation =
   | { readonly kind: "verified"; readonly id: string }
   | { readonly kind: "unsupported" }
-  | { readonly kind: "unverified" };
+  | {
+      readonly kind: "unverified";
+      readonly reason: "timeout" | "failed" | "invalid ID";
+    };
 
 /** A bounded read of the responding daemon's ID, independent of socket or context names. */
 export async function readDockerDaemonIdentity(opts: {
@@ -384,13 +389,16 @@ export async function readDockerDaemonIdentity(opts: {
       cwd: opts.cwd,
       ...dockerHelperRunEnvironment(opts.env),
       stdin: "ignore",
-      timeoutMs: 1500,
+      timeoutMs: DOCKER_DAEMON_ID_TIMEOUT_MS,
       maxStdoutBytes: 1024,
       maxStderrBytes: 1024,
     }
   ).catch(() => null);
   if (result?.exitCode !== 0) {
-    return { kind: "unverified" };
+    return {
+      kind: "unverified",
+      reason: result?.exitCode === 124 ? "timeout" : "failed",
+    };
   }
   const id = result.stdout.trim();
   if (UNSUPPORTED_DOCKER_DAEMON_ID.has(id)) {
@@ -398,7 +406,7 @@ export async function readDockerDaemonIdentity(opts: {
   }
   return DOCKER_DAEMON_ID.test(id)
     ? { kind: "verified", id }
-    : { kind: "unverified" };
+    : { kind: "unverified", reason: "invalid ID" };
 }
 
 export function dockerDaemonIdentityFingerprint(

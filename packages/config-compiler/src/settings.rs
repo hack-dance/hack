@@ -353,41 +353,148 @@ fn local_directories(entries: &[String]) -> bool {
     })
 }
 
+/// Legacy configuration name: `^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`.
+fn config_name(value: &str) -> bool {
+    value
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'_' | b'.' | b'-')))
+        && !value.is_empty()
+}
+/// Legacy argument: no ASCII control characters.
+fn argument(value: &str) -> bool {
+    !value.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+/// Legacy optional text: non-empty, no control characters.
+fn text(value: Option<&String>) -> bool {
+    value.is_none_or(|v| !v.is_empty() && argument(v))
+}
+/// Legacy argv: a name first, then any arguments without control characters.
 fn argv(values: &[String]) -> bool {
-    !values.is_empty()
+    values.first().is_some_and(|first| config_name(first)) && values.iter().all(|v| argument(v))
+}
+fn names(values: &[String]) -> bool {
+    values.iter().all(|v| config_name(v))
+}
+fn numeric(part: &str) -> bool {
+    !part.is_empty()
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part == "0" || !part.starts_with('0'))
+}
+fn identifiers(part: &str) -> bool {
+    part.split('.')
+        .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+/// SemVer 2.0 core with optional pre-release and build, as the legacy reader.
+fn semver(value: &str) -> bool {
+    let (rest, build) = match value.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (value, None),
+    };
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (rest, None),
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|p| numeric(p))
+        && pre.is_none_or(identifiers)
+        && build.is_none_or(identifiers)
 }
 
-/// Rules the JSON shape cannot state on its own; checked before lowering.
-pub(crate) fn validate(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> {
-    if (project.tools.is_some() || project.requires.is_some()) && project.min_cli_version.is_none()
-    {
-        return Err(at("missing_min_cli_version", "/min_cli_version"));
-    }
-    if let Some(tools) = &project.tools {
-        for (name, tool) in tools {
-            let pointer = crate::json::child("/tools", name);
-            if !argv(&tool.bins) {
-                return Err(at("invalid_shape", &crate::json::child(&pointer, "bins")));
-            }
-            for (os, entry) in tool.os.iter().flatten() {
-                if entry.bins.as_deref().is_some_and(|bins| !argv(bins)) {
-                    return Err(at(
-                        "invalid_shape",
-                        &crate::json::child(&crate::json::child(&pointer, "os"), os),
-                    ));
-                }
+fn tools(tools: &BTreeMap<String, ToolSettings>, at: &At) -> Result<(), Diagnostic> {
+    for (name, tool) in tools {
+        let pointer = crate::json::child("/tools", name);
+        let field = |key: &str| crate::json::child(&pointer, key);
+        if !config_name(name) {
+            return Err(at("invalid_setting", &pointer));
+        }
+        if tool.bins.is_empty() || !names(&tool.bins) {
+            return Err(at("invalid_setting", &field("bins")));
+        }
+        for (key, value) in [
+            ("version", &tool.version),
+            ("install", &tool.install),
+            ("lose", &tool.lose),
+        ] {
+            if !text(value.as_ref()) {
+                return Err(at("invalid_setting", &field(key)));
             }
         }
-    }
-    if let Some(requires) = &project.requires {
-        for (name, requirement) in requires {
-            if let Requirement::Command(command) = requirement
-                && !(argv(&command.check) && argv(&command.login))
+        for (os, entry) in tool.os.iter().flatten() {
+            let os_pointer = crate::json::child(&field("os"), os);
+            if !config_name(os)
+                || entry
+                    .bins
+                    .as_deref()
+                    .is_some_and(|bins| bins.is_empty() || !names(bins))
+                || !text(entry.version.as_ref())
+                || !text(entry.install.as_ref())
             {
-                return Err(at("invalid_shape", &crate::json::child("/requires", name)));
+                return Err(at("invalid_setting", &os_pointer));
             }
         }
     }
+    Ok(())
+}
+
+fn requires(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> {
+    let Some(requires) = &project.requires else {
+        return Ok(());
+    };
+    let declared = project.tools.as_ref();
+    for (name, requirement) in requires {
+        let pointer = crate::json::child("/requires", name);
+        let field = |key: &str| crate::json::child(&pointer, key);
+        if !config_name(name) {
+            return Err(at("invalid_setting", &pointer));
+        }
+        let references = match requirement {
+            Requirement::AwsSso(aws) => {
+                if !config_name(&aws.profile) {
+                    return Err(at("invalid_setting", &field("profile")));
+                }
+                &aws.tools
+            }
+            Requirement::GcloudAdc(gcloud) => &gcloud.tools,
+            Requirement::Command(command) => {
+                for (key, values) in [("check", &command.check), ("login", &command.login)] {
+                    if !argv(values) {
+                        return Err(at("invalid_setting", &field(key)));
+                    }
+                }
+                &command.tools
+            }
+        };
+        for tool in references.iter().flatten() {
+            if !config_name(tool) {
+                return Err(at("invalid_setting", &field("tools")));
+            }
+            if !declared.is_some_and(|tools| tools.contains_key(tool)) {
+                return Err(at("unknown_tool", &field("tools")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rules the JSON shape cannot state on its own, matching the legacy reader
+/// (`src/lib/project-remotes-config.ts`) so native is never wider; checked
+/// before lowering.
+pub(crate) fn validate(project: &crate::model::Project, at: &At) -> Result<(), Diagnostic> {
+    match &project.min_cli_version {
+        None if project.tools.is_some() || project.requires.is_some() => {
+            return Err(at("missing_min_cli_version", "/min_cli_version"));
+        }
+        Some(version) if !semver(version) => {
+            return Err(at("invalid_version", "/min_cli_version"));
+        }
+        _ => {}
+    }
+    if let Some(declared) = &project.tools {
+        tools(declared, at)?;
+    }
+    requires(project, at)?;
     if let Some(native) = &project.native {
         if native
             .source_limit_mib
@@ -418,6 +525,34 @@ mod tests {
 
     fn dirs(values: &[&str]) -> bool {
         local_directories(&values.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn names_arguments_and_versions_match_the_legacy_reader() {
+        for good in ["node", "a1", "Node_2.x-y"] {
+            assert!(config_name(good), "{good}");
+        }
+        for bad in ["", "-x", ".x", "a b", "bad key!", "/usr/bin/node"] {
+            assert!(!config_name(bad), "{bad}");
+        }
+        assert!(argv(&["vpn".into(), "--name=a b".into()]));
+        assert!(!argv(&["".into(), "x".into()]));
+        assert!(!argv(&["vpn".into(), "a\nb".into()]));
+        assert!(!argv(&[]));
+        for good in ["5.0.0", "0.1.2-next.12", "1.2.3+build.5", "1.2.3-rc-1+b"] {
+            assert!(semver(good), "{good}");
+        }
+        for bad in [
+            "banana",
+            "5.0",
+            "05.0.0",
+            "1.2.3-",
+            "1.2.3+",
+            "1.2.3-a..b",
+            "v1.2.3",
+        ] {
+            assert!(!semver(bad), "{bad}");
+        }
     }
 
     #[test]

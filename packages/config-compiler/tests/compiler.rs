@@ -324,3 +324,107 @@ fn diagnostic_columns_count_all_commas_and_utf8_bytes() {
         );
     }
 }
+
+fn settings(extra: Value) -> Value {
+    let mut v = base();
+    v["min_cli_version"] = json!("5.0.0");
+    v["tools"] = json!({"node":{"bins":["node"]}});
+    for (key, value) in extra.as_object().unwrap() {
+        v[key] = value.clone();
+    }
+    v
+}
+
+#[test]
+fn settings_are_never_wider_than_the_legacy_reader() {
+    // Accepted, with every name and value shape the legacy reader accepts.
+    let good = settings(json!({
+        "requires": {
+            "aws": {"kind":"aws-sso","profile":"acme-dev","tools":["node"]},
+            "vpn": {"check":["vpn","status","--name=a b"],"login":["vpn","up"]}
+        },
+        "tools": {"node":{"bins":["node","npx"],"version":">=22","os":{"darwin":{"bins":["node"]}}}}
+    }));
+    assert_eq!(result(&good)["ok"], true, "{}", result(&good));
+    for (extra, code, pointer) in [
+        (
+            json!({"min_cli_version":"banana"}),
+            "invalid_version",
+            "/min_cli_version",
+        ),
+        (
+            json!({"tools":{"bad key!":{"bins":["x"]}}}),
+            "invalid_setting",
+            "/tools/bad key!",
+        ),
+        (
+            json!({"tools":{"node":{"bins":["/usr/bin/node"]}}}),
+            "invalid_setting",
+            "/tools/node/bins",
+        ),
+        (
+            json!({"tools":{"node":{"bins":["node"],"version":""}}}),
+            "invalid_setting",
+            "/tools/node/version",
+        ),
+        (
+            json!({"tools":{"node":{"bins":["node"],"install":"a\nb"}}}),
+            "invalid_setting",
+            "/tools/node/install",
+        ),
+        (
+            json!({"tools":{"node":{"bins":["node"],"os":{"darwin":{"bins":[""]}}}}}),
+            "invalid_setting",
+            "/tools/node/os/darwin",
+        ),
+        (
+            json!({"requires":{"aws":{"kind":"aws-sso","profile":""}}}),
+            "invalid_setting",
+            "/requires/aws/profile",
+        ),
+        (
+            json!({"requires":{"vpn":{"check":["","x"],"login":["vpn"]}}}),
+            "invalid_setting",
+            "/requires/vpn/check",
+        ),
+        (
+            json!({"requires":{"vpn":{"check":["vpn"],"login":["vpn","a\u{7f}"]}}}),
+            "invalid_setting",
+            "/requires/vpn/login",
+        ),
+        (
+            json!({"requires":{"gcloud":{"kind":"gcloud-adc","tools":["aws"]}}}),
+            "unknown_tool",
+            "/requires/gcloud/tools",
+        ),
+        (
+            json!({"requires":{"bad name":{"kind":"gcloud-adc"}}}),
+            "invalid_setting",
+            "/requires/bad name",
+        ),
+    ] {
+        let r = result(&settings(extra.clone()));
+        assert_eq!(r["ok"], false, "{extra} {r}");
+        assert_eq!(r["diagnostics"][0]["code"], code, "{extra} {r}");
+        assert_eq!(r["diagnostics"][0]["pointer"], pointer, "{extra} {r}");
+        assert_ne!(
+            r["diagnostics"][0]["message"], "Configuration could not be compiled.",
+            "{extra} {r}"
+        );
+    }
+}
+
+#[test]
+fn settings_never_change_the_plan_or_semantic_hash() {
+    let plain = result(&base());
+    let with = settings(json!({
+        "dev_host": "acme-web.example.test",
+        "internal": {"dns": true},
+        "native": {"sourceLimitMiB": 256},
+        "localDirectories": ["node_modules"]
+    }));
+    let with = result(&with);
+    assert_eq!(with["ok"], true, "{with}");
+    assert_eq!(with["plan"], plain["plan"]);
+    assert_eq!(with["semantic_hash"], plain["semantic_hash"]);
+}

@@ -6511,7 +6511,7 @@
         "aws": {
           "kind": "aws-sso",
           "profile": "acme-dev",
-          "tools": ["aws"]
+          "tools": ["node"]
         },
         "gcloud": {
           "kind": "gcloud-adc"

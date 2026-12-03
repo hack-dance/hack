@@ -38,7 +38,17 @@ The native document carries the legacy `hack.config.json` settings under the sam
 | `native` | `{ sourceLimitMiB?: 1–512, startTimeoutSeconds?: 60–600 }` |
 | `localDirectories` | Up to 32 distinct relative paths with no `.` or `..` segments, not under `.git` or `.hack`, none inside another (the legacy rule) |
 
-Every settings object is strict: an unknown key is refused with `unknown_field`, and `null` is not a value. The only exceptions are maps keyed by names the user chooses, which are open in the legacy schema too: tool names in `tools`, OS names in `tools.<name>.os`, requirement names in `requires`, and host names in `internal.extra_hosts`.
+Every settings object is strict: an unknown key is refused with `unknown_field`, and `null` is not a value. In `requires`, an entry must match exactly one of its three forms, so an unknown key there is refused at the entry (`invalid_shape` at `/requires/<name>`).
+
+The only open maps are those keyed by names the user chooses, which are open in the legacy schema too: tool names in `tools`, OS names in `tools.<name>.os`, requirement names in `requires`, and host names in `internal.extra_hosts`.
+
+The compiler also applies the legacy reader's rules, so a native document is never wider than a legacy one:
+- Tool, OS, requirement and profile names, every `bins` entry, and the first word of `check` and `login` use letters, digits, `.`, `_` or `-`, starting with a letter or digit.
+- Text values are non-empty, and no argument contains control characters.
+- `min_cli_version` is SemVer.
+- Every tool named in `requires.<name>.tools` is declared under `tools`.
+
+These rules, and the `localDirectories` rules about segment length and nesting, are checked by the compiler; the JSON schema cannot express them.
 
 Not carried over:
 

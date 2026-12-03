@@ -85,6 +85,18 @@ fn diagnostic_message(code: &str) -> &'static str {
         "duplicate_key" => "Duplicate JSON object keys are not allowed.",
         "unsupported_version" => "The authored schema version is not supported.",
         "unknown_field" => "This field is not supported by this compiler.",
+        "missing_min_cli_version" => {
+            "Set min_cli_version when the project declares tools or requires."
+        }
+        "invalid_version" => "min_cli_version must be a SemVer version such as 5.0.0.",
+        "invalid_setting" => {
+            "Use names of letters, digits, '.', '_' or '-' and non-empty values without control characters."
+        }
+        "unknown_tool" => "A required tool is not declared under tools.",
+        "invalid_range" => "The value is outside the allowed range.",
+        "invalid_local_directories" => {
+            "Use up to 32 distinct relative paths, not under .git or .hack, none inside another."
+        }
         "invalid_shape" => "The value does not match the supported configuration shape.",
         "invalid_name" => "Use a unique canonical name within the declared namespace.",
         "invalid_path" => "The path must use the required portable relative or absolute form.",

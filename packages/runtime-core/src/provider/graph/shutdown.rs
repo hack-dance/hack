@@ -572,6 +572,7 @@ pub fn recover_rebase(
 /// Disarm the engine restart policy of every owned container that still has one.
 /// Each target is ownership-verified by inspection before and after the update.
 /// Idempotent: an already disarmed or absent container needs no effect.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
     let containers: Vec<&Resource> = receipt
         .resources
@@ -632,6 +633,7 @@ fn disarm_and_inspect_one(
 
 /// Disarm one owned container. The receipt-admitted policy is the authority;
 /// an engine policy the receipt never admitted refuses without any effect.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn disarm_one(
     engine: &Engine<'_>,
     receipt: &Receipt,

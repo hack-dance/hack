@@ -108,61 +108,6 @@ impl HackApp {
             .or_else(|| services.first().map(|s| &s.name))
     }
 
-    pub(crate) fn project_files_picker(&self, detail: &DetailView, cx: &Context<Self>) -> Div {
-        let mut picker = div().ml_auto().flex().items_center();
-        if detail.services.len() > 1
-            && self
-                .model
-                .runtime_target(&detail.key)
-                .is_some_and(|target| target.compose_project.is_some())
-            && let Some(service) = self.files_service(detail).cloned()
-        {
-            let app = cx.entity().downgrade();
-            let names: Vec<_> = detail.services.iter().map(|s| s.name.clone()).collect();
-            let key = detail.key.clone();
-            picker = picker.child(
-                Button::new("files-service")
-                    .outline()
-                    .small()
-                    .label("Choose service")
-                    .dropdown_menu(move |menu, _, _| {
-                        names.iter().fold(menu, |menu, name| {
-                            let app = app.clone();
-                            let choice = name.clone();
-                            let key = key.clone();
-                            menu.item(
-                                PopupMenuItem::new(name.clone())
-                                    .checked(*name == service)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = app.update(cx, |app, cx| {
-                                            if app.model.selected_key().as_ref() == Some(&key) {
-                                                app.files.service =
-                                                    Some((key.clone(), choice.clone()));
-                                                cx.notify();
-                                            }
-                                        });
-                                    }),
-                            )
-                        })
-                    }),
-            );
-        }
-        picker
-    }
-
-    /// The service Files pane is shared by the side panel (narrow, stacked)
-    /// and the service's Files tab (full width); each sets its own layout.
-    pub(crate) fn set_files_pane_stacked(&mut self, stacked: bool, cx: &mut Context<Self>) {
-        if let Some((_, _, pane)) = &self.files.pane {
-            pane.update(cx, |pane, cx| {
-                if pane.stacked != stacked {
-                    pane.stacked = stacked;
-                    cx.notify();
-                }
-            });
-        }
-    }
-
     pub(crate) fn show_files_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use hack_desktop_core::viewmodel::Event;
         self.model.apply(Event::SelectInstance(InstanceKey::branch(
@@ -184,6 +129,7 @@ impl HackApp {
         });
         self.files.service = Some((detail.key.clone(), "api".into()));
         self.files.pane = Some((detail.key, self.model.source_epoch(), pane));
+        self.show_files_panel_fixture();
     }
 }
 

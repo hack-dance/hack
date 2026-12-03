@@ -41,7 +41,7 @@ in the Stats charts while the app is open.
 | Services tab | Each service, its state and its routes, with a filter and **Add service**. Finished one-shot services fold into one row. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
 | Logs | In the bottom drawer: one pill per service (or **All**), **Pause**, and find with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab instead. | `hack logs --pretty [<service>]` |
-| Files panel | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
+| Files panel | The selected instance's checkout as a tree: Hack's own files open in **Config**, other files in your editor, and Hack's generated files are read-only. Or pick a service to browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
 | Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
@@ -100,11 +100,22 @@ details** to see each check's result and diagnostic.
 ## The Files panel
 
 Press **Cmd-B** (Ctrl-Shift-B on Linux), or the panel button at the right
-of the tabs, to open Files beside the current tab. Choose a Compose service to start in its working directory. Click a directory
-to browse it, or enter a relative or absolute path under **Go to file**.
-**Show hidden** includes filenames that start with a dot.
+of the tabs, to open Files beside the current tab. It starts at the selected
+instance's checkout, as a tree with `.hack` open:
 
-Each row shows where the file lives. **Worktree** files come from the checkout
+- Hack's own files (`.hack/…`) open in **Config**. Generated files under
+  `.hack/.internal` are read-only. Any other file opens in your editor.
+- **Filter files** narrows the tree. Symbolic links are listed but never
+  followed or opened, so the tree stays inside the checkout.
+- The tree reads the disk again when you open the panel or a folder; **Read
+  again** rereads all of it.
+
+The picker at the top switches the panel to one Compose service instead, which
+starts in its working directory. Click a directory to browse it, or enter a
+relative or absolute path under **Go to file**. **Show hidden** includes
+filenames that start with a dot.
+
+For a service, each row shows where the file lives. **Worktree** files come from the checkout
 and can open in your host editor. **Container** files and files in a named
 **volume** have read-only previews. **Copy path** copies the container path.
 The preview shows up to 64 KiB of text. The tab needs a CLI that exposes

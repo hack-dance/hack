@@ -269,6 +269,21 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
             let path = dir.join(format!("{name}-{suffix}.png"));
             img.save(&path).expect("write png");
             println!("{}", path.display());
+            if f == Fixture::Files {
+                // The same panel with a service as its root (read-only).
+                cx.update_window(handle, |_, window, cx| {
+                    _app.update(cx, |app, _| app.show_files_panel_service("api"));
+                    window.render_frame(cx);
+                    window.render_frame(cx);
+                })
+                .expect("service root");
+                let path = dir.join(format!("files-service-{suffix}.png"));
+                cx.capture_screenshot(handle)
+                    .expect("capture service root")
+                    .save(&path)
+                    .expect("write png");
+                println!("{}", path.display());
+            }
             if f == Fixture::GroupedSidebar {
                 // Archived: two projects whose folders are gone and a removed
                 // worktree, collapsed above; expanded here.

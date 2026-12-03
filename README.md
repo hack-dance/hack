@@ -54,6 +54,8 @@ them wait for another to stop.
 You need a running Docker-compatible engine with Docker Compose. Hack runs on
 macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64).
 
+[Download Hack Desktop for macOS or Linux](docs/versions/v5/guides/install-desktop.md).
+
 ```bash
 brew install hack-dance/tap/hack
 ```

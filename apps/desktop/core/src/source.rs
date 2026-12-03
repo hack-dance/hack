@@ -486,6 +486,12 @@ pub trait Source: Send + Sync {
         crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
     }
 
+    /// Whether Config may write into this checkout: the same trust gate
+    /// every other project action uses. `Err` carries a calm reason.
+    fn config_trust(&self, _root: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Check a saved project with `hack config validate --path`.
     fn config_check_checkout(&self, _root: &Path) -> crate::config_edit::validate::CliCheck {
         crate::config_edit::validate::CliCheck::Unavailable("The Hack CLI is unavailable.".into())
@@ -2824,6 +2830,10 @@ impl Source for LiveSource {
         crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
     }
 
+    fn config_trust(&self, root: &Path) -> Result<(), String> {
+        config_trust(root)
+    }
+
     fn config_check_checkout(&self, root: &Path) -> crate::config_edit::validate::CliCheck {
         match trusted_root(root) {
             Ok(root) => {
@@ -3118,6 +3128,17 @@ pub fn parse_log_tail(out: &str, err: &str, code: Option<i32>) -> Result<Vec<Log
 ///
 /// # Errors
 /// `E_APP_UNTRUSTED_ROOT` with the reason.
+/// The project trust gate for Config's direct writes, with the refusal as a
+/// short reason ("the project folder is not yours alone (...)").
+pub fn config_trust(root: &Path) -> Result<(), String> {
+    trusted_root(root).map(|_| ()).map_err(|error| match error {
+        SourceError::Cli { message, .. } => message
+            .strip_prefix("Not running this action: ")
+            .map_or(message.clone(), |why| why.trim_end_matches('.').to_owned()),
+        _ => "this checkout could not be checked".to_owned(),
+    })
+}
+
 pub fn trusted_root(root: &Path) -> Result<PathBuf, SourceError> {
     trusted_checkout(root, true)
 }
@@ -5820,6 +5841,24 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
         assert_eq!(report.copies[0].instance.as_deref(), Some("feature-search"));
         assert_eq!(report.copies[0].checkout.kind, "worktree");
         assert_eq!(report.copies[0].state, "unknown");
+    }
+
+    #[test]
+    fn config_writes_follow_the_project_trust_gate() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !host_temp_is_trustworthy() {
+            eprintln!("skipped: temp dir ancestors are not private on this host");
+            return;
+        }
+        let b = base("config-trust");
+        let project = b.join("p");
+        make_project(&project, ".hack", "docker-compose.yml");
+        assert_eq!(config_trust(&project), Ok(()));
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let why = config_trust(&project).unwrap_err();
+        assert!(why.contains("not yours alone"), "{why}");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

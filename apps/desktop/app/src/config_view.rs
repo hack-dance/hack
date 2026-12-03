@@ -146,6 +146,9 @@ pub(crate) struct ConfigPane {
     /// save started after it.
     disk_epoch: u64,
     revision: u64,
+    /// Why the checkout fails the project trust gate, if it does. Config
+    /// then shows the file read-only and never saves.
+    checkout_untrusted: Option<String>,
     /// Git status of the checkout being edited, for Not committed.
     changes: Option<Result<Changes, &'static str>>,
     changes_task: Option<Task<()>>,
@@ -448,6 +451,18 @@ impl HackApp {
         }));
     }
 
+    /// Apply the project trust gate to the checkout being edited (the same
+    /// gate every other project action uses) and mark the open file
+    /// read-only while it fails.
+    fn refresh_checkout_trust(&mut self) {
+        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        let verdict = source.config_trust(&self.config.selection.root).err();
+        self.config.checkout_untrusted = verdict.clone();
+        if let Some(buffer) = self.config.buffer_mut() {
+            buffer.set_read_only(verdict.is_some());
+        }
+    }
+
     /// Read the selected checkout's config file. A draft already open for the
     /// file is kept and compared with the disk instead.
     fn open_config(&mut self, cx: &mut Context<Self>) {
@@ -473,6 +488,7 @@ impl HackApp {
             self.config.file = file;
             self.config.load = Load::Ready;
             self.config.editor = None;
+            self.refresh_checkout_trust();
             self.config.refresh_issues();
             self.check_config_disk(cx);
             self.read_config_changes(cx);
@@ -513,6 +529,7 @@ impl HackApp {
             Ok(buffer) => {
                 self.config.buffers.insert(file, buffer);
                 self.config.load = Load::Ready;
+                self.refresh_checkout_trust();
                 self.config.refresh_issues();
                 self.queue_config_check(cx);
                 self.read_config_changes(cx);
@@ -734,6 +751,13 @@ impl HackApp {
     }
 
     fn save_config(&mut self, cx: &mut Context<Self>) {
+        // The checkout may have changed since it was opened.
+        self.refresh_checkout_trust();
+        if let Some(why) = self.config.checkout_untrusted.clone() {
+            self.config.error = Some(format!("Hack won't save in this checkout: {why}."));
+            cx.notify();
+            return;
+        }
         // Source's checks wait for typing to pause; Save never does.
         if let Some(buffer) = self.config.buffer()
             && buffer.format() == Format::Json
@@ -1165,7 +1189,12 @@ impl HackApp {
             .px(space::S7)
             .child(bar)
             .when(read_only, |d| {
-                let note = match self.config.buffer().and_then(Buffer::untrusted) {
+                let reason = self
+                    .config
+                    .checkout_untrusted
+                    .as_deref()
+                    .or_else(|| self.config.buffer().and_then(Buffer::untrusted));
+                let note = match reason {
                     Some(why) => format!(
                         "Hack won't save this file: {why}. You can look, copy and open it in your editor."
                     ),

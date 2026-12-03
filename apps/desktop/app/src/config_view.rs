@@ -593,7 +593,14 @@ impl HackApp {
     }
 
     fn save_config(&mut self, cx: &mut Context<Self>) {
+        // Source's checks wait for typing to pause; Save never does.
+        if let Some(buffer) = self.config.buffer()
+            && buffer.format() == Format::Json
+        {
+            self.config.issues = validate::check(buffer.draft());
+        }
         if !self.live || !self.config.can_save() {
+            cx.notify();
             return;
         }
         let legacy = self.config.kind() == DocKind::Legacy;
@@ -1554,21 +1561,26 @@ impl HackApp {
                             )
                             .w(DOCK_BUTTON_W)
                             .justify_center()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                let Some(buffer) = app.config.buffer_mut() else {
-                                    return;
-                                };
-                                let patch = buffer.reload();
-                                if let Some(patch) = patch {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(patch));
-                                    app.config.copied_edits = true;
-                                }
-                                app.config.reloaded_at = Some(SystemTime::now());
-                                app.config.saved_at = None;
-                                app.config.refresh_issues();
-                                app.queue_config_check(cx);
-                                cx.notify();
-                            })),
+                            .when(
+                                buffer.outside().is_some_and(|outside| outside.text),
+                                |button| {
+                                    button.on_click(cx.listener(|app, _, _, cx| {
+                                        let Some(buffer) = app.config.buffer_mut() else {
+                                            return;
+                                        };
+                                        let patch = buffer.reload();
+                                        if let Some(patch) = patch {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(patch));
+                                            app.config.copied_edits = true;
+                                        }
+                                        app.config.reloaded_at = Some(SystemTime::now());
+                                        app.config.saved_at = None;
+                                        app.config.refresh_issues();
+                                        app.queue_config_check(cx);
+                                        cx.notify();
+                                    }))
+                                },
+                            ),
                         )
                         .child(
                             action_button("config-keep-mine", Glyph::Pencil, "Keep mine", true, ui)

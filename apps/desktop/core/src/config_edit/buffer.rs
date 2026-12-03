@@ -541,7 +541,8 @@ impl Buffer {
         self.permissions = Some(outside.permissions);
         self.overwrite = Some(Overwrite {
             expected: Some(outside.hash),
-            replaced: Some(outside.theirs),
+            // A file that isn't text can't come back as a draft.
+            replaced: outside.text.then_some(outside.theirs),
         });
         true
     }
@@ -1118,6 +1119,8 @@ mod tests {
         assert!(buffer.keep_mine());
         buffer.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+        // The bytes it replaced weren't text, so there's nothing to restore.
+        assert!(!buffer.can_restore_previous());
     }
 
     #[test]

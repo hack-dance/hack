@@ -186,13 +186,13 @@ impl Doc<'_> {
         let mut wrapped = value.clone();
         let mut created = Vec::new();
         for (index, segment) in path.0.iter().enumerate().skip(depth + 1).rev() {
-            // A new container is an object, so a numeric segment is a key.
-            let key = match segment {
-                Segment::Key(key) => key.clone(),
-                Segment::Index(index) => index.to_string(),
+            // An index into a container that doesn't exist yet can't be
+            // created: it would have to guess array or object.
+            let Segment::Key(key) = segment else {
+                return Err(PatchError::Missing(path.clone()));
             };
             let mut object = serde_json::Map::new();
-            object.insert(key, wrapped);
+            object.insert(key.clone(), wrapped);
             wrapped = Value::Object(object);
             created.push(JsonPath(path.0[..index].to_vec()));
         }
@@ -665,6 +665,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(removed.text, "{ \"ports\": {} }");
+        // An index into a missing container stays an error.
+        assert!(matches!(
+            apply(
+                text,
+                &Op::Set {
+                    path: JsonPath::parse("/steps/0/command"),
+                    value: json!("run")
+                }
+            ),
+            Err(PatchError::Missing(_))
+        ));
+        // A key that only looks numeric stays a key.
+        let zero = "{ \"ports\": { \"001\": \"a\" } }";
+        assert_eq!(
+            set(zero, "/ports/001", json!("b")).text,
+            "{ \"ports\": { \"001\": \"b\" } }"
+        );
     }
 
     #[test]

@@ -36,8 +36,10 @@ impl JsonPath {
                 .skip(1)
                 .map(|raw| {
                     let segment = raw.replace("~1", "/").replace("~0", "~");
+                    // Only a canonical number is an index; "001" or "+1"
+                    // is a key.
                     match segment.parse::<usize>() {
-                        Ok(index) if !segment.starts_with('+') => Segment::Index(index),
+                        Ok(index) if index.to_string() == segment => Segment::Index(index),
                         _ => Segment::Key(segment),
                     }
                 })

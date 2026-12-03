@@ -91,12 +91,26 @@ pub fn check(text: &str) -> Vec<Issue> {
                 lines: Lines::new(text),
                 root: &root,
                 issues: Vec::new(),
+                unlisted: 0,
             };
             match DocKind::detect(&root) {
                 DocKind::Native => checker.native(),
                 DocKind::Legacy => checker.legacy(),
             }
-            checker.issues
+            let mut issues = checker.issues;
+            if checker.unlisted > 0 {
+                issues.push(Issue {
+                    layer: Layer::Local,
+                    severity: Severity::Error,
+                    path: None,
+                    line: None,
+                    message: format!(
+                        "{} more problems aren't listed. Fix these first.",
+                        checker.unlisted
+                    ),
+                });
+            }
+            issues
         }
     }
 }
@@ -147,7 +161,14 @@ struct Checker<'a> {
     lines: Lines<'a>,
     root: &'a Node,
     issues: Vec<Issue>,
+    /// Problems past [`MAX_ISSUES`], counted but not kept.
+    unlisted: usize,
 }
+
+/// A file can hold far more problems than anyone reads (a 4 MiB file fits
+/// over a million empty steps), so only this many are kept; the rest are
+/// counted in one closing line.
+pub const MAX_ISSUES: usize = 200;
 
 impl Checker<'_> {
     /// An error at `path`, whose node (if it exists) the caller holds.
@@ -162,6 +183,10 @@ impl Checker<'_> {
         severity: Severity,
         message: impl Into<String>,
     ) {
+        if self.issues.len() >= MAX_ISSUES {
+            self.unlisted += 1;
+            return;
+        }
         let line = node.map(|node| self.lines.line(node.span.start));
         self.issues.push(Issue {
             layer: Layer::Local,
@@ -567,8 +592,19 @@ mod tests {
         let started = std::time::Instant::now();
         let issues = check(&text);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(issues.len(), 3 * n);
-        assert!(issues.iter().all(|issue| issue.line == Some(1)));
+        // Only the first problems are kept; the rest are one closing line.
+        assert_eq!(issues.len(), MAX_ISSUES + 1);
+        assert!(
+            issues[..MAX_ISSUES]
+                .iter()
+                .all(|issue| issue.line == Some(1))
+        );
+        let more = issues.last().unwrap();
+        assert_eq!(more.path, None);
+        assert!(
+            more.message
+                .starts_with(&format!("{} more problems", 3 * n - MAX_ISSUES))
+        );
     }
 
     #[test]
@@ -590,11 +626,17 @@ mod tests {
         let started = std::time::Instant::now();
         let issues = check(&text);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        assert_eq!(issues.len(), 2 * n);
-        let last = issues.last().unwrap();
+        assert_eq!(issues.len(), MAX_ISSUES + 1);
+        // The last kept issue is the 200th bad port, at its own line.
+        let port = text.match_indices("[0]").nth(MAX_ISSUES - 1).unwrap().0 + 1;
         assert_eq!(
-            last.line,
-            Some(json::line_col(&text, text.rfind("\"gone\"").unwrap()).0)
+            issues[MAX_ISSUES - 1].line,
+            Some(json::line_col(&text, port).0)
+        );
+        assert!(
+            issues[MAX_ISSUES]
+                .message
+                .starts_with(&format!("{} more", 2 * n - MAX_ISSUES))
         );
     }
 

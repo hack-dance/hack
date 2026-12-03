@@ -1,4 +1,4 @@
-//! Which services a stored env key goes to, read from the project's native
+//! Which services declare a stored env key, read from the project's native
 //! config file. A service declares `environment.<VAR>: { "env_ref": "KEY" }`
 //! to take the stored value of `KEY`; values never live in the file.
 //!

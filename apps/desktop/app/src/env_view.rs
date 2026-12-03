@@ -860,10 +860,10 @@ impl HackApp {
             return body.child(line(report.empty_label().to_owned()));
         }
 
-        // Name, Value, Used by (with a native config file), actions.
+        // Name, Value, Declared by (with a native config file), actions.
         let name_w = px(260.);
         let actions_w = px(84.);
-        let used_w = px(240.);
+        let declared_w = px(240.);
         let usage = self.env_usage.clone();
         let mut table = div().flex().flex_col().child(
             div()
@@ -878,7 +878,7 @@ impl HackApp {
                 .children(
                     usage
                         .as_ref()
-                        .map(|_| div().w(used_w).flex_none().child("Used by")),
+                        .map(|_| div().w(declared_w).flex_none().child("Declared by")),
                 )
                 .child(div().w(actions_w).flex_none()),
         );
@@ -997,7 +997,7 @@ impl HackApp {
                     .children(
                         usage
                             .as_ref()
-                            .map(|usage| used_by_cell(i, &row.key, usage, used_w, ui)),
+                            .map(|usage| declared_by_cell(i, &row.key, usage, declared_w, ui)),
                     )
                     .child(actions),
             );
@@ -1296,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn used_by_shows_the_declaring_services_and_opens_where_the_key_goes() {
+    fn declared_by_shows_the_declaring_services_and_opens_their_list() {
         use gpui_kit::test::TestWindowExt as _;
         let (mut cx, window, app) = app_window();
         let (index, usage) = cx.update(|cx| {
@@ -1317,13 +1317,13 @@ mod tests {
         let opened = cx
             .update_window(window, |_, window, cx| {
                 window.render_frame(cx);
-                assert!(window.try_find("env-goes-to".to_owned()).is_none());
-                window.click(format!("env-used-by-{index}"), cx);
+                assert!(window.try_find("env-declarations".to_owned()).is_none());
+                window.click(format!("env-declared-by-{index}"), cx);
                 window.render_frame(cx);
-                window.try_find("env-goes-to".to_owned()).is_some()
+                window.try_find("env-declarations".to_owned()).is_some()
             })
             .unwrap();
-        assert!(opened, "clicking Used by opens the goes-to list");
+        assert!(opened, "clicking Declared by opens the declarations");
     }
 
     fn prefilled_editor() -> (
@@ -1608,11 +1608,14 @@ mod tests {
     }
 }
 
-/// The Used by cell: a chip per service whose config takes this key through
-/// an `env_ref`, or "not used". It opens the "goes to" list: each service
+/// The Declared by cell: a chip per service whose config takes this key
+/// through an `env_ref`, or "not declared". Declarations only: a service
+/// also gets stored keys under their own name from the managed baseline
+/// unless its config unsets them, so an empty cell never means "unused".
+/// It opens the list of declarations: each service
 /// and the path an `env_ref` sits at. Read-only for now: declaring writes
 /// the config file and arrives with Config's edit model.
-fn used_by_cell(
+fn declared_by_cell(
     i: usize,
     key: &str,
     usage: &hack_desktop_core::env_usage::EnvUsage,
@@ -1625,7 +1628,7 @@ fn used_by_cell(
     let mut services: Vec<String> = declared.iter().map(|d| d.service.clone()).collect();
     services.dedup();
     let trigger = div()
-        .id(SharedString::from(format!("env-used-by-{i}")))
+        .id(SharedString::from(format!("env-declared-by-{i}")))
         .w(width)
         .flex_none()
         .min_w_0()
@@ -1636,7 +1639,7 @@ fn used_by_cell(
         .when(services.is_empty(), |cell| {
             cell.type_step(text::BODY)
                 .text_color(p.text_muted)
-                .child("not used")
+                .child("not declared")
         })
         .children(services.iter().map(|service| {
             div()
@@ -1657,13 +1660,13 @@ fn used_by_cell(
     let all = usage.services.clone();
     let file = usage.file.clone();
     let ui = ui.clone();
-    Popover::new(SharedString::from(format!("env-goes-to-{i}")))
+    Popover::new(SharedString::from(format!("env-declarations-{i}")))
         .anchor(gpui_kit::Anchor::TopRight)
         .trigger_with(move |_, _, _| trigger)
         .content(move |_, _, _| {
             let p = ui.p;
             let mut list = div()
-                .id("env-goes-to")
+                .id("env-declarations")
                 .w(px(420.))
                 .flex()
                 .flex_col()
@@ -1676,7 +1679,7 @@ fn used_by_cell(
                     div()
                         .type_step(text::BODY_STRONG)
                         .text_color(p.text_primary)
-                        .child(format!("{key} goes to")),
+                        .child(format!("{key} is declared by")),
                 );
             for service in &all {
                 let declaration = declared.iter().find(|d| &d.service == service);
@@ -1727,7 +1730,8 @@ fn used_by_cell(
                     .text_color(p.text_secondary)
                     .child(format!(
                         "Read from {file}. A declaration is an env_ref there; the value stays in Env. \
-                         Changing them from here comes with the Config editor."
+                         Services also get stored keys under their own name unless their config \
+                         unsets them. Declaring from here comes with the Config editor."
                     )),
             )
         })

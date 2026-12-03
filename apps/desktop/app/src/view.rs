@@ -165,7 +165,7 @@ pub struct HackApp {
     pub(crate) copies: crate::copies_view::CopiesPane,
     pub(crate) files: crate::files_view::ProjectFiles,
     pub(crate) env: hack_desktop_core::env::EnvModel,
-    /// Which services each stored key goes to, from the native config file
+    /// Which services declare each stored key (`env_ref`), from the native config file
     /// (`None` when the project has none, such as a Compose-only project).
     pub(crate) env_usage: Option<hack_desktop_core::env_usage::EnvUsage>,
     /// The Env tab's open edit, if any (`env_view`).

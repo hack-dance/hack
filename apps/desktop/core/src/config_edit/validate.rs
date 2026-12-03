@@ -79,6 +79,13 @@ pub fn check(text: &str) -> Vec<Issue> {
             line: Some(error.line),
             message: error.to_string(),
         }],
+        Ok(root) if !matches!(root.kind, Kind::Object(_)) => vec![Issue {
+            layer: Layer::Syntax,
+            severity: Severity::Error,
+            path: None,
+            line: Some(1),
+            message: "Line 1: Hack config is an object. It starts with {.".into(),
+        }],
         Ok(root) => {
             let mut checker = Checker {
                 text,
@@ -381,12 +388,17 @@ pub fn check_native_draft(runner: &CliRunner, target: &Path, text: &str) -> CliC
     let Some(dir) = target.parent() else {
         return CliCheck::Unavailable("The config file has no folder.".into());
     };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
     let temp = dir.join(format!(
-        ".hack.config.json.check-{}-{}",
+        ".hack.config.json.check-{}-{nonce:x}-{}",
         std::process::id(),
         CHECKS.fetch_add(1, Ordering::Relaxed)
     ));
-    if fs::write(&temp, text).is_err() {
+    // A new private file only: never follow or reuse something already at
+    // that name.
+    if write_new_private(&temp, text).is_err() {
         return CliCheck::Unavailable("Hack couldn't write a temporary copy to check.".into());
     }
     let Some(temp_arg) = temp.to_str() else {
@@ -399,6 +411,23 @@ pub fn check_native_draft(runner: &CliRunner, target: &Path, text: &str) -> CliC
         dir,
     );
     let _ = fs::remove_file(&temp);
+    result
+}
+
+fn write_new_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = file.write_all(text.as_bytes());
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
     result
 }
 
@@ -553,6 +582,29 @@ mod tests {
         assert_eq!(issues[0].layer, Layer::Syntax);
         assert_eq!(issues[0].line, Some(2));
         assert!(blocks_save(&issues));
+    }
+
+    #[test]
+    fn a_root_that_is_not_an_object_blocks_save() {
+        for text in ["[1, 2]", "\"x\"", "null"] {
+            let issues = check(text);
+            assert_eq!(issues.len(), 1, "{text}");
+            assert!(blocks_save(&issues));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_draft_check_never_writes_through_an_existing_name() {
+        let dir = std::env::temp_dir().join(format!("hack-check-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        fs::write(&target, "keep").unwrap();
+        let planted = dir.join("planted");
+        std::os::unix::fs::symlink(&target, &planted).unwrap();
+        assert!(write_new_private(&planted, "draft").is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

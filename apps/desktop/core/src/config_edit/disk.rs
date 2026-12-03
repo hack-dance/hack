@@ -104,10 +104,15 @@ pub fn write_atomic(
 ) -> io::Result<()> {
     let temp = temp_path(target)?;
     faults.at(SaveStep::CreateTemp, target)?;
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        // Private until the original's mode is applied, before any bytes.
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(&temp)?;
     let result = write_and_rename(file, &temp, target, bytes, permissions, faults);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -128,11 +133,11 @@ fn write_and_rename(
     permissions: Option<Permissions>,
     faults: &dyn Faults,
 ) -> io::Result<()> {
-    faults.at(SaveStep::Write, target)?;
-    file.write_all(bytes)?;
     if let Some(permissions) = permissions {
         file.set_permissions(permissions)?;
     }
+    faults.at(SaveStep::Write, target)?;
+    file.write_all(bytes)?;
     faults.at(SaveStep::Sync, target)?;
     file.sync_all()?;
     drop(file);

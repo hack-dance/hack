@@ -2811,6 +2811,16 @@ impl Source for LiveSource {
         file: &Path,
         text: &str,
     ) -> crate::config_edit::validate::CliCheck {
+        // The same checkout gate as every other command run in a project.
+        let trusted = file
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|root| trusted_root(root).is_ok());
+        if !trusted {
+            return crate::config_edit::validate::CliCheck::Unavailable(
+                "Hack couldn't check this checkout.".into(),
+            );
+        }
         crate::config_edit::validate::check_native_draft(&self.runner_for(false), file, text)
     }
 

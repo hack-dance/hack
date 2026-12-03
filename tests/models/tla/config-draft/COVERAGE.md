@@ -14,7 +14,7 @@ version numbers: `disk` is the file, `base` the version the user loaded,
 
 | Configuration | Guard removed | Result |
 | --- | --- | --- |
-| `positive` | none, `MaxEdits = 2`, `MaxOutside = 2` | no error, 855 distinct states |
+| `positive` | none, `MaxEdits = 2`, `MaxOutside = 2` | no error, 752 distinct states |
 | `negative` | save trusts the last check instead of re-reading the disk | `NoBlindOverwrite` at `Save` after an outside write |
 | `quiet-reload-dirty` | a quiet reload also replaces a dirty draft | `EditsKept` at `Check` |
 | `keep-mine-any` | Keep mine arms "any version" instead of the one shown | `NoBlindOverwrite` at `Save` over a third version |
@@ -40,6 +40,7 @@ between the two is overwritten. The read after the rename catches a writer that
 lands after it (`a_writer_that_races_the_rename_is_caught_by_the_verify_read`),
 and the replaced bytes stay available through Restore previous version, but a
 write inside the window itself is not prevented; rename can't compare first.
+A disk check that finds the file missing, or back at Base, clears any pending outside version and disarms Keep mine (`a_delete_after_a_conflict_or_keep_mine_can_still_be_recreated`, `keep_mine_disarms_when_the_file_returns_to_base`); a raced save keeps the saved text as a dirty draft rather than committing it as Base. Progress (that a save eventually goes through) is not checked: there is no liveness property and deadlock checking is off. A non-text outside change is not modelled; `a_non_text_outside_change_never_loads_quietly` covers it.
 Merge's replay is a choice in the model; the per-path conflict rule is tested
 in `buffer.rs`, not modelled. Undo, redo, several open files, the window-close
 prompt, read-only checkouts, filesystem durability and the CLI check are not

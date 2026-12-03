@@ -129,6 +129,15 @@ impl Node {
                 .find(|member| &member.key == key)
                 .map(|member| &member.value),
             (Kind::Array(items), Segment::Index(index)) => items.get(*index),
+            // A pointer can't tell `/ports/3000` the key from index 3000; the
+            // container decides.
+            (Kind::Object(members), Segment::Index(index)) => {
+                let key = index.to_string();
+                members
+                    .iter()
+                    .find(|member| member.key == key)
+                    .map(|member| &member.value)
+            }
             _ => None,
         }
     }
@@ -279,7 +288,7 @@ pub fn parse(text: &str) -> Result<Node, SyntaxError> {
 
 /// Deep enough for any real config, shallow enough that a pathological file
 /// cannot exhaust the stack.
-const MAX_DEPTH: usize = 128;
+const MAX_DEPTH: usize = 512;
 
 struct Parser<'a> {
     text: &'a str,
@@ -422,18 +431,13 @@ impl Parser<'_> {
                         Some(b'u') => {
                             self.at += 1;
                             let high = self.hex4(escape)?;
-                            let code = if (0xD800..0xDC00).contains(&high)
-                                && self.bytes[self.at..].starts_with(b"\\u")
-                            {
-                                self.at += 2;
-                                let low = self.hex4(escape)?;
-                                if !(0xDC00..0xE000).contains(&low) {
-                                    return Err(self.error(escape, "this \\u escape isn't valid."));
-                                }
+                            let low = (0xD800..0xDC00)
+                                .contains(&high)
+                                .then(|| self.low_surrogate())
+                                .flatten();
+                            let code = low.map_or(high, |low| {
                                 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
-                            } else {
-                                high
-                            };
+                            });
                             // JSON.parse keeps a lone surrogate; Rust strings
                             // can't, so it reads as the replacement character.
                             out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
@@ -455,6 +459,22 @@ impl Parser<'_> {
                 Some(_) => self.at += 1,
             }
         }
+    }
+
+    /// A `\\uDC00`-`\\uDFFF` escape right here, consumed only when it pairs.
+    /// Otherwise the high surrogate stands alone, as JSON.parse allows.
+    fn low_surrogate(&mut self) -> Option<u32> {
+        let digits = self.text.get(self.at + 2..self.at + 6)?;
+        if !self.bytes[self.at..].starts_with(b"\\u")
+            || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let low = u32::from_str_radix(digits, 16).ok()?;
+        (0xDC00..0xE000).contains(&low).then(|| {
+            self.at += 6;
+            low
+        })
     }
 
     fn hex4(&mut self, escape: usize) -> Result<u32, SyntaxError> {
@@ -640,6 +660,28 @@ mod tests {
         assert_eq!(
             root.get(&JsonPath::parse("/k")).unwrap().as_str(),
             Some("a\"b\\cé😀 ñ")
+        );
+    }
+
+    #[test]
+    fn a_lone_high_surrogate_reads_like_json_parse() {
+        let root = parse(r#"{"k": "\ud800\u0041"}"#).unwrap();
+        assert_eq!(
+            root.get(&JsonPath::parse("/k")).unwrap().as_str(),
+            Some("\u{FFFD}A")
+        );
+    }
+
+    #[test]
+    fn numeric_object_keys_resolve_against_the_container() {
+        let root = parse(r#"{"ports": {"3000": "api"}, "list": ["a"]}"#).unwrap();
+        assert_eq!(
+            root.get(&JsonPath::parse("/ports/3000")).unwrap().as_str(),
+            Some("api")
+        );
+        assert_eq!(
+            root.get(&JsonPath::parse("/list/0")).unwrap().as_str(),
+            Some("a")
         );
     }
 

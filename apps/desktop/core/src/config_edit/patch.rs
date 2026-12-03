@@ -39,10 +39,22 @@ pub enum Op {
 impl Op {
     /// The value this operation depends on. A Merge is safe only when this
     /// value is the same in the user's base and in the file on disk.
-    pub fn anchor(&self) -> &JsonPath {
+    /// A path through an array index anchors on the whole array, so any
+    /// insert, removal or reorder there blocks Merge: an index means nothing
+    /// once the array has changed.
+    pub fn anchor(&self) -> JsonPath {
         match self {
-            Self::Set { path, .. } | Self::Remove { path } => path,
-            Self::Insert { array, .. } | Self::Move { array, .. } => array,
+            Self::Set { path, .. } | Self::Remove { path } => {
+                match path
+                    .0
+                    .iter()
+                    .position(|segment| matches!(segment, Segment::Index(_)))
+                {
+                    Some(index) => JsonPath(path.0[..index].to_vec()),
+                    None => path.clone(),
+                }
+            }
+            Self::Insert { array, .. } | Self::Move { array, .. } => array.clone(),
         }
     }
 }
@@ -174,20 +186,26 @@ impl Doc<'_> {
         let mut wrapped = value.clone();
         let mut created = Vec::new();
         for (index, segment) in path.0.iter().enumerate().skip(depth + 1).rev() {
-            let Segment::Key(key) = segment else {
-                return Err(PatchError::Missing(path.clone()));
+            // A new container is an object, so a numeric segment is a key.
+            let key = match segment {
+                Segment::Key(key) => key.clone(),
+                Segment::Index(index) => index.to_string(),
             };
             let mut object = serde_json::Map::new();
-            object.insert(key.clone(), wrapped);
+            object.insert(key, wrapped);
             wrapped = Value::Object(object);
             created.push(JsonPath(path.0[..index].to_vec()));
         }
         created.reverse();
         let segment = &path.0[depth];
         match (&parent_node.kind, segment) {
-            (json::Kind::Object(members), Segment::Key(key)) => {
+            (json::Kind::Object(members), Segment::Key(_) | Segment::Index(_)) => {
+                let key = match segment {
+                    Segment::Key(key) => key.clone(),
+                    Segment::Index(index) => index.to_string(),
+                };
                 let raw = self.render_child(&parent, &wrapped);
-                let mut patched = self.insert_raw(&parent, members.len(), Some(key), &raw);
+                let mut patched = self.insert_raw(&parent, members.len(), Some(&key), &raw);
                 patched.created = created;
                 Ok(patched)
             }
@@ -325,6 +343,10 @@ impl Doc<'_> {
         let index = match (segment, &node.kind) {
             (Segment::Key(key), json::Kind::Object(members)) => {
                 members.iter().position(|member| &member.key == key)
+            }
+            (Segment::Index(index), json::Kind::Object(members)) => {
+                let key = index.to_string();
+                members.iter().position(|member| member.key == key)
             }
             (Segment::Index(index), json::Kind::Array(items)) => {
                 (*index < items.len()).then_some(*index)
@@ -626,6 +648,23 @@ mod tests {
         assert_eq!(patched.text, "{\n\t\"before\": [\n\t\t\"a\"\n\t]\n}");
         let patched = set("{ \"a\": {} }", "/a/b", json!(1));
         assert_eq!(patched.text, "{ \"a\": { \"b\": 1 } }");
+    }
+
+    #[test]
+    fn numeric_object_keys_can_be_set_and_removed() {
+        let text = "{ \"ports\": { \"3000\": \"api\" } }";
+        let patched = set(text, "/ports/3000", json!("web"));
+        assert_eq!(patched.text, "{ \"ports\": { \"3000\": \"web\" } }");
+        let patched = set(text, "/ports/4010", json!("proxy"));
+        assert!(patched.text.contains("\"4010\": \"proxy\""));
+        let removed = apply(
+            text,
+            &Op::Remove {
+                path: JsonPath::parse("/ports/3000"),
+            },
+        )
+        .unwrap();
+        assert_eq!(removed.text, "{ \"ports\": {} }");
     }
 
     #[test]

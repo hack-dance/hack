@@ -3063,25 +3063,28 @@ const contracts: readonly ModelContract[] = [
     // an unchanged draft writes nothing.
     name: "config-draft",
     module: "ConfigDraft",
-    states: 855,
+    states: 752,
     invariant: "NoBlindOverwrite",
     fields: ["draft = 2", "blind = TRUE", "base = 2", "disk = 2", "mine = -3"],
     additionalControls: [
       {
         name: "quiet-reload-dirty",
         negative: true,
+        workers: 1,
         invariant: "EditsKept",
         fields: ["draft = 3", "base = 3", "mine = 2", "disk = 3"],
       },
       {
         name: "keep-mine-any",
         negative: true,
+        workers: 1,
         invariant: "NoBlindOverwrite",
         fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 2"],
       },
       {
         name: "noop-writes",
         negative: true,
+        workers: 1,
         invariant: "NoopWritesNothing",
         fields: ["draft = 1", "bogus = TRUE", "disk = 1"],
       },

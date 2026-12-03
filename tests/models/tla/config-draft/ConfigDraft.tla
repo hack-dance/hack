@@ -80,9 +80,17 @@ OutsideDelete ==
 
 (* check_disk / observe: file events, window focus, before a save. *)
 Observe(d) ==
-    IF d = base \/ d = armed \/ d = DELETED
-    THEN /\ outside' = IF d = DELETED THEN outside ELSE NONE
+    IF d = base
+    THEN \* Back at Base: nothing is left for Keep mine or Recreate to replace.
+         /\ outside' = NONE /\ armed' = NONE /\ chosen' = NONE
+         /\ UNCHANGED <<base, draft, mine>>
+    ELSE IF d = armed
+    THEN /\ outside' = NONE
          /\ UNCHANGED <<base, draft, armed, chosen, mine>>
+    ELSE IF d = DELETED
+    THEN \* Nothing on disk to conflict with; the draft stays.
+         /\ outside' = NONE /\ armed' = NONE /\ chosen' = NONE
+         /\ UNCHANGED <<base, draft, mine>>
     ELSE IF ~Dirty \/ ~QuietReloadOnlyClean
     THEN /\ base' = d /\ draft' = d /\ outside' = NONE /\ armed' = NONE
          /\ chosen' = NONE /\ UNCHANGED mine
@@ -123,8 +131,9 @@ Revert ==
     /\ UNCHANGED <<disk, base, outside, checked, next, edits, outsides, blind, bogus>>
 
 (* Recreate from my edits: the next save may create the missing file. *)
+(* The app offers Recreate once a check has seen the file missing. *)
 Recreate ==
-    /\ disk = DELETED /\ outside = NONE
+    /\ checked = DELETED /\ outside = NONE
     /\ armed' = DELETED /\ chosen' = DELETED
     /\ UNCHANGED <<disk, base, draft, outside, checked, mine, next, edits, outsides, blind, bogus>>
 

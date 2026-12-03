@@ -51,6 +51,8 @@ const CONFIG_DIR: &str = ".hack";
 const CONFIG_FILE: &str = "hack.config.json";
 /// The older TOML project file. Shown in Source as plain text.
 const TOML_FILE: &str = "hack.toml";
+/// The native file's earlier name, still read by discovery.
+const PROJECT_FILE: &str = "hack.project.json";
 const SECTION_LIST_W: gpui_kit::Pixels = px(200.);
 const BAR_H: gpui_kit::Pixels = px(48.);
 const DOCK_H: gpui_kit::Pixels = px(52.);
@@ -134,7 +136,8 @@ pub(crate) struct ConfigPane {
     editor: Option<SourceEditor>,
     /// Line Source should move its cursor to on the next render.
     pending_line: Option<usize>,
-    /// Bumped by every save; a disk read started before a save is stale.
+    /// The latest disk read. A read result applies only if no read, open or
+    /// save started after it.
     disk_epoch: u64,
     revision: u64,
     watch: Option<Task<()>>,
@@ -259,13 +262,25 @@ impl ConfigPane {
     }
 }
 
+/// A sequence for disk reads that outlives any one pane, so a read started
+/// for an earlier pane can never match a later one.
+fn next_read() -> u64 {
+    static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn config_path(root: &Path) -> PathBuf {
     root.join(CONFIG_DIR).join(CONFIG_FILE)
 }
 
-/// Open the project's config file: `hack.config.json`, or the older
-/// `hack.toml` as plain text when that is all there is.
+/// Open the project's config file: `hack.project.json` when a native project
+/// still uses that name, else `hack.config.json`, else the older `hack.toml`
+/// as plain text.
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
+    let project = root.join(CONFIG_DIR).join(PROJECT_FILE);
+    if project.is_file() {
+        return (project.clone(), Buffer::open(&project, Format::Json));
+    }
     let json = config_path(root);
     match Buffer::open(&json, Format::Json) {
         Err(OpenError::Missing) => {
@@ -358,9 +373,13 @@ impl HackApp {
         if !self.live || root.as_os_str().is_empty() {
             return;
         }
-        if let Some(file) = [config_path(&root), root.join(CONFIG_DIR).join(TOML_FILE)]
-            .into_iter()
-            .find(|file| self.config.buffers.contains_key(file))
+        if let Some(file) = [
+            root.join(CONFIG_DIR).join(PROJECT_FILE),
+            config_path(&root),
+            root.join(CONFIG_DIR).join(TOML_FILE),
+        ]
+        .into_iter()
+        .find(|file| self.config.buffers.contains_key(file))
         {
             self.config.file = file;
             self.config.load = Load::Ready;
@@ -370,6 +389,7 @@ impl HackApp {
             return;
         }
         self.config.load = Load::Loading;
+        self.config.disk_epoch = next_read();
         let selection = self.config.selection.clone();
         self.config.load_task = Some(cx.spawn(async move |this, cx| {
             let opened = cx
@@ -426,7 +446,8 @@ impl HackApp {
             return;
         };
         let path = buffer.path().to_owned();
-        let epoch = self.config.disk_epoch;
+        let epoch = next_read();
+        self.config.disk_epoch = epoch;
         cx.spawn(async move |this, cx| {
             let read = cx
                 .background_executor()
@@ -451,6 +472,7 @@ impl HackApp {
                     DiskCheck::Reloaded => {
                         pane.reloaded_at = Some(SystemTime::now());
                         pane.saved_at = None;
+                        pane.copied_edits = false;
                         pane.refresh_issues();
                         app.queue_config_check(cx);
                     }
@@ -505,6 +527,7 @@ impl HackApp {
         };
         change(buffer);
         self.config.saved_at = None;
+        self.config.copied_edits = false;
         self.config.error = None;
         self.config.refresh_issues();
         self.queue_config_check(cx);
@@ -589,10 +612,25 @@ impl HackApp {
         };
         // The write is one small file: temp file, fsync, rename.
         let result = buffer.save();
-        self.config.disk_epoch += 1;
+        self.config.disk_epoch = next_read();
         self.config.error = None;
         match result {
-            Ok(Saved::Written { .. }) => {
+            Ok(Saved::Written { verified: false }) => {
+                // Another writer raced the save, or the file couldn't be read
+                // back. The draft keeps the edits; the dock says what's next.
+                self.config.refresh_issues();
+                if self
+                    .config
+                    .buffer()
+                    .is_some_and(|buffer| buffer.phase() == Phase::Clean)
+                {
+                    self.config.error = Some(format!(
+                        "Saved, but Hack couldn't read {} back to confirm it.",
+                        self.config.file_name()
+                    ));
+                }
+            }
+            Ok(Saved::Written { verified: true }) => {
                 self.config.saved_at = Some(SystemTime::now());
                 self.config.reloaded_at = None;
                 self.config.refresh_issues();
@@ -1430,7 +1468,9 @@ impl HackApp {
             .into_any_element()
     }
 
-    /// Source keystrokes reach the draft after a short pause.
+    /// Source keystrokes reach the draft at once, so the draft is dirty (and
+    /// never quietly reloaded) from the first keystroke. Only the slower
+    /// checks wait for typing to pause.
     fn queue_source_text(&mut self, text: String, cx: &mut Context<Self>) {
         let Some(editor) = self.config.editor.as_mut() else {
             return;
@@ -1439,13 +1479,23 @@ impl HackApp {
             return;
         }
         editor.text.clone_from(&text);
+        let Some(buffer) = self.config.buffer_mut() else {
+            return;
+        };
+        buffer.set_text(&text);
+        self.config.saved_at = None;
+        self.config.copied_edits = false;
+        self.config.error = None;
         self.config.source_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SOURCE_DEBOUNCE).await;
             let _ = this.update(cx, |app, cx| {
                 app.config.source_task = None;
-                app.edit_config(cx, |buffer| buffer.set_text(&text));
+                app.config.refresh_issues();
+                app.queue_config_check(cx);
+                cx.notify();
             });
         }));
+        cx.notify();
     }
 
     /// The bottom dock: unsaved changes, problems, outside changes and the
@@ -1481,7 +1531,7 @@ impl HackApp {
                         "You edited in Source, so Merge is off.".to_owned()
                     }
                     Err(MergeBlock::TheirsInvalid) => {
-                        "The file on disk doesn't parse, so Merge is off.".to_owned()
+                        "The file on disk doesn't parse or isn't text, so Merge is off.".to_owned()
                     }
                     Err(MergeBlock::NoConflict) => String::new(),
                 };
@@ -1505,23 +1555,30 @@ impl HackApp {
                                 .child(muted(merge_note, ui).truncate()),
                         )
                         .child(
-                            action_button("config-reload", Glyph::Restart, "Reload", true, ui)
-                                .w(DOCK_BUTTON_W)
-                                .justify_center()
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    let Some(buffer) = app.config.buffer_mut() else {
-                                        return;
-                                    };
-                                    let patch = buffer.reload();
-                                    if let Some(patch) = patch {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(patch));
-                                        app.config.copied_edits = true;
-                                    }
-                                    app.config.reloaded_at = Some(SystemTime::now());
-                                    app.config.refresh_issues();
-                                    app.queue_config_check(cx);
-                                    cx.notify();
-                                })),
+                            action_button(
+                                "config-reload",
+                                Glyph::Restart,
+                                "Reload",
+                                buffer.outside().is_some_and(|outside| outside.text),
+                                ui,
+                            )
+                            .w(DOCK_BUTTON_W)
+                            .justify_center()
+                            .on_click(cx.listener(|app, _, _, cx| {
+                                let Some(buffer) = app.config.buffer_mut() else {
+                                    return;
+                                };
+                                let patch = buffer.reload();
+                                if let Some(patch) = patch {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(patch));
+                                    app.config.copied_edits = true;
+                                }
+                                app.config.reloaded_at = Some(SystemTime::now());
+                                app.config.saved_at = None;
+                                app.config.refresh_issues();
+                                app.queue_config_check(cx);
+                                cx.notify();
+                            })),
                         )
                         .child(
                             action_button("config-keep-mine", Glyph::Pencil, "Keep mine", true, ui)

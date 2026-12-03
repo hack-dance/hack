@@ -124,6 +124,28 @@ pub struct Outside {
     pub theirs: String,
     hash: Hash,
     permissions: Permissions,
+    /// False when the new bytes aren't UTF-8: `theirs` is then only a
+    /// lossy preview, so Reload and Merge are off.
+    pub text: bool,
+}
+
+impl Outside {
+    fn read(bytes: Vec<u8>, hash: Hash, permissions: Permissions) -> Self {
+        match String::from_utf8(bytes) {
+            Ok(theirs) => Self {
+                theirs,
+                hash,
+                permissions,
+                text: true,
+            },
+            Err(error) => Self {
+                theirs: String::from_utf8_lossy(error.as_bytes()).into_owned(),
+                hash,
+                permissions,
+                text: false,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -316,7 +338,7 @@ impl Buffer {
     /// Apply a form edit as a text patch.
     pub fn edit(&mut self, op: Op) -> Result<(), PatchError> {
         if self.format != Format::Json {
-            return Err(PatchError::Missing(op.anchor().clone()));
+            return Err(PatchError::Missing(op.anchor()));
         }
         let patched = patch::apply(&self.draft, &op)?;
         if patched.text == self.draft {
@@ -436,11 +458,28 @@ impl Buffer {
         } = state
         else {
             self.deleted = true;
+            // Nothing on disk to conflict with or to replace. The draft
+            // stays; only a Recreate armed for the missing file survives.
+            self.outside = None;
+            if self
+                .overwrite
+                .as_ref()
+                .is_some_and(|overwrite| overwrite.expected.is_some())
+            {
+                self.overwrite = None;
+            }
             return DiskCheck::Deleted;
         };
         self.deleted = false;
+        if Some(hash) == self.base_hash {
+            // Back to the version the draft started from: nothing is left to
+            // replace, so Keep mine or Recreate no longer applies.
+            self.outside = None;
+            self.overwrite = None;
+            return DiskCheck::Unchanged;
+        }
         let armed = self.overwrite.as_ref().map(|overwrite| overwrite.expected);
-        if Some(hash) == self.base_hash || armed == Some(Some(hash)) {
+        if armed == Some(Some(hash)) {
             self.outside = None;
             return DiskCheck::Unchanged;
         }
@@ -451,12 +490,12 @@ impl Buffer {
         {
             return DiskCheck::Conflict;
         }
-        let theirs = String::from_utf8_lossy(&bytes).into_owned();
-        if !self.is_dirty() {
-            self.base.clone_from(&theirs);
-            self.draft = theirs;
+        let outside = Outside::read(bytes, hash, permissions);
+        if !self.is_dirty() && outside.text {
+            self.base.clone_from(&outside.theirs);
+            self.draft = outside.theirs;
             self.base_hash = Some(hash);
-            self.permissions = Some(permissions);
+            self.permissions = Some(outside.permissions);
             self.ops.clear();
             self.created.clear();
             self.untracked = false;
@@ -465,19 +504,19 @@ impl Buffer {
             self.outside = None;
             return DiskCheck::Reloaded;
         }
-        // A newer outside change voids an earlier Keep mine.
+        // A newer outside change voids an earlier Keep mine. A file that
+        // isn't text never reloads quietly: the user decides.
         self.overwrite = None;
-        self.outside = Some(Outside {
-            theirs,
-            hash,
-            permissions,
-        });
+        self.outside = Some(outside);
         DiskCheck::Conflict
     }
 
     /// Reload: take the file on disk and drop the edits. Returns the edits as
     /// a patch, which the app copies to the clipboard first.
     pub fn reload(&mut self) -> Option<String> {
+        if !self.outside.as_ref().is_some_and(|outside| outside.text) {
+            return None;
+        }
         let outside = self.outside.take()?;
         let patch = self.edits_as_patch();
         self.base.clone_from(&outside.theirs);
@@ -522,6 +561,9 @@ impl Buffer {
     /// Whether Merge can run, and if not, why.
     pub fn merge_check(&self) -> Result<String, MergeBlock> {
         let outside = self.outside.as_ref().ok_or(MergeBlock::NoConflict)?;
+        if !outside.text {
+            return Err(MergeBlock::TheirsInvalid);
+        }
         if self.untracked {
             return Err(MergeBlock::SourceEdits);
         }
@@ -529,16 +571,16 @@ impl Buffer {
         let theirs = json::parse(&outside.theirs).map_err(|_| MergeBlock::TheirsInvalid)?;
         for op in &self.ops {
             let anchor = op.anchor();
-            let mine = base.get(anchor).map(Node::to_value);
-            let other = theirs.get(anchor).map(Node::to_value);
+            let mine = base.get(&anchor).map(Node::to_value);
+            let other = theirs.get(&anchor).map(Node::to_value);
             if mine != other {
-                return Err(MergeBlock::Conflicts(anchor.clone()));
+                return Err(MergeBlock::Conflicts(anchor));
             }
         }
         let mut text = outside.theirs.clone();
         for op in &self.ops {
             text = patch::apply(&text, op)
-                .map_err(|_| MergeBlock::Conflicts(op.anchor().clone()))?
+                .map_err(|_| MergeBlock::Conflicts(op.anchor()))?
                 .text;
         }
         Ok(text)
@@ -577,6 +619,13 @@ impl Buffer {
         true
     }
 
+    /// The disk state the next save may replace.
+    fn expected_hash(&self) -> Option<Hash> {
+        self.overwrite
+            .as_ref()
+            .map_or(self.base_hash, |overwrite| overwrite.expected)
+    }
+
     pub fn save(&mut self) -> Result<Saved, SaveError> {
         self.save_with(&NoFaults)
     }
@@ -597,18 +646,16 @@ impl Buffer {
         // Re-read the file right before writing, so a change made since the
         // last check is never overwritten.
         let state = disk::read(&self.target).map_err(SaveError::Write)?;
-        let expected = self
-            .overwrite
-            .as_ref()
-            .map_or(self.base_hash, |overwrite| overwrite.expected);
-        if state.hash() != expected {
-            return match self.observe(state) {
-                DiskCheck::Deleted => Err(SaveError::Deleted),
-                DiskCheck::Unchanged => Err(SaveError::Conflict),
+        if state.hash() != self.expected_hash() {
+            match self.observe(state.clone()) {
+                // Observing can disarm Keep mine when the file went back to
+                // Base; the save then goes ahead against Base.
+                DiskCheck::Unchanged if state.hash() == self.expected_hash() => {}
+                DiskCheck::Deleted => return Err(SaveError::Deleted),
                 // A silent reload can only happen with no edits.
-                DiskCheck::Reloaded => Ok(Saved::Unchanged),
-                DiskCheck::Conflict => Err(SaveError::Conflict),
-            };
+                DiskCheck::Reloaded => return Ok(Saved::Unchanged),
+                DiskCheck::Unchanged | DiskCheck::Conflict => return Err(SaveError::Conflict),
+            }
         }
         if !self.is_dirty() {
             return Ok(Saved::Unchanged);
@@ -620,12 +667,35 @@ impl Buffer {
             faults,
         )
         .map_err(SaveError::Write)?;
+        let written = disk::hash(self.draft.as_bytes());
+        // Verify before committing: another writer can win the tiny window
+        // between the compare and the rename. Then the saved text stays a
+        // dirty draft against the old Base, so the user's edits are still
+        // theirs to Reload, Keep or Merge.
+        let verified = match disk::read(&self.target) {
+            Ok(DiskState::Present {
+                hash,
+                bytes,
+                permissions,
+            }) if hash != written => {
+                self.overwrite = None;
+                self.outside = Some(Outside::read(bytes, hash, permissions));
+                return Ok(Saved::Written { verified: false });
+            }
+            Ok(DiskState::Missing) => {
+                self.overwrite = None;
+                self.deleted = true;
+                return Ok(Saved::Written { verified: false });
+            }
+            Ok(DiskState::Present { .. }) => true,
+            // The rename succeeded but the file couldn't be read back.
+            Err(_) => false,
+        };
         self.previous = match self.overwrite.take() {
             Some(overwrite) => overwrite.replaced,
             None => Some(self.base.clone()),
         };
         self.base.clone_from(&self.draft);
-        let written = disk::hash(self.draft.as_bytes());
         self.base_hash = Some(written);
         self.deleted = false;
         self.ops.clear();
@@ -636,27 +706,6 @@ impl Buffer {
                 .ok()
                 .map(|meta| meta.permissions());
         }
-        // Verify: another writer can win the tiny window between the compare
-        // and the rename.
-        let verified = match disk::read(&self.target) {
-            Ok(DiskState::Present {
-                hash,
-                bytes,
-                permissions,
-            }) if hash != written => {
-                self.outside = Some(Outside {
-                    theirs: String::from_utf8_lossy(&bytes).into_owned(),
-                    hash,
-                    permissions,
-                });
-                false
-            }
-            Ok(DiskState::Missing) => {
-                self.deleted = true;
-                false
-            }
-            _ => true,
-        };
         Ok(Saved::Written { verified })
     }
 }
@@ -1001,6 +1050,98 @@ mod tests {
         );
         assert_eq!(buffer.phase(), Phase::ChangedOutside);
         assert_eq!(buffer.outside().unwrap().theirs, "{\"name\": \"racer\"}");
+        // The saved text is still the draft and still dirty.
+        assert!(buffer.draft().contains("shop.example.test"));
+        assert!(
+            buffer
+                .edits_as_patch()
+                .contains("+\t\"dev_host\":\"shop.example.test\"")
+        );
+        // The racer's file has no dev_host, which the user also edited, so
+        // Merge is off and names the key.
+        assert_eq!(
+            buffer.merge_check(),
+            Err(MergeBlock::Conflicts(JsonPath::parse("/dev_host")))
+        );
+    }
+
+    #[test]
+    fn a_delete_after_a_conflict_or_keep_mine_can_still_be_recreated() {
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        fs::write(&path, ODD.replace("acme-web\" ,", "other\" ,")).unwrap();
+        assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Conflict);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Deleted);
+        assert_eq!(buffer.phase(), Phase::Deleted);
+        assert!(buffer.recreate());
+        assert_eq!(buffer.phase(), Phase::Dirty);
+        buffer.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), buffer.draft());
+
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop-2"));
+        fs::write(&path, ODD).unwrap();
+        buffer.check_disk().unwrap();
+        assert!(buffer.keep_mine());
+        fs::remove_file(&path).unwrap();
+        assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Deleted);
+        assert_eq!(buffer.phase(), Phase::Deleted);
+    }
+
+    #[test]
+    fn keep_mine_disarms_when_the_file_returns_to_base() {
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        fs::write(&path, ODD.replace("acme-web\" ,", "other\" ,")).unwrap();
+        buffer.check_disk().unwrap();
+        assert!(buffer.keep_mine());
+        fs::write(&path, ODD).unwrap();
+        assert_eq!(buffer.save().unwrap(), Saved::Written { verified: true });
+        assert!(fs::read_to_string(&path).unwrap().contains("\"shop\""));
+    }
+
+    #[test]
+    fn a_non_text_outside_change_never_loads_quietly() {
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        fs::write(&path, b"{\"name\": \"\xff\"}").unwrap();
+        assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Conflict);
+        assert_eq!(buffer.draft(), ODD);
+        assert_eq!(buffer.reload(), None);
+        assert_eq!(buffer.merge_check(), Err(MergeBlock::TheirsInvalid));
+        assert!(buffer.keep_mine());
+        buffer.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+    }
+
+    #[test]
+    fn merge_is_off_when_the_other_writer_changed_an_array_the_edit_indexes_into() {
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/lifecycle/up/before/0/command", json!("mine"));
+        // Theirs inserts a new first step with the same command as Base's.
+        fs::write(
+            &path,
+            ODD.replace(
+                "[\n\t\t\t{\"name\": \"migrate\"",
+                "[\n\t\t\t{\"name\": \"lint\", \"command\": \"bun run db:migrate\"},\n\t\t\t{\"name\": \"migrate\"",
+            ),
+        )
+        .unwrap();
+        buffer.check_disk().unwrap();
+        assert_eq!(
+            buffer.merge_check(),
+            Err(MergeBlock::Conflicts(JsonPath::parse(
+                "/lifecycle/up/before"
+            )))
+        );
     }
 
     #[test]

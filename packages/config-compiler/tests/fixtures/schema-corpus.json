@@ -6875,5 +6875,31 @@
         }
       }
     }
+  },
+  {
+    "name": "open-prefer-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "open": {
+        "prefer": {
+          "auto": null
+        }
+      }
+    }
+  },
+  {
+    "name": "source-mode-object",
+    "valid": false,
+    "input": {
+      "schema_version": 1,
+      "name": "example",
+      "source": {
+        "mode": {
+          "host-mounted": null
+        }
+      }
+    }
   }
 ]

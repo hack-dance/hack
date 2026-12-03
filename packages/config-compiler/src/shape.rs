@@ -206,11 +206,14 @@ fn optional_string(document: &json::Document, pointer: &str) -> Result<(), Diagn
     }
 }
 
-/// Object and enum boundaries inside the settings namespaces.
+/// Object and enum boundaries inside the settings namespaces, plus the
+/// fixed top-level unit enums (`open.prefer`, `source.mode`).
 fn settings(document: &json::Document) -> Result<(), Diagnostic> {
     optional_object(document, "/internal/extra_hosts")?;
     for pointer in [
         "/runtime/engine",
+        "/open/prefer",
+        "/source/mode",
         "/sessions/mux",
         "/logs/follow_backend",
         "/logs/snapshot_backend",

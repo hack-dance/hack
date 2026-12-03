@@ -52,6 +52,9 @@ pub enum OpenError {
     Missing,
     /// Not UTF-8 text, so the app can't show or patch it.
     NotText,
+    /// Not a plain file the app opens: a symbolic link, a FIFO or device,
+    /// or too large. The reason is a short phrase ("is a symbolic link").
+    Refused(&'static str),
     Io(io::Error),
 }
 
@@ -182,7 +185,10 @@ const HISTORY: usize = 200;
 
 impl Buffer {
     pub fn open(path: &Path, format: Format) -> Result<Self, OpenError> {
-        let state = disk::read(path).map_err(OpenError::Io)?;
+        let state = disk::read(path).map_err(|error| match disk::refusal(&error) {
+            Some(why) => OpenError::Refused(why),
+            None => OpenError::Io(error),
+        })?;
         let DiskState::Present {
             bytes,
             hash,
@@ -302,6 +308,12 @@ impl Buffer {
 
     pub fn is_dirty(&self) -> bool {
         self.draft != self.base || self.overwrite.is_some()
+    }
+
+    /// The open file's disk copy no longer parses (JSON only), so the CLI
+    /// can't recognize it as the project's config until the draft is saved.
+    pub fn base_broken(&self) -> bool {
+        self.format == Format::Json && json::parse(&self.base).is_err()
     }
 
     /// The file was deleted, or Recreate is armed for it.
@@ -1429,7 +1441,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_config_that_is_a_link_opens_read_only_and_never_saves() {
+    fn a_disk_copy_that_does_not_parse_marks_the_buffer_as_a_repair() {
+        let dir = Dir::new();
+        let buffer = Buffer::open(&dir.file(ODD), Format::Json).unwrap();
+        assert!(!buffer.base_broken());
+        let broken = Buffer::open(&dir.file("{\"schema_version\": 1,"), Format::Json).unwrap();
+        assert!(broken.base_broken());
+    }
+
+    #[test]
+    fn a_config_that_is_a_link_is_never_read_or_written() {
         let dir = Dir::new();
         let real = dir.0.join("real.json");
         let other = dir.0.join("other.json");
@@ -1437,24 +1458,46 @@ mod tests {
         fs::write(&other, ODD).unwrap();
         let link = dir.0.join(".hack/hack.config.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let mut buffer = Buffer::open(&link, Format::Json).unwrap();
-        assert!(buffer.read_only());
-        assert!(buffer.untrusted().unwrap().contains("symbolic link"));
+        assert!(matches!(
+            Buffer::open(&link, Format::Json),
+            Err(OpenError::Refused("is a symbolic link"))
+        ));
+        // A plain file replaced by a link after open: never written through.
+        fs::remove_file(&link).unwrap();
+        let path = dir.file(ODD);
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
         set(&mut buffer, "/name", json!("shop"));
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
         assert!(matches!(buffer.save(), Err(SaveError::Untrusted(_))));
-        // Re-pointed, dangling or removed: still never written.
-        fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(&other, &link).unwrap();
-        assert!(buffer.moved());
-        assert!(buffer.save().is_err());
-        fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(dir.0.join("not-yet.json"), &link).unwrap();
-        assert!(buffer.save().is_err());
-        fs::remove_file(&link).unwrap();
+        assert!(buffer.check_disk().is_err());
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("not-yet.json"), &path).unwrap();
         assert!(buffer.save().is_err());
         assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
         assert_eq!(fs::read_to_string(&other).unwrap(), ODD);
         assert!(!dir.0.join("not-yet.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_bounded_regular_file_is_read() {
+        let dir = Dir::new();
+        let fifo = dir.0.join(".hack/hack.config.json");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            Buffer::open(&fifo, Format::Json),
+            Err(OpenError::Refused("is not a regular file"))
+        ));
+        fs::remove_file(&fifo).unwrap();
+        let big = format!("{{\"name\": \"{}\"}}", "x".repeat(disk::MAX_BYTES as usize));
+        let path = dir.file(&big);
+        assert!(matches!(
+            Buffer::open(&path, Format::Json),
+            Err(OpenError::Refused("is too large to be a Hack config"))
+        ));
     }
 
     #[cfg(unix)]

@@ -40,19 +40,72 @@ impl DiskState {
     }
 }
 
-pub fn read(path: &Path) -> io::Result<DiskState> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let permissions = fs::metadata(path)?.permissions();
-            Ok(DiskState::Present {
-                hash: hash(&bytes),
-                bytes,
-                permissions,
-            })
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(DiskState::Missing),
-        Err(error) => Err(error),
+/// The largest config file the app reads. Real configs are kilobytes.
+pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Why a path is not read: it isn't a plain file the app should open.
+#[derive(Debug)]
+pub struct Refused(pub &'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused(why: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, Refused(why))
+}
+
+/// The refusal inside an error from [`read`], if that's what it is.
+pub fn refusal(error: &io::Error) -> Option<&'static str> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Refused>())
+        .map(|refused| refused.0)
+}
+
+/// Read a config file: never through a symbolic link at the path itself,
+/// only a regular file (not a FIFO or device), and at most [`MAX_BYTES`].
+pub fn read(path: &Path) -> io::Result<DiskState> {
+    use std::io::Read as _;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // No-follow for a planted link; non-blocking so a FIFO can't hang
+        // the open.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(DiskState::Missing),
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(refused("is a symbolic link"));
+        }
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refused("is not a regular file"));
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(refused("is too large to be a Hack config"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(refused("is too large to be a Hack config"));
+    }
+    Ok(DiskState::Present {
+        hash: hash(&bytes),
+        bytes,
+        permissions: meta.permissions(),
+    })
 }
 
 /// The steps of a save, so tests can fail or race any one of them.

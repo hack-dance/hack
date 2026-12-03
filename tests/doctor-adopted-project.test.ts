@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   buildDoctorRemediationPlanLines,
@@ -281,6 +281,15 @@ test("unsafe adoption state still refuses doctor with the selector's closed erro
   // must not read it as "no adoption".
   const root = join(h.outer, "unsafe");
   await mkdir(join(root, ".hack/.internal"), { recursive: true });
+  // Owner-only folders whatever the umask, so this reaches the state root
+  // rather than a folder-mode refusal (HACK-2857).
+  for (const path of [
+    root,
+    join(root, ".hack"),
+    join(root, ".hack/.internal"),
+  ]) {
+    await chmod(path, 0o755);
+  }
   await writeFile(
     join(root, ".hack/.internal/legacy-compose-adoption-v1"),
     SOURCE_BIND_CANARY

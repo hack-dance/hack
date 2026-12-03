@@ -3,7 +3,8 @@ import { join } from "node:path";
 import { isRecord } from "./guards.ts";
 import {
   type HeldDirectory,
-  holdDirectory,
+  holdProjectDirectory,
+  isDirectoryModeRefusal,
   recheckDirectories,
 } from "./native-compose-private-state.ts";
 import { readNativeConfigImportSourceFile } from "./native-config-import-inputs.ts";
@@ -20,6 +21,12 @@ export type LinkedAdoptionGitIdentity = {
   readonly backlink: Source;
   readonly commonLink: Source;
 };
+/** A folder refused only for its mode keeps its named fix. */
+function keepDirectoryMode(error: unknown): void {
+  if (isDirectoryModeRefusal(error)) {
+    throw error;
+  }
+}
 function refuse(): never {
   throw new Error(
     "Legacy adoption Git checkout is unsafe or changed; values omitted."
@@ -79,7 +86,7 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
     const markerPath = join(opts.projectRoot, ".git");
     const marker = await lstat(markerPath);
     if (marker.isDirectory()) {
-      const held = await holdDirectory(markerPath, false);
+      const held = await holdProjectDirectory(markerPath);
       directories.push(held);
       return capability({
         identity: identity(held.info),
@@ -90,7 +97,8 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
               refuse();
             }
             await recheckDirectories(directories);
-          } catch {
+          } catch (error: unknown) {
+            keepDirectoryMode(error);
             refuse();
           }
         },
@@ -108,7 +116,7 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
       location.commonDir,
       location.primaryRoot,
     ]) {
-      directories.push(await holdDirectory(path, false));
+      directories.push(await holdProjectDirectory(path));
     }
     const [admin, common, primary] = directories;
     if (!(admin && common && primary)) {
@@ -153,14 +161,16 @@ export async function acquireLegacyComposeAdoptionCheckout(input: {
         if (JSON.stringify(await read()) !== JSON.stringify(binding)) {
           refuse();
         }
-      } catch {
+      } catch (error: unknown) {
+        keepDirectoryMode(error);
         refuse();
       }
     };
     await assertFresh();
     return capability({ identity: binding, directories, assertFresh });
-  } catch {
+  } catch (error: unknown) {
     await Promise.all(directories.map((held) => held.file.close()));
+    keepDirectoryMode(error);
     refuse();
   }
 }

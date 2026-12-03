@@ -19,7 +19,7 @@ use std::path::{Component, Path};
 const MAX_BYTES: u64 = source_budget::MAXIMUM_LIMIT_BYTES;
 
 /// Fixed (value-free) refusal; `hack doctor` reports the measured size and paths.
-const OVER_LIMIT: &str = "Selected source content exceeds the native source limit (default 128 MiB). Run hack doctor to list the largest paths, then exclude them in the project .gitignore or .ignore file or raise native.sourceLimitMiB in .hack/hack.config.json (maximum 512).";
+const OVER_LIMIT: &str = "Selected source content exceeds the native source limit (default 128 MiB). Run hack doctor to list the largest paths, then exclude them in the project .gitignore or .ignore file or raise native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json) (maximum 512).";
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

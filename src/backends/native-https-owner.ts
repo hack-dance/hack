@@ -262,7 +262,8 @@ export async function ensureNativeHttpsOwner(opts: {
       return configuration;
     }
     // Only startup publication can be retried; no acquire/release request is replayed.
-    const deadline = Date.now() + 15_000;
+    const started = Date.now();
+    const deadline = started + 15_000;
     while (Date.now() < deadline) {
       try {
         const existing = await readNativeHttpsOwnerConfiguration(
@@ -276,7 +277,7 @@ export async function ensureNativeHttpsOwner(opts: {
         if (!isRecord(error) || error.code !== "ENOENT") {
           throw error;
         }
-        await Bun.sleep(25);
+        await Bun.sleep(Date.now() - started < 200 ? 5 : 25);
       }
     }
     throw nativeHttpsOwnerRefused();
@@ -362,8 +363,9 @@ export async function connectNativeHttpsOwner(
    */
   spawned?: NativeHttpsSpawnedOwner
 ): Promise<Socket> {
+  const started = Date.now();
   const deadline =
-    Date.now() + (waitForStartup ? NATIVE_HTTPS_OWNER_STARTUP_WAIT_MS : 1);
+    started + (waitForStartup ? NATIVE_HTTPS_OWNER_STARTUP_WAIT_MS : 1);
   for (;;) {
     try {
       const endpoint = await endpointFor(configuration);
@@ -402,7 +404,7 @@ export async function connectNativeHttpsOwner(
       ) {
         throw error;
       }
-      await Bun.sleep(25);
+      await Bun.sleep(Date.now() - started < 200 ? 5 : 25);
     }
   }
 }
@@ -506,13 +508,17 @@ export async function acquireNativeHttpsLease(
   ) {
     throw nativeHttpsOwnerRefused();
   }
+  const [frontendSha256, runtimeSha256] = await Promise.all([
+    nativeHttpsExecutableSha256(process.execPath),
+    nativeHttpsExecutableSha256(opts.runtime.binary),
+  ]);
   const binding: NativeHttpsOwnerBinding = {
     runtime: opts.runtime,
     frontend: {
       binary: process.execPath,
-      sha256: await nativeHttpsExecutableSha256(process.execPath),
+      sha256: frontendSha256,
     },
-    runtimeSha256: await nativeHttpsExecutableSha256(opts.runtime.binary),
+    runtimeSha256,
     pool: opts.pool,
     caddyBinary: opts.caddyBinary,
     caddySha256: opts.caddySha256,

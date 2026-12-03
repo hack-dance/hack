@@ -63,8 +63,8 @@ Hack reads these settings through one accessor that accepts either format. For a
 Not carried over:
 
 - `default_env_config` becomes `environment.default_overlay`.
-- `compose` start budgets are used while converting and then dropped.
-- `remotes` is unsupported in v5 and has no native key.
+- `compose` start and stop budgets have no native key yet. Convert refuses a project that sets them (`compose_budgets_not_carried`) rather than dropping them.
+- `remotes` is unsupported in v5 and has no native key. Convert refuses a non-empty `remotes` (`remotes_unsupported`) and drops an empty one.
 
 Each of these three is refused as an unknown key in a native document.
 

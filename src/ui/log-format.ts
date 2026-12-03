@@ -92,9 +92,11 @@ function parseStructuredPayload(payload: string): StructuredPayload {
 /**
  * A leading level word: bracketed in any case (`[warn]`, `[ERROR]`), or a bare
  * upper-case word followed by `:`, ` -` or a space (`ERROR: …`, `WARN …`).
+ * Only the delimiter goes: one `:`, spaces, and a ` - ` separator. The
+ * message keeps its own punctuation (`-42`, `--flag`, `::1`).
  */
 const PLAIN_LEVEL_PREFIX_REGEX =
-  /^(?:\[(trace|debug|info|notice|warn|warning|error|err|fatal|crit|critical|panic)\]|(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRIT|CRITICAL|PANIC)(?=[:\s]))[:\s-]*\s*/i;
+  /^(?:\[(trace|debug|info|notice|warn|warning|error|err|fatal|crit|critical|panic)\]|(TRACE|DEBUG|INFO|NOTICE|WARN|WARNING|ERROR|ERR|FATAL|CRIT|CRITICAL|PANIC)(?=[:\s])):?\s*(?:-\s+)?/i;
 
 const LOGFMT_LEVEL_KEYS = ["level", "lvl", "severity"] as const;
 const LOGFMT_MESSAGE_KEYS = ["msg", "message"] as const;

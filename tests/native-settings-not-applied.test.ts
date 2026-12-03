@@ -64,7 +64,11 @@ async function project(
   return root;
 }
 
-function run(root: string, argv: readonly string[]) {
+function run(
+  root: string,
+  argv: readonly string[],
+  opts: { readonly backend?: string | null } = {}
+) {
   const cli = resolve(import.meta.dir, "../index.ts");
   const result = spawnSyncBounded([process.execPath, cli, ...argv], {
     cwd: root,
@@ -74,7 +78,9 @@ function run(root: string, argv: readonly string[]) {
       env: {
         HACK_NO_INTERACTIVE: "1",
         HACK_DAEMON_AUTOSTART_DISABLE: "1",
-        HACK_RUNTIME_BACKEND: "compose",
+        ...(opts.backend === null
+          ? {}
+          : { HACK_RUNTIME_BACKEND: opts.backend ?? "compose" }),
         HACK_CONFIG_COMPILER_BINARY: COMPILER,
       },
     }),
@@ -160,6 +166,34 @@ test(
         `${key} is set, not applied by the Compose backend for a native-format project yet.`
       );
     }
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "--file validation stays as it was, and a project that selects the native engine is named as such",
+  async () => {
+    const root = await project("hack.project.json");
+    const file = run(root, [
+      "config",
+      "validate",
+      "--file",
+      join(root, ".hack/hack.project.json"),
+    ]);
+    expect(file.exit).toBe(0);
+    expect(file.stdout + file.stderr).not.toContain("not applied by");
+    const native = await project("hack.project.json", {
+      ...SETTINGS,
+      runtime: { engine: "native" },
+    });
+    // The project's own runtime.engine selects the backend when the
+    // environment does not (HACK_RUNTIME_BACKEND would win).
+    const validate = run(native, ["config", "validate"], { backend: null });
+    expect(validate.exit).toBe(0);
+    expect(validate.stdout).toContain(
+      "logs is set, not applied by the native engine for a native-format project yet."
+    );
+    expect(validate.stdout).not.toContain("by the Compose backend");
   },
   CLI_TEST_TIMEOUT_MS
 );

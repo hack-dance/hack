@@ -525,6 +525,7 @@ import {
   createNativeEnvFingerprintEntry,
   createNativeEnvFingerprintSession,
 } from "../lib/native-env-fingerprint-state.ts";
+import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { refuseUnsupportedNativeUpOptions } from "../lib/native-up-refusals.ts";
 import { nativeUpWaitsForReady } from "../lib/native-up-wait.ts";
 import { readNodesRegistry } from "../lib/nodes-registry.ts";
@@ -8551,6 +8552,11 @@ async function handleUpUnlocked({
           mode: "running",
           warn: nativeLocalDirectoriesWarn(args.options.json === true),
         });
+        await warnNativeSettingsNotApplied({
+          projectRoot: project.projectRoot,
+          backend: "native",
+          warn: nativeLocalDirectoriesWarn(args.options.json === true),
+        });
         if (nativeProfileOption(args.options.profile) !== undefined) {
           return;
         }
@@ -12559,6 +12565,13 @@ export async function reportNativeLocalDirectoriesBeforeLaunch(opts: {
   }
   const warn = nativeLocalDirectoriesWarn(opts.json);
   await reportNativeLocalDirectories({ project, warn });
+  // The detached owner's output is not shown, so the launcher reports the
+  // settings a native-format project does not apply (HACK-2854).
+  await warnNativeSettingsNotApplied({
+    projectRoot: project.projectRoot,
+    backend: "native",
+    warn,
+  });
   await ensureHackGitInfoExclude({ projectDir: project.projectDir });
   if (opts.track) {
     await trackNativeLocalDirectories({

@@ -163,6 +163,7 @@ import {
   selectNativeComposeProject,
 } from "./native-compose-selection.ts";
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
+import { isNativeDetachedOwnerProcess } from "./native-detached-up.ts";
 import { renderNativeEnvironmentNameError } from "./native-environment-name-error.ts";
 import { nativeFilePlanningRequired } from "./native-file-plan-protocol.ts";
 import { warnNativeSettingsNotApplied } from "./native-settings-not-applied.ts";
@@ -2724,11 +2725,15 @@ async function dispatchNativeComposeCommand(
         kind: "authored or imported",
         warn,
       });
-      await warnNativeSettingsNotApplied({
-        projectRoot: selected.projectRoot,
-        backend: composeBackend ? "compose" : "native",
-        warn,
-      });
+      // A detached native owner's output is not shown: its launcher reports
+      // these instead, once.
+      if (composeBackend || !isNativeDetachedOwnerProcess()) {
+        await warnNativeSettingsNotApplied({
+          projectRoot: selected.projectRoot,
+          backend: composeBackend ? "compose" : "native",
+          warn,
+        });
+      }
     }
   };
   if (composeBackend && options.composeUsageRefusal !== undefined) {

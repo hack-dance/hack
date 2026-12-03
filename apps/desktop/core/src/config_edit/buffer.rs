@@ -708,6 +708,11 @@ impl Buffer {
         // Re-read the file right before writing, so a change made since the
         // last check is never overwritten.
         let state = disk::read(&self.target).map_err(SaveError::Write)?;
+        // Keep the mode the file has now, not the one seen at open: a mode
+        // the user tightened since must not be loosened again by the save.
+        if let DiskState::Present { permissions, .. } = &state {
+            self.permissions = Some(permissions.clone());
+        }
         if state.hash() != self.expected_hash() {
             match self.observe(state.clone()) {
                 // Observing can disarm Keep mine when the file went back to
@@ -1361,6 +1366,24 @@ mod tests {
         assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
         assert_eq!(fs::read_to_string(&other).unwrap(), ODD);
         assert!(!dir.0.join("not-yet.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_a_mode_tightened_after_open() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        fs::set_permissions(&path, Permissions::from_mode(0o666)).unwrap();
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        assert!(buffer.untrusted().is_some());
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        assert_eq!(buffer.save().unwrap(), Saved::Written { verified: true });
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[cfg(unix)]

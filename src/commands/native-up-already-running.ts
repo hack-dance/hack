@@ -38,6 +38,7 @@ import {
   scopedHackCommand,
 } from "../lib/printed-shell-command.ts";
 import { type ProjectContext, readProjectConfig } from "../lib/project.ts";
+import { nativeProjectFileAtRoot } from "../lib/project-input-selection.ts";
 import { runtimeHostMetadataComposeProject } from "../lib/runtime-host-metadata.ts";
 
 /**
@@ -501,16 +502,18 @@ export type NativeAuthoredUpSelection = {
 
 /**
  * The admitted project name of an authored project: the plan's `name`, the
- * `name` of `.hack/hack.project.json`. Null when it cannot be read, so the
+ * `name` of its native project file. Null when it cannot be read, so the
  * start reports its own reason as before.
  */
 export async function nativeAuthoredProjectName(
   projectRoot: string
 ): Promise<string | null> {
   try {
-    const manifest: unknown = JSON.parse(
-      await readFile(join(projectRoot, ".hack", "hack.project.json"), "utf8")
-    );
+    const file = await nativeProjectFileAtRoot({ projectRoot });
+    if (!file) {
+      return null;
+    }
+    const manifest: unknown = JSON.parse(await readFile(file, "utf8"));
     const name = isRecord(manifest) ? getString(manifest, "name") : undefined;
     return name && name.length > 0 ? name : null;
   } catch {

@@ -24,6 +24,7 @@ import { legacyComposePublicationRefusal } from "../lib/native-compose-adoption-
 import { legacyComposeRetainedOrdered } from "../lib/native-compose-adoption-readiness.ts";
 import { runLegacyComposeRetainedRoutingOperation } from "../lib/native-compose-adoption-routing-execution.ts";
 import { requireNativeComposeBackend } from "../lib/native-compose-selection.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { run } from "../lib/shell.ts";
 
 const spec = defineCommand({
@@ -392,7 +393,7 @@ export const configAdoptCommand = withHandler(spec, async ({ ctx, args }) => {
   // and adoption hands them to native configuration on that backend, so both
   // refuse another runtime selection and name the explicit rerun.
   requireNativeComposeBackend({
-    backend: process.env.HACK_RUNTIME_BACKEND,
+    backend: activeRuntimeEngine().engine,
     command: adoptRerunCommand(args.options),
   });
   if (args.options.stop && args.options.rollback) {

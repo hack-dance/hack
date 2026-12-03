@@ -63,7 +63,7 @@ function authoredCatalogRefusal(error: unknown): never {
     throw new HackCliError({
       code: "E_NATIVE_PROJECT_UNSUPPORTED",
       message:
-        "This project uses .hack/hack.project.json. Add the service to its workloads, then use hack config validate and hack up.",
+        "This project uses a native project file (.hack/hack.config.json with schema_version, or .hack/hack.project.json). Add the service to its workloads, then use hack config validate and hack up.",
     });
   }
   throw error;

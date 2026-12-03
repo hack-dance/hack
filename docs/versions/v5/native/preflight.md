@@ -34,11 +34,11 @@ start a dotenv comment, matching Compose. See the
 
 The CLI checks the selected native adaptation and project-wide host aliases,
 then asks the selected native runtime for a read-only project-plan review.
-For that full review, run the command through the `hack-next` launcher from
-[Try the native preview](../install.md#try-the-native-preview). The review needs no running VM.
+For the full review, [select the native engine](../install.md#turn-on-the-native-engine-preview)
+on Apple Silicon. The review needs no running VM.
 The selected runtime also receives a read-only setup inspection. If setup is
 incomplete or unavailable, preflight reports a `native_runtime_setup` blocker;
-run `hack-next native setup` before retrying. The runtime review needs no VM, so
+run `hack native setup` before retrying. The runtime review needs no VM, so
 it still runs while setup is not done or only partly done, and its findings are
 listed beside that blocker. When it cannot run before setup, it is reported as
 skipped with `native_setup_incomplete`, and the text lists the checks that did

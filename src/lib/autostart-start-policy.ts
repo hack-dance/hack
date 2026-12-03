@@ -28,6 +28,11 @@ import {
   isExcludedLegacyDotenvName,
   isMaterializedBaseDotenv,
 } from "./project-env-config.ts";
+import {
+  parseRuntimeEngine,
+  readEngineSetting,
+  selectRuntimeEngine,
+} from "./runtime-engine.ts";
 
 import { isHostControlEnvKey } from "./vetted-env.ts";
 
@@ -38,7 +43,8 @@ export type AutostartStartPolicyReason =
   | "compose_inputs_require_manual_start"
   | "checkout_untrusted"
   | "pending_env_migration"
-  | "adopted_project_requires_manual_start";
+  | "adopted_project_requires_manual_start"
+  | "native_unsupported";
 export type AutostartStartPolicyOptions = {
   readonly repoRoot: string;
   readonly projectDir: string;
@@ -97,6 +103,24 @@ export async function autostartStartPolicyRefusal(
     const global: unknown = globalText === null ? {} : JSON.parse(globalText);
     if (!isRecord(global)) {
       return "compose_inputs_require_manual_start";
+    }
+    const projectEngine = config.runtimeEngineSetting;
+    const globalEngine = readEngineSetting(global);
+    if (
+      [projectEngine, globalEngine].some(
+        (engine) => engine !== undefined && !parseRuntimeEngine(engine)
+      )
+    ) {
+      return "compose_inputs_require_manual_start";
+    }
+    if (
+      selectRuntimeEngine({
+        environment: process.env.HACK_RUNTIME_BACKEND,
+        project: parseRuntimeEngine(projectEngine),
+        global: parseRuntimeEngine(globalEngine),
+      }).engine === "native"
+    ) {
+      return "native_unsupported";
     }
     if (hasUnsupportedProvider(raw) || hasUnsupportedProvider(global)) {
       return "command_provider_requires_manual_start";

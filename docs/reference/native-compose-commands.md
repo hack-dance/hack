@@ -1,7 +1,10 @@
 # Experimental native configuration with Compose
 
-A new disposable project can author `.hack/hack.project.json` and run a supported
-workload directly through the Compose backend. The compiler validates the native
+A new disposable project can author a native project document and run a supported
+workload directly through the Compose backend. The document is
+`.hack/hack.config.json` with a top-level `schema_version` key, or
+`.hack/hack.project.json`; a `hack.config.json` without `schema_version` stays a
+legacy project. The compiler validates the native
 configuration; Hack privately renders one backend document. No authored Compose
 file or legacy `.hack/hack.config.json` is required. See the
 [compiler contract](native-config-compiler.md) and
@@ -462,6 +465,11 @@ bun run build
 HACK_E2E_CLI_BIN=./dist/hack HACK_E2E_DOCKER=1 HACK_E2E_REQUIRE_DOCKER=1 \
   bun tests/e2e/run.ts --only=native-config-compose
 ```
+
+The smaller `native-format-compose-backend` scenario uses the same prerequisites
+and a cached `oven/bun:1.4.4-slim` image. It checks only the base case: a project
+authored only in the native format reaches `ready` with `up`, reports its service
+running with `ps`, stops with `down`, and gains no Compose or legacy config file.
 
 Container checks do not establish normal browser routing, native trust, host
 lifecycle recovery, persistent host ownership, or interactive TTY acceptance.

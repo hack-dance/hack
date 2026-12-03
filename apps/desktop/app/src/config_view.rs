@@ -353,9 +353,15 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 /// Presence is anything at the name, a link included (lstat).
 fn native_conflict(root: &Path) -> Option<String> {
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-    if !present(&root.join(CONFIG_DIR).join(PROJECT_FILE)) {
+    let config = root.join(CONFIG_DIR).join(CONFIG_FILE);
+    // The native marker: `hack.project.json`, or (since the CLI reads
+    // `schema_version`) a `hack.config.json` whose JSON object has one.
+    let project = present(&root.join(CONFIG_DIR).join(PROJECT_FILE));
+    let config_native = !project && schema_versioned(&config);
+    if !project && !config_native {
         return None;
     }
+    let native = if project { PROJECT_FILE } else { CONFIG_FILE };
     let legacy: Vec<String> = [CONFIG_DIR, LEGACY_DIR]
         .into_iter()
         .flat_map(|dir| {
@@ -363,14 +369,30 @@ fn native_conflict(root: &Path) -> Option<String> {
                 .into_iter()
                 .map(move |name| format!("{dir}/{name}"))
         })
+        .filter(|relative| !(config_native && root.join(relative) == config))
         .filter(|relative| present(&root.join(relative)))
         .collect();
     (!legacy.is_empty()).then(|| {
         format!(
-            "{CONFIG_DIR}/{PROJECT_FILE} sits beside {}. Hack won't pick one; keep the native file or the older ones.",
+            "{CONFIG_DIR}/{native} sits beside {}. Hack won't pick one; keep the native file or the older ones.",
             legacy.join(", ")
         )
     })
+}
+
+/// A regular file whose JSON is an object with a top-level `schema_version`,
+/// read the way the CLI and desktop discovery read it.
+fn schema_versioned(path: &Path) -> bool {
+    path.is_file()
+        && std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| {
+                value
+                    .as_object()
+                    .map(|object| object.contains_key("schema_version"))
+            })
+            .unwrap_or(false)
 }
 
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
@@ -2551,6 +2573,28 @@ mod tests {
             assert!(why.contains(legacy), "{why}");
             std::fs::remove_file(root.join(legacy)).unwrap();
         }
+        // A native hack.config.json (schema_version) is a marker too.
+        std::fs::remove_file(root.join(".hack/hack.project.json")).unwrap();
+        std::fs::write(
+            root.join(".hack/hack.config.json"),
+            "{\"schema_version\": 1}\n",
+        )
+        .unwrap();
+        assert_eq!(native_conflict(&root), None);
+        std::fs::write(root.join(".dev/docker-compose.yml"), "services: {}\n").unwrap();
+        assert!(
+            native_conflict(&root)
+                .unwrap()
+                .contains(".hack/hack.config.json sits beside .dev/docker-compose.yml")
+        );
+        std::fs::remove_file(root.join(".dev/docker-compose.yml")).unwrap();
+        // Without schema_version it is the legacy file and no marker.
+        std::fs::write(root.join(".hack/hack.config.json"), "{\"name\": \"x\"}\n").unwrap();
+        std::fs::write(root.join(".hack/hack.toml"), "x\n").unwrap();
+        assert_eq!(native_conflict(&root), None);
+        std::fs::remove_file(root.join(".hack/hack.config.json")).unwrap();
+        std::fs::remove_file(root.join(".hack/hack.toml")).unwrap();
+        std::fs::write(root.join(".hack/hack.project.json"), "{}\n").unwrap();
         // A dangling link counts as present, for either side.
         #[cfg(unix)]
         {

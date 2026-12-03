@@ -4,8 +4,8 @@ An unsupported preview of a native window for Hack. It lists every project,
 its state and services, and runs Start / Stop / Restart / Open. It is a view
 over the `hack` CLI and the `hackd` socket. It keeps no state beyond window
 layout and the chosen CLI, and holds no credentials. Every action runs `hack`
-as you. No Hack release or installer ships this app, and it is outside the
-onboarding workflows. The user-facing page is
+as you. For a packaged build, see [Install Hack Desktop](../../docs/versions/v5/guides/install-desktop.md).
+The user-facing page is
 [docs/versions/v5/guides/desktop-app.md](../../docs/versions/v5/guides/desktop-app.md).
 
 | Crate | What |

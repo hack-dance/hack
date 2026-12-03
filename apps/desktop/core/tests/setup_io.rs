@@ -251,10 +251,7 @@ esac
         assert!(report.cli_ready());
         assert_eq!(
             report.selection_label().unwrap(),
-            format!(
-                "{} · Hack 5.0.0-next.30 · backend: native",
-                program.display()
-            )
+            format!("{} · Hack 5.0.0-next.30 · native", program.display())
         );
         assert!(report.cards.iter().all(|card| card.id != "docker"));
         if scope != CheckScope::Cli {

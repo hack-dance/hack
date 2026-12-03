@@ -301,23 +301,119 @@ impl HackApp {
                 .is_some_and(|card| card.status == Status::NeedsAttention && &card.remedy == remedy)
     }
 
-    /// One of the fixed daemon actions, only while a card offers it.
-    pub(super) fn run_setup_action(&mut self, action: SafeAction, cx: &mut Context<Self>) {
-        let offered = self.setup_offers(&Remedy::Run(action));
-        if self.setup.action_busy
-            || self.machine.busy()
-            || self.setup.loading
-            || !self.setup.report.cli_ready()
-            || !offered
+    /// Why a fixed daemon action cannot start right now, in words for the
+    /// line under its disabled button; `None` when it can. Every reason the
+    /// action would otherwise not start is here, so a click never does
+    /// nothing silently.
+    pub(crate) fn setup_action_blocker(&self, action: SafeAction) -> Option<String> {
+        if self.machine.busy() {
+            return Some("Another action is running. Run is available when it finishes.".into());
+        }
+        if self.setup.loading {
+            return Some("Setup is checking again. Run is available when it finishes.".into());
+        }
+        if self.setup.action_busy {
+            return Some("Checking that the command can run…".into());
+        }
+        if !self.setup.report.cli_ready() {
+            return Some("The Hack CLI step has to pass first.".into());
+        }
+        if !self.setup_offers(&Remedy::Run(action)) {
+            return Some("The last check does not offer this command. Check again.".into());
+        }
+        if action == SafeAction::InstallDaemon
+            && let Some(why) = self
+                .setup
+                .report
+                .context
+                .as_ref()
+                .and_then(hack_desktop_core::execution::ExecutionContext::install_refusal)
         {
+            return Some(format!("{why}."));
+        }
+        None
+    }
+
+    /// Install hackd's login service in the terminal drawer. The ownership
+    /// preflight runs fresh first; a refusal, or a drawer that cannot open,
+    /// is one line on the step. When the command ends the step checks again.
+    #[cfg(hack_terminal)]
+    pub(crate) fn run_install_daemon_in_drawer(
+        &mut self,
+        props: hack_desktop_core::terminal::CommandControl,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(why) = self.setup_action_blocker(SafeAction::InstallDaemon) {
+            self.setup_flow.terminal_notice = Some(why);
+            cx.notify();
             return;
         }
         if !self.live {
-            self.setup.result = Some("Fixture: no action executed".into());
+            self.setup_flow.terminal_notice = Some("Fixture: no action executed".into());
+            cx.notify();
+            return;
+        }
+        self.setup_flow.terminal_notice = None;
+        self.setup.action_busy = true;
+        let epoch = self.setup.source_epoch();
+        let source = self.source.clone();
+        let checked = self.setup.report.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let preflight = cx
+                .background_executor()
+                .spawn(async move { source.install_preflight(&checked) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.setup.source_epoch() != epoch {
+                    return;
+                }
+                this.setup.action_busy = false;
+                if let Err(why) = preflight {
+                    this.setup_flow.terminal_notice =
+                        Some(format!("Did not run hack daemon install: {why}"));
+                    cx.notify();
+                    return;
+                }
+                let started = this.run_drawer_command(
+                    props,
+                    move |app, completion, cx| {
+                        app.setup_drawer_finished(epoch, Step::Login, completion, cx);
+                    },
+                    window,
+                    cx,
+                );
+                if !started {
+                    this.setup_flow.terminal_notice = Some(
+                        "Could not open the terminal drawer: another command is running. Try again when it finishes.".into(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// One of the fixed daemon actions, only while a card offers it. When it
+    /// cannot start, the step says why. Builds with the terminal drawer run
+    /// these there instead.
+    #[cfg_attr(hack_terminal, allow(dead_code))]
+    pub(super) fn run_setup_action(&mut self, action: SafeAction, cx: &mut Context<Self>) {
+        if let Some(why) = self.setup_action_blocker(action) {
+            self.setup_flow.terminal_notice = Some(why);
+            cx.notify();
+            return;
+        }
+        if !self.live {
+            self.setup_flow.terminal_notice = Some("Fixture: no action executed".into());
             cx.notify();
             return;
         }
         let Some(ticket) = self.machine.try_begin(Holder::Setup) else {
+            self.setup_flow.terminal_notice =
+                Some("Another action is running. Run is available when it finishes.".into());
+            cx.notify();
             return;
         };
         self.setup.result = None;
@@ -349,6 +445,7 @@ impl HackApp {
 
     /// Hand an admin step to the user's terminal: it shows the command and
     /// waits for Enter. Launching proves nothing; checks run again after.
+    #[cfg_attr(hack_terminal, allow(dead_code))]
     pub(super) fn open_setup_terminal(&mut self, args: Vec<String>, cx: &mut Context<Self>) {
         use hack_desktop_core::terminal::{Platform, Script, SystemLauncher, linux_adapter};
         let offered = self.setup_offers(&Remedy::Admin(args.clone()))
@@ -717,8 +814,10 @@ mod tests {
             })
         });
         assert_eq!(
-            cx.update(|cx| app.read(cx).setup.result.clone()).as_deref(),
-            Some("Fixture: no action executed")
+            cx.update(|cx| app.read(cx).setup_flow.terminal_notice.clone())
+                .as_deref(),
+            Some("Fixture: no action executed"),
+            "shown on the step, not only under Details"
         );
         cx.update(|cx| {
             app.update(cx, |a, cx| {
@@ -816,24 +915,204 @@ mod gate_tests {
                 a.setup.report = report;
                 let recovery = a.machine.try_begin(Holder::Recovery).unwrap();
                 a.run_setup_action(action, cx);
-                let refused = (a.setup.result.clone(), a.setup.action_busy);
+                let refused = (a.setup_flow.terminal_notice.clone(), a.setup.action_busy);
                 assert!(
                     a.machine.finish(recovery),
                     "Setup did not take or release the gate"
                 );
                 a.run_setup_action(action, cx);
-                (refused, a.setup.result.clone())
+                (refused, a.setup_flow.terminal_notice.clone())
             })
         });
         assert_eq!(
             result.0,
-            (None, false),
-            "refused while recovery holds the gate"
+            (
+                Some("Another action is running. Run is available when it finishes.".into()),
+                false
+            ),
+            "refused while recovery holds the gate, and says so"
         );
         assert_eq!(
             result.1.as_deref(),
             Some("Fixture: no action executed"),
             "runs once the gate is free"
         );
+    }
+
+    /// A report whose login step offers installing hackd's login service,
+    /// on the login step of a fixture app.
+    fn login_offered() -> (
+        HeadlessAppContext,
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<HackApp>,
+    ) {
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui_kit::NoopTextSystem::new()),
+            Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            ..WindowOptions::default()
+        };
+        let (window, app) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| {
+                        HackApp::new(Arc::new(FixtureSource(Fixture::Running)), false, window, cx)
+                    })
+                })
+            })
+            .unwrap();
+        let mut report = hack_desktop_core::setup_fixtures::NAMES
+            .iter()
+            .filter_map(|n| hack_desktop_core::setup_fixtures::load(n))
+            .find(Report::cli_ready)
+            .expect("a fixture whose CLI step passed");
+        let login = report
+            .cards
+            .iter_mut()
+            .find(|c| c.id == Step::Login.id())
+            .expect("a login card");
+        login.status = Status::NeedsAttention;
+        login.remedy = Remedy::Run(SafeAction::InstallDaemon);
+        report.context = hack_desktop_core::execution::ExecutionContext::from_values(&[(
+            "HOME".into(),
+            "/home/test-user".into(),
+        )])
+        .ok();
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.pane = Pane::Setup;
+                a.setup_flow.enter(Screen::Step(Step::Login));
+                a.setup.report = report;
+            })
+        });
+        (cx, window, app)
+    }
+
+    fn blocker(cx: &mut HeadlessAppContext, app: &gpui_kit::Entity<HackApp>) -> Option<String> {
+        cx.update(|cx| app.read(cx).setup_action_blocker(SafeAction::InstallDaemon))
+    }
+
+    /// Every reason Run on the login step would not start is a line on the
+    /// step (and a disabled button), one test per reason.
+    #[test]
+    fn the_login_install_says_why_it_cannot_start() {
+        let (mut cx, _, app) = login_offered();
+        assert_eq!(blocker(&mut cx, &app), None, "offered and free: it can run");
+
+        let busy = cx.update(|cx| app.update(cx, |a, _| a.machine.try_begin(Holder::Recovery)));
+        assert_eq!(
+            blocker(&mut cx, &app).as_deref(),
+            Some("Another action is running. Run is available when it finishes.")
+        );
+        cx.update(|cx| app.update(cx, |a, _| a.machine.finish(busy.unwrap())));
+
+        cx.update(|cx| app.update(cx, |a, _| a.setup.loading = true));
+        assert_eq!(
+            blocker(&mut cx, &app).as_deref(),
+            Some("Setup is checking again. Run is available when it finishes.")
+        );
+        cx.update(|cx| app.update(cx, |a, _| a.setup.loading = false));
+
+        cx.update(|cx| app.update(cx, |a, _| a.setup.action_busy = true));
+        assert_eq!(
+            blocker(&mut cx, &app).as_deref(),
+            Some("Checking that the command can run…")
+        );
+        cx.update(|cx| app.update(cx, |a, _| a.setup.action_busy = false));
+
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.setup.report.cards[0].status = Status::NeedsAttention
+            })
+        });
+        assert_eq!(
+            blocker(&mut cx, &app).as_deref(),
+            Some("The Hack CLI step has to pass first.")
+        );
+        cx.update(|cx| app.update(cx, |a, _| a.setup.report.cards[0].status = Status::Passed));
+
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                let login = a
+                    .setup
+                    .report
+                    .cards
+                    .iter_mut()
+                    .find(|c| c.id == Step::Login.id())
+                    .unwrap();
+                login.status = Status::Passed;
+            })
+        });
+        assert_eq!(
+            blocker(&mut cx, &app).as_deref(),
+            Some("The last check does not offer this command. Check again.")
+        );
+        let (mut cx, _, app) = login_offered();
+
+        // The Hack home does not own the login service (ownership guard).
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.setup.report.context =
+                    hack_desktop_core::execution::ExecutionContext::from_values(&[
+                        ("HOME".into(), "/home/test-user".into()),
+                        ("HACK_HOME".into(), "/tmp/elsewhere".into()),
+                    ])
+                    .ok();
+            })
+        });
+        let why = blocker(&mut cx, &app).expect("refused");
+        assert!(why.contains("does not own the login service"), "{why}");
+
+        // A click while blocked shows the reason on the step.
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.run_setup_action(SafeAction::InstallDaemon, cx)
+            })
+        });
+        assert_eq!(
+            cx.update(|cx| app.read(cx).setup_flow.terminal_notice.clone()),
+            Some(why)
+        );
+    }
+
+    /// With the terminal drawer, Run goes through the drawer path: blocked
+    /// clicks say why, and a fixture click says it ran nothing.
+    #[cfg(hack_terminal)]
+    #[test]
+    fn the_login_install_runs_through_the_drawer_path() {
+        let (mut cx, window, app) = login_offered();
+        let control = hack_desktop_core::terminal::CommandControl {
+            id: "setup:login".into(),
+            label: "hack daemon install".into(),
+            title: "Terminal".into(),
+            availability: hack_desktop_core::terminal::CommandAvailability::Blocked(
+                "unused".into(),
+            ),
+            size: hack_desktop_core::terminal::CommandControlSize::Standard,
+            cwd: None,
+            expects_password: false,
+        };
+        let run = |cx: &mut HeadlessAppContext| {
+            let control = control.clone();
+            cx.update_window(window, |_, window, cx| {
+                app.update(cx, |a, cx| {
+                    a.run_install_daemon_in_drawer(control, window, cx)
+                });
+            })
+            .unwrap();
+            cx.update(|cx| app.read(cx).setup_flow.terminal_notice.clone())
+        };
+        cx.update(|cx| app.update(cx, |a, _| a.setup.loading = true));
+        assert_eq!(
+            run(&mut cx).as_deref(),
+            Some("Setup is checking again. Run is available when it finishes.")
+        );
+        cx.update(|cx| app.update(cx, |a, _| a.setup.loading = false));
+        assert_eq!(run(&mut cx).as_deref(), Some("Fixture: no action executed"));
     }
 }

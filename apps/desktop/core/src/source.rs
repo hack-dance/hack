@@ -823,6 +823,15 @@ pub trait Source: Send + Sync {
         "Fixture: no action executed".into()
     }
 
+    /// The fresh ownership preflight before hackd's login service is
+    /// installed from the terminal drawer ([crate::setup_io::install_preflight]).
+    ///
+    /// # Errors
+    /// Why the install must not run.
+    fn install_preflight(&self, _checked: &crate::setup::Report) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Start a log stream for the Logs tab (`args` from `LogsModel::cli_args`).
     /// `branch` streams that branch instance (`--branch <branch>` is added
     /// after the subcommand). Dropping the feed stops the stream.
@@ -1090,32 +1099,108 @@ pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Optio
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
 
+/// The macOS `admin` group. Homebrew makes its directories (such as
+/// `/opt/homebrew/bin`) writable by it; its members can already change any
+/// file with sudo, so its write access is not a privilege boundary.
+const MACOS_ADMIN_GID: u32 = 80;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in their own group for `admin` (they cannot chgrp to 80).
+    pub(crate) static TEST_ADMIN_GID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn admin_gid() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(gid) = TEST_ADMIN_GID.with(std::cell::Cell::get) {
+        return Some(gid);
+    }
+    cfg!(target_os = "macos").then_some(MACOS_ADMIN_GID)
+}
+
+/// A directory only its owner and the admin group can write: group write is
+/// fine for that one group, never for any other, and never for everyone.
+pub(crate) fn admin_group_dir(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.mode() & 0o002 == 0 && admin_gid() == Some(meta.gid())
+}
+
 pub(crate) fn trusted_tool_path_with(
     path: &Path,
     uid: u32,
     directory: bool,
     writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> Option<PathBuf> {
+    check_tool_path_with(path, uid, directory, writable_dir).ok()
+}
+
+/// Why a tool path is refused: the first directory or file that fails, and
+/// the permission that failed, for the refusal shown to the user.
+pub(crate) fn tool_path_refusal(path: &Path, uid: u32, directory: bool) -> String {
+    check_tool_path_with(path, uid, directory, |_, _| false)
+        .err()
+        .unwrap_or_else(|| format!("{} is not owner-controlled", path.display()))
+}
+
+fn check_tool_path_with(
+    path: &Path,
+    uid: u32,
+    directory: bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
-    if !crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir) {
-        return None;
-    }
-    let real = std::fs::canonicalize(path).ok()?;
+    // Both checks must pass; the resolved path's is run first because it
+    // can name the exact directory and permission that failed.
+    let guarded =
+        crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir);
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("{} could not be resolved: {e}", path.display()))?;
     for (index, component) in real.ancestors().enumerate() {
-        let meta = std::fs::metadata(component).ok()?;
+        let shown = component.display();
+        let meta =
+            std::fs::metadata(component).map_err(|e| format!("{shown} could not be read: {e}"))?;
         let sticky_root = index > 0 && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !crate::doctor_acl::controlled(component)
-            || (index > 0 || directory) && !meta.is_dir()
-            || (index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0))
-            || (meta.uid() != uid && meta.uid() != 0)
-            || (meta.mode() & 0o022 != 0
-                && !sticky_root
-                && !(index > 0 && writable_dir(component, &meta)))
+        let mode = meta.mode() & 0o7777;
+        if !crate::doctor_acl::controlled(component) {
+            return Err(format!(
+                "{shown} has an access list that lets others change it"
+            ));
+        }
+        if (index > 0 || directory) && !meta.is_dir() {
+            return Err(format!("{shown} is not a directory"));
+        }
+        if index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0) {
+            return Err(format!("{shown} is not an executable file"));
+        }
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(format!(
+                "{shown} is owned by user {}, not by you or root",
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0
+            && !sticky_root
+            && !(index > 0 && writable_dir(component, &meta))
+            && !admin_group_dir(&meta)
         {
-            return None;
+            return Err(if meta.mode() & 0o002 != 0 {
+                format!("{shown} is writable by everyone (mode {mode:o})")
+            } else {
+                format!(
+                    "{shown} is writable by group {} (mode {mode:o})",
+                    meta.gid()
+                )
+            });
         }
     }
-    Some(real)
+    if !guarded {
+        return Err(format!(
+            "{} or a link on the way to it is not owner-controlled",
+            path.display()
+        ));
+    }
+    Ok(real)
 }
 
 /// A script's `#!` interpreter runs with the script's authority, so it must
@@ -1298,7 +1383,10 @@ pub(crate) fn scan_probe_path(
                     tools.refused(
                         tool,
                         &p.join(tool),
-                        "its PATH directory is not owner-controlled",
+                        &format!(
+                            "its PATH directory is not owner-controlled: {}",
+                            tool_path_refusal(&p, uid, true)
+                        ),
                     );
                 }
             }
@@ -1344,11 +1432,16 @@ pub(crate) fn scan_probe_path(
                     .iter()
                     .find(|tool| name == std::ffi::OsStr::new(**tool))
                 {
-                    tools.refused(
-                        tool,
-                        &p.join(&name),
-                        "its executable, link target or interpreter is not owner-controlled",
-                    );
+                    let why = match trusted_tool_path(&entry.path(), uid, false) {
+                        None => format!(
+                            "its executable or link target is not owner-controlled: {}",
+                            tool_path_refusal(&entry.path(), uid, false)
+                        ),
+                        Some(_) => {
+                            "the interpreter on its #! line is not owner-controlled".to_owned()
+                        }
+                    };
+                    tools.refused(tool, &p.join(&name), &why);
                 }
                 continue;
             }
@@ -2679,6 +2772,10 @@ impl Source for LiveSource {
         checked: &crate::setup::Report,
     ) -> String {
         crate::setup_io::run_safe(action, checked)
+    }
+
+    fn install_preflight(&self, checked: &crate::setup::Report) -> Result<(), String> {
+        crate::setup_io::install_preflight(checked)
     }
 
     fn cli_choice(&self) -> Option<crate::cli_choice::Choice> {
@@ -5282,6 +5379,67 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
             crate::doctor::DoctorState::from_runs(&runs),
             crate::doctor::DoctorState::Error(_)
         ));
+    }
+
+    /// Homebrew's directories are `user:admin` mode 775. Group write is fine
+    /// for the admin group only: never for another group, never for everyone,
+    /// and never in a directory another user owns. A refusal names the
+    /// directory and the permission that failed.
+    #[test]
+    fn admin_group_write_is_trusted_and_other_write_is_not() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("hack-admin-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = dir.join("brew");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode =
+            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let group = std::fs::metadata(&dir).unwrap().gid();
+        let admin = |gid: Option<u32>| TEST_ADMIN_GID.with(|cell| cell.set(gid));
+
+        // user:admin 775, like /opt/homebrew/bin.
+        mode(0o775);
+        admin(Some(group));
+        assert!(trusted_tool_path(&dir, uid, true).is_some());
+        assert!(
+            trusted_tool_path(&tool, uid, false).is_some(),
+            "and the tools in it"
+        );
+        assert!(crate::doctor_plugins::guarded_names(
+            &tool, uid, &mut 64, false
+        ));
+
+        // Write for any other group.
+        admin(Some(group.wrapping_add(1)));
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(
+            why.contains(&dir.display().to_string())
+                && why.contains(&format!("writable by group {group} (mode 775)")),
+            "{why}"
+        );
+
+        // World-writable, even for the admin group.
+        admin(Some(group));
+        mode(0o777);
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(why.contains("writable by everyone (mode 777)"), "{why}");
+
+        // Owned by another user.
+        mode(0o775);
+        let other = uid.wrapping_add(1);
+        assert!(trusted_tool_path(&dir, other, true).is_none());
+        assert!(tool_path_refusal(&dir, other, true).contains(&format!("is owned by user {uid}")));
+
+        admin(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

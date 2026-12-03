@@ -24,7 +24,8 @@ use gpui_kit::{
 use hack_desktop_core::{
     config::ConfigTarget,
     config_edit::{
-        Buffer, DiskCheck, Format, MergeBlock, OpenError, Phase, SaveError, Saved, Section,
+        Buffer, DiskCheck, Format, JsonPath, MergeBlock, OpenError, Phase, SaveError, Saved,
+        Section,
         clock::short_time,
         disk,
         json::{self, Node},
@@ -42,6 +43,8 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+mod lifecycle;
+mod overview;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
 
@@ -149,6 +152,14 @@ pub(crate) struct ConfigPane {
     /// Why the checkout fails the project trust gate, if it does. Config
     /// then shows the file read-only and never saves.
     checkout_untrusted: Option<String>,
+    /// The lifecycle step expanded in place, by its path in the draft.
+    expanded: Option<JsonPath>,
+    step_inputs: Option<lifecycle::StepInputs>,
+    /// A rename the draft refused (the name is taken).
+    step_error: Option<String>,
+    /// Focus the expanded step's Name once its inputs exist.
+    focus_step_name: bool,
+    add: Option<lifecycle::AddDialog>,
     /// Git status of the checkout being edited, for Not committed.
     changes: Option<Result<Changes, &'static str>>,
     changes_task: Option<Task<()>>,
@@ -1000,10 +1011,13 @@ impl HackApp {
                 .into_any_element(),
             Load::Ready => self.config_ready(ui, window, cx),
         };
+        let dialog = self.config_add_dialog(ui, cx);
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
+            .children(dialog)
             .child(self.config_sections(ui, cx))
             .child(
                 div()
@@ -1195,7 +1209,7 @@ impl HackApp {
         let body = if self.config.mode == Mode::Source {
             self.config_source(ui, window, cx)
         } else {
-            self.config_form(ui, cx)
+            self.config_form(ui, window, cx)
         };
         div()
             .flex()
@@ -1345,7 +1359,23 @@ impl HackApp {
 
     /// Form: the selected section, read from the draft. Values the form
     /// can't edit yet show with "Edit in Source", which always can.
-    fn config_form(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+    fn config_form(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // The editors work on a draft that parses; otherwise the states below.
+        if let Some(Ok(root)) = self
+            .config
+            .buffer()
+            .filter(|buffer| buffer.format() == Format::Json)
+            .and_then(Buffer::tree)
+        {
+            match self.config.section {
+                Section::Lifecycle => return self.config_lifecycle(ui, window, cx),
+                Section::Overview => {
+                    let kind = DocKind::detect(&root);
+                    return self.config_overview(&root, kind, ui, cx);
+                }
+                _ => {}
+            }
+        }
         let pane = &self.config;
         let Some(buffer) = pane.buffer() else {
             return div().into_any_element();

@@ -155,6 +155,26 @@ test("usage errors come first, then the refusal, before any other native output"
   expect(usage.stderr).toContain("hack up --help");
 });
 
+test("restart --wait on Compose is the same usage error in both formats", async () => {
+  const legacy = await project("legacy", {
+    ...SETTINGS,
+    min_cli_version: "999.0.0",
+  });
+  const before = run(legacy, ["restart", "--wait", "--json"]);
+  expect(JSON.parse(before.stdout)).toMatchObject({
+    error: { code: "E_USAGE" },
+  });
+  for (const format of ["hack.config.json", "hack.project.json"] as const) {
+    const native = await project(format, {
+      ...SETTINGS,
+      min_cli_version: "999.0.0",
+    });
+    const after = run(native, ["restart", "--wait", "--json"]);
+    expect(after.exit).toBe(before.exit);
+    expect(JSON.parse(after.stdout)).toEqual(JSON.parse(before.stdout));
+  }
+});
+
 test("without remotes, a missing tool does not stop up in either format (legacy checks requires per remote)", async () => {
   // Legacy enforces requires only for selected remote targets; native has no
   // remotes, so neither format refuses up for the missing tool itself.

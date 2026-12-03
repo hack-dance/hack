@@ -13390,6 +13390,13 @@ async function handleRestart({
   // Refuse a malformed --target before any project or runtime work.
   validateComposeExpectation(args.options);
   parseRequestedTarget({ raw: args.options.target });
+  if (activeRuntimeEngine().engine !== "native" && args.options.wait) {
+    // Compose restart waits for running containers only; --wait is native
+    // here. Refused before authored dispatch so both formats agree.
+    throw new CliUsageError(
+      "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart."
+    );
+  }
   const authored = await tryNativeComposeCommand({
     cwd: ctx.cwd,
     path: args.options.path,
@@ -13412,12 +13419,6 @@ async function handleRestart({
     return authored;
   }
   const native = resolveNativeRuntimeSelection();
-  if (!native && args.options.wait) {
-    // Compose restart waits for running containers only; --wait is native here.
-    throw new CliUsageError(
-      "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart."
-    );
-  }
   if (native && !recover && !isNativeDetachedOwnerProcess()) {
     refuseUnsupportedNativeUpOptions({
       restart: true,

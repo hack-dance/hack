@@ -68,10 +68,13 @@ import {
 } from "../lib/project-views.ts";
 import {
   findDeadProjectRegistrations,
+  findMissingWorktreeRecords,
   getDefaultAutostartGlobal,
+  type MissingWorktreeRecord,
   type RegisteredProject,
   readProjectsRegistry,
   removeProjectsById,
+  removeWorktreeRecords,
   selectRegisteredProjectByName,
   touchProjectRegistration,
 } from "../lib/projects-registry.ts";
@@ -294,10 +297,87 @@ type PruneRegistryCandidate = {
   readonly reason: string;
 };
 
+/**
+ * Worktree records of projects that stay registered whose path is gone (a
+ * removed linked worktree). A project being removed takes its records with it.
+ */
+async function collectPruneWorktreeCandidates(opts: {
+  readonly projects: readonly RegisteredProject[];
+  readonly removing: readonly PruneRegistryCandidate[];
+}): Promise<MissingWorktreeRecord[]> {
+  const removing = new Set(opts.removing.map((entry) => entry.project.id));
+  return await findMissingWorktreeRecords({
+    projects: opts.projects.filter((project) => !removing.has(project.id)),
+  });
+}
+
+/** The interactive prune preview: one table per kind of candidate. */
+async function showPruneCandidates(opts: {
+  readonly candidates: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
+  readonly orphaned: readonly OrphanedRuntimeProject[];
+}): Promise<void> {
+  const { candidates, worktrees, orphaned } = opts;
+  await display.section("Prune candidates");
+
+  if (candidates.length > 0) {
+    await display.section("Registry entries");
+    await display.table({
+      columns: ["Project", "Repo Root", "Reason"],
+      rows: candidates.map((entry) => [
+        entry.project.name,
+        entry.project.repoRoot,
+        entry.reason,
+      ]),
+    });
+  }
+
+  if (worktrees.length > 0) {
+    await display.section("Worktree records");
+    await display.table({
+      columns: ["Project", "Worktree", "Reason"],
+      rows: worktrees.map((entry) => [
+        entry.project.name,
+        entry.worktree.path,
+        entry.reason,
+      ]),
+    });
+  }
+
+  if (orphaned.length > 0) {
+    await display.section("Orphaned containers");
+    await display.table({
+      columns: ["Compose Project", "Working Dir", "Reason", "Containers"],
+      rows: orphaned.map((entry) => [
+        entry.project,
+        entry.workingDir ?? "",
+        entry.reason,
+        entry.containerIds.length,
+      ]),
+    });
+  }
+}
+
 async function applyPrune(opts: {
   readonly candidates: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
   readonly orphaned: readonly OrphanedRuntimeProject[];
-}): Promise<readonly PruneRegistryCandidate[]> {
+}): Promise<{
+  readonly registry: readonly PruneRegistryCandidate[];
+  readonly worktrees: readonly MissingWorktreeRecord[];
+}> {
+  // Only the records the under-lock recheck actually removed: a checkout
+  // restored after the preview keeps its record and is not reported.
+  const { removed: removedPaths } = await removeWorktreeRecords({
+    records: opts.worktrees.map((entry) => ({
+      id: entry.project.id,
+      path: entry.worktree.path,
+    })),
+  });
+  const gone = new Set(removedPaths.map((r) => `${r.id}\0${r.path}`));
+  const worktrees = opts.worktrees.filter((entry) =>
+    gone.has(`${entry.project.id}\0${entry.worktree.path}`)
+  );
   const { removed } = await removeProjectsById({
     ids: opts.candidates.map((entry) => entry.project.id),
     onlyMissingRoots: true,
@@ -306,13 +386,20 @@ async function applyPrune(opts: {
     const ids = opts.orphaned.flatMap((entry) => entry.containerIds);
     await removeContainerIds(ids);
   }
-  return removed.map((project) => ({ project, reason: "missing repo root" }));
+  return {
+    registry: removed.map((project) => ({
+      project,
+      reason: "missing repo root" as const,
+    })),
+    worktrees,
+  };
 }
 
 /**
  * `hack projects prune`: removes registry entries whose checkout no longer
- * exists (missing repo root) and stops
- * containers of compose projects whose working dir is gone.
+ * exists (missing repo root), worktree records whose path is gone from
+ * projects that stay, and stops containers of compose projects whose working
+ * dir is gone.
  *
  * A missing Docker runtime only skips the container half — registry pruning
  * never requires Docker. `--json` runs non-interactively, applies the prune,
@@ -330,6 +417,10 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     filter,
   });
   const candidates = await findDeadProjectRegistrations({ projects });
+  const worktrees = await collectPruneWorktreeCandidates({
+    projects,
+    removing: candidates,
+  });
 
   const runtimeResult = await readRuntimeProjects({ includeGlobal });
   const runtime = filterPruneRuntimeProjects({
@@ -354,6 +445,11 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
         projectDir: entry.project.projectDir,
         reason: entry.reason,
       })),
+      worktreeCandidates: worktrees.map((entry) => ({
+        name: entry.project.name,
+        path: entry.worktree.path,
+        reason: entry.reason,
+      })),
       orphanedProjects: orphaned.map((entry) => ({ ...entry })),
       candidateContainerCount: orphanedContainerCount,
     };
@@ -370,17 +466,23 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
   }
 
   if (json) {
-    const removed = await applyPrune({ candidates, orphaned });
+    const removed = await applyPrune({ candidates, worktrees, orphaned });
     emitCliResult({
       result: okResult({
         data: {
           runtimeOk: runtimeResult.ok,
           runtimeError: runtimeResult.ok ? null : (runtimeResult.error ?? null),
-          removedRegistryEntries: removed.map((entry) => ({
+          removedRegistryEntries: removed.registry.map((entry) => ({
             id: entry.project.id,
             name: entry.project.name,
             repoRoot: entry.project.repoRoot,
             projectDir: entry.project.projectDir,
+            reason: entry.reason,
+          })),
+          removedWorktreeRecords: removed.worktrees.map((entry) => ({
+            id: entry.project.id,
+            name: entry.project.name,
+            path: entry.worktree.path,
             reason: entry.reason,
           })),
           removedOrphanedProjects: orphaned.map((entry) => ({
@@ -407,44 +509,25 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     });
   }
 
-  if (candidates.length === 0 && orphaned.length === 0) {
+  if (
+    candidates.length === 0 &&
+    worktrees.length === 0 &&
+    orphaned.length === 0
+  ) {
     await display.panel({
       title: "Prune",
       tone: "info",
-      lines: ["No stale registry entries or orphaned containers found."],
+      lines: [
+        "No stale registry entries, worktree records or orphaned containers found.",
+      ],
     });
     return 0;
   }
 
-  await display.section("Prune candidates");
-
-  if (candidates.length > 0) {
-    await display.section("Registry entries");
-    await display.table({
-      columns: ["Project", "Repo Root", "Reason"],
-      rows: candidates.map((entry) => [
-        entry.project.name,
-        entry.project.repoRoot,
-        entry.reason,
-      ]),
-    });
-  }
-
-  if (orphaned.length > 0) {
-    await display.section("Orphaned containers");
-    await display.table({
-      columns: ["Compose Project", "Working Dir", "Reason", "Containers"],
-      rows: orphaned.map((entry) => [
-        entry.project,
-        entry.workingDir ?? "",
-        entry.reason,
-        entry.containerIds.length,
-      ]),
-    });
-  }
+  await showPruneCandidates({ candidates, worktrees, orphaned });
 
   const ok = await confirmSafe({
-    message: `Remove ${candidates.length} registry entr${candidates.length === 1 ? "y" : "ies"} and stop ${orphanedContainerCount} container${orphanedContainerCount === 1 ? "" : "s"} from ${orphaned.length} orphaned project${orphaned.length === 1 ? "" : "s"}?`,
+    message: `Remove ${candidates.length} registry entr${candidates.length === 1 ? "y" : "ies"} and ${worktrees.length} worktree record${worktrees.length === 1 ? "" : "s"}, and stop ${orphanedContainerCount} container${orphanedContainerCount === 1 ? "" : "s"} from ${orphaned.length} orphaned project${orphaned.length === 1 ? "" : "s"}?`,
     initialValue: false,
     nonInteractive: "fail",
     hint: "Pass --json to apply the prune non-interactively.",
@@ -453,13 +536,14 @@ const handlePrune: CommandHandlerFor<typeof pruneSpec> = async ({
     return 0;
   }
 
-  const removed = await applyPrune({ candidates, orphaned });
+  const removed = await applyPrune({ candidates, worktrees, orphaned });
 
   await display.panel({
     title: "Prune complete",
     tone: "success",
     lines: [
-      `Registry entries removed: ${removed.length}`,
+      `Registry entries removed: ${removed.registry.length}`,
+      `Worktree records removed: ${removed.worktrees.length}`,
       `Orphaned containers removed: ${orphanedContainerCount}`,
     ],
   });
@@ -1863,7 +1947,9 @@ export const __testOnlyProjectsCommand = {
   runNativeStatus,
   filterPruneRegistryProjects,
   filterPruneRuntimeProjects,
+  collectPruneWorktreeCandidates,
   parseDaemonRuntimeRecoveryMeta,
+  applyPrune,
 };
 
 /**

@@ -33,22 +33,24 @@ in the Stats charts while the app is open.
 
 | Where | What you see | CLI behind it |
 | --- | --- | --- |
-| Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
+| Project list | Every registered project and its branch instances, grouped by state. Search with Cmd-K (Ctrl-K on Linux). Projects whose folder is gone, and worktrees that were removed, move to a collapsed **Archived** group; **Remove all** there runs `hack projects prune`, which lists what it removes and asks first. | `hackd` (`/v1/projects`); `hack ps --json` for native projects |
 | Project header | Start, Stop, Restart and Open, with live phases for local Compose lifecycle actions. Native projects can start when the project is stopped or the native runtime is off. Failed actions show the CLI code, diagnostic and any recovery guidance. | `hack up`, `down`, `restart`, `open`; Compose progress uses `--json --progress` |
 | Native startup timing | After Start, shows elapsed startup time and the observed container-start and service-readiness milestones. | Native `hack up --json`, `data.timings` |
 | Resources | Registered project containers and observed attachments, plus allocated and logical host file totals for the selected native home. Partial scans are labeled. | `hackd`; `hack ps --json`; `hack native disk-usage --json` |
-| Services tab | Each service, its state and its routes. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
+| Project header | The project name, an instance switcher, the state, the URL and Open, Restart and Stop (Start when stopped), on one row. Tabs: **Services**, **Instances**, **Env**, **Config** (Cmd-1 to 4, Ctrl on Linux; with a service selected, those keys switch its own views instead); **Files** (Cmd-B) opens a side panel (with a service selected, its Files view) and **Logs** (Cmd-L) the drawer, or the selected service's own Logs view. One line under the tabs says what is wrong or in progress. | `hackd`, `hack ps --json` |
+| Services tab | Each service, its state and its routes, with a filter and **Add service**. Finished one-shot services fold into one row. For a running Compose project, also CPU and memory per service, and an **emulated** mark on a service whose image runs under CPU emulation. | `hackd`; `hack ps --json`; `hack usage --json --by-service` |
 | Service Stats | Up to 10 minutes of CPU, memory against the configured limit, and network rates for a Compose service. A short Info list shows the service's runtime details. | `hack usage --json --details --no-host`; `hackd` |
-| Logs tab | Live logs with pause, search and a filter for one service. | `hack logs --json` |
-| Files tab | Browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
+| Logs | In the bottom drawer: one pill per service (or **All**), **Pause**, and find with Cmd-F. Lines show a coloured service name, dim time and the level, read from JSON, logfmt (`level=warn msg=…`) or a leading `ERROR`/`WARN`/`INFO`/`DEBUG`. Builds without the drawer show a Logs tab instead. | `hack logs --pretty [<service>]` |
+| Files panel | The selected instance's checkout as a tree: Hack's own files open in **Config**, other files in your editor, and Hack's generated files are read-only. Or pick a service to browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
+| Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
 | Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Env values stay on the Env tab. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
 | Configuration | A small form for a few project and global settings. | `hack config get`, `set` (`--global`) |
 | Changes | Which Hack files in the checkout are modified or untracked. | `git status` on `.hack/` |
 | Terminal panel | Log and shell tabs inside the window. On Linux, only in a build with the `terminal` feature. | `hack logs --pretty`, shells |
 | Setup | A step-by-step flow for the CLI, `hackd`, Docker, local domains, HTTPS, and optional start at login. Passing checks advance automatically. | read-only checks and explicit Run actions |
-| Doctor | Machine checks once, and project checks for each registered checkout. | `hack doctor --json` |
+| Doctor | Machine checks once, and project checks for each registered checkout. Entries whose folder is gone are one **Stale entries** row with `hack projects prune`; a check that could not run says why on its row. | `hack doctor --json` |
 | hackd | Whether `hackd` runs and matches the CLI, and a summary of always-on projects. | `hack daemon status --json` |
 | Upgrade | The upgrade review pane. See below. | `hack upgrade check`, `review`, `snapshot`, `rollback` |
 
@@ -96,13 +98,25 @@ When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
 details** to see each check's result and diagnostic.
 
-## The Files tab
+## The Files panel
 
-Choose a Compose service to start in its working directory. Click a directory
-to browse it, or enter a relative or absolute path under **Go to file**.
-**Show hidden** includes filenames that start with a dot.
+Press **Cmd-B** (Ctrl-Shift-B on Linux), or the panel button at the right
+of the tabs, to open Files beside the current tab. It starts at the selected
+instance's checkout, as a tree with `.hack` open:
 
-Each row shows where the file lives. **Worktree** files come from the checkout
+- Hack's own files (`.hack/…`) open in **Config**. Generated files under
+  `.hack/.internal` are read-only. Any other file opens in your editor.
+- **Filter files** narrows the tree. Symbolic links are listed but never
+  followed or opened, so the tree stays inside the checkout.
+- The tree reads the disk again when you open the panel or a folder; **Read
+  again** rereads all of it.
+
+The picker at the top switches the panel to one Compose service instead, which
+starts in its working directory. Click a directory to browse it, or enter a
+relative or absolute path under **Go to file**. **Show hidden** includes
+filenames that start with a dot.
+
+For a service, each row shows where the file lives. **Worktree** files come from the checkout
 and can open in your host editor. **Container** files and files in a named
 **volume** have read-only previews. **Copy path** copies the container path.
 The preview shows up to 64 KiB of text. The tab needs a CLI that exposes
@@ -128,6 +142,15 @@ the scope. [Overlay and scope](run-commands.md#overlay-and-scope) explains the t
   The value goes to the CLI on standard input. It is never a command argument.
 - **A missing key** is named on its own line. Without the key, secrets cannot be
   revealed, copied or edited.
+- **Declared by** appears when the checkout has a native config file
+  (`.hack/hack.project.json`, or a `.hack/hack.config.json` with a
+  `schema_version`).
+  It names each service whose `environment` takes the key through an
+  `env_ref`. Click it for every service and the path each `env_ref` sits at.
+  It lists declarations only: a service also gets stored keys under their own
+  name unless its config unsets them, so **not declared** does not mean the
+  service never receives the key. The list is read-only: to declare a key,
+  edit the config file.
 
 Some things still need the CLI: creating an overlay
 (`hack env overlay add <name>`) and, when the key is missing, choosing another

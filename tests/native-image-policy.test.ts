@@ -137,3 +137,53 @@ test("a zero-second tag lifetime explicitly refreshes on ordinary starts", () =>
     nativeImagePolicyArgs({ HACK_NATIVE_IMAGE_TAG_TTL_SECONDS: "24h" })
   ).toThrow(HackCliError);
 });
+
+test("image admission runs unique references concurrently and preserves first-reference error order", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const invoke = (async (request: { readonly args: readonly string[] }) => {
+    const reference = request.args[3] ?? "";
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await Bun.sleep(reference === "postgres:17-alpine" ? 25 : 5);
+    active -= 1;
+    return { reference: `canonical/${reference}`, kind: "docker_hub" };
+  }) as typeof invokeNativeRuntime;
+  const admitted = await admitNativeProjectImages({
+    runtime,
+    projectRoot: "/fixture/project",
+    specs: {
+      db: { image: "postgres:17-alpine" },
+      cache: { image: "redis:8-alpine" },
+      api: { image: "oven/bun:1.4.4-alpine" },
+    },
+    invoke,
+    env: {},
+  });
+  expect(maxActive).toBe(3);
+  expect([...admitted.entries()]).toEqual([
+    ["postgres:17-alpine", "canonical/postgres:17-alpine"],
+    ["redis:8-alpine", "canonical/redis:8-alpine"],
+    ["oven/bun:1.4.4-alpine", "canonical/oven/bun:1.4.4-alpine"],
+  ]);
+
+  const firstErr = new Error("first-reference-error");
+  const secondErr = new Error("second-reference-error");
+  const failing = (async (request: { readonly args: readonly string[] }) => {
+    const reference = request.args[3] ?? "";
+    if (reference === "a:1") {
+      await Bun.sleep(20);
+      throw firstErr;
+    }
+    throw secondErr;
+  }) as typeof invokeNativeRuntime;
+  await expect(
+    admitNativeProjectImages({
+      runtime,
+      projectRoot: "/fixture/project",
+      specs: { first: { image: "a:1" }, second: { image: "b:2" } },
+      invoke: failing,
+      env: {},
+    })
+  ).rejects.toBe(firstErr);
+});

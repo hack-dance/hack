@@ -78,51 +78,64 @@ export async function admitNativeProjectImages(opts: {
 }): Promise<ReadonlyMap<string, string>> {
   const invoke = opts.invoke ?? invokeNativeRuntime;
   const policy = nativeImagePolicyArgs(opts.env);
-  const references = imageReferences(opts.specs);
-  const canonical = new Map<string, string>();
-  for (const reference of references) {
-    if (opts.signal?.aborted) {
-      throw canceled();
-    }
-    let admitted: unknown;
-    try {
-      admitted = await invoke({
-        runtime: opts.runtime,
-        cwd: opts.projectRoot,
-        args: [
-          "runtime",
-          "admit-image",
-          "--reference",
-          reference,
-          "--json",
-          ...policy,
-        ],
-        timeoutMs: ADMISSION_TIMEOUT_MS,
-        signal: opts.signal,
-      });
-    } catch (error) {
-      // A reference refusal gets actionable guidance; any other runtime failure
-      // (missing binary, timeout, cancellation) keeps its own closed diagnostic.
-      if (
-        error instanceof NativeRuntimeRequestError &&
-        error.nativeCode === "registry_image"
-      ) {
-        throw refused();
+  const references = [...imageReferences(opts.specs)];
+  if (opts.signal?.aborted) {
+    throw canceled();
+  }
+  const results = await Promise.allSettled(
+    references.map(async (reference) => {
+      let admitted: unknown;
+      try {
+        admitted = await invoke({
+          runtime: opts.runtime,
+          cwd: opts.projectRoot,
+          args: [
+            "runtime",
+            "admit-image",
+            "--reference",
+            reference,
+            "--json",
+            ...policy,
+          ],
+          timeoutMs: ADMISSION_TIMEOUT_MS,
+          signal: opts.signal,
+        });
+      } catch (error) {
+        // A reference refusal gets actionable guidance; any other runtime failure
+        // (missing binary, timeout, cancellation) keeps its own closed diagnostic.
+        if (
+          error instanceof NativeRuntimeRequestError &&
+          error.nativeCode === "registry_image"
+        ) {
+          throw refused();
+        }
+        throw error;
       }
-      throw error;
-    }
-    if (
-      !(
-        isRecord(admitted) &&
-        typeof admitted.reference === "string" &&
-        admitted.reference.length > 0 &&
-        typeof admitted.kind === "string" &&
-        KINDS.has(admitted.kind)
-      )
-    ) {
+      if (
+        !(
+          isRecord(admitted) &&
+          typeof admitted.reference === "string" &&
+          admitted.reference.length > 0 &&
+          typeof admitted.kind === "string" &&
+          KINDS.has(admitted.kind)
+        )
+      ) {
+        throw malformed();
+      }
+      return admitted.reference;
+    })
+  );
+  const canonical = new Map<string, string>();
+  for (let index = 0; index < references.length; index += 1) {
+    const reference = references[index];
+    const settled = results[index];
+    if (reference === undefined || settled === undefined) {
       throw malformed();
     }
-    canonical.set(reference, admitted.reference);
+    if (settled.status === "rejected") {
+      throw settled.reason;
+    }
+    canonical.set(reference, settled.value);
   }
   return canonical;
 }

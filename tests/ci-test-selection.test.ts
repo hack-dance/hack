@@ -422,6 +422,47 @@ describe("PR matrix policy", () => {
     expect(pools.macos).toContain(file);
     expect(pools.both).toContain(file);
   }, 30_000);
+  test.each([
+    "src/commands/doctor.ts",
+    "src/lib/doctor-metadata.ts",
+  ])("light Doctor change gates the exact Doctor row list on Linux: %s", async (path) => {
+    // HACK-2858: two pull requests added Doctor rows while this file ran only
+    // on macOS, which ready pull requests defer.
+    expect(await Bun.file(resolve(repoRoot, path)).exists()).toBe(true);
+    const selection = selectTests({
+      repoRoot,
+      changed: [path],
+      graph: repoGraph,
+    });
+    expect(selection.mode).toBe("selected");
+    const file = "tests/native-ca-doctor-cli.test.ts";
+    expect(selection.files).toContain(file);
+    const plan = await planPullRequest({
+      repoRoot,
+      changed: [path],
+      draft: false,
+      full: false,
+      selection,
+    });
+    expect(plan.test_shards).toBe("[4,5,6,7,8]");
+    expect(plan.defer_macos).toBe(true);
+    const pools = await classifyTestPools({ repoRoot, files: selection.files });
+    expect(pools.linux).toContain(file);
+    expect(pools.macos).toContain(file);
+  }, 30_000);
+  test("every Doctor test file runs on the Linux shards of a pull request", async () => {
+    const doctorTests = discoverTestFiles({ repoRoot }).filter((file) =>
+      /(?:^|[/-])doctor[-.]/.test(file)
+    );
+    expect(doctorTests).toContain("tests/native-ca-doctor-cli.test.ts");
+    expect(doctorTests).toContain("tests/doctor-json.test.ts");
+    const pools = await classifyTestPools({ repoRoot, files: doctorTests });
+    // A file missing here matches PLATFORM_SENSITIVE_SOURCE: check that it
+    // passes on Linux, then add it to DOCTOR_OUTPUT_TESTS.
+    expect(doctorTests.filter((file) => !pools.linux.includes(file))).toEqual(
+      []
+    );
+  }, 30_000);
   test("ordinary light PRs defer platform and Docker inputs until opt-in or integration", async () => {
     const selection = {
       mode: "selected",

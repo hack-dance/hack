@@ -13370,6 +13370,10 @@ function validateFrontendRecoveryOptions(opts: {
   }
 }
 
+/** Compose restart waits for running containers only; --wait is native. */
+const RESTART_WAIT_ON_COMPOSE_REFUSAL =
+  "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart.";
+
 async function handleRestart({
   ctx,
   args,
@@ -13407,16 +13411,16 @@ async function handleRestart({
       legacyPid,
       args.options.progress,
     ].some(Boolean),
+    ...(args.options.wait
+      ? { composeUsageRefusal: RESTART_WAIT_ON_COMPOSE_REFUSAL }
+      : {}),
   });
   if (authored !== null) {
     return authored;
   }
   const native = resolveNativeRuntimeSelection();
   if (!native && args.options.wait) {
-    // Compose restart waits for running containers only; --wait is native here.
-    throw new CliUsageError(
-      "hack restart --wait applies to the native backend. On Compose, run hack up -d --wait after the restart."
-    );
+    throw new CliUsageError(RESTART_WAIT_ON_COMPOSE_REFUSAL);
   }
   if (native && !recover && !isNativeDetachedOwnerProcess()) {
     refuseUnsupportedNativeUpOptions({

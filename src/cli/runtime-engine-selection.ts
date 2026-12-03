@@ -1,14 +1,15 @@
 import { resolve } from "node:path";
 import { HackCliError } from "../lib/cli-result.ts";
 import { readGlobalConfig } from "../lib/config.ts";
-import { readNativeConfigInput } from "../lib/native-config-compiler.ts";
-import { parseImportDocument } from "../lib/native-config-import-parser.ts";
-import { readProjectConfigFiles } from "../lib/project.ts";
 import {
   discoverProjectInputs,
   inspectProjectInputsAtRoot,
   type ProjectInputSelection,
 } from "../lib/project-input-selection.ts";
+import {
+  readNativeProjectSettings,
+  readProjectSettings,
+} from "../lib/project-settings.ts";
 import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
@@ -18,7 +19,6 @@ import {
   type EngineSelection,
   parseRuntimeEngine,
   type RuntimeEngine,
-  readEngineSetting,
   selectRuntimeEngine,
 } from "../lib/runtime-engine.ts";
 import { CliUsageError } from "./command.ts";
@@ -74,28 +74,15 @@ export function requireEngineValue(value: unknown): RuntimeEngine | undefined {
 export async function readAuthoredProjectEngine(
   path: string
 ): Promise<RuntimeEngine | undefined> {
-  const bytes = await readNativeConfigInput({ path });
-  const authored = parseImportDocument({
-    text: new TextDecoder().decode(bytes),
-    document: "config",
-  });
-  return requireEngineValue(readEngineSetting(authored.value));
+  const settings = await readNativeProjectSettings(path);
+  return requireEngineValue(settings.runtimeEngineSetting);
 }
 
 export async function readProjectEngine(
   selected: ProjectInputSelection | null
 ): Promise<RuntimeEngine | undefined> {
-  if (selected?.kind === "native") {
-    return await readAuthoredProjectEngine(selected.nativeFile);
-  }
-  const directory = selected?.composeDirectories[0];
-  if (selected?.kind === "legacy" && directory) {
-    const config = await readProjectConfigFiles(
-      resolve(selected.projectRoot, directory)
-    );
-    return requireEngineValue(config.runtimeEngineSetting);
-  }
-  return undefined;
+  const read = await readProjectSettings(selected);
+  return requireEngineValue(read?.settings.runtimeEngineSetting);
 }
 
 export async function resolveCliEngine(opts: {

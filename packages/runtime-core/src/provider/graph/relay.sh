@@ -75,7 +75,8 @@ if test "$action" = start; then
  test "$(sha256sum "$root/relay.pending" | cut -d' ' -f1)" = "$digest"
  chmod 500 "$root/relay.pending"
  mv "$root/relay.pending" "$root/relay"
- check_binary
+ test ! -L "$root/relay"; test -f "$root/relay"
+ test "$(stat -c %u:%g:%a:%h "$root/relay")" = 0:0:500:1
  if test "$serial" -ne 0; then fence_write launching; fi
  # This shell records its own PID before exec: no detached child can start after recorded exit.
  /bin/sh -c '
@@ -86,10 +87,12 @@ if test "$action" = start; then
  fi
  exec "$1/relay" "$2" 127.0.0.1 "$3" 10000 --netns "$4" "$5"
  ' relay-child "$root" "$socket" "$port" "$target" "$ticks" "$transport" "$allocation" </dev/null >/dev/null 2>&1 &
- # Same 5 s bound as before, in 10 ms steps: the relay usually binds within a few.
- for i in $(seq 1 500); do
+ # Same 5 s bound (25 * 2 ms + 495 * 10 ms), probing quickly while the relay binds.
+ i=0
+ while test "$i" -lt 520; do
   if test -S "$socket" && test -f "$root/process"; then break; fi
-  sleep .01
+  if test "$i" -lt 25; then sleep .002; else sleep .01; fi
+  i=$((i + 1))
  done
  read_process
  alive

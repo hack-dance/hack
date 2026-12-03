@@ -1010,6 +1010,9 @@ impl HackApp {
         cx.notify();
     }
 
+    /// Which checkout Config shows. The header shows it on the Config tab
+    /// when a worktree has no instance yet, since the instance switcher only
+    /// lists instances.
     pub(crate) fn config_checkout_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let pane = &self.config;
         let name = pane

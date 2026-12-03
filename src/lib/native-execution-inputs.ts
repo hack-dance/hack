@@ -98,6 +98,12 @@ type NativeExecutionInputSelection = {
   readonly compilerTimeoutMs?: () => number | undefined;
 };
 
+function planDevHost(plan: Readonly<Record<string, unknown>>): {
+  readonly devHost?: string;
+} {
+  return typeof plan.dev_host === "string" ? { devHost: plan.dev_host } : {};
+}
+
 function projectName(plan: Readonly<Record<string, unknown>>): string {
   return typeof plan.name === "string" && plan.name.length > 0
     ? plan.name
@@ -184,6 +190,7 @@ async function acquireInputs(input: {
       ? undefined
       : nativeAuthoredRuntimeMetadata({
           projectName: projectName(resolved.plan),
+          ...planDevHost(resolved.plan),
           declaredWorkloads: declared,
           routing: resolved.routing_resolution,
           selection: opts.runtimeMetadata,

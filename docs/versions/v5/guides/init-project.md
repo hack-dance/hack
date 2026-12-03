@@ -45,4 +45,9 @@ private native home. Read [Try native on Apple Silicon](../native/start.md)
 first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).
+The preview shows where each project setting (`dev_host`, `internal`, `tools` and so on)
+goes in the native file. A setting that native projects do not apply yet is listed as
+`native_application_pending` and blocks the conversion rather than being dropped.
+On the Compose backend, native projects run the same `min_cli_version`, `tools`
+and `requires` check before `up` as legacy projects, so those convert.
 Installing v5 does not convert a Compose project or move its data.

@@ -72,7 +72,7 @@ test("over the limit refuses with the size, limit, largest paths and both remedi
     "assets/video (",
     "Largest files: assets/video/intro.bin (",
     ".gitignore or .ignore",
-    "raise native.sourceLimitMiB in .hack/hack.config.json (maximum 512)",
+    "raise native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json) (maximum 512)",
   ]) {
     expect(error.message).toContain(fragment);
   }
@@ -91,7 +91,7 @@ test("a project already at the maximum limit is only told to exclude paths", asy
   }).catch((error: unknown) => error);
   const message = (refusal as HackCliError).message;
   expect(message).toContain(
-    "512 MiB (native.sourceLimitMiB in .hack/hack.config.json)"
+    "512 MiB (native.sourceLimitMiB in the project file (.hack/hack.project.json or .hack/hack.config.json))"
   );
   expect(message).not.toContain("raise native.sourceLimitMiB");
 });

@@ -29,12 +29,14 @@ import {
   resolveNativeHostInvocationEnvironment,
 } from "../lib/native-host-lifecycle-contract.ts";
 import { portableInheritedEnvironment } from "../lib/portable-env-name.ts";
+import { inspectProjectInputsAtRoot } from "../lib/project-input-selection.ts";
 import {
   createLifecycleProcessController,
   stopLifecycleProcessController,
 } from "../lib/project-lifecycle-controller.ts";
 import { assertLifecycleProcessGroupRetired } from "../lib/project-lifecycle-processes.ts";
 import { inspectLifecycleSession } from "../lib/project-lifecycle-sessions.ts";
+import { readProjectSettings } from "../lib/project-settings.ts";
 import { getMuxBackends, resolveMux } from "../mux/mux-resolver.ts";
 import type { NativeHookFilePin } from "./native-authored-hook-journal.ts";
 import type { NativeAuthoredProjectRunScope } from "./native-authored-project-run.ts";
@@ -664,7 +666,14 @@ export async function createNativeAuthoredHostProcesses(input: {
         }
       },
       mux: async () => {
-        const mux = await resolveMux({});
+        // The project's own sessions.mux, read from its native document.
+        const settings = await inspectProjectInputsAtRoot({
+          projectRoot: opts.scope.projectRoot,
+        })
+          .then(readProjectSettings)
+          .then((read) => read?.settings ?? null)
+          .catch(() => null);
+        const mux = await resolveMux({ settings });
         // The shared zellij API has no captured group identity. Keep that explicit.
         const backend = mux.backends.get("tmux");
         if (!(backend?.available && ["auto", "tmux"].includes(mux.mode))) {

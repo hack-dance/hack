@@ -95,7 +95,7 @@ jobs:
           set -euo pipefail
           if [[ $RELEASE_CHANNEL == stable-dry-run ]]; then
             tag=${RELEASE_TAG_INPUT:-v5.0.0}
-            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad dry-run tag: $tag" >&2; exit 1; }
             printf 'tag=%s\nversion=%s\n' "$tag" "${tag#v}" >> "$GITHUB_OUTPUT"
           else
             bun scripts/prerelease-plan.ts stable

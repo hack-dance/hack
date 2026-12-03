@@ -66,6 +66,7 @@ const PLAN_FIELDS = {
   host: true,
   routes: true,
   open: true,
+  dev_host: true,
   host_bindings: true,
   selected_profiles: true,
   storage: true,

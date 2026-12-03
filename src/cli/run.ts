@@ -14,8 +14,13 @@ import {
   MissingProjectContextError,
   UnregisteredProjectError,
 } from "../lib/missing-project-error.ts";
+import { LegacyComposeAdoptionSelectionError } from "../lib/native-compose-adoption-marker.ts";
 import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
+import {
+  type EngineSelection,
+  runtimeEngineScope,
+} from "../lib/runtime-engine.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import {
   startRefusalBlocker,
@@ -41,6 +46,10 @@ import {
   UnknownProjectUsageError,
   unknownProjectMessage,
 } from "./project-selector.ts";
+import {
+  resolveCliEngine,
+  selectEngineProject,
+} from "./runtime-engine-selection.ts";
 import { CLI_SPEC } from "./spec.ts";
 
 function isTruthyEnv(value: string | undefined): boolean {
@@ -58,6 +67,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     reserveStdoutForMachineOutput();
   }
   // Set once argument parsing succeeded and the handler owns the request.
+  let engine: EngineSelection | undefined;
   let handlerPath: readonly string[] | undefined;
   let startSelector:
     | { readonly path?: string; readonly project?: string }
@@ -140,14 +150,19 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       };
     }
     beginComposeBuildWarnings(opts.json === true);
-    return await resolved.command.handler({
-      ctx: { cwd: process.cwd(), cli },
-      args: {
-        options: opts,
-        positionals: pos,
-        raw: { argv, positionals: resolved.remainingPositionals },
-      },
-    });
+    const handler = resolved.command.handler;
+    const cwd = process.cwd();
+    engine = await resolveInvocationEngine({ handlerPath, cwd, opts });
+    const invoke = () =>
+      handler({
+        ctx: { cwd, cli },
+        args: {
+          options: opts,
+          positionals: pos,
+          raw: { argv, positionals: resolved.remainingPositionals },
+        },
+      });
+    return await (engine ? runtimeEngineScope.run(engine, invoke) : invoke());
   } catch (error: unknown) {
     const sensitiveError = resolveSensitiveOutputError(argv);
     if (sensitiveError !== undefined) {
@@ -163,10 +178,78 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       startSelector,
       logFollowJson:
         jsonRequested &&
-        process.env.HACK_RUNTIME_BACKEND === "native" &&
+        (engine?.engine ?? process.env.HACK_RUNTIME_BACKEND) === "native" &&
         isFollowLogs(argv),
     });
   }
+}
+
+const PROJECT_ENGINE_COMMANDS = new Set([
+  "up",
+  "down",
+  "restart",
+  "ps",
+  "run",
+  "exec",
+  "logs",
+  "open",
+  "pull",
+  "status",
+  "doctor",
+  "exec-sessions",
+  "use",
+  "dev",
+  "branch",
+  "config adopt",
+]);
+
+/** Discover project settings only for commands that own runtime selection. */
+async function resolveInvocationEngine(input: {
+  readonly handlerPath: readonly string[];
+  readonly cwd: string;
+  readonly opts: Readonly<Record<string, unknown>>;
+}): Promise<EngineSelection | undefined> {
+  const { handlerPath, cwd, opts } = input;
+  const command = handlerPath.join(" ");
+  const root = handlerPath[0] ?? "";
+  if (
+    (PROJECT_ENGINE_COMMANDS.has(command) ||
+      root === "files" ||
+      root === "data") &&
+    opts.disk !== true
+  ) {
+    const recovery = command === "config adopt" && opts.recover === true;
+    return await resolveCliEngine({
+      selectProject:
+        opts.machine === true || recovery
+          ? undefined
+          : async () => {
+              try {
+                return await selectEngineProject({
+                  cwd,
+                  path: typeof opts.path === "string" ? opts.path : undefined,
+                  project:
+                    typeof opts.project === "string" ? opts.project : undefined,
+                });
+              } catch (error: unknown) {
+                // Doctor and config adopt own pending-adoption diagnostics
+                // when engine discovery cannot select a safe project config.
+                if (
+                  (root === "doctor" || command === "config adopt") &&
+                  error instanceof LegacyComposeAdoptionSelectionError &&
+                  error.kind === "adoption"
+                ) {
+                  return null;
+                }
+                throw error;
+              }
+            },
+    });
+  }
+  if (["global", "init", "projects"].includes(handlerPath[0] ?? "")) {
+    return await resolveCliEngine({});
+  }
+  return undefined;
 }
 
 function isFollowLogs(argv: readonly string[]): boolean {

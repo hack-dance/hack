@@ -275,3 +275,139 @@ for (const [kind, render, running] of [
     }
   });
 }
+
+// A reinstall over an existing native install must replace the storage-root
+// witness, which is installed without owner write permission, and must not
+// write into a `hack-native` that is still running.
+for (const [kind, render] of [
+  ["standard", renderInstallScript],
+  ["slim", renderCodexSlimInstallScript],
+] as const) {
+  test(`bundled ${kind} installer reinstalls the native assets`, async () => {
+    const root = await mkdtemp(join(tmpdir(), "hack-native-reinstall-"));
+    const shell = Bun.which("bash", { PATH: "/usr/bin:/bin" });
+    if (shell === null) {
+      throw new Error("Bundled installer test needs a system bash binary");
+    }
+    let runtime: ReturnType<typeof Bun.spawn> | null = null;
+    try {
+      const bundle = join(root, "bundle");
+      const bin = join(root, "installed", "bin");
+      const assets = join(root, "installed", "assets");
+      const home = join(root, "home");
+      const native = join(bundle, "assets", "native");
+      await Promise.all(
+        [native, join(bundle, "assets", "schemas"), bin, home].map((path) =>
+          mkdir(path, { recursive: true })
+        )
+      );
+      for (const name of [
+        "hack",
+        "hack-config-compiler",
+        "hack-lifecycle-supervisor",
+      ]) {
+        await Bun.write(join(bundle, name), `#!/bin/sh\necho ${name}\n`);
+      }
+      await Bun.write(join(bundle, "assets", "schemas", "a.json"), "{}\n");
+      await Bun.write(join(bundle, "assets", ".marker"), "dotfile\n");
+      const writeNative = async (version: string): Promise<void> => {
+        await chmod(native, 0o700);
+        for (const [name, mode] of [
+          ["hack-relay-guest", 0o755],
+          ["hack-storage-root-witness", 0o500],
+          ["native-storage-tool.json", 0o644],
+        ] as const) {
+          const path = join(native, name);
+          await rm(path, { force: true });
+          await Bun.write(path, `${name} ${version}\n`);
+          await chmod(path, mode);
+        }
+      };
+      // The runtime is a real executable so the first install can keep running.
+      await copyFile(shell, join(native, "hack-native"));
+      await chmod(join(native, "hack-native"), 0o755);
+      await writeNative("one");
+      const installer = join(bundle, "install.sh");
+      await Bun.write(installer, render({ nativeBundle: true }));
+      const install = async (): Promise<{ code: number; stderr: string }> => {
+        const child = Bun.spawn(["bash", installer], {
+          cwd: root,
+          env: {
+            PATH: `${bin}:/usr/bin:/bin`,
+            HOME: home,
+            HACK_INSTALL_BIN: bin,
+            HACK_INSTALL_ASSETS: assets,
+          },
+          stdin: new TextEncoder().encode("n\n"),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [code, stderr] = await Promise.all([
+          child.exited,
+          new Response(child.stderr).text(),
+          new Response(child.stdout).text(),
+        ]);
+        return { code, stderr };
+      };
+
+      expect(await install()).toEqual({ code: 0, stderr: "" });
+      const installed = join(assets, "native");
+      const runningPath = join(installed, "hack-native");
+      const before = await stat(runningPath);
+      runtime = Bun.spawn(
+        [runningPath, "-c", "while :; do sleep 1; done", "previous-native"],
+        {
+          env: { PATH: "/usr/bin:/bin" },
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        }
+      );
+      await Bun.sleep(200);
+      expect(runtime.exitCode).toBeNull();
+
+      await writeNative("two");
+      expect(await install()).toEqual({ code: 0, stderr: "" });
+
+      expect(runtime.exitCode).toBeNull();
+      // Replaced by rename, not rewritten in place.
+      expect((await stat(runningPath)).ino).not.toBe(before.ino);
+      expect((await stat(installed)).mode & 0o777).toBe(0o700);
+      for (const [name, mode] of [
+        ["hack-native", 0o755],
+        ["hack-relay-guest", 0o755],
+        ["hack-storage-root-witness", 0o500],
+        ["native-storage-tool.json", 0o644],
+      ] as const) {
+        expect([
+          name,
+          (await stat(join(installed, name))).mode & 0o777,
+        ]).toEqual([name, mode]);
+      }
+      for (const name of [
+        "hack-relay-guest",
+        "hack-storage-root-witness",
+        "native-storage-tool.json",
+      ]) {
+        expect(await Bun.file(join(installed, name)).text()).toBe(
+          `${name} two\n`
+        );
+      }
+      // Nothing staged is left behind, and the other assets still arrive.
+      expect((await readdir(installed)).sort()).toEqual([
+        "hack-native",
+        "hack-relay-guest",
+        "hack-storage-root-witness",
+        "native-storage-tool.json",
+      ]);
+      expect(await Bun.file(join(assets, "schemas", "a.json")).text()).toBe(
+        "{}\n"
+      );
+      expect(await Bun.file(join(assets, ".marker")).text()).toBe("dotfile\n");
+    } finally {
+      runtime?.kill("SIGKILL");
+      await runtime?.exited;
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

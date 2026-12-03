@@ -137,12 +137,18 @@ for (const native of [false, true]) {
       expect(Object.keys(result.json.data).sort()).toEqual([
         "checks",
         "counts",
+        "engine",
+        "engine_source",
         "schema",
         "summary",
       ]);
       expect(result.json).toMatchObject({
         ok: true,
-        data: { schema: MACHINE_SCHEMAS.doctorMachine },
+        data: {
+          schema: MACHINE_SCHEMAS.doctorMachine,
+          engine: native ? "native" : "compose",
+          engine_source: native ? "environment" : "default",
+        },
       });
       expect([0, 1]).toContain(result.code);
       const checks = result.json.data.checks as {

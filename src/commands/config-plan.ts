@@ -13,6 +13,10 @@ import {
   type NativeConfigDiagnostic,
   type NativeConfigPlanResult,
 } from "../lib/native-config-compiler.ts";
+import {
+  formatNativeMissingEnvReference,
+  nativeMissingEnvReferences,
+} from "../lib/native-missing-env-refs.ts";
 import { planNativeProject } from "../lib/native-project-validation.ts";
 
 const spec = defineCommand({
@@ -21,7 +25,7 @@ const spec = defineCommand({
     "Inspect native environment binding completeness without decrypting or starting workloads",
   group: "Project",
   description:
-    "Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit. This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.",
+    "Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit; --json lists each one per service or job in missing_env_references (names only). This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.",
   options: [
     defineOption({
       name: "profile",
@@ -100,7 +104,13 @@ function renderPlan(opts: {
 }): void {
   const result = opts.result;
   if (opts.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    const report = result.ok
+      ? {
+          ...result,
+          missing_env_references: nativeMissingEnvReferences(result),
+        }
+      : result;
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return;
   }
   if (!result.ok) {
@@ -133,6 +143,9 @@ function renderPlan(opts: {
     ...(result.file_plan?.diagnostics ?? []),
   ]) {
     renderDiagnostic(diagnostic);
+  }
+  for (const missing of nativeMissingEnvReferences(result)) {
+    process.stdout.write(`${formatNativeMissingEnvReference(missing)}\n`);
   }
 }
 

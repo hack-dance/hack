@@ -8,8 +8,8 @@ application result.
 Start the project and wait for the service to be ready, then select one service:
 
 ```sh
-hack-next logs api --follow --tail 50 --path /absolute/project
-hack-next logs api --follow --since 10m --json --path /absolute/project
+hack logs api --follow --tail 50 --path /absolute/project
+hack logs api --follow --since 10m --json --path /absolute/project
 ```
 
 Replace `api` with a declared service, or leave the service out to follow every

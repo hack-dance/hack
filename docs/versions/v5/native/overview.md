@@ -1,10 +1,9 @@
-# Native backend (beta)
+# Native engine (preview)
 
 The native backend is a second way for Hack to run your project. It is an opt-in
-preview for Apple Silicon Macs, shipped through the separate `hack-next` channel.
-`hack` uses Compose on every platform. `hack-next` selects native on Apple
-Silicon macOS and Compose on Linux. To install it, see
-[Try the native preview](../install.md#try-the-native-preview).
+preview included in the standard Apple Silicon macOS install. Hack uses Compose
+by default. To change the setting, see
+[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview).
 
 Native setup and live log following are **under verification**. Real-VM
 acceptance remains pending; start with disposable projects and synthetic data.
@@ -28,11 +27,7 @@ Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 
 ## What it is not
 
-- **Not the default.** Compose is the default backend. On Apple Silicon,
-  `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
-  commands through that launcher on Compose.
-- **Not in the `hack` install.** It ships only through the separate `hack-next`
-  channel. The release archives and the Homebrew formula do not contain it.
+- **Opt-in.** Set `runtime.engine` per project or globally on Apple Silicon macOS.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands
@@ -112,8 +107,7 @@ What you get today:
   fingerprint of its exact contents.
 - **Crashes are handled in the open.** Hack detects a crashed run and cleans it up
   with an explicit command. `hack down` keeps your data.
-- **Safe to try.** `hack-next` installs beside `hack` with its own files under
-  `~/.hack-next`. It does not edit your PATH or your `hack` install.
+- **Separate data.** Each engine keeps its own volumes and images.
 
 What you give up today:
 

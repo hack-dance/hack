@@ -35,13 +35,19 @@ guessing a port or hostname.
 A **backend** runs the containers. Hack uses the Compose backend by default on
 every platform. The examples in these docs use Compose with shared local routing.
 
-The native backend is an opt-in preview for Apple Silicon macOS. It runs prepared
-projects without Docker Desktop or OrbStack. It ships through the separate
-`hack-next` launcher, which selects it by default (`HACK_RUNTIME_BACKEND=native`).
-Set `HACK_RUNTIME_BACKEND=compose` to use Compose from that launcher. See
+The standard Apple Silicon macOS install includes the native backend as an opt-in
+preview. It runs prepared projects without Docker Desktop or OrbStack. Set
+`runtime.engine` per project or globally. `hack status` and `hack doctor` show
+the active engine and where the choice came from. See
 [Try native on Apple Silicon](native/start.md) and
 [the native backend overview](native/overview.md). A Compose example does not
 imply native support for the same flag.
+
+For automation, use `hack config get runtime.engine --json` to read the saved
+value (`configured`) and the effective `engine` and `engine_source`. Use
+`hack config set runtime.engine <compose|native> --json` to update the setting.
+Add `--global` for the machine default. `hack status --json` and
+`hack projects --json` also report the detected Compose provider when available.
 
 ## Start, inspect and stop
 

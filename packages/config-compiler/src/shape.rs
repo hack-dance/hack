@@ -22,6 +22,7 @@ fn optional_object(document: &json::Document, pointer: &str) -> Result<(), Diagn
 pub(crate) fn project(document: &json::Document) -> Result<(), Diagnostic> {
     object(document, "")?;
     for key in [
+        "runtime",
         "source",
         "environment",
         "worktree",

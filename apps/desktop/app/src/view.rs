@@ -2422,8 +2422,8 @@ impl Render for HackApp {
                 }),
             )
             .on_action(
-                cx.listener(|this, _: &crate::project_header::ToggleFiles, _, cx| {
-                    this.toggle_files_panel(cx);
+                cx.listener(|this, _: &crate::project_header::ToggleFiles, window, cx| {
+                    this.show_files_surface(window, cx);
                 }),
             )
             .map(|root| self.service_handlers(root, cx))

@@ -346,16 +346,29 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
 
 /// Open the first config file that exists. With none, the Missing result
 /// names `hack.config.json` in the project folder.
-/// Two native files in `.hack`: the CLI refuses the project rather than
-/// choosing one (`E_NATIVE_PROJECT_CONFLICT`), so Config refuses too.
+/// The CLI's input-family rule (`inspectProjectInputsAtRoot`): a native
+/// `.hack/hack.project.json` beside any legacy input (`docker-compose.yml`,
+/// `hack.config.json` or `hack.toml` in `.hack` or `.dev`) is a conflict, and
+/// the CLI refuses the project rather than choosing. Config refuses too.
+/// Presence is anything at the name, a link included (lstat).
 fn native_conflict(root: &Path) -> Option<String> {
-    let dir = root.join(CONFIG_DIR);
-    // Present means anything at the name, a link included (dangling or
-    // not), as the CLI's lstat-based check counts it.
-    let present = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_ok();
-    (present(PROJECT_FILE) && present(CONFIG_FILE)).then(|| {
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if !present(&root.join(CONFIG_DIR).join(PROJECT_FILE)) {
+        return None;
+    }
+    let legacy: Vec<String> = [CONFIG_DIR, LEGACY_DIR]
+        .into_iter()
+        .flat_map(|dir| {
+            [COMPOSE_FILE, CONFIG_FILE, TOML_FILE]
+                .into_iter()
+                .map(move |name| format!("{dir}/{name}"))
+        })
+        .filter(|relative| present(&root.join(relative)))
+        .collect();
+    (!legacy.is_empty()).then(|| {
         format!(
-            "{CONFIG_DIR} has both {PROJECT_FILE} and {CONFIG_FILE}. Hack won't pick one; keep one of them."
+            "{CONFIG_DIR}/{PROJECT_FILE} sits beside {}. Hack won't pick one; keep the native file or the older ones.",
+            legacy.join(", ")
         )
     })
 }
@@ -2514,23 +2527,40 @@ mod tests {
     }
 
     #[test]
-    fn two_native_files_are_a_conflict_not_a_choice() {
+    fn a_native_file_beside_any_legacy_input_is_a_conflict() {
         let root = std::env::temp_dir().join(format!(
             "hack-config-conflict-{}-{}",
             std::process::id(),
             next_read()
         ));
-        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        for dir in [".hack", ".dev"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
         std::fs::write(root.join(".hack/hack.project.json"), "{}\n").unwrap();
         assert_eq!(native_conflict(&root), None);
-        std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
-        assert!(native_conflict(&root).unwrap().contains("both"));
-        // A dangling link still counts as present.
-        std::fs::remove_file(root.join(".hack/hack.project.json")).unwrap();
+        for legacy in [
+            ".hack/hack.config.json",
+            ".hack/hack.toml",
+            ".hack/docker-compose.yml",
+            ".dev/docker-compose.yml",
+            ".dev/hack.config.json",
+            ".dev/hack.toml",
+        ] {
+            std::fs::write(root.join(legacy), "x\n").unwrap();
+            let why = native_conflict(&root).unwrap();
+            assert!(why.contains(legacy), "{why}");
+            std::fs::remove_file(root.join(legacy)).unwrap();
+        }
+        // A dangling link counts as present, for either side.
         #[cfg(unix)]
         {
+            std::os::unix::fs::symlink(root.join("nowhere"), root.join(".dev/hack.toml")).unwrap();
+            assert!(native_conflict(&root).is_some());
+            std::fs::remove_file(root.join(".dev/hack.toml")).unwrap();
+            std::fs::remove_file(root.join(".hack/hack.project.json")).unwrap();
             std::os::unix::fs::symlink(root.join("nowhere"), root.join(".hack/hack.project.json"))
                 .unwrap();
+            std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
             assert!(native_conflict(&root).is_some());
         }
         let _ = std::fs::remove_dir_all(&root);

@@ -875,11 +875,14 @@ impl HackApp {
                 .text_color(p.text_muted)
                 .child(div().w(name_w).flex_none().child("Name"))
                 .child(div().flex_1().child("Value"))
-                .children(
-                    usage
-                        .as_ref()
-                        .map(|_| div().w(declared_w).flex_none().child("Declared by")),
-                )
+                .children(usage.as_ref().map(|_| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(declared_w)
+                        .truncate()
+                        .child("Declared by")
+                }))
                 .child(div().w(actions_w).flex_none()),
         );
         let locked = matches!(report.key_state, KeyState::Missing | KeyState::Unreadable);
@@ -1055,6 +1058,16 @@ mod tests {
         gpui_kit::AnyWindowHandle,
         gpui_kit::Entity<HackApp>,
     ) {
+        app_window_sized(None)
+    }
+
+    fn app_window_sized(
+        width: Option<f32>,
+    ) -> (
+        HeadlessAppContext,
+        gpui_kit::AnyWindowHandle,
+        gpui_kit::Entity<HackApp>,
+    ) {
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_kit::NoopTextSystem::new()),
             Arc::new(hack_desktop_ui::icons::Assets),
@@ -1064,6 +1077,12 @@ mod tests {
         let options = WindowOptions {
             focus: false,
             show: false,
+            window_bounds: width.map(|w| {
+                gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                    gpui_kit::point(px(0.), px(0.)),
+                    gpui_kit::size(px(w), px(600.)),
+                ))
+            }),
             ..WindowOptions::default()
         };
         let (window, app) = cx
@@ -1324,6 +1343,25 @@ mod tests {
             })
             .unwrap();
         assert!(opened, "clicking Declared by opens the declarations");
+    }
+
+    #[test]
+    fn declared_by_fits_beside_the_row_actions_at_the_narrowest_window() {
+        use gpui_kit::test::TestWindowExt as _;
+        // The window's minimum width.
+        let (mut cx, window, _app) = app_window_sized(Some(760.));
+        let (cell, width) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("env-declared-by-0".to_owned()).bounds(),
+                    window.viewport_size().width,
+                )
+            })
+            .unwrap();
+        assert!(cell.size.width <= px(240.), "{cell:?}");
+        // The 84 px of Edit/Reveal/Copy still fit to its right.
+        assert!(cell.right() + px(84.) <= width, "{cell:?} in {width:?}");
     }
 
     fn prefilled_editor() -> (
@@ -1615,6 +1653,9 @@ mod tests {
 /// It opens the list of declarations: each service
 /// and the path an `env_ref` sits at. Read-only for now: declaring writes
 /// the config file and arrives with Config's edit model.
+/// Chips shown in the cell; the rest are a count, all are in the list.
+const INLINE_CHIPS: usize = 2;
+
 fn declared_by_cell(
     i: usize,
     key: &str,
@@ -1629,9 +1670,9 @@ fn declared_by_cell(
     services.dedup();
     let trigger = div()
         .id(SharedString::from(format!("env-declared-by-{i}")))
-        .w(width)
-        .flex_none()
+        .w_full()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(space::S2)
@@ -1641,7 +1682,7 @@ fn declared_by_cell(
                 .text_color(p.text_muted)
                 .child("not declared")
         })
-        .children(services.iter().map(|service| {
+        .children(services.iter().take(INLINE_CHIPS).map(|service| {
             div()
                 .flex_none()
                 .px(space::S3)
@@ -1654,13 +1695,28 @@ fn declared_by_cell(
                 .text_color(p.text_primary)
                 .child(service.clone())
         }))
+        .when(services.len() > INLINE_CHIPS, |cell| {
+            cell.child(
+                div()
+                    .flex_none()
+                    .type_step(text::SMALL)
+                    .text_color(p.text_secondary)
+                    .child(format!("+{}", services.len() - INLINE_CHIPS)),
+            )
+        })
         .test_support()
         .into_any_element();
     let key = key.to_owned();
     let all = usage.services.clone();
     let file = usage.file.clone();
     let ui = ui.clone();
+    // The popover's container is the cell: it shares the row with Value and
+    // shrinks, so the row's actions stay in reach at the narrowest window;
+    // chips clip inside it, never spill.
     Popover::new(SharedString::from(format!("env-declarations-{i}")))
+        .flex_1()
+        .min_w_0()
+        .max_w(width)
         .anchor(gpui_kit::Anchor::TopRight)
         .trigger_with(move |_, _, _| trigger)
         .content(move |_, _, _| {

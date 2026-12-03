@@ -133,6 +133,8 @@ pub(crate) enum Notice {
     Failed(String),
     Degraded(String),
     Busy(String),
+    /// Why the state can't be read (`Status unknown` alone hides it).
+    Unknown(String),
     Doctor(usize),
 }
 
@@ -187,6 +189,12 @@ pub(crate) fn notice(input: &NoticeInput<'_>) -> Option<Notice> {
     {
         return Some(Notice::Busy(first(text)));
     }
+    if let Some(reason) = input
+        .reason
+        .filter(|_| matches!(input.state, ProjectState::Unknown { .. }))
+    {
+        return Some(Notice::Unknown(first(reason)));
+    }
     (input.doctor_findings > 0).then_some(Notice::Doctor(input.doctor_findings))
 }
 
@@ -212,6 +220,24 @@ fn instances(row: &Row) -> Vec<(InstanceKey, String, Glyph, Option<String>)> {
         )
     }))
     .collect()
+}
+
+/// The header's buttons for a state's actions. Start takes Stop's place,
+/// ink-filled, when nothing runs; a failed start can leave services
+/// running, so Stop stays beside Start when the state offers both.
+fn header_actions(offered: &[Action]) -> Vec<(Action, Glyph, &'static str)> {
+    let mut buttons = vec![
+        (Action::Open, Glyph::ExternalLink, "open"),
+        (Action::Restart, Glyph::Restart, "restart"),
+    ];
+    let start = offered.contains(&Action::Start);
+    if start {
+        buttons.push((Action::Start, Glyph::Play, "start"));
+    }
+    if offered.contains(&Action::Stop) || !start {
+        buttons.push((Action::Stop, Glyph::Stop, "stop"));
+    }
+    buttons
 }
 
 fn header_button(
@@ -283,18 +309,8 @@ impl HackApp {
         let status = Status::of(&d.state);
         let busy = d.busy || self.machine.busy();
         let restarting = d.busy && self.action_progress.contains_key(&d.key);
-        // Start takes Stop's place, ink-filled, when nothing runs.
-        let can_start = d.actions.contains(&Action::Start);
         let mut actions = div().flex_none().flex().items_center().gap(space::S4);
-        for (a, glyph, id) in [
-            (Action::Open, Glyph::ExternalLink, "open"),
-            (Action::Restart, Glyph::Restart, "restart"),
-            if can_start {
-                (Action::Start, Glyph::Play, "start")
-            } else {
-                (Action::Stop, Glyph::Stop, "stop")
-            },
-        ] {
+        for (a, glyph, id) in header_actions(&d.actions) {
             let enabled = !busy && d.actions.contains(&a);
             let button = header_button(id, glyph, a.label(), enabled, a == Action::Start, ui);
             actions = actions.child(if enabled {
@@ -735,15 +751,23 @@ impl HackApp {
     /// The one optional notice line under the tabs.
     pub(crate) fn project_notice(
         &self,
+        list: &ListView,
         d: &DetailView,
         ui: &Ui,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let p = ui.p;
+        // A daemon banner already explains an unobserved project.
+        let daemon_banner = list.banners.iter().any(|b| {
+            matches!(
+                b,
+                hack_desktop_core::viewmodel::Banner::DaemonOff
+                    | hack_desktop_core::viewmodel::Banner::DaemonMismatch { .. }
+            )
+        });
         let reason = match &d.state {
-            ProjectState::NeedsAttention { reason } | ProjectState::Unknown { reason } => {
-                Some(reason.as_str())
-            }
+            ProjectState::NeedsAttention { reason } => Some(reason.as_str()),
+            ProjectState::Unknown { reason } if !daemon_banner => Some(reason.as_str()),
             _ => None,
         };
         let slow = self.slow_action_warning(&d.key);
@@ -789,6 +813,7 @@ impl HackApp {
                     (Some((Glyph::Alert, p.states.degraded.fg)), text, links)
                 }
                 Notice::Busy(text) => (None, text, vec![]),
+                Notice::Unknown(text) => (Some((Glyph::Info, p.text_secondary)), text, vec![]),
                 Notice::Doctor(n) => (
                     Some((Glyph::Stethoscope, p.text_secondary)),
                     if n == 1 {
@@ -950,6 +975,41 @@ mod tests {
         assert_eq!(notice(&busy), Some(Notice::Doctor(1)));
         busy.doctor_findings = 0;
         assert_eq!(notice(&busy), None);
+        // An unreadable state keeps its reason on the notice line.
+        let unknown = ProjectState::Unknown {
+            reason: "Runtime busy; try again shortly".into(),
+        };
+        let mut u = input(&unknown);
+        assert_eq!(
+            notice(&u),
+            None,
+            "no reason given (a daemon banner explains it)"
+        );
+        u.reason = Some("Runtime busy; try again shortly");
+        assert_eq!(
+            notice(&u),
+            Some(Notice::Unknown("Runtime busy; try again shortly".into()))
+        );
+    }
+
+    #[test]
+    fn a_failed_start_keeps_stop_beside_start() {
+        let ids = |state: &ProjectState| -> Vec<&str> {
+            header_actions(state.actions())
+                .iter()
+                .map(|(_, _, id)| *id)
+                .collect()
+        };
+        let failed = ProjectState::FailedStart {
+            services: vec!["api".into()],
+        };
+        assert_eq!(ids(&failed), ["open", "restart", "start", "stop"]);
+        assert_eq!(ids(&ProjectState::Stopped), ["open", "restart", "start"]);
+        let running = ProjectState::Running {
+            uptime: None,
+            exited_ok: vec![],
+        };
+        assert_eq!(ids(&running), ["open", "restart", "stop"]);
     }
 
     #[test]

@@ -1521,7 +1521,9 @@ export async function findMissingWorktreeRecords(opts: {
 
 /**
  * Remove the named worktree records (by project ID and exact path) under the
- * registry lock. Records added meanwhile, and every other field, are kept.
+ * registry lock. Each path is checked again under the lock, so a checkout
+ * restored after the preview keeps its record. Records added meanwhile, and
+ * every other field, are kept.
  */
 export async function removeWorktreeRecords(opts: {
   readonly records: readonly { readonly id: string; readonly path: string }[];
@@ -1539,13 +1541,25 @@ export async function removeWorktreeRecords(opts: {
   return await withRegistryLock(
     async () => {
       const current = await readProjectsRegistryForMutation();
+      const named = current.projects.map((project) => ({
+        ...project,
+        worktrees: (project.worktrees ?? []).filter((w) =>
+          byId.get(project.id)?.has(w.path)
+        ),
+      }));
+      const stillMissing = new Set(
+        (await findMissingWorktreeRecords({ projects: named })).map(
+          (record) => `${record.project.id}\0${record.worktree.path}`
+        )
+      );
       let removed = 0;
       const next = current.projects.map((project) => {
-        const paths = byId.get(project.id);
-        if (!(paths && project.worktrees)) {
+        if (!(byId.has(project.id) && project.worktrees)) {
           return project;
         }
-        const kept = project.worktrees.filter((w) => !paths.has(w.path));
+        const kept = project.worktrees.filter(
+          (w) => !stillMissing.has(`${project.id}\0${w.path}`)
+        );
         removed += project.worktrees.length - kept.length;
         return { ...project, worktrees: kept };
       });

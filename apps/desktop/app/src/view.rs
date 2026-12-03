@@ -1303,6 +1303,11 @@ impl HackApp {
         if to == 2 {
             self.read_env(cx);
         }
+        // The uncommitted tag on Config is the way to the changes list, so
+        // opening Config reads Git status again (files change outside).
+        if to == crate::config_view::TAB {
+            self.read_changes(cx);
+        }
         cx.notify();
     }
 
@@ -1963,7 +1968,7 @@ impl HackApp {
         };
         #[cfg(not(hack_terminal))]
         let (maximized, panel): (bool, Option<AnyElement>) = (false, None);
-        let notice = self.project_notice(d, ui, cx);
+        let notice = self.project_notice(list, d, ui, cx);
         let files = self
             .files_panel_open
             .then(|| self.files_side_panel(d, ui, window, cx));

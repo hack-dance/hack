@@ -1276,7 +1276,7 @@ Inspect native environment binding completeness without decrypting or starting w
 hack config plan [options]
 ```
 
-Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit. This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.
+Resolves the native project, permitted local env selection and routing preview, then inspects managed-env names, winning scopes and secret flags. Managed YAML is parsed by its existing owner; keys and values are never decrypted or returned. Required unresolved refs return a nonzero exit; --json lists each one per service or job in missing_env_references (names only). This experimental report does not establish runtime admission or enable native execution; use config validate for validation without managed-document reads.
 
 ### Options
 

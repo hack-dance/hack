@@ -1121,10 +1121,262 @@ impl Session<'_, '_> {
             .filter(|(_, r)| r.kind != Kind::Container)
             .map(|(k, _)| k.clone())
             .collect();
-        for key in keys {
-            self.create_storage_resource(&key, retain_data, &mut created_volumes)?;
-        }
+        self.create_storage_resources(&keys, retain_data, &mut created_volumes)?;
         self.apply_created_volume_cadence(&created_volumes);
+        Ok(())
+    }
+
+    pub(super) fn create_storage_resources(
+        &mut self,
+        keys: &[String],
+        retain_data: bool,
+        created_volumes: &mut BTreeSet<String>,
+    ) -> Result<(), CandidateError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.check_cancelled()?;
+        let mut retained = Vec::new();
+        let mut regular = Vec::new();
+        let mut cached = Vec::new();
+        for key in keys {
+            let resource = &self.receipt.resources[key];
+            if retain_data && plan_reconcile::retained_volume(resource) {
+                retained.push(key.clone());
+            } else if resource.cache.is_some() {
+                cached.push(key.clone());
+            } else {
+                regular.push(key.clone());
+            }
+        }
+        // Retained volumes (restore): verify presence and cache provenance concurrently,
+        // then prepare subpaths on the main thread (which touches `run/volume-preparation`).
+        if !retained.is_empty() {
+            for chunk in retained.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                self.check_cancelled()?;
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                let checked: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+                    let resource = &receipt.resources[&chunk[0]];
+                    vec![(move || {
+                        if inspect_resource(engine, receipt, resource)?.is_none() {
+                            return Err(error(
+                                "graph_data_missing",
+                                "Retained data disappeared; restore will not recreate it.",
+                            ));
+                        }
+                        cache_provenance::verify(engine, receipt, resource)
+                    })()]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|key| {
+                                let resource = &receipt.resources[key];
+                                scope.spawn(move || {
+                                    if inspect_resource(engine, receipt, resource)?.is_none() {
+                                        return Err(error(
+                                            "graph_data_missing",
+                                            "Retained data disappeared; restore will not recreate it.",
+                                        ));
+                                    }
+                                    cache_provenance::verify(engine, receipt, resource)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_data_missing",
+                                        "Retained storage check worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for outcome in checked {
+                    outcome?;
+                }
+                for key in chunk {
+                    volume_subpaths::prepare(
+                        &self.engine,
+                        &self.receipt,
+                        &self.receipt.resources[key],
+                        &self.configs,
+                        false,
+                    )?;
+                }
+            }
+        }
+        // Regular networks & volumes: batch all into 1 `create-intent` commit,
+        // create+inspect concurrently in bounded chunks, then 1 `created` commit.
+        if !regular.is_empty() {
+            for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                self.check_cancelled()?;
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                let exists: Vec<Result<bool, CandidateError>> = if chunk.len() == 1 {
+                    let resource = &receipt.resources[&chunk[0]];
+                    vec![inspect_resource(engine, receipt, resource).map(|v| v.is_some())]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|key| {
+                                let resource = &receipt.resources[key];
+                                scope.spawn(move || {
+                                    inspect_resource(engine, receipt, resource).map(|v| v.is_some())
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_resource_exists",
+                                        "Storage pre-check worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for present in exists {
+                    if present? {
+                        return Err(error(
+                            "graph_resource_exists",
+                            "Fresh graph cannot adopt an existing resource.",
+                        ));
+                    }
+                }
+            }
+            self.check_cancelled()?;
+            for key in &regular {
+                self.receipt
+                    .resources
+                    .get_mut(key)
+                    .ok_or_else(|| error("graph_service", "Unknown graph service."))?
+                    .phase = "create-intent".into();
+            }
+            self.save()?;
+            let mut first_error = None;
+            let mut any_created = false;
+            for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                if first_error.is_some() {
+                    break;
+                }
+                self.check_cancelled()?;
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                let create_one = |key: &str| -> Result<Option<String>, CandidateError> {
+                    let mut resource = receipt.resources[key].clone();
+                    let labels = expected_labels(receipt, &resource);
+                    let body = if resource.kind == Kind::Network {
+                        json!({"Name":resource.name,"Driver":"bridge","Internal":!resource.outbound,"Labels":labels})
+                    } else {
+                        json!({"Name":resource.name,"Driver":"local","Labels":labels})
+                    };
+                    let value = engine.request(
+                        Method::POST,
+                        &format!("/v1.53/{}/create", resource.kind.collection()),
+                        Some(&body),
+                    )?;
+                    let id = if resource.kind == Kind::Network {
+                        Some(
+                            value["Id"]
+                                .as_str()
+                                .filter(|v| hex(v, 64))
+                                .ok_or_else(|| {
+                                    error(
+                                        "graph_resource_identity",
+                                        "Missing created network identity.",
+                                    )
+                                })?
+                                .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    resource.id.clone_from(&id);
+                    if inspect_resource(engine, receipt, &resource)?.is_none() {
+                        return Err(error(
+                            "graph_resource_missing",
+                            "Created graph resource is missing.",
+                        ));
+                    }
+                    Ok(id)
+                };
+                let outcomes: Vec<Result<Option<String>, CandidateError>> = if chunk.len() == 1 {
+                    vec![create_one(&chunk[0])]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|key| scope.spawn(move || create_one(key)))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_resource_missing",
+                                        "Storage create worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for (key, outcome) in chunk.iter().zip(outcomes) {
+                    match outcome {
+                        Ok(id) => {
+                            let resource = self.receipt.resources.get_mut(key).expect("resource");
+                            if let Some(id) = id {
+                                resource.id = Some(id);
+                            }
+                            if let Err(err) = volume_subpaths::prepare(
+                                &self.engine,
+                                &self.receipt,
+                                &self.receipt.resources[key],
+                                &self.configs,
+                                true,
+                            ) {
+                                if first_error.is_none() {
+                                    first_error = Some(err);
+                                }
+                                continue;
+                            }
+                            let resource = self.receipt.resources.get_mut(key).expect("resource");
+                            resource.phase = "created".into();
+                            if resource.kind == Kind::Volume {
+                                created_volumes.insert(resource.name.clone());
+                            }
+                            any_created = true;
+                        }
+                        Err(err) => {
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            if any_created {
+                self.save()?;
+            }
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        }
+        // Cache volumes check global cache capacity and may adopt existing caches;
+        // process sequentially in deterministic order.
+        for key in cached {
+            self.create_storage_resource(&key, retain_data, created_volumes)?;
+        }
         Ok(())
     }
 
@@ -1563,6 +1815,1072 @@ impl Driver for Session<'_, '_> {
         #[cfg(test)]
         self.fault_pause("after-start")?;
         Ok(())
+    }
+    fn supports_parallel_waves(&self) -> bool {
+        true
+    }
+    fn record_start_wave_intent(&mut self, services: &[&str]) -> Result<(), CandidateError> {
+        if services.is_empty() {
+            return Ok(());
+        }
+        // Validate every sibling before mutating any receipt field so a refusal is atomic.
+        let mut modes = Vec::with_capacity(services.len());
+        for &service in services {
+            let key = format!("container:{service}");
+            let resumed = self.resumes_container(service);
+            let expected = if self.restarting {
+                "restart-reserved"
+            } else if resumed {
+                "started"
+            } else {
+                "reserved"
+            };
+            if self
+                .receipt
+                .resources
+                .get(&key)
+                .is_none_or(|r| r.phase != expected)
+            {
+                return Err(error(
+                    "graph_replay_refused",
+                    "Existing service intent cannot be replayed.",
+                ));
+            }
+            modes.push((key, resumed));
+        }
+        // Coalesce container intent, environment-attached marker, and fresh probe
+        // allocation-intent for the entire wave into ONE atomic journal commit.
+        for (&service, (key, resumed)) in services.iter().zip(&modes) {
+            let phase = if self.restarting || *resumed {
+                "start-intent"
+            } else {
+                "create-intent"
+            };
+            self.receipt
+                .resources
+                .get_mut(key)
+                .expect("validated resource")
+                .phase = phase.into();
+            if !self.restarting && !*resumed {
+                if self.environments.contains_key(service) {
+                    self.receipt.environment_attached = true;
+                }
+                if let Some(probe) = self.receipt.probes.get_mut(service) {
+                    probe.phase = "allocation-intent".into();
+                }
+            }
+        }
+        crate::timings::measure_candidate(crate::timings::Step::StartWaveRecord, None, |_| {
+            self.save()?;
+            for (key, _) in &modes {
+                one_off::record_effect(&self.root, key, &self.receipt.resources[key])?;
+            }
+            Ok(())
+        })
+    }
+    fn start_wave(&mut self, services: &[&str]) -> Vec<execution::WaveStartOutcome> {
+        use execution::WaveStartOutcome;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Fresh,
+            Restart,
+            Resume,
+        }
+        fn abort_single(
+            len: usize,
+            failed_index: usize,
+            err: CandidateError,
+        ) -> Vec<WaveStartOutcome> {
+            let mut out: Vec<WaveStartOutcome> = (0..len)
+                .map(|_| WaveStartOutcome::AbortedBeforeStart)
+                .collect();
+            if let Some(slot) = out.get_mut(failed_index) {
+                *slot = WaveStartOutcome::Failed(err);
+            }
+            out
+        }
+        if services.is_empty() {
+            return Vec::new();
+        }
+        if let Err(err) = self.check_cancelled() {
+            return abort_single(services.len(), 0, err);
+        }
+        let modes: Vec<Mode> = services
+            .iter()
+            .map(|service| {
+                if self.restarting {
+                    Mode::Restart
+                } else if self.resumes_container(service) {
+                    Mode::Resume
+                } else {
+                    Mode::Fresh
+                }
+            })
+            .collect();
+        // Phase 0: validate preconditions, compute fresh specs BEFORE probe/launcher/relay
+        // mounts mutate `self.configs`, then attach probe mounts for fresh & restart services.
+        let mut specs: Vec<Option<spec::Spec>> = vec![None; services.len()];
+        for (idx, (&service, &mode)) in services.iter().zip(&modes).enumerate() {
+            let key = format!("container:{service}");
+            let resource = &self.receipt.resources[&key];
+            match mode {
+                Mode::Fresh => {
+                    if resource.phase != "create-intent" || resource.id.is_some() {
+                        return abort_single(
+                            services.len(),
+                            idx,
+                            error(
+                                "graph_replay_refused",
+                                "Container creation cannot be replayed.",
+                            ),
+                        );
+                    }
+                    let span = crate::timings::start(crate::timings::Step::SpecDigest, None);
+                    let spec = spec::of(
+                        &self.configs[service],
+                        &spec::Context {
+                            resources: &self.receipt.resources,
+                            probe: self.receipt.probes.get(service),
+                            managed: self.environments.contains_key(service),
+                            relay: self
+                                .receipt
+                                .relay_startup
+                                .as_ref()
+                                .and_then(|startup| startup.services.get(service))
+                                .map(|selected| selected.bindings.keys().cloned().collect())
+                                .unwrap_or_default(),
+                            amd64_emulation: resource.amd64_emulation,
+                        },
+                    );
+                    if let Some(span) = span {
+                        spec::finish_span(span, &spec, &resource.name);
+                    }
+                    match spec {
+                        Ok(digest) => specs[idx] = Some(digest),
+                        Err(err) => return abort_single(services.len(), idx, err),
+                    }
+                    if let Some(probe) = self.receipt.probes.get(service) {
+                        probes::attach(self.configs.get_mut(service).expect("service"), probe);
+                    }
+                }
+                Mode::Restart => {
+                    if resource.phase != "start-intent" {
+                        return abort_single(
+                            services.len(),
+                            idx,
+                            error("graph_replay_refused", "Restart intent is missing."),
+                        );
+                    }
+                    if resource.id.is_none() {
+                        return abort_single(
+                            services.len(),
+                            idx,
+                            error(
+                                "graph_replay_refused",
+                                "Restart requires a confirmed immutable container ID.",
+                            ),
+                        );
+                    }
+                    if let Some(probe) = self.receipt.probes.get(service) {
+                        probes::attach(self.configs.get_mut(service).expect("service"), probe);
+                    }
+                }
+                Mode::Resume => {
+                    if resource.phase != "start-intent" {
+                        return abort_single(
+                            services.len(),
+                            idx,
+                            error("graph_extend", "Selected container is no longer stopped."),
+                        );
+                    }
+                    if resource.id.is_none() {
+                        return abort_single(
+                            services.len(),
+                            idx,
+                            error(
+                                "graph_resource_identity",
+                                "Selected container has no confirmed ID.",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        // Phase 1a: parallel pre-create/pre-start inspection and fresh probe storage setup.
+        let phase1a: Vec<Result<(), CandidateError>> = {
+            let engine = &self.engine;
+            let receipt = &self.receipt;
+            let configs = &self.configs;
+            let expected_environment = &self.expected_environment;
+            #[cfg(test)]
+            let root = &self.root;
+            let run_one = |service: &str, mode: Mode| -> Result<(), CandidateError> {
+                let resource = &receipt.resources[&format!("container:{service}")];
+                match mode {
+                    Mode::Fresh => {
+                        if crate::timings::measure_candidate(
+                            crate::timings::Step::ContainerInspect,
+                            None,
+                            |_| inspect_resource(engine, receipt, resource),
+                        )?
+                        .is_some()
+                        {
+                            return Err(error(
+                                "graph_resource_exists",
+                                "Fresh graph cannot adopt an existing container.",
+                            ));
+                        }
+                        if receipt.probes.contains_key(service) {
+                            probes::execute(engine, receipt, service, "create")?;
+                            #[cfg(test)]
+                            fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                        }
+                        Ok(())
+                    }
+                    Mode::Restart => {
+                        let inspected =
+                            inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
+                                if receipt.probes.contains_key(service) {
+                                    error("graph_probe_identity", "Restart container disappeared.")
+                                } else {
+                                    error("graph_resource_missing", "Restart resource is missing.")
+                                }
+                            })?;
+                        Self::verify_config(
+                            receipt,
+                            service,
+                            &configs[service],
+                            &expected_environment[service],
+                            &inspected,
+                        )?;
+                        if receipt.probes.contains_key(service) {
+                            if !matches!(observation(&inspected)?, Observation::Exited { .. }) {
+                                return Err(error(
+                                    "graph_probe_running",
+                                    "Restart container is not stopped.",
+                                ));
+                            }
+                            if probes::exec(engine, receipt, service)?
+                                .is_some_and(|v| v["Running"] == true)
+                            {
+                                return Err(error(
+                                    "graph_probe_running",
+                                    "Prior probe is still running.",
+                                ));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Mode::Resume => {
+                        let inspected =
+                            inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
+                                error("graph_resource_missing", "Selected container disappeared.")
+                            })?;
+                        if !matches!(observation(&inspected)?, Observation::Exited { .. }) {
+                            return Err(error(
+                                "graph_extend",
+                                "Selected container is no longer stopped.",
+                            ));
+                        }
+                        restart_policy::verify_admitted(resource, &inspected)?;
+                        if receipt.probes.contains_key(service)
+                            && probes::exec(engine, receipt, service)?
+                                .is_some_and(|v| v["Running"] == true)
+                        {
+                            return Err(error(
+                                "graph_probe_running",
+                                "Prior probe is still running.",
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
+            };
+            if services.len() == 1 {
+                vec![run_one(services[0], modes[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = services
+                        .iter()
+                        .zip(&modes)
+                        .map(|(&service, &mode)| scope.spawn(move || run_one(service, mode)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error("graph_state", "Container pre-start worker panicked."))
+                            })
+                        })
+                        .collect()
+                })
+            }
+        };
+        if phase1a.iter().any(Result::is_err) {
+            return phase1a
+                .into_iter()
+                .map(|outcome| match outcome {
+                    Ok(()) => WaveStartOutcome::AbortedBeforeStart,
+                    Err(err) => WaveStartOutcome::Failed(err),
+                })
+                .collect();
+        }
+        // Phase 1b: reset probe storage for any restarting/resumed probed siblings.
+        let reset_probed: Vec<usize> = services
+            .iter()
+            .zip(&modes)
+            .enumerate()
+            .filter_map(|(idx, (&service, &mode))| {
+                (mode != Mode::Fresh && self.receipt.probes.contains_key(service)).then_some(idx)
+            })
+            .collect();
+        if !reset_probed.is_empty() {
+            for &idx in &reset_probed {
+                let service = services[idx];
+                let generation = match probes::token() {
+                    Ok(token) => token,
+                    Err(err) => return abort_single(services.len(), idx, err),
+                };
+                let probe = self.receipt.probes.get_mut(service).expect("probe");
+                probe.generation = generation;
+                probe.exec_id = None;
+                probe.started_ms = 0;
+                probe.phase = "allocation-intent".into();
+            }
+            if let Err(err) = self.save() {
+                return abort_single(services.len(), reset_probed[0], err);
+            }
+            let reset_results: Vec<Result<(), CandidateError>> = {
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                #[cfg(test)]
+                let root = &self.root;
+                let reset_one = |service: &str| -> Result<(), CandidateError> {
+                    probes::execute(engine, receipt, service, "reset")?;
+                    #[cfg(test)]
+                    fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                    Ok(())
+                };
+                if reset_probed.len() == 1 {
+                    vec![reset_one(services[reset_probed[0]])]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = reset_probed
+                            .iter()
+                            .map(|&idx| {
+                                let service = services[idx];
+                                scope.spawn(move || reset_one(service))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_probe_storage",
+                                        "Probe reset worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                }
+            };
+            if reset_results.iter().any(Result::is_err) {
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::AbortedBeforeStart)
+                    .collect();
+                for (&idx, outcome) in reset_probed.iter().zip(reset_results) {
+                    if let Err(err) = outcome {
+                        out[idx] = WaveStartOutcome::Failed(err);
+                    }
+                }
+                return out;
+            }
+        }
+        // Phase 1c: stage managed environments & attach relay mounts (serial on main thread),
+        // then create, inspect, and verify every fresh container concurrently.
+        let fresh_indices: Vec<usize> = modes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &mode)| (mode == Mode::Fresh).then_some(idx))
+            .collect();
+        let mut created_ids: Vec<Option<String>> = vec![None; services.len()];
+        if !fresh_indices.is_empty() {
+            let mut stamped_bodies: Vec<Value> = Vec::with_capacity(fresh_indices.len());
+            for &idx in &fresh_indices {
+                let service = services[idx];
+                let key = format!("container:{service}");
+                let resource_name = self.receipt.resources[&key].name.clone();
+                if let Some(pending) = self.environments.remove(service) {
+                    if !self.receipt.environment_attached {
+                        self.receipt.environment_attached = true;
+                        if let Err(err) = crate::timings::measure_candidate(
+                            crate::timings::Step::StartWaveRecord,
+                            None,
+                            |_| self.save(),
+                        ) {
+                            return abort_single(services.len(), idx, err);
+                        }
+                    }
+                    let (uid, gid) = match launcher::identity(&self.configs[service]) {
+                        Ok(id) => id,
+                        Err(err) => return abort_single(services.len(), idx, err),
+                    };
+                    let staged = crate::timings::measure_candidate(
+                        crate::timings::Step::EnvStage,
+                        None,
+                        |_| {
+                            let lease = pending.with_identity(uid, gid).stage_bound(
+                                self.engine.guest(),
+                                Some(super::environment_recovery::GraphBinding {
+                                    run: self.receipt.run.clone(),
+                                    container: resource_name.clone(),
+                                }),
+                            )?;
+                            #[cfg(test)]
+                            self.fault_pause("after-environment-stage")?;
+                            let path =
+                                lease.verified_path_with_guest(self.engine.guest(), service)?;
+                            Ok((lease, path))
+                        },
+                    );
+                    let (lease, path) = match staged {
+                        Ok(pair) => pair,
+                        Err(err) => return abort_single(services.len(), idx, err),
+                    };
+                    let files = lease.file_mounts();
+                    let wraps = lease.wraps_process();
+                    self.leases.insert(service.into(), lease);
+                    let config = self.configs.get_mut(service).expect("service");
+                    if wraps {
+                        if let Err(err) = launcher::attach(
+                            config,
+                            &path,
+                            self.launcher.as_deref().expect("prepared launcher"),
+                        ) {
+                            return abort_single(services.len(), idx, err);
+                        }
+                    }
+                    if let Err(err) = launcher::attach_files(config, &files) {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+                if let Some(startup) = &self.receipt.relay_startup {
+                    if let Some(selected) = startup.services.get(service) {
+                        if let Err(err) = startup::attach(
+                            self.engine.guest().socket_layout(),
+                            self.configs.get_mut(service).expect("service"),
+                            selected,
+                            &startup::guest_directory(&self.receipt.run, &selected.generation),
+                            &startup::guest_executable(&self.receipt.run),
+                        ) {
+                            return abort_single(services.len(), idx, err);
+                        }
+                    }
+                }
+                stamped_bodies.push(spec::stamped(
+                    &self.configs[service],
+                    specs[idx].as_ref().expect("fresh spec"),
+                ));
+            }
+            if let Err(err) = self.check_cancelled() {
+                return abort_single(services.len(), fresh_indices[0], err);
+            }
+            let create_results: Vec<(Option<String>, Result<(), CandidateError>)> = {
+                let engine = &self.engine;
+                let receipt = &self.receipt;
+                let configs = &self.configs;
+                let expected_environment = &self.expected_environment;
+                let specs_ref = &specs;
+                #[cfg(test)]
+                let root = &self.root;
+                let create_one =
+                    |idx: usize, body: &Value| -> (Option<String>, Result<(), CandidateError>) {
+                        let service = services[idx];
+                        let key = format!("container:{service}");
+                        let mut resource = receipt.resources[&key].clone();
+                        let value = match crate::timings::measure_candidate(
+                            crate::timings::Step::ContainerCreate,
+                            None,
+                            |_| {
+                                engine.request(
+                                    Method::POST,
+                                    &format!("/v1.53/containers/create?name={}", resource.name),
+                                    Some(body),
+                                )
+                            },
+                        ) {
+                            Ok(value) => value,
+                            Err(err) => return (None, Err(err)),
+                        };
+                        #[cfg(test)]
+                        if let Err(err) = fault_pause(root, &receipt.run, "after-create") {
+                            return (None, Err(err));
+                        }
+                        let id = match value["Id"].as_str().filter(|v| hex(v, 64)) {
+                            Some(id) => id.to_owned(),
+                            None => {
+                                return (
+                                    None,
+                                    Err(error(
+                                        "graph_resource_identity",
+                                        "Missing created container identity.",
+                                    )),
+                                );
+                            }
+                        };
+                        resource.id = Some(id.clone());
+                        let verified = (|| -> Result<(), CandidateError> {
+                            let inspected = inspect_resource(engine, receipt, &resource)?
+                                .ok_or_else(|| {
+                                    error("graph_resource_missing", "Created container is missing.")
+                                })?;
+                            spec::verify_label(
+                                &inspected,
+                                specs_ref[idx].as_ref().expect("fresh spec"),
+                            )?;
+                            Self::verify_config(
+                                receipt,
+                                service,
+                                &configs[service],
+                                &expected_environment[service],
+                                &inspected,
+                            )?;
+                            Ok(())
+                        })();
+                        (Some(id), verified)
+                    };
+                if fresh_indices.len() == 1 {
+                    vec![create_one(fresh_indices[0], &stamped_bodies[0])]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = fresh_indices
+                            .iter()
+                            .zip(&stamped_bodies)
+                            .map(|(&idx, body)| scope.spawn(move || create_one(idx, body)))
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    (
+                                        None,
+                                        Err(error(
+                                            "graph_state",
+                                            "Container create worker panicked.",
+                                        )),
+                                    )
+                                })
+                            })
+                            .collect()
+                    })
+                }
+            };
+            let any_failed = create_results.iter().any(|(_, res)| res.is_err());
+            if any_failed {
+                // Record confirmed IDs for any siblings that created before aborting the wave
+                // so cleanup always observes exact immutable container identities.
+                let mut any_recorded = false;
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::AbortedBeforeStart)
+                    .collect();
+                for (&idx, (id, outcome)) in fresh_indices.iter().zip(create_results) {
+                    let key = format!("container:{}", services[idx]);
+                    if let Some(id) = id {
+                        let resource = self.receipt.resources.get_mut(&key).expect("resource");
+                        resource.id = Some(id);
+                        resource.phase = "created".into();
+                        any_recorded = true;
+                    }
+                    if let Err(err) = outcome {
+                        out[idx] = WaveStartOutcome::Failed(err);
+                    }
+                }
+                if any_recorded {
+                    let _ = self.save();
+                    for &idx in &fresh_indices {
+                        let key = format!("container:{}", services[idx]);
+                        if self.receipt.resources[&key].phase == "created" {
+                            let _ = one_off::record_effect(
+                                &self.root,
+                                &key,
+                                &self.receipt.resources[&key],
+                            );
+                        }
+                    }
+                }
+                return out;
+            }
+            for (&idx, (id, _)) in fresh_indices.iter().zip(create_results) {
+                created_ids[idx] = id;
+            }
+        }
+        // Wave Commit 2: durably record confirmed fresh container IDs, `start-intent`,
+        // and `exec-intent` for every probed sibling in the wave in ONE atomic commit.
+        let any_probed = services
+            .iter()
+            .any(|service| self.receipt.probes.contains_key(*service));
+        if !fresh_indices.is_empty() || any_probed {
+            for &idx in &fresh_indices {
+                let service = services[idx];
+                let key = format!("container:{service}");
+                let id = created_ids[idx].clone().expect("created container id");
+                let resource = self.receipt.resources.get_mut(&key).expect("resource");
+                resource.id = Some(id);
+                if key.starts_with("container:job-") {
+                    resource.phase = "created".into();
+                    if let Err(err) =
+                        one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])
+                    {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+                self.receipt
+                    .resources
+                    .get_mut(&key)
+                    .expect("resource")
+                    .phase = "start-intent".into();
+            }
+            for &service in services {
+                if let Some(probe) = self.receipt.probes.get_mut(service) {
+                    probe.phase = "exec-intent".into();
+                }
+            }
+            if let Err(err) = self.save() {
+                return abort_single(services.len(), 0, err);
+            }
+            for &idx in &fresh_indices {
+                let key = format!("container:{}", services[idx]);
+                if let Err(err) =
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])
+                {
+                    return abort_single(services.len(), idx, err);
+                }
+            }
+        }
+        // Main-thread pre-start checks (lease path, startup verify once per wave, cancellation,
+        // and `startup.before_start` for fresh containers).
+        for &idx in &fresh_indices {
+            let service = services[idx];
+            if let Some(lease) = self.leases.get(service) {
+                if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
+                    return abort_single(services.len(), idx, err);
+                }
+            }
+        }
+        if !fresh_indices.is_empty() {
+            if let Some(startup) = self.startup.as_mut() {
+                if let Err(err) = startup.verify(&self.engine, &mut self.receipt, &self.root) {
+                    return abort_single(services.len(), fresh_indices[0], err);
+                }
+            }
+        }
+        if let Err(err) = self.check_cancelled() {
+            return abort_single(services.len(), 0, err);
+        }
+        if !fresh_indices.is_empty() {
+            if let Some(startup) = self.startup.as_mut() {
+                for &idx in &fresh_indices {
+                    let service = services[idx];
+                    let id = self.receipt.resources[&format!("container:{service}")]
+                        .id
+                        .as_deref()
+                        .expect("confirmed id");
+                    if let Err(err) = startup.before_start(&self.engine, service, id) {
+                        return abort_single(services.len(), idx, err);
+                    }
+                }
+            }
+        }
+        // Phase 2a: start all containers in the wave concurrently.
+        let container_ids: Vec<String> = services
+            .iter()
+            .map(|service| {
+                self.receipt.resources[&format!("container:{service}")]
+                    .id
+                    .clone()
+                    .expect("confirmed container id")
+            })
+            .collect();
+        let mut start_results: Vec<Result<(), CandidateError>> = {
+            let engine = &self.engine;
+            let start_one = |id: &str| -> Result<(), CandidateError> {
+                crate::timings::measure(crate::timings::Step::ContainerStart, None, |_| {
+                    engine.request(Method::POST, &format!("/v1.53/containers/{id}/start"), None)
+                })
+                .map(|_| ())
+            };
+            if container_ids.len() == 1 {
+                vec![start_one(&container_ids[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = container_ids
+                        .iter()
+                        .map(|id| {
+                            let id = id.as_str();
+                            scope.spawn(move || start_one(id))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error("graph_state", "Container start worker panicked."))
+                            })
+                        })
+                        .collect()
+                })
+            }
+        };
+        if let Some(startup) = self.startup.as_mut() {
+            for &idx in &fresh_indices {
+                if start_results[idx].is_ok() {
+                    let service = services[idx];
+                    if let Err(err) = startup.started(
+                        &self.engine,
+                        &mut self.receipt,
+                        &self.root,
+                        &self.configs[service],
+                        service,
+                    ) {
+                        start_results[idx] = Err(err);
+                    }
+                }
+            }
+        }
+        if start_results.iter().any(Result::is_err) {
+            return start_results
+                .into_iter()
+                .map(|outcome| match outcome {
+                    Ok(()) => WaveStartOutcome::Started,
+                    Err(err) => WaveStartOutcome::Failed(err),
+                })
+                .collect();
+        }
+        // Phase 2b + Wave Commit 3 + Phase 3: create and launch HTTP probe execs concurrently
+        // for any probed siblings, coalesced into ONE `starting` commit for the entire wave.
+        let probed_indices: Vec<usize> = services
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &service)| self.receipt.probes.contains_key(service).then_some(idx))
+            .collect();
+        if !probed_indices.is_empty() {
+            let mut exec_requests: Vec<(usize, String, Value)> =
+                Vec::with_capacity(probed_indices.len());
+            for &idx in &probed_indices {
+                let service = services[idx];
+                let probe = &self.receipt.probes[service];
+                if probe.phase != "exec-intent" || probe.exec_id.is_some() {
+                    let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                        .map(|_| WaveStartOutcome::Started)
+                        .collect();
+                    out[idx] = WaveStartOutcome::Failed(error(
+                        "graph_probe_replay",
+                        "Probe start cannot be replayed.",
+                    ));
+                    return out;
+                }
+                let mut args = vec!["/run/hack-http-probe".to_owned()];
+                match probe.launch_arguments() {
+                    Ok(launch) => args.extend(launch),
+                    Err(err) => {
+                        let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                            .map(|_| WaveStartOutcome::Started)
+                            .collect();
+                        out[idx] = WaveStartOutcome::Failed(err);
+                        return out;
+                    }
+                }
+                let body = json!({
+                    "AttachStdout": false,
+                    "AttachStderr": false,
+                    "User": format!("{}:{}", probe.uid, probe.gid),
+                    "Cmd": args,
+                });
+                exec_requests.push((idx, container_ids[idx].clone(), body));
+            }
+            let exec_created: Vec<Result<String, CandidateError>> = {
+                let engine = &self.engine;
+                #[cfg(test)]
+                let root = &self.root;
+                #[cfg(test)]
+                let run_id = self.receipt.run.as_str();
+                let create_exec = |id: &str, body: &Value| -> Result<String, CandidateError> {
+                    let value = engine.request(
+                        Method::POST,
+                        &format!("/v1.53/containers/{id}/exec"),
+                        Some(body),
+                    )?;
+                    #[cfg(test)]
+                    fault_pause(root, run_id, "probe-after-exec-create")?;
+                    value["Id"]
+                        .as_str()
+                        .filter(|v| hex(v, 64))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            error("graph_probe_identity", "Missing created probe identity.")
+                        })
+                };
+                if exec_requests.len() == 1 {
+                    vec![create_exec(&exec_requests[0].1, &exec_requests[0].2)]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = exec_requests
+                            .iter()
+                            .map(|(_, id, body)| {
+                                let id = id.as_str();
+                                scope.spawn(move || create_exec(id, body))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_probe_identity",
+                                        "Probe exec create worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                }
+            };
+            if exec_created.iter().any(Result::is_err) {
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::Started)
+                    .collect();
+                for (&(idx, _, _), outcome) in exec_requests.iter().zip(exec_created) {
+                    if let Err(err) = outcome {
+                        out[idx] = WaveStartOutcome::Failed(err);
+                    }
+                }
+                return out;
+            }
+            let exec_ids: Vec<(usize, String)> = exec_requests
+                .iter()
+                .zip(exec_created)
+                .map(|(&(idx, _, _), res)| (idx, res.expect("checked ok")))
+                .collect();
+            let started_ms = match probes::now() {
+                Ok(ms) => ms,
+                Err(err) => {
+                    let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                        .map(|_| WaveStartOutcome::Started)
+                        .collect();
+                    out[exec_ids[0].0] = WaveStartOutcome::Failed(err);
+                    return out;
+                }
+            };
+            for (idx, exec_id) in &exec_ids {
+                let probe = self.receipt.probes.get_mut(services[*idx]).expect("probe");
+                probe.exec_id = Some(exec_id.clone());
+                probe.started_ms = started_ms;
+                probe.phase = "starting".into();
+            }
+            if let Err(err) = self.save() {
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::Started)
+                    .collect();
+                out[exec_ids[0].0] = WaveStartOutcome::Failed(err);
+                return out;
+            }
+            let exec_started: Vec<Result<(), CandidateError>> = {
+                let engine = &self.engine;
+                #[cfg(test)]
+                let root = &self.root;
+                #[cfg(test)]
+                let run_id = self.receipt.run.as_str();
+                let start_exec = |exec_id: &str| -> Result<(), CandidateError> {
+                    engine.request(
+                        Method::POST,
+                        &format!("/v1.53/exec/{exec_id}/start"),
+                        Some(&json!({"Detach":true,"Tty":false})),
+                    )?;
+                    #[cfg(test)]
+                    fault_pause(root, run_id, "probe-after-exec-start")?;
+                    Ok(())
+                };
+                if exec_ids.len() == 1 {
+                    vec![start_exec(&exec_ids[0].1)]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = exec_ids
+                            .iter()
+                            .map(|(_, exec_id)| {
+                                let exec_id = exec_id.as_str();
+                                scope.spawn(move || start_exec(exec_id))
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_probe_identity",
+                                        "Probe exec start worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                }
+            };
+            if exec_started.iter().any(Result::is_err) {
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::Started)
+                    .collect();
+                for ((idx, _), outcome) in exec_ids.iter().zip(exec_started) {
+                    if let Err(err) = outcome {
+                        out[*idx] = WaveStartOutcome::Failed(err);
+                    }
+                }
+                return out;
+            }
+        }
+        #[cfg(test)]
+        if !fresh_indices.is_empty() {
+            if let Err(err) = self.fault_pause("after-start") {
+                let mut out: Vec<WaveStartOutcome> = (0..services.len())
+                    .map(|_| WaveStartOutcome::Started)
+                    .collect();
+                out[fresh_indices[0]] = WaveStartOutcome::Failed(err);
+                return out;
+            }
+        }
+        (0..services.len())
+            .map(|_| WaveStartOutcome::Started)
+            .collect()
+    }
+    fn record_start_wave_outcomes(
+        &mut self,
+        outcomes: &[(&str, execution::WaveRecordOutcome)],
+    ) -> Result<(), CandidateError> {
+        use execution::WaveRecordOutcome;
+        let mut updated_keys = Vec::new();
+        for &(service, outcome) in outcomes {
+            let key = format!("container:{service}");
+            match outcome {
+                WaveRecordOutcome::Started => {
+                    self.receipt
+                        .resources
+                        .get_mut(&key)
+                        .ok_or_else(|| error("graph_service", "Unknown graph service."))?
+                        .phase = "started".into();
+                    if let Some(probe) = self.receipt.probes.get_mut(service)
+                        && probe.phase == "starting"
+                    {
+                        probe.phase = "running".into();
+                    }
+                    updated_keys.push(key);
+                }
+                WaveRecordOutcome::Uncertain => {
+                    self.receipt
+                        .resources
+                        .get_mut(&key)
+                        .ok_or_else(|| error("graph_service", "Unknown graph service."))?
+                        .phase = "uncertain".into();
+                    updated_keys.push(key);
+                }
+                WaveRecordOutcome::AbortedBeforeStart => {}
+            }
+        }
+        if !updated_keys.is_empty() {
+            self.save()?;
+            for key in &updated_keys {
+                one_off::record_effect(&self.root, key, &self.receipt.resources[key])?;
+            }
+        }
+        Ok(())
+    }
+    fn observe_wave(&mut self, services: &[&str]) -> Result<Vec<Observation>, CandidateError> {
+        if let Some(startup) = self.startup.as_mut() {
+            startup.verify(&self.engine, &mut self.receipt, &self.root)?;
+        }
+        if services.len() <= 1 {
+            return services
+                .iter()
+                .map(|service| {
+                    let resource = &self.receipt.resources[&format!("container:{service}")];
+                    let value = inspect_resource(&self.engine, &self.receipt, resource)?
+                        .ok_or_else(|| {
+                            error("graph_resource_missing", "Owned service disappeared.")
+                        })?;
+                    if let Some(config) = self.configs.get(*service) {
+                        Self::verify_config(
+                            &self.receipt,
+                            service,
+                            config,
+                            &self.expected_environment[*service],
+                            &value,
+                        )?;
+                    }
+                    let (observation, found) =
+                        probes::observe_finding(&self.engine, &self.receipt, service, &value)?;
+                    match found {
+                        Some(found) => {
+                            self.probe_findings.insert((*service).into(), found);
+                        }
+                        None => {
+                            self.probe_findings.remove(*service);
+                        }
+                    }
+                    Ok(observation)
+                })
+                .collect();
+        }
+        let engine = &self.engine;
+        let receipt = &self.receipt;
+        let configs = &self.configs;
+        let expected_environment = &self.expected_environment;
+        let results: Vec<Result<(Observation, Option<crate::ProbeFinding>), CandidateError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = services
+                    .iter()
+                    .map(|&service| {
+                        scope.spawn(move || {
+                            let resource = &receipt.resources[&format!("container:{service}")];
+                            let value =
+                                inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
+                                    error("graph_resource_missing", "Owned service disappeared.")
+                                })?;
+                            if let Some(config) = configs.get(service) {
+                                Self::verify_config(
+                                    receipt,
+                                    service,
+                                    config,
+                                    &expected_environment[service],
+                                    &value,
+                                )?;
+                            }
+                            probes::observe_finding(engine, receipt, service, &value)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error("graph_state", "Service observation worker panicked."))
+                        })
+                    })
+                    .collect()
+            });
+        let mut observations = Vec::with_capacity(services.len());
+        for (&service, outcome) in services.iter().zip(results) {
+            let (observation, found) = outcome?;
+            match found {
+                Some(found) => {
+                    self.probe_findings.insert(service.into(), found);
+                }
+                None => {
+                    self.probe_findings.remove(service);
+                }
+            }
+            observations.push(observation);
+        }
+        Ok(observations)
     }
     fn observe(&mut self, service: &str) -> Result<Observation, CandidateError> {
         if let Some(startup) = self.startup.as_mut() {
@@ -2692,6 +4010,144 @@ fn remove_owned_resource(
     Ok(())
 }
 
+/// Remove a batch of same-kind journaled resources concurrently (bounded to
+/// [`execution::MAX_WAVE_CONCURRENCY`]) and independently observe absence.
+///
+/// Re-checks `fence` before inspecting each chunk and again before issuing
+/// `DELETE` requests so `fence` does not need to be `Sync`, while preserving
+/// exact ownership verification and deterministic error ordering.
+fn remove_owned_resources_parallel(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resources: &[&Resource],
+    fence: &impl Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    if resources.len() <= 1 {
+        for &resource in resources {
+            remove_owned_resource(engine, receipt, resource, fence)?;
+        }
+        return Ok(());
+    }
+    for chunk in resources.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        fence()?;
+        let targets: Vec<Result<Option<String>, CandidateError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&resource| {
+                    scope.spawn(move || {
+                        let Some(value) = inspect_resource(engine, receipt, resource)? else {
+                            return Ok(None);
+                        };
+                        let target = if resource.kind == Kind::Volume {
+                            resource.name.clone()
+                        } else {
+                            value["Id"].as_str().expect("verified id").to_owned()
+                        };
+                        Ok(Some(target))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_cleanup_uncertain",
+                            "Resource inspect worker panicked.",
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut to_delete = Vec::new();
+        for (&resource, target) in chunk.iter().zip(targets) {
+            if let Some(target) = target? {
+                to_delete.push((resource, target));
+            }
+        }
+        if !to_delete.is_empty() {
+            fence()?;
+            let deleted: Vec<Result<(), CandidateError>> = if to_delete.len() == 1 {
+                let (resource, ref target) = to_delete[0];
+                let kind = resource.kind;
+                vec![(move || {
+                    engine.request(
+                        Method::DELETE,
+                        &format!(
+                            "/v1.53/{}/{target}{}",
+                            kind.collection(),
+                            if kind == Kind::Container {
+                                "?v=true"
+                            } else {
+                                ""
+                            }
+                        ),
+                        None,
+                    )?;
+                    if inspect_resource(engine, receipt, resource)?.is_some() {
+                        return Err(error(
+                            "graph_cleanup_uncertain",
+                            "Removed graph resource remains visible.",
+                        ));
+                    }
+                    Ok(())
+                })()]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = to_delete
+                        .iter()
+                        .map(|&(resource, ref target)| {
+                            let target = target.as_str();
+                            scope.spawn(move || {
+                                let kind = resource.kind;
+                                engine.request(
+                                    Method::DELETE,
+                                    &format!(
+                                        "/v1.53/{}/{target}{}",
+                                        kind.collection(),
+                                        if kind == Kind::Container {
+                                            "?v=true"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    None,
+                                )?;
+                                if inspect_resource(engine, receipt, resource)?.is_some() {
+                                    return Err(error(
+                                        "graph_cleanup_uncertain",
+                                        "Removed graph resource remains visible.",
+                                    ));
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_cleanup_uncertain",
+                                    "Resource removal worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
+                })
+            };
+            for outcome in deleted {
+                outcome?;
+            }
+        }
+        // Serial on main thread to avoid concurrent `run/volume-preparation` directory syncs.
+        for &resource in chunk {
+            volume_subpaths::forget_removed(engine, receipt, resource)?;
+        }
+    }
+    Ok(())
+}
+
 /// An explicit recovery can recheck its independent host proof immediately
 /// before each destructive graph effect. Ordinary callers use the same engine
 /// lease and state machine without an additional recovery witness.
@@ -2761,24 +4217,65 @@ fn cleanup_owned_fenced(
             }
             continue;
         }
-        let keys: Vec<_> = receipt
-            .resources
-            .iter()
-            .filter(|(_, r)| r.kind == kind)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for key in keys {
-            let resource = receipt.resources[&key].clone();
+        let mut cache_keys = Vec::new();
+        let mut removable_keys = Vec::new();
+        for (key, resource) in receipt.resources.iter().filter(|(_, r)| r.kind == kind) {
             if resource.cache.is_some() {
-                // A graph can release its reference, never destroy a shared cache.
-                // Cache-wide collection needs independent references and retention policy.
-                inspect_resource(engine, &receipt, &resource)?;
-                receipt.resources.get_mut(&key).expect("resource").phase = "released".into();
-                state::write(&root.join("state.json"), &receipt)?;
-                continue;
+                cache_keys.push(key.clone());
+            } else {
+                removable_keys.push(key.clone());
             }
-            remove_owned_resource(engine, &receipt, &resource, &fence)?;
-            receipt.resources.get_mut(&key).expect("resource").phase = "absent".into();
+        }
+        if !cache_keys.is_empty() {
+            // A graph can release its reference, never destroy a shared cache.
+            // Cache-wide collection needs independent references and retention policy.
+            for chunk in cache_keys.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                let inspected: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+                    let resource = &receipt.resources[&chunk[0]];
+                    vec![inspect_resource(engine, &receipt, resource).map(|_| ())]
+                } else {
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|key| {
+                                let resource = &receipt.resources[key];
+                                let receipt_ref = &receipt;
+                                scope.spawn(move || {
+                                    inspect_resource(engine, receipt_ref, resource).map(|_| ())
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|handle| {
+                                handle.join().unwrap_or_else(|_| {
+                                    Err(error(
+                                        "graph_cleanup_uncertain",
+                                        "Cache volume inspect worker panicked.",
+                                    ))
+                                })
+                            })
+                            .collect()
+                    })
+                };
+                for outcome in inspected {
+                    outcome?;
+                }
+            }
+            for key in &cache_keys {
+                receipt.resources.get_mut(key).expect("resource").phase = "released".into();
+            }
+            state::write(&root.join("state.json"), &receipt)?;
+        }
+        if !removable_keys.is_empty() {
+            let resources: Vec<&Resource> = removable_keys
+                .iter()
+                .map(|key| &receipt.resources[key])
+                .collect();
+            remove_owned_resources_parallel(engine, &receipt, &resources, &fence)?;
+            for key in &removable_keys {
+                receipt.resources.get_mut(key).expect("resource").phase = "absent".into();
+            }
             // The durable cleanup intent owns every retry. Reinspection recovers partial removal;
             // only the final receipt needs another commit, including environment-slot retirement.
             #[cfg(test)]
@@ -2798,9 +4295,11 @@ fn cleanup_owned_fenced(
         super::environment_recovery::retire(candidate, engine.guest(), &slot, None)?;
     }
     fence()?;
-    // HACK-2719: the receipt records the removals only once they are on the guest's
-    // persistent disk. Otherwise a VM lost seconds later boots the engine with the
-    // removed containers listed again while the receipt says they are absent.
+    // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
+    // `sync -f /storage` MUST remain here before host `state.json` records `stopped-data-retained`
+    // or `removed`. Even on a `cleanup-intent` retry where all resources inspect absent, the prior
+    // attempt may have failed before this flush confirmed, so skipping it could resurrect removed
+    // containers on a subsequent VM kill.
     storage_barrier(engine)?;
     fence()?;
     receipt.set_phase(if remove_data {
@@ -3119,6 +4618,7 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
     source::verify_cache_scope(source.as_ref(), project_path)?;
     #[cfg(target_os = "macos")]
     source_device_rebind::verify_cache_scope_origin(candidate, &receipt)?;
+    probes::ensure_published(&engine, &receipt.probes)?;
     reserve_restart(&mut receipt);
     let mut session = Session {
         startup: None,

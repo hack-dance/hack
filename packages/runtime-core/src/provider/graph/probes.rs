@@ -144,11 +144,19 @@ pub(super) fn token() -> Result<String, CandidateError> {
         .map_err(state::io)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
-fn now() -> Result<u64, CandidateError> {
+pub(super) fn now() -> Result<u64, CandidateError> {
     Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| error("probe_clock", "Invalid observation clock."))?
         .as_millis() as u64)
+}
+/// Extracts the 64-hex SHA-256 digest from either the current boot-local probe
+/// binary path (`/run/hack-local/bin/hack-http-probe-<sha256>`) or the legacy
+/// persistent path (`/storage/hack-native-http-probe/<sha256>`).
+pub(super) fn binary_hash(path: &str) -> Option<&str> {
+    path.strip_prefix("/run/hack-local/bin/hack-http-probe-")
+        .or_else(|| path.strip_prefix("/storage/hack-native-http-probe/"))
+        .filter(|s| hex(s, 64))
 }
 pub(super) fn fresh(
     engine: &Engine<'_>,
@@ -181,6 +189,21 @@ pub(super) fn fresh(
         })
         .collect()
 }
+/// Ensure boot-local probe binaries referenced by an existing receipt (e.g.
+/// during `graph::restart` after a VM reboot cleared tmpfs) are staged in the
+/// current guest boot before starting containers.
+pub(super) fn ensure_published(
+    engine: &Engine<'_>,
+    probes: &BTreeMap<String, Probe>,
+) -> Result<(), CandidateError> {
+    if probes
+        .values()
+        .any(|p| p.binary.starts_with("/run/hack-local/bin/hack-http-probe-"))
+    {
+        let _ = publish(engine)?;
+    }
+    Ok(())
+}
 pub(super) fn validate(receipt: &Receipt) -> Result<(), CandidateError> {
     if receipt.probes.len() > MAX_SERVICES {
         return Err(error("graph_probe_receipt", "Probe budget exceeded."));
@@ -203,10 +226,7 @@ pub(super) fn validate(receipt: &Receipt) -> Result<(), CandidateError> {
             || !hex(&p.allocation, 32)
             || !hex(&p.generation, 32)
             || !allocations.insert(&p.allocation)
-            || !p
-                .binary
-                .strip_prefix("/storage/hack-native-http-probe/")
-                .is_some_and(|s| hex(s, 64))
+            || binary_hash(&p.binary).is_none()
             || p.exec_id.as_ref().is_some_and(|id| !hex(id, 64))
             || p.uid > i32::MAX as u32
             || p.gid > i32::MAX as u32
@@ -241,7 +261,7 @@ fn marker(receipt: &Receipt, name: &str, p: &Probe) -> String {
         p.allocation
     )
 }
-fn execute(
+pub(super) fn execute(
     engine: &Engine<'_>,
     receipt: &Receipt,
     name: &str,
@@ -285,7 +305,7 @@ fn execute_with_generation(
     }
     Ok(())
 }
-fn attach(config: &mut Value, p: &Probe) {
+pub(super) fn attach(config: &mut Value, p: &Probe) {
     let mounts = config["HostConfig"]["Mounts"]
         .as_array_mut()
         .expect("prepared mounts");
@@ -294,7 +314,7 @@ fn attach(config: &mut Value, p: &Probe) {
     );
     mounts.push(json!({"Type":"bind","Source":format!("{}/state",path(p)),"Target":"/run/hack-http-probe-state","ReadOnly":false}));
 }
-fn exec(
+pub(super) fn exec(
     engine: &impl super::Inspection,
     receipt: &Receipt,
     name: &str,
@@ -337,6 +357,15 @@ pub(super) fn observe(
 
 /// [`observe`] with what an unhealthy probe observed, for the failure's diagnostic
 /// (HACK-2416).
+///
+/// Wave 1-C polling audit: each probed observation currently performs two Docker
+/// HTTP calls (`GET /v1.53/exec/{id}/json` to confirm the exact probe process is
+/// still running, followed by `GET /v1.53/containers/{id}/archive?path=/run/hack-http-probe-state/status`
+/// which packs a tar archive inside dockerd). Multi-service graphs now overlap
+/// these observations concurrently via `Session::observe_wave`, while Wave 2
+/// (`hack-vm-agent`) can eliminate Docker tar-packing entirely by reading
+/// `/run/hack-local/http-probes/<allocation>/state/status` directly on guest
+/// tmpfs alongside batched liveness verification.
 pub(super) fn observe_finding(
     engine: &impl super::Inspection,
     receipt: &Receipt,
@@ -745,21 +774,65 @@ mod observation_clock_tests {
 
 pub(super) fn cleanup(engine: &Engine<'_>, receipt: &mut Receipt) -> Result<(), CandidateError> {
     validate(receipt)?;
-    for name in receipt.probes.keys().cloned().collect::<Vec<_>>() {
+    let names: Vec<String> = receipt.probes.keys().cloned().collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let cleanup_one = |name: &str| -> Result<(), CandidateError> {
         if inspect_resource(
             engine,
             receipt,
             &receipt.resources[&format!("container:{name}")],
         )?
         .is_some()
-            || exec(engine, receipt, &name)?.is_some_and(|v| v["Running"] == true)
+            || exec(engine, receipt, name)?.is_some_and(|v| v["Running"] == true)
         {
             return Err(error(
                 "graph_probe_running",
                 "Probe storage remains reserved while a container or exec exists.",
             ));
         }
-        execute(engine, receipt, &name, "remove")?;
+        execute(engine, receipt, name, "remove")
+    };
+    let mut retired = Vec::with_capacity(names.len());
+    for chunk in names.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            vec![cleanup_one(&chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|name| scope.spawn(|| cleanup_one(name)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_probe_storage",
+                                "Probe cleanup worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        let mut first_error = None;
+        for (name, result) in chunk.iter().zip(results) {
+            match result {
+                Ok(()) => retired.push(name.clone()),
+                Err(failure) if first_error.is_none() => first_error = Some(failure),
+                Err(_) => {}
+            }
+        }
+        if let Some(failure) = first_error {
+            for name in retired {
+                receipt.probes.get_mut(&name).unwrap().phase = "retired".into();
+            }
+            return Err(failure);
+        }
+    }
+    for name in retired {
         receipt.probes.get_mut(&name).unwrap().phase = "retired".into();
     }
     Ok(())
@@ -1001,7 +1074,8 @@ umask 077
 action="$1"; root="$2"; marker="$3"; uid="$4"; gid="$5"; binary="$6"
 parent=/run/hack-local/http-probes
 test ! -L "$parent"
-if test ! -e "$parent"; then mkdir -m 700 "$parent"; fi
+# Concurrent container starts in a wave may race to create the parent directory.
+test -e "$parent" || mkdir -m 700 "$parent" 2>/dev/null || test -d "$parent"
 test "$(stat -c %u:%g:%a "$parent")" = 0:0:700
 test ! -L "$root"
 # Restart has already verified the recorded container is stopped and no prior probe runs.
@@ -1038,8 +1112,20 @@ if test "$action" = remove; then
 else
  test "$(stat -c %u:%g:%a "$root/state")" = 0:0:700
  test ! -L "$binary"
+ test -f "$binary"
+ test -x "$binary"
  test "$(stat -c %u:%g:%a:%h "$binary")" = 0:0:555:1
- test "$(sha256sum "$binary" | cut -d' ' -f1)" = "${binary##*/}"
+ case "$binary" in
+  /run/hack-local/bin/hack-http-probe-*)
+   test "$(findmnt -n -o FSTYPE --target /run/hack-local)" = tmpfs
+   test ! -L /run/hack-local/bin && test -d /run/hack-local/bin
+   test "$(stat -c %u:%g:%a /run/hack-local/bin)" = 0:0:700
+   ;;
+  /storage/hack-native-http-probe/*)
+   test "$(sha256sum "$binary" | cut -d' ' -f1)" = "${binary##*/}"
+   ;;
+  *) exit 1 ;;
+ esac
  mount -t tmpfs -o "size=65536,mode=0700,uid=$uid,gid=$gid,nosuid,nodev,noexec" tmpfs "$root/state"
 fi
 fi
@@ -1071,8 +1157,29 @@ fn probe_payload() -> Result<&'static (String, String), CandidateError> {
     Ok(payload)
 }
 #[cfg(feature = "native-http-probe")]
+fn staged_probes() -> &'static std::sync::Mutex<std::collections::BTreeSet<(String, String, String)>>
+{
+    static STAGED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<(String, String, String)>>,
+    > = std::sync::OnceLock::new();
+    STAGED.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+}
+#[cfg(feature = "native-http-probe")]
 pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
     let (hash, input) = probe_payload()?;
+    let cache_key = (
+        engine.guest().incarnation().to_owned(),
+        engine.guest().boot_id().to_owned(),
+        hash.clone(),
+    );
+    let path = format!("/run/hack-local/bin/hack-http-probe-{hash}");
+    if staged_probes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .contains(&cache_key)
+    {
+        return Ok(path);
+    }
     let output = engine.guest().execute(PUBLISH, &[hash], Some(input))?;
     if output != "launcher-ready-v1\n" {
         return Err(error(
@@ -1080,33 +1187,41 @@ pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
             "Launcher publication was not confirmed.",
         ));
     }
-    Ok(format!("/storage/hack-native-http-probe/{hash}"))
+    staged_probes()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .insert(cache_key);
+    Ok(path)
 }
 #[cfg(feature = "native-http-probe")]
 const PUBLISH: &str = r#"
 (
 set -eu
 umask 077
-root=/storage/hack-native-http-probe
+test "$(findmnt -n -o FSTYPE --target /run/hack-local)" = tmpfs
+root=/run/hack-local/bin
 test ! -L "$root"
-if test ! -e "$root"; then mkdir -m 755 "$root"; fi
-test "$(stat -c %u:%g:%a "$root")" = 0:0:755
-file="$root/$1"
-test ! -L "$file"
-if test ! -e "$file"; then
- test ! -L "$file.pending"
- if test ! -e "$file.pending"; then base64 -d | gzip -d > "$file.pending"; else cat >/dev/null; fi
- test -f "$file.pending"
- test "$(stat -c %u:%g:%h "$file.pending")" = 0:0:1
- test "$(sha256sum "$file.pending" | cut -d' ' -f1)" = "$1"
- chmod 555 "$file.pending"
- mv "$file.pending" "$file"
-else
+test -e "$root" || mkdir -m 700 "$root" 2>/dev/null || test -d "$root"
+test -d "$root" && test "$(stat -c %u:%g:%a "$root")" = 0:0:700
+file="$root/hack-http-probe-$1"
+if test ! -L "$file" && test -f "$file" && test -x "$file" &&
+   test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1; then
  cat >/dev/null
+else
+ test ! -L "$file"
+ tmp="$root/hack-http-probe-$1.tmp.$$"
+ if ! { base64 -d | gzip -d > "$tmp"; } ||
+    test ! -f "$tmp" ||
+    test "$(stat -c %u:%g:%h "$tmp")" != 0:0:1 ||
+    test "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$1"; then
+  rm -f "$tmp"
+  exit 1
+ fi
+ chmod 555 "$tmp"
+ mv -f "$tmp" "$file"
+ test ! -L "$file" && test -f "$file" && test -x "$file"
+ test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
 fi
-test -f "$file"
-test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
-test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
 ) >/dev/null 2>&1
 printf 'launcher-ready-v1\n'
 "#;

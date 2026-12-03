@@ -155,9 +155,11 @@ export const configValidateCommand = withHandler(
         );
       }
       renderValidationResult({ result, json: args.options.json === true });
-      if (result.ok && file === undefined && !args.options.json) {
-        await reportSettingsNotApplied({ startDir, engine });
-      }
+      await reportSettingsNotApplied({
+        report: result.ok && file === undefined && !args.options.json,
+        startDir,
+        engine,
+      });
       return result.ok ? 0 : 1;
     } catch (error: unknown) {
       const failure =
@@ -200,9 +202,14 @@ async function validatedEngine(opts: {
 
 /** Settings the discovered native-format project sets but does not apply yet. */
 async function reportSettingsNotApplied(opts: {
+  /** Only after a successful human-readable validation of a discovered project. */
+  readonly report: boolean;
   readonly startDir: string;
   readonly engine: string | undefined;
 }): Promise<void> {
+  if (!opts.report) {
+    return;
+  }
   const selected = await discoverProjectInputs({
     startDir: opts.startDir,
   }).catch(() => null);

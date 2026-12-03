@@ -166,3 +166,32 @@ test("saved native state under a missing home is not a first run: the earlier re
     "runtime_not_set_up"
   );
 });
+
+test("an unusual project scope is not a first run: a symlinked .hack or a dangling .internal keeps the earlier refusal", async () => {
+  // .hack symlinked to an empty directory elsewhere.
+  const linked = await notSetUpScope();
+  await rm(linked.scope.projectDir, { recursive: true });
+  const elsewhere = join(linked.root, "elsewhere");
+  await mkdir(elsewhere);
+  await symlink(elsewhere, linked.scope.projectDir);
+  // .internal as a dangling symlink.
+  const dangling = await notSetUpScope();
+  await symlink(
+    join(dangling.root, "missing"),
+    join(dangling.scope.projectDir, ".internal")
+  );
+  for (const { scope } of [linked, dangling]) {
+    const error = await loadNativeProjectRun(scope).catch((caught) => caught);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).not.toBe(
+      NATIVE_RUNTIME_NOT_SET_UP_MESSAGE
+    );
+    const ps = await nativeProjectPs({
+      runtime: { binary: "/nonexistent/hack-native", home: scope.nativeHome },
+      scope,
+    }).catch((caught: unknown) => caught);
+    expect(ps instanceof Error || (ps as { status?: string }).status).not.toBe(
+      "runtime_not_set_up"
+    );
+  }
+});

@@ -452,6 +452,7 @@ async function nativeRuntimeNotSetUpPs(
   if (
     !(await nativeRuntimeFirstRun({
       home: opts.scope.nativeHome,
+      projectRoot: opts.scope.projectRoot,
       projectDir: opts.scope.projectDir,
     }))
   ) {

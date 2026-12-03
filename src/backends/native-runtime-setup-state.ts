@@ -1,5 +1,5 @@
-import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { ClosedCliError } from "../lib/cli-result.ts";
 
 /**
@@ -31,21 +31,44 @@ export async function nativeRuntimeIsSetUp(home: string): Promise<boolean> {
 }
 
 /**
- * A first run: the native home does not exist and the project holds no
- * native state (`.hack/.internal/native-*`). Saved run, startup or generation
- * state under a missing home (for example after HACK_NATIVE_HOME moved) is not
- * a first run: its readers keep their own refusals. Anything inconclusive is
- * not a first run either.
+ * A first run: the native home does not exist, the project scope is plain
+ * (`.hack` or `.dev` is a real directory directly under the project root, not
+ * a symlink), and the project holds no native state (`.hack/.internal` is
+ * absent, or a real directory with no `native*` entry). Saved run, startup or
+ * generation state under a missing home (for example after HACK_NATIVE_HOME
+ * moved), an unusual scope, or anything inconclusive is not a first run: its
+ * readers keep their own refusals.
  */
 export async function nativeRuntimeFirstRun(opts: {
   readonly home: string;
+  readonly projectRoot: string;
   readonly projectDir: string;
 }): Promise<boolean> {
   if (await nativeRuntimeIsSetUp(opts.home)) {
     return false;
   }
   try {
-    const entries = await readdir(join(opts.projectDir, ".internal"));
+    const dir = await lstat(opts.projectDir);
+    if (!dir.isDirectory() || dir.isSymbolicLink()) {
+      return false;
+    }
+    const child = relative(
+      await realpath(opts.projectRoot),
+      await realpath(opts.projectDir)
+    );
+    if (child !== ".hack" && child !== ".dev") {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  const internal = join(opts.projectDir, ".internal");
+  try {
+    const info = await lstat(internal);
+    if (!info.isDirectory() || info.isSymbolicLink()) {
+      return false;
+    }
+    const entries = await readdir(internal);
     return !entries.some((name) => name.startsWith("native"));
   } catch (error: unknown) {
     return missing(error);

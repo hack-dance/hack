@@ -2371,6 +2371,7 @@ export async function loadNativeProjectRun(
     if (
       await nativeRuntimeFirstRun({
         home: opts.nativeHome,
+        projectRoot: opts.projectRoot,
         projectDir: opts.projectDir,
       })
     ) {

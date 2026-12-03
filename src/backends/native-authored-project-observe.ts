@@ -85,6 +85,7 @@ export async function nativeAuthoredProjectPs(input: {
   if (
     await nativeRuntimeFirstRun({
       home: scope.nativeHome,
+      projectRoot: scope.projectRoot,
       projectDir: scope.projectDir,
     })
   ) {

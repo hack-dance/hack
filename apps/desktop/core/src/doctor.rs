@@ -128,6 +128,7 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "secrets hygiene"
         | "compose env at rest"
         | "env override coverage" => (EnvSecrets, Project),
+        "project registry" => (ProjectFiles, Machine),
         "project"
         | "runtime hygiene"
         | "lifecycle hygiene"
@@ -2132,6 +2133,7 @@ mod tests {
     #[test]
     fn new_doctor_categories_follow_the_check_scope() {
         for (id, area, scope) in [
+            ("project registry", Area::ProjectFiles, Scope::Machine),
             ("shared source installs", Area::ProjectFiles, Scope::Project),
             ("env override coverage", Area::EnvSecrets, Scope::Project),
             ("prerequisites", Area::ProjectFiles, Scope::Project),

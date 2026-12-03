@@ -1819,7 +1819,7 @@ async function collectSetupFinding(
   let runtimeSetup: NativePreflightReport["runtime_setup"] = {
     state: "unavailable",
     code: "native_selection_unavailable",
-    fix: "Select a native candidate to inspect its installation; run this command through hack-next or the candidate bundle.",
+    fix: "Select Native (preview) on an Apple Silicon Mac to check its runtime setup.",
   };
   if (hasSelectedRuntime(opts.runtime)) {
     try {
@@ -2350,8 +2350,8 @@ function reviewLine(review: NativePreflightReport["runtime_review"]): string {
     return "Runtime review: skipped, because the native adaptation is not valid. Fix it and run the preflight again.";
   }
   return review.code === "native_selection_incomplete"
-    ? "Runtime review: skipped, because native is selected without a candidate (HACK_NATIVE_BINARY and HACK_NATIVE_HOME). Only the CLI's own checks ran. Run this from the hack-next launcher for the full list."
-    : "Runtime review: skipped, because no native runtime is selected. Only the CLI's own checks ran. Run this from the hack-next launcher for the full list.";
+    ? "Runtime review skipped. Install Hack with its bundled native runtime on Apple Silicon macOS for the full review."
+    : "Runtime review: skipped, because no native runtime is selected. Select Native (preview) to run the full review.";
 }
 
 /** The report for a person: plain sentences, one fix per finding, no values. */

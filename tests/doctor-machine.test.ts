@@ -86,6 +86,46 @@ process.exit(1);\n`
 }
 
 for (const native of [false, true]) {
+  test(`machine ${native ? "native" : "Compose"} audit aggregates missing checkout roots`, async () => {
+    const f = await fixture();
+    try {
+      await Bun.write(
+        join(f.root, "state/projects.json"),
+        JSON.stringify({
+          version: 1,
+          projects: [
+            f.project,
+            join(f.root, "gone-one"),
+            join(f.root, "gone-two"),
+          ].map((repoRoot, i) => ({
+            id: `id-${i}`,
+            name: `project-${i}`,
+            repoRoot,
+            projectDir: join(repoRoot, ".hack"),
+            projectDirName: ".hack",
+            createdAt: "2026-01-01T00:00:00.000Z",
+          })),
+        })
+      );
+      const result = await f.invoke(["--machine", "--json"], native);
+      expect(
+        result.json.data.checks.filter(
+          (row: { id: string }) => row.id === "project registry"
+        )
+      ).toEqual([
+        expect.objectContaining({
+          scope: "machine",
+          status: "warn",
+          detail: expect.stringContaining("2 stale project entries"),
+          fix: expect.objectContaining({
+            args: ["projects", "prune", "--dry-run"],
+          }),
+        }),
+      ]);
+    } finally {
+      await rm(f.root, { recursive: true, force: true });
+    }
+  }, 30_000);
   test(`machine-only ${native ? "native" : "Compose"} audit bypasses invalid project and starts nothing`, async () => {
     const f = await fixture();
     try {
@@ -97,12 +137,18 @@ for (const native of [false, true]) {
       expect(Object.keys(result.json.data).sort()).toEqual([
         "checks",
         "counts",
+        "engine",
+        "engine_source",
         "schema",
         "summary",
       ]);
       expect(result.json).toMatchObject({
         ok: true,
-        data: { schema: MACHINE_SCHEMAS.doctorMachine },
+        data: {
+          schema: MACHINE_SCHEMAS.doctorMachine,
+          engine: native ? "native" : "compose",
+          engine_source: native ? "environment" : "default",
+        },
       });
       expect([0, 1]).toContain(result.code);
       const checks = result.json.data.checks as {

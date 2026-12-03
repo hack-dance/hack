@@ -24,9 +24,9 @@ import {
   nativeFailureRetryNotice,
 } from "../backends/native-project-observe.ts";
 import {
-  NATIVE_PROVIDER_PIN_MESSAGE,
   nativeBridgeCapacityGuidance,
   nativeIdlePoolNote,
+  nativeProviderPinMessage,
 } from "../backends/native-runtime-client.ts";
 import {
   isNativeStartLeaseRefusal,
@@ -690,7 +690,7 @@ function startupFailureError(failure: StartupFailure): HackCliError {
   if (failure.code === "provider_pin_changed") {
     return new HackCliError({
       code: "E_STARTUP_INCOMPLETE",
-      message: `Native detached startup refused (provider_pin_changed); ${NATIVE_PROVIDER_PIN_MESSAGE}`,
+      message: `Native detached startup refused (provider_pin_changed); ${nativeProviderPinMessage()}`,
     });
   }
   if (failure.code === NATIVE_BUILDER_NOT_PREPARED) {

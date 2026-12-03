@@ -20,6 +20,7 @@ import {
   withAutostartProjectLock,
 } from "../src/lib/autostart-project-lock.ts";
 import { resolveDesktopComposeProjectName } from "../src/lib/compose-project-name.ts";
+import { dockerDaemonIdentityFingerprint } from "../src/lib/docker-helper-environment.ts";
 import { readLifecycleState } from "../src/lib/lifecycle-runtime.ts";
 import { quoteShellWord } from "../src/lib/logs.ts";
 import { sanitizeProjectSlug } from "../src/lib/project.ts";
@@ -41,6 +42,7 @@ import { sourceCliTranspilerCache } from "./helpers/source-cli-transpiler-cache.
 
 const transpilerCache = sourceCliTranspilerCache();
 let root = "";
+let settleDesktopIntentCheck: (() => Promise<void>) | undefined;
 const cli = resolve("index.ts");
 // Fixture Docker selection inputs: the host's socket, plugins and ACLs never decide.
 const DOCKER_TRUST_PRELOAD = resolve(
@@ -64,6 +66,8 @@ beforeEach(async () => {
   await writeRegistry(true);
 });
 afterEach(async () => {
+  await settleDesktopIntentCheck?.();
+  settleDesktopIntentCheck = undefined;
   await rm(root, { recursive: true, force: true });
 });
 async function writeRegistry(paused: boolean) {
@@ -102,14 +106,14 @@ async function run(
   login = false,
   cwd = join(root, "project"),
   overrides: Readonly<Record<string, string>> = {},
-  extraPreload?: string
+  options?: { readonly preload?: string; readonly signal?: AbortSignal }
 ) {
   const child = Bun.spawn(
     [
       process.execPath,
       "--preload",
       DOCKER_TRUST_PRELOAD,
-      ...(extraPreload ? ["--preload", extraPreload] : []),
+      ...(options?.preload ? ["--preload", options.preload] : []),
       cli,
       "--no-interactive",
       ...args,
@@ -130,6 +134,7 @@ async function run(
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
+      signal: options?.signal,
     }
   );
   const [stdout, stderr, exitCode] = await Promise.all([
@@ -147,6 +152,77 @@ test("down persists pause before a failing runtime, and a later up clears it", a
   expect((await marker()).paused).toBe(false);
 });
 
+test("up and restart refuse a stopped global proxy before touching project containers", async () => {
+  await installComposeNameFixture({ startContainers: true });
+  const started = await run(["up", "-d", "--json"]);
+  expect(started.exitCode, started.stderr + started.stdout).toBe(0);
+  await installComposeNameFixture({
+    startContainers: true,
+    stoppedGlobalProxy: true,
+  });
+  for (const command of [["up", "-d"], ["restart"], ["restart", "app"]]) {
+    const result = await run([...command, "--json"]);
+    expect(result.exitCode, result.stderr + result.stdout).toBe(1);
+    expect(JSON.parse(result.stdout).error).toMatchObject({
+      code: "E_GLOBAL_INFRA_DOWN",
+      message: expect.stringContaining(
+        "Global proxy is stopped (caddy). Run `hack global up`"
+      ),
+    });
+  }
+  expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
+  expect(await Bun.file(join(root, "restart-stack")).exists()).toBe(false);
+  expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
+}, 40_000);
+
+test("an unrouted Compose project can start and restart while the global proxy is stopped", async () => {
+  await writeOwnedFixture(
+    join(root, "project", ".hack", "hack.config.json"),
+    JSON.stringify({ name: "sample", internal: { dns: false, tls: false } })
+  );
+  await installComposeNameFixture({
+    startContainers: true,
+    stoppedGlobalProxy: true,
+  });
+  for (const command of [["up", "-d"], ["restart"], ["restart", "app"]]) {
+    const result = await run([...command, "--json"]);
+    expect(result.exitCode, result.stderr + result.stdout).toBe(0);
+  }
+}, 40_000);
+
+test("Doctor names the recovery for a stopped global proxy", async () => {
+  await installComposeNameFixture({ stoppedGlobalProxy: true });
+  await Bun.write(
+    join(root, "home", ".hack", "caddy", "docker-compose.yml"),
+    "services: {}"
+  );
+  const module = resolve("src/commands/doctor.ts");
+  const probe = Bun.spawn(
+    [
+      process.execPath,
+      "-e",
+      `import { checkProxyNetwork } from ${JSON.stringify(module)}; console.log(JSON.stringify(await checkProxyNetwork()))`,
+    ],
+    {
+      env: privateCliEnv({
+        root,
+        home: join(root, "home"),
+        env: { PATH: join(root, "bin") },
+      }),
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+  const stdout = await new Response(probe.stdout).text();
+  expect(await probe.exited, await new Response(probe.stderr).text()).toBe(0);
+  expect(JSON.parse(stdout)).toMatchObject({
+    name: "proxy network",
+    status: "error",
+    message: expect.stringContaining(
+      "Global proxy is stopped (caddy). Run `hack global up`"
+    ),
+  });
+});
 async function writeInterpolatedStack(projectRoot: string, variable: string) {
   const composeFile = join(projectRoot, ".hack", "docker-compose.yml");
   await writeOwnedFixture(
@@ -157,6 +233,7 @@ async function writeInterpolatedStack(projectRoot: string, variable: string) {
 }
 
 async function installComposeNameFixture(opts?: {
+  readonly stoppedGlobalProxy?: boolean;
   readonly failFirstProbe?: boolean;
   readonly holdStart?: boolean;
   readonly holdRestart?: boolean;
@@ -175,6 +252,7 @@ async function installComposeNameFixture(opts?: {
   readonly failAfterCreate?: boolean;
   readonly requireEngineHook?: boolean;
   readonly daemonProbeFailures?: number;
+  readonly slowDaemonProbes?: number;
   readonly daemonAfterStart?: string;
   readonly daemonDuringOwnershipCheck?: string;
   readonly refuseStagedServiceMutation?: boolean;
@@ -190,6 +268,10 @@ import { YAML } from "bun";
 const fixture = ${JSON.stringify(root)};
 const options = ${JSON.stringify(opts ?? {})};
 const args = process.argv.slice(2);
+if (args[0] === "ps" && args.includes("label=com.docker.compose.project=hack-dev-proxy")) {
+  if (options.stoppedGlobalProxy) process.stdout.write("caddy exited");
+  process.exit(0);
+}
 const mode = args.find((arg) => ["config", "ps", "inspect", "up", "down", "exec", "stop", "logs"].includes(arg));
 const created = fixture + "/compose-created";
 const containerId = "f".repeat(64);
@@ -220,7 +302,8 @@ if (args[0] === "info" && args.includes("{{.ID}}")) {
   const countFile = Bun.file(fixture + "/daemon-probe-count");
   const count = (await countFile.exists() ? Number(await countFile.text()) : 0) + 1;
   await Bun.write(countFile, String(count));
-  if (count <= (options.daemonProbeFailures ?? 0)) process.exit(124);
+  if (count <= (options.slowDaemonProbes ?? 0)) await Bun.sleep(30_000);
+  if (count <= (options.daemonProbeFailures ?? 0)) process.exit(1);
   const identity = Bun.file(fixture + "/daemon-id");
   if (options.refuseStagedServiceMutation) {
     const state = Bun.file(fixture + "/project/.hack/.internal/runtime-state.json");
@@ -430,9 +513,9 @@ test("bound Files uses the legacy overlay saved by ordinary Start", async () => 
   }
 }, 40_000);
 
-test("desktop Stop and Start update Always on intent for an interpolated name", async () => {
+async function checkDesktopStopStartIntent(signal: AbortSignal) {
   await writeInterpolatedStack(join(root, "project"), "STACK_A");
-  await installComposeNameFixture();
+  await installComposeNameFixture({ startContainers: true });
   await writeRegistry(false);
   const bound = [
     "--target",
@@ -441,11 +524,44 @@ test("desktop Stop and Start update Always on intent for an interpolated name", 
     "sample",
     "--json",
   ];
-  await run(["down", ...bound]);
+  const invoke = async (args: string[]) => {
+    signal.throwIfAborted();
+    const result = await run(
+      [...args, ...bound],
+      false,
+      undefined,
+      {},
+      {
+        signal,
+      }
+    );
+    signal.throwIfAborted();
+    expect(result.exitCode, result.stderr || result.stdout).toBe(0);
+  };
+  await invoke(["down"]);
   expect((await marker()).paused).toBe(true);
-  await run(["up", "-d", ...bound]);
+  await invoke(["up", "-d"]);
   expect((await marker()).paused).toBe(false);
-});
+}
+
+// Two source CLI launches plus Compose probes can exceed 5s on macOS Intel.
+test("desktop Stop and Start update Always on intent for an interpolated name", async () => {
+  const cancellation = new AbortController();
+  // Bun can time out the test while the CLI promise is still pending. Keep
+  // teardown waiting for that work and consume any rejection after cancellation.
+  const outcome = checkDesktopStopStartIntent(cancellation.signal).then(
+    () => null,
+    (error: unknown) => ({ error })
+  );
+  settleDesktopIntentCheck = async () => {
+    cancellation.abort();
+    await outcome;
+  };
+  const failure = await outcome;
+  if (failure && !cancellation.signal.aborted) {
+    throw failure.error;
+  }
+}, 20_000);
 
 test("a failed Always on identity lookup stops the command before it can retry", async () => {
   await writeInterpolatedStack(join(root, "project"), "STACK_A");
@@ -2588,6 +2704,45 @@ test("an up hook cannot repoint the original Docker context or replace its launc
   expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
 }, 40_000);
 
+test.each([
+  { slowDaemonProbes: 1, daemonProbeFailures: 0, outcome: "recovered" },
+  { slowDaemonProbes: 2, daemonProbeFailures: 0, outcome: "timeout" },
+  { slowDaemonProbes: 0, daemonProbeFailures: 2, outcome: "failed" },
+])("Down handles an inconclusive daemon probe ($outcome)", async (scenario) => {
+  await Bun.write(join(root, "daemon-id"), "fixture-engine-one");
+  await installComposeNameFixture({ startContainers: true });
+  const started = await run(["up", "-d", "--json"]);
+  expect(started.exitCode, started.stderr + started.stdout).toBe(0);
+  const probeCount = Bun.file(join(root, "daemon-probe-count"));
+  await Bun.write(probeCount, "0");
+  await installComposeNameFixture({ startContainers: true, ...scenario });
+  const launch = {
+    projectDir: join(root, "project", ".hack"),
+    composeProject: "sample",
+  };
+  const before = await readProjectRuntimeStateEntry(launch);
+  const down = await run(["down", "--json"]);
+  if (scenario.outcome === "recovered") {
+    expect(down.exitCode, down.stderr + down.stdout).toBe(0);
+    expect(await Bun.file(join(root, "compose-running")).exists()).toBe(false);
+    return;
+  }
+  expect(down.exitCode).toBe(1);
+  expect(await probeCount.text()).toBe("2");
+  const { message } = JSON.parse(down.stdout).error;
+  expect(message).toContain(
+    "Could not verify the Docker daemon after two attempts"
+  );
+  expect(message).toContain(
+    `timeout 1500 ms per attempt, last result: ${scenario.outcome}`
+  );
+  expect(message).toContain("docker info --format '{{.ID}}'");
+  expect(message).not.toContain("different Docker daemon");
+  expect(await readProjectRuntimeStateEntry(launch)).toEqual(before);
+  expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
+  expect(await Bun.file(join(root, "compose-running")).exists()).toBe(true);
+}, 25_000);
+
 test("Down and bound readers reject a replacement Docker daemon at the same connection", async () => {
   const projectDir = join(root, "project", ".hack");
   const daemon = join(root, "daemon-id");
@@ -2605,6 +2760,13 @@ test("Down and bound readers reject a replacement Docker daemon at the same conn
   const launch = { projectDir, composeProject: "sample" };
   const before = await readProjectRuntimeStateEntry(launch);
   expect(before?.dockerDaemonIdentity).toMatch(/^[a-f0-9]{64}$/);
+  if (!before?.launchId) {
+    throw new Error("Missing fixture launch ID");
+  }
+  const replacement = dockerDaemonIdentityFingerprint(
+    "fixture-engine-two",
+    before.launchId
+  );
   await Bun.write(daemon, "fixture-engine-two");
   const expectProject = ["--expect-compose-project", "sample"];
   for (const command of [
@@ -2613,11 +2775,14 @@ test("Down and bound readers reject a replacement Docker daemon at the same conn
     ["files", "ls", ...expectProject, "--json", "app", "/app"],
     ["logs", ...expectProject, "--no-follow", "app"],
   ]) {
+    const count = Bun.file(join(root, "daemon-probe-count"));
+    await Bun.write(count, "0");
     const refused = await run(command);
     expect(refused.exitCode, refused.stderr + refused.stdout).toBe(1);
     expect(refused.stdout + refused.stderr).toContain(
-      "different Docker daemon"
+      `different Docker daemon (recorded fingerprint: ${before.dockerDaemonIdentity}, observed fingerprint: ${replacement})`
     );
+    expect(await count.text()).toBe("1");
   }
   expect(await readProjectRuntimeStateEntry(launch)).toEqual(before);
   expect(await Bun.file(join(root, "compose-down")).exists()).toBe(false);
@@ -3195,7 +3360,7 @@ keychain.set = keychain.delete = async () => { throw new Error("Unexpected fixtu
     ["down", "--json"],
   ]) {
     await Bun.write(trace, "");
-    const result = await run(command, false, project, env, preload);
+    const result = await run(command, false, project, env, { preload });
     expect(result.exitCode, result.stdout + result.stderr).toBe(0);
     expect(new Set((await Bun.file(trace).text()).trim().split("\n"))).toEqual(
       new Set(["hack-demo-team"])

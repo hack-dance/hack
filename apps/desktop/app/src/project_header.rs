@@ -137,7 +137,7 @@ pub(crate) enum Notice {
     Degraded(String),
     Busy(String),
     /// Why the state can't be read (`Status unknown` alone hides it).
-    Unknown(String),
+    Info(String),
     Doctor(usize),
 }
 
@@ -149,6 +149,9 @@ pub(crate) struct NoticeInput<'a> {
     pub slow: Option<&'a str>,
     pub busy: bool,
     pub doctor_findings: usize,
+    /// Always-on: paused, or start at login stopped retrying. Branch
+    /// instances report this only here, not through their state.
+    pub always_on: Option<(hack_desktop_core::machine::Tone, &'a str)>,
 }
 
 pub(crate) fn notice(input: &NoticeInput<'_>) -> Option<Notice> {
@@ -187,6 +190,15 @@ pub(crate) fn notice(input: &NoticeInput<'_>) -> Option<Notice> {
     {
         return Some(Notice::Degraded(first(reason)));
     }
+    if let Some((tone, note)) = input.always_on {
+        use hack_desktop_core::machine::Tone;
+        match tone {
+            Tone::Problem => return Some(Notice::Failed(first(note))),
+            Tone::Attention | Tone::Unknown => return Some(Notice::Degraded(first(note))),
+            // Plain "Always on" is the switch in the ⋯ menu, not news.
+            Tone::Ok => {}
+        }
+    }
     if input.busy
         && let Some(text) = input.slow.or(input.progress)
     {
@@ -196,7 +208,7 @@ pub(crate) fn notice(input: &NoticeInput<'_>) -> Option<Notice> {
         .reason
         .filter(|_| matches!(input.state, ProjectState::Unknown { .. }))
     {
-        return Some(Notice::Unknown(first(reason)));
+        return Some(Notice::Info(first(reason)));
     }
     (input.doctor_findings > 0).then_some(Notice::Doctor(input.doctor_findings))
 }
@@ -797,6 +809,10 @@ impl HackApp {
             reason,
             progress: self.action_progress.get(&d.key).map(String::as_str),
             slow: slow.as_deref(),
+            always_on: d
+                .always_on_note
+                .as_ref()
+                .map(|(tone, note)| (*tone, note.as_str())),
             busy: d.busy,
             doctor_findings: self.doctor.findings_for(&d.name),
         })?;
@@ -833,7 +849,7 @@ impl HackApp {
                     (Some((Glyph::Alert, p.states.degraded.fg)), text, links)
                 }
                 Notice::Busy(text) => (None, text, vec![]),
-                Notice::Unknown(text) => (Some((Glyph::Info, p.text_secondary)), text, vec![]),
+                Notice::Info(text) => (Some((Glyph::Info, p.text_secondary)), text, vec![]),
                 Notice::Doctor(n) => (
                     Some((Glyph::Stethoscope, p.text_secondary)),
                     if n == 1 {
@@ -943,6 +959,7 @@ mod tests {
             reason: None,
             progress: None,
             slow: None,
+            always_on: None,
             busy: false,
             doctor_findings: 0,
         }
@@ -1008,7 +1025,30 @@ mod tests {
         u.reason = Some("Runtime busy; try again shortly");
         assert_eq!(
             notice(&u),
-            Some(Notice::Unknown("Runtime busy; try again shortly".into()))
+            Some(Notice::Info("Runtime busy; try again shortly".into()))
+        );
+        // A branch instance's always-on trouble shows only through its note.
+        let running = ProjectState::Running {
+            uptime: None,
+            exited_ok: vec![],
+        };
+        let mut a = input(&running);
+        a.always_on = Some((
+            hack_desktop_core::machine::Tone::Attention,
+            "Always-on stopped trying after 3 failures",
+        ));
+        assert_eq!(
+            notice(&a),
+            Some(Notice::Degraded(
+                "Always-on stopped trying after 3 failures".into()
+            ))
+        );
+        a.always_on = Some((hack_desktop_core::machine::Tone::Ok, "Always on"));
+        a.doctor_findings = 1;
+        assert_eq!(
+            notice(&a),
+            Some(Notice::Doctor(1)),
+            "plain always-on is not news"
         );
     }
 

@@ -9,6 +9,7 @@ use hack_desktop_core::{
     state::{Action, ServiceView},
     viewmodel::{DetailView, InstanceKey, ServiceDestination},
 };
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
     components::{StyledExt as _, Ui, action_button, dot, icon, icon_button},
     icons::Glyph,
@@ -672,7 +673,7 @@ pub(crate) fn menu_row(
         .hover(move |d| d.bg(p.surface_1))
         .type_step(text::BODY)
         .text_color(p.text_primary)
-        .child(icon(glyph, size::ICON, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON, p.text_secondary))
         .child(label.into())
         .child(div().flex_1())
         .when(checked, |d| {

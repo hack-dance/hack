@@ -73,7 +73,10 @@ from `items[].state` and `items[].health` (`readiness` is not in ordinary `ps` o
 ### Project detail: header per state
 
 Header: name, state pill (+ uptime when known), backend pill, URL, buttons,
-"Always on" switch. Tabs: Services · Logs · Env · Activity.
+"Always on" switch. Tabs: Services · Env · Instances · Changes · Add service · Files.
+With the terminal drawer (always on macOS), logs live only in the drawer; a
+build without it keeps a Logs tab. Projects whose folder is gone and
+worktrees that were removed are listed under a collapsed Archived group.
 
 ![Project states](diagrams/project-state.svg) ([source](diagrams/project-state.mmd))
 

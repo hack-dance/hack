@@ -94,7 +94,7 @@ Config get has no JSON flag: non-string values serialize as JSON, strings print 
 
 Direct projects/status fields: generated_at, filter, include_global, include_unregistered, include_meta, runtime_ok, runtime_error, runtime_checked_at, runtime_last_ok_at, runtime_reset_at, runtime_reset_count, runtime_reset_summary, runtime_reset_changes, runtime_last_repair_at, runtime_repair_action, runtime_repair_outcome, runtime_next_step, projects[]. Optional detail_level:summary selects summary projection. Project records use summary/full projections with optional meta. Nullable recovery metadata is not liveness proof; nested engine/meta variants remain open.
 
-Prune preview and apply are separate shapes. Apply includes runtimeOk/runtimeError, removedRegistryEntries[] (id/name/repoRoot/projectDir/reason), removedOrphanedProjects[] (project/workingDir/reason/containerCount), removedContainerCount. Preview includes dryRun:true, runtimeOk, registryCandidates[] (name/projectDir/reason), orphanedProjects[] and candidateContainerCount. It does not add runtimeError merely because apply has it. Orphan records are typed in the table below.
+Prune preview and apply are separate shapes. Apply includes runtimeOk/runtimeError, removedRegistryEntries[] (id/name/repoRoot/projectDir/reason), removedWorktreeRecords[] (id/name/path/reason), removedOrphanedProjects[] (project/workingDir/reason/containerCount), removedContainerCount. Preview includes dryRun:true, runtimeOk, registryCandidates[] (name/projectDir/reason), worktreeCandidates[] (name/path/reason), orphanedProjects[] and candidateContainerCount. A worktree record is listed when its path is gone and its project stays registered. It does not add runtimeError merely because apply has it. Orphan records are typed in the table below.
 
 Doctor checks contain id/status/detail/durationMs; status is ok/warn/error. summary is string[]; counts are numbers. Additional diagnostics depend on version/check and remain specialized shapes.
 
@@ -190,6 +190,7 @@ The preview uses the shared success envelope. Its data object is:
 | dryRun | literal true |
 | runtimeOk | boolean; whether runtime inventory succeeded |
 | registryCandidates | array of {name:string, projectDir:string, reason:string} |
+| worktreeCandidates | array of {name:string, path:string, reason:"missing worktree path"} |
 | orphanedProjects | array of {project:string, workingDir:string|null, reason:string, containerIds:readonly string[]} |
 | candidateContainerCount | number; sum of orphan container IDs |
 

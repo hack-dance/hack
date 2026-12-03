@@ -18,6 +18,7 @@ use gpui_kit::{
 use hack_desktop_core::files::{Encoding, Entry, FileSource, Kind, Read, Report, Target};
 use hack_desktop_core::source::Source;
 use hack_desktop_core::viewmodel::{DetailView, InstanceKey};
+use hack_desktop_ui::components::glyph_icon;
 use hack_desktop_ui::{
     components::{StyledExt as _, Ui, action_button, icon},
     icons::Glyph,
@@ -742,7 +743,7 @@ fn file_row(
         .when(selected, |row| {
             row.bg(selection).type_step(text::BODY_STRONG)
         })
-        .child(icon(glyph, size::ICON, p.text_secondary))
+        .child(glyph_icon(glyph, size::ICON, p.text_secondary))
         .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
 }
 

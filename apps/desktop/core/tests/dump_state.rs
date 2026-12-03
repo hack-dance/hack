@@ -29,11 +29,18 @@ fn serve_snapshot(home: &std::path::Path) -> std::thread::JoinHandle<()> {
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     let listener = UnixListener::bind(dir.join("hackd.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
+    // The listed checkouts exist: a project whose folder is missing is
+    // archived, not listed.
+    for name in ["alpha", "beta"] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(home.join(name))
+            .unwrap();
+    }
+    let listing = r#"{"runtime_ok":true,"projects":[{"name":"alpha","status":"running","repo_root":"/work/alpha","defined_services":["api"],"runtime":{"services":[{"service":"api","containers":[{"state":"running","status":"Up 5 minutes"}]}]}},{"name":"beta","status":"stopped","repo_root":"/work/beta","defined_services":["web"]}]}"#
+        .replace("/work/", &format!("{}/", home.display()));
     std::thread::spawn(move || {
-        let bodies = [
-            r#"{"status":"ok","version":"5.0.0"}"#,
-            r#"{"runtime_ok":true,"projects":[{"name":"alpha","status":"running","repo_root":"/work/alpha","defined_services":["api"],"runtime":{"services":[{"service":"api","containers":[{"state":"running","status":"Up 5 minutes"}]}]}},{"name":"beta","status":"stopped","repo_root":"/work/beta","defined_services":["web"]}]}"#,
-        ];
+        let bodies = [r#"{"status":"ok","version":"5.0.0"}"#.to_owned(), listing];
         let deadline = std::time::Instant::now() + test_support::DAEMON_BUDGET;
         for body in bodies {
             let (mut stream, _) = loop {

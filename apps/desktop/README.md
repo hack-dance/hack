@@ -48,7 +48,10 @@ builds offline from that directory (`.cargo/config.toml` names it; an exported
 missing file and the script to run.
 
 On macOS the terminal panel is always built. On Linux it is the opt-in
-`terminal` feature, which `scripts/build.sh` turns on. Without it the window
+`terminal` feature, which `scripts/build.sh` turns on. With it the bottom
+drawer is the only log view: its Logs tab has a pill per service (with the
+service's CLI colour) and **All**, **Pause** / **Resume**, and find (Cmd-F),
+and a service's Logs action opens it filtered. Without the feature the window
 keeps its Logs tab.
 
 `scripts/test.sh` needs the repository-pinned `cargo-nextest` (install it with
@@ -86,7 +89,9 @@ can change. The CLI's version comes from `hack version --json`.
 | Lifecycle | `hack up` / `down` / `restart` / `open` (Compose progress via `--json --progress`); per-service Restart / Stop through `hack` with the checkout, Compose project and service |
 | hackd | `hack daemon status --json`; `start`, `install`, `restart` only from their buttons |
 | Services, Stats | `hack usage --json --by-service --path <root>` every 5 s while visible; `hack usage --json --details --no-host`; `hack ps --json` for the emulated flag; `hack native disk-usage --json` |
-| Logs | `hack logs --json` (Logs tab); `hack logs [--branch <b>] [--no-follow] --tail 500 --pretty` in the terminal panel |
+| Logs | `hack logs [--branch <b>] [--no-follow] --tail 500 --pretty [<service>]` in the drawer; `hack logs --json` in the Logs tab of builds without the drawer |
+| Instances | `hack ps --copies --json` |
+| Archived | stale entries from the project list; **Remove all** runs `hack projects prune` in the drawer |
 | Files | `hack files ls` / `cat` with `--json --no-interactive` (`hack.files.v1`) |
 | Env | `hack env list --json`, `hack env get <KEY>`, `hack env add ... --value-stdin` (values go on stdin, never argv) |
 | Terminal panel | `hack exec [--branch <b>] <service> -- bash` (falls back to `sh`); `hack host shell --env <overlay> --scope <scope>`; the user's login shell |

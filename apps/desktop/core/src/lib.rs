@@ -36,6 +36,7 @@ pub mod setup;
 pub mod setup_fixtures;
 pub mod setup_io;
 mod setup_login;
+pub mod sidebar;
 mod signed_docker;
 pub mod source;
 pub mod state;

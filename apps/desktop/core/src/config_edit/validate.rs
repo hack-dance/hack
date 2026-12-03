@@ -91,23 +91,33 @@ pub fn check(text: &str) -> Vec<Issue> {
                 lines: Lines::new(text),
                 root: &root,
                 issues: Vec::new(),
-                unlisted: 0,
+                kept: [0, 0],
+                unlisted: [0, 0],
             };
             match DocKind::detect(&root) {
                 DocKind::Native => checker.native(),
                 DocKind::Legacy => checker.legacy(),
             }
             let mut issues = checker.issues;
-            if checker.unlisted > 0 {
+            // One closing line per severity, so dropped hints never block
+            // Save and dropped errors always do.
+            let [errors, warnings] = checker.unlisted;
+            if errors > 0 {
                 issues.push(Issue {
                     layer: Layer::Local,
                     severity: Severity::Error,
                     path: None,
                     line: None,
-                    message: format!(
-                        "{} more problems aren't listed. Fix these first.",
-                        checker.unlisted
-                    ),
+                    message: format!("{errors} more problems aren't listed. Fix these first."),
+                });
+            }
+            if warnings > 0 {
+                issues.push(Issue {
+                    layer: Layer::Local,
+                    severity: Severity::Warning,
+                    path: None,
+                    line: None,
+                    message: format!("{warnings} more hints aren't listed."),
                 });
             }
             issues
@@ -161,13 +171,15 @@ struct Checker<'a> {
     lines: Lines<'a>,
     root: &'a Node,
     issues: Vec<Issue>,
-    /// Problems past [`MAX_ISSUES`], counted but not kept.
-    unlisted: usize,
+    /// Errors and warnings kept, up to [`MAX_ISSUES`] each.
+    kept: [usize; 2],
+    /// Errors and warnings past the cap, counted but not kept.
+    unlisted: [usize; 2],
 }
 
 /// A file can hold far more problems than anyone reads (a 4 MiB file fits
-/// over a million empty steps), so only this many are kept; the rest are
-/// counted in one closing line.
+/// over a million empty steps), so only this many errors and this many
+/// warnings are kept; the rest are counted in a closing line each.
 pub const MAX_ISSUES: usize = 200;
 
 impl Checker<'_> {
@@ -183,10 +195,12 @@ impl Checker<'_> {
         severity: Severity,
         message: impl Into<String>,
     ) {
-        if self.issues.len() >= MAX_ISSUES {
-            self.unlisted += 1;
+        let at = usize::from(severity != Severity::Error);
+        if self.kept[at] >= MAX_ISSUES {
+            self.unlisted[at] += 1;
             return;
         }
+        self.kept[at] += 1;
         let line = node.map(|node| self.lines.line(node.span.start));
         self.issues.push(Issue {
             layer: Layer::Local,
@@ -751,6 +765,27 @@ pub fn startup_process_names(root: &Node) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_past_the_cap_never_block_save() {
+        // 300 names the compiler accepts but the canonical form doesn't:
+        // hints only, so the closing line is a hint too.
+        let processes: Vec<String> = (0..300)
+            .map(|i| format!("\"p_{i}\": {{\"command\": {{\"shell\": \"x\"}}}}"))
+            .collect();
+        let text = format!(
+            "{{\"schema_version\": 1, \"host\": {{\"processes\": {{{}}}}}}}",
+            processes.join(",")
+        );
+        let issues = check(&text);
+        assert_eq!(issues.len(), MAX_ISSUES + 1);
+        assert!(
+            issues
+                .iter()
+                .all(|issue| issue.severity == Severity::Warning)
+        );
+        assert!(issues[MAX_ISSUES].message.starts_with("100 more hints"));
+    }
 
     #[test]
     fn legacy_checks_never_rescan_the_root_per_entry() {

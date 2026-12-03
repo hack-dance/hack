@@ -29,7 +29,20 @@ frames. Diagnostics must omit request and response contents.
 Both versions in Hello are inclusive u16 values. Select the highest common
 version. A peer supporting 1 and 2 uses 1 with a v1-only peer in either role.
 A v2-only peer cannot communicate with a v1-only peer. The discovery envelope
-stays stable across command versions. V1 is the only implementation today.
+stays stable across command versions. V1 and V2 are implemented; V2 gates
+optional extensions behind the u64 capability bitmask negotiated in Hello and
+Welcome.
+
+## Capabilities (v2)
+
+| Bit | Constant | Scope |
+| --- | --- | --- |
+| `1 << 0` | `CAP_BOOTSTRAP` | Mount, network, Rosetta and owner bootstrap configuration |
+| `1 << 1` | `CAP_DAEMON` | Container runtime daemon lifecycle management |
+| `1 << 2` | `CAP_SOCKETS` | Expose and mount Unix sockets across the guest boundary |
+| `1 << 3` | `CAP_MEMORY` | Native memory telemetry (`MemoryStats`) and reclaim (`MemoryReclaim`) |
+| `1 << 4` | `CAP_POWER` | Clean shutdown (`Shutdown`) and post-thaw clock sync (`SyncClock`) |
+| `1 << 5` | `CAP_FS_NOTIFY` | Host filesystem event notifications to guest invalidation |
 
 ## Requests
 
@@ -43,6 +56,10 @@ stays stable across command versions. V1 is the only implementation today.
 | 6 | Output | handle, stream byte (1 stdout, 2 stderr), unsigned 64-bit byte offset |
 | 7 | Release | handle, only after recording the terminal result |
 | 8 | List | none; inventory of unreleased jobs on this private endpoint |
+| 9 | MemoryStats | none (v2, requires `CAP_MEMORY`) |
+| 10 | MemoryReclaim | `sync_first` flag, `drop_caches` byte (0–3), `compact` flag (v2, requires `CAP_MEMORY`) |
+| 11 | Shutdown | `sync_first` flag (v2, requires `CAP_POWER`) |
+| 12 | SyncClock | `host_unix_ns` u64 (v2, requires `CAP_POWER`) |
 
 A handle contains three text fields. The boot and agent-incarnation IDs each use
 36 lowercase UUID characters with hyphens at positions 8, 13, 18 and 23
@@ -71,6 +88,10 @@ is at most 4096 bytes. Initial stdin is at most 32768 bytes.
 | 13 | Full | agent has reached its capacity |
 | 14 | Invalid | invalid request or unsupported handshake |
 | 15 | Handles | counted list of up to 16 unreleased handles, including completed jobs awaiting collection |
+| 16 | MemoryStats | `total_kib`, `available_kib`, `free_kib`, `buffers_kib`, `cached_kib`, `reclaimable_kib` (u64 each), `psi_some_avg10_x100`, `psi_full_avg10_x100` (u32 each, 0–10000) |
+| 17 | MemoryReclaimed | `reclaimed_kib` (u64), `available_after_kib` (u64) |
+| 18 | ShuttingDown | graceful guest-agent shutdown accepted |
+| 19 | ClockSynced | `guest_unix_ns` (u64) after clock synchronization |
 
 A connection failure leaves the execution outcome uncertain. Reconnect, list
 and inspect the original handle. A previous Start can arrive after a new client
@@ -80,10 +101,12 @@ The host client returns `Error::StaleHandle` before sending a handle from a
 different boot or incarnation. This consumes no channel. An `Unknown` reply
 on a negotiated session is an observation received from the peer.
 
-V1 supplies buffered commands with bounded offset reads. Interactive input,
-PTY allocation and resize, output wakeups, file-change subscriptions, time sync,
-identity selection and per-process resource limits require negotiated extensions.
-The existing guest path continues to serve callers needing those operations.
+V1 supplies buffered commands with bounded offset reads. V2 adds negotiated
+`CAP_MEMORY` (zero-fork memory telemetry and reclaim) and `CAP_POWER` (clean
+shutdown and wall-clock sync) while preserving full V1 compatibility. Other
+extensions (interactive input, PTY allocation and resize, output wakeups,
+file-change subscriptions, bootstrap and daemon control) remain gated on their
+respective capability bits.
 
 The Guest protocol CI workflow runs the locked Rust tests and the bounded
 execution model registered under tests/models/tla/guest-execution. The lockfile and ignored

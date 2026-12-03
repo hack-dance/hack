@@ -1,5 +1,5 @@
 //! Bounded binary messages for the guest agent and its host runtime client.
-//! See the crate README for the v1 field order, units, limits and transitions.
+//! See the crate README for field order, units, limits, capabilities and transitions.
 mod fields;
 use fields::*;
 use std::io::{Read, Write};
@@ -7,7 +7,20 @@ use std::io::{Read, Write};
 /// Maximum payload, excluding the four-byte network-order length.
 pub const MAX_FRAME: usize = 65536;
 /// Highest implemented command schema.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+
+/// Bootstrap configuration (mounts, networking, Rosetta, owner configuration).
+pub const CAP_BOOTSTRAP: u64 = 1 << 0;
+/// Container runtime daemon lifecycle management.
+pub const CAP_DAEMON: u64 = 1 << 1;
+/// Exposing and mounting Unix sockets across the guest boundary.
+pub const CAP_SOCKETS: u64 = 1 << 2;
+/// Native memory telemetry and reclaim RPCs (`MemoryStats`, `MemoryReclaim`).
+pub const CAP_MEMORY: u64 = 1 << 3;
+/// Clean shutdown and post-thaw wall-clock synchronization (`Shutdown`, `SyncClock`).
+pub const CAP_POWER: u64 = 1 << 4;
+/// Host filesystem event notifications to guest invalidation.
+pub const CAP_FS_NOTIFY: u64 = 1 << 5;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -211,6 +224,51 @@ macro_rules! field_doc {
     (handles) => {
         "Complete current inventory of unreleased handles."
     };
+    (total_kib) => {
+        "Total guest RAM in KiB."
+    };
+    (available_kib) => {
+        "Estimated available guest RAM in KiB."
+    };
+    (free_kib) => {
+        "Unused guest RAM in KiB."
+    };
+    (buffers_kib) => {
+        "Kernel buffer memory in KiB."
+    };
+    (cached_kib) => {
+        "Page cache memory in KiB."
+    };
+    (reclaimable_kib) => {
+        "Reclaimable kernel slab memory in KiB."
+    };
+    (psi_some_avg10_x100) => {
+        "10-second memory PSI 'some' average in hundredths of a percent (0-10000)."
+    };
+    (psi_full_avg10_x100) => {
+        "10-second memory PSI 'full' average in hundredths of a percent (0-10000)."
+    };
+    (sync_first) => {
+        "Flush dirty filesystem buffers before acting."
+    };
+    (drop_caches) => {
+        "Linux vm.drop_caches level (0 none, 1 pagecache, 2 dentries/inodes, 3 all)."
+    };
+    (compact) => {
+        "Trigger Linux vm.compact_memory after dropping caches."
+    };
+    (reclaimed_kib) => {
+        "Observed increase in available guest RAM in KiB."
+    };
+    (available_after_kib) => {
+        "Available guest RAM in KiB after reclaim."
+    };
+    (host_unix_ns) => {
+        "Host wall clock in Unix nanoseconds."
+    };
+    (guest_unix_ns) => {
+        "Guest wall clock in Unix nanoseconds after synchronization."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -254,7 +312,15 @@ messages!(Request,1;
     /// Discard a recorded result and retire the ID under the incarnation watermark.
     7=>Release{handle:Execution},
     /// List all unreleased handles owned by this agent.
-    8=>List{}
+    8=>List{},
+    /// Read guest memory and PSI telemetry (v2, requires `CAP_MEMORY`).
+    9=>MemoryStats{},
+    /// Reclaim guest page cache and slab memory (v2, requires `CAP_MEMORY`).
+    10=>MemoryReclaim{sync_first:Flag,drop_caches:DropCaches,compact:Flag},
+    /// Flush buffers and initiate graceful guest-agent shutdown (v2, requires `CAP_POWER`).
+    11=>Shutdown{sync_first:Flag},
+    /// Synchronize guest `CLOCK_REALTIME` to host Unix nanoseconds (v2, requires `CAP_POWER`).
+    12=>SyncClock{host_unix_ns:U64}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -286,8 +352,34 @@ messages!(Response,2;
     /// Invalid request or incompatible handshake.
     14=>Invalid{},
     /// Current unreleased handles, suitable for reconnect reconciliation.
-    15=>Handles{handles:Inventory}
+    15=>Handles{handles:Inventory},
+    /// Guest memory usage and fixed-point PSI averages (v2, `CAP_MEMORY`).
+    16=>MemoryStats{total_kib:U64,available_kib:U64,free_kib:U64,buffers_kib:U64,cached_kib:U64,reclaimable_kib:U64,psi_some_avg10_x100:PsiPercent,psi_full_avg10_x100:PsiPercent},
+    /// Guest memory reclaim outcome (v2, `CAP_MEMORY`).
+    17=>MemoryReclaimed{reclaimed_kib:U64,available_after_kib:U64},
+    /// Guest agent accepted shutdown and is exiting gracefully (v2, `CAP_POWER`).
+    18=>ShuttingDown{},
+    /// Guest `CLOCK_REALTIME` value after synchronization (v2, `CAP_POWER`).
+    19=>ClockSynced{guest_unix_ns:U64}
 );
+
+impl Request {
+    /// Capability bit required to send or accept this request (`0` for base v1 requests).
+    pub const fn required_capability(&self) -> u64 {
+        match self {
+            Self::Hello { .. }
+            | Self::Facts {}
+            | Self::Start { .. }
+            | Self::Inspect { .. }
+            | Self::Signal { .. }
+            | Self::Output { .. }
+            | Self::Release { .. }
+            | Self::List {} => 0,
+            Self::MemoryStats {} | Self::MemoryReclaim { .. } => CAP_MEMORY,
+            Self::Shutdown { .. } | Self::SyncClock { .. } => CAP_POWER,
+        }
+    }
+}
 
 /// Read one complete frame, distinguishing stream EOF from a truncated message.
 pub fn read_frame<T: Message>(mut stream: impl Read) -> Result<Frame<T>, Error> {

@@ -59,10 +59,32 @@ fn requests_and_replies() {
         });
     }
     check(Release { handle: handle() });
+    check(MemoryStats {});
+    for drop_caches in 0..=3 {
+        check(MemoryReclaim {
+            sync_first: drop_caches % 2 == 1,
+            drop_caches,
+            compact: drop_caches >= 2,
+        });
+    }
+    check(Shutdown { sync_first: true });
+    check(Shutdown { sync_first: false });
+    check(SyncClock {
+        host_unix_ns: 1_765_432_109_876_543_210,
+    });
     for reply in [
         Response::Welcome {
             version: 1,
             capabilities: 0,
+            max_frame: 65536,
+            max_jobs: 16,
+            output_retention: 65536,
+            boot: UUID.into(),
+            incarnation: UUID.into(),
+        },
+        Response::Welcome {
+            version: 2,
+            capabilities: CAP_MEMORY | CAP_POWER,
             max_frame: 65536,
             max_jobs: 16,
             output_retention: 65536,
@@ -96,6 +118,24 @@ fn requests_and_replies() {
         Response::Invalid {},
         Response::Handles {
             handles: vec![handle()],
+        },
+        Response::MemoryStats {
+            total_kib: 16_384_000,
+            available_kib: 12_288_000,
+            free_kib: 8_192_000,
+            buffers_kib: 512_000,
+            cached_kib: 3_072_000,
+            reclaimable_kib: 256_000,
+            psi_some_avg10_x100: 1_234,
+            psi_full_avg10_x100: 10_000,
+        },
+        Response::MemoryReclaimed {
+            reclaimed_kib: 1_048_576,
+            available_after_kib: 13_336_576,
+        },
+        Response::ShuttingDown {},
+        Response::ClockSynced {
+            guest_unix_ns: 1_765_432_109_876_543_210,
         },
     ] {
         check(reply);
@@ -332,4 +372,140 @@ fn welcome_retention_is_bounded_on_both_sides_of_the_wire() {
         frame[offset..offset + 4].copy_from_slice(&n.to_be_bytes());
         assert_eq!(read_frame::<Response>(&frame[..]).is_ok(), valid);
     }
+}
+
+#[test]
+fn v2_capabilities_version_negotiation_and_bounds() {
+    assert_eq!(VERSION, 2);
+    assert_eq!(CAP_BOOTSTRAP, 1 << 0);
+    assert_eq!(CAP_DAEMON, 1 << 1);
+    assert_eq!(CAP_SOCKETS, 1 << 2);
+    assert_eq!(CAP_MEMORY, 1 << 3);
+    assert_eq!(CAP_POWER, 1 << 4);
+    assert_eq!(CAP_FS_NOTIFY, 1 << 5);
+
+    assert_eq!(negotiate(1, 1), Some(1));
+    assert_eq!(negotiate(1, 2), Some(2));
+    assert_eq!(negotiate(2, 2), Some(2));
+    assert_eq!(negotiate(1, 9), Some(2));
+    assert_eq!(negotiate(3, 5), None);
+
+    assert_eq!(Request::List {}.required_capability(), 0);
+    assert_eq!(Request::MemoryStats {}.required_capability(), CAP_MEMORY);
+    assert_eq!(
+        Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        }
+        .required_capability(),
+        CAP_MEMORY
+    );
+    assert_eq!(
+        Request::Shutdown { sync_first: true }.required_capability(),
+        CAP_POWER
+    );
+    assert_eq!(
+        Request::SyncClock { host_unix_ns: 1 }.required_capability(),
+        CAP_POWER
+    );
+
+    // drop_caches must be strictly 0..=3 on both encode and decode.
+    for drop_caches in [4u8, 5, 127, 255] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                7,
+                true,
+                &Request::MemoryReclaim {
+                    sync_first: true,
+                    drop_caches,
+                    compact: false,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+        assert!(out.is_empty());
+
+        let mut frame = encoded(&Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        });
+        // Prefix (4) + header (7) + sync_first (1) -> drop_caches byte at index 12.
+        frame[12] = drop_caches;
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // Invalid Flag bytes in MemoryReclaim and Shutdown are refused on decode.
+    let mut reclaim = encoded(&Request::MemoryReclaim {
+        sync_first: true,
+        drop_caches: 1,
+        compact: true,
+    });
+    reclaim[11] = 2;
+    assert_eq!(read_frame::<Request>(&reclaim[..]), Err(Error::Invalid));
+    reclaim[11] = 1;
+    reclaim[13] = 2;
+    assert_eq!(read_frame::<Request>(&reclaim[..]), Err(Error::Invalid));
+
+    let mut shutdown = encoded(&Request::Shutdown { sync_first: true });
+    shutdown[11] = 2;
+    assert_eq!(read_frame::<Request>(&shutdown[..]), Err(Error::Invalid));
+
+    // PSI fixed-point percentages must be bounded to 0..=10_000 on both sides of the wire.
+    for bad_psi in [10_001u32, 100_000, u32::MAX] {
+        let stats = Response::MemoryStats {
+            total_kib: 1024,
+            available_kib: 512,
+            free_kib: 256,
+            buffers_kib: 64,
+            cached_kib: 128,
+            reclaimable_kib: 32,
+            psi_some_avg10_x100: bad_psi,
+            psi_full_avg10_x100: 0,
+        };
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 7, true, &stats), Err(Error::Invalid));
+        assert!(out.is_empty());
+
+        let mut frame = encoded(&Response::MemoryStats {
+            total_kib: 1024,
+            available_kib: 512,
+            free_kib: 256,
+            buffers_kib: 64,
+            cached_kib: 128,
+            reclaimable_kib: 32,
+            psi_some_avg10_x100: 100,
+            psi_full_avg10_x100: 50,
+        });
+        // Prefix (4) + header (7) + 6 * u64 (48) = offset 59 for psi_some, 63 for psi_full.
+        frame[59..63].copy_from_slice(&bad_psi.to_be_bytes());
+        assert_eq!(read_frame::<Response>(&frame[..]), Err(Error::Invalid));
+        frame[59..63].copy_from_slice(&100u32.to_be_bytes());
+        frame[63..67].copy_from_slice(&bad_psi.to_be_bytes());
+        assert_eq!(read_frame::<Response>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // Wire byte fixtures & Debug redaction for v2 messages.
+    assert_eq!(
+        encoded(&Request::MemoryReclaim {
+            sync_first: true,
+            drop_caches: 3,
+            compact: false,
+        }),
+        [0, 0, 0, 10, 1, 10, 1, 0, 0, 0, 7, 1, 3, 0]
+    );
+    assert_eq!(
+        encoded(&Request::SyncClock {
+            host_unix_ns: 0x0102_0304_0506_0708,
+        }),
+        [0, 0, 0, 15, 1, 12, 1, 0, 0, 0, 7, 1, 2, 3, 4, 5, 6, 7, 8]
+    );
+    assert_eq!(
+        format!("{:?}", Request::SyncClock { host_unix_ns: 42 }),
+        "SyncClock"
+    );
+    assert_eq!(format!("{:?}", Response::ShuttingDown {}), "ShuttingDown");
 }

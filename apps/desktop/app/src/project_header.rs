@@ -255,6 +255,16 @@ fn header_actions(offered: &[Action]) -> Vec<(Action, Glyph, &'static str)> {
     buttons
 }
 
+/// How fast an identity-row part gives up room when the row is too narrow:
+/// after the URL (which only takes leftover room), the state label goes
+/// first and the name and instance last.
+const SHRINK_FIRST: f32 = 6.;
+
+fn shrink_first<E: Styled>(mut element: E) -> E {
+    element.style().flex_shrink = Some(SHRINK_FIRST);
+    element
+}
+
 fn header_button(
     id: &'static str,
     glyph: Glyph,
@@ -341,6 +351,7 @@ impl HackApp {
         let url = d.url.clone().map(|u| {
             let copied = self.copied.is_some();
             let to_copy = u.clone();
+            // The URL takes what is left (Open reaches it too).
             div()
                 .flex_1()
                 .min_w_0()
@@ -379,14 +390,18 @@ impl HackApp {
             .items_center()
             .gap(space::S6)
             .px(space::S7)
+            // Name, instance and state shrink and truncate before the
+            // lifecycle actions, which always stay in reach.
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(space::S2)
                     .child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .type_step(text::HEADLINE)
                             .text_color(p.text_primary)
                             .child(d.name.clone()),
@@ -402,8 +417,8 @@ impl HackApp {
             )
             .children(project.map(|row| self.instance_switcher(row, d, ui, cx)))
             .child(
-                div()
-                    .flex_none()
+                shrink_first(div())
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(space::S4)
@@ -420,7 +435,7 @@ impl HackApp {
                     } else {
                         dot(status, ui)
                     })
-                    .child(state_label(d, restarting)),
+                    .child(div().min_w_0().truncate().child(state_label(d, restarting))),
             )
             .children(url)
             .when(d.url.is_none(), |row| row.child(div().flex_1()))
@@ -446,7 +461,7 @@ impl HackApp {
         let trigger = div()
             .id("instance-switcher")
             .h(px(28.))
-            .flex_none()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(space::S2)
@@ -457,15 +472,16 @@ impl HackApp {
             .hover(move |d| d.bg(p.surface_1))
             .type_step(text::BODY)
             .text_color(p.text_primary)
-            .child(icon(glyph, size_icon(), p.text_secondary))
-            .child(div().max_w(px(180.)).truncate().child(name))
-            .child(icon(Glyph::ChevronDown, px(12.), p.text_secondary))
+            .child(icon(glyph, size_icon(), p.text_secondary).flex_none())
+            .child(div().min_w_0().max_w(px(180.)).truncate().child(name))
+            .child(icon(Glyph::ChevronDown, px(12.), p.text_secondary).flex_none())
             .test_support()
             .into_any_element();
         let app = cx.entity().downgrade();
         let ui = ui.clone();
         let current = d.key.clone();
         Popover::new("instance-menu")
+            .min_w_0()
             .anchor(gpui_kit::Anchor::TopLeft)
             .trigger_with(move |_, _, _| trigger)
             .content(move |_, _, cx| {
@@ -1082,6 +1098,58 @@ mod tests {
             Some(crate::service_view::ServiceInfo.name()),
             "a focused service keeps its Info key"
         );
+    }
+
+    // A headless app needs GPUI's test support (the `screenshots` feature).
+    #[cfg(feature = "screenshots")]
+    #[test]
+    fn the_actions_stay_in_reach_at_the_narrowest_window() {
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{AppContext as _, WindowOptions, px};
+        use hack_desktop_core::fixtures::{self, Fixture};
+        use hack_desktop_core::source::FixtureSource;
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_kit::NoopTextSystem::new()),
+            std::sync::Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(gpui_kit::init);
+        // The window's minimum width.
+        let options = WindowOptions {
+            focus: false,
+            show: false,
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                gpui_kit::point(px(0.), px(0.)),
+                gpui_kit::size(px(760.), px(600.)),
+            ))),
+            ..WindowOptions::default()
+        };
+        let (window, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(options, cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut app = crate::view::HackApp::new(
+                            std::sync::Arc::new(FixtureSource(Fixture::FailedStart)),
+                            false,
+                            window,
+                            cx,
+                        );
+                        app.select(fixtures::selected(Fixture::FailedStart));
+                        app
+                    })
+                })
+            })
+            .expect("open a headless window");
+        let (more, width) = cx
+            .update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                (
+                    window.find("header-more".to_owned()).bounds(),
+                    window.viewport_size().width,
+                )
+            })
+            .unwrap();
+        assert!(more.right() <= width, "{more:?} past {width:?}");
     }
 
     #[test]

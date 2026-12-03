@@ -139,8 +139,10 @@ const LEGACY_STAGES: [&str; 4] = [
 ];
 
 /// Checks run on every refresh, so for a large file each lookup stays
-/// cheap: lines come from an index, and native members are checked through
-/// the nodes already in hand, never by resolving their path again.
+/// cheap: lines come from an index, and entries are checked through the
+/// nodes already in hand. An issue never resolves its path from the root,
+/// which would rescan every top-level key once per issue; the root is
+/// searched only a fixed number of times, for the sections themselves.
 struct Checker<'a> {
     lines: Lines<'a>,
     root: &'a Node,
@@ -148,18 +150,9 @@ struct Checker<'a> {
 }
 
 impl Checker<'_> {
-    fn error(&mut self, path: JsonPath, message: impl Into<String>) {
-        self.issue(path, Severity::Error, message);
-    }
-
     /// An error at `path`, whose node (if it exists) the caller holds.
     fn error_at(&mut self, path: JsonPath, node: Option<&Node>, message: impl Into<String>) {
         self.issue_at(path, node, Severity::Error, message);
-    }
-
-    fn issue(&mut self, path: JsonPath, severity: Severity, message: impl Into<String>) {
-        let root = self.root;
-        self.issue_at(path.clone(), root.get(&path), severity, message);
     }
 
     fn issue_at(
@@ -413,7 +406,7 @@ impl Checker<'_> {
                 let path = stage.index(index);
                 if let Kind::String(command) = &step.kind {
                     if command.trim().is_empty() {
-                        self.error(path, "Add a command.");
+                        self.error_at(path, Some(step), "Add a command.");
                     }
                     continue;
                 }
@@ -423,7 +416,7 @@ impl Checker<'_> {
                             .as_str()
                             .is_some_and(|command| command.trim().is_empty())
                     {
-                        self.error(path.key(key), "Add a command.");
+                        self.error_at(path.key(key), Some(command), "Add a command.");
                     }
                 }
                 self.ports(
@@ -458,15 +451,15 @@ impl Checker<'_> {
         }
         self.process_names();
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
-        let count = self.root.get(&helpers).map_or(0, |node| node.items().len());
-        for index in 0..count {
+        let root = self.root;
+        let items = root.get(&helpers).map(Node::items).unwrap_or_default();
+        for (index, helper) in items.iter().enumerate() {
             let path = helpers.index(index);
-            let root = self.root;
-            self.port(&path.key("port"), root.get(&path.key("port")));
-            if let Some(command) = self.root.get(&path.key("command"))
+            self.port(&path.key("port"), helper.get(&JsonPath::parse("/port")));
+            if let Some(command) = helper.get(&JsonPath::parse("/command"))
                 && command.items().is_empty()
             {
-                self.error(path.key("command"), "Add a command.");
+                self.error_at(path.key("command"), Some(command), "Add a command.");
             }
         }
     }
@@ -725,6 +718,27 @@ pub fn startup_process_names(root: &Node) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_checks_never_rescan_the_root_per_entry() {
+        // Many top-level keys, then many helpers and steps with problems:
+        // each issue uses the node in hand, not a lookup from the root.
+        let n = 60_000;
+        let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+        let helpers: Vec<&str> = vec!["{\"port\": 0, \"command\": []}"; n];
+        let steps: Vec<&str> = vec!["\" \""; n];
+        let text = format!(
+            "{{{}, \"lifecycle\": {{\"sharedHelpers\": [{}], \"up\": {{\"before\": [{}]}}}}}}",
+            keys.join(","),
+            helpers.join(","),
+            steps.join(",")
+        );
+        let started = std::time::Instant::now();
+        let issues = check(&text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(issues.len(), 3 * n);
+        assert!(issues.iter().all(|issue| issue.line == Some(1)));
+    }
 
     #[test]
     fn native_checks_scale_with_the_file() {

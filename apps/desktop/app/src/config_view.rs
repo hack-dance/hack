@@ -1534,14 +1534,14 @@ impl HackApp {
         };
         let kind = DocKind::detect(&root);
         let section = pane.section;
+        // One line index per render: many keys never mean a rescan each.
+        let lines = json::Lines::new(buffer.draft());
         let members: Vec<(String, String, usize)> = if section == Section::Overview {
             Section::EDITABLE[1..]
                 .iter()
                 .map(|section| {
                     let keys = sections::keys(&root, *section);
-                    let line = keys
-                        .first()
-                        .map(|member| json::line_col(buffer.draft(), member.key_span.start).0);
+                    let line = keys.first().map(|member| lines.line(member.key_span.start));
                     let summary = if keys.is_empty() {
                         if *section == Section::Services && kind == DocKind::Legacy {
                             "in docker-compose.yml".to_owned()
@@ -1564,12 +1564,25 @@ impl HackApp {
                     (
                         member.key.clone(),
                         value_summary(&member.value),
-                        json::line_col(buffer.draft(), member.key_span.start).0,
+                        lines.line(member.key_span.start),
                     )
                 })
                 .collect()
         };
-        let issues = pane.all_issues();
+        // Each top-level key's first error, found once per render.
+        let mut problems: HashMap<String, Issue> = HashMap::new();
+        if section != Section::Overview {
+            for issue in pane.all_issues() {
+                if issue.severity != Severity::Error {
+                    continue;
+                }
+                if let Some(json::Segment::Key(key)) =
+                    issue.path.as_ref().and_then(|path| path.0.first())
+                {
+                    problems.entry(key.clone()).or_insert(issue);
+                }
+            }
+        }
         let mut rows = div().flex().flex_col();
         if members.is_empty() {
             rows = rows.child(
@@ -1579,18 +1592,7 @@ impl HackApp {
             );
         }
         for (index, (label, summary, line)) in members.into_iter().enumerate() {
-            let problem = (section != Section::Overview)
-                .then(|| {
-                    issues.iter().find(|issue| {
-                        issue.severity == Severity::Error
-                            && matches!(
-                                issue.path.as_ref().and_then(|path| path.0.first()),
-                                Some(json::Segment::Key(key)) if *key == label
-                            )
-                    })
-                })
-                .flatten()
-                .cloned();
+            let problem = problems.get(&label).cloned();
             let jump = problem
                 .as_ref()
                 .and_then(|issue| issue.line)

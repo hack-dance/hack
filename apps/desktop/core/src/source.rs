@@ -3230,7 +3230,7 @@ fn native_project_file(dir: &Path) -> Option<PathBuf> {
 /// read `schema_version`; an older selected CLI treats it as a legacy file and
 /// keeps searching ancestors. Where that difference could pick another
 /// project, this fails closed: such a root is accepted only with no ancestor
-/// Compose project, and such an ancestor never serves as a boundary.
+/// project of any kind, and such an ancestor never serves as a boundary.
 fn cli_selects_exactly(root: &Path) -> bool {
     let native = |d: &Path| d.join(".hack/hack.project.json").exists();
     let config_native = |d: &Path| !native(d) && native_project_file(d).is_some();
@@ -3245,7 +3245,8 @@ fn cli_selects_exactly(root: &Path) -> bool {
     }
     for a in root.ancestors().skip(1) {
         if native(a) {
-            return true;
+            // An older CLI skips a config-only root and selects this ancestor.
+            return !config_root;
         }
         if config_native(a) {
             return false;
@@ -5972,6 +5973,12 @@ echo '{"ok":true,"data":{"copies":[{"checkout":{"name":"shop","root":"/work/shop
                 || a.join(".hack/hack.config.json").exists()
         });
         assert_eq!(cli_selects_exactly(&real_free), !ancestor_project);
+        // A config-only root below a hack.project.json ancestor refuses.
+        let native_parent = b.join("native-parent");
+        write(&native_parent, ".hack/hack.project.json", "{}");
+        let config_child = native_parent.join("config-child");
+        write(&config_child, ".hack/hack.config.json", native_config);
+        assert!(!cli_selects_exactly(&config_child));
         let boundary = grand.join("boundary");
         write(&boundary, ".hack/hack.project.json", "{}");
         let below = boundary.join("below");

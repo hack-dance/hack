@@ -25,6 +25,7 @@ import {
   readNativeConfigInput,
 } from "../lib/native-config-compiler.ts";
 import { validateNativeProject } from "../lib/native-project-validation.ts";
+import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { readProjectConfigInDirectory } from "../lib/project.ts";
 import { discoverProjectInputs } from "../lib/project-input-selection.ts";
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
@@ -134,17 +135,14 @@ export const configValidateCommand = withHandler(
               profiles,
               signal: controller.signal,
             });
+      const engine = result.ok
+        ? await validatedEngine({ file, startDir })
+        : undefined;
       // A tag or repository digest is valid authored configuration for Compose,
       // but the explicitly selected native consumer refuses it at plan and serve.
       if (
         result.ok &&
-        (file === undefined
-          ? (
-              await resolveCliEngine({
-                selectProject: () => selectEngineProject({ cwd: startDir }),
-              })
-            ).engine
-          : activeRuntimeEngine().engine) === "native" &&
+        engine === "native" &&
         !nativeConsumerAdmitsImages(result.plan)
       ) {
         throw new NativeConfigCompilerError(
@@ -153,6 +151,9 @@ export const configValidateCommand = withHandler(
         );
       }
       renderValidationResult({ result, json: args.options.json === true });
+      if (result.ok && file === undefined && !args.options.json) {
+        await reportSettingsNotApplied({ startDir, engine });
+      }
       return result.ok ? 0 : 1;
     } catch (error: unknown) {
       const failure =
@@ -177,6 +178,39 @@ export const configValidateCommand = withHandler(
     }
   }
 );
+
+/** The engine the validated project runs on: its selection, or the active one for --file. */
+async function validatedEngine(opts: {
+  readonly file: string | undefined;
+  readonly startDir: string;
+}): Promise<string | undefined> {
+  if (opts.file !== undefined) {
+    return activeRuntimeEngine().engine;
+  }
+  return (
+    await resolveCliEngine({
+      selectProject: () => selectEngineProject({ cwd: opts.startDir }),
+    })
+  ).engine;
+}
+
+/** Settings the discovered native-format project sets but does not apply yet. */
+async function reportSettingsNotApplied(opts: {
+  readonly startDir: string;
+  readonly engine: string | undefined;
+}): Promise<void> {
+  const selected = await discoverProjectInputs({
+    startDir: opts.startDir,
+  }).catch(() => null);
+  if (selected?.kind !== "native") {
+    return;
+  }
+  await warnNativeSettingsNotApplied({
+    projectRoot: selected.projectRoot,
+    backend: opts.engine === "native" ? "native" : "compose",
+    warn: (line) => process.stdout.write(`${line}\n`),
+  });
+}
 
 async function validatePatchWhenRequested(
   cwd: string,

@@ -165,6 +165,7 @@ import {
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
 import { renderNativeEnvironmentNameError } from "./native-environment-name-error.ts";
 import { nativeFilePlanningRequired } from "./native-file-plan-protocol.ts";
+import { warnNativeSettingsNotApplied } from "./native-settings-not-applied.ts";
 import {
   canPrintStartSelection,
   scopedHackCommand,
@@ -2714,16 +2715,22 @@ async function dispatchNativeComposeCommand(
   if (!selected) {
     return null;
   }
+  const composeBackend = isComposeBackend();
   const warnLocalDirectories = async () => {
     if (options.operation === "up" || options.operation === "restart") {
+      const warn = (line: string) => process.stderr.write(`${line}\n`);
       await warnLocalDirectoriesNotApplied({
         projectRoot: selected.projectRoot,
         kind: "authored or imported",
-        warn: (line) => process.stderr.write(`${line}\n`),
+        warn,
+      });
+      await warnNativeSettingsNotApplied({
+        projectRoot: selected.projectRoot,
+        backend: composeBackend ? "compose" : "native",
+        warn,
       });
     }
   };
-  const composeBackend = isComposeBackend();
   if (composeBackend && options.composeUsageRefusal !== undefined) {
     throw new CliUsageError(options.composeUsageRefusal);
   }

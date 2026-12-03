@@ -739,9 +739,9 @@ pub fn duplicate(root: &Node, step: &Step, taken: &[String]) -> Option<(Op, Json
     let name = (1..)
         .map(|n| {
             if n == 1 {
-                format!("{base}-copy")
+                fitted(&base, "-copy")
             } else {
-                format!("{base}-copy-{n}")
+                fitted(&base, &format!("-copy-{n}"))
             }
         })
         .find(|name| !taken.contains(name))?;
@@ -808,9 +808,9 @@ pub fn move_to(
     let name = (1..)
         .map(|n| {
             if n == 1 {
-                base.clone()
+                fitted(&base, "")
             } else {
-                format!("{base}-{n}")
+                fitted(&base, &format!("-{n}"))
             }
         })
         .find(|name| !others.contains(&name))?;
@@ -878,6 +878,21 @@ pub fn siblings(root: &Node, step: &Step) -> usize {
         .parent()
         .and_then(|(array, _)| root.get(&array))
         .map_or(0, |array| array.items().len())
+}
+
+/// The native compiler's name length limit.
+const NAME_MAX: usize = 63;
+
+/// `base` plus `suffix`, shortening `base` so the whole name stays within the
+/// native name limit (and doesn't end in a separator).
+fn fitted(base: &str, suffix: &str) -> String {
+    let room = NAME_MAX.saturating_sub(suffix.len());
+    let mut cut = base.len().min(room);
+    while cut > 0 && !base.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head = base[..cut].trim_end_matches(['-', '_', '.']);
+    format!("{head}{suffix}")
 }
 
 /// Every step name in use, for uniqueness checks.
@@ -1341,6 +1356,25 @@ mod tests {
             json::parse(&out).unwrap().to_value()["host"]["processes"]["p"]["singleton"]["ports"],
             json!([4020, 4011])
         );
+    }
+
+    #[test]
+    fn generated_names_stay_within_the_native_limit() {
+        let long = "a".repeat(60);
+        let text = format!(
+            r#"{{"schema_version": 1, "host": {{"up": {{"before": [{{"name": "{long}", "command": {{"shell": "x"}}}}]}}}}}}"#
+        );
+        let tree = root(&text);
+        let steps = read(&tree, DocKind::Native);
+        let (op, _) = duplicate(&tree, &steps[0], &names(&steps)).unwrap();
+        let value = json::parse(&apply(&text, &[op])).unwrap().to_value();
+        let copy = value["host"]["up"]["before"][1]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(copy.len() <= 63 && copy.ends_with("-copy"), "{copy}");
+        assert!(crate::config_edit::validate::compiler_name(&copy));
+        assert_eq!(fitted("ab-", "-copy"), "ab-copy");
     }
 
     #[test]

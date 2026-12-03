@@ -127,6 +127,9 @@ test("hack status under native selection observes the cwd project like native ps
   const parsed = JSON.parse(out) as {
     ok: boolean;
     data: NativeProjectPsResult & {
+      readonly engine: string;
+      readonly engine_source: string;
+      readonly provider: string | null;
       readonly autostart: unknown;
       readonly autostart_global: unknown;
     };
@@ -134,6 +137,9 @@ test("hack status under native selection observes the cwd project like native ps
   expect(parsed.ok).toBe(true);
   expect(parsed.data).toEqual({
     ...observed,
+    engine: "native",
+    engine_source: "default",
+    provider: null,
     autostart_global: serializeAutostartGlobal(
       getDefaultAutostartGlobal(),
       false
@@ -224,6 +230,9 @@ test("hack status under native selection dispatches a native-authored project li
     json: true,
     authored: async (input) => {
       expect(await input.statusMetadata?.()).toEqual({
+        engine: "native",
+        engine_source: "default",
+        provider: null,
         autostart: serializeProjectAutostart(undefined),
         autostart_global: serializeAutostartGlobal(
           getDefaultAutostartGlobal(),

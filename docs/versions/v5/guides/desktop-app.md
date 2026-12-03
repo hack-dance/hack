@@ -4,10 +4,9 @@ The Hack desktop app is a window over the `hack` CLI. It shows every project on
 your machine, its state and its services, and it gives you buttons for the
 commands you run most.
 
-It is an **unsupported preview**. No Hack release or installer includes it, and
-you do not need it to use Hack. To try it, build it from the repository; see
-[the app's README](https://github.com/hack-dance/hack/blob/next/apps/desktop/README.md).
-It needs macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
+It is an **unsupported preview**, and you do not need it to use Hack.
+It runs on macOS 15 or newer, or Linux with Wayland or X11 and Vulkan.
+[Download and install Hack Desktop](./install-desktop.md).
 
 ## What it is
 
@@ -71,7 +70,7 @@ starts fresh each time you open the app or switch CLI installations.
 The app looks for two installs:
 
 - stable `hack` on your `PATH`;
-- the `hack-next` [native preview](../install.md#try-the-native-preview)
+- the `hack-next` [prerelease](../../guides/candidate-install.md)
   channel, on your `PATH` or at `~/.hack-next/bin/hack-next`.
 
 It offers only an install that no other user on the machine can change. Among
@@ -83,7 +82,7 @@ compatible install was confirmed. If no CLI was found, use **Set up Hack** in
 the main pane to check your install.
 
 The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
-and reads that one. This matters with the preview channel: `hack-next` keeps its own
+and reads that one. This matters with the prerelease channel: `hack-next` keeps its own
 `hackd` and its own project list, apart from stable. If the app shows no
 projects, check which CLI the status bar names.
 

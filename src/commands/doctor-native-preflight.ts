@@ -30,14 +30,9 @@ import { findProjectContext, readProjectConfig } from "../lib/project.ts";
 import { resolveProjectEnvSelection } from "../lib/project-env-config.ts";
 import { ProjectInputSelectionError } from "../lib/project-input-selection.ts";
 
-/**
- * The native runtime for the review half. Preflight is useful before a
- * candidate is installed, so native selection is optional here: without it
- * only the CLI's own checks run. A selection without a candidate is reported
- * as such, never treated as "not selected".
- */
+/** A configured engine without an available runtime is a partial review. */
 function selectedRuntime(
-  env: Readonly<Record<string, string | undefined>>
+  env?: Readonly<Record<string, string | undefined>>
 ): NativeRuntimeSelection | "incomplete" | null {
   try {
     return resolveNativeRuntimeSelection(env);
@@ -251,7 +246,7 @@ export async function collectProjectNativePreflight(opts: {
         shellEnv: env,
       })
     ).profiles,
-    runtime: opts.runtimeReview === false ? null : selectedRuntime(env),
+    runtime: opts.runtimeReview === false ? null : selectedRuntime(opts.env),
   });
   return report;
 }

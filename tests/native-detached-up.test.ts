@@ -21,8 +21,8 @@ import { renderNativeHotReloadNotice } from "../src/backends/native-hot-reload-n
 import { nativeRunMappingPath } from "../src/backends/native-project-run.ts";
 import { NATIVE_IDLE_POOL_RESTART_NOTICE } from "../src/backends/native-project-source-preflight.ts";
 import {
-  NATIVE_PROVIDER_PIN_MESSAGE,
   nativeIdlePoolNote,
+  nativeProviderPinMessage,
 } from "../src/backends/native-runtime-client.ts";
 import {
   retireNativeOwnerStderr,
@@ -314,7 +314,7 @@ for (const mode of [
           error: { code: "E_STARTUP_INCOMPLETE" },
         });
         expect(result.error.message).toContain("provider_pin_changed");
-        expect(result.error.message).toContain(NATIVE_PROVIDER_PIN_MESSAGE);
+        expect(result.error.message).toContain(nativeProviderPinMessage());
         expect(stdout).not.toContain("synthetic-private-value");
       } else {
         expect(code).not.toBe(0);

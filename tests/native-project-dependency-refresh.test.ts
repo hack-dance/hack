@@ -9,8 +9,8 @@ import {
   saveNativeProjectRun,
 } from "../src/backends/native-project-run.ts";
 import {
-  NATIVE_PROVIDER_PIN_MESSAGE,
   NativeRuntimeRequestError,
+  nativeProviderPinMessage,
 } from "../src/backends/native-runtime-client.ts";
 import { expectClosedRefusal } from "./helpers/closed-refusal.ts";
 
@@ -75,7 +75,7 @@ test("dependency refresh preserves the provider pin refusal before exec can be r
   } catch (error) {
     expect(error).toBeInstanceOf(NativeRuntimeRequestError);
     expect(error).toMatchObject({ nativeCode: "provider_pin_changed" });
-    expect(String(error)).toContain(NATIVE_PROVIDER_PIN_MESSAGE);
+    expect(String(error)).toContain(nativeProviderPinMessage());
     expect(String(error)).not.toContain("private runtime text");
   }
   expect(calls).toBe(1);

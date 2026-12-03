@@ -1,23 +1,17 @@
 # Prepare the native runtime
 
 The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
-runtime with `hack-next native setup`. Setup success does not prove that a VM
+runtime with `hack native setup`. Setup success does not prove that a VM
 or your application works. Use a disposable project and synthetic data. Read
 [the limits](limits.md) first.
 
-After [installing `hack-next`](../install.md#try-the-native-preview), use the
-same launcher for setup and project commands. It selects the receipt-owned
-native home:
-
-```sh
-CANDIDATE="$HOME/.hack-next/bin/hack-next"
-unset HACK_RUNTIME_BACKEND HACK_NATIVE_HOME
-"$CANDIDATE" native setup
-```
+The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
+includes the native executor and VM provider. Run `hack native setup` to
+prepare your native runtime home.
 
 Setup lists the pinned files, exact compressed sizes, source hosts, hashes and
-destinations before asking once for consent. It downloads and verifies the
-provider, engine, guest network tools, [image builder](#the-image-builder) and Caddy.
+destinations before asking once for consent. It verifies the bundled VM provider and downloads and verifies the engine,
+guest network tools, [image builder](#the-image-builder) and Caddy.
 It prepares the first three in staging and publishes them together, then adds
 the image builder and Caddy, and ends with the development-profile probe. Noninteractive
 `up` refuses until setup is complete. Interactive `up` can offer the same
@@ -25,7 +19,7 @@ consent and continue after success.
 Setup needs no administrator password or keychain access and ignores proxy
 settings; use the offline form below on networks that require a proxy.
 
-For scripts, run `"$CANDIDATE" native setup --accept-downloads --json`; JSON
+For scripts, run `hack native setup --accept-downloads --json`; JSON
 never prompts and passes the setup result through unchanged. A noninteractive run
 needing preparation refuses with `E_INTERACTIVE_REQUIRED` without that consent.
 A complete matching installation is verified and reused without prompting or
@@ -51,9 +45,23 @@ existing input set. Run `native setup --accept-downloads` to add Caddy later.
 
 Run setup from a Compose project in a terminal to grant its directory to the VM.
 Setup asks separately before creating the first machine settings file. A source
-share includes ignored files. For a second folder, stop the projects using the
-pool, start the second project, then start the first again. Both roots are then
-mounted on the same boot. If the two projects need more bridge sockets than the
+share includes ignored files.
+
+To run several granted checkouts together, prepare their folders before the next
+boot. Once the first project has created the development pool, run ordinary
+`down` in each running project to keep its data. Then, for each additional root:
+
+```sh
+"$CANDIDATE" native prepare-share --path "$PROJECT_B"
+"$CANDIDATE" native prepare-share --path "$PROJECT_C"
+```
+
+The first missing folder stops the pool if it is running and idle. Subsequent
+folders are added while it is stopped. Preparing a folder starts no services or
+hooks. A folder already in the share set can be prepared again while its peers
+are running. Start the prepared projects in any order with `up -d`; they can
+use the same boot. Adding an unprepared folder while a peer runs still requires
+a stop. If the two projects need more bridge sockets than the
 pool has free, stop a project using those sockets with `down`. Stopping a
 project releases its slots. It cannot increase the total number of sockets the
 pool was created with. A project that exceeds that total needs fewer routes or
@@ -72,7 +80,7 @@ nothing and prints one line saying that the image builder is not installed. To
 add it, give the download consent:
 
 ```sh
-"$CANDIDATE" native setup --accept-downloads
+hack native setup --accept-downloads
 ```
 
 On such a home this adds the pinned builder and Caddy if missing. The provider, engine and
@@ -100,7 +108,7 @@ record `.hack-local/providers/buildx.json`). Remove them, then run
 Supply all three inputs from the matching pinned release:
 
 ```sh
-"$CANDIDATE" native setup \
+hack native setup \
   --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools
@@ -110,7 +118,7 @@ To prepare the image builder too, add the pinned `buildx` release file that
 `provider-pins.json` names:
 
 ```sh
-"$CANDIDATE" native setup \
+hack native setup \
   --archive /absolute/smolvm.tar.gz \
   --engine-archive /absolute/docker.tgz \
   --network-tools-directory /absolute/network-tools \

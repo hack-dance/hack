@@ -19,6 +19,7 @@ import {
 } from "../src/backends/native-authored-storage-tool.ts";
 import { nativeCandidateMcpPayload } from "../src/mcp/candidate-payload.ts";
 import { buildPrereleaseManager } from "./build-prerelease-manager.ts";
+import { desktopReleaseAssets } from "./desktop-release-assets.ts";
 import {
   BOOTSTRAP_ASSET,
   INSTALLER_SUMS,
@@ -1339,7 +1340,7 @@ export async function renderChecksums({
 }
 
 /**
- * Every asset a release uploads: the macOS set, the Linux set, then the
+ * The CLI assets: the macOS set, the Linux set, then the
  * metadata that names every platform in both.
  */
 export function releaseAssets(plan: PrereleasePlan): string[] {
@@ -1618,13 +1619,21 @@ async function verifyOrPublish(plan: PrereleasePlan, publish: boolean) {
   if (publish) {
     const output = resolve(env("HACK_PRERELEASE_OUTPUT"));
     await verifyReleaseAssets({ plan, output, linux: true });
+    const desktop = env("HACK_PRERELEASE_DESKTOP_ASSETS");
+    const downloads = await desktopReleaseAssets({
+      root: desktop,
+      version: plan.version,
+    });
+    for (const name of downloads) {
+      await copyFile(join(desktop, name), join(output, name));
+    }
     await publishDraft({
       api: publication,
       tag: plan.tag,
       sha: plan.source_revision,
       title: `Hack ${plan.version}`,
       notes: prereleaseNotes(plan),
-      names: releaseAssets(plan),
+      names: [...releaseAssets(plan), ...downloads],
       output,
     });
   }

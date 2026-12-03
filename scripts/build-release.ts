@@ -12,11 +12,23 @@ import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
 import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
 
+const NATIVE_RELEASE_EXECUTABLES = [
+  "hack-native",
+  "hack-relay-guest",
+  "hack-storage-root-witness",
+] as const;
+const NATIVE_RELEASE_DATA = [
+  "native-storage-tool.json",
+  "provider-pins.json",
+  "native-provider.tar.gz",
+] as const;
+
 interface BuildArgs {
   readonly outDirRaw: string | null;
   readonly versionOverride: string | null;
   readonly skipTests: boolean;
   readonly noClean: boolean;
+  readonly nativeBundle: string | null;
 }
 
 interface ParseOk {
@@ -63,6 +75,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
       `Unsupported platform/arch: ${process.platform}/${process.arch}\n`
     );
     return 1;
+  }
+
+  if (
+    args.nativeBundle &&
+    (target.platform !== "darwin" || target.arch !== "arm64")
+  ) {
+    throw new Error("--native-bundle requires Apple Silicon macOS.");
   }
 
   const releaseDirName = `hack-${version}-release`;
@@ -189,12 +208,25 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
   });
 
   const installScriptPath = resolve(releaseDir, "install.sh");
-  await Bun.write(installScriptPath, renderInstallScript());
+  await Bun.write(
+    installScriptPath,
+    renderInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: installScriptPath });
 
   const slimInstallScriptPath = resolve(releaseDir, "install-codex-slim.sh");
-  await Bun.write(slimInstallScriptPath, renderCodexSlimInstallScript());
+  await Bun.write(
+    slimInstallScriptPath,
+    renderCodexSlimInstallScript({ nativeBundle: args.nativeBundle !== null })
+  );
   await chmodExecutable({ path: slimInstallScriptPath });
+
+  if (args.nativeBundle) {
+    await stageNativeRelease({
+      bundle: resolve(args.nativeBundle),
+      releaseDir,
+    });
+  }
 
   const tarballPath = await writeReleaseArchive({
     releaseRoot,
@@ -246,6 +278,7 @@ function parseArgs({
   let versionOverride: string | null = null;
   let skipTests = false;
   let noClean = false;
+  let nativeBundle: string | null = null;
 
   for (const arg of argv) {
     if (arg === "--skip-tests") {
@@ -254,6 +287,13 @@ function parseArgs({
     }
     if (arg === "--no-clean") {
       noClean = true;
+      continue;
+    }
+    if (arg.startsWith("--native-bundle=")) {
+      nativeBundle = arg.slice("--native-bundle=".length);
+      if (!nativeBundle) {
+        return { ok: false, message: "Invalid --native-bundle (empty)" };
+      }
       continue;
     }
     if (arg.startsWith("--out=")) {
@@ -280,7 +320,7 @@ function parseArgs({
           "",
           "Usage:",
           "  bun run scripts/build-release.ts [--out=dist/release] [--version=X.Y.Z]",
-          "                                   [--skip-tests] [--no-clean]",
+          "                                   [--skip-tests] [--no-clean] [--native-bundle=<dir>]",
           "",
         ].join("\n"),
       };
@@ -290,8 +330,26 @@ function parseArgs({
 
   return {
     ok: true,
-    args: { outDirRaw, versionOverride, skipTests, noClean },
+    args: { outDirRaw, versionOverride, skipTests, noClean, nativeBundle },
   };
+}
+
+async function stageNativeRelease(opts: {
+  readonly bundle: string;
+  readonly releaseDir: string;
+}): Promise<void> {
+  const nativeDir = resolve(opts.releaseDir, "assets/native");
+  await ensureDir(nativeDir);
+  await chmod(nativeDir, 0o700);
+  for (const name of [...NATIVE_RELEASE_EXECUTABLES, ...NATIVE_RELEASE_DATA]) {
+    const to = resolve(nativeDir, name);
+    await copyFile({ from: resolve(opts.bundle, name), to });
+    if (name === "hack-storage-root-witness") {
+      await chmod(to, 0o500);
+    } else if (name === "hack-native" || name === "hack-relay-guest") {
+      await chmodExecutable({ path: to });
+    }
+  }
 }
 
 async function run({
@@ -391,7 +449,67 @@ function installExecutableFunction(): readonly string[] {
   ];
 }
 
-export function renderInstallScript(): string {
+/**
+ * Copy the bundled assets into the install directory.
+ *
+ * With a native bundle, `assets/native` is installed file by file instead of by
+ * the recursive copy. A reinstall must replace `hack-storage-root-witness`,
+ * which is installed without owner write permission, and may run while the
+ * previous `hack-native` is still executing. Each file is staged beside its
+ * destination with the source mode and renamed into place, so the copy never
+ * opens an installed file for writing and a running runtime keeps its old file.
+ * The native directory is flat by construction (`stageNativeRelease`); anything
+ * else in it fails the install instead of being copied half-way.
+ */
+function installAssetsLines(opts: {
+  readonly nativeBundle: boolean;
+}): readonly string[] {
+  if (!opts.nativeBundle) {
+    return [
+      'if [ -d "$ASSETS_DIR" ]; then',
+      '  mkdir -p "$INSTALL_ASSETS"',
+      '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
+      "fi",
+    ];
+  }
+  return [
+    "install_native_assets() {",
+    '  local source="$ASSETS_DIR/native"',
+    '  local dest="$INSTALL_ASSETS/native"',
+    "  local entry name staged",
+    '  mkdir -p "$dest"',
+    '  chmod 700 "$dest"',
+    '  for entry in "$source"/*; do',
+    '    name="$(basename "$entry")"',
+    '    if [ -L "$entry" ] || [ ! -f "$entry" ]; then',
+    '      echo "Unexpected native asset: $name" >&2',
+    "      return 1",
+    "    fi",
+    '    staged="$(mktemp "$dest/.$name.XXXXXX")"',
+    '    if cp -p "$entry" "$staged" && mv -f "$staged" "$dest/$name"; then',
+    "      continue",
+    "    fi",
+    '    rm -f "$staged"',
+    '    echo "Failed to install $dest/$name" >&2',
+    "    return 1",
+    "  done",
+    "}",
+    "",
+    'if [ -d "$ASSETS_DIR" ]; then',
+    '  mkdir -p "$INSTALL_ASSETS"',
+    '  for entry in "$ASSETS_DIR"/* "$ASSETS_DIR"/.[!.]*; do',
+    '    [ -e "$entry" ] || continue',
+    '    [ "$(basename "$entry")" = native ] && continue',
+    '    cp -R "$entry" "$INSTALL_ASSETS/"',
+    "  done",
+    "  install_native_assets",
+    "fi",
+  ];
+}
+
+export function renderInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -408,10 +526,7 @@ export function renderInstallScript(): string {
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$INSTALL_BIN/hack"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -520,7 +635,9 @@ export function renderInstallScript(): string {
   ].join("\n");
 }
 
-export function renderCodexSlimInstallScript(): string {
+export function renderCodexSlimInstallScript(
+  opts: { readonly nativeBundle?: boolean } = {}
+): string {
   return [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
@@ -539,10 +656,7 @@ export function renderCodexSlimInstallScript(): string {
     'install_executable "$ROOT/hack-lifecycle-supervisor" "$INSTALL_BIN/hack-lifecycle-supervisor"',
     'install_executable "$ROOT/hack" "$REAL_BIN"',
     "",
-    'if [ -d "$ASSETS_DIR" ]; then',
-    '  mkdir -p "$INSTALL_ASSETS"',
-    '  cp -R "$ASSETS_DIR/." "$INSTALL_ASSETS"',
-    "fi",
+    ...installAssetsLines({ nativeBundle: opts.nativeBundle === true }),
     "",
     'if [ -d "$BINARIES_DIR" ]; then',
     '  mkdir -p "$INSTALL_ASSETS/binaries"',
@@ -727,6 +841,24 @@ function resolveTarget(): ReleaseTarget | null {
   }
 
   return { platform, arch };
+}
+
+/** Recreate the stable archive after signing the staged Apple Silicon files. */
+export async function finalizeStableNativeArchive(
+  releaseRoot: string,
+  version: string
+): Promise<void> {
+  const target = resolveTarget();
+  if (!target || target.platform !== "darwin" || target.arch !== "arm64") {
+    throw new Error(
+      "Finalizing a stable native archive requires Apple Silicon macOS."
+    );
+  }
+  await writeReleaseArchive({
+    releaseRoot: resolve(releaseRoot),
+    version,
+    target,
+  });
 }
 
 /** Preserve the archive contract used by installed v4 updaters. Tests exercise

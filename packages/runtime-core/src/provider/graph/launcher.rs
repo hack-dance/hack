@@ -8,19 +8,37 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 #[cfg(feature = "environment-launcher")]
+fn current_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/environment-launcher"));
+        format!("{:x}", crate::Hex(Sha256::digest(bytes)))
+    })
+}
+#[cfg(feature = "environment-launcher")]
 pub(super) fn current_source() -> String {
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/environment-launcher"));
-    format!(
-        "/storage/hack-environment-launcher/{:x}",
-        crate::Hex(Sha256::digest(bytes))
-    )
+    format!("/storage/hack-environment-launcher/{}", current_hash())
 }
 #[cfg(feature = "environment-launcher")]
 pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
-    let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/environment-launcher"));
-    let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
-    let input = transport(bytes)?;
-    let output = engine.guest().execute(PUBLISH, &[&hash], Some(&input))?;
+    static INPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let hash = current_hash();
+    let input = INPUT.get_or_init(|| {
+        let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/environment-launcher"));
+        use std::io::Write;
+        let mut compressed =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(bytes).expect("in-memory gzip write");
+        base64::engine::general_purpose::STANDARD
+            .encode(compressed.finish().expect("in-memory gzip finish"))
+    });
+    if input.len() > 56 * 1024 {
+        return Err(error(
+            "environment_launcher_budget",
+            "Compressed launcher exceeds the bounded transport profile.",
+        ));
+    }
+    let output = engine.guest().execute(PUBLISH, &[hash], Some(input))?;
     if output != "launcher-ready-v1\n" {
         return Err(error(
             "environment_launcher",
@@ -29,7 +47,7 @@ pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
     }
     Ok(current_source())
 }
-#[cfg(feature = "environment-launcher")]
+#[cfg(all(test, feature = "environment-launcher"))]
 fn transport(bytes: &[u8]) -> Result<String, CandidateError> {
     use std::io::Write;
     let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

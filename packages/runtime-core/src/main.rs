@@ -70,6 +70,7 @@ Usage:
   hack-local graph storage-inventory [--json]
   hack-local runtime probe [--json]
   hack-local runtime publication-hostnames [--json]
+  hack-local runtime publication-port-reach --run-id <32-hex> --port <loopback-port> [--json]
   hack-local runtime hostname-authority --socket <path> [--json]
   hack-local runtime recover-hostname-authority --socket <path> --expect-sha256 <sha256> [--json]
   hack-local runtime managed-hostname-authority [--json]
@@ -1131,6 +1132,32 @@ fn run() -> Result<(), CandidateError> {
             print_json(&hack_runtime_core::provider::publication::lookup_hostname(
                 &discover_candidate(&requested)?,
                 name,
+            )?)?;
+        }
+        [
+            "runtime",
+            "publication-port-reach",
+            "--run-id",
+            run,
+            "--port",
+            port,
+        ]
+        | [
+            "runtime",
+            "publication-port-reach",
+            "--run-id",
+            run,
+            "--port",
+            port,
+            "--json",
+        ] => {
+            let port = port
+                .parse::<u16>()
+                .map_err(|_| CandidateError::new("invalid_arguments", "Invalid --port."))?;
+            print_json(&hack_runtime_core::provider::publication::reach_port(
+                &discover_candidate(&requested)?,
+                run,
+                port,
             )?)?;
         }
         ["runtime", "publication-hostnames"] | ["runtime", "publication-hostnames", "--json"] => {

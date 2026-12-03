@@ -1088,7 +1088,9 @@ mod gate_tests {
         assert!(why.contains("does not own the login service"), "{why}");
 
         // A click while blocked shows the reason on the step, through the
-        // path this build uses.
+        // path this build uses (the window is for the drawer path).
+        #[cfg(not(hack_terminal))]
+        let _ = window;
         #[cfg(hack_terminal)]
         cx.update_window(window, |_, window, cx| {
             app.update(cx, |a, cx| {
@@ -1145,6 +1147,7 @@ mod gate_tests {
     }
 
     /// A control the drawer cannot start, for paths that must stop first.
+    #[cfg(hack_terminal)]
     fn blocked_control() -> hack_desktop_core::terminal::CommandControl {
         hack_desktop_core::terminal::CommandControl {
             id: "setup:login".into(),

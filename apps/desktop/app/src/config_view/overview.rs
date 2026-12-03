@@ -1,6 +1,8 @@
 //! Config › Overview: what runs on `hack up` and `hack down`, and the routes
 //! of the selected instance. Read-only; links jump to the editors.
 
+use std::collections::HashMap;
+
 use gpui_kit::{
     AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div,
     prelude::*, px,
@@ -221,56 +223,58 @@ impl HackApp {
                 ))
                 .into_any_element();
         }
+        // Lookups built once, each keeping the first match, so a file with
+        // many services and routes renders in linear time.
+        let mut live_by: HashMap<&str, &(String, Option<String>, bool)> = HashMap::new();
+        for entry in live {
+            live_by.entry(entry.0.as_str()).or_insert(entry);
+        }
+        let route_members = root
+            .get(&JsonPath::parse("/routes/http"))
+            .map(Node::members)
+            .unwrap_or_default();
+        let mut hostnames: HashMap<&str, Option<String>> = HashMap::new();
+        let mut ports: HashMap<&str, serde_json::Value> = HashMap::new();
+        for member in route_members {
+            let Some(service) = member
+                .value
+                .get(&JsonPath::parse("/service"))
+                .and_then(Node::as_str)
+            else {
+                continue;
+            };
+            hostnames.entry(service).or_insert_with(|| {
+                member
+                    .value
+                    .get(&JsonPath::parse("/hostname"))
+                    .and_then(Node::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            if let Some(port) = member.value.get(&JsonPath::parse("/port")) {
+                ports.entry(service).or_insert_with(|| port.to_value());
+            }
+        }
+        let mut service_nodes: HashMap<&str, &Node> = HashMap::new();
+        for member in root
+            .get(&JsonPath::parse("/services"))
+            .map(Node::members)
+            .unwrap_or_default()
+        {
+            service_nodes
+                .entry(member.key.as_str())
+                .or_insert(&member.value);
+        }
         for name in services {
-            let live_entry = live.iter().find(|(service, ..)| service == name);
+            let live_entry = live_by.get(name.as_str()).copied();
             let running = live_entry.is_some_and(|(_, _, running)| *running);
+            // Not running here: the route's hostname as the file writes it.
             let route = live_entry
                 .and_then(|(_, route, _)| route.clone())
-                .or_else(|| {
-                    // Not running here: the route's hostname as the file writes it.
-                    root.get(&JsonPath::parse("/routes/http"))
-                        .and_then(|routes| {
-                            routes.members().iter().find(|member| {
-                                member
-                                    .value
-                                    .get(&JsonPath::parse("/service"))
-                                    .and_then(Node::as_str)
-                                    == Some(name.as_str())
-                            })
-                        })
-                        .and_then(|member| {
-                            member
-                                .value
-                                .get(&JsonPath::parse("/hostname"))
-                                .and_then(Node::as_str)
-                                .map(ToOwned::to_owned)
-                        })
-                });
-            let port = root
-                .get(&JsonPath::parse("/routes/http"))
-                .and_then(|routes| {
-                    routes.members().iter().find_map(|member| {
-                        (member
-                            .value
-                            .get(&JsonPath::parse("/service"))
-                            .and_then(Node::as_str)
-                            == Some(name.as_str()))
-                        .then(|| {
-                            member
-                                .value
-                                .get(&JsonPath::parse("/port"))
-                                .map(Node::to_value)
-                        })
-                        .flatten()
-                    })
-                })
-                .map(|port| format!(":{port}"));
-            let needs: Vec<String> = root
-                .get(
-                    &JsonPath::parse("/services")
-                        .key(name.clone())
-                        .key("depends_on"),
-                )
+                .or_else(|| hostnames.get(name.as_str()).cloned().flatten());
+            let port = ports.get(name.as_str()).map(|port| format!(":{port}"));
+            let needs: Vec<String> = service_nodes
+                .get(name.as_str())
+                .and_then(|service| service.get(&JsonPath::parse("/depends_on")))
                 .map(|depends| {
                     depends
                         .items()

@@ -13,6 +13,8 @@
 //! `lifecycle.sharedHelpers[]` (a proxy with an upstream) and `startup[]`
 //! entries are listed but edited in Source.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -239,10 +241,12 @@ impl Step {
 /// Every lifecycle step in the draft, in stage order and file order.
 pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
     let mut steps = Vec::new();
-    let hook_names = if kind == DocKind::Legacy {
+    let hook_names: HashMap<usize, String> = if kind == DocKind::Legacy {
         super::validate::lifecycle_hook_names(root)
+            .into_iter()
+            .collect()
     } else {
-        Vec::new()
+        HashMap::new()
     };
     for stage in Stage::ALL {
         if let Some(array) = stage.hooks(kind) {
@@ -263,10 +267,7 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
                     kind,
                 );
                 if stage == Stage::BeforeStart && hook.name.trim().is_empty() {
-                    hook.runs_as = hook_names
-                        .iter()
-                        .find(|(at, _)| *at == index)
-                        .map(|(_, name)| name.clone());
+                    hook.runs_as = hook_names.get(&index).cloned();
                 }
                 steps.push(hook);
             }
@@ -337,7 +338,9 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
         }
     }
     if kind == DocKind::Legacy {
-        let effective = super::validate::startup_process_names(root);
+        let effective: HashMap<usize, String> = super::validate::startup_process_names(root)
+            .into_iter()
+            .collect();
         let startup = JsonPath::parse("/startup");
         for (index, item) in root
             .get(&startup)
@@ -366,7 +369,7 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
             entry.startup = true;
             if persistent {
                 // The name the CLI runs it under, reserved like any other.
-                if let Some((_, name)) = effective.iter().find(|(at, _)| *at == index) {
+                if let Some(name) = effective.get(&index) {
                     entry.name.clone_from(name);
                 }
             }

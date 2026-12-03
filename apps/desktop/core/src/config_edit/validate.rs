@@ -12,7 +12,7 @@
 //! Nothing here calls a file valid; only a clean CLI result does.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -312,33 +312,26 @@ impl Checker<'_> {
         for (index, name) in startup_process_names(self.root) {
             order.push((named(self.root, startup.index(index)), name, true));
         }
-        let mut first: Vec<(&str, usize)> = Vec::new();
-        let mut flagged: Vec<JsonPath> = Vec::new();
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        let mut flagged: HashSet<usize> = HashSet::new();
         for (at, (_, name, from_startup)) in order.iter().enumerate() {
-            let Some(&(_, earlier)) = first.iter().find(|(seen, _)| *seen == name) else {
-                first.push((name, at));
+            let Some(&earlier) = first.get(name.as_str()) else {
+                first.insert(name, at);
                 continue;
             };
-            let (earlier_path, _, earlier_startup) = &order[earlier];
-            let (path, message) = if *from_startup && !earlier_startup {
+            let earlier_startup = order[earlier].2;
+            let (target, message) = if *from_startup && !earlier_startup {
                 (
-                    earlier_path,
+                    earlier,
                     format!("An older startup entry already runs as {name}."),
                 )
             } else if *from_startup {
-                (
-                    &order[at].0,
-                    format!("Another startup entry already runs as {name}."),
-                )
+                (at, format!("Another startup entry already runs as {name}."))
             } else {
-                (
-                    &order[at].0,
-                    format!("Another process is already called {name}."),
-                )
+                (at, format!("Another process is already called {name}."))
             };
-            if !flagged.contains(path) {
-                flagged.push(path.clone());
-                self.error(path.clone(), message);
+            if flagged.insert(target) {
+                self.error(order[target].0.clone(), message);
             }
         }
     }
@@ -853,6 +846,31 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:#?}");
         assert_eq!(found[0].0, "/lifecycle/processes/1/name");
         assert!(found[0].2.contains("already called dev"));
+    }
+
+    #[test]
+    fn legacy_process_names_scale_with_the_file() {
+        // First occurrences are a map lookup, not a scan of earlier names.
+        let n = 30_000;
+        let hooks: Vec<String> = (0..n)
+            .map(|i| format!("{{\"command\": \"h\", \"persistent\": true, \"name\": \"h{i}\"}}"))
+            .collect();
+        let processes: Vec<String> = (0..n)
+            .map(|i| format!("{{\"name\": \"p{i}\", \"command\": \"x\"}}"))
+            .collect();
+        let text = format!(
+            "{{\"lifecycle\": {{\"up\": {{\"before\": [{}]}}, \"processes\": [{}, {{\"name\": \"h7\", \"command\": \"y\"}}]}}}}",
+            hooks.join(","),
+            processes.join(",")
+        );
+        let root = json::parse(&text).unwrap();
+        let started = std::time::Instant::now();
+        let found = messages(&text);
+        let steps = super::super::lifecycle::read(&root, DocKind::Legacy);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].0, format!("/lifecycle/processes/{n}/name"));
+        assert_eq!(steps.len(), 2 * n + 1);
     }
 
     #[test]

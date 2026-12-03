@@ -1,7 +1,7 @@
 //! Config › Lifecycle: the stages, their steps, the in-place step editor and
 //! the Add step dialog. Every change is a patch on the shared draft.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui_kit::component::{
     Sizable as _,
@@ -81,6 +81,15 @@ impl AddDialog {
             port: self.port.read(cx).value().to_string(),
         }
     }
+}
+
+/// What every lifecycle row needs, worked out once per render.
+struct Rows<'a> {
+    kind: DocKind,
+    read_only: bool,
+    services: &'a [String],
+    errors: &'a HashMap<JsonPath, String>,
+    root: &'a Node,
 }
 
 impl HackApp {
@@ -290,7 +299,7 @@ impl HackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some((_, kind, steps)) = self.lifecycle_steps() else {
+        let Some((root, kind, steps)) = self.lifecycle_steps() else {
             return div().into_any_element();
         };
         let read_only = self
@@ -328,10 +337,16 @@ impl HackApp {
                 .child(muted(meta, ui)),
         );
         let services = self.config_service_names();
+        let rows = Rows {
+            kind,
+            read_only,
+            services: &services,
+            errors: &self.step_errors(&steps),
+            root: &root,
+        };
         for stage in Stage::ALL {
             let in_stage: Vec<&Step> = steps.iter().filter(|step| step.stage == stage).collect();
-            body = body
-                .child(self.lifecycle_stage(stage, &in_stage, kind, read_only, &services, ui, cx));
+            body = body.child(self.lifecycle_stage(stage, &in_stage, &rows, ui, cx));
         }
         div()
             .id("config-lifecycle")
@@ -340,6 +355,27 @@ impl HackApp {
             .overflow_y_scroll()
             .child(body)
             .into_any_element()
+    }
+
+    /// Each step's first error, found once per render: an issue belongs to
+    /// the nearest step whose path holds it.
+    fn step_errors(&self, steps: &[Step]) -> HashMap<JsonPath, String> {
+        let paths: HashSet<&JsonPath> = steps.iter().map(|step| &step.path).collect();
+        let mut errors = HashMap::new();
+        for issue in self.config.all_issues() {
+            if issue.severity != Severity::Error {
+                continue;
+            }
+            let mut at = issue.path.clone();
+            while let Some(path) = at {
+                if paths.contains(&path) {
+                    errors.entry(path).or_insert_with(|| issue.message.clone());
+                    break;
+                }
+                at = path.parent().map(|(parent, _)| parent);
+            }
+        }
+        errors
     }
 
     /// Service names from the draft, for "Gets env from".
@@ -359,17 +395,15 @@ impl HackApp {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lifecycle_stage(
         &self,
         stage: Stage,
         steps: &[&Step],
-        kind: DocKind,
-        read_only: bool,
-        services: &[String],
+        rows: &Rows<'_>,
         ui: &Ui,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let read_only = rows.read_only;
         let header = div()
             .h(px(32.))
             .flex()
@@ -403,36 +437,28 @@ impl HackApp {
         }
         for step in steps {
             let expanded = self.config.expanded.as_ref() == Some(&step.path);
-            list =
-                list.child(self.lifecycle_row(step, expanded, kind, read_only, services, ui, cx));
+            list = list.child(self.lifecycle_row(step, expanded, rows, ui, cx));
         }
         list.into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn lifecycle_row(
         &self,
         step: &Step,
         expanded: bool,
-        kind: DocKind,
-        read_only: bool,
-        services: &[String],
+        rows: &Rows<'_>,
         ui: &Ui,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Rows {
+            kind,
+            read_only,
+            services,
+            ..
+        } = *rows;
         let path = step.path.clone();
         let id = SharedString::from(format!("config-step-{}", step.path));
-        let issues = self.config.all_issues();
-        let error = issues
-            .iter()
-            .find(|issue| {
-                issue.severity == Severity::Error
-                    && issue
-                        .path
-                        .as_ref()
-                        .is_some_and(|at| at.starts_with(&step.path))
-            })
-            .map(|issue| issue.message.clone());
+        let error = rows.errors.get(&step.path).cloned();
         let name = if step.name.is_empty() {
             "unnamed".to_owned()
         } else {
@@ -505,7 +531,7 @@ impl HackApp {
             row = row
                 .cursor_pointer()
                 .when(!expanded, |row| row.hover(|row| row.bg(ui.p.surface_1)))
-                .child(self.step_menu(step, kind, cx))
+                .child(self.step_menu(step, kind, lifecycle::siblings(rows.root, step), cx))
                 .on_click(
                     cx.listener(move |app, _, _, cx| app.expand_step(Some(path.clone()), cx)),
                 );
@@ -535,15 +561,18 @@ impl HackApp {
         Some(hack_desktop_core::config_edit::json::line_col(buffer.draft(), node.span.start).0)
     }
 
-    fn step_menu(&self, step: &Step, kind: DocKind, cx: &mut Context<Self>) -> AnyElement {
+    /// `peers`: steps in the same array; other rows in the stage (read-only
+    /// startup or proxy entries) don't count.
+    fn step_menu(
+        &self,
+        step: &Step,
+        kind: DocKind,
+        peers: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let view = cx.entity().downgrade();
         let step = step.clone();
         let reorderable = lifecycle::reorder(&step, 0).is_some();
-        // Peers in the same array; other rows in the stage (read-only
-        // startup or proxy entries) don't count.
-        let peers = self
-            .lifecycle_steps()
-            .map_or(0, |(root, _, _)| lifecycle::siblings(&root, &step));
         let at = step.index.unwrap_or(0);
         Button::new(SharedString::from(format!(
             "config-step-menu-{}",

@@ -503,6 +503,7 @@ pub fn status_bar(items: Vec<(Option<Status>, String)>, version: Option<String>,
 }
 
 /// One row of the services table.
+#[derive(Clone)]
 pub struct ServiceRow {
     pub name: String,
     pub status: Status,

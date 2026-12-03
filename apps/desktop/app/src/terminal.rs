@@ -3102,7 +3102,7 @@ mod window_tests {
     fn a_project_with_a_drawer_has_no_logs_tab() {
         let (mut cx, window, app) = open(false);
         draw(&mut cx, window, &app);
-        assert!(crate::view::DETAIL_TABS.iter().all(|(i, _)| *i != 1));
+        assert!(crate::project_header::tabs().iter().all(|(i, _)| *i != 1));
         cx.update(|cx| {
             app.update(cx, |a, cx| a.set_tab(1, cx));
             assert_eq!(

@@ -27,12 +27,10 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
-pub(crate) const FILES_TAB: usize = 4;
-
 #[derive(Default)]
 pub(crate) struct ProjectFiles {
-    service: Option<(InstanceKey, String)>,
-    pane: Option<(InstanceKey, u64, Entity<FilesPane>)>,
+    pub(crate) service: Option<(InstanceKey, String)>,
+    pub(crate) pane: Option<(InstanceKey, u64, Entity<FilesPane>)>,
 }
 
 impl HackApp {
@@ -152,13 +150,27 @@ impl HackApp {
         picker
     }
 
+    /// The service Files pane is shared by the side panel (narrow, stacked)
+    /// and the service's Files tab (full width); each sets its own layout.
+    pub(crate) fn set_files_pane_stacked(&mut self, stacked: bool, cx: &mut Context<Self>) {
+        if let Some((_, _, pane)) = &self.files.pane {
+            pane.update(cx, |pane, cx| {
+                if pane.stacked != stacked {
+                    pane.stacked = stacked;
+                    cx.notify();
+                }
+            });
+        }
+    }
+
     pub(crate) fn show_files_fixture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use hack_desktop_core::viewmodel::Event;
         self.model.apply(Event::SelectInstance(InstanceKey::branch(
             "storefront",
             "feature-search",
         )));
-        self.tab = FILES_TAB;
+        // Files is a side panel now, not a tab.
+        self.files_panel_open = true;
         let Some(detail) = self.model.detail() else {
             return;
         };
@@ -199,6 +211,8 @@ pub(crate) struct FilesPane {
     notice: Option<String>,
     pending: Option<Task<()>>,
     reading: Option<Read>,
+    /// In the narrow Files panel: the list above the preview, no footnote.
+    pub(crate) stacked: bool,
 }
 
 impl FilesPane {
@@ -243,6 +257,7 @@ impl FilesPane {
             notice: None,
             pending: None,
             reading: None,
+            stacked: false,
         }
     }
 
@@ -430,6 +445,7 @@ impl FilesPane {
     }
 
     fn rows(&self, ui: &Ui, cx: &mut Context<Self>) -> Div {
+        let stacked = self.stacked;
         let mut rows = div().flex().flex_col();
         let Some(dir) = &self.directory else {
             return rows;
@@ -469,26 +485,30 @@ impl FilesPane {
                     .type_step(text::MICRO)
                     .child(entry.source.label()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(56.))
-                    .text_right()
-                    .text_color(ui.p.text_secondary)
-                    .child(
-                        entry
-                            .size_bytes
-                            .map_or_else(String::new, hack_desktop_core::usage::bytes),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(34.))
-                    .text_right()
-                    .text_color(ui.p.text_secondary)
-                    .child(age(now, entry.modified_at_ms)),
-            );
+            // The narrow panel keeps the name and source; size and age show
+            // in the preview header.
+            .when(!stacked, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .w(px(56.))
+                        .text_right()
+                        .text_color(ui.p.text_secondary)
+                        .child(
+                            entry
+                                .size_bytes
+                                .map_or_else(String::new, hack_desktop_core::usage::bytes),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(34.))
+                        .text_right()
+                        .text_color(ui.p.text_secondary)
+                        .child(age(now, entry.modified_at_ms)),
+                )
+            });
             let entry = entry.clone();
             row.on_click(cx.listener(move |pane, _, _, cx| pane.select(entry.clone(), cx)))
         }))
@@ -608,13 +628,16 @@ impl Render for FilesPane {
             .child(self.toolbar(&ui, cx))
             .children(status.map(|s| div().text_color(ui.p.text_secondary).child(s.to_owned())))
             .child(div().flex().flex_1().min_h_0().min_w_0().gap(space::S6)
-                .child(div().id("files-rows").w(relative(0.42)).min_w_0()
-                    .overflow_y_scroll().child(self.rows(&ui, cx)))
+                .when(self.stacked, |body| body.flex_col())
+                .child(div().id("files-rows").min_w_0().overflow_y_scroll()
+                    .when(!self.stacked, |rows| rows.w(relative(0.42)))
+                    .when(self.stacked, |rows| rows.w_full().max_h(relative(0.5)))
+                    .child(self.rows(&ui, cx)))
                 .child(self.preview(&ui, cx)))
-            .child(div().flex().items_center().gap(space::S4).type_step(text::SMALL)
+            .when(!self.stacked, |pane| pane.child(div().flex().items_center().gap(space::S4).type_step(text::SMALL)
                 .text_color(footnote_color)
                 .child(icon(Glyph::Info, size::ICON, footnote_color).flex_none())
-                .child("worktree files are your checkout, mounted in. container files outside mounts live only in the container and go away when it is rebuilt."))
+                .child("worktree files are your checkout, mounted in. container files outside mounts live only in the container and go away when it is rebuilt.")))
     }
 }
 
@@ -659,7 +682,7 @@ fn parent_path(path: &str) -> &str {
     }
 }
 
-fn open_text_file(path: &Path) -> Result<(), &'static str> {
+pub(crate) fn open_text_file(path: &Path) -> Result<(), &'static str> {
     const FAILED: &str = "Could not open the worktree file in your editor.";
     #[cfg(target_os = "macos")]
     let mut command = {

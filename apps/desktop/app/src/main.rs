@@ -43,6 +43,7 @@ mod health_fixtures;
 mod health_model;
 mod logs_view;
 mod machine_view;
+mod project_header;
 #[cfg(target_os = "macos")]
 mod reduce_motion;
 mod resource_inventory_view;

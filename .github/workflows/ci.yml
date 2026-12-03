@@ -785,7 +785,9 @@ jobs:
       - uses: oven-sh/setup-bun@v1
         with:
           bun-version: "1.4.4"
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Install the desktop workspace toolchain
+        working-directory: apps/desktop
+        run: rustup toolchain install
       - run: bun install --frozen-lockfile
       - run: bun run build
       - name: Verify Docker resource cleanup and desktop contract
@@ -797,7 +799,8 @@ jobs:
           export HACK_E2E_CLI_BIN="$PWD/dist/hack"
           bun test tests/e2e/resource-inventory.test.ts
           test -s "$HACK_RESOURCE_CLI_OUTPUT"
-          cargo +1.98.1 test --locked --manifest-path apps/desktop/Cargo.toml -p hack-desktop-core --test resource_inventory_cli
+          cd apps/desktop
+          cargo test --locked -p hack-desktop-core --test resource_inventory_cli
 
   docker-e2e-shard:
     # One deterministic slice of the default e2e set per runner (tests/e2e/shard.ts).

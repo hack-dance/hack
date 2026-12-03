@@ -1,5 +1,4 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -9,7 +8,7 @@ import {
   rm,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import {
   readLifecycleState,
   resolveLifecycleLogPath,
@@ -24,24 +23,15 @@ import {
   stopLifecycleProcessController,
 } from "../src/lib/project-lifecycle-controller.ts";
 import { restoreEnv } from "./helpers/env.ts";
+import { lifecycleSupervisorTestBinary } from "./helpers/lifecycle-supervisor-binary.ts";
 
 const previous = process.env.HACK_LIFECYCLE_SUPERVISOR_BINARY;
-const supervisorBinary =
-  process.env.HACK_TEST_SUPERVISOR_BINARY ??
-  resolve(
-    ".hack-local/target/lifecycle-integration/debug/hack-lifecycle-supervisor"
-  );
-if (
-  process.env.HACK_TEST_REQUIRE_SUPERVISOR === "1" &&
-  !existsSync(supervisorBinary)
-) {
-  throw new Error(
-    "The required current-source supervisor executable was not prepared."
-  );
-}
-const nativeTest = existsSync(supervisorBinary) ? test : test.skip;
+const supervisorBinary = lifecycleSupervisorTestBinary();
+const nativeTest = supervisorBinary ? test : test.skip;
 beforeAll(() => {
-  process.env.HACK_LIFECYCLE_SUPERVISOR_BINARY = supervisorBinary;
+  if (supervisorBinary) {
+    process.env.HACK_LIFECYCLE_SUPERVISOR_BINARY = supervisorBinary;
+  }
 });
 afterAll(() => restoreEnv("HACK_LIFECYCLE_SUPERVISOR_BINARY", previous));
 

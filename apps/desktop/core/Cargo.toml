@@ -14,5 +14,9 @@ semver = "1.0.28"
 libc = "0.2"
 sha2 = "=0.10.9"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "=0.10.1"
+security-framework = "=3.7.0"
+
 [dev-dependencies]
 enum-iterator = "2.3.0"

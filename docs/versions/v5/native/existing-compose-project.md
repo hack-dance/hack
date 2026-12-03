@@ -2,12 +2,13 @@
 
 This page sets up a project that already runs on the Compose backend so that it
 also runs on native, without editing its Compose file where native can avoid it.
-It assumes the `hack-next` install and the runtime setup from
-[Try native](start.md):
+Stop the project on Compose first, then choose native from its directory.
+See [Try native](start.md) for runtime setup.
 
 ```sh
-CANDIDATE="$HOME/.hack-next/bin/hack-next"
-"$CANDIDATE" native setup
+hack down
+hack config set runtime.engine native
+hack native setup
 ```
 
 Native is a preview. Keep a copy of any data you care about; native does not move
@@ -21,7 +22,7 @@ on a start that creates its data volume and uses the fast defaults with retained
 ## 1. List the blockers
 
 ```sh
-"$CANDIDATE" doctor --native-preflight --path /absolute/project
+hack doctor --native-preflight --path /absolute/project
 ```
 
 Add `--profile` if the project uses profiles. Preflight starts nothing. Work
@@ -186,8 +187,8 @@ in any absolute file selected with `HACK_NATIVE_ADAPTATION`. The names are appen
 to the service's Caddy labels on native only; the Compose file is unchanged. Then:
 
 ```sh
-"$CANDIDATE" global dns preview --domain v5.example
-"$CANDIDATE" global dns activate --domain v5.example
+HACK_RUNTIME_BACKEND=native hack global dns preview --domain v5.example
+HACK_RUNTIME_BACKEND=native hack global dns activate --domain v5.example
 ```
 
 Activation asks for confirmation and an administrator prompt.
@@ -203,8 +204,8 @@ once the first `up` has created it.
 Finish steps 2 to 4 first: the routes and hostnames are read at `up`.
 
 ```sh
-"$CANDIDATE" up --detach --path /absolute/project
-"$CANDIDATE" ps --path /absolute/project
+hack up --detach --path /absolute/project
+hack ps --path /absolute/project
 ```
 
 A project that builds images builds them on this `up`. With HTTPS selected,
@@ -212,7 +213,7 @@ this first `up` creates the native CA. While the project runs, let Doctor instal
 and check one route:
 
 ```sh
-"$CANDIDATE" doctor --fix --browser-url https://web.my-app.v5.example:18443
+hack doctor --fix --browser-url https://web.my-app.v5.example:18443
 ```
 
 Doctor installs only the verified live root, after your confirmation and the macOS
@@ -223,7 +224,7 @@ running VM does not prove the app works. Stop it
 when you are done:
 
 ```sh
-"$CANDIDATE" down --path /absolute/project
+hack down --path /absolute/project
 ```
 
 To go back, run the project with `HACK_RUNTIME_BACKEND=compose`, as described in

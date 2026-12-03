@@ -72,7 +72,7 @@ starts fresh each time you open the app or switch CLI installations.
 The app looks for two installs:
 
 - stable `hack` on your `PATH`;
-- the `hack-next` [native preview](../install.md#try-the-native-preview)
+- the `hack-next` [prerelease](../../guides/candidate-install.md)
   channel, on your `PATH` or at `~/.hack-next/bin/hack-next`.
 
 It offers only an install that no other user on the machine can change. Among
@@ -84,7 +84,7 @@ compatible install was confirmed. If no CLI was found, use **Set up Hack** in
 the main pane to check your install.
 
 The app then asks that CLI where its `hackd` is (`hack daemon status --json`)
-and reads that one. This matters with the preview channel: `hack-next` keeps its own
+and reads that one. This matters with the prerelease channel: `hack-next` keeps its own
 `hackd` and its own project list, apart from stable. If the app shows no
 projects, check which CLI the status bar names.
 

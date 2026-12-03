@@ -1,6 +1,7 @@
 import type { Writable } from "node:stream";
 import { ClosedCliError, HackCliError } from "../lib/cli-result.ts";
 import { isRecord } from "../lib/guards.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   followNativeLogs,
   nativeLogFollowOptions,
@@ -838,9 +839,11 @@ function logLines(
 /** Refuse before any legacy lifecycle effects until the native operation is wired. */
 export function requireComposeOperationAvailable(
   operation: "down" | "restart" | "run" | "exec",
-  env: Readonly<Record<string, string | undefined>> = process.env
+  env?: Readonly<Record<string, string | undefined>>
 ): void {
-  if (env.HACK_RUNTIME_BACKEND === "native") {
+  if (
+    (env ? env.HACK_RUNTIME_BACKEND : activeRuntimeEngine().engine) === "native"
+  ) {
     throw new ClosedCliError(
       `Native runtime operation '${operation}' is unavailable through this command; refusing Compose fallback.`
     );

@@ -168,8 +168,9 @@ it needs.
 
 `hack logs`, `hack ps` and `hack open` do not read an overlay at all.
 
-One exception: for a project with an authored `.hack/hack.project.json` (an
-experimental file that covers a bounded subset of configuration) on the
+One exception: for a project with a native project document (`.hack/hack.config.json`
+with `schema_version`, or `.hack/hack.project.json`; an experimental format that
+covers a bounded subset of configuration) on the
 Compose backend, `hack run` without `--env` uses the default overlay, not the
 running one. Pass the running overlay with `--env`.
 

@@ -4,23 +4,30 @@ set -eu
 umask 077
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-  echo "Usage: scripts/build-native-candidate.sh /absolute/new/bundle-directory [--version=5.MINOR.PATCH-next.N]" >&2
+  echo "Usage: scripts/build-native-candidate.sh /absolute/new/bundle-directory [--version=5.MINOR.PATCH-next.N | --runtime-only]" >&2
   exit 64
 fi
 version=
 metadata=
+runtime_only=false
 source_revision=$(git -C "$repo" rev-parse HEAD)
 if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
   echo "Candidate storage tool provenance requires a clean source checkout" >&2
   exit 73
 fi
 if [ "$#" -eq 2 ]; then
-  case "$2" in --version=*) version=${2#--version=} ;; *) echo "Unknown build option" >&2; exit 64 ;; esac
-  metadata=$(HACK_PRERELEASE_VERSION="$version" HACK_PRERELEASE_SOURCE_REVISION="$source_revision" bun "$repo/scripts/prerelease-plan.ts" metadata)
-  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
-    echo "Versioned prereleases require a clean source checkout" >&2
-    exit 73
-  fi
+  case "$2" in
+    --version=*)
+      version=${2#--version=}
+      metadata=$(HACK_PRERELEASE_VERSION="$version" HACK_PRERELEASE_SOURCE_REVISION="$source_revision" bun "$repo/scripts/prerelease-plan.ts" metadata)
+      if [ -n "$(git -C "$repo" status --porcelain --untracked-files=normal)" ]; then
+        echo "Versioned prereleases require a clean source checkout" >&2
+        exit 73
+      fi
+      ;;
+    --runtime-only) runtime_only=true ;;
+    *) echo "Unknown build option" >&2; exit 64 ;;
+  esac
 fi
 case "$1" in /*) ;; *) echo "Output must be an absolute new directory" >&2; exit 64 ;; esac
 if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
@@ -74,7 +81,11 @@ for path in .hack-local .hack-local/native-candidate-target .hack-local/native-c
   fi
 done
 # The isolated target directory also keeps the checkout-bound development build intact.
-cargo build --locked --release --jobs 2 --bin hack-native --bin hack-mcp-adapter --bin hack-mcp-owner \
+set -- --bin hack-native
+if [ "$runtime_only" = false ]; then
+  set -- "$@" --bin hack-mcp-adapter --bin hack-mcp-owner
+fi
+cargo build --locked --release --jobs 2 "$@" \
   --features installed-candidate,native-config-plan,native-http-probe,native-stream-relay,environment-launcher,shared-mcp \
   --manifest-path packages/runtime-core/Cargo.toml \
   --target-dir .hack-local/native-candidate-target
@@ -113,6 +124,11 @@ bun scripts/package-native-storage-tool.ts "$out" "$source_revision"
 chmod 755 "$out/hack-native" "$out/hack-relay-guest"
 python3 scripts/verify-native-relay.py "$out/hack-relay-guest"
 cp packages/runtime-core/provider-pins.json "$out/provider-pins.json"
+/usr/bin/codesign --verify --strict "$out/hack-native"
+bun scripts/check-native-authored-artifact.ts "$out/hack-native"
+if [ "$runtime_only" = true ]; then
+  exit 0
+fi
 # The CLI runs inside projects the user may not trust. Without these flags a
 # compiled Bun program loads the working directory's bunfig.toml (its preloads
 # run as the CLI) and .env (it fills in any variable the caller did not set,
@@ -142,8 +158,6 @@ chmod 600 "$out/hack.project.schema.json" "$out/hack.local.schema.json"
 # preserve runtime metadata rather than trusting the embedded runtime's signature.
 /usr/bin/codesign --force --sign - --preserve-metadata=entitlements,flags,runtime "$out/hack-cli"
 /usr/bin/codesign --verify --strict "$out/hack-cli"
-/usr/bin/codesign --verify --strict "$out/hack-native"
-bun scripts/check-native-authored-artifact.ts "$out/hack-native"
 # Same flags: the MCP backend is a compiled Bun program too. Its owner starts it
 # in a private directory, so this is defence in depth.
 bun build scripts/run-mcp-socket-backend.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --outfile .hack-local/native-candidate-target/release/hack-mcp-backend

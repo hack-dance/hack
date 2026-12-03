@@ -7,6 +7,10 @@ import {
 } from "../cli/command.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
 import { optBranch, optEnv, optJson, optPath } from "../cli/options.ts";
+import {
+  resolveCliEngine,
+  selectEngineProject,
+} from "../cli/runtime-engine-selection.ts";
 import { HackCliError } from "../lib/cli-result.ts";
 import {
   NATIVE_GRAPH_ADMISSION_CODE,
@@ -23,6 +27,7 @@ import {
 import { validateNativeProject } from "../lib/native-project-validation.ts";
 import { readProjectConfigInDirectory } from "../lib/project.ts";
 import { discoverProjectInputs } from "../lib/project-input-selection.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { validateConfigEditorStdin } from "./config-editor.ts";
 
 const spec = defineCommand({
@@ -30,7 +35,7 @@ const spec = defineCommand({
   summary: "Validate project configuration without starting workloads",
   group: "Project",
   description:
-    "Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With HACK_RUNTIME_BACKEND=native, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.",
+    "Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.",
   options: [
     defineOption({
       name: "file",
@@ -133,7 +138,13 @@ export const configValidateCommand = withHandler(
       // but the explicitly selected native consumer refuses it at plan and serve.
       if (
         result.ok &&
-        process.env.HACK_RUNTIME_BACKEND === "native" &&
+        (file === undefined
+          ? (
+              await resolveCliEngine({
+                selectProject: () => selectEngineProject({ cwd: startDir }),
+              })
+            ).engine
+          : activeRuntimeEngine().engine) === "native" &&
         !nativeConsumerAdmitsImages(result.plan)
       ) {
         throw new NativeConfigCompilerError(

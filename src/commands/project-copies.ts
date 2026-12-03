@@ -35,11 +35,15 @@ import {
   readProjectConfig,
   resolveWorktreeAutoBranch,
 } from "../lib/project.ts";
-import { inspectProjectInputsAtRoot } from "../lib/project-input-selection.ts";
+import {
+  inspectProjectInputsAtRoot,
+  nativeProjectFileAtRoot,
+} from "../lib/project-input-selection.ts";
 import {
   readProjectsRegistry,
   selectRegisteredProjectByName,
 } from "../lib/projects-registry.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   type RuntimeProject,
   readRuntimeProjects,
@@ -284,8 +288,8 @@ async function selectCopies(opts: CopiesOptions) {
     peers.has(path) ? containingTree(path) : undefined;
   const configured = legacy
     ? await readProjectConfig(legacy).catch(() => undefined)
-    : await Bun.file(resolve(root, ".hack/hack.project.json"))
-        .json()
+    : await nativeProjectFileAtRoot({ projectRoot: root })
+        .then((file) => (file ? Bun.file(file).json() : null))
         .catch(() => null);
   const configuredName =
     isRecord(configured) && typeof configured.name === "string"
@@ -485,7 +489,7 @@ export async function runProjectCopies(opts: CopiesOptions): Promise<number> {
     gitFor,
     worktrees,
   } = await selectCopies(opts);
-  const native = process.env.HACK_RUNTIME_BACKEND === "native";
+  const native = activeRuntimeEngine().engine === "native";
   const runtime = await Promise.resolve()
     .then(async () => {
       const selected = resolveNativeRuntimeSelection();

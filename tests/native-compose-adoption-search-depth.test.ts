@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { findDoctorAdoptedProject } from "../src/lib/doctor-adopted-project.ts";
@@ -246,6 +253,15 @@ test("unsafe adoption state more than 64 directories above the start directory i
     // An adoption state root that is a file is unsafe adoption state.
     const project = join(root, "unsafe");
     await mkdir(join(project, ".hack/.internal"), { recursive: true });
+    // Owner-only folders whatever the umask, so this reaches the state root
+    // rather than a folder-mode refusal (HACK-2857).
+    for (const path of [
+      project,
+      join(project, ".hack"),
+      join(project, ".hack/.internal"),
+    ]) {
+      await chmod(path, 0o755);
+    }
     await writeFile(
       join(project, ".hack/.internal/legacy-compose-adoption-v1"),
       SOURCE_BIND_CANARY

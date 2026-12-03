@@ -13,6 +13,8 @@ import {
   readProjectConfig,
   readProjectConfigFiles,
 } from "./project.ts";
+import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
+import { readProjectSettings } from "./project-settings.ts";
 
 /**
  * Appends the project's `localDirectories` override (HACK-2358) to a Compose
@@ -219,9 +221,18 @@ export async function warnLocalDirectoriesNotApplied(opts: {
   readonly kind: string;
   readonly warn: (line: string) => void;
 }): Promise<void> {
-  const config = await readProjectConfigFiles(
-    resolve(opts.projectRoot, HACK_PROJECT_DIR_PRIMARY)
-  ).catch(() => null);
+  // The selected project file in either format, so a native document's own
+  // localDirectories is reported too. Without a selection (for example a
+  // leftover legacy file beside the native one) the earlier direct read of
+  // .hack still applies.
+  const config =
+    (await inspectProjectInputsAtRoot({ projectRoot: opts.projectRoot })
+      .then(readProjectSettings)
+      .then((read) => read?.settings ?? null)
+      .catch(() => null)) ??
+    (await readProjectConfigFiles(
+      resolve(opts.projectRoot, HACK_PROJECT_DIR_PRIMARY)
+    ).catch(() => null));
   if (config === null) {
     return;
   }

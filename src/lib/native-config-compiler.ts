@@ -245,7 +245,7 @@ export async function compileNativeConfig(opts: {
     args: compileArguments("compile", opts.profiles),
     input: authoredInput,
   });
-  const result = parseCompileResponse(response);
+  const result = parseCompileResponse({ ...response, input: authoredInput });
   if (result.ok) {
     if (nativeNetworkPlanningRequired(result.plan)) {
       await checkProtocol({ ...request, requireNetworkPlanning: true });
@@ -353,6 +353,7 @@ export async function resolveNativeConfig(opts: {
   });
   const parsed = parseResolveResponse({
     ...response,
+    input: authoredInput,
     requireRouting: opts.requireRoutingPlanning || hasRoutingInputs(opts),
     branch: opts.branch,
     explicitDomain: opts.explicitDomain,
@@ -543,6 +544,7 @@ export async function planNativeConfig(
   });
   const parsed = parseResolveResponse({
     ...response,
+    input: authoredInput,
     allowIncompletePlan: true,
     requireRouting: opts.requireRoutingPlanning || hasRoutingInputs(opts),
     branch: opts.branch,
@@ -697,6 +699,7 @@ function environmentPlanMatchesSelection(opts: {
 function parseResolveResponse(opts: {
   readonly output: Uint8Array;
   readonly exitCode: number;
+  readonly input: Uint8Array;
   readonly allowIncompletePlan?: boolean;
   readonly requireRouting?: boolean;
   readonly branch?: string;
@@ -714,6 +717,7 @@ function parseResolveResponse(opts: {
   const result = parseCompileValue({
     value: envelope,
     exitCode: opts.exitCode,
+    input: opts.input,
     allowIncompletePlan: opts.allowIncompletePlan,
   });
   if (!result.ok) {
@@ -1122,6 +1126,7 @@ function parseControlJson(bytes: Uint8Array): unknown {
 function parseCompileResponse(opts: {
   readonly output: Uint8Array;
   readonly exitCode: number;
+  readonly input: Uint8Array;
 }): NativeConfigCompileResult {
   const value = parseControlJson(opts.output);
   if (
@@ -1138,12 +1143,41 @@ function parseCompileResponse(opts: {
   return parseCompileValue({
     value,
     exitCode: opts.exitCode,
+    input: opts.input,
   });
+}
+
+/**
+ * An authored dev_host must reach the plan (lowercased). A compiler from
+ * before dev_host was applied accepts the key but drops it, which would
+ * silently ignore the setting, so its result is refused (HACK-2854).
+ */
+function assertDevHostApplied(opts: {
+  readonly input: Uint8Array;
+  readonly plan: Readonly<Record<string, unknown>>;
+}): void {
+  let authored: unknown;
+  try {
+    authored = JSON.parse(new TextDecoder().decode(opts.input));
+  } catch {
+    return;
+  }
+  if (
+    isRecord(authored) &&
+    typeof authored.dev_host === "string" &&
+    opts.plan.dev_host !== authored.dev_host.toLowerCase()
+  ) {
+    throw failure(
+      "E_COMPILER_RESPONSE",
+      "Native configuration compiler does not apply dev_host. Install the matching compiler bundle."
+    );
+  }
 }
 
 function parseCompileValue(opts: {
   readonly value: unknown;
   readonly exitCode: number;
+  readonly input: Uint8Array;
   readonly allowIncompletePlan?: boolean;
 }): NativeConfigCompileResult {
   const value = opts.value;
@@ -1178,6 +1212,7 @@ function parseCompileValue(opts: {
       declared,
     });
     assertPlanDeclarations({ plan: value.plan, declared });
+    assertDevHostApplied({ input: opts.input, plan: value.plan });
     return {
       transport_version: 1,
       ok: true,

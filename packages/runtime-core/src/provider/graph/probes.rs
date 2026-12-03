@@ -1049,21 +1049,31 @@ printf 'probe-storage-ready
 "#;
 const REARM_SAMPLES: &str = include_str!("probe-rearm-samples.sh");
 #[cfg(feature = "native-http-probe")]
-pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
-    let bytes = super::super::http_probe::guest_binary();
-    let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
-    use std::io::Write;
-    let mut compressed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    compressed.write_all(bytes).map_err(state::io)?;
-    let input =
-        base64::engine::general_purpose::STANDARD.encode(compressed.finish().map_err(state::io)?);
-    if input.len() > 56 * 1024 {
+fn probe_payload() -> Result<&'static (String, String), CandidateError> {
+    static PAYLOAD: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let payload = PAYLOAD.get_or_init(|| {
+        let bytes = super::super::http_probe::guest_binary();
+        let hash = format!("{:x}", crate::Hex(Sha256::digest(bytes)));
+        use std::io::Write;
+        let mut compressed =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        compressed.write_all(bytes).expect("in-memory gzip write");
+        let input = base64::engine::general_purpose::STANDARD
+            .encode(compressed.finish().expect("in-memory gzip finish"));
+        (hash, input)
+    });
+    if payload.1.len() > 56 * 1024 {
         return Err(error(
             "native_http_probe_budget",
             "Compressed launcher exceeds the bounded transport profile.",
         ));
     }
-    let output = engine.guest().execute(PUBLISH, &[&hash], Some(&input))?;
+    Ok(payload)
+}
+#[cfg(feature = "native-http-probe")]
+pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
+    let (hash, input) = probe_payload()?;
+    let output = engine.guest().execute(PUBLISH, &[hash], Some(input))?;
     if output != "launcher-ready-v1\n" {
         return Err(error(
             "native_http_probe",

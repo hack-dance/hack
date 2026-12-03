@@ -970,34 +970,38 @@ export async function inspectActiveNativeHttpsOwner(opts: {
     ) {
       throw refused();
     }
-    await challengeOwner({
-      path: ownerSocket,
-      publicKey: receipt.owner.publicKey,
-    });
-    if (
-      (await nativeExecutableDigests.sha256(receipt.listener.executable, {
+    const caPath = join(data, "caddy/pki/authorities/local/root.crt");
+    const invoke = opts.invoke ?? invokeNativeRuntime;
+    const [, caddyDigest, live, authority, caPem] = await Promise.all([
+      challengeOwner({
+        path: ownerSocket,
+        publicKey: receipt.owner.publicKey,
+      }),
+      nativeExecutableDigests.sha256(receipt.listener.executable, {
         refused,
         singleLink: true,
-      })) !== receipt.caddySha256
-    ) {
+      }),
+      inspectHostListener({
+        runtime: opts.runtime,
+        invoke,
+        pid: receipt.listener.pid,
+        port: receipt.listener.port,
+        executable: receipt.listener.executable,
+      }),
+      invoke({
+        runtime: opts.runtime,
+        cwd: home,
+        args: ["runtime", "managed-hostname-authority", "--json"],
+        timeoutMs: 5000,
+      }),
+      validCa(caPath),
+    ]);
+    if (caddyDigest !== receipt.caddySha256) {
       throw refused();
     }
-    const live = await inspectHostListener({
-      runtime: opts.runtime,
-      invoke: opts.invoke ?? invokeNativeRuntime,
-      pid: receipt.listener.pid,
-      port: receipt.listener.port,
-      executable: receipt.listener.executable,
-    });
     if (!sameListenerIdentity(live, receipt.listener)) {
       throw refused();
     }
-    const authority = await (opts.invoke ?? invokeNativeRuntime)({
-      runtime: opts.runtime,
-      cwd: home,
-      args: ["runtime", "managed-hostname-authority", "--json"],
-      timeoutMs: 5000,
-    });
     const ownedAuthority = await authorityIdentity(
       authority,
       receipt.authority.pid
@@ -1008,8 +1012,7 @@ export async function inspectActiveNativeHttpsOwner(opts: {
     ) {
       throw refused();
     }
-    const caPath = join(data, "caddy/pki/authorities/local/root.crt");
-    if (caDerSha256(await validCa(caPath)) !== receipt.caSha256) {
+    if (caDerSha256(caPem) !== receipt.caSha256) {
       throw refused();
     }
     const after = await boundedFile(receiptPath, 4096, true);
@@ -1832,6 +1835,7 @@ async function waitReady<T>(
   check: () => Promise<T>,
   failure?: () => Promise<NativeRuntimeRequestError | undefined> | undefined
 ): Promise<T> {
+  const started = Date.now();
   while (Date.now() < deadline && !dead()) {
     try {
       const result = await check();
@@ -1841,7 +1845,14 @@ async function waitReady<T>(
     } catch {
       /* Endpoint publication is bounded by the shared startup deadline. */
     }
-    await Bun.sleep(50);
+    const elapsed = Date.now() - started;
+    let pollMs = 50;
+    if (elapsed < 100) {
+      pollMs = 5;
+    } else if (elapsed < 300) {
+      pollMs = 10;
+    }
+    await Bun.sleep(pollMs);
   }
   throw (dead() && (await failure?.())) || refused();
 }
@@ -1884,16 +1895,14 @@ export async function startNativeProjectHttps(opts: {
   ) {
     throw refused();
   }
-  if (
-    (await nativeExecutableDigests.sha256(opts.caddyBinary, {
+  const [caddyDigest, home] = await Promise.all([
+    nativeExecutableDigests.sha256(opts.caddyBinary, {
       refused,
       singleLink: true,
-    })) !== opts.caddySha256
-  ) {
-    throw refused();
-  }
-  const home = await realpath(opts.runtime.home);
-  if (home !== opts.runtime.home) {
+    }),
+    realpath(opts.runtime.home),
+  ]);
+  if (caddyDigest !== opts.caddySha256 || home !== opts.runtime.home) {
     throw refused();
   }
   await deps.checkPort(opts.httpsPort);
@@ -2103,14 +2112,17 @@ export async function startNativeProjectHttps(opts: {
       }
     );
     startupStage = "listener-verification";
-    const listener = await inspectHostListener({
-      runtime: opts.runtime,
-      invoke: deps.invoke,
-      pid: caddy.pid,
-      port: opts.httpsPort,
-      executable: opts.caddyBinary,
-    });
-    const caSha256 = caDerSha256(await validCa(caPath));
+    const [listener, caPem] = await Promise.all([
+      inspectHostListener({
+        runtime: opts.runtime,
+        invoke: deps.invoke,
+        pid: caddy.pid,
+        port: opts.httpsPort,
+        executable: opts.caddyBinary,
+      }),
+      validCa(caPath),
+    ]);
+    const caSha256 = caDerSha256(caPem);
     startupStage = "owner-publication";
     receiptIdentity = await publishOwnerReceipt({
       path: receiptPath,

@@ -8,6 +8,9 @@ import {
   type HeldDirectory,
   hasCode,
   holdDirectory,
+  holdProjectDirectory,
+  isDirectoryModeRefusal,
+  markDirectoryModeRefusal,
   readPrivate,
   recheckDirectories,
   sameFile,
@@ -228,7 +231,11 @@ export async function inspectLegacyComposeAdoptionSelectionDetail(opts: {
       join(root, ".hack/.internal"),
       stateRoot,
     ]) {
-      directories.push(await holdDirectory(path, path === stateRoot));
+      directories.push(
+        path === root || path === join(root, ".hack")
+          ? await holdProjectDirectory(path)
+          : await holdDirectory(path, path === stateRoot)
+      );
     }
     const gitCheckout = await acquireLegacyComposeAdoptionCheckout({
       projectRoot: root,
@@ -255,7 +262,13 @@ export async function inspectLegacyComposeAdoptionSelectionDetail(opts: {
       refuse();
     }
     return detail;
-  } catch {
+  } catch (error: unknown) {
+    if (isDirectoryModeRefusal(error)) {
+      // Same refusal, but keep the folder and the chmod that fixes it.
+      const refusal = new LegacyComposeAdoptionSelectionError();
+      refusal.message = error.message;
+      throw markDirectoryModeRefusal(refusal);
+    }
     if (stateRootFailure !== null) {
       throw new LegacyComposeAdoptionSelectionError(
         stateRootFailure,

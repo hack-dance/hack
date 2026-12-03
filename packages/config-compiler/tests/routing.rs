@@ -360,3 +360,138 @@ fn routing_probe_defers_context_dependent_collisions_without_changing_hashes() {
         assert_eq!(out["diagnostics"][0]["pointer"], "/routing_probe");
     }
 }
+#[test]
+fn dev_host_sets_the_project_origin_and_routes_origin_wins_over_it() {
+    // HACK-2854: dev_host means what it means in the legacy file.
+    let mut p = project();
+    p["dev_host"] = json!("acme-web.example.test");
+    p["routes"] = json!({"http":{"web":route("web","project"),"api":route("web","api")}});
+    let mut r = request(&p);
+    let out = result(&r);
+    let resolution = &out["routing_resolution"];
+    assert_eq!(
+        resolution["project_origin"],
+        "https://acme-web.example.test"
+    );
+    assert_eq!(resolution["project_origin_source"], "dev_host");
+    assert!(resolution.get("overridden_dev_host").is_none());
+    assert_eq!(
+        resolution["routes"]["api"]["origin"],
+        "https://api.acme-web.example.test"
+    );
+    assert_eq!(resolution["open_origin"], "https://acme-web.example.test");
+    // A branch instance is <branch>.<dev_host>, as legacy branch hosts are,
+    // and a domain only changes generated hosts.
+    r["branch"] = json!("feature");
+    r["explicit_domain"] = json!("explicit.test");
+    let out = result(&r);
+    assert_eq!(
+        out["routing_resolution"]["project_origin"],
+        "https://feature.acme-web.example.test"
+    );
+    assert_eq!(
+        out["routing_resolution"]["routes"]["api"]["origin"],
+        "https://api.feature.acme-web.example.test"
+    );
+    // routes.origin wins, and the resolution names the dev_host it overrode.
+    p["routes"]["origin"] = json!("https://web.example.test");
+    let out = result(&request(&p));
+    assert_eq!(
+        out["routing_resolution"]["project_origin"],
+        "https://web.example.test"
+    );
+    assert_eq!(
+        out["routing_resolution"]["project_origin_source"],
+        "route_origin"
+    );
+    assert_eq!(
+        out["routing_resolution"]["overridden_dev_host"],
+        "acme-web.example.test"
+    );
+}
+#[test]
+fn dev_host_alone_does_not_require_routing_and_plans_without_it_keep_their_hash() {
+    let p = project();
+    let before = compile_value(&p);
+    assert!(before["plan"].get("dev_host").is_none());
+    let mut with = p.clone();
+    with["dev_host"] = json!("acme-web.example.test");
+    let compiled = compile_value(&with);
+    assert_eq!(compiled["plan"]["dev_host"], "acme-web.example.test");
+    assert_ne!(compiled["semantic_hash"], before["semantic_hash"]);
+    // No routes or open: nothing is served, so no routing resolution, as
+    // for a project without dev_host.
+    assert!(result(&request(&with)).get("routing_resolution").is_none());
+    let mut routed = with.clone();
+    routed["routes"] = json!({});
+    let out = result(&request(&routed));
+    assert_eq!(
+        out["routing_resolution"]["project_origin"],
+        "https://acme-web.example.test"
+    );
+    assert_eq!(
+        out["routing_resolution"]["project_origin_source"],
+        "dev_host"
+    );
+    // Without dev_host the resolution keeps its earlier shape.
+    let mut plain = p.clone();
+    plain["routes"] = json!({});
+    let out = result(&request(&plain));
+    assert!(
+        out["routing_resolution"]
+            .get("project_origin_source")
+            .is_none()
+    );
+    assert!(
+        out["routing_resolution"]
+            .get("overridden_dev_host")
+            .is_none()
+    );
+}
+#[test]
+fn dev_host_folds_case_and_keeps_an_already_branch_qualified_route_as_legacy_does() {
+    let mut p = project();
+    p["dev_host"] = json!("Web.Example.Test");
+    p["routes"] = json!({"http":{
+        "web":route("web","project"),
+        "api":route("web","api"),
+        "pinned":route("web","api.feature")
+    }});
+    assert_eq!(compile_value(&p)["plan"]["dev_host"], "web.example.test");
+    let mut r = request(&p);
+    r["branch"] = json!("feature");
+    // Legacy leaves api.feature.<dev_host> as is on the feature branch, where
+    // api also becomes api.feature.<dev_host>: the two collide, as their
+    // legacy hosts would.
+    assert_eq!(result(&r)["diagnostics"][0]["code"], "route_collision");
+    p["routes"]["http"].as_object_mut().unwrap().remove("api");
+    r["project"] = json!(p.to_string());
+    let routes = result(&r)["routing_resolution"]["routes"].clone();
+    assert_eq!(routes["web"]["origin"], "https://feature.web.example.test");
+    assert_eq!(
+        routes["pinned"]["origin"],
+        "https://api.feature.web.example.test"
+    );
+    // Without a branch the hostname is an ordinary subdomain.
+    let base = result(&request(&p))["routing_resolution"]["routes"].clone();
+    assert_eq!(
+        base["pinned"]["origin"],
+        "https://api.feature.web.example.test"
+    );
+}
+#[test]
+fn dev_host_must_be_a_domain() {
+    for value in [
+        "acme",
+        "acme.example.123",
+        "https://acme.example.test",
+        "a..b",
+        "acme.example.test.",
+    ] {
+        let mut p = project();
+        p["dev_host"] = json!(value);
+        let out = compile_value(&p);
+        assert_eq!(out["diagnostics"][0]["code"], "invalid_domain", "{value}");
+        assert_eq!(out["diagnostics"][0]["pointer"], "/dev_host", "{value}");
+    }
+}

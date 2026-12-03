@@ -144,7 +144,14 @@ impl EarlyPublications {
                     Some((service, container_id)),
                 )
             };
-            let endpoint = upstream()?;
+            let endpoint = graph::bridges::prepare_publication_upstream(
+                engine,
+                resource,
+                slot,
+                &assignment,
+                port,
+                &hostnames,
+            )?;
             let child = publication::launch_child(
                 candidate,
                 &publication::Launch {
@@ -178,6 +185,7 @@ impl EarlyPublications {
             });
             let owned = self.publishers.children.last_mut().ok_or_else(refused)?;
             let observed = (|| {
+                let wait_started = Instant::now();
                 loop {
                     check()?;
                     if publication::child_exit_pending(&owned.child)? {
@@ -188,7 +196,7 @@ impl EarlyPublications {
                         graph::publisher_recovery_fault(candidate, run, "publisher-bound")?;
                         return Ok(());
                     }
-                    std::thread::sleep(PUBLISHED_POLL);
+                    std::thread::sleep(published_poll_delay(wait_started));
                 }
             })();
             if let Err(error) = observed {
@@ -567,6 +575,7 @@ impl Publishers {
         if pending.is_empty() {
             return Err(refused());
         }
+        let wait_started = Instant::now();
         loop {
             check_deadline(signals, deadline)?;
             let mut waiting = Vec::with_capacity(pending.len());
@@ -579,7 +588,7 @@ impl Publishers {
                 return Ok(());
             }
             pending = waiting;
-            std::thread::sleep(PUBLISHED_POLL);
+            std::thread::sleep(published_poll_delay(wait_started));
         }
     }
 
@@ -924,6 +933,16 @@ fn exit_notice(
 
 const PENDING_ENDPOINT_POLL: Duration = Duration::from_millis(100);
 const PUBLISHED_POLL: Duration = Duration::from_millis(10);
+const PUBLISHED_FAST_POLL: Duration = Duration::from_millis(2);
+const PUBLISHED_FAST_WINDOW: Duration = Duration::from_millis(50);
+
+fn published_poll_delay(started: Instant) -> Duration {
+    if started.elapsed() < PUBLISHED_FAST_WINDOW {
+        PUBLISHED_FAST_POLL
+    } else {
+        PUBLISHED_POLL
+    }
+}
 
 /// Repeats `attempt` only while it refuses with `bridge_endpoint_pending`; each
 /// refusal wrote nothing. `wait` bounds the loop: its error ends it unchanged.

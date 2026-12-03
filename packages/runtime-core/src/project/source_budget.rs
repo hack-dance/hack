@@ -53,7 +53,9 @@ fn open_at(parent: &File, name: &str, directory: bool) -> Option<File> {
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
-/// Read the configured limit from `<project>/.hack/hack.config.json`.
+/// Read the configured limit from the project file: `.hack/hack.project.json`
+/// when it exists (a native project), else `.hack/hack.config.json` (legacy, or
+/// native by `schema_version`). Both formats carry `native.sourceLimitMiB`.
 ///
 /// Returns `None` when no regular, bounded, parseable configuration declares the
 /// setting: an absent, aliased or malformed file keeps the default, and the CLI's own
@@ -67,7 +69,14 @@ pub fn configured_limit(project: &Path) -> Result<Option<u64>, CandidateError> {
     let Some(directory) = open_at(&root, ".hack", true) else {
         return Ok(None);
     };
-    let Some(mut file) = open_at(&directory, "hack.config.json", false) else {
+    // A present hack.project.json is the project file even when it cannot be
+    // opened (for example a link), so it never falls back to hack.config.json.
+    let name = if std::fs::symlink_metadata(project.join(".hack/hack.project.json")).is_ok() {
+        "hack.project.json"
+    } else {
+        "hack.config.json"
+    };
+    let Some(mut file) = open_at(&directory, name, false) else {
         return Ok(None);
     };
     let Ok(metadata) = file.metadata() else {
@@ -234,6 +243,33 @@ mod tests {
         }
         assert_eq!(effective_limit(None), DEFAULT_LIMIT_BYTES);
         assert_eq!(effective_limit(Some(u64::MAX)), MAXIMUM_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn native_project_file_carries_the_limit_and_wins_over_hack_config_json() {
+        let project = fixture("native-project");
+        fs::write(
+            project.0.join(".hack/hack.project.json"),
+            "{\"schema_version\":1,\"name\":\"acme-web\",\"native\":{\"sourceLimitMiB\":200}}",
+        )
+        .unwrap();
+        assert_eq!(configured_limit(&project.0).unwrap(), Some(200 * MIB));
+        configure(&project.0, "{\"native\":{\"sourceLimitMiB\":300}}");
+        assert_eq!(configured_limit(&project.0).unwrap(), Some(200 * MIB));
+        let linked = fixture("native-linked");
+        configure(&linked.0, "{\"native\":{\"sourceLimitMiB\":300}}");
+        std::os::unix::fs::symlink(
+            linked.0.join(".hack/hack.config.json"),
+            linked.0.join(".hack/hack.project.json"),
+        )
+        .unwrap();
+        assert_eq!(configured_limit(&linked.0).unwrap(), None);
+        let config = fixture("native-config");
+        configure(
+            &config.0,
+            "{\"schema_version\":1,\"name\":\"acme-web\",\"native\":{\"sourceLimitMiB\":64}}",
+        );
+        assert_eq!(configured_limit(&config.0).unwrap(), Some(64 * MIB));
     }
 
     #[test]

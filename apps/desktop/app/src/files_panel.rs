@@ -40,6 +40,11 @@ pub(crate) struct FilesPanel {
     root: Option<PanelRoot>,
     expanded: BTreeSet<String>,
     children: HashMap<String, Result<Vec<TreeEntry>, String>>,
+    /// Directories being read in the background (a slow or network disk
+    /// must not freeze the window).
+    reading: BTreeSet<String>,
+    /// Bumped when the cache is dropped, so a late read is discarded.
+    generation: u64,
     selected: Option<String>,
     /// Why the last file did not open in the editor.
     notice: Option<String>,
@@ -92,6 +97,19 @@ impl HackApp {
     /// Drop every cached listing so the tree reads the disk again.
     pub(crate) fn reread_files_tree(&mut self) {
         self.files_panel.children.clear();
+        self.files_panel.reading.clear();
+        self.files_panel.generation += 1;
+    }
+
+    /// Fixtures: read the example checkout now, so a single rendered frame
+    /// shows the tree.
+    fn prime_files_tree(&mut self, root: &std::path::Path) {
+        let mut pending = vec![String::new()];
+        pending.extend(self.files_panel.expanded.iter().cloned());
+        for rel in pending {
+            let listing = checkout_tree::list(root, &rel);
+            self.files_panel.children.insert(rel, listing);
+        }
     }
 
     fn checkout_root(&self, d: &DetailView) -> Option<PathBuf> {
@@ -103,28 +121,57 @@ impl HackApp {
             .map(|(root, _)| PathBuf::from(root))
     }
 
+    /// A directory's cached listing, or `None` while it is read in the
+    /// background; the panel redraws when the read lands.
     fn tree_children(
         &mut self,
         root: &std::path::Path,
         rel: &str,
-    ) -> &Result<Vec<TreeEntry>, String> {
-        self.files_panel
-            .children
-            .entry(rel.to_owned())
-            .or_insert_with(|| checkout_tree::list(root, rel))
+        cx: &mut Context<Self>,
+    ) -> Option<&Result<Vec<TreeEntry>, String>> {
+        if !self.files_panel.children.contains_key(rel)
+            && self.files_panel.reading.insert(rel.to_owned())
+        {
+            let key = self.files_panel.key.clone();
+            let generation = self.files_panel.generation;
+            let root = root.to_path_buf();
+            let rel = rel.to_owned();
+            cx.spawn(async move |this, cx| {
+                let dir = rel.clone();
+                let listing = cx
+                    .background_executor()
+                    .spawn(async move { checkout_tree::list(&root, &dir) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let panel = &mut this.files_panel;
+                    if panel.key == key && panel.generation == generation {
+                        panel.reading.remove(&rel);
+                        panel.children.insert(rel, listing);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.files_panel.children.get(rel)
     }
 
-    /// Visible rows, depth first, for the expanded directories.
-    fn tree_rows(&mut self, root: &std::path::Path) -> Vec<(usize, TreeEntry)> {
+    /// Visible rows, depth first, for the expanded directories that have
+    /// been read.
+    fn tree_rows(
+        &mut self,
+        root: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> Vec<(usize, TreeEntry)> {
         let mut rows = Vec::new();
-        let mut stack: Vec<(usize, TreeEntry)> = match self.tree_children(root, "") {
-            Ok(entries) => entries.iter().rev().cloned().map(|e| (0, e)).collect(),
-            Err(_) => Vec::new(),
+        let mut stack: Vec<(usize, TreeEntry)> = match self.tree_children(root, "", cx) {
+            Some(Ok(entries)) => entries.iter().rev().cloned().map(|e| (0, e)).collect(),
+            _ => Vec::new(),
         };
         while let Some((depth, entry)) = stack.pop() {
             if entry.dir
                 && self.files_panel.expanded.contains(&entry.path)
-                && let Ok(children) = self.tree_children(root, &entry.path)
+                && let Some(Ok(children)) = self.tree_children(root, &entry.path, cx)
             {
                 stack.extend(children.iter().rev().cloned().map(|e| (depth + 1, e)));
             }
@@ -389,8 +436,12 @@ impl HackApp {
                 .text_color(p.text_secondary)
                 .child("This instance has no checkout to browse.");
         };
-        if let Err(why) = self.tree_children(&root, "") {
-            let why = why.clone();
+        let why = match self.tree_children(&root, "", cx) {
+            None => Some("Reading the checkout…".to_owned()),
+            Some(Err(why)) => Some(why.clone()),
+            Some(Ok(_)) => None,
+        };
+        if let Some(why) = why {
             return div()
                 .px(space::S6)
                 .type_step(text::BODY)
@@ -399,7 +450,7 @@ impl HackApp {
         }
         let edited: BTreeSet<String> = self.changed_paths();
         let filter = self.files_panel.filter.to_lowercase();
-        let rows = self.tree_rows(&root);
+        let rows = self.tree_rows(&root, cx);
         let selected = self.files_panel.selected.clone();
         let mut list = div().id("files-tree").flex().flex_col().px(space::S2);
         for (i, (depth, entry)) in rows.into_iter().enumerate() {
@@ -549,6 +600,7 @@ impl HackApp {
         if let Some(key) = self.model.selected_key() {
             self.files_panel = FilesPanel::fresh(key);
         }
+        self.prime_files_tree(&root);
         self.files_panel.fixture_root = Some(root);
         self.files_panel.selected = Some(".hack/hack.config.json".into());
         self.show_changes_fixture("changes-dirty");
@@ -617,16 +669,24 @@ mod window_tests {
         (cx, app)
     }
 
+    /// The visible rows once background reads have landed.
     fn paths(cx: &mut HeadlessAppContext, app: &Entity<HackApp>) -> Vec<String> {
-        cx.update(|cx| {
-            app.update(cx, |a, _| {
-                let root = a.files_panel.fixture_root.clone().unwrap();
-                a.tree_rows(&root)
-                    .into_iter()
-                    .map(|(_, e)| e.path)
-                    .collect()
+        let rows = |cx: &mut HeadlessAppContext| {
+            cx.update(|cx| {
+                app.update(cx, |a, cx| {
+                    let root = a.files_panel.fixture_root.clone().unwrap();
+                    a.tree_rows(&root, cx)
+                        .into_iter()
+                        .map(|(_, e)| e.path)
+                        .collect::<Vec<_>>()
+                })
             })
-        })
+        };
+        for _ in 0..4 {
+            let _ = rows(cx);
+            cx.run_until_parked();
+        }
+        rows(cx)
     }
 
     #[test]
@@ -649,11 +709,11 @@ mod window_tests {
         });
         assert!(paths(&mut cx, &app).contains(&"NEW.md".to_owned()));
         // Opening a folder reads that folder again.
+        let _ = paths(&mut cx, &app);
         let src = cx.update(|cx| {
-            app.update(cx, |a, _| {
+            app.update(cx, |a, cx| {
                 let root = a.files_panel.fixture_root.clone().unwrap();
-                let _ = a.tree_children(&root, "src");
-                a.tree_rows(&root)
+                a.tree_rows(&root, cx)
                     .into_iter()
                     .find(|(_, e)| e.path == "src")
                     .unwrap()
@@ -665,6 +725,21 @@ mod window_tests {
         let listed = paths(&mut cx, &app);
         assert!(listed.contains(&"src/later.ts".to_owned()), "{listed:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directories_are_read_in_the_background() {
+        let (mut cx, app) = open();
+        let first = cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                a.reread_files_tree();
+                let root = a.files_panel.fixture_root.clone().unwrap();
+                let rows = a.tree_rows(&root, cx).len();
+                (rows, a.files_panel.reading.contains(""))
+            })
+        });
+        assert_eq!(first, (0, true), "the frame does not wait for the disk");
+        assert!(paths(&mut cx, &app).contains(&"src".to_owned()));
     }
 
     #[cfg(unix)]

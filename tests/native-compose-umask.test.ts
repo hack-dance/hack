@@ -110,3 +110,29 @@ test("Hack's own directories keep the strict checks with a named fix", async () 
   await chmod(owned, 0o700);
   await open(root, "saved");
 });
+
+test("the printed chmod quotes a path with an apostrophe for the shell", async () => {
+  const parent = await realpath(
+    await mkdtemp(join(tmpdir(), "native-compose-umask-"))
+  );
+  roots.push(parent);
+  const root = join(parent, "it's acme");
+  await mkdir(join(root, ".hack"), { recursive: true });
+  await Bun.write(
+    join(root, ".hack", "hack.project.json"),
+    JSON.stringify({ schema_version: 1, name: "acme-web" })
+  );
+  await chmod(root, 0o777);
+  const error = await refusal(open(root));
+  expect(error.message).toContain(
+    `chmod o-w '${root.replaceAll("'", "'\\''")}'`
+  );
+  const command = error.message.slice(
+    error.message.indexOf("`") + 1,
+    error.message.lastIndexOf("`")
+  );
+  const run = Bun.spawnSync(["sh", "-c", command]);
+  expect(run.exitCode).toBe(0);
+  expect((await stat(root)).mode & 0o777).toBe(0o775);
+  await open(root);
+});

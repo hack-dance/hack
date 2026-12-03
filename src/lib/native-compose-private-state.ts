@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "./guards.ts";
+import { quoteShellWord } from "./logs.ts";
 import { beginNativeCpuChild } from "./native-cpu-diagnostics.ts";
 
 const TOKEN = /^[a-f0-9]{32}$/;
@@ -440,7 +441,7 @@ export class NativeComposeDirectoryModeError extends NativeComposeGenerationErro
   }) {
     super("E_NATIVE_COMPOSE_STATE");
     const octal = (opts.mode & 0o777).toString(8).padStart(3, "0");
-    const quoted = `'${opts.path}'`;
+    const quoted = quoteShellWord(opts.path);
     const messages = {
       private: `Hack's private state directory ${opts.path} has mode ${octal}; it must be 700. Run \`chmod 700 ${quoted}\` and retry.`,
       project: `Project directory ${opts.path} is writable by all users (mode ${octal}). Run \`chmod o-w ${quoted}\` and retry.`,

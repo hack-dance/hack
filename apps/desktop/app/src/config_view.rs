@@ -146,6 +146,8 @@ pub(crate) struct ConfigPane {
     /// Git status of the checkout being edited, for Not committed.
     changes: Option<Result<Changes, &'static str>>,
     changes_task: Option<Task<()>>,
+    /// A read was asked for while one ran; run it when that one ends.
+    changes_again: bool,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -522,7 +524,11 @@ impl HackApp {
     /// Read Git status for the checkout Config is editing, which can differ
     /// from the instance selected elsewhere in the window.
     fn read_config_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.live || self.config.changes_task.is_some() {
+        if !self.live {
+            return;
+        }
+        if self.config.changes_task.is_some() {
+            self.config.changes_again = true;
             return;
         }
         let root = self.config.selection.root.clone();
@@ -534,11 +540,13 @@ impl HackApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.config.changes_task = None;
+                let again = std::mem::take(&mut app.config.changes_again);
                 if app.config.selection == selection {
                     app.config.changes = Some(status);
-                } else {
-                    // The checkout changed while this read ran: read the
-                    // current one instead of keeping another's status.
+                }
+                // The checkout changed, or a save asked for a fresh read,
+                // while this one ran: this result may be stale.
+                if again || app.config.selection != selection {
                     app.read_config_changes(cx);
                 }
                 cx.notify();

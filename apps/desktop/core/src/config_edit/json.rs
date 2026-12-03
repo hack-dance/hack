@@ -7,7 +7,7 @@
 //! the user. A key that appears twice in one object is also an error, because
 //! a patch could not tell which copy the form is bound to.
 
-use std::{fmt, ops::Range};
+use std::{collections::HashSet, fmt, ops::Range};
 
 use serde_json::Value;
 
@@ -494,6 +494,8 @@ impl Parser<'_> {
         let open = self.at;
         self.at += 1;
         let mut members: Vec<Member> = Vec::new();
+        // Keys seen so far: a linear check, even for a huge object.
+        let mut keys: HashSet<String> = HashSet::new();
         self.skip_ws()?;
         if self.peek() == Some(b'}') {
             self.at += 1;
@@ -514,7 +516,7 @@ impl Parser<'_> {
             let key_start = self.at;
             let key = self.string()?;
             let key_span = key_start..self.at;
-            if members.iter().any(|member| member.key == key) {
+            if !keys.insert(key.clone()) {
                 return Err(self.error(
                     key_start,
                     &format!("\"{key}\" appears twice in this object. Keep one."),
@@ -607,6 +609,20 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_keys_are_found_in_linear_time() {
+        // Many unique keys (as a capped file can hold) parse quickly; a
+        // pairwise scan would take seconds here.
+        let body: Vec<String> = (0..150_000).map(|i| format!("\"k{i}\": {i}")).collect();
+        let text = format!("{{{}}}", body.join(","));
+        let started = std::time::Instant::now();
+        assert_eq!(parse(&text).unwrap().members().len(), 150_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        let twice = format!("{{{}, \"k7\": 0}}", body[..10].join(","));
+        let error = parse(&twice).unwrap_err();
+        assert!(error.message.contains("\"k7\" appears twice"), "{error:?}");
+    }
 
     #[test]
     fn spans_point_at_the_exact_text() {

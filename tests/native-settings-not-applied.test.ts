@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeSettingsNotAppliedLines } from "../src/lib/native-settings-not-applied.ts";
+import { parseProjectConfigRecord } from "../src/lib/project.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -137,7 +138,10 @@ test(
 test("the native engine is named when it is the backend", () => {
   expect(
     nativeSettingsNotAppliedLines({
-      settings: { ownership: "repo", logs: {} },
+      settings: parseProjectConfigRecord(
+        { logs: {} },
+        "/fixture/.hack/hack.project.json"
+      ),
       backend: "native",
     })
   ).toEqual([

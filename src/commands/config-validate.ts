@@ -25,6 +25,10 @@ import {
   readNativeConfigInput,
 } from "../lib/native-config-compiler.ts";
 import { validateNativeProject } from "../lib/native-project-validation.ts";
+import {
+  projectOriginSourceLine,
+  unroutedDevHostLine,
+} from "../lib/native-routing-plan-protocol.ts";
 import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { readProjectConfigInDirectory } from "../lib/project.ts";
 import { discoverProjectInputs } from "../lib/project-input-selection.ts";
@@ -286,6 +290,15 @@ function renderValidationResult(opts: {
       process.stdout.write(
         `Routing preview: ${routing.open_origin}. Domain: ${routing.domain} (${routing.domain_origin}). DNS and TLS are not checked.\n`
       );
+      const source = projectOriginSourceLine(routing);
+      if (source) {
+        process.stdout.write(`${source}\n`);
+      }
+    } else {
+      const unrouted = unroutedDevHostLine(result.plan);
+      if (unrouted) {
+        process.stdout.write(`${unrouted}\n`);
+      }
     }
   } else {
     for (const diagnostic of result.diagnostics) {

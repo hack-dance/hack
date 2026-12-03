@@ -418,7 +418,6 @@ fn settings_are_never_wider_than_the_legacy_reader() {
 fn settings_never_change_the_plan_or_semantic_hash() {
     let plain = result(&base());
     let with = settings(json!({
-        "dev_host": "acme-web.example.test",
         "internal": {"dns": true},
         "native": {"sourceLimitMiB": 256},
         "localDirectories": ["node_modules"]
@@ -427,4 +426,9 @@ fn settings_never_change_the_plan_or_semantic_hash() {
     assert_eq!(with["ok"], true, "{with}");
     assert_eq!(with["plan"], plain["plan"]);
     assert_eq!(with["semantic_hash"], plain["semantic_hash"]);
+    // dev_host is the exception: it sets the project origin, so the plan
+    // carries it and a change to it is a plan change.
+    let host = result(&settings(json!({"dev_host": "acme-web.example.test"})));
+    assert_eq!(host["plan"]["dev_host"], "acme-web.example.test");
+    assert_ne!(host["semantic_hash"], plain["semantic_hash"]);
 }

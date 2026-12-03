@@ -35,9 +35,11 @@ const APPLIED: ReadonlySet<string> = new Set([
   "min_cli_version",
   "tools",
   "requires",
+  // Sets the project origin and HACK_DEV_HOST like legacy (HACK-2854).
+  "dev_host",
 ]);
 const APPLICATION_PENDING: ReadonlySet<string> = new Set(
-  ["dev_host", ...Object.keys(SETTINGS)].filter((key) => !APPLIED.has(key))
+  Object.keys(SETTINGS).filter((key) => !APPLIED.has(key))
 );
 
 type Mark = (
@@ -114,6 +116,7 @@ export function mapLegacySettings(ctx: SettingsContext): void {
     }
   }
   if (Object.hasOwn(ctx.config, "dev_host")) {
+    ctx.candidate.dev_host = ctx.config.dev_host;
     ctx.mark("config", "/dev_host", "/dev_host");
     pending("dev_host");
   }

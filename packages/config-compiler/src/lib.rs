@@ -368,6 +368,7 @@ pub fn artifacts() -> Result<(String, String), serde_json::Error> {
         routing::LocalOpen::decl(&cfg),
         routing::DomainOrigin::decl(&cfg),
         routing::OpenPreferenceOrigin::decl(&cfg),
+        routing::ProjectOriginSource::decl(&cfg),
         routing::ResolvedHttpRoute::decl(&cfg),
         routing::RoutingResolution::decl(&cfg),
         WorktreePolicy::decl(&cfg),

@@ -41,8 +41,18 @@ export type LocalRoutes = { domain?: string, };
 export type LocalOpen = { prefer?: OpenPreference, };
 export type DomainOrigin = "default" | "global" | "project" | "primary_local" | "checkout_local" | "explicit";
 export type OpenPreferenceOrigin = "default" | "project" | "primary_local" | "checkout_local";
+export type ProjectOriginSource = "route_origin" | "dev_host" | "generated";
 export type ResolvedHttpRoute = { service: string, port: number, protocol: HttpProtocol, origin: string, aliases: { [key in string]: string }, };
-export type RoutingResolution = { domain: string, domain_origin: DomainOrigin, project_origin: string, aliases: { [key in string]: string }, oauth_alias: string | null, open_preference: OpenPreference, open_preference_origin: OpenPreferenceOrigin, open_origin: string, branch?: string, routes: { [key in string]: ResolvedHttpRoute }, };
+export type RoutingResolution = { domain: string, domain_origin: DomainOrigin, project_origin: string, 
+/**
+ * Present only when the project sets `dev_host`, so saved resolutions
+ * of other projects keep their earlier shape.
+ */
+project_origin_source?: ProjectOriginSource, 
+/**
+ * Set when `dev_host` is set but `routes.origin` wins over it.
+ */
+overridden_dev_host?: string, aliases: { [key in string]: string }, oauth_alias: string | null, open_preference: OpenPreference, open_preference_origin: OpenPreferenceOrigin, open_origin: string, branch?: string, routes: { [key in string]: ResolvedHttpRoute }, };
 export type WorktreePolicy = { auto_branch?: boolean, inherit_local?: boolean, };
 export type SourceMode = "host-mounted";
 export type Source = { root?: string, mode?: SourceMode, };
@@ -114,7 +124,13 @@ dev_host?: string, internal?: InternalSettings, oauth?: OauthSettings, sessions?
  * Checkout directories kept on the runtime's own disk; same rule as the legacy key.
  */
 localDirectories?: Array<string>, source?: Source, services?: { [key in string]: Workload }, jobs?: { [key in string]: Workload }, storage?: { [key in string]: Storage }, networks?: { [key in string]: Network }, configs?: { [key in string]: FileConfig }, secrets?: { [key in string]: FileSecret }, profiles?: Array<string>, environment?: EnvironmentSelection, worktree?: WorktreePolicy, host?: HostConfig, routes?: Routes, open?: OpenConfig, host_bindings?: { [key in string]: HostBindingTarget }, };
-export type Plan = { plan_version: 1, name: string, source: Source, environment: EnvironmentSelection, worktree: WorktreePolicy, host?: HostConfig, routes?: Routes, open?: OpenConfig, host_bindings?: { [key in string]: HostBindingTarget }, selected_profiles: Array<string>, storage: { [key in string]: Storage }, networks?: { [key in string]: Network }, configs?: { [key in string]: FileConfig }, secrets?: { [key in string]: FileSecret }, services: { [key in string]: Workload }, jobs: { [key in string]: Workload }, };
+export type Plan = { plan_version: 1, name: string, source: Source, environment: EnvironmentSelection, worktree: WorktreePolicy, host?: HostConfig, routes?: Routes, open?: OpenConfig, 
+/**
+ * The project's dev host, used for the project origin when
+ * `routes.origin` is not set (HACK-2854). Absent when unset, so plans
+ * without it keep their shape and semantic hash.
+ */
+dev_host?: string, host_bindings?: { [key in string]: HostBindingTarget }, selected_profiles: Array<string>, storage: { [key in string]: Storage }, networks?: { [key in string]: Network }, configs?: { [key in string]: FileConfig }, secrets?: { [key in string]: FileSecret }, services: { [key in string]: Workload }, jobs: { [key in string]: Workload }, };
 export type Diagnostic = { code: string, message: string, pointer: string, line: number, column: number, };
 export type WorkloadKind = "service" | "job";
 export type CompileResult = { transport_version: 1, ok: true, plan: Plan, declared_workloads: { [key in string]: WorkloadKind }, host_env_targets?: HostEnvTargets, semantic_hash: string, } | { transport_version: 1, ok: false, diagnostics: Array<Diagnostic>, };

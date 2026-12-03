@@ -292,18 +292,17 @@ fn config_path(root: &Path) -> PathBuf {
 }
 
 /// Where a project's config can live, in the CLI's discovery order: the
-/// `.hack` folder before the older `.dev`, and in each the native
-/// `hack.project.json`, then `hack.config.json`, then `hack.toml`.
+/// native `.hack/hack.project.json`, then `hack.config.json` and `hack.toml`
+/// in `.hack` before the older `.dev`.
 fn candidates(root: &Path) -> Vec<(PathBuf, Format)> {
-    [CONFIG_DIR, LEGACY_DIR]
-        .into_iter()
-        .flat_map(|dir| {
+    // The native marker lives only in `.hack`.
+    std::iter::once((root.join(CONFIG_DIR).join(PROJECT_FILE), Format::Json))
+        .chain([CONFIG_DIR, LEGACY_DIR].into_iter().flat_map(|dir| {
             [
-                (root.join(dir).join(PROJECT_FILE), Format::Json),
                 (root.join(dir).join(CONFIG_FILE), Format::Json),
                 (root.join(dir).join(TOML_FILE), Format::Text),
             ]
-        })
+        }))
         .collect()
 }
 
@@ -537,8 +536,12 @@ impl HackApp {
                 app.config.changes_task = None;
                 if app.config.selection == selection {
                     app.config.changes = Some(status);
-                    cx.notify();
+                } else {
+                    // The checkout changed while this read ran: read the
+                    // current one instead of keeping another's status.
+                    app.read_config_changes(cx);
                 }
+                cx.notify();
             });
         }));
     }
@@ -576,6 +579,7 @@ impl HackApp {
             return;
         }
         self.config.selection = selection;
+        self.config.changes = None;
         self.config.editor = None;
         self.config.saved_at = None;
         self.config.reloaded_at = None;
@@ -2333,6 +2337,9 @@ mod tests {
         let (file, opened) = open_file(&root);
         assert_eq!(file, root.join(".dev/hack.config.json"));
         assert!(opened.is_ok());
+        // A native marker in .dev isn't one the CLI reads.
+        std::fs::write(root.join(".dev/hack.project.json"), "{}\n").unwrap();
+        assert_eq!(open_file(&root).0, root.join(".dev/hack.config.json"));
         std::fs::create_dir_all(root.join(".hack")).unwrap();
         std::fs::write(root.join(".hack/hack.toml"), "name = 'x'\n").unwrap();
         assert_eq!(open_file(&root).0, root.join(".hack/hack.toml"));

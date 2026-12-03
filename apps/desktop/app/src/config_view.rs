@@ -381,18 +381,23 @@ fn native_conflict(root: &Path) -> Option<String> {
 }
 
 /// A regular file whose JSON is an object with a top-level `schema_version`,
-/// read the way the CLI and desktop discovery read it.
+/// read the way the CLI and desktop discovery read it. Read like the editor
+/// reads (no-follow, regular files up to the size limit); anything it
+/// refuses isn't treated as native.
 fn schema_versioned(path: &Path) -> bool {
-    path.is_file()
-        && std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|value| {
-                value
-                    .as_object()
-                    .map(|object| object.contains_key("schema_version"))
-            })
-            .unwrap_or(false)
+    disk::read(path)
+        .ok()
+        .and_then(|state| match state {
+            disk::DiskState::Present { bytes, .. } => String::from_utf8(bytes).ok(),
+            disk::DiskState::Missing => None,
+        })
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| {
+            value
+                .as_object()
+                .map(|object| object.contains_key("schema_version"))
+        })
+        .unwrap_or(false)
 }
 
 fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
@@ -513,12 +518,33 @@ impl HackApp {
         if !self.live || root.as_os_str().is_empty() {
             return;
         }
-        if let Some(conflict) = native_conflict(&root) {
-            self.config.load = Load::Conflict(conflict);
-            self.config.editor = None;
-            cx.notify();
-            return;
-        }
+        // The conflict probe reads files, so it runs off the UI thread.
+        let selection = self.config.selection.clone();
+        self.config.load_task = Some(cx.spawn(async move |this, cx| {
+            let conflict = cx
+                .background_executor()
+                .spawn(async move { native_conflict(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.config.selection != selection {
+                    return;
+                }
+                app.config.load_task = None;
+                if let Some(conflict) = conflict {
+                    app.config.load = Load::Conflict(conflict);
+                    app.config.editor = None;
+                } else {
+                    app.open_config_file(cx);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Open the config once no conflict blocks it: reuse an open draft for
+    /// the file, else read it in the background.
+    fn open_config_file(&mut self, cx: &mut Context<Self>) {
+        let root = self.config.selection.root.clone();
         // A clean draft for a link that now leads elsewhere is simply read
         // again; a dirty one stays, and its dock offers Reopen.
         self.config
@@ -2599,6 +2625,14 @@ mod tests {
                 .contains(".hack/hack.config.json sits beside .dev/docker-compose.yml")
         );
         std::fs::remove_file(root.join(".dev/docker-compose.yml")).unwrap();
+        // The probe reads like the editor: an oversized file isn't read
+        // (the editor then refuses it), so it isn't taken as native.
+        let big = format!(
+            "{{\"schema_version\": 1, \"pad\": \"{}\"}}",
+            "x".repeat(usize::try_from(disk::MAX_BYTES).unwrap())
+        );
+        std::fs::write(root.join(".hack/hack.config.json"), big).unwrap();
+        assert!(!schema_versioned(&root.join(".hack/hack.config.json")));
         // Without schema_version it is the legacy file and no marker.
         std::fs::write(root.join(".hack/hack.config.json"), "{\"name\": \"x\"}\n").unwrap();
         std::fs::write(root.join(".hack/hack.toml"), "x\n").unwrap();

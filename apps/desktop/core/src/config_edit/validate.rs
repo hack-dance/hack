@@ -21,7 +21,7 @@ use std::{
 
 use serde::Deserialize;
 
-use super::json::{self, JsonPath, Kind, Node, line_col};
+use super::json::{self, JsonPath, Kind, Lines, Node};
 use crate::runner::CliRunner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,7 +88,7 @@ pub fn check(text: &str) -> Vec<Issue> {
         }],
         Ok(root) => {
             let mut checker = Checker {
-                text,
+                lines: Lines::new(text),
                 root: &root,
                 issues: Vec::new(),
             };
@@ -138,8 +138,11 @@ const LEGACY_STAGES: [&str; 4] = [
     "/lifecycle/down/after",
 ];
 
+/// Checks run on every refresh, so for a large file each lookup stays
+/// cheap: lines come from an index, and native members are checked through
+/// the nodes already in hand, never by resolving their path again.
 struct Checker<'a> {
-    text: &'a str,
+    lines: Lines<'a>,
     root: &'a Node,
     issues: Vec<Issue>,
 }
@@ -149,15 +152,24 @@ impl Checker<'_> {
         self.issue(path, Severity::Error, message);
     }
 
-    fn warning(&mut self, path: JsonPath, message: impl Into<String>) {
-        self.issue(path, Severity::Warning, message);
+    /// An error at `path`, whose node (if it exists) the caller holds.
+    fn error_at(&mut self, path: JsonPath, node: Option<&Node>, message: impl Into<String>) {
+        self.issue_at(path, node, Severity::Error, message);
     }
 
     fn issue(&mut self, path: JsonPath, severity: Severity, message: impl Into<String>) {
-        let line = self
-            .root
-            .get(&path)
-            .map(|node| line_col(self.text, node.span.start).0);
+        let root = self.root;
+        self.issue_at(path.clone(), root.get(&path), severity, message);
+    }
+
+    fn issue_at(
+        &mut self,
+        path: JsonPath,
+        node: Option<&Node>,
+        severity: Severity,
+        message: impl Into<String>,
+    ) {
+        let line = node.map(|node| self.lines.line(node.span.start));
         self.issues.push(Issue {
             layer: Layer::Local,
             severity,
@@ -176,9 +188,14 @@ impl Checker<'_> {
             };
             for (index, hook) in items.iter().enumerate() {
                 let path = stage.index(index);
-                match hook.get(&JsonPath::parse("/name")).and_then(Node::as_str) {
-                    Some(name) => self.step_name(&path.key("name"), name, &mut names),
-                    None => self.error(path.key("name"), "Add a name. ".to_owned() + NAME_HINT),
+                let name = hook.get(&JsonPath::parse("/name"));
+                match name.and_then(Node::as_str) {
+                    Some(text) => self.step_name(&path.key("name"), name, text, &mut names),
+                    None => self.error_at(
+                        path.key("name"),
+                        name,
+                        "Add a name. ".to_owned() + NAME_HINT,
+                    ),
                 }
                 self.native_command(&path, hook);
             }
@@ -187,10 +204,13 @@ impl Checker<'_> {
         if let Some(members) = self.root.get(&processes).map(Node::members) {
             for member in members {
                 let path = processes.key(member.key.clone());
-                self.step_name(&path, &member.key, &mut names);
+                self.step_name(&path, Some(&member.value), &member.key, &mut names);
                 self.native_command(&path, &member.value);
                 let ports = path.key("singleton").key("ports");
-                self.ports(&ports);
+                self.ports(
+                    &ports,
+                    member.value.get(&JsonPath::parse("/singleton/ports")),
+                );
             }
         }
         let services = self.names("/services");
@@ -202,7 +222,11 @@ impl Checker<'_> {
             };
             for member in members {
                 let depends = group.key(member.key.clone()).key("depends_on");
-                let Some(items) = self.root.get(&depends).map(Node::items) else {
+                let Some(items) = member
+                    .value
+                    .get(&JsonPath::parse("/depends_on"))
+                    .map(Node::items)
+                else {
                     continue;
                 };
                 for (index, dependency) in items.iter().enumerate() {
@@ -218,8 +242,9 @@ impl Checker<'_> {
                         && !known.contains(name)
                     {
                         let key = if noun == "service" { "service" } else { "job" };
-                        self.error(
+                        self.error_at(
                             depends.index(index).key(key),
+                            Some(field),
                             format!("There's no {noun} called {name} in this file. {kind} {} can't depend on it.", member.key),
                         );
                     }
@@ -230,18 +255,20 @@ impl Checker<'_> {
         if let Some(members) = self.root.get(&routes).map(Node::members) {
             for member in members {
                 let path = routes.key(member.key.clone());
-                if let Some(service) = member
-                    .value
-                    .get(&JsonPath::parse("/service"))
-                    .and_then(Node::as_str)
-                    && !services.contains(service)
+                let service = member.value.get(&JsonPath::parse("/service"));
+                if let Some(name) = service.and_then(Node::as_str)
+                    && !services.contains(name)
                 {
-                    self.error(
+                    self.error_at(
                         path.key("service"),
-                        format!("There's no service called {service} in this file."),
+                        service,
+                        format!("There's no service called {name} in this file."),
                     );
                 }
-                self.port(&path.key("port"));
+                self.port(
+                    &path.key("port"),
+                    member.value.get(&JsonPath::parse("/port")),
+                );
             }
         }
     }
@@ -260,27 +287,35 @@ impl Checker<'_> {
 
     /// The compiler's own rule blocks Save. The stricter canonical form is a
     /// hint only, so a file the compiler accepts can always be saved.
-    fn step_name(&mut self, path: &JsonPath, name: &str, names: &mut BTreeSet<String>) {
+    fn step_name(
+        &mut self,
+        path: &JsonPath,
+        node: Option<&Node>,
+        name: &str,
+        names: &mut BTreeSet<String>,
+    ) {
         if !compiler_name(name) {
-            self.error(
+            self.error_at(
                 path.clone(),
+                node,
                 "Use up to 63 lowercase letters, digits, hyphens, underscores or dots, starting with a letter or digit.",
             );
         } else if !names.insert(name.to_owned()) {
-            self.error(
+            self.error_at(
                 path.clone(),
+                node,
                 format!("Another step is already called {name}."),
             );
         }
         if compiler_name(name) && !canonical_name(name) {
-            self.warning(path.clone(), NAME_HINT);
+            self.issue_at(path.clone(), node, Severity::Warning, NAME_HINT);
         }
     }
 
     fn native_command(&mut self, path: &JsonPath, step: &Node) {
         let command = path.key("command");
         let Some(node) = step.get(&JsonPath::parse("/command")) else {
-            self.error(command, "Add a command.");
+            self.error_at(command, None, "Add a command.");
             return;
         };
         let empty = if let Some(exec) = node.get(&JsonPath::parse("/exec")) {
@@ -296,7 +331,7 @@ impl Checker<'_> {
             false
         };
         if empty {
-            self.error(command, "Add a command.");
+            self.error_at(command, Some(node), "Add a command.");
         }
     }
 
@@ -328,14 +363,18 @@ impl Checker<'_> {
                         self.error(path.key(key), "Add a command.");
                     }
                 }
-                self.ports(&path.key("singleton").key("ports"));
+                self.ports(
+                    &path.key("singleton").key("ports"),
+                    step.get(&JsonPath::parse("/singleton/ports")),
+                );
             }
         }
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
         let count = self.root.get(&helpers).map_or(0, |node| node.items().len());
         for index in 0..count {
             let path = helpers.index(index);
-            self.port(&path.key("port"));
+            let root = self.root;
+            self.port(&path.key("port"), root.get(&path.key("port")));
             if let Some(command) = self.root.get(&path.key("command"))
                 && command.items().is_empty()
             {
@@ -344,15 +383,14 @@ impl Checker<'_> {
         }
     }
 
-    fn ports(&mut self, path: &JsonPath) {
-        let count = self.root.get(path).map_or(0, |node| node.items().len());
-        for index in 0..count {
-            self.port(&path.index(index));
+    fn ports(&mut self, path: &JsonPath, node: Option<&Node>) {
+        for (index, item) in node.map(Node::items).unwrap_or_default().iter().enumerate() {
+            self.port(&path.index(index), Some(item));
         }
     }
 
-    fn port(&mut self, path: &JsonPath) {
-        let Some(node) = self.root.get(path) else {
+    fn port(&mut self, path: &JsonPath, node: Option<&Node>) {
+        let Some(node) = node else {
             return;
         };
         let valid = node
@@ -360,7 +398,7 @@ impl Checker<'_> {
             .as_u64()
             .is_some_and(|port| (1..=65_535).contains(&port));
         if !valid {
-            self.error(path.clone(), "Use a port from 1 to 65535.");
+            self.error_at(path.clone(), Some(node), "Use a port from 1 to 65535.");
         }
     }
 }
@@ -518,6 +556,33 @@ pub fn blocks_save(issues: &[Issue]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_checks_scale_with_the_file() {
+        // Members are checked through their own nodes: no per-member lookup
+        // from the root, so many processes and services stay linear.
+        let n = 30_000;
+        let processes: Vec<String> = (0..n)
+            .map(|i| format!("\"p{i}\": {{\"command\": {{\"shell\": \"x\"}}, \"singleton\": {{\"ports\": [0]}}}}"))
+            .collect();
+        let services: Vec<String> = (0..n)
+            .map(|i| format!("\"s{i}\": {{\"depends_on\": [{{\"service\": \"gone\"}}]}}"))
+            .collect();
+        let text = format!(
+            "{{\"schema_version\": 1, \"host\": {{\"processes\": {{{}}}}},\n\"services\": {{{}}}}}",
+            processes.join(",\n"),
+            services.join(",\n")
+        );
+        let started = std::time::Instant::now();
+        let issues = check(&text);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(issues.len(), 2 * n);
+        let last = issues.last().unwrap();
+        assert_eq!(
+            last.line,
+            Some(json::line_col(&text, text.rfind("\"gone\"").unwrap()).0)
+        );
+    }
 
     const NATIVE: &str = r#"{
   "schema_version": 1,

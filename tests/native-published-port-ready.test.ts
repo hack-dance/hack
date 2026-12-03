@@ -152,3 +152,38 @@ test("no published ports is ready at once", async () => {
     })
   ).toBe(true);
 });
+
+test("a success that lands after the deadline does not count", async () => {
+  await expect(
+    waitPublishedPortsForward({
+      ports: [5151],
+      stopped: () => false,
+      deadlineMs: 10,
+      probe: async () => {
+        await Bun.sleep(100);
+        return true;
+      },
+    })
+  ).rejects.toThrow("127.0.0.1:5151 did not reach the service");
+});
+
+test("the deadline aborts an in-flight probe instead of waiting it out", async () => {
+  let aborted = false;
+  const started = performance.now();
+  await expect(
+    waitPublishedPortsForward({
+      ports: [5252],
+      stopped: () => false,
+      deadlineMs: 30,
+      probe: (_port, signal) =>
+        new Promise<boolean>((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve(false);
+          });
+        }),
+    })
+  ).rejects.toThrow("127.0.0.1:5252");
+  expect(aborted).toBe(true);
+  expect(performance.now() - started).toBeLessThan(1000);
+});

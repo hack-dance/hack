@@ -81,7 +81,9 @@ export function publishedPortsNotAnswering(
  * parallel. Resolves `true` once all reached and the run is still up; `false`
  * when `stopped()` or `signal` ended the wait (the run is going down; report
  * nothing), checked again after every probe and before returning. Rejects
- * with {@link publishedPortsNotAnswering} once `deadlineMs` has passed.
+ * with {@link publishedPortsNotAnswering} once `deadlineMs` has passed: the
+ * deadline aborts in-flight probes, and a success that lands after it does not
+ * count.
  */
 export async function waitPublishedPortsForward(opts: {
   readonly ports: readonly number[];
@@ -104,14 +106,27 @@ export async function waitPublishedPortsForward(opts: {
     return local.signal.aborted;
   };
   const pending = new Set<number>();
+  // The deadline also ends in-flight probes; an answer after it never counts.
+  const expiry = new AbortController();
+  const timer = setTimeout(
+    () => expiry.abort(),
+    Math.max(0, deadline - Date.now())
+  );
+  const probeSignal = AbortSignal.any([local.signal, expiry.signal]);
+  const expired = () => expiry.signal.aborted || Date.now() >= deadline;
   try {
     await Promise.all(
       opts.ports.map(async (port) => {
         while (!ended()) {
-          if (await opts.probe(port, local.signal)) {
+          if (expired()) {
+            pending.add(port);
             return;
           }
-          if (Date.now() >= deadline) {
+          const reached = await opts.probe(port, probeSignal);
+          if (reached && !expired()) {
+            return;
+          }
+          if (expired()) {
             pending.add(port);
             return;
           }
@@ -120,6 +135,7 @@ export async function waitPublishedPortsForward(opts: {
       })
     );
   } finally {
+    clearTimeout(timer);
     opts.signal?.removeEventListener("abort", forward);
   }
   if (ended()) {

@@ -1401,19 +1401,38 @@ pub(crate) fn reach_upstream(
     wait: std::time::Duration,
 ) -> ServiceReach {
     use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
-    let Ok(mut stream) = UnixStream::connect(upstream) else {
-        return ServiceReach::Refused;
+    let deadline = std::time::Instant::now() + wait;
+    let mut stream = match connect_bounded(upstream, deadline) {
+        Ok(stream) => stream,
+        Err(reach) => return reach,
     };
-    if stream.set_read_timeout(Some(wait)).is_err() || stream.set_write_timeout(Some(wait)).is_err()
-    {
+    let remaining = || {
+        deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    // The whole exchange shares one deadline: connect, header and acknowledgement.
+    let Some(left) = remaining() else {
+        return ServiceReach::Unconfirmed;
+    };
+    if stream.set_write_timeout(Some(left)).is_err() {
         return ServiceReach::Unconfirmed;
     }
     let mut header = Vec::with_capacity(36);
     header.extend_from_slice(b"HKR1");
     header.extend_from_slice(reservation.as_bytes());
-    if stream.write_all(&header).is_err() {
-        return ServiceReach::Refused;
+    match stream.write_all(&header) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return ServiceReach::Unconfirmed;
+        }
+        Err(_) => return ServiceReach::Refused,
+    }
+    let Some(left) = remaining() else {
+        return ServiceReach::Unconfirmed;
+    };
+    if stream.set_read_timeout(Some(left)).is_err() {
+        return ServiceReach::Unconfirmed;
     }
     let mut ack = [0u8; 1];
     let reach = match stream.read(&mut ack) {
@@ -1427,6 +1446,82 @@ pub(crate) fn reach_upstream(
     };
     let _ = stream.shutdown(std::net::Shutdown::Both);
     reach
+}
+
+/// Connect to a Unix socket without blocking past `deadline`: a full listen
+/// backlog must not hang the probe. Refused when nothing listens there.
+fn connect_bounded(
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<std::os::unix::net::UnixStream, ServiceReach> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: zeroed sockaddr_un is a valid empty address.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= address.sun_path.len() || bytes.contains(&0) {
+        return Err(ServiceReach::Refused);
+    }
+    address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (slot, byte) in address.sun_path.iter_mut().zip(bytes) {
+        *slot = *byte as libc::c_char;
+    }
+    // SAFETY: plain socket creation; the descriptor is owned below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    // SAFETY: fd is a fresh descriptor this function owns.
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    if stream.set_nonblocking(true).is_err() {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    // SAFETY: address is a valid sockaddr_un for the given length.
+    let connected = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if connected != 0 {
+        match std::io::Error::last_os_error().raw_os_error() {
+            // Linux reports a full backlog as EAGAIN without queueing: retry later.
+            Some(libc::EAGAIN) => return Err(ServiceReach::Unconfirmed),
+            Some(libc::EINPROGRESS) | Some(libc::EINTR) => {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let millis = left.as_millis().min(i32::MAX as u128) as libc::c_int;
+                // SAFETY: one valid pollfd.
+                if unsafe { libc::poll(&mut poll, 1, millis) } != 1 {
+                    return Err(ServiceReach::Unconfirmed);
+                }
+                let mut error: libc::c_int = 0;
+                let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: valid out pointers sized for SO_ERROR.
+                let read = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        (&mut error as *mut libc::c_int).cast(),
+                        &mut length,
+                    )
+                };
+                if read != 0 || error != 0 {
+                    return Err(ServiceReach::Refused);
+                }
+            }
+            _ => return Err(ServiceReach::Refused),
+        }
+    }
+    if stream.set_nonblocking(false).is_err() {
+        return Err(ServiceReach::Unconfirmed);
+    }
+    Ok(stream)
 }
 
 /// The host-side end of a bridge slot: the VM maps it to the guest relay's socket.
@@ -1444,6 +1539,20 @@ fn bridge_upstream(
     }
     // The short alias avoids sockaddr_un's limit; Owner::load verified its target.
     Ok(owner.data_dir().join(name))
+}
+
+/// The host publisher must be live before the handshake and still live after it:
+/// an acknowledgement proves the relay-to-service hop only, so a publisher that
+/// died meanwhile fails the observation instead of reporting the port reached.
+fn observed_reach(
+    entry: &Entry,
+    observe: impl Fn(&Entry) -> Result<(), CandidateError>,
+    handshake: impl FnOnce() -> ServiceReach,
+) -> Result<ServiceReach, CandidateError> {
+    observe(entry)?;
+    let reach = handshake();
+    observe(entry)?;
+    Ok(reach)
 }
 
 /// Whether a connection through the live publication of `run` on loopback `port`
@@ -1464,9 +1573,10 @@ pub fn reach_port(
         .values()
         .find(|e| !e.unix && e.port == port && e.run == run)
         .ok_or_else(error)?;
-    observe_publication(entry)?;
     let upstream = bridge_upstream(c, &owner, entry.slot)?;
-    let reach = reach_upstream(&upstream, &entry.reservation, SERVICE_REACH_WAIT);
+    let reach = observed_reach(entry, observe_publication, || {
+        reach_upstream(&upstream, &entry.reservation, SERVICE_REACH_WAIT)
+    })?;
     let after_owner = state::Owner::load(c)?;
     let after = load(c, &after_owner.token)?;
     verify_claim_snapshot(entry, &after, &after_owner.token)?;

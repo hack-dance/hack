@@ -1,9 +1,9 @@
 //! The service-reach handshake (HACK-2860): only the guest relay's acknowledgement,
 //! sent after its connect to the service succeeded, counts as reached. No wait does.
-use super::{ServiceReach, reach_upstream};
+use super::{Entry, ServiceReach, connect_bounded, observed_reach, reach_upstream};
+use crate::CandidateError;
 use std::{
     io::{Read, Write},
-    net::TcpListener,
     os::unix::{fs::DirBuilderExt, net::UnixListener},
     path::PathBuf,
     thread,
@@ -98,6 +98,7 @@ fn an_absent_bridge_socket_is_refused() {
 #[cfg(feature = "native-stream-relay")]
 mod real_relay {
     use super::*;
+    use std::net::TcpListener;
     use std::process::{Child, Command, Stdio};
 
     struct Relay {
@@ -180,4 +181,64 @@ mod real_relay {
             ServiceReach::Refused
         );
     }
+}
+
+#[test]
+fn a_full_listen_backlog_does_not_hang_the_probe() {
+    let root = scratch();
+    let path = root.join("full");
+    // Never accepted: fill the backlog so a blocking connect would wait forever.
+    let listener = UnixListener::bind(&path).unwrap();
+    let mut held = Vec::new();
+    while let Ok(stream) = connect_bounded(&path, Instant::now() + Duration::from_millis(10)) {
+        held.push(stream);
+        assert!(held.len() < 100_000, "backlog never filled");
+    }
+    let started = Instant::now();
+    let reach = reach_upstream(&path, TOKEN, Duration::from_millis(200));
+    assert_ne!(reach, ServiceReach::Reached);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    drop(held);
+    drop(listener);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn entry() -> Entry {
+    serde_json::from_value(serde_json::json!({
+        "owner": "a".repeat(32), "run": "b".repeat(32), "reservation": TOKEN,
+        "slot": 0, "port": 8080, "token": "d".repeat(32),
+        "process": {"pid": 4242, "start_micros": 1, "uid": 0, "executable": "/p"},
+        "digest": "e".repeat(64), "directory": null
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_publisher_that_dies_during_a_delayed_acknowledgement_is_not_reached() {
+    let alive = std::cell::Cell::new(true);
+    let observed = std::cell::Cell::new(0);
+    let result = observed_reach(
+        &entry(),
+        |_| {
+            observed.set(observed.get() + 1);
+            if alive.get() {
+                Ok(())
+            } else {
+                Err(CandidateError::new("publisher_intent", "gone"))
+            }
+        },
+        || {
+            // The relay acknowledges late; the host publisher exits meanwhile.
+            alive.set(false);
+            ServiceReach::Reached
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(observed.get(), 2);
+}
+
+#[test]
+fn a_live_publisher_and_an_acknowledgement_are_reached() {
+    let result = observed_reach(&entry(), |_| Ok(()), || ServiceReach::Reached);
+    assert_eq!(result.unwrap(), ServiceReach::Reached);
 }

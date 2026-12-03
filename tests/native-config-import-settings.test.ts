@@ -26,7 +26,6 @@ function row(
 
 test("each setting maps to the same native key and is held as pending until native applies it", () => {
   for (const [key, value] of Object.entries({
-    min_cli_version: "0.1.0",
     dev_host: "acme-web.example.test",
     internal: {
       dns: true,
@@ -83,16 +82,18 @@ test("known sub-keys map exactly; unknown legacy passthrough keys stay refused o
   });
 });
 
-test("tools and requires map whole, with min_cli_version", () => {
-  const result = map({
+test("tools, requires and min_cli_version convert whole: native checks them like legacy", () => {
+  const settings = {
     min_cli_version: "0.1.0",
     tools: { node: { bins: ["node"] } },
-    requires: { vpn: { check: ["vpn", "status"], login: ["vpn", "up"] } },
-  });
+    requires: {
+      vpn: { check: ["vpn", "status"], login: ["vpn", "up"], tools: ["node"] },
+    },
+  };
+  const result = map(settings);
   for (const pointer of ["/tools", "/requires", "/min_cli_version"]) {
     expect(row(result, pointer)).toMatchObject({
-      status: "refused",
-      code: NATIVE_APPLICATION_PENDING,
+      status: "exact",
       target: pointer,
     });
   }
@@ -100,6 +101,8 @@ test("tools and requires map whole, with min_cli_version", () => {
     status: "exact",
     target: "/tools",
   });
+  expect(result.report.complete).toBe(true);
+  expect(result.candidate).toMatchObject(settings);
 });
 
 test("compose start/stop budgets refuse rather than being dropped", () => {

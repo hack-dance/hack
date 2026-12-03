@@ -331,6 +331,28 @@ impl Checker<'_> {
                 self.ports(&path.key("singleton").key("ports"));
             }
         }
+        // The CLI skips a process without a name (parseLifecycleProcess).
+        let processes = JsonPath::parse("/lifecycle/processes");
+        let count = self
+            .root
+            .get(&processes)
+            .map_or(0, |node| node.items().len());
+        for index in 0..count {
+            let path = processes.index(index);
+            let named = self
+                .root
+                .get(&path.key("name"))
+                .and_then(Node::as_str)
+                .is_some_and(|name| !name.trim().is_empty());
+            if !named {
+                let at = if self.root.get(&path.key("name")).is_some() {
+                    path.key("name")
+                } else {
+                    path
+                };
+                self.error(at, "Add a name. Hack skips a process without one.");
+            }
+        }
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
         let count = self.root.get(&helpers).map_or(0, |node| node.items().len());
         for index in 0..count {
@@ -593,6 +615,20 @@ mod tests {
                 .iter()
                 .all(|(_, _, message)| !message.contains("lowercase"))
         );
+    }
+
+    #[test]
+    fn a_legacy_process_needs_a_name() {
+        let text = r#"{"lifecycle": {"processes": [{"name": "", "command": "x"}, {"command": "y"}, {"name": "ok", "command": "z"}]}}"#;
+        let found = messages(text);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found
+                .iter()
+                .all(|(_, _, message)| message.starts_with("Add a name"))
+        );
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+        assert_eq!(found[1].0, "/lifecycle/processes/1");
     }
 
     #[test]

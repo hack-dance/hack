@@ -10,6 +10,7 @@ import {
   NativeComposeDirectoryModeError,
   NativeComposeGenerationError,
 } from "../src/lib/native-compose-private-state.ts";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 // HACK-2857: a default Ubuntu umask (002) makes new project folders 775.
 let savedUmask = 0;
@@ -131,7 +132,7 @@ test("the printed chmod quotes a path with an apostrophe for the shell", async (
     error.message.indexOf("`") + 1,
     error.message.lastIndexOf("`")
   );
-  const run = Bun.spawnSync(["sh", "-c", command]);
+  const run = spawnSyncBounded(["sh", "-c", command]);
   expect(run.exitCode).toBe(0);
   expect((await stat(root)).mode & 0o777).toBe(0o775);
   await open(root);

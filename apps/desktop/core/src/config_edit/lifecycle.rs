@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value, json};
 
 use super::{
-    json::{JsonPath, Kind, Node},
+    json::{JsonPath, Kind, Node, Segment},
     patch::Op,
     validate::{DocKind, canonical_name, compiler_name},
 };
@@ -442,6 +442,15 @@ fn step(
             Some(command) => Command::Shell(text(command, "/shell").unwrap_or_default()),
             None => Command::Shell(String::new()),
         },
+        // A `startup[]` entry runs `run` when it is a string, else `command`
+        // (`parseStartupEntry`); show what actually runs.
+        DocKind::Legacy if step.path.0.first() == Some(&Segment::Key("startup".into())) => {
+            Command::Shell(
+                text(node, "/run")
+                    .or_else(|| text(node, "/command"))
+                    .unwrap_or_default(),
+            )
+        }
         DocKind::Legacy => Command::Shell(
             text(node, "/command")
                 .or_else(|| text(node, "/run"))
@@ -1110,6 +1119,12 @@ mod tests {
         assert!(steps[3].read_only.is_some() && steps[3].helper());
         assert!(steps[4].startup && steps[4].read_only.is_some());
         assert_eq!(steps[4].stage, Stage::KeepsRunning);
+        // A startup entry shows the command that runs: `run` before `command`.
+        let both = read(
+            &root(r#"{"startup": [{"run": "real", "command": "shown elsewhere"}]}"#),
+            DocKind::Legacy,
+        );
+        assert_eq!(both[0].command.line(), "real");
         // An unnamed persistent entry runs as `startup-1`; that name is taken.
         assert_eq!(steps[4].name, "startup-1");
         assert!(names(&steps).contains(&"startup-1".to_owned()));

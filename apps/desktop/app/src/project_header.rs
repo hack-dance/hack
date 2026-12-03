@@ -75,17 +75,20 @@ pub(crate) fn tab_of(view: usize) -> usize {
 
 pub(crate) fn bind_keys(cx: &mut gpui_kit::App) {
     if cfg!(target_os = "macos") {
+        // A focused service keeps its own Cmd-1..5 (Info … Files).
+        let outside = Some("!ServiceDetails");
         cx.bind_keys([
-            KeyBinding::new("cmd-1", ShowServices, None),
-            KeyBinding::new("cmd-2", ShowInstances, None),
-            KeyBinding::new("cmd-3", ShowEnv, None),
-            KeyBinding::new("cmd-4", ShowConfig, None),
+            KeyBinding::new("cmd-1", ShowServices, outside),
+            KeyBinding::new("cmd-2", ShowInstances, outside),
+            KeyBinding::new("cmd-3", ShowEnv, outside),
+            KeyBinding::new("cmd-4", ShowConfig, outside),
             KeyBinding::new("cmd-l", ToggleLogs, None),
             KeyBinding::new("cmd-b", ToggleFiles, None),
         ]);
     } else {
-        // Plain Ctrl chords stay with a focused terminal.
-        let outside = Some("!Terminal");
+        // Plain Ctrl chords stay with a focused terminal, and a focused
+        // service keeps its own Ctrl-1..5.
+        let outside = Some("!Terminal && !ServiceDetails");
         cx.bind_keys([
             KeyBinding::new("ctrl-1", ShowServices, outside),
             KeyBinding::new("ctrl-2", ShowInstances, outside),
@@ -1002,6 +1005,38 @@ mod tests {
         assert_eq!(
             notice(&u),
             Some(Notice::Unknown("Runtime busy; try again shortly".into()))
+        );
+    }
+
+    // A headless app needs GPUI's test support (the `screenshots` feature).
+    #[cfg(feature = "screenshots")]
+    #[test]
+    fn a_focused_service_keeps_its_own_number_keys() {
+        use gpui_kit::{Action as _, KeyContext, Keystroke};
+        let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+            std::sync::Arc::new(gpui_kit::NoopTextSystem::new()),
+            std::sync::Arc::new(hack_desktop_ui::icons::Assets),
+            || Ok(None),
+        );
+        cx.update(crate::view::bind_keys);
+        let keymap = cx.update(|cx| cx.key_bindings());
+        let key = Keystroke::parse(crate::service_view::SERVICE_TAB_KEYS[0]).expect("key");
+        let window = KeyContext::parse("HackWindow").expect("context");
+        let service = KeyContext::parse("ServiceDetails").expect("context");
+        let action = |stack: &[KeyContext]| {
+            let keymap = keymap.borrow();
+            let (found, _) = keymap.bindings_for_input(std::slice::from_ref(&key), stack);
+            found.first().map(|b| b.action().name())
+        };
+        assert_eq!(
+            action(std::slice::from_ref(&window)),
+            Some(ShowServices.name()),
+            "the project's first tab outside a service"
+        );
+        assert_eq!(
+            action(&[window, service]),
+            Some(crate::service_view::ServiceInfo.name()),
+            "a focused service keeps its Info key"
         );
     }
 

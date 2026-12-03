@@ -145,6 +145,44 @@ fn write_and_rename(
     fs::rename(temp, target)
 }
 
+/// Why the app must not write the config at `path`, matching the CLI's
+/// checkout trust rule for config entries: the file and its folder must be
+/// a plain file and a plain folder (not symbolic links), owned by this user
+/// and not writable by group or others. Links higher up the path (such as
+/// macOS `/var`) are fine. `None` means the app may save.
+pub fn untrusted(path: &Path) -> Option<String> {
+    let dir = path.parent()?;
+    for (entry, missing_ok) in [(dir, false), (path, true)] {
+        match fs::symlink_metadata(entry) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Some(format!("{} is a symbolic link", entry.display()));
+                }
+                if let Some(why) = not_private(&meta) {
+                    return Some(format!("{} {why}", entry.display()));
+                }
+            }
+            Err(error) if missing_ok && error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Some(format!("{} could not be read", entry.display())),
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn not_private(meta: &fs::Metadata) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    (meta.uid() != uid || meta.mode() & 0o022 != 0)
+        .then_some("is not yours alone (owner or write permissions)")
+}
+
+#[cfg(not(unix))]
+fn not_private(_meta: &fs::Metadata) -> Option<&'static str> {
+    None
+}
+
 /// Whether the app may save `target`: the file (when it exists) and its
 /// folder must be writable, because the save renames a new file into place.
 pub fn writable(target: &Path) -> bool {

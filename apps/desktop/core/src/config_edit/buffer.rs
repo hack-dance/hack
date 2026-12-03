@@ -58,6 +58,9 @@ pub enum OpenError {
 #[derive(Debug)]
 pub enum SaveError {
     ReadOnly,
+    /// The config file or its folder fails the checkout trust rule (a
+    /// symbolic link, or not this user's alone). Never saved.
+    Untrusted(String),
     /// The draft doesn't parse. Save stays off until it does.
     Invalid(SyntaxError),
     /// The file changed on disk. The buffer is now in
@@ -154,6 +157,7 @@ pub struct Buffer {
     target: PathBuf,
     /// The opened path was itself a symlink.
     linked: bool,
+    untrusted: Option<String>,
     format: Format,
     base: String,
     base_hash: Option<Hash>,
@@ -191,6 +195,7 @@ impl Buffer {
             path: path.to_owned(),
             target,
             linked,
+            untrusted: None,
             format,
             base: text.clone(),
             base_hash: Some(hash),
@@ -211,7 +216,8 @@ impl Buffer {
     }
 
     fn with_read_only(mut self) -> Self {
-        self.read_only = !disk::writable(&self.target);
+        self.untrusted = disk::untrusted(&self.path);
+        self.read_only = self.untrusted.is_some() || !disk::writable(&self.target);
         self
     }
 
@@ -222,6 +228,7 @@ impl Buffer {
             path: path.to_owned(),
             target: path.to_owned(),
             linked: false,
+            untrusted: None,
             format,
             base: text.to_owned(),
             base_hash: Some(disk::hash(text.as_bytes())),
@@ -264,6 +271,11 @@ impl Buffer {
 
     pub fn outside(&self) -> Option<&Outside> {
         self.outside.as_ref()
+    }
+
+    /// Why this file opened read-only for trust reasons, if it did.
+    pub fn untrusted(&self) -> Option<&str> {
+        self.untrusted.as_deref()
     }
 
     pub fn read_only(&self) -> bool {
@@ -643,6 +655,12 @@ impl Buffer {
     }
 
     pub fn save_with(&mut self, faults: &dyn Faults) -> Result<Saved, SaveError> {
+        // Checked again at save: the folder may have changed since open.
+        if let Some(why) = disk::untrusted(&self.path) {
+            self.untrusted = Some(why.clone());
+            self.read_only = true;
+            return Err(SaveError::Untrusted(why));
+        }
         if self.read_only {
             return Err(SaveError::ReadOnly);
         }
@@ -1260,14 +1278,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_deleted_file_under_a_linked_folder_can_be_recreated() {
-        // As on macOS, where /var and /tmp are links to /private.
+    fn a_deleted_file_under_a_linked_ancestor_can_be_recreated() {
+        // As on macOS, where /var and /tmp are links to /private: a link
+        // above the project is fine.
         let dir = Dir::new();
+        let real = dir.0.join("real");
+        fs::create_dir_all(real.join(".hack")).unwrap();
         let via = dir.0.join("via");
-        std::os::unix::fs::symlink(dir.0.join(".hack"), &via).unwrap();
-        let path = via.join("hack.config.json");
+        std::os::unix::fs::symlink(&real, &via).unwrap();
+        let path = via.join(".hack/hack.config.json");
         fs::write(&path, ODD).unwrap();
         let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        assert_eq!(buffer.untrusted(), None);
         set(&mut buffer, "/name", json!("shop"));
         fs::remove_file(&path).unwrap();
         assert_eq!(buffer.check_disk().unwrap(), DiskCheck::Deleted);
@@ -1278,27 +1300,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_repointed_to_a_missing_file_refuses_the_save() {
-        let dir = Dir::new();
-        let real = dir.0.join("real.json");
-        fs::write(&real, ODD).unwrap();
-        let link = dir.0.join(".hack/hack.config.json");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let mut buffer = Buffer::open(&link, Format::Json).unwrap();
-        set(&mut buffer, "/name", json!("shop"));
-        fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(dir.0.join("not-yet.json"), &link).unwrap();
-        assert!(matches!(buffer.save(), Err(SaveError::Moved)));
-        assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
-        // The link itself removed: still not the opened file.
-        fs::remove_file(&link).unwrap();
-        assert!(matches!(buffer.save(), Err(SaveError::Moved)));
-        assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_repointed_symlink_is_never_written_through() {
+    fn a_config_that_is_a_link_opens_read_only_and_never_saves() {
         let dir = Dir::new();
         let real = dir.0.join("real.json");
         let other = dir.0.join("other.json");
@@ -1307,12 +1309,44 @@ mod tests {
         let link = dir.0.join(".hack/hack.config.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let mut buffer = Buffer::open(&link, Format::Json).unwrap();
+        assert!(buffer.read_only());
+        assert!(buffer.untrusted().unwrap().contains("symbolic link"));
         set(&mut buffer, "/name", json!("shop"));
+        assert!(matches!(buffer.save(), Err(SaveError::Untrusted(_))));
+        // Re-pointed, dangling or removed: still never written.
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&other, &link).unwrap();
-        assert!(matches!(buffer.save(), Err(SaveError::Moved)));
         assert!(buffer.moved());
-        assert_eq!(fs::read_to_string(&other).unwrap(), ODD);
+        assert!(buffer.save().is_err());
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("not-yet.json"), &link).unwrap();
+        assert!(buffer.save().is_err());
+        fs::remove_file(&link).unwrap();
+        assert!(buffer.save().is_err());
         assert_eq!(fs::read_to_string(&real).unwrap(), ODD);
+        assert_eq!(fs::read_to_string(&other).unwrap(), ODD);
+        assert!(!dir.0.join("not-yet.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_config_folder_is_never_saved_into() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new();
+        let path = dir.file(ODD);
+        fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o777)).unwrap();
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        assert!(buffer.untrusted().unwrap().contains("not yours alone"));
+        set(&mut buffer, "/name", json!("shop"));
+        assert!(matches!(buffer.save(), Err(SaveError::Untrusted(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+        // The folder became shared after open: the save checks again.
+        fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o755)).unwrap();
+        let mut buffer = Buffer::open(&path, Format::Json).unwrap();
+        set(&mut buffer, "/name", json!("shop"));
+        fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(buffer.save(), Err(SaveError::Untrusted(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), ODD);
+        fs::set_permissions(dir.0.join(".hack"), Permissions::from_mode(0o755)).unwrap();
     }
 }

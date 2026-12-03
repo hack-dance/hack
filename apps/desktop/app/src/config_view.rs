@@ -755,6 +755,9 @@ impl HackApp {
             Err(SaveError::ReadOnly) => {
                 self.config.error = Some("This checkout is read-only. Nothing was saved.".into());
             }
+            Err(SaveError::Untrusted(why)) => {
+                self.config.error = Some(format!("Hack won't save this file: {why}."));
+            }
             Err(SaveError::Invalid(error)) => {
                 self.config.error = Some(format!("{error} Nothing was saved."));
             }
@@ -1127,13 +1130,14 @@ impl HackApp {
             .px(space::S7)
             .child(bar)
             .when(read_only, |d| {
-                d.child(
-                    muted(
-                        "This checkout is read-only. You can look, copy and open files, but not save.",
-                        ui,
-                    )
-                    .pb(space::S4),
-                )
+                let note = match self.config.buffer().and_then(Buffer::untrusted) {
+                    Some(why) => format!(
+                        "Hack won't save this file: {why}. You can look, copy and open it in your editor."
+                    ),
+                    None => "This checkout is read-only. You can look, copy and open files, but not save."
+                        .to_owned(),
+                };
+                d.child(muted(note, ui).pb(space::S4))
             })
             .child(div().flex().flex_col().flex_1().min_h_0().pb(space::S7).child(body))
             .into_any_element()

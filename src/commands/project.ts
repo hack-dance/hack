@@ -651,7 +651,11 @@ import {
   renderProjectEnvConfigYaml,
 } from "../templates.ts";
 import { display } from "../ui/display.ts";
-import type { LogStreamContext } from "../ui/log-stream.ts";
+import {
+  buildLogStreamErrorEvent,
+  type LogStreamContext,
+  writeLogStreamEvent,
+} from "../ui/log-stream.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { canReachLoki, requestLokiDelete } from "../ui/loki-logs.ts";
 import {
@@ -16195,7 +16199,67 @@ async function runLogsWithLoki(opts: {
   });
 }
 
+async function readLokiAfterDriverFailure(
+  opts: Parameters<typeof lokiLogBackend.run>[0]
+): Promise<number> {
+  const availability = await resolveLokiAvailability({
+    shouldTryLoki: true,
+    baseUrl: opts.baseUrl,
+  });
+  if (!availability.lokiReachable) {
+    const fix = availability.loggingOff
+      ? "hack global up --logging"
+      : "hack global up";
+    const message = `Docker's logging driver cannot read these logs and Loki is ${availability.loggingOff ? "disabled" : "unreachable"}. Run \`${fix}\`, then retry.`;
+    process.stderr.write(`${message}\n`);
+    if (opts.streamContext) {
+      writeLogStreamEvent({
+        event: buildLogStreamErrorEvent({
+          context: opts.streamContext,
+          message,
+        }),
+      });
+    }
+    return 1;
+  }
+  process.stderr.write(
+    "Docker's logging driver cannot read these logs. Reading from Loki instead.\n"
+  );
+  const emptyNotice =
+    "Loki has no matching entries. The logging driver may not have forwarded these logs.";
+  let code: number;
+  if (opts.follow) {
+    code = await lokiLogBackend.run({
+      ...opts,
+      noEntriesNotice: {
+        afterMs: LOKI_FOLLOW_EMPTY_NOTICE_DELAY_MS,
+        notify: () => process.stderr.write(`${emptyNotice} Still following.\n`),
+      },
+    });
+  } else {
+    const result = await lokiLogBackend.snapshot({
+      ...opts,
+      deferEmpty: false,
+    });
+    code = result.exitCode;
+    if (code === 0 && result.entryCount === 0) {
+      process.stderr.write(`${emptyNotice}\n`);
+    }
+  }
+  if (code !== 0) {
+    process.stderr.write(
+      "Loki could not read these logs. Run `hack global up` and check Loki.\n"
+    );
+  }
+  return code;
+}
+
 async function runLogsWithCompose(opts: {
+  readonly fallbackLoki?: {
+    readonly baseUrl: string;
+    readonly start?: Date;
+    readonly end?: Date;
+  };
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectNameForPrefix: string;
   readonly composeProject: string | undefined;
@@ -16235,7 +16299,26 @@ async function runLogsWithCompose(opts: {
     maxLineBytes: opts.maxLineBytes,
   });
 
+  const fallback = opts.fallbackLoki;
   return await composeLogBackend.run({
+    onUnreadableDriver: fallback
+      ? () =>
+          readLokiAfterDriverFailure({
+            ...fallback,
+            query: buildLogSelector({
+              project: opts.projectNameForPrefix,
+              services: [...selection.composeServices],
+            }),
+            follow: opts.follow,
+            tail: opts.tail,
+            format: opts.format,
+            showProjectPrefix: true,
+            withinOpenStream: opts.json,
+            streamContext: streamContext
+              ? { ...streamContext, backend: "loki" }
+              : undefined,
+          })
+      : undefined,
     composeFile: opts.project.composeFile,
     cwd: dirname(opts.project.composeFile),
     follow: opts.follow,
@@ -16681,6 +16764,14 @@ async function handleLogs({
           })
         : lifecycle.lifecycleComposeProject;
     return await runLogsWithCompose({
+      fallbackLoki:
+        forceCompose || useLoki
+          ? undefined
+          : {
+              baseUrl,
+              start: timeRange.start ?? undefined,
+              end: timeRange.end ?? undefined,
+            },
       project,
       projectNameForPrefix: composeProjectName ?? base,
       // The already resolved name lets Compose read the stack by label.

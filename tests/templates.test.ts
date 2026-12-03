@@ -46,6 +46,16 @@ test("global service templates prefer hack.local and retain legacy routes", asyn
   );
   const caddy = Bun.YAML.parse(renderGlobalCaddyCompose());
   const logging = Bun.YAML.parse(renderGlobalLoggingCompose());
+  for (const name of ["caddy", "coredns"]) {
+    expect(caddy).toMatchObject({
+      services: { [name]: { restart: "unless-stopped" } },
+    });
+  }
+  for (const name of ["loki", "alloy", "grafana"]) {
+    expect(logging).toMatchObject({
+      services: { [name]: { restart: "unless-stopped" } },
+    });
+  }
   expect(caddy).toMatchObject({
     services: {
       caddy: { labels: { caddy: "schemas.hack.local, schemas.hack" } },

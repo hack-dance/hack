@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  isHackRenderedLoggingCompose,
   isHackRenderedProxyCompose,
   type ProxyBindScope,
   readProxyBindScope,
   writeManagedProxyCompose,
 } from "../src/lib/managed-proxy-compose.ts";
-import { renderGlobalCaddyCompose } from "../src/templates.ts";
+import {
+  renderGlobalCaddyCompose,
+  renderGlobalLoggingCompose,
+} from "../src/templates.ts";
 
 let dir: string;
 
@@ -139,4 +143,15 @@ test("no caddy ports, mixed addresses or bad YAML are unknown", () => {
   expect(readProxyBindScope("services: [unclosed\n")).toEqual({
     kind: "unknown",
   });
+});
+
+test("recognizes the previous managed proxy and logging files when upgrading restart policies", () => {
+  const previous = (text: string) =>
+    text.replaceAll("    restart: unless-stopped\n", "");
+  expect(isHackRenderedProxyCompose(previous(renderGlobalCaddyCompose()))).toBe(
+    true
+  );
+  const logging = previous(renderGlobalLoggingCompose());
+  expect(isHackRenderedLoggingCompose(logging)).toBe(true);
+  expect(isHackRenderedLoggingCompose(`${logging}# edited\n`)).toBe(false);
 });

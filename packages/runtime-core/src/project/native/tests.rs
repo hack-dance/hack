@@ -1204,6 +1204,19 @@ fn a_branch_instance_and_a_disagreeing_resolution_refuse() {
             .code,
         "native_graph_subset"
     );
+    // A worktree-local open preference is absent from `plan.open` but resolved.
+    for local in ["primary_local", "checkout_local"] {
+        let mut bytes: Value =
+            serde_json::from_slice(&request(&routed(json!({})), json!({"web":{}}))).unwrap();
+        bytes[local] = json!(r#"{"schema_version":1,"open":{"prefer":"dev"}}"#);
+        assert_eq!(
+            review_route(&serde_json::to_vec(&bytes).unwrap(), &[])
+                .unwrap_err()
+                .code,
+            "native_graph_subset",
+            "{local}"
+        );
+    }
     // The pure rule never trusts a plan without its matching resolution.
     let PlanResult::Success {
         plan,
@@ -1223,6 +1236,22 @@ fn a_branch_instance_and_a_disagreeing_resolution_refuse() {
     );
     assert_eq!(
         route_intent(&plan, None).unwrap_err().code,
+        "native_graph_subset"
+    );
+    // Two compiler outputs that disagree on the hostname: the authored plan wins.
+    let PlanResult::Success { plan: other, .. } = hack_config_compiler::environment::plan(
+        &request(
+            &routed(json!({"routes":{"http":{"web":{"hostname":"web"}}}})),
+            json!({"web":{}}),
+        ),
+        &[],
+    ) else {
+        panic!("expected a plan");
+    };
+    assert_eq!(
+        route_intent(&other, routing_resolution.as_deref())
+            .unwrap_err()
+            .code,
         "native_graph_subset"
     );
     let PlanResult::Success { plan: unrouted, .. } =

@@ -10,7 +10,7 @@ use hack_config_compiler::{
         Source, SourceMode, Workload, WorktreePolicy,
     },
     process::{Entrypoint, Restart, ShutdownSignal},
-    routing::{HttpProtocol, RoutingResolution},
+    routing::{HttpProtocol, OpenPreferenceOrigin, RoutingResolution},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -178,7 +178,8 @@ pub struct RouteIntent {
 ///
 /// `Ok(None)` means the project declares no routing at all. Every other shape
 /// refuses with `native_graph_subset`: more than one route, another hostname,
-/// an alias (authored or derived from `oauth`), an `open` preference, a branch
+/// an alias (authored or derived from `oauth`), an `open` preference (authored or
+/// worktree-local), a branch
 /// instance, an HTTPS upstream, an inactive or job target, or a resolution that
 /// is absent or disagrees with the plan. Pure: no provider, DNS or TLS effect.
 pub fn route_intent(
@@ -208,6 +209,13 @@ pub fn route_intent(
         || resolution.oauth_alias.is_some()
         || resolution.derived_oauth_alias.is_some()
         || resolution.branch.is_some()
+        // A worktree-local `open` preference never reaches `plan.open`.
+        || !matches!(
+            resolution.open_preference_origin,
+            OpenPreferenceOrigin::Default
+        )
+        // Bind the hostname to the authored plan, not only to the resolution.
+        || authored.hostname != "project"
         || !resolved.aliases.is_empty()
         || !matches!(authored.protocol, HttpProtocol::Http)
         || !matches!(resolved.protocol, HttpProtocol::Http)

@@ -204,8 +204,13 @@ impl HackApp {
             }
         } else {
             match checkout_tree::role(&entry.path) {
-                // Hack's own files belong to Config.
-                Role::Hack => self.set_tab(crate::config_view::TAB, cx),
+                // Hack's own files open in Config › Source: the clicked
+                // file, not whichever config Config would pick.
+                Role::Hack => {
+                    if !self.open_hack_file(&root, &entry.path, cx) {
+                        self.open_in_editor(root, entry.path, cx);
+                    }
+                }
                 Role::Generated => {}
                 Role::Other => self.open_in_editor(root, entry.path, cx),
             }

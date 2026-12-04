@@ -550,6 +550,8 @@ struct Diagnostic {
 
 #[derive(Deserialize)]
 struct Failure {
+    #[serde(default)]
+    code: String,
     message: String,
 }
 
@@ -646,6 +648,13 @@ pub fn read_result(stdout: &str) -> CliCheck {
         return CliCheck::Valid;
     }
     if let Some(error) = envelope.error {
+        // A legacy-format file (no schema_version) in a checkout without a
+        // Compose file, as when a project is half set up or mid-conversion:
+        // `--path` can't check that shape. It isn't a problem in the file, so
+        // say so plainly instead of blocking on the CLI's wording.
+        if error.code == "E_NATIVE_PROJECT_UNSUPPORTED" {
+            return CliCheck::Unavailable(NOT_CHECKABLE.into());
+        }
         return CliCheck::Problems(vec![Issue {
             layer: Layer::Cli,
             severity: Severity::Error,
@@ -669,6 +678,10 @@ pub fn read_result(stdout: &str) -> CliCheck {
             .collect(),
     )
 }
+
+/// What Config says when the CLI can't check this project's shape.
+pub const NOT_CHECKABLE: &str =
+    "Not checked: this file has no schema_version and the checkout has no docker-compose.yml.";
 
 /// Errors block Save; warnings don't.
 pub fn blocks_save(issues: &[Issue]) -> bool {
@@ -812,6 +825,19 @@ mod tests {
             "{seen}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_project_the_cli_cannot_check_reads_plainly_and_never_blocks() {
+        let stdout = r#"{"transport_version":1,"ok":false,"error":{"code":"E_NATIVE_PROJECT_UNSUPPORTED","message":"Project-aware native validation requires an exact native input family"}}"#;
+        assert_eq!(
+            read_result(stdout),
+            CliCheck::Unavailable(NOT_CHECKABLE.into())
+        );
+        // Any other refusal is still the CLI's own problem, shown as such.
+        let other =
+            r#"{"ok":false,"error":{"code":"E_CONFIG_INVALID","message":"Use a project name."}}"#;
+        assert!(matches!(read_result(other), CliCheck::Problems(_)));
     }
 
     #[test]

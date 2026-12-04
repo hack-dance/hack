@@ -32,7 +32,6 @@ use hack_desktop_core::{
         sections,
         validate::{self, CliCheck, DocKind, Issue, Severity},
     },
-    git_changes::Changes,
     viewmodel::InstanceKey,
 };
 use hack_desktop_ui::{
@@ -166,11 +165,12 @@ pub(crate) struct ConfigPane {
     /// Focus the expanded step's Name once its inputs exist.
     focus_step_name: bool,
     add: Option<lifecycle::AddDialog>,
-    /// Git status of the checkout being edited, for Not committed.
-    changes: Option<Result<Changes, &'static str>>,
-    changes_task: Option<Task<()>>,
-    /// A read was asked for while one ran; run it when that one ends.
-    changes_again: bool,
+    /// A Hack file opened from the Files panel that isn't the config Hack
+    /// reads (a Compose file, or a config file discovery passes over). It is
+    /// shown read-only in Source until the user goes back to the config.
+    viewing: Option<PathBuf>,
+    /// The config Hack read when `viewing` opened, named in its note.
+    viewing_reads: Option<PathBuf>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -189,13 +189,6 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
-    }
-
-    fn not_committed(&self) -> usize {
-        self.changes
-            .as_ref()
-            .and_then(|changes| changes.as_ref().ok())
-            .map_or(0, |changes| changes.files.len())
     }
 
     /// No file is open yet: look again.
@@ -274,7 +267,8 @@ impl ConfigPane {
                 && !buffer.read_only()
                 && matches!(buffer.phase(), Phase::Dirty)
                 && buffer.syntax_error().is_none()
-        }) && !self.blocks_save()
+        }) && self.viewing.is_none()
+            && !self.blocks_save()
             && self
                 .step_inputs
                 .as_ref()
@@ -376,6 +370,22 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
         Some(active) => cached(active).then(|| active.clone()),
         None => files.into_iter().find(|file| cached(file)),
     }
+}
+
+/// The config file discovery picks in `root` now: the first candidate on
+/// disk.
+fn reads_now(root: &Path) -> Option<PathBuf> {
+    candidates(root)
+        .into_iter()
+        .map(|(file, _)| file)
+        .find(|file| file.is_file())
+}
+
+/// A Hack file clicked in Files, if it is not the config Hack reads now:
+/// Config then shows it read-only instead of editing it.
+fn viewed_instead(root: &Path, rel: &str) -> Option<PathBuf> {
+    let path = root.join(rel);
+    (reads_now(root).as_deref() != Some(path.as_path())).then_some(path)
 }
 
 /// Why saving `open` would miss the config the CLI reads now, if it would:
@@ -590,8 +600,10 @@ impl HackApp {
             .config_trust(&self.config.selection.root, repairing)
             .err();
         self.config.checkout_untrusted = verdict.clone();
+        // A file opened from Files that Hack doesn't read is only looked at.
+        let viewing = self.config.viewing.is_some();
         if let Some(buffer) = self.config.buffer_mut() {
-            buffer.set_read_only(verdict.is_some());
+            buffer.set_read_only(verdict.is_some() || viewing);
         }
     }
 
@@ -635,6 +647,10 @@ impl HackApp {
     /// Open the config once no conflict blocks it: reuse an open draft for
     /// the file, else read it in the background.
     fn open_config_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.config.viewing.clone() {
+            self.open_viewed(path, cx);
+            return;
+        }
         let root = self.config.selection.root.clone();
         // A clean draft for a link that now leads elsewhere is simply read
         // again; a dirty one stays, and its dock offers Reopen.
@@ -654,7 +670,7 @@ impl HackApp {
             // restored native draft could never be saved.
             self.queue_config_check(cx);
             self.check_config_disk(cx);
-            self.read_config_changes(cx);
+            self.read_changes(cx);
             return;
         }
         // A retry keeps showing No config or Can't read until it finds one.
@@ -695,7 +711,7 @@ impl HackApp {
                 self.refresh_checkout_trust();
                 self.config.refresh_issues();
                 self.queue_config_check(cx);
-                self.read_config_changes(cx);
+                self.read_changes(cx);
             }
             Err(OpenError::Missing) => self.config.load = Load::Missing,
             Err(OpenError::NotText) => {
@@ -764,39 +780,6 @@ impl HackApp {
         .detach();
     }
 
-    /// Read Git status for the checkout Config is editing, which can differ
-    /// from the instance selected elsewhere in the window.
-    fn read_config_changes(&mut self, cx: &mut Context<Self>) {
-        if !self.live {
-            return;
-        }
-        if self.config.changes_task.is_some() {
-            self.config.changes_again = true;
-            return;
-        }
-        let root = self.config.selection.root.clone();
-        let selection = self.config.selection.clone();
-        self.config.changes_task = Some(cx.spawn(async move |this, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move { Changes::read(&root) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.config.changes_task = None;
-                let again = std::mem::take(&mut app.config.changes_again);
-                if app.config.selection == selection {
-                    app.config.changes = Some(status);
-                }
-                // The checkout changed, or a save asked for a fresh read,
-                // while this one ran: this result may be stale.
-                if again || app.config.selection != selection {
-                    app.read_config_changes(cx);
-                }
-                cx.notify();
-            });
-        }));
-    }
-
     fn watch_config(&mut self, cx: &mut Context<Self>) {
         if self.config.watch.is_some() {
             return;
@@ -825,18 +808,168 @@ impl HackApp {
         }));
     }
 
+    /// Files panel: a Hack file opens in Config › Source. The config Hack
+    /// reads opens as the editable draft; any other Hack file (Compose, or a
+    /// config discovery passes over) is shown read-only, with a way back.
+    /// Returns false when the file belongs to a checkout Config can't show,
+    /// so the caller can open it elsewhere.
+    pub(crate) fn open_hack_file(
+        &mut self,
+        root: &Path,
+        rel: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.set_tab(TAB, cx);
+        if self.config_root().as_deref() != Some(root) {
+            let choice = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == root)
+                .map(|(_, choice)| choice.clone());
+            match choice {
+                Some(choice) => self.select_config_target(choice, cx),
+                None => return false,
+            }
+        }
+        let viewing = viewed_instead(root, rel);
+        self.config.mode = Mode::Source;
+        self.config.viewing_reads = reads_now(root);
+        // Reopen when the role changes, or when the clicked file isn't the
+        // one shown (say hack.config.json appeared while hack.toml was open).
+        if self.config.viewing != viewing || self.config.file != root.join(rel) {
+            self.config.viewing = viewing;
+            self.config.editor = None;
+            self.open_config(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Leave a viewed file for the config Hack reads.
+    fn close_viewed(&mut self, cx: &mut Context<Self>) {
+        if self.config.viewing.take().is_some() {
+            self.config.editor = None;
+            self.open_config(cx);
+        }
+        cx.notify();
+    }
+
+    /// Show a viewed file: the draft already open for it if there is one
+    /// (it may hold edits from when Hack read it), else read it.
+    fn open_viewed(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.config.buffers.contains_key(&path) {
+            self.config.file = path;
+            self.config.load = Load::Ready;
+            self.config.editor = None;
+            self.refresh_checkout_trust();
+            self.config.refresh_issues();
+            self.check_config_disk(cx);
+            self.read_changes(cx);
+            return;
+        }
+        self.config.load = Load::Loading;
+        self.config.disk_epoch = next_read();
+        let selection = self.config.selection.clone();
+        self.config.load_task = Some(cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn({
+                    let path = path.clone();
+                    async move {
+                        // Read-only is about the file's role, not its
+                        // format: JSON stays JSON, so it is parsed and
+                        // checked if it later becomes the config Hack reads.
+                        let format = if path.extension().is_some_and(|ext| ext == "json") {
+                            Format::Json
+                        } else {
+                            Format::Text
+                        };
+                        let result = Buffer::open(&path, format);
+                        (path, result)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.config.selection != selection
+                    || app.config.viewing.as_deref() != Some(opened.0.as_path())
+                {
+                    return;
+                }
+                app.config.load_task = None;
+                app.settle_open(opened, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// The checkout Config edits, once one is chosen.
+    pub(crate) fn config_root(&self) -> Option<PathBuf> {
+        let root = &self.config.selection.root;
+        (!root.as_os_str().is_empty()).then(|| root.clone())
+    }
+
+    /// Hack files not committed in the checkout Config edits.
+    fn config_not_committed(&self) -> usize {
+        self.changes_for(&self.config.selection.root)
+            .and_then(|changes| changes.as_ref().ok())
+            .map_or(0, |changes| changes.files.len())
+    }
+
+    /// Whether the open file is committed, once Git status is in.
+    fn config_file_committed(&self) -> Option<bool> {
+        let root = &self.config.selection.root;
+        let changes = self.changes_for(root)?.as_ref().ok()?;
+        let file = self.config.file.strip_prefix(root).ok()?;
+        Some(
+            !changes
+                .files
+                .iter()
+                .any(|changed| Path::new(changed.path.trim_start_matches("./")) == file),
+        )
+    }
+
+    /// The Config tab's tag: open Config › Not committed.
+    pub(crate) fn show_not_committed(&mut self, cx: &mut Context<Self>) {
+        // The count is for the checkout the window is about; show that one,
+        // even if Config last showed another.
+        let counted = self.changes_root();
+        self.set_tab(TAB, cx);
+        if let Some(counted) = counted
+            && self.config_root().as_ref() != Some(&counted)
+            && let Some((_, choice)) = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == counted)
+                .cloned()
+        {
+            self.select_config_target(choice, cx);
+        }
+        self.config.section = Section::NotCommitted;
+        if self.config.mode == Mode::Source {
+            self.config.mode = Mode::Form;
+        }
+        self.read_changes(cx);
+        cx.notify();
+    }
+
     fn select_config_target(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if self.config.selection == selection || self.config.restarting {
             return;
         }
         self.config.selection = selection;
-        self.config.changes = None;
+        self.config.viewing = None;
         self.config.editor = None;
         self.config.saved_at = None;
         self.config.reloaded_at = None;
         self.config.error = None;
         self.config.cli = CliState::Idle;
         self.open_config(cx);
+        // Git status belongs to the checkout, not its config: read it now,
+        // even when this checkout has no config Hack can open.
+        self.read_changes(cx);
     }
 
     /// Apply a change to the draft, then re-run the fast checks.
@@ -861,6 +994,7 @@ impl HackApp {
             return;
         };
         if !self.live
+            || self.config.viewing.is_some()
             || buffer.format() != Format::Json
             || self.config.kind() != DocKind::Native
             || validate::blocks_save(&self.config.issues)
@@ -973,7 +1107,7 @@ impl HackApp {
                 }
             }
             Ok(Saved::Written { verified: true }) => {
-                self.read_config_changes(cx);
+                self.read_changes(cx);
                 self.config.saved_at = Some(SystemTime::now());
                 self.config.reloaded_at = None;
                 self.config.refresh_issues();
@@ -1161,7 +1295,20 @@ impl HackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Not committed is Git status, not the config: it shows even when
+        // there is no config yet, it can't be read, or it conflicts.
+        let changes_only = self.config.section == Section::NotCommitted
+            && !matches!(self.config.load, Load::Ready | Load::Loading);
         let body = match self.config.load.clone() {
+            _ if changes_only => div()
+                .id("config-not-committed")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(space::S7)
+                .pt(space::S7)
+                .child(self.config_changes(ui, cx))
+                .into_any_element(),
             Load::Loading => config_loading(&self.instance_label(), ui),
             Load::Missing => self.config_missing(ui, cx),
             Load::Conflict(message) => {
@@ -1217,7 +1364,7 @@ impl HackApp {
             .then(|| self.config_cursor_section(cx))
             .flatten();
         let legacy = pane.kind() == DocKind::Legacy;
-        let not_committed = self.config.not_committed();
+        let not_committed = self.config_not_committed();
         let row = |section: Section, glyph: Glyph, meta: Option<String>, ui: &Ui| {
             let selected = if source {
                 cursor_section.unwrap_or(pane.section) == section
@@ -1383,7 +1530,8 @@ impl HackApp {
             .min_h_0()
             .px(space::S7)
             .child(bar)
-            .when(read_only, |d| {
+            .when_some(self.viewed_note(ui, cx), |d, note| d.child(note))
+            .when(read_only && self.config.viewing.is_none(), |d| {
                 let reason = self
                     .config
                     .checkout_untrusted
@@ -1402,15 +1550,58 @@ impl HackApp {
             .into_any_element()
     }
 
+    /// Above a file opened from Files that Hack doesn't read: say so, name
+    /// the file Hack does read, and go back to it.
+    fn viewed_note(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let viewing = self.config.viewing.as_ref()?;
+        let root = &self.config.selection.root;
+        let name = |path: &Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        let active = self.config.viewing_reads.clone();
+        let note = match &active {
+            Some(active) => format!(
+                "{} is shown read-only: Hack reads {}.",
+                name(viewing),
+                name(active)
+            ),
+            None => format!(
+                "{} is shown read-only: this project has no Hack config yet.",
+                name(viewing)
+            ),
+        };
+        let back = match &active {
+            Some(active) => format!("Open {}", name(active)),
+            None => "Back to Config".to_owned(),
+        };
+        Some(
+            div()
+                .pb(space::S4)
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .child(muted(note, ui))
+                .child(
+                    text_link("config-viewed-back", back, ui)
+                        .on_click(cx.listener(|app, _, _, cx| app.close_viewed(cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn config_bar(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
         let pane = &self.config;
         let path = pane.file.clone();
-        let committed = if self.config.not_committed() == 0 {
-            "committed"
-        } else {
-            "not committed"
+        // This file's own Git state, from the shared read; nothing until
+        // that read is in.
+        let meta = match self.config_file_committed() {
+            Some(true) => format!("{} · committed", pane.relative_path()),
+            Some(false) => format!("{} · not committed", pane.relative_path()),
+            None => pane.relative_path(),
         };
-        let meta = format!("{} · {committed}", pane.relative_path());
         let segment = |id: &'static str, label: &'static str, glyph: Glyph, mode: Mode, ui: &Ui| {
             let selected = pane.mode == mode;
             div()
@@ -1769,9 +1960,9 @@ impl HackApp {
     }
 
     fn config_changes(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
-        let pane = &self.config;
-        let reading = pane.changes_task.is_some();
-        let summary = match &pane.changes {
+        let reading = self.changes_reading();
+        let changes = self.changes_for(&self.config.selection.root);
+        let summary = match changes {
             None => "Reading Git status…".to_owned(),
             Some(Err(error)) => (*error).to_owned(),
             Some(Ok(changes)) if changes.files.is_empty() => {
@@ -1783,9 +1974,7 @@ impl HackApp {
                 if changes.files.len() == 1 { "" } else { "s" }
             ),
         };
-        let files = pane
-            .changes
-            .as_ref()
+        let files = changes
             .and_then(|changes| changes.as_ref().ok())
             .map(|changes| changes.files.as_slice())
             .unwrap_or_default();
@@ -1822,7 +2011,7 @@ impl HackApp {
                     .w(PAIRED_W)
                     .justify_center()
                     .when(!reading, |button| {
-                        button.on_click(cx.listener(|app, _, _, cx| app.read_config_changes(cx)))
+                        button.on_click(cx.listener(|app, _, _, cx| app.read_changes(cx)))
                     }),
                 ),
             )
@@ -1855,10 +2044,10 @@ impl HackApp {
         let read_only =
             buffer.read_only() || matches!(buffer.phase(), Phase::ChangedOutside | Phase::Deleted);
         let file = buffer.path().to_owned();
-        let language = if buffer.format() == Format::Json {
-            "json"
-        } else {
-            "toml"
+        let language = match file.extension().and_then(|ext| ext.to_str()) {
+            Some("json") => "json",
+            Some("yml" | "yaml") => "yaml",
+            _ => "toml",
         };
         let reuse = self
             .config
@@ -2779,6 +2968,29 @@ mod tests {
         // Nothing on disk: the draft stays reachable to show it was deleted.
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(cached_file(&root, cached), Some(toml));
+    }
+
+    #[test]
+    fn a_clicked_hack_file_is_edited_only_if_hack_reads_it() {
+        let root = std::env::temp_dir().join(format!(
+            "hack-config-clicked-{}-{}",
+            std::process::id(),
+            next_read()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
+        std::fs::write(root.join(".hack/hack.toml"), "x\n").unwrap();
+        std::fs::write(root.join(".hack/docker-compose.yml"), "services: {}\n").unwrap();
+        // The config Hack reads opens as the draft.
+        assert_eq!(viewed_instead(&root, ".hack/hack.config.json"), None);
+        // Compose, and a config discovery passes over, are only viewed.
+        for rel in [".hack/docker-compose.yml", ".hack/hack.toml"] {
+            assert_eq!(viewed_instead(&root, rel), Some(root.join(rel)), "{rel}");
+        }
+        // Without hack.config.json, hack.toml is what Hack reads.
+        std::fs::remove_file(root.join(".hack/hack.config.json")).unwrap();
+        assert_eq!(viewed_instead(&root, ".hack/hack.toml"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

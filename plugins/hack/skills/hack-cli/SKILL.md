@@ -193,6 +193,12 @@ Use `hack` as the primary interface for local-first development.
 - Start for faster JSON status/ps: `hack daemon start`
 - Check status: `hack daemon status`
 
+## Hack documentation
+
+- Pages: `https://hack.foo/docs/v5/<page>` (for example `/docs/v5/install`, `/docs/v5/env`, `/docs/v5/reference/cli`).
+- As plain text: `https://hack.foo/v5/llms.txt` lists every v5 page and `https://hack.foo/v5/llms-full.txt` holds them all in one file.
+- `hack <command> --help` is the authority for the installed version's flags.
+
 ## Agent integration maintenance
 
 - Hack v5 does not inject project instructions, install session hooks, audit integration freshness or automatically update skills. Existing customized and legacy files are preserved; review and remove obsolete entries manually only with authorization.

@@ -2,14 +2,26 @@
 name: hack-remote
 description: >
   Prepare and verify an existing Hack project on a fresh remote development
-  machine, in Codex Cloud, or in a managed CI container. Use for installing
-  the selected Hack CLI, supplying an env key securely, installing locked
-  dependencies, and starting the project's supported development workflow.
+  machine, in a cloud agent sandbox such as Codex Cloud, or in a managed CI
+  container. Use for installing the selected Hack CLI, supplying an env key
+  securely, running commands with managed env where no containers can run,
+  writing a cloud start skill, and starting the project's services where
+  Docker is available.
 ---
 
 # Prepare a Hack project remotely
 
 Start with the existing repository and the requested development workflow. Reuse its Hack configuration, runtime pins, lockfiles, and documented start commands. Installing this plugin does not install Hack, provide credentials, provision a machine, or make a local MCP connection available in a cloud task.
+
+## Two tiers: env-only first, the full stack only with Docker
+
+**Env-only works in any sandbox.** It needs the `hack` executable and the project env key, and no container engine:
+
+- `hack host exec --env base -- <command>` gives one command the project's managed env, private registry tokens included, without writing a secret to a shell profile or a file. `--env base` uses the base layers only; name an overlay to add it, and add `--scope <service>` for service-scoped values.
+- `hack env explain <key>` checks where a value comes from and whether it resolves, without showing it.
+- Use this tier to install locked dependencies that need a private registry token, and to run tests, type checks and code generation that need no services.
+
+**The full stack needs a container engine.** Run `docker info` first. Only when it passes: `hack up -d --no-interactive`, then `hack ps`. Check readiness with `hack exec <service> -- <health check>`, which needs no routing or DNS. Read logs with `hack logs <service> --compose --no-follow`, which needs no logging stack. Run `hack down` only for a stack this task started. When `docker info` fails, say what is missing and carry on with the env-only tier.
 
 ## Identify the target and selected CLI
 
@@ -21,9 +33,13 @@ Use `hack_cli` and `project_root` below as local shell variables containing thos
 
 ## Install only what this target can run
 
-- If the selected CLI is absent, use a specific approved release tag and the matching platform artifact. The portable `hack-codex-install.sh` accepts `HACK_INSTALL_TAG`, `HACK_INSTALL_BIN`, and `HACK_INSTALL_ASSETS`. Download the script from that exact GitHub release, inspect it, then install into dedicated paths. Do not use `latest`, overwrite a different channel, or treat the slim installer as the `hack-next` prerelease installer.
+- If the selected CLI is absent, pick the installer by the version the project needs, from a specific release tag. A stable release publishes `hack-install.sh` (full install to `~/.hack/bin/hack`) and the slim `hack-codex-install.sh`. A `5.0.0-next.N` prerelease publishes only `hack-next-install.sh`, which installs `~/.hack-next/bin/hack-next` beside any stable `hack`. Download the script from that exact release, inspect it, then install into dedicated paths.
+- `releases/latest` is the newest stable release, whatever its major version, and never a prerelease. Before using it, read that release's tag; while it is not the major version the project needs, install the wanted version by its tag. Afterwards confirm with `--version`; for a candidate, `hack-next --manager status` shows the selected version. Do not overwrite a different channel or treat the slim installer as the `hack-next` installer.
+- The slim installer accepts `HACK_INSTALL_TAG`, `HACK_INSTALL_BIN`, and `HACK_INSTALL_ASSETS`.
 - Portable/slim mode (`HACK_EXECUTION_MODE=codex`) supports env resolution and `host exec`; it skips machine-wide routing, TLS, observability services, and Docker event watching. It does not install Docker, a VM provider, or project dependencies. The native engine runs on Apple Silicon macOS only. A Linux or cloud target runs Compose: stable Hack, or the Compose-only `hack-next` candidate that releases with Linux assets publish for glibc x86_64 and arm64.
 - For an existing Compose workflow, verify `docker info` and `docker compose version` on the authorized target before starting services. A Docker client alone is insufficient. Use Hack to manage project services. If the engine is missing, report the requirement or perform an explicitly authorized host setup; do not switch to unsupported Hack node/gateway/dispatch commands or assume nested virtualization is available.
+- Where no container engine can run (slim mode, or a sandbox without a Docker daemon), `hack up` stops with `E_DOCKER_UNAVAILABLE` and nothing starts. These still work: `hack env explain`, `hack env list`, `hack env exec` and `hack host exec`, so resolve values and run the project's host commands with managed env. Report that services cannot run there; do not look for another way to start containers.
+- On a machine with Docker, set the shared proxy up once before the first start: `hack config set --global proxy.bind_address 127.0.0.1`, then `hack global install --no-interactive`. The first command keeps the proxy on loopback; without it the proxy listens on every interface.
 - Install the repository's pinned toolchain and use its locked dependency command, such as `bun install --frozen-lockfile` for a Bun project. A lockfile failure requires diagnosis; do not retry with an unlocked install. Use an existing host development script when it is the project's supported portable path.
 
 ## Supply the env key without exposing it
@@ -34,7 +50,11 @@ Current Codex Cloud uses an Install script and Start skill. Request the key as a
 
 Legacy Codex Cloud secrets are setup-only and removed before the agent phase; a setup export does not persist. Do not bypass that boundary by saving the key or decrypted env in cached files. Runtime decryption needs a separately authorized injection mechanism, or the task must use a secret-free workflow. See legacy Cloud environments under Further reading.
 
-Cloud tasks must have this skill in their repository or supported cloud environment; a personal plugin installed on a local computer is not proof it is loaded remotely. Confirm the available skills in the target task.
+A plugin or personal skill installed on the user's own computer does not exist in a cloud task. Cloud guidance has to live in the repository (AGENTS.md or repository skills) or in the environment's start skill. `hack setup codex`, run in the repository, writes the project-scoped `.codex/skills/hack-cli/SKILL.md` and `.codex/skills/hack-init/SKILL.md` to commit; Hack v5 writes no AGENTS.md section. Confirm the available skills in the target task.
+
+## When cloud credentials are missing
+
+A project whose services or lifecycle hooks need cloud access (for example a tunnel through a bastion) cannot complete a browser sign-in in a sandbox. When a hook or `hack up` fails for missing cloud credentials: check with one read-only call of the provider's own CLI, report the missing prerequisite by name, and continue with the env-only tier. Never start an interactive sign-in, and never copy a credential into the task. Workload identity (such as an OIDC connection the environment offers), a VPN or proxy-substituted HTTP secrets are set up by the user in the environment's own settings; point to the platform's documentation instead of inventing steps.
 
 ## Start and verify the requested workflow
 
@@ -56,7 +76,76 @@ When the selected runtime is ready and the project's lifecycle hooks have been r
 
 Check an actual application endpoint or repository health command with a bounded timeout, then perform one meaningful development operation. Follow the project's approved network access and authentication flow; do not bypass provider restrictions. Report the CLI version/path, target, workflow, env overlay name, readiness result, and remaining blocker without secrets. Installation, a listed MCP server, or a running container alone does not prove the app works. Stop only resources created and owned by this task when cleanup is requested; preserve reusable caches and application data.
 
+## Start skill template
+
+A cloud environment that takes a start skill or start instructions (for example the current Codex Cloud form) can use this shape. Replace each `<placeholder>` from the repository; keep tools in a folder that the published filesystem retains, beside the checkout, and re-export PATH in each shell instead of editing a shell profile. Check every command against the installed `hack --version` before saving it.
+
+````markdown
+# Work in this repository
+
+Work from the existing checkout. Each cloud task is already isolated; make a git worktree only when asked.
+
+## Activate the tools in each shell
+
+```sh
+cd <checkout>
+export PATH="<tools-dir>/bin:$PATH"
+export HACK_NO_INTERACTIVE=1
+hack --version
+```
+
+## Secrets
+
+The environment injects the Hack env key as an environment variable. Use Hack to resolve tokens for one command. Keep credentials out of shell profiles, logs and files. If the install step stopped, fix that before running type checks or tests.
+
+## Tests that need no services
+
+```sh
+hack host exec --env base -- <test command>
+```
+
+## Full stack, only after these checks pass
+
+```sh
+docker info
+```
+
+If it fails, report what is missing and continue with the tests above. If it passes:
+
+```sh
+hack up -d --no-interactive
+hack ps
+hack exec <service> -- <one-line health check>   # retry for up to 60 seconds
+hack logs <service> --compose --no-follow        # on failure
+```
+
+Run `hack down` only if this task started the stack.
+````
+
+## Reach the app without local DNS
+
+Most sandboxes have no DNS for Hack's names. The app still runs and the proxy answers on the machine's ports 80 and 443. `hack open --json` gives the address; request it with `curl --noproxy '<host>' --resolve '<host>:443:127.0.0.1' 'https://<host>/'`. For HTTPS, run `hack global trust` once and load the host trust env file it prints. A provider's preview URL or forwarded port sends its own host name, which the proxy does not route.
+
+## Pick the page for the environment
+
+Each page says at its top whether it was run and with which build; treat a page marked not run as a starting point, not as proof. Follow the page that matches the target (links under Further reading):
+
+- A VM, CI runner or remote box with Docker: Any Linux machine with Docker.
+- GitHub Codespaces or a local dev container: Codespaces and dev containers.
+- Claude Code on the web, Cursor cloud agents, boat.dev, Daytona, OpenAI Codex cloud: the page of that name.
+- Env-only use without containers: Managed environments.
+
 ## Further reading
 
 - [Current Cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments)
 - [Legacy Cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environment)
+- [Cloud and remote environments](https://hack.foo/docs/v5/guides/cloud-environments)
+- [Any Linux machine with Docker](https://hack.foo/docs/v5/guides/cloud-linux-docker)
+- [Codespaces and dev containers](https://hack.foo/docs/v5/guides/cloud-dev-containers)
+- [Claude Code on the web](https://hack.foo/docs/v5/guides/cloud-claude-code)
+- [Cursor cloud agents](https://hack.foo/docs/v5/guides/cloud-cursor)
+- [boat.dev](https://hack.foo/docs/v5/guides/cloud-boat)
+- [Daytona](https://hack.foo/docs/v5/guides/cloud-daytona)
+- [OpenAI Codex cloud](https://hack.foo/docs/v5/guides/cloud-codex)
+- [Managed environments](https://hack.foo/docs/v5/guides/codex-managed-environments)
+- Docs as plain text: `https://hack.foo/v5/llms.txt` lists every v5 page and `https://hack.foo/v5/llms-full.txt` holds them all in one file.

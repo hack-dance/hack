@@ -82,7 +82,7 @@ environment as its provider documents it.
 | GitHub Codespaces | Not run in the service | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Cursor cloud agents](cloud-cursor.md) |
-| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; Docker reported working in a real environment (Dec 4 2026); not run in the service by us | [Codex cloud](cloud-codex.md) |
+| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; a reachable Docker daemon reported from a real environment (Dec 4 2026); not run in the service by us | [Codex cloud](cloud-codex.md) |
 | boat.dev | Not run; page checked against the provider's documentation | [boat.dev](cloud-boat.md) |
 | Daytona | Not run; page checked against the provider's documentation | [Daytona](cloud-daytona.md) |
 

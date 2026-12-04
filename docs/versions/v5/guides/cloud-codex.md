@@ -19,7 +19,7 @@
 > Environment variable reached tasks.
 
 Whether Docker runs depends on the environment: check `docker info`. A real
-Codex Cloud environment reported a working Docker server; the reproduced
+Codex Cloud environment reported a reachable Docker daemon; the reproduced
 container had none (see [Docker](#docker)). So the honest shape has two tiers:
 
 1. **Env-only, always:** Hack resolves the project's values, including
@@ -241,8 +241,10 @@ Install script runs again, and report it.
 ## Docker
 
 Reported from a real environment, Dec 4 2026: `docker info` reported server
-29.9.2, so the `AGENTS.md` section's tier 2 (`hack-next up`) is possible
-there. Not run by us in the service. Check `docker info` in yours.
+29.9.2, so the Docker daemon was reachable. Full-stack startup (Compose,
+creating containers, `hack-next up`) was not verified there, and not run by us
+in the service. Run the `AGENTS.md` section's tier 2 preflight in your
+environment.
 
 In the reproduced container (no Docker in the image, unprivileged):
 

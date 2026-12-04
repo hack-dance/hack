@@ -19,6 +19,10 @@ type Case = {
   readonly oauth?: Record<string, unknown>;
   readonly prefer?: "auto" | "alias" | "dev";
   readonly aliasHost: string | null;
+  /** Only the apex route (an IP host has no subdomain routes). */
+  readonly apexOnly?: boolean;
+  /** Native has no dev_host for this host, so the pinned origin is kept. */
+  readonly pinned?: boolean;
 };
 
 const CASES: readonly Case[] = [
@@ -54,6 +58,14 @@ const CASES: readonly Case[] = [
     devHost: "original.hack.local",
     aliasHost: null,
   },
+  {
+    name: "an IPv4 dev_host keeps its pinned origin",
+    devHost: "127.0.0.1",
+    oauth: { enabled: true },
+    aliasHost: null,
+    apexOnly: true,
+    pinned: true,
+  },
 ];
 
 function sites(host: string, alias: string | null, prefix?: string): string {
@@ -82,7 +94,14 @@ function legacy(selected: Case) {
     name: "fixture",
     networks: { "hack-dev": { external: true } },
     services: {
-      api: route(sites(selected.devHost, selected.aliasHost, "api"), 8080),
+      ...(selected.apexOnly
+        ? {}
+        : {
+            api: route(
+              sites(selected.devHost, selected.aliasHost, "api"),
+              8080
+            ),
+          }),
       db: { image: "synthetic/db:1", volumes: ["data:/data"] },
       web: route(sites(selected.devHost, selected.aliasHost), 3000),
     },
@@ -116,15 +135,25 @@ for (const selected of CASES) {
         configText: JSON.stringify(config),
         composeText: JSON.stringify(compose),
       }).candidate;
-      // The settings keep their own keys; routes carry only the services.
-      expect(candidate?.dev_host).toBe(selected.devHost);
-      expect(candidate?.oauth).toEqual(selected.oauth);
-      expect(candidate?.routes).toEqual({
-        http: {
-          api: { service: "api", port: 8080, hostname: "api" },
-          web: { service: "web", port: 3000, hostname: "project" },
-        },
-      });
+      const http = {
+        ...(selected.apexOnly
+          ? {}
+          : { api: { service: "api", port: 8080, hostname: "api" } }),
+        web: { service: "web", port: 3000, hostname: "project" },
+      };
+      if (selected.pinned) {
+        expect(candidate?.dev_host).toBeUndefined();
+        expect(candidate?.oauth).toBeUndefined();
+        expect(candidate?.routes).toEqual({
+          origin: `https://${selected.devHost}`,
+          http,
+        });
+      } else {
+        // The settings keep their own keys; routes carry only the services.
+        expect(candidate?.dev_host).toBe(selected.devHost);
+        expect(candidate?.oauth).toEqual(selected.oauth);
+        expect(candidate?.routes).toEqual({ http });
+      }
       const result = await resolveNativeConfig({
         input: new TextEncoder().encode(JSON.stringify(candidate)),
         binary: COMPILER,

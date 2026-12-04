@@ -4,6 +4,8 @@ import { importPointer } from "./native-config-import-parser.ts";
 import { resolveProjectOauthAliasHost } from "./project.ts";
 
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const DIGITS = /^\d+$/;
+const HEX = /^0x[0-9a-f]*$/;
 const UPSTREAM = /^\{\{upstreams (?:http )?([1-9][0-9]{0,4})\}\}$/;
 const ROUTE_KEYS = [
   "caddy",
@@ -301,9 +303,7 @@ export function mapLegacyComposeRouting(opts: {
       openOrigin,
       routes: Object.freeze(routes),
     }),
-    // dev_host and oauth keep their own keys and meaning (HACK-2854): the
-    // compiler derives the same project origin and OAuth alias v4 serves.
-    candidate: Object.freeze({
+    ...retainedRoutingCandidate(pointers, {
       dev_host: devHost,
       ...(oauth ? { oauth } : {}),
       routes: {
@@ -320,8 +320,52 @@ export function mapLegacyComposeRouting(opts: {
       },
       open: { prefer: openPreference },
     }),
-    pointers: Object.freeze(pointers),
   };
+}
+
+/**
+ * dev_host and oauth keep their own keys and meaning (HACK-2854): the
+ * compiler derives the same project origin and OAuth alias v4 serves. A
+ * dev_host native cannot take (an IPv4 address or other numeric last label;
+ * see the compiler's `routing::domain`) keeps the earlier pinned
+ * `routes.origin` form, which serves the same single origin and no alias.
+ */
+function retainedRoutingCandidate(
+  pointers: readonly Pointer[],
+  candidate: Readonly<Record<string, unknown>> & { readonly dev_host: string }
+): {
+  readonly candidate: Readonly<Record<string, unknown>>;
+  readonly pointers: readonly Pointer[];
+} {
+  const folded = numericLastLabel(candidate.dev_host)
+    ? legacyFoldedRoutingCandidate(candidate)
+    : undefined;
+  if (!folded) {
+    return {
+      candidate: Object.freeze(candidate),
+      pointers: Object.freeze(pointers),
+    };
+  }
+  const targets: Readonly<Record<string, string>> = {
+    "/dev_host": "/routes/origin",
+    "/oauth": "/routes/aliases",
+  };
+  return {
+    candidate: Object.freeze(folded),
+    pointers: Object.freeze(
+      pointers.map((pointer) =>
+        pointer.document === "config" && targets[pointer.source]
+          ? { ...pointer, target: targets[pointer.source] ?? pointer.target }
+          : pointer
+      )
+    ),
+  };
+}
+
+/** The compiler's rule: a domain's last label is not all digits or 0x-hex. */
+function numericLastLabel(value: string): boolean {
+  const last = value.slice(value.lastIndexOf(".") + 1);
+  return DIGITS.test(last) || HEX.test(last);
 }
 
 /** Storage admission remains the existing default-bridge/named-volume contract;

@@ -346,6 +346,92 @@ test("a git directory kept somewhere else does not hide the main checkout", asyn
   expect(await ranOp()).toBe(false);
 });
 
+/**
+ * A repository whose git directory was moved to `gitDirectory`, away from its
+ * main checkout, with one linked worktree whose pointer follows the move. From
+ * the linked worktree only the repository's config can say where `main` is.
+ */
+async function movedRepository(name: string, gitDirectory: string) {
+  const main = await repository(name);
+  const linked = join(root, `${name}-linked`);
+  await git(main, ["worktree", "add", "--quiet", "-b", name, linked]);
+  await mkdir(join(gitDirectory, ".."), { recursive: true });
+  await rename(join(main, ".git"), gitDirectory);
+  await writeFile(
+    join(linked, ".git"),
+    `gitdir: ${gitDirectory}/worktrees/${name}-linked\n`
+  );
+  return { main, linked, config: join(gitDirectory, "config") };
+}
+
+test("the repository's own config says where a main checkout kept apart is", async () => {
+  const { main, linked, config } = await movedRepository(
+    "configured",
+    join(root, "configured-git-data")
+  );
+  const original = await readFile(config, "utf8");
+  const planted = await fakeOp(join(main, "bin", "op"));
+  const decoy = join(root, "decoy");
+  await mkdir(decoy);
+
+  // A plain setting is read. A `[core "name"]` subsection is another
+  // section and changes nothing, wherever it appears.
+  for (const text of [
+    `${original}[core]\n\tworktree = ${main}\n`,
+    `${original}[core]\n\tworktree = ${main}\n[core "other"]\n\tworktree = ${decoy}\n`,
+    `[core "other"]\n\tworktree = ${decoy}\n${original}[core]\r\n\tWorkTree = ${main}\r\n`,
+  ]) {
+    await writeFile(config, text);
+    const roots = await secretSourceForbiddenRoots({ projectRoot: linked });
+    expect(roots).toContain(main);
+    expect(roots).not.toContain(decoy);
+    expect((await resolveWith(linked, planted)).ok).toBe(false);
+  }
+
+  // A value this reader would not read exactly as git does is not guessed
+  // at: the layout is unknown and nothing is resolved.
+  const outside = await fakeOp(join(root, "tools", "op"));
+  for (const text of [
+    `${original}[core]\n\tworktree = ${main} # where the files are\n`,
+    `${original}[core]\n\tworktree = ${main} ; where the files are\n`,
+    `${original}[core]\n\tworktree = "${main}"\n`,
+    `${original}[core]\n\tworktree\n`,
+    `${original}[core]\n\tworktree =\n`,
+    `${original}[core]\n\tbare = maybe\n`,
+    `${original}[other]\n\tvalue = one \\\n[core]\n\tworktree = ${decoy}\n`,
+    `${original}[include]\n\tpath = elsewhere\n`,
+    `${original}[core] ; trailing\n\tworktree = ${main}\n`,
+  ]) {
+    await writeFile(config, text);
+    expect(await secretSourceForbiddenRoots({ projectRoot: linked })).toBe(
+      "unknown"
+    );
+    for (const op of [planted, outside]) {
+      expect((await resolveWith(linked, op)).ok).toBe(false);
+    }
+  }
+  expect(await ranOp()).toBe(false);
+});
+
+test("a configured main checkout counts even when the git directory is named .git", async () => {
+  // Git honours `core.worktree` here too; the name of the directory alone
+  // would point at the wrong place.
+  const { main, linked, config } = await movedRepository(
+    "named",
+    join(root, "metadata", ".git")
+  );
+  await writeFile(
+    config,
+    `${await readFile(config, "utf8")}[core]\n\tworktree = ${main}\n`
+  );
+  const roots = await secretSourceForbiddenRoots({ projectRoot: linked });
+  expect(roots).toContain(main);
+  expect(roots).toContain(join(root, "metadata"));
+  const planted = await fakeOp(join(main, "bin", "op"));
+  expect((await resolveWith(linked, planted)).ok).toBe(false);
+  expect(await ranOp()).toBe(false);
+});
+
 test("a bare repository has no main checkout and its worktrees still count", async () => {
   const origin = await repository("origin");
   const bare = join(root, "bare.git");

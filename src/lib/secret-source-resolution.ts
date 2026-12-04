@@ -110,66 +110,110 @@ async function readGitPointer(path: string): Promise<string | null> {
 }
 
 const GIT_CONFIG_LIMIT_BYTES = 1024 * 1024;
-const GIT_CONFIG_SECTION = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"[^"]*")?\s*\]$/;
+/** A section name and, in the second group, a subsection when it has one. */
+const GIT_CONFIG_SECTION = /^\[\s*([A-Za-z0-9.-]+)(\s+"[^"]*")?\s*\]$/;
 const GIT_CONFIG_ENTRY = /^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$/;
 const GIT_CONFIG_TRUE = new Set(["true", "yes", "on", "1"]);
+const GIT_CONFIG_FALSE = new Set(["false", "no", "off", "0", ""]);
+/**
+ * What a `core.worktree` value may not contain for this reader to take it:
+ * quoting, escapes and the two comment characters. Git would strip a trailing
+ * comment; rather than copy its rules, such a value is not taken at all.
+ */
+const GIT_CONFIG_PATH_NOT_TAKEN = /["\\#;]/;
+
+type GitCoreSettings = {
+  /** `core.worktree`, as written. Relative to the git directory. */
+  readonly worktree: string | null;
+  readonly bare: boolean;
+};
 
 /**
- * Where a repository's main checkout is, when its shared git directory is
- * not a `.git` directory inside that checkout: `core.worktree` from the
- * repository's own config file, or `null` for a bare repository, which has
- * none. Throws when the config does not say, or says it in a form this small
- * reader does not take (quoting, escapes, an include): an unknown main
- * checkout must stop resolution, not be assumed away.
+ * The two settings of a repository's own config file that say where its main
+ * checkout is. It reads only the plain `[core]` section; a `[core "name"]`
+ * subsection is a different section and supplies neither. It throws on
+ * anything it does not read exactly as git would and that could change the
+ * answer: a section header it cannot parse, an include, a line continued
+ * with a backslash, and a `worktree` or `bare` value in a form it does not
+ * take. An answer that is not certain must stop resolution.
  */
-async function mainCheckoutFromConfig(
+async function readGitCoreSettings(
   commonDirectory: string
-): Promise<string | null> {
+): Promise<GitCoreSettings> {
   const file = Bun.file(join(commonDirectory, "config"));
   if (file.size > GIT_CONFIG_LIMIT_BYTES) {
     throw new Error("git config too large");
   }
-  const core = gitConfigCoreEntries(await file.text());
-  const worktree = core.get("worktree");
-  if (worktree !== undefined) {
-    if (worktree === "" || worktree.includes('"') || worktree.includes("\\")) {
-      throw new Error("git config not understood");
+  let worktree: string | null = null;
+  let bare = false;
+  // The last entry of a name wins, as it does for git.
+  for (const [name, value] of plainCoreEntries(await file.text())) {
+    if (name === "worktree") {
+      if (
+        value === null ||
+        value === "" ||
+        GIT_CONFIG_PATH_NOT_TAKEN.test(value)
+      ) {
+        throw new Error("git config not understood");
+      }
+      worktree = value;
+    } else if (name === "bare") {
+      // A name with no `=` is true.
+      bare = value === null || gitConfigBoolean(value);
     }
-    return resolve(commonDirectory, worktree);
   }
-  if (GIT_CONFIG_TRUE.has((core.get("bare") ?? "").toLowerCase())) {
-    return null;
-  }
-  throw new Error("main checkout not recorded");
+  return { worktree, bare };
 }
 
 /**
- * The entries of the `[core]` section of a git config file, names in lower
- * case, the last one of each name winning as it does for git. Throws on a
- * section header it cannot read and on any include, because either could
- * hold the entries that matter.
+ * The entries of the plain `[core]` section, names in lower case, in file
+ * order; a value is `null` for a name written without `=`. Throws on a
+ * section header it cannot parse, an include, and a continued line.
  */
-function gitConfigCoreEntries(text: string): Map<string, string> {
-  const entries = new Map<string, string>();
-  let section = "";
+function plainCoreEntries(text: string): [string, string | null][] {
+  const entries: [string, string | null][] = [];
+  let inPlainCore = false;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#") || line.startsWith(";")) {
       continue;
     }
-    if (line.startsWith("[")) {
-      section = GIT_CONFIG_SECTION.exec(line)?.[1]?.toLowerCase() ?? "";
-      if (section === "" || section.startsWith("include")) {
-        throw new Error("git config not understood");
-      }
-      continue;
+    if (line.endsWith("\\")) {
+      throw new Error("git config not understood");
     }
-    const entry = GIT_CONFIG_ENTRY.exec(line);
-    if (section === "core" && entry?.[1] !== undefined) {
-      entries.set(entry[1].toLowerCase(), entry[2] ?? "");
+    if (line.startsWith("[")) {
+      inPlainCore = isPlainCoreHeader(line);
+    } else if (inPlainCore) {
+      const entry = GIT_CONFIG_ENTRY.exec(line);
+      entries.push(
+        entry?.[1] === undefined
+          ? [line.toLowerCase(), null]
+          : [entry[1].toLowerCase(), entry[2] ?? ""]
+      );
     }
   }
   return entries;
+}
+
+/** Whether a section header is `[core]` with no subsection. Throws on one it cannot parse and on an include. */
+function isPlainCoreHeader(line: string): boolean {
+  const header = GIT_CONFIG_SECTION.exec(line);
+  const name = header?.[1]?.toLowerCase() ?? "";
+  if (name === "" || name.startsWith("include")) {
+    throw new Error("git config not understood");
+  }
+  return name === "core" && header?.[2] === undefined;
+}
+
+function gitConfigBoolean(value: string): boolean {
+  const text = value.toLowerCase();
+  if (GIT_CONFIG_TRUE.has(text)) {
+    return true;
+  }
+  if (GIT_CONFIG_FALSE.has(text)) {
+    return false;
+  }
+  throw new Error("git config not understood");
 }
 
 /**
@@ -214,17 +258,27 @@ async function checkoutFamilyAt(directory: string): Promise<string[] | null> {
   const insideCheckout = [commonDirectory, canonicalCommon].filter(
     (path) => basename(path) === GIT_ENTRY
   );
-  if (insideCheckout.length > 0) {
-    roots.push(...insideCheckout.map((path) => dirname(path)));
-  } else if (common !== null) {
+  // The repository's config is always read: `core.worktree` puts the main
+  // checkout wherever it says, whatever the git directory is called.
+  const core = await readGitCoreSettings(canonicalCommon);
+  if (core.worktree !== null) {
+    roots.push(
+      resolve(commonDirectory, core.worktree),
+      resolve(canonicalCommon, core.worktree)
+    );
+  }
+  roots.push(...insideCheckout.map((path) => dirname(path)));
+  if (
+    core.worktree === null &&
+    insideCheckout.length === 0 &&
+    common !== null &&
+    !core.bare
+  ) {
     // A linked worktree of a repository whose git directory is not inside
-    // its main checkout: only the repository's config can say where that
+    // its main checkout, is not bare, and does not record where that
     // checkout is. (With no `commondir`, `directory` is itself the main
     // checkout or a submodule's, and is already in the list.)
-    const main = await mainCheckoutFromConfig(canonicalCommon);
-    if (main !== null) {
-      roots.push(main);
-    }
+    throw new Error("main checkout not recorded");
   }
   roots.push(...(await linkedWorktreeRoots(canonicalCommon)));
   return roots;

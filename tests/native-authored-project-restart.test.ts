@@ -387,3 +387,25 @@ if (process.platform !== "darwin") {
     expect(seams.events).toEqual([]);
   });
 }
+
+macTest(
+  "HACK-2854: the stop half keeps the host budget while the fresh start takes the project deadline",
+  async () => {
+    const seams = recorder();
+    expect(
+      await restartNativeAuthoredProject(
+        selection({
+          startupTimeoutMs: 60_000,
+          stopTimeoutMs: 90_000,
+          expectedStartTimeoutSeconds: 60,
+          dependencies: seams,
+        })
+      )
+    ).toBe(19);
+    const [stop] = seams.stops;
+    const [startup] = seams.startups;
+    expect(stop?.timeoutMs).toBe(90_000);
+    expect(startup?.startupTimeoutMs).toBe(60_000);
+    expect(startup?.expectedStartTimeoutSeconds).toBe(60);
+  }
+);

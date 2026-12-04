@@ -472,6 +472,28 @@ pub trait Source: Send + Sync {
         self.act(root, false, target.branch.as_deref(), Action::Restart)
     }
 
+    /// Convert to Hack config, previewed: `hack config import --dry-run
+    /// --json` maps the files, and when that maps everything, `hack config
+    /// adopt --dry-run --json` checks the exact conversion (the instance
+    /// and its data included). Nothing is written.
+    fn config_convert_preview(&self, _root: &Path) -> crate::config_edit::convert::Preview {
+        crate::config_edit::convert::Preview {
+            mapping: Err("Conversion isn't available for this source.".into()),
+            conversion: None,
+        }
+    }
+
+    /// `hack config adopt --stop` (convert) or `--rollback` (undo) for the
+    /// terminal drawer, in the checked execution context with the Compose
+    /// backend the converter needs.
+    fn config_convert_command(
+        &self,
+        _root: &Path,
+        _undo: bool,
+    ) -> Result<crate::terminal::CommandSpec, String> {
+        Err("Conversion isn't available for this source.".into())
+    }
+
     fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
         Err("The Hack CLI is unavailable.".into())
     }
@@ -2997,6 +3019,58 @@ impl Source for LiveSource {
     /// `HACK_HOME` and drop `HACK_GLOBAL_CONFIG_PATH`. `hack daemon status
     /// --json` reports the socket in that home, so the home is read from
     /// it. A failed lookup returns `None` rather than guess a file.
+    fn config_convert_preview(&self, root: &Path) -> crate::config_edit::convert::Preview {
+        use crate::config_edit::convert::{self, Preview};
+        let ask = |args: &[&str]| -> Result<convert::Report, String> {
+            let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+            let path = root.to_string_lossy().into_owned();
+            let mut args = args.to_vec();
+            args.extend(["--json", "--path", path.as_str()]);
+            // A refused preview exits 1 with its report on stdout.
+            let (stdout, _, _) = checked_cli_runner(&self.runner_for(false))
+                .map(|(runner, _)| runner.with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1"))?
+                .run_raw(&args, Some(&root), Self::READ)
+                .map_err(|_| "The CLI didn't answer. Check again.".to_owned())?;
+            convert::parse(&stdout).map_err(|_| convert::cli_error(&stdout))
+        };
+        let mapping = ask(&["config", "import", "--dry-run"]);
+        let conversion = matches!(&mapping, Ok(report) if report.complete)
+            .then(|| ask(&["config", "adopt", "--dry-run"]));
+        Preview {
+            mapping,
+            conversion,
+        }
+    }
+
+    fn config_convert_command(
+        &self,
+        root: &Path,
+        undo: bool,
+    ) -> Result<crate::terminal::CommandSpec, String> {
+        let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+        let runner = self.runner_for(false);
+        let program = runner
+            .resolve_program()
+            .map_err(|_| "The Hack CLI is unavailable.")?;
+        let context =
+            crate::execution::ExecutionContext::capture(&runner)?.with_backend("compose")?;
+        context.bind(&crate::terminal::CommandSpec {
+            program: program
+                .to_str()
+                .ok_or("The Hack CLI path is unavailable.")?
+                .into(),
+            args: vec![
+                "config".into(),
+                "adopt".into(),
+                if undo { "--rollback" } else { "--stop" }.into(),
+                "--path".into(),
+                root.to_str()
+                    .ok_or("The checkout path isn't UTF-8.")?
+                    .into(),
+            ],
+        })
+    }
+
     fn global_config_path(&self) -> Option<PathBuf> {
         let runner = self.runner.fixed();
         let context = crate::execution::ExecutionContext::capture(&runner).ok()?;

@@ -1,0 +1,345 @@
+//! Convert to Hack config: what the CLI's converter says about a legacy
+//! project (`hack config import --dry-run --json`, and `hack config adopt
+//! --dry-run --json` for the exact conversion), read into rows the preview
+//! shows. Nothing here writes; converting is the CLI's `hack config adopt`.
+//!
+//! The report is the CLI's (`NativeImportReport`): `report_version` 1, a
+//! `complete` flag (`supported` in older adoption plans) and one field per
+//! mapped or refused input, each with its document, JSON pointer, line,
+//! column, status and code.
+
+use serde_json::Value;
+
+/// Which input a field came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Document {
+    Config,
+    Compose,
+    /// `hack.config.local.json` (or similar) beside the shared config.
+    PrimaryLocal,
+    /// A checkout's own local config.
+    CheckoutLocal,
+}
+
+impl Document {
+    fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "config" => Self::Config,
+            "compose" => Self::Compose,
+            "primary_local" => Self::PrimaryLocal,
+            "checkout_local" => Self::CheckoutLocal,
+            _ => return None,
+        })
+    }
+
+    /// The file it names, as the user knows it.
+    pub fn file(self) -> &'static str {
+        match self {
+            Self::Config => "hack.config.json",
+            Self::Compose => "docker-compose.yml",
+            Self::PrimaryLocal => "local config",
+            Self::CheckoutLocal => "this checkout's local config",
+        }
+    }
+}
+
+/// How a field converts. Ordered from best to worst.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// Carried over as written.
+    Exact,
+    /// Carried over in Hack config's own form.
+    Normalized,
+    /// Can't convert yet: the whole conversion waits on it.
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub document: Document,
+    pub pointer: String,
+    pub line: usize,
+    pub column: usize,
+    pub status: Status,
+    pub code: String,
+    /// Where it lands in the new file, when the CLI says.
+    pub target: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// Every field converts: the CLI would convert the project.
+    pub complete: bool,
+    pub fields: Vec<Field>,
+}
+
+/// Read the CLI's JSON report. Unknown documents or statuses are refused
+/// rather than guessed: the app must never show "converts" for something
+/// it doesn't understand.
+///
+/// # Errors
+/// A plain reason when the output isn't a report this app reads.
+pub fn parse(text: &str) -> Result<Report, String> {
+    const UNREADABLE: &str = "The CLI's conversion report couldn't be read.";
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| UNREADABLE.to_owned())?;
+    if value.get("report_version").and_then(Value::as_u64) != Some(1) {
+        return Err("This CLI's conversion report is a version the app doesn't read.".into());
+    }
+    let complete = value
+        .get("complete")
+        .or_else(|| value.get("supported"))
+        .and_then(Value::as_bool)
+        .ok_or(UNREADABLE)?;
+    let mut fields = Vec::new();
+    for item in value
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or(UNREADABLE)?
+    {
+        let text = |key: &str| item.get(key).and_then(Value::as_str);
+        let number = |key: &str| {
+            item.get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(1)
+        };
+        let status = match text("status").ok_or(UNREADABLE)? {
+            "exact" => Status::Exact,
+            "normalized" => Status::Normalized,
+            "refused" => Status::Refused,
+            _ => return Err(UNREADABLE.into()),
+        };
+        fields.push(Field {
+            document: text("document")
+                .and_then(Document::parse)
+                .ok_or(UNREADABLE)?,
+            pointer: text("pointer").unwrap_or_default().to_owned(),
+            line: number("line"),
+            column: number("column"),
+            status,
+            code: text("code").unwrap_or_default().to_owned(),
+            target: text("target").map(ToOwned::to_owned),
+        });
+    }
+    // A report that says complete while refusing a field is not complete.
+    let complete = complete && fields.iter().all(|field| field.status != Status::Refused);
+    Ok(Report { complete, fields })
+}
+
+/// A conversion preview: how the files map, and whether the CLI would
+/// convert this project now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// `hack config import --dry-run`: every field and how it maps.
+    pub mapping: Result<Report, String>,
+    /// `hack config adopt --dry-run`, asked only once the mapping is
+    /// complete: the exact conversion, with the instance and its data.
+    pub conversion: Option<Result<Report, String>>,
+}
+
+impl Preview {
+    /// Convert may run: both the mapping and the conversion check pass.
+    pub fn ready(&self) -> bool {
+        matches!(&self.mapping, Ok(report) if report.complete)
+            && matches!(&self.conversion, Some(Ok(report)) if report.complete)
+    }
+
+    /// Refused fields from the conversion check that the mapping didn't
+    /// already list (an instance or data problem, say).
+    pub fn conversion_blockers(&self) -> Vec<Field> {
+        match &self.conversion {
+            Some(Ok(report)) => report
+                .fields
+                .iter()
+                .filter(|field| field.status == Status::Refused)
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// A CLI result that isn't a report: its own error message when it gave
+/// one (`{ "error": { "message" } }`), else a plain line.
+pub fn cli_error(stdout: &str) -> String {
+    serde_json::from_str::<Value>(stdout.trim())
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "The CLI couldn't preview the conversion.".into())
+}
+
+/// One row of "What maps where": a part of a file and how it converts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub document: Document,
+    /// "service api", "lifecycle", or the whole file.
+    pub label: String,
+    /// The worst status among its fields.
+    pub status: Status,
+    /// Where it lands, from its first field that names one.
+    pub target: Option<String>,
+    /// Its first refused field: the cause and where to look.
+    pub blocker: Option<Field>,
+    pub fields: usize,
+}
+
+/// The report's fields grouped by file and part, files in a fixed order and
+/// parts in the order the CLI listed them.
+pub fn rows(report: &Report) -> Vec<Row> {
+    let mut rows: Vec<Row> = Vec::new();
+    for field in &report.fields {
+        let label = part(field.document, &field.pointer);
+        match rows
+            .iter_mut()
+            .find(|row| row.document == field.document && row.label == label)
+        {
+            Some(row) => {
+                row.fields += 1;
+                row.status = row.status.max(field.status);
+                if row.target.is_none() {
+                    row.target.clone_from(&field.target);
+                }
+                if row.blocker.is_none() && field.status == Status::Refused {
+                    row.blocker = Some(field.clone());
+                }
+            }
+            None => rows.push(Row {
+                document: field.document,
+                label,
+                status: field.status,
+                target: field.target.clone(),
+                blocker: (field.status == Status::Refused).then(|| field.clone()),
+                fields: 1,
+            }),
+        }
+    }
+    rows.sort_by_key(|row| row.document);
+    rows
+}
+
+/// The part of a file a pointer is in: a named service, volume or network
+/// in Compose; the top-level key elsewhere; the whole file at the root.
+fn part(document: Document, pointer: &str) -> String {
+    let segments: Vec<String> = pointer
+        .split('/')
+        .skip(1)
+        .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    match (document, segments.as_slice()) {
+        (_, []) => "whole file".to_owned(),
+        (Document::Compose, [group, name, ..]) => {
+            let kind = match group.as_str() {
+                "services" => "service",
+                "volumes" => "volume",
+                "networks" => "network",
+                "configs" => "config",
+                "secrets" => "secret",
+                other => other,
+            };
+            format!("{kind} {name}")
+        }
+        (_, [first, ..]) => first.clone(),
+    }
+}
+
+/// What a refusal code means and what to do, in plain words. Codes the app
+/// doesn't know show as written, so nothing is hidden.
+pub fn blocker_message(code: &str) -> String {
+    match code {
+        "unsupported_field" => "Hack config has no place for this yet. Remove it, or keep the project on docker-compose.yml for now.".into(),
+        "unsafe_changed_or_unavailable_input" => {
+            "A file changed or couldn't be read while Hack looked. Check again.".into()
+        }
+        "candidate_compiler_refused" => {
+            "The converted file wouldn't pass Hack config's own checks.".into()
+        }
+        "invalid_syntax" => "The file doesn't parse. Fix it, then check again.".into(),
+        "unsupported_yaml_reference" | "unsupported_yaml_directive" => {
+            "YAML anchors, aliases and directives aren't converted. Write the values out.".into()
+        }
+        "generated_env_override_holds_values" => {
+            "An older Hack wrote env values into a generated file. Run hack up once, then check again.".into()
+        }
+        "local_or_dotenv_input_outside_first_slice" => {
+            "Local config and .env inputs aren't converted yet.".into()
+        }
+        "git_file_layout_outside_first_slice" => {
+            "This checkout's Git layout isn't converted yet.".into()
+        }
+        "unsupported_network_policy" | "unsupported_network_attachment" => {
+            "This network setup isn't converted yet.".into()
+        }
+        other => {
+            let words = other.replace('_', " ");
+            let mut chars = words.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+                None => "The converter refused this.".into(),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCKED: &str = r#"{
+      "report_version": 1, "complete": false, "adoption": "not_performed",
+      "fields": [
+        { "document": "config", "pointer": "/name", "line": 2, "column": 3, "status": "exact", "code": "exact", "target": "/name" },
+        { "document": "compose", "pointer": "/services/api/image", "line": 3, "column": 5, "status": "exact", "code": "exact", "target": "/services/api/image" },
+        { "document": "compose", "pointer": "/services/api/ports/0", "line": 7, "column": 9, "status": "refused", "code": "unsupported_field" },
+        { "document": "compose", "pointer": "/services/db/environment", "line": 12, "column": 5, "status": "normalized", "code": "environment_map" }
+      ]
+    }"#;
+
+    #[test]
+    fn groups_fields_by_file_and_part_with_the_worst_status() {
+        let report = parse(BLOCKED).unwrap();
+        assert!(!report.complete);
+        let rows = rows(&report);
+        let labels: Vec<(Document, &str, Status)> = rows
+            .iter()
+            .map(|row| (row.document, row.label.as_str(), row.status))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                (Document::Config, "name", Status::Exact),
+                (Document::Compose, "service api", Status::Refused),
+                (Document::Compose, "service db", Status::Normalized),
+            ]
+        );
+        let api = &rows[1];
+        assert_eq!(api.fields, 2);
+        assert_eq!(api.blocker.as_ref().map(|field| field.line), Some(7));
+        assert!(blocker_message("unsupported_field").starts_with("Hack config has no place"));
+        assert_eq!(blocker_message("odd_new_code"), "Odd new code.");
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_understand() {
+        assert!(parse("not json").is_err());
+        assert!(parse(r#"{ "report_version": 2, "complete": true, "fields": [] }"#).is_err());
+        assert!(
+            parse(r#"{ "report_version": 1, "complete": true, "fields": [{ "document": "x", "status": "exact" }] }"#)
+                .is_err()
+        );
+        // "complete" can't hide a refused field; older plans say "supported".
+        let lying = r#"{ "report_version": 1, "complete": true, "fields": [
+            { "document": "config", "pointer": "", "line": 1, "column": 1, "status": "refused", "code": "invalid_root" } ] }"#;
+        assert!(!parse(lying).unwrap().complete);
+        assert!(
+            parse(r#"{ "report_version": 1, "supported": true, "fields": [] }"#)
+                .unwrap()
+                .complete
+        );
+    }
+}

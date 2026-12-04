@@ -59,6 +59,24 @@ impl Flow {
     }
 }
 
+/// The private Docker plugin overlay of the last Convert or Undo command.
+/// Only one is kept: a newer command replaces the drawer's last run, and
+/// with it the only fallback that could still use the older overlay.
+static RETAINED_OVERLAY: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Keep `overlay` for the command that uses it, removing the one before.
+#[cfg_attr(not(any(hack_terminal, test)), allow(dead_code))]
+fn retain_overlay(overlay: Option<std::path::PathBuf>) {
+    let Ok(mut kept) = RETAINED_OVERLAY.lock() else {
+        return;
+    };
+    if let Some(old) = std::mem::replace(&mut *kept, overlay)
+        && kept.as_ref() != Some(&old)
+    {
+        let _ = std::fs::remove_dir_all(old);
+    }
+}
+
 /// Why Preview waits on a dirty draft.
 const UNSAVED: &str = "Save or revert your changes to hack.config.json first: converting reads the files on disk, so unsaved edits would be left out.";
 
@@ -153,10 +171,11 @@ impl HackApp {
             }
         };
         self.config.error = None;
-        // The checked Docker plugin overlay the command runs with; removed
-        // once the command has finished (or if it never starts).
+        // The checked Docker plugin overlay the command runs with. The
+        // drawer's last run, and its "Open in Terminal app" fallback, reuse
+        // the command, so the overlay is kept until the next Convert or Undo
+        // replaces it (or removed at once if this one never starts).
         let cleanup = handoff.cleanup.clone();
-        let done_cleanup = cleanup.clone();
         let previous = std::mem::replace(&mut self.config.convert, Flow::Running { undo });
         let started = self.run_drawer_command(
             CommandControl {
@@ -178,9 +197,6 @@ impl HackApp {
                 expects_password: false,
             },
             move |app, completion, cx| {
-                if let Some(dir) = &done_cleanup {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
                 let ok = completion.exit == CommandExit::Code(0);
                 app.command_checked(
                     completion.run,
@@ -227,7 +243,11 @@ impl HackApp {
             window,
             cx,
         );
-        if !started {
+        if started {
+            retain_overlay(cleanup);
+        } else {
+            // Never used: only this command's overlay goes. A command still
+            // running keeps its own.
             if let Some(dir) = &cleanup {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -721,6 +741,24 @@ mod tests {
         ($name:literal) => {
             include_str!(concat!("../../../core/tests/fixtures/convert/", $name))
         };
+    }
+
+    #[test]
+    fn only_the_last_commands_overlay_is_kept() {
+        let base = std::env::temp_dir().join(format!("hack-retain-{}", std::process::id()));
+        let (first, second) = (base.join("first"), base.join("second"));
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        retain_overlay(Some(first.clone()));
+        assert!(first.exists());
+        // A newer command replaces the drawer's last run: the older
+        // overlay goes, the newer one stays while its fallback can run.
+        retain_overlay(Some(second.clone()));
+        assert!(!first.exists() && second.exists());
+        retain_overlay(None);
+        assert!(!second.exists());
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

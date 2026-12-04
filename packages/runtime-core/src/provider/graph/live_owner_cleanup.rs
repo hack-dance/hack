@@ -162,7 +162,13 @@ fn settled_startup(receipt: &Receipt) -> Result<(), CandidateError> {
     if (!starting
         && !matches!(
             receipt.phase.as_str(),
-            "ready-observed" | STARTED_OBSERVED | "failed-retained" | "reconciled-cleanup-only"
+            "ready-observed"
+                | STARTED_OBSERVED
+                | SLEEP_INTENT
+                | SLEEPING
+                | WAKE_INTENT
+                | "failed-retained"
+                | "reconciled-cleanup-only"
         ))
         || !startup.valid(receipt)
         || startup.services.values().any(|s| {

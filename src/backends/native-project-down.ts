@@ -66,6 +66,11 @@ import {
 } from "./native-project-run.ts";
 import { nativeProjectRuntimeUpArgs } from "./native-project-runtime-up.ts";
 import {
+  isNativeSleepOptInEnabled,
+  isSleepableReceiptPhase,
+  sleepNativeProjectRun,
+} from "./native-project-sleep.ts";
+import {
   invokeNativeRuntime,
   isNativeRuntimeNotRunning,
   NativeRuntimeRequestError,
@@ -1035,6 +1040,12 @@ async function nativeProjectDownOnce(opts: {
    * the owner of a retained restore that died before admission.
    */
   readonly recover?: boolean;
+  /**
+   * Opt-in cgroup freeze (`graph sleep`) instead of stopping and removing
+   * containers. Ordinary `hack down` keeps its default stop/remove behavior
+   * unless `sleep: true` or `HACK_NATIVE_SLEEP=1` is explicitly set.
+   */
+  readonly sleep?: boolean;
   /** Only the restart coordinator may defer to its already captured exact wait/recovery. */
   readonly deferFinalization?: boolean;
   readonly finalizationTimeoutMs?: number;
@@ -1391,6 +1402,37 @@ async function nativeProjectDownOnce(opts: {
       status: "stopped",
       run: run.run,
       dataPreserved: true,
+    } as const;
+  }
+  const sleepOptIn =
+    opts.sleep === true ||
+    (opts.sleep !== false && isNativeSleepOptInEnabled());
+  const initialPhase =
+    isRecord(initial) && isRecord(initial.receipt)
+      ? initial.receipt.phase
+      : undefined;
+  if (
+    sleepOptIn &&
+    opts.recover !== true &&
+    opts.deferFinalization !== true &&
+    !bootEnded &&
+    selection === undefined &&
+    isSleepableReceiptPhase(initialPhase)
+  ) {
+    const slept = await sleepNativeProjectRun({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      run: run.run,
+      invoke,
+    });
+    return {
+      backend: "native",
+      status: "stopped (sleeping)",
+      run: run.run,
+      dataPreserved: true,
+      sleeping: true,
+      containersPaused: slept.containersPaused,
+      elapsedMs: slept.elapsedMs,
     } as const;
   }
   const session = hooks

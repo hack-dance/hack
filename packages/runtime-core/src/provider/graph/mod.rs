@@ -9,6 +9,9 @@ pub use service_exec::{
     ServiceExecOptions, ServiceExecResult, service_exec, service_exec_generation,
     service_exec_with_environment,
 };
+mod sleep;
+pub use sleep::{sleep, wake};
+use sleep::{SLEEP_INTENT, SLEEPING, WAKE_INTENT};
 #[cfg(any(test, target_os = "macos"))]
 mod extend;
 mod hostname_change;
@@ -999,6 +1002,9 @@ fn load_at(
             "restoring",
             "reconciled-cleanup-only",
             STARTED_OBSERVED,
+            SLEEP_INTENT,
+            SLEEPING,
+            WAKE_INTENT,
         ]
         .contains(&receipt.phase.as_str())
         // A started graph records which start it is, and only a started graph does:
@@ -4571,6 +4577,10 @@ fn cleanup_owned_fenced(
         ));
     }
     fence()?;
+    if sleep::is_sleep_phase(&receipt.phase) {
+        sleep::thaw_for_cleanup(engine, &mut receipt, root, &fence)?;
+        fence()?;
+    }
     // Absence recovery must commit the graph cleanup intent before changing a
     // selected relay/bridge inventory. A crash can then resume from an exact
     // durable intent even when an early external effect already completed.

@@ -64,6 +64,24 @@ pub fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, CandidateE
         };
         return graph::clear_failure_after_started(candidate, run);
     }
+    if matches!(*action, "sleep" | "wake") {
+        let run = match *args {
+            ["--run-id", run] | ["--run-id", run, "--json"]
+                if run.len() == 32
+                    && run
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                run
+            }
+            _ => return Err(invalid()),
+        };
+        return if *action == "sleep" {
+            graph::sleep(candidate, run)
+        } else {
+            graph::wake(candidate, run)
+        };
+    }
     if *action == "inspect-shutdown-rebase" {
         let run = match *args {
             ["--run-id", run] | ["--run-id", run, "--json"] => run,

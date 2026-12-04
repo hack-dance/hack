@@ -26,6 +26,7 @@ pub(in crate::provider) mod inspection;
 pub(in crate::provider) mod interactive_exec;
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::provider) mod log_follow;
+pub(in crate::provider) mod pause;
 #[cfg(any(all(target_os = "macos", feature = "environment-launcher"), test))]
 mod private_service_exec;
 #[cfg(any(target_os = "macos", test))]

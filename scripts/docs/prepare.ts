@@ -11,6 +11,7 @@ import {
   renderLlmsIndex,
   renderMarkdownDocument,
   splitMarkdownBlocks,
+  stripLeadingMarkdownH1,
   unmaskInlineCodeSpans,
 } from "./llms";
 import versions from "./versions.json";
@@ -22,7 +23,6 @@ export const repositoryRoot = resolve(import.meta.dir, "../..");
 const canonicalDocsRoot = resolve(repositoryRoot, "docs");
 const output = resolve(repositoryRoot, "site/content/docs");
 const markdownOutput = resolve(repositoryRoot, "site/public/docs");
-const heading = /^#\s+(.+)$/m;
 const privatePath =
   /(?:^|\/)(?:_docs|\.hack-local|\.claude|\.codex|test-execution|node_modules|_internal|internal|evidence)(?:\/|$)/i;
 const external = /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i;
@@ -502,7 +502,7 @@ async function stageVersion(
       ? `Editorial source: ${entry.snapshot}; based on ${entry.source.revision}${editorialProvenanceLabel(entry.source)}`
       : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${additions.provenance}`;
     const page = await embedDiagrams(
-      text.replace(heading, "").trim(),
+      stripLeadingMarkdownH1(text),
       diagrams,
       `${version}/${entry.slug}`
     );

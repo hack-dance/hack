@@ -2,13 +2,19 @@ import { resolve } from "node:path";
 import { agentCompatibilityCommands, curateCliReference } from "./curate-cli";
 import { assertPinnedInstallers } from "./installer-pin";
 import {
+  type DocsVersion,
   documentMarkdownRoute,
   documentMarkdownUrl,
+  extractBacktickCodeTokens,
   extractHackFooUrls,
+  extractLeadingMarkdownH1,
   extractMarkdownHeadingSlugs,
   extractMarkdownLinkTargets,
+  getCuratedLlmsDescription,
+  renderMarkdownDocument,
   rewriteMarkdownExportLinks,
   rewriteMarkdownExportTarget,
+  stripLeadingMarkdownH1,
 } from "./llms";
 import {
   pinnedBootstrapText,
@@ -844,12 +850,178 @@ for (const forbiddenSlug of ["a-amp-b", "bar-2", "hack-updocsv5install"]) {
   }
 }
 
+// Title normalization controls: fenced `# comment` is never treated as an H1,
+// and an existing leading prose H1 is aligned to the canonical manifest title.
+const fencedOnlyDoc = ["```sh", "# shell comment", "echo ok", "```"].join("\n");
+const renderedFencedOnly = renderMarkdownDocument({
+  title: "Shell Example",
+  file: "docs/example.md",
+  text: fencedOnlyDoc,
+  source: {
+    revision: versions.v5.revision,
+    label: versions.v5.label,
+    file: "docs/example.md",
+    explicit: false,
+  },
+});
+if (
+  !renderedFencedOnly.startsWith("# Shell Example\n\n```sh\n# shell comment\n")
+) {
+  throw new Error(
+    "renderMarkdownDocument treated a fenced `# ` line as a document heading"
+  );
+}
+if (stripLeadingMarkdownH1(fencedOnlyDoc) !== fencedOnlyDoc) {
+  throw new Error(
+    "stripLeadingMarkdownH1 stripped a `# ` line inside a fenced code block"
+  );
+}
+const renderedAlignedTitle = renderMarkdownDocument({
+  title: "Manifest Title",
+  file: "docs/example.md",
+  text: "# Source Heading\n\nBody paragraph.",
+  source: {
+    revision: versions.v5.revision,
+    label: versions.v5.label,
+    file: "docs/example.md",
+    explicit: false,
+  },
+});
+if (
+  extractLeadingMarkdownH1(renderedAlignedTitle) !== "Manifest Title" ||
+  renderedAlignedTitle.includes("# Source Heading")
+) {
+  throw new Error(
+    "renderMarkdownDocument did not align leading H1 to the manifest title"
+  );
+}
+
 const publicRoot = resolve(repositoryRoot, "site/public");
 
-async function assertValidLlmsIndex(input: {
-  readonly version: "v4" | "v5";
+interface CheckedLlmsPage {
+  readonly slug: string;
+  readonly title: string;
   readonly text: string;
-  readonly slugs: readonly string[];
+}
+
+const descriptionClaimRules: readonly {
+  readonly phrase: RegExp;
+  readonly requiredInPage: RegExp;
+  readonly label: string;
+}[] = [
+  {
+    phrase: /\braw markdown\b/i,
+    requiredInPage: /\bmarkdown\b/i,
+    label: "raw Markdown",
+  },
+  {
+    phrase: /\bruntime backends?\b/i,
+    requiredInPage: /\bbackend\b/i,
+    label: "runtime backend",
+  },
+  {
+    phrase: /\bnative backends?\b/i,
+    requiredInPage: /\bnative\b/i,
+    label: "native backend",
+  },
+  {
+    phrase: /\breusable project tasks?\b/i,
+    requiredInPage: /\btasks?\b/i,
+    label: "reusable project tasks",
+  },
+];
+
+function assertLlmsDescriptionMatchesPage(input: {
+  readonly version: DocsVersion;
+  readonly slug: string;
+  readonly description: string;
+  readonly pageText: string;
+}): void {
+  const normalizedPage = input.pageText.replace(/\s+/g, " ");
+  for (const token of extractBacktickCodeTokens(input.description)) {
+    if (!normalizedPage.includes(token)) {
+      throw new Error(
+        `llms.txt description for ${input.version}/${input.slug} names \`${token}\`, which does not appear in the page`
+      );
+    }
+  }
+  for (const rule of descriptionClaimRules) {
+    if (
+      rule.phrase.test(input.description) &&
+      !rule.requiredInPage.test(normalizedPage)
+    ) {
+      throw new Error(
+        `llms.txt description for ${input.version}/${input.slug} claims "${rule.label}", which is absent from the page`
+      );
+    }
+  }
+}
+
+function assertLlmsEntriesValid(input: {
+  readonly version: DocsVersion;
+  readonly text: string;
+  readonly pages: readonly CheckedLlmsPage[];
+}): void {
+  const pageByUrl = new Map<string, CheckedLlmsPage>();
+  for (const page of input.pages) {
+    if (!getCuratedLlmsDescription(input.version, page.slug)) {
+      throw new Error(
+        `Missing curated llms.txt description for ${input.version}/${page.slug}`
+      );
+    }
+    pageByUrl.set(documentMarkdownUrl(input.version, page.slug), page);
+  }
+  const listedDocUrls = new Set<string>();
+  for (const match of input.text.matchAll(
+    /^- \[([^\]]+)\]\((https:\/\/hack\.foo\/docs\/[^)]+)\): (.+)$/gm
+  )) {
+    const linkTitle = (match[1] ?? "").trim();
+    const url = match[2] ?? "";
+    const description = (match[3] ?? "").trim();
+    if (!description) {
+      throw new Error(`Empty llms.txt description for ${url}`);
+    }
+    if (listedDocUrls.has(url)) {
+      throw new Error(`Duplicate llms.txt entry: ${url}`);
+    }
+    listedDocUrls.add(url);
+    const page = pageByUrl.get(url);
+    if (!page) {
+      throw new Error(
+        `Unexpected page listed in ${input.version}/llms.txt: ${url}`
+      );
+    }
+    if (linkTitle !== page.title) {
+      throw new Error(
+        `llms.txt link title mismatch for ${url}: "${linkTitle}" !== "${page.title}"`
+      );
+    }
+    assertLlmsDescriptionMatchesPage({
+      version: input.version,
+      slug: page.slug,
+      description,
+      pageText: page.text,
+    });
+  }
+  for (const page of input.pages) {
+    const expectedUrl = documentMarkdownUrl(input.version, page.slug);
+    if (!listedDocUrls.has(expectedUrl)) {
+      throw new Error(
+        `Page missing from ${input.version}/llms.txt: ${expectedUrl}`
+      );
+    }
+  }
+  if (listedDocUrls.size !== input.pages.length) {
+    throw new Error(
+      `${input.version}/llms.txt listed ${listedDocUrls.size} doc URLs, expected ${input.pages.length}`
+    );
+  }
+}
+
+async function assertValidLlmsIndex(input: {
+  readonly version: DocsVersion;
+  readonly text: string;
+  readonly pages: readonly CheckedLlmsPage[];
 }): Promise<void> {
   if (Buffer.byteLength(input.text, "utf8") > 25_000) {
     throw new Error(`llms.txt too large for single fetch: ${input.version}`);
@@ -881,33 +1053,7 @@ async function assertValidLlmsIndex(input: {
       throw new Error(`Dead link in ${input.version}/llms.txt: ${rawUrl}`);
     }
   }
-  const listedDocUrls = new Set<string>();
-  for (const match of input.text.matchAll(
-    /^- \[[^\]]+\]\((https:\/\/hack\.foo\/docs\/[^)]+)\): (.+)$/gm
-  )) {
-    const url = match[1] ?? "";
-    const description = (match[2] ?? "").trim();
-    if (!description) {
-      throw new Error(`Empty llms.txt description for ${url}`);
-    }
-    if (listedDocUrls.has(url)) {
-      throw new Error(`Duplicate llms.txt entry: ${url}`);
-    }
-    listedDocUrls.add(url);
-  }
-  for (const slug of input.slugs) {
-    const expectedUrl = documentMarkdownUrl(input.version, slug);
-    if (!listedDocUrls.has(expectedUrl)) {
-      throw new Error(
-        `Page missing from ${input.version}/llms.txt: ${expectedUrl}`
-      );
-    }
-  }
-  if (listedDocUrls.size !== input.slugs.length) {
-    throw new Error(
-      `${input.version}/llms.txt listed ${listedDocUrls.size} doc URLs, expected ${input.slugs.length}`
-    );
-  }
+  assertLlmsEntriesValid(input);
 }
 
 const markdownContents = new Map<string, string>();
@@ -915,23 +1061,33 @@ const markdownHeadings = new Map<string, Set<string>>();
 let markdownTwinsChecked = 0;
 for (const version of ["v4", "v5"] as const) {
   const manifest = versions[version];
-  const slugs = [
+  const versionEntries = [
     ...manifest.entries
       .filter(
         (entry) => !manifest.editorial.some((page) => page.slug === entry.slug)
       )
-      .map((entry) => entry.slug),
-    ...manifest.editorial.map((page) => page.slug),
+      .map((entry) => ({ slug: entry.slug, title: entry.title })),
+    ...manifest.editorial.map((page) => ({
+      slug: page.slug,
+      title: page.title,
+    })),
   ];
-  for (const slug of slugs) {
+  const checkedPages: CheckedLlmsPage[] = [];
+  for (const { slug, title } of versionEntries) {
     const route = documentMarkdownRoute(version, slug);
     const file = Bun.file(resolve(publicRoot, route.slice(1)));
     if (!(await file.exists())) {
       throw new Error(`Missing raw Markdown twin: ${route}`);
     }
     const text = await file.text();
-    if (!/^#\s+.+$/m.test(text)) {
-      throw new Error(`Raw Markdown twin missing H1 heading: ${route}`);
+    const leadingH1 = extractLeadingMarkdownH1(text);
+    if (!leadingH1) {
+      throw new Error(`Raw Markdown twin missing leading H1 heading: ${route}`);
+    }
+    if (leadingH1 !== title) {
+      throw new Error(
+        `Raw Markdown twin H1 disagrees with manifest title for ${route}: "${leadingH1}" !== "${title}"`
+      );
     }
     if (publishedTerminology(text) !== text) {
       throw new Error(`Obsolete terminology in raw Markdown twin: ${route}`);
@@ -947,12 +1103,13 @@ for (const version of ["v4", "v5"] as const) {
     }
     markdownContents.set(route, text);
     markdownHeadings.set(route, extractMarkdownHeadingSlugs(text));
+    checkedPages.push({ slug, title, text });
     markdownTwinsChecked += 1;
   }
   const indexText = await Bun.file(
     resolve(publicRoot, `${version}/llms.txt`)
   ).text();
-  await assertValidLlmsIndex({ version, text: indexText, slugs });
+  await assertValidLlmsIndex({ version, text: indexText, pages: checkedPages });
 }
 
 function assertValidMarkdownInternalLinks(route: string, text: string): number {
@@ -1009,6 +1166,61 @@ for (const invalidMarkdown of [
   }
 }
 
+// Negative controls: inaccurate llms.txt descriptions must fail fidelity checks.
+for (const badDesc of [
+  {
+    version: "v5" as const,
+    slug: "guides/run-commands",
+    description:
+      "Choose between `hack exec`, `hack host exec`, and `hack env exec`.",
+    route: "/docs/v5/guides/run-commands.md",
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/project-helpers",
+    description:
+      "Configure host-side helper processes and reusable project tasks.",
+    route: "/docs/v5/guides/project-helpers.md",
+  },
+  {
+    version: "v4" as const,
+    slug: "agent-handoff",
+    description:
+      "Context, guardrails, and raw Markdown URLs for handing a Hack repo to an agent.",
+    route: "/docs/v4/agent-handoff.md",
+  },
+  {
+    version: "v4" as const,
+    slug: "core",
+    description:
+      "Core concepts: services, routing/TLS, `.hack/` config, and runtime backends.",
+    route: "/docs/v4/core.md",
+  },
+]) {
+  const pageText = markdownContents.get(badDesc.route);
+  if (!pageText) {
+    throw new Error(
+      `Inaccurate llms.txt negative control missing generated page: ${badDesc.route}`
+    );
+  }
+  let rejected = false;
+  try {
+    assertLlmsDescriptionMatchesPage({
+      version: badDesc.version,
+      slug: badDesc.slug,
+      description: badDesc.description,
+      pageText,
+    });
+  } catch {
+    rejected = true;
+  }
+  if (!rejected) {
+    throw new Error(
+      `Inaccurate llms.txt description negative control was accepted: ${badDesc.version}/${badDesc.slug}`
+    );
+  }
+}
+
 // Negative control: dead link in llms.txt must fail validation.
 let deadLinkRejected = false;
 try {
@@ -1032,7 +1244,7 @@ try {
       "## Reference",
       "",
     ].join("\n"),
-    slugs: ["does-not-exist"],
+    pages: [{ slug: "does-not-exist", title: "Missing", text: "# Missing\n" }],
   });
 } catch {
   deadLinkRejected = true;

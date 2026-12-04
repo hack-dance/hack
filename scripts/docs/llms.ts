@@ -1,6 +1,7 @@
 export const SITE_ORIGIN = "https://hack.foo";
 
-const headingPattern = /^#\s+(.+)$/m;
+const atxH1Pattern = /^[ \t]{0,3}#[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const setextH1UnderlinePattern = /^[ \t]{0,3}=+[ \t]*$/;
 export const inlineLinkPattern =
   /(!?\[(?:[^[\]\n]|\n(?![ \t]*\n)|\[[^[\]\n]*\])*\]\([ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|[^\s)]+)((?:[^)\n]|\n(?![ \t]*\n))*\))/g;
 export const definitionLinkPattern =
@@ -532,19 +533,136 @@ export function extractMarkdownHeadingSlugs(content: string): Set<string> {
   return slugs;
 }
 
+export type DocsVersion = "v4" | "v5";
+
+interface LeadingH1Location {
+  readonly blockIndex: number;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly text: string;
+}
+
+function findLeadingMarkdownH1(
+  blocks: readonly MarkdownBlock[]
+): LeadingH1Location | null {
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+    const block = blocks[blockIndex];
+    if (!block) {
+      continue;
+    }
+    if (block.fenced) {
+      return null;
+    }
+    const lines = block.text.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? "";
+      if (line.trim().length === 0) {
+        continue;
+      }
+      const atx = atxH1Pattern.exec(line);
+      if (atx?.[1]) {
+        return {
+          blockIndex,
+          startLine: i,
+          endLine: i,
+          text: atx[1].trim(),
+        };
+      }
+      const nextLine = lines[i + 1];
+      if (
+        nextLine !== undefined &&
+        setextH1UnderlinePattern.test(nextLine) &&
+        !nonSetextParagraphLinePattern.test(line)
+      ) {
+        return {
+          blockIndex,
+          startLine: i,
+          endLine: i + 1,
+          text: line.trim(),
+        };
+      }
+      return null;
+    }
+  }
+  return null;
+}
+
+/** Return the leading top-level H1 text outside fenced code blocks, if present. */
+export function extractLeadingMarkdownH1(content: string): string | null {
+  return findLeadingMarkdownH1(splitMarkdownBlocks(content))?.text ?? null;
+}
+
+/** Strip a leading top-level H1 outside fenced code blocks without touching code fences. */
+export function stripLeadingMarkdownH1(content: string): string {
+  const blocks = splitMarkdownBlocks(content);
+  const location = findLeadingMarkdownH1(blocks);
+  if (!location) {
+    return content.trim();
+  }
+  const updated = blocks.map((block, index) => {
+    if (index !== location.blockIndex) {
+      return block.text;
+    }
+    const lines = block.text.split("\n");
+    lines.splice(location.startLine, location.endLine - location.startLine + 1);
+    return lines.join("\n");
+  });
+  return updated.join("\n").trim();
+}
+
+/**
+ * Align the document's leading H1 with the canonical manifest title so the
+ * HTML page `<DocsTitle>`, `llms.txt` link text, and `.md` twin H1 agree,
+ * without treating `# ` lines inside fenced code blocks as headings.
+ */
+export function normalizeMarkdownTitle(content: string, title: string): string {
+  const trimmed = content.trim();
+  const blocks = splitMarkdownBlocks(trimmed);
+  const location = findLeadingMarkdownH1(blocks);
+  if (!location) {
+    return trimmed ? `# ${title}\n\n${trimmed}` : `# ${title}`;
+  }
+  const updated = blocks.map((block, index) => {
+    if (index !== location.blockIndex) {
+      return block.text;
+    }
+    const lines = block.text.split("\n");
+    lines.splice(
+      location.startLine,
+      location.endLine - location.startLine + 1,
+      `# ${title}`
+    );
+    return lines.join("\n");
+  });
+  return updated.join("\n").trim();
+}
+
+/** Extract inline backtick code span values from a short prose string such as an `llms.txt` description. */
+export function extractBacktickCodeTokens(text: string): string[] {
+  const tokens: string[] = [];
+  for (const segment of splitInlineCodeSpans(text)) {
+    if (!segment.code) {
+      continue;
+    }
+    const token = unwrapCodeSpan(segment.text).trim();
+    if (token) {
+      tokens.push(token);
+    }
+  }
+  return tokens;
+}
+
 /** Build the raw Markdown document served at `<page-url>.md`. */
 export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
   const rewritten = rewriteMarkdownExportLinks(input.text).trim();
-  const body = headingPattern.test(rewritten)
-    ? rewritten
-    : `# ${input.title}\n\n${rewritten}`;
+  const body = normalizeMarkdownTitle(rewritten, input.title);
   const sourceFile = input.source.explicit ? input.source.file : input.file;
   const sourceUrl = `https://github.com/hack-dance/hack/blob/${input.source.revision}/${input.source.file}`;
   return `${body}\n\n---\n\nSource: [${input.source.label} · ${sourceFile}](${sourceUrl}).\n`;
 }
 
-/** Curated one-line descriptions for `llms.txt` entries. */
-const slugDescriptions: Readonly<Record<string, string>> = {
+/** Shared curated one-line descriptions for `llms.txt` entries whose content matches across versions. */
+const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   // Start here
   index: "Documentation overview and entry points for Hack.",
   install: "Install the Hack CLI and set up local runtime prerequisites.",
@@ -553,16 +671,11 @@ const slugDescriptions: Readonly<Record<string, string>> = {
   upgrade: "Upgrade an existing Hack v4 installation and project to v5.",
   "release-notes":
     "Summary of Hack v5 changes, native preview, env layers, and retired commands.",
-  core: "Core concepts: services, routing/TLS, `.hack/` config, and runtime backends.",
   env: "Environment variables, overlays, host/service scopes, and encrypted secrets.",
   lifecycle:
     "Host-side startup hooks and long-running lifecycle processes around `hack up`.",
   sessions: "Persistent project shells and tmux-backed workspaces.",
-  dev: "Run multiple projects and feature branches side by side without port collisions.",
-  "agent-handoff":
-    "Context, guardrails, and raw Markdown URLs for handing a Hack repo to an agent.",
-  integrations:
-    "Opt-in agent plugins, skills, and `hack mcp serve` integration setup.",
+  dev: "Run a foreground project runner via `hack dev` and `.hack/dev.json` alongside an installed app.",
   cli: "Supported CLI command surface and decision guide for running commands.",
   architecture:
     "System architecture, proxy network, daemon, and container runtime layers.",
@@ -573,16 +686,14 @@ const slugDescriptions: Readonly<Record<string, string>> = {
   "guides/init-project": "Configure a repository under `.hack/` for Hack.",
   "guides/run-project":
     "Start, inspect, follow logs, and stop a project and its services.",
-  "guides/run-commands":
-    "Choose between `hack exec`, `hack host exec`, and `hack env exec`.",
   "guides/machine-output":
-    "Use `--json` output, exit codes, and non-interactive flags in scripts.",
+    "Use `--json` stdout rules, exit codes, `ok` envelopes, and `--json --progress` streams in scripts.",
   "guides/parallel-work":
     "Isolate parallel feature branches and git worktrees with `--branch`.",
   "guides/share-environment":
     "Share environment config and encrypted secret keys safely across machines.",
   "guides/project-helpers":
-    "Configure host-side helper processes and reusable project tasks.",
+    "Configure long-running host helpers (tunnels, proxies) and up-before lifecycle hooks.",
   "guides/development-runtime-safety":
     "Preserve hot reload in worktrees without runaway file watchers.",
   "guides/global-settings":
@@ -593,11 +704,11 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "macOS local DNS, HTTPS routing, and browser connectivity.",
   "guides/macos-certificate-trust": "Trust local HTTPS certificates on macOS.",
   "guides/linux-setup":
-    "Set up Hack, Docker Compose, DNS, and routing on Linux hosts.",
+    "Configure Linux host DNS routing, local CA trust, and the optional daemon via `hack global install`.",
   "guides/linux-certificate-trust":
     "Configure Linux host trust env, distribution trust store (sudo), and browser CA trust.",
-  "guides/agent-first-setup":
-    "Explicit opt-in setup for coding agents without automatic repo file edits.",
+  "guides/install-plugin":
+    "Install the v5 `hack` plugin (and optional `hack-mcp`) for Claude Code, Codex, Cursor, and T3 Code.",
   "guides/breaking-changes":
     "Breaking changes and retired commands moving from v4 to v5.",
   "guides/prereleases":
@@ -676,7 +787,6 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "Full technical reference for the native candidate runtime.",
 
   // Reference
-  reference: "Index of Hack reference documentation and contracts.",
   "reference/overview":
     "Overview of reference schemas, command contracts, and JSON reports.",
   "reference/cli":
@@ -689,12 +799,46 @@ const slugDescriptions: Readonly<Record<string, string>> = {
     "Schema fields for native-authored project configuration.",
   "reference/project-env-reports":
     "JSON report shapes for project status and environment inspection.",
-  "reference/diagnostic-reports":
-    "JSON report shapes for `hack doctor` and diagnostic commands.",
   "reference/mcp-tools": "Tool definitions exposed by `hack mcp serve`.",
   "reference/mcp-fields":
     "Exact MCP tool input schemas and structured result fields.",
   "reference/mcp-logs": "Log streaming and inspection behavior through MCP.",
+};
+
+/** Version-specific curated descriptions where v4 and v5 pages diverge. */
+const versionSlugDescriptions: Readonly<
+  Record<DocsVersion, Readonly<Record<string, string>>>
+> = {
+  v4: {
+    core: "Core v4 workflow: local project orchestration, stable hostnames, env, lifecycle, sessions, and `hack doctor`.",
+    "agent-handoff":
+      "Context, agent instructions, and versioned LLM index URLs for handing a Hack v4 repo to an agent.",
+    integrations:
+      "Local helper setup, `hack setup sync`, `hack agent prime`, optional native plugin, and `hack mcp serve`.",
+    "guides/run-commands":
+      "Choose between `hack exec`, `hack run`, and `hack host exec` for container vs host commands.",
+    "guides/agent-first-setup":
+      "Agent-driven project onboarding via `hack init --with`, `hack agent onboard`, and partial adoption.",
+    reference:
+      "Index of Hack v4 CLI, architecture, environment, session, extension, and beta documentation.",
+    "reference/diagnostic-reports":
+      "JSON report shapes for doctor, update, host telemetry, and v4 setup diagnostics.",
+  },
+  v5: {
+    core: "Core concepts: projects, instances, services, local URLs, `.hack/` config, and Compose/native backends.",
+    "agent-handoff":
+      "Context, agent instructions, and raw Markdown URLs for handing a Hack repo to an agent.",
+    integrations:
+      "Opt-in `hack` plugin skills and optional `hack mcp serve` integration (automatic instruction injection retired).",
+    "guides/run-commands":
+      "Choose between `hack exec`, `hack run`, and `hack host exec`, plus `hack files` and env overlays/scopes.",
+    "guides/agent-first-setup":
+      "Explicit opt-in agent onboarding (`hack agent onboard`) without modifying `AGENTS.md` or `CLAUDE.md`.",
+    reference:
+      "Index of Hack CLI, architecture, environment, session, and reference documentation.",
+    "reference/diagnostic-reports":
+      "JSON report shapes for doctor, `hack update`, host telemetry, and native config diagnostics.",
+  },
 };
 
 const startHereOrder = [
@@ -730,6 +874,7 @@ const guidesOrder = [
   "guides/macos-certificate-trust",
   "guides/linux-setup",
   "guides/linux-certificate-trust",
+  "guides/install-plugin",
   "guides/agent-first-setup",
   "guides/breaking-changes",
   "guides/prereleases",
@@ -867,13 +1012,25 @@ function fallbackDescription(page: LlmsPageEntry): string {
   return `${page.title}.`;
 }
 
-export function describeLlmsPage(page: LlmsPageEntry): string {
-  return slugDescriptions[page.slug] ?? fallbackDescription(page);
+export function getCuratedLlmsDescription(
+  version: DocsVersion,
+  slug: string
+): string | undefined {
+  return versionSlugDescriptions[version][slug] ?? sharedSlugDescriptions[slug];
+}
+
+export function describeLlmsPage(
+  version: DocsVersion,
+  page: LlmsPageEntry
+): string {
+  return (
+    getCuratedLlmsDescription(version, page.slug) ?? fallbackDescription(page)
+  );
 }
 
 /** Render a compact, grouped `llms.txt` index pointing at per-page `.md` URLs. */
 export function renderLlmsIndex(input: {
-  readonly version: "v4" | "v5";
+  readonly version: DocsVersion;
   readonly label: string;
   readonly revision: string;
   readonly pages: readonly LlmsPageEntry[];
@@ -908,7 +1065,9 @@ export function renderLlmsIndex(input: {
     lines.push("", `## ${name}`, "");
     for (const page of ordered) {
       const url = documentMarkdownUrl(input.version, page.slug);
-      lines.push(`- [${page.title}](${url}): ${describeLlmsPage(page)}`);
+      lines.push(
+        `- [${page.title}](${url}): ${describeLlmsPage(input.version, page)}`
+      );
     }
   }
 

@@ -234,6 +234,22 @@ pub struct VmConfig {
     /// PID 1 `hack-vm-agent` launch specification.
     #[serde(default)]
     pub agent_launch: AgentLaunchSpec,
+    /// Optional Unix stream socket path for `libkrun` runtime control
+    /// (`krun_set_control_socket`, supporting `PAUSE`/`RESUME`/`STATUS`).
+    ///
+    /// Only invoked when configured and exported by the loaded `libkrun` library.
+    #[serde(default)]
+    pub control_socket: Option<PathBuf>,
+    /// Enable `libkrun` fresh-boot live CPU/RAM resize (`krun_set_live_resize`).
+    ///
+    /// Only invoked when `true` and exported by the loaded `libkrun` library.
+    #[serde(default)]
+    pub live_resize: bool,
+    /// Optional snapshot directory for `libkrun` fork/restore (`krun_set_snapshot`).
+    ///
+    /// Only invoked when configured and exported by the loaded `libkrun` library.
+    #[serde(default)]
+    pub snapshot_dir: Option<PathBuf>,
 }
 
 impl Default for VmConfig {
@@ -253,6 +269,9 @@ impl Default for VmConfig {
             vsock_bridges: Vec::new(),
             port_map: Vec::new(),
             agent_launch: AgentLaunchSpec::default(),
+            control_socket: None,
+            live_resize: false,
+            snapshot_dir: None,
         }
     }
 }
@@ -470,6 +489,24 @@ impl VmConfig {
             validate_non_empty_str("agent_launch.rlimits", rlimit)?;
         }
 
+        if let Some(control_socket) = &self.control_socket {
+            let sock_str = validate_non_empty_path("control_socket", control_socket)?;
+            if sock_str.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+                return Err(VmmError::invalid_input(
+                    "control_socket",
+                    format!(
+                        "Unix socket path length {} exceeds macOS limit of {} bytes",
+                        sock_str.len(),
+                        MAX_UNIX_SOCKET_PATH_BYTES
+                    ),
+                ));
+            }
+        }
+
+        if let Some(snapshot_dir) = &self.snapshot_dir {
+            let _ = validate_non_empty_path("snapshot_dir", snapshot_dir)?;
+        }
+
         Ok(())
     }
 }
@@ -618,6 +655,24 @@ impl VmmBuilder {
         self
     }
 
+    /// Configure an optional `libkrun` runtime control socket (`krun_set_control_socket`).
+    pub fn control_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.control_socket = Some(path.into());
+        self
+    }
+
+    /// Enable or disable `libkrun` live CPU/RAM resize (`krun_set_live_resize`).
+    pub fn live_resize(mut self, enabled: bool) -> Self {
+        self.config.live_resize = enabled;
+        self
+    }
+
+    /// Configure an optional `libkrun` snapshot directory (`krun_set_snapshot`).
+    pub fn snapshot_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.snapshot_dir = Some(path.into());
+        self
+    }
+
     /// Validate and return the constructed [`VmConfig`].
     pub fn build(self) -> Result<VmConfig, VmmError> {
         self.config.validate()?;
@@ -728,6 +783,22 @@ impl VmmLauncher {
         let guard = CtxGuard::new(api, ctx_id);
 
         api.krun_set_vm_config(guard.ctx_id(), cfg.initial_vcpus, cfg.initial_memory_mib)?;
+
+        if cfg.live_resize && api.supports_live_resize() {
+            api.set_live_resize(guard.ctx_id(), true)?;
+        }
+
+        if let Some(control_socket) = &cfg.control_socket
+            && api.supports_control_socket()
+        {
+            api.set_control_socket(guard.ctx_id(), control_socket)?;
+        }
+
+        if let Some(snapshot_dir) = &cfg.snapshot_dir
+            && api.supports_snapshot()
+        {
+            api.set_snapshot(guard.ctx_id(), snapshot_dir)?;
+        }
 
         if let Some(root_dir) = &cfg.root_dir {
             let root_str = validate_non_empty_path("root_dir", root_dir)?;
@@ -1034,5 +1105,87 @@ mod tests {
         let parsed: VmConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
         assert!(parsed.validate().is_ok());
+    }
+
+    #[test]
+    fn configure_applies_optional_control_socket_live_resize_and_snapshot_when_present() {
+        let cfg = VmmBuilder::new()
+            .control_socket("/tmp/hack-vmm-ctrl.sock")
+            .live_resize(true)
+            .snapshot_dir("/tmp/hack-vmm-snap")
+            .build()
+            .expect("optional extensions config must validate");
+        let launcher = VmmLauncher::new();
+
+        // When symbols are supported, all three are invoked and recorded.
+        let supported_mock = MockKrunApi::new();
+        let ctx_id = launcher
+            .configure(&supported_mock, &cfg)
+            .expect("configure succeeds when optional symbols present");
+        let calls = supported_mock.calls();
+        assert!(calls.contains(&KrunCallRecord::SetLiveResize {
+            ctx_id,
+            enabled: true,
+            flags: crate::krun::default_live_resize_flags(),
+        }));
+        assert!(calls.contains(&KrunCallRecord::SetControlSocket {
+            ctx_id,
+            socket_path: PathBuf::from("/tmp/hack-vmm-ctrl.sock"),
+        }));
+        assert!(calls.contains(&KrunCallRecord::SetSnapshot {
+            ctx_id,
+            snapshot_dir: PathBuf::from("/tmp/hack-vmm-snap"),
+        }));
+
+        // When optional symbols are absent in an older libkrun, configure skips them cleanly.
+        let minimal_mock = MockKrunApi::new();
+        minimal_mock.disable_optional_symbol("krun_set_live_resize");
+        minimal_mock.disable_optional_symbol("krun_set_control_socket");
+        minimal_mock.disable_optional_symbol("krun_set_snapshot");
+        let _ = launcher
+            .configure(&minimal_mock, &cfg)
+            .expect("configure skips unsupported optional symbols cleanly");
+        let minimal_calls = minimal_mock.calls();
+        assert!(
+            !minimal_calls
+                .iter()
+                .any(|c| matches!(c, KrunCallRecord::SetLiveResize { .. }))
+        );
+        assert!(
+            !minimal_calls
+                .iter()
+                .any(|c| matches!(c, KrunCallRecord::SetControlSocket { .. }))
+        );
+        assert!(
+            !minimal_calls
+                .iter()
+                .any(|c| matches!(c, KrunCallRecord::SetSnapshot { .. }))
+        );
+
+        // Injected error on an optional symbol still triggers RAII krun_free_ctx.
+        let failing_mock = MockKrunApi::new();
+        failing_mock.inject_error("krun_set_control_socket", -libc::EINVAL);
+        let err = launcher
+            .configure(&failing_mock, &cfg)
+            .expect_err("injected error must fail");
+        assert!(matches!(
+            err,
+            VmmError::KrunCall {
+                symbol: "krun_set_control_socket",
+                ..
+            }
+        ));
+        assert!(failing_mock.live_contexts().is_empty());
+
+        // Control socket longer than 103 bytes is rejected at validation time.
+        let too_long = format!("/{}", "c".repeat(103));
+        let err = VmmBuilder::new().control_socket(&too_long).build();
+        assert!(matches!(
+            err,
+            Err(VmmError::InvalidInput {
+                field: "control_socket",
+                ..
+            })
+        ));
     }
 }

@@ -6,10 +6,11 @@ Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration
 
 | Module | Responsibility |
 | --- | --- |
-| `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI, `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
+| `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI plus optional elastic/control/snapshot extensions (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`), `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
 | `src/config.rs` | Typed `VmConfig`, `VmmBuilder`, strict boundary validation, `UmaskGuard` (`0o077`), and `VmmLauncher::configure` with RAII context cleanup (`krun_free_ctx` on any error). |
 | `src/memory_controller.rs` | Pure deterministic `MemoryController` state machine consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry + host memory pressure (with macOS Mach `host_statistics64` / `vm_statistics64` sampler). |
 | `src/power.rs` | Pure deterministic `PowerController` managing `Running -> Quiescing -> Frozen -> Thawing { sync_clock_ns } -> Running` with `CAP_POWER` `SyncClock` on wake. |
+| `src/supervisor.rs` | End-to-end `VmmSupervisor` orchestrating all six `hack-vm-protocol` v2 capabilities (`CAP_BOOTSTRAP`, `CAP_SOCKETS`, `CAP_DAEMON`, `CAP_MEMORY`, `CAP_FS_NOTIFY`, `CAP_POWER`) over a live `Session`. |
 | `src/main.rs` | `hack-vmm` CLI (`version`, `inspect-abi --libkrun <path>`, `validate-config --config <path>`). |
 
 ## Key Invariants
@@ -17,12 +18,12 @@ Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration
 ### 1. Safe `libkrun` FFI & Dynamic Loading
 - Every string passed across the C ABI is validated NUL-free (`CString::new`) before calling into `libkrun`.
 - String pointer arrays (`argv`, `envp`, `port_map`, `rlimits`) hold owned `CString` buffers and a trailing `NULL` pointer for the entire FFI call.
-- `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Legacy/variant symbols (`krun_set_root`, `krun_set_root_disk`, `krun_set_live_resize`, etc.) are probed and surfaced via `inspect_symbols(&self)`.
+- `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Optional elastic/control/snapshot symbols (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are resolved dynamically via `dlsym`, cleanly skipped when absent on older `libkrun` builds, and surfaced via `inspect_symbols(&self)`.
 - `VmmLauncher::configure` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `CtxGuard` that frees `ctx_id` automatically if any subsequent configuration call fails.
 
 ### 2. Elastic Small-Start Config & Zero Pre-Boot Tree Walk
 - Defaults: `initial_vcpus = 2`, `max_vcpus = 4`, `initial_memory_mib = 2048`, `max_memory_mib = 6144`, `share_umask = 0o077`, PID 1 `/sbin/hack-vm-agent`.
-- Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
+- Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths (`vsock_ports` and `control_socket`) exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
 - `VmmLauncher::configure` never walks VirtioFS host directories before boot; shares are validated as strings and registered directly with `krun_add_virtiofs`.
 
 ### 3. Live Memory Return & 15-Second Quiet-Grace Debounce

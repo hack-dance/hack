@@ -13,6 +13,8 @@
 //!   host memory pressure.
 //! - [`power`]: deterministic idle freeze/thaw and post-thaw `CAP_POWER` clock
 //!   synchronization state machine.
+//! - [`supervisor`]: end-to-end [`supervisor::VmmSupervisor`] orchestrating the
+//!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions.
 
 use std::{fmt, path::PathBuf};
 
@@ -20,11 +22,13 @@ pub mod config;
 pub mod krun;
 pub mod memory_controller;
 pub mod power;
+pub mod supervisor;
 
 /// Package version of `hack-vmm`.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Structured, inspectable error type for VMM loading, validation, and FFI calls.
+/// Structured, inspectable error type for VMM loading, validation, FFI calls,
+/// and guest-agent supervision.
 #[derive(Debug)]
 pub enum VmmError {
     /// A configuration or API argument failed boundary validation.
@@ -46,8 +50,13 @@ pub enum VmmError {
         /// Diagnostic string returned by `dlerror` (or fallback message).
         reason: String,
     },
-    /// A required or invoked optional `krun_*` symbol was not exported.
+    /// A required `krun_*` symbol was not exported by the loaded library.
     MissingSymbol {
+        /// Exact C symbol name.
+        symbol: &'static str,
+    },
+    /// An optional `libkrun` extension symbol is not exported by the loaded library.
+    UnsupportedSymbol {
         /// Exact C symbol name.
         symbol: &'static str,
     },
@@ -57,6 +66,28 @@ pub enum VmmError {
         symbol: &'static str,
         /// Negative return value from `libkrun`.
         code: i32,
+    },
+    /// The negotiated `hack-vm-protocol` session lacks one or more required v2
+    /// capabilities.
+    MissingCapability {
+        /// Bitmask of required capabilities.
+        required: u64,
+        /// Bitmask of capabilities negotiated on the session.
+        negotiated: u64,
+    },
+    /// A `hack-vm-protocol` v2 RPC failed.
+    Protocol {
+        /// High-level supervision operation context.
+        context: &'static str,
+        /// Underlying protocol error.
+        source: hack_vm_protocol::Error,
+    },
+    /// A [`supervisor::VmmSupervisor`] lifecycle invariant or guest reply check failed.
+    Supervisor {
+        /// High-level supervision operation context.
+        context: &'static str,
+        /// Human-readable reason for failure.
+        reason: String,
     },
     /// A host filesystem or I/O operation failed.
     Io {
@@ -82,6 +113,14 @@ impl VmmError {
             reason: reason.into(),
         }
     }
+
+    /// Construct a [`VmmError::Supervisor`] error.
+    pub fn supervisor(context: &'static str, reason: impl Into<String>) -> Self {
+        Self::Supervisor {
+            context,
+            reason: reason.into(),
+        }
+    }
 }
 
 impl fmt::Display for VmmError {
@@ -103,8 +142,29 @@ impl fmt::Display for VmmError {
             Self::MissingSymbol { symbol } => {
                 write!(f, "libkrun library does not export symbol '{symbol}'")
             }
+            Self::UnsupportedSymbol { symbol } => {
+                write!(
+                    f,
+                    "libkrun library does not support optional symbol '{symbol}'"
+                )
+            }
             Self::KrunCall { symbol, code } => {
                 write!(f, "libkrun call '{symbol}' failed with code {code}")
+            }
+            Self::MissingCapability {
+                required,
+                negotiated,
+            } => {
+                write!(
+                    f,
+                    "guest session missing required v2 capabilities: required=0x{required:x}, negotiated=0x{negotiated:x}"
+                )
+            }
+            Self::Protocol { context, source } => {
+                write!(f, "guest protocol error while {context}: {source}")
+            }
+            Self::Supervisor { context, reason } => {
+                write!(f, "VMM supervisor error while {context}: {reason}")
             }
             Self::Io { context, source } => {
                 write!(f, "I/O error while {context}: {source}")
@@ -119,6 +179,7 @@ impl fmt::Display for VmmError {
 impl std::error::Error for VmmError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Protocol { source, .. } => Some(source),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }

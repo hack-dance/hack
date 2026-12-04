@@ -291,6 +291,22 @@ impl ConfigChange {
     }
 }
 
+/// `config validate` reads a patch only with `--stdin` (HACK-2899), so a
+/// plain validation never waits on stdin; `apply` always takes one.
+fn config_args<'a>(target: &'a ConfigTarget, command: &'a str, patch: bool) -> Vec<&'a str> {
+    let mut args = vec!["config", command, "--json"];
+    if command == "validate" && patch {
+        args.push("--stdin");
+    }
+    if let Some(branch) = &target.branch {
+        args.extend(["--branch", branch]);
+    }
+    if let Some(overlay) = &target.overlay {
+        args.extend(["--env", overlay]);
+    }
+    args
+}
+
 pub(crate) fn run_config<T: serde::de::DeserializeOwned>(
     runner: CliRunner,
     root: &Path,
@@ -298,13 +314,7 @@ pub(crate) fn run_config<T: serde::de::DeserializeOwned>(
     command: &str,
     patch: Option<&ConfigPatch>,
 ) -> Result<T, ConfigError> {
-    let mut args = vec!["config", command, "--json"];
-    if let Some(branch) = &target.branch {
-        args.extend(["--branch", branch]);
-    }
-    if let Some(overlay) = &target.overlay {
-        args.extend(["--env", overlay]);
-    }
+    let args = config_args(target, command, patch.is_some());
     let runner = runner.with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1");
     let timeout = Duration::from_secs(15);
     let (stdout, _, code) = if let Some(patch) = patch {
@@ -327,4 +337,35 @@ pub(crate) fn run_config<T: serde::de::DeserializeOwned>(
         _ => ConfigError::unavailable(),
     })?;
     serde_json::from_value(envelope).map_err(|_| ConfigError::unavailable())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_asks_for_stdin_only_when_it_sends_a_patch() {
+        let target = ConfigTarget {
+            branch: Some("feature".into()),
+            overlay: Some("dev".into()),
+        };
+        assert_eq!(
+            config_args(&target, "validate", true),
+            [
+                "config", "validate", "--json", "--stdin", "--branch", "feature", "--env", "dev"
+            ]
+        );
+        let plain = ConfigTarget {
+            branch: None,
+            overlay: None,
+        };
+        assert_eq!(
+            config_args(&plain, "show", false),
+            ["config", "show", "--json"]
+        );
+        assert_eq!(
+            config_args(&plain, "apply", true),
+            ["config", "apply", "--json"]
+        );
+    }
 }

@@ -178,6 +178,8 @@ export async function retainedRoutingFixture(
     domain: "hack.local",
     domain_origin: "default",
     project_origin: "https://original.hack.local",
+    project_origin_source: "dev_host",
+    derived_oauth_alias: "https://original.hack.gy",
     aliases: { oauth: "https://original.hack.gy" },
     oauth_alias: "oauth",
     open_preference: "alias",
@@ -198,10 +200,12 @@ export async function retainedRoutingFixture(
     name: "fixture",
     services: { db: {}, web: {} },
     jobs: {},
+    // The real compiler's plan for this candidate: dev_host and oauth keep
+    // their own keys, and the OAuth alias is derived, not declared.
+    dev_host: "original.hack.local",
+    oauth: { enabled: true },
     routes: {
-      origin: resolution.project_origin,
-      aliases: { oauth: { origin: resolution.aliases.oauth } },
-      oauth_alias: "oauth",
+      aliases: {},
       http: {
         web: {
           service: "web",

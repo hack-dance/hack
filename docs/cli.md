@@ -222,7 +222,8 @@ hidden from default `hack --help` (see `hack help --all`) and print a warning wh
     line on stderr, with or without `--json`.
   - `config show --json` reports `state: "missing"` in a success envelope. `config validate` and
     `config apply` in Compose patch mode return `E_CONFLICT` for a missing checkout. Patch mode
-    requires `--json` and a patch on stdin. For validation, omit `--file`, `--profile` and `--domain`.
+    requires `--json` and a patch on stdin. For validation, pass `--stdin` and omit `--file`,
+    `--profile` and `--domain`; without `--stdin`, `config validate` never reads stdin.
   - `config validate` in file validation mode and `config plan` return
     `E_NATIVE_PROJECT_UNSUPPORTED`. `config import --dry-run` returns a refused preview and
     `config adopt` returns `E_CONFIG_INVALID`.

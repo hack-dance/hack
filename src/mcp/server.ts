@@ -260,6 +260,7 @@ const TARGET_PATH_MAX_LENGTH = 4096;
 
 const READ_ONLY_TOOL_ANNOTATIONS = Object.freeze({
   readOnlyHint: true,
+  destructiveHint: false,
   openWorldHint: false,
 }) satisfies ToolAnnotations;
 
@@ -1748,11 +1749,17 @@ function buildCommandToolResult(opts: {
 
 type ToolExtra = RequestHandlerExtra<ServerRequest, ServerNotification>;
 
+type ExplicitToolAnnotations = ToolAnnotations & {
+  readonly readOnlyHint: boolean;
+  readonly destructiveHint: boolean;
+  readonly openWorldHint: boolean;
+};
+
 type HackToolDefinition<Shape extends z.ZodRawShape> = {
   readonly name: string;
   readonly title: string;
   readonly description: string;
-  readonly annotations: ToolAnnotations;
+  readonly annotations: ExplicitToolAnnotations;
   readonly inputSchema: Shape;
   readonly handler: (
     input: z.output<z.ZodObject<Shape>>,

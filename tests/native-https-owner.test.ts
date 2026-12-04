@@ -1133,6 +1133,126 @@ test("native release proof rejects live compute, pending journals, bridges, and 
   ).rejects.toThrow();
 });
 
+test("HACK-2908: a native-format run is verified through its own inspection, under the same conditions", async () => {
+  const bootId = "12345678-abcd-abcd-abcd-123456789abc";
+  const binding = {
+    runtime: { home: "/unused", binary: "/unused/native" },
+    pool: { owner: "a".repeat(32), bootId },
+  } as NativeHttpsOwnerBinding;
+  const selected = lease("b");
+  const snapshot = (phase: string) => ({
+    receipt: {
+      kind: "native-graph-runtime",
+      owner: binding.pool.owner,
+      boot: bootId,
+      review: {
+        provenance: { run: selected.run, namespace: selected.namespace },
+        review_id: selected.planId,
+      },
+      phase,
+      resources: {
+        "container:web": { phase: phase === "removed" ? "removed" : "started" },
+        "network:default": {
+          phase: phase === "removed" ? "removed" : "created",
+        },
+      },
+    },
+    observations: { web: phase === "removed" ? null : { state: "running" } },
+  });
+  let native: unknown = snapshot("ready-observed");
+  let bridges: unknown = { run: selected.run, slots: {} };
+  let claims: unknown[] = [];
+  const calls: string[] = [];
+  const invoke: typeof invokeNativeRuntime = async ({ args }) => {
+    calls.push(args.slice(0, 3).join(" "));
+    if (args[1] === "status") {
+      return { phase: "running", process_alive: true, guest_boot_id: bootId };
+    }
+    if (args[1] === "inspect") {
+      // The Compose-format inspection has no journal for a native-format run.
+      throw new Error("graph_unreserved");
+    }
+    if (args[1] === "native") {
+      if (native === undefined) {
+        throw new Error("native_graph_ownership");
+      }
+      return native;
+    }
+    if (args[1] === "bridges") {
+      return bridges;
+    }
+    return { scope: "durable-ownership-only", claims };
+  };
+  await verifyNativeHttpsLeaseGraph(binding, selected, "acquire", invoke);
+  expect(calls).toContain("graph inspect --run-id");
+  expect(calls).toContain("graph native inspect");
+  // Acquire needs a ready run of this exact owner, boot, namespace and review.
+  const ready = snapshot("ready-observed");
+  for (const changed of [
+    snapshot("preparing"),
+    snapshot("removed"),
+    { ...ready, receipt: { ...ready.receipt, owner: "c".repeat(32) } },
+    { ...ready, receipt: { ...ready.receipt, boot: "other" } },
+    { ...ready, receipt: { ...ready.receipt, kind: "other" } },
+    {
+      ...ready,
+      receipt: {
+        ...ready.receipt,
+        review: { ...ready.receipt.review, review_id: "d".repeat(64) },
+      },
+    },
+    {
+      ...ready,
+      receipt: {
+        ...ready.receipt,
+        review: {
+          ...ready.receipt.review,
+          provenance: { run: selected.run, namespace: "e".repeat(64) },
+        },
+      },
+    },
+    undefined,
+  ]) {
+    native = changed;
+    await expect(
+      verifyNativeHttpsLeaseGraph(binding, selected, "acquire", invoke)
+    ).rejects.toThrow();
+  }
+  // Release needs a removed run, no slot and no claim.
+  const removed = snapshot("removed");
+  native = removed;
+  await verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke);
+  for (const changed of [
+    snapshot("ready-observed"),
+    { ...removed, observations: { web: { state: "running" } } },
+    {
+      ...removed,
+      receipt: {
+        ...removed.receipt,
+        resources: {
+          ...removed.receipt.resources,
+          "container:web": { phase: "stopped" },
+        },
+      },
+    },
+  ]) {
+    native = changed;
+    await expect(
+      verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+    ).rejects.toThrow();
+  }
+  native = removed;
+  bridges = { run: selected.run, slots: { 0: {} } };
+  await expect(
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+  ).rejects.toThrow();
+  bridges = { run: selected.run, slots: {} };
+  claims = [{ run: selected.run }];
+  await expect(
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+  ).rejects.toThrow();
+});
+
 /**
  * HACK-2669 rows 1, 3 and 4, HACK-2708 and HACK-2709: every leased read the
  * shared owner makes for an acquire or a release refused `provider_busy` at

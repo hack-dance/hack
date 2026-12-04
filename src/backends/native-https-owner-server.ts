@@ -146,6 +146,57 @@ function verifyCleanGraphObservations(
 }
 
 /**
+ * The acquire and release conditions for a native-format run, read from
+ * `graph native inspect`: the pool owner, the review's namespace and id as
+ * the lease's namespace and plan id, `ready-observed` to acquire, and to
+ * release a `removed` run whose every resource is removed and unobserved.
+ */
+function verifyNativeGraphSnapshot(opts: {
+  readonly value: unknown;
+  readonly binding: NativeHttpsOwnerBinding;
+  readonly lease: NativeHttpsLeaseRequest;
+  readonly phase: "acquire" | "release";
+}): void {
+  const { value, binding, lease } = opts;
+  const receipt = isRecord(value) ? value.receipt : undefined;
+  const review = isRecord(receipt) ? receipt.review : undefined;
+  const provenance = isRecord(review) ? review.provenance : undefined;
+  if (
+    !(
+      isRecord(value) &&
+      isRecord(receipt) &&
+      isRecord(review) &&
+      isRecord(provenance) &&
+      isRecord(receipt.resources) &&
+      isRecord(value.observations) &&
+      receipt.kind === "native-graph-runtime" &&
+      receipt.owner === binding.pool.owner &&
+      receipt.boot === binding.pool.bootId &&
+      provenance.run === lease.run &&
+      provenance.namespace === lease.namespace &&
+      review.review_id === lease.planId
+    )
+  ) {
+    throw nativeHttpsOwnerRefused();
+  }
+  if (opts.phase === "acquire") {
+    if (receipt.phase !== "ready-observed") {
+      throw nativeHttpsOwnerRefused();
+    }
+    return;
+  }
+  if (
+    receipt.phase !== "removed" ||
+    Object.values(receipt.resources).some(
+      (resource) => !isRecord(resource) || resource.phase !== "removed"
+    ) ||
+    Object.values(value.observations).some((observed) => observed !== null)
+  ) {
+    throw nativeHttpsOwnerRefused();
+  }
+}
+
+/**
  * Binds release to fresh native graph and publication observations, not a disconnected client.
  *
  * `graph inspect`, `graph bridges` and `runtime publication-hostnames` read
@@ -195,14 +246,35 @@ export async function verifyNativeHttpsLeaseGraph(
       throw nativeHttpsOwnerRefused();
     }
   };
-  const inspect = async () => {
+  // HACK-2908: a native-format run keeps its own journal, which `graph inspect`
+  // does not read. Run ids are unique across the two journals, so a run the
+  // Compose-format inspection cannot answer for is verified through the
+  // native-format inspection, under the same conditions. A Compose-format
+  // run is verified exactly as before; when neither inspection answers, the
+  // original refusal stands.
+  const inspectNative = async () => {
     const value = await call([
       "graph",
+      "native",
       "inspect",
       "--run-id",
       lease.run,
       "--json",
     ]);
+    verifyNativeGraphSnapshot({ value, binding, lease, phase });
+  };
+  const inspect = async () => {
+    let value: unknown;
+    try {
+      value = await call(["graph", "inspect", "--run-id", lease.run, "--json"]);
+    } catch (refusal) {
+      try {
+        await inspectNative();
+      } catch {
+        throw refusal;
+      }
+      return;
+    }
     if (
       !isRecord(value) ||
       value.journal_incomplete !== false ||

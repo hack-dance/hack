@@ -15,8 +15,8 @@ export default function Terms() {
       <h2>The software</h2>
       <p>
         Hack, including the <code>hack</code> CLI and the <code>hack</code> and{" "}
-        <code>hack-mcp</code> plugins, is open-source software. Your right to
-        use, copy, change and share it comes from the{" "}
+        <code>hack-mcp</code> plugins, is published with its source. Your right
+        to use, copy, change and share it comes from the{" "}
         <a href={licenseUrl}>licence in the repository</a>. Where these terms
         and that licence differ about the software, the licence applies.
       </p>

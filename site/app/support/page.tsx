@@ -8,9 +8,9 @@ export default function Support() {
   return (
     <SitePage path="/support">
       <p>
-        Hack is open-source software. Support is best effort: there is no paid
-        support plan, no guaranteed response time and no service-level
-        commitment.
+        Hack is developed in the open on GitHub. Support is best effort: there
+        is no paid support plan, no guaranteed response time and no
+        service-level commitment.
       </p>
 
       <h2>Where to get help</h2>

@@ -96,7 +96,19 @@ Your choice is saved in the app's settings file
 
 When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
-details** to see each check's result and diagnostic.
+details** to see each check's result and diagnostic. A project's own domain,
+which Doctor does not check yet, is listed as **Not checked**; it does not
+change the count or block the step. When a piece is missing, the step offers
+`hack global install` in the terminal panel, where you type your password, and
+checks again when it ends.
+
+Doctor runs only tools in directories that no other user can change. A
+directory that only you and the macOS `admin` group can write, as Homebrew
+sets up `/opt/homebrew/bin`, is accepted. A directory that anyone can write,
+that another group can write, or that another user owns is refused, and the
+check names that directory and the permission. A script tool's `#!` line may
+pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
+`#!/bin/bash -pu`); any other argument is refused and named.
 
 ## The Files panel
 
@@ -163,13 +175,17 @@ The project pane shows the highest-priority follow-up. Dismiss it until the
 check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
-Setup shows the selected CLI, its version and the backend. The Docker step
+Setup shows the selected CLI, its version and, when the CLI reports it, the
+engine. The Docker step
 names the installed engine and offers **Skip — I only use native projects**.
 If Desktop refuses a Compose plugin, the Compose row names the path, reason
 and remedy. Docker engine, DNS and certificate rows show the selected CLI's
 results for their own checks.
 
-In a build with the terminal panel, **Run** opens that panel. **Fix all** runs
+In a build with the terminal panel, **Run** opens that panel, including
+**Start at login** (`hack daemon install`), which first checks that this Hack
+home owns the login service. When a step's command cannot run, **Run** is
+disabled and the reason is shown under it. **Fix all** runs
 available repairs one at a time and checks each result before continuing. It
 stops when a repair fails, a check cannot confirm it, or you choose **Stop**.
 Enter a password only at the system prompt in the terminal. Use **Review** for

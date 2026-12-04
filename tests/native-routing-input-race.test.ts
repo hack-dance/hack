@@ -26,7 +26,7 @@ const realOpen = await readUnmockedFsPromisesExport("open");
 let path: string;
 let root: string;
 let savedPath: string | undefined;
-let mode: "replace" | "rewrite" | "parent" | "denied" | "cancel";
+let mode: "replace" | "rewrite" | "parent" | "link" | "denied" | "cancel";
 let closed = 0;
 let controller = new AbortController();
 const scoped = await registerScopedModuleMock({
@@ -43,6 +43,11 @@ const scoped = await registerScopedModuleMock({
       if (mode === "replace") {
         await rename(path, `${path}-old`);
         await Bun.write(path, '{"default_domain":"other.invalid"}');
+      }
+      if (mode === "link") {
+        // The observed regular file becomes a link just before the open.
+        await rename(path, `${path}-old`);
+        await symlink(`${path}-old`, path);
       }
       if (mode === "parent") {
         await rename(dirname(path), `${dirname(path)}-old`);
@@ -107,6 +112,7 @@ for (const mutation of [
   "replace",
   "rewrite",
   "parent",
+  "link",
   "denied",
   "cancel",
 ] as const) {
@@ -123,13 +129,13 @@ for (const mutation of [
       // HACK-2932: the refusal names its cause and the configured path. A
       // file or directory swapped during the read is still refused.
       expect(String(error)).toContain(
-        `Cannot read the global Hack configuration at ${path} for native routing: ${
+        `Cannot read the global Hack configuration at ${JSON.stringify(path)} for native routing: ${
           mutation === "denied"
             ? "the file or a directory on its path could not be inspected"
             : "the file or a directory on its path changed while it was read"
         }`
       );
     }
-    expect(closed).toBe(mutation === "denied" ? 0 : 1);
+    expect(closed).toBe(mutation === "denied" || mutation === "link" ? 0 : 1);
   });
 }

@@ -105,7 +105,7 @@ test(
     expect(refused.exit).toBe(1);
     expect(refused.value.error).toEqual({
       code: "E_CONFIG_INPUT",
-      message: `Cannot read the global Hack configuration at ${globalPath} for native routing: it must be a JSON object, and default_domain must be a string when set; values omitted.`,
+      message: `Cannot read the global Hack configuration at ${JSON.stringify(globalPath)} for native routing: it must be a JSON object, and default_domain must be a string when set; values omitted.`,
     });
   },
   CLI_TIMEOUT_MS

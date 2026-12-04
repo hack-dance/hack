@@ -303,7 +303,7 @@ not sent to the compiler. The directory part of the configured path is resolved
 once, so a home or Hack directory reached through a symbolic link is read. The
 policy file itself must be a regular file, not a symbolic link. A file or
 directory that changes while it is read refuses instead of being followed. Each
-refusal (`E_CONFIG_INPUT`) names its cause and the configured path, never file
+refusal (`E_CONFIG_INPUT`) names its cause and the configured path (escaped), never file
 contents. A missing global file is not a refusal: the next source applies.
 
 Generated origins are `https://[branch.]NAME.SUFFIX`. Branch names are derived

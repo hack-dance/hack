@@ -67,11 +67,14 @@ async function policyFailure(opts: {
   expect(error).toMatchObject({ code: "E_CONFIG_INPUT" });
   expect(error).not.toHaveProperty("cause");
   const text = String(error);
+  const quoted = JSON.stringify(opts.path);
   expect(text).toContain(
-    `Cannot read the global Hack configuration at ${opts.path} for native routing: ${opts.cause}`
+    `Cannot read the global Hack configuration at ${quoted} for native routing: ${opts.cause}`
   );
-  expect(text.replaceAll(opts.path, "")).not.toContain(SENTINEL);
-  expect(text.replaceAll(opts.path, "")).not.toContain(root);
+  expect(text.replaceAll(quoted, "")).not.toContain(SENTINEL);
+  expect(text.replaceAll(quoted, "")).not.toContain(root);
+  // One line, whatever the path holds.
+  expect(text).not.toContain("\n");
 }
 const FILE_CAUSE =
   "it must be a regular readable file of at most 1048576 bytes";
@@ -247,13 +250,41 @@ test("HACK-2932: a linked policy file, a file as parent and a dangling parent li
   // A parent that is a file, or a link to nothing, is not a directory.
   await writeFile(join(root, "plain"), "{}");
   await symlink(join(root, SENTINEL), join(root, "dangling"));
-  for (const parent of ["plain", "dangling"]) {
+  for (const parent of ["plain", "plain/nested", "dangling"]) {
     process.env.HACK_GLOBAL_CONFIG_PATH = join(root, parent, "policy.json");
     await policyFailure({
       path: join(root, parent, "policy.json"),
       cause: FILE_CAUSE,
     });
   }
+});
+
+test("HACK-2932: a path with control characters is printed escaped on one line", async () => {
+  await writeFile(join(root, "plain"), "{}");
+  const path = join(root, "plain/\nERROR: forged\u001b[2J/policy.json");
+  process.env.HACK_GLOBAL_CONFIG_PATH = path;
+  await policyFailure({ path, cause: FILE_CAUSE });
+  const error: unknown = await acquireNativeGlobalDomain().catch(
+    (value: unknown) => value
+  );
+  expect(String(error)).not.toContain("\u001b");
+});
+
+test("HACK-2932: a global path that cannot be determined refuses closed, and cancellation still wins", async () => {
+  // A relative HACK_HOME makes the path resolver itself throw.
+  process.env.HACK_HOME = "relative-policy-home";
+  const error: unknown = await acquireNativeGlobalDomain().catch(
+    (value: unknown) => value
+  );
+  expect(error).toMatchObject({ code: "E_CONFIG_INPUT" });
+  expect(String(error)).toContain(
+    "Cannot read the global Hack configuration for native routing: the file or a directory on its path could not be inspected"
+  );
+  expect(String(error)).not.toContain("relative-policy-home");
+  await failure(
+    acquireNativeGlobalDomain({ signal: AbortSignal.abort(SENTINEL) }),
+    "E_COMPILER_CANCELLED"
+  );
 });
 
 test("cancellation refuses without values", async () => {

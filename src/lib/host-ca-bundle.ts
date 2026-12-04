@@ -43,6 +43,10 @@ import {
   resolveHackHostTrustBundlePath,
   resolveHackLocalCaCertPath,
 } from "./local-ca.ts";
+import {
+  ensurePublicTrustFileReadable,
+  PUBLIC_TRUST_FILE_MODE,
+} from "./public-trust-file-mode.ts";
 
 export const HOST_CA_BUNDLE_CONFIG_KEY = "containers.host_ca_bundle" as const;
 export const HOST_CA_BUNDLE_FLAG = "--host-ca-bundle" as const;
@@ -470,7 +474,9 @@ export async function prepareHostCaBundleMount(opts: {
   );
   const hostPath = join(directory, `${digest}.pem`);
   await ensureDir(directory, 0o755);
-  await writeTextFileIfChanged(hostPath, text, 0o644);
+  await writeTextFileIfChanged(hostPath, text, PUBLIC_TRUST_FILE_MODE);
+  // A strict umask masks the create mode; an unchanged copy is not rewritten.
+  await ensurePublicTrustFileReadable(hostPath);
   return {
     hostPath,
     complete: source.semantics === "replace" || systemPem !== null,

@@ -50,6 +50,7 @@ import {
   refuseRemoteStart,
 } from "../lib/project-remote-selection.ts";
 import { projectRemoteStatuses } from "../lib/project-remote-status.ts";
+import { ensurePublicTrustFileReadable } from "../lib/public-trust-file-mode.ts";
 import {
   type CheckoutWitness,
   readComposeContainerIds,
@@ -4571,6 +4572,13 @@ async function resolveInternalTlsPaths(opts: {
       message:
         "Combined trust bundle not found; containers get Node-only trust for *.hack hosts (OpenSSL-based tools keep public roots but won't trust internal TLS). Run `hack global trust` to generate it.",
     });
+  }
+  // A service that runs as a non-root user reads these mounts as "others".
+  // An export an earlier Hack left 0600 (`docker cp` keeps Caddy's mode) is
+  // repaired here, so the fix does not wait for the next `hack global ca`.
+  await ensurePublicTrustFileReadable(caPath);
+  if (bundlePath) {
+    await ensurePublicTrustFileReadable(bundlePath);
   }
   return { caPath, bundlePath };
 }

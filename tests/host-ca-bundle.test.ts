@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readdir,
@@ -246,6 +247,30 @@ describe("the bundle a start mounts", () => {
       `${PUBLIC_ROOT.trim()}\n${PROXY_CA.trim()}\n${LOCAL_CA.trim()}\n`
     );
     // A container's non-root user reads the mounted copy.
+    expect((await stat(hostPath)).mode & 0o777).toBe(0o644);
+  });
+
+  test("the copy is 0644 under a strict umask, and a 0600 copy is repaired", async () => {
+    const hostBundle = join(root, "ca-bundle.crt");
+    await writeFile(hostBundle, PROXY_CA);
+    const previous = process.umask(0o077);
+    let hostPath = "";
+    try {
+      const mount = await prepare({
+        setting: { mode: "auto" },
+        env: { SSL_CERT_FILE: hostBundle },
+      });
+      hostPath = mount?.hostPath ?? "";
+    } finally {
+      process.umask(previous);
+    }
+    expect((await stat(hostPath)).mode & 0o777).toBe(0o644);
+    // An unchanged copy is not rewritten; its mode is still checked.
+    await chmod(hostPath, 0o600);
+    await prepare({
+      setting: { mode: "auto" },
+      env: { SSL_CERT_FILE: hostBundle },
+    });
     expect((await stat(hostPath)).mode & 0o777).toBe(0o644);
   });
 

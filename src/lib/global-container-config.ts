@@ -23,7 +23,8 @@ import { basename } from "node:path";
  * credentials, so its mode is never changed here. The list is closed on
  * purpose: Compose files, the global config, the project registry, env keys,
  * certificates and Caddy's data (a Docker volume, not a host directory) are
- * not in it.
+ * not in it. The public trust files that project containers mount have
+ * their own rule in `public-trust-file-mode.ts`.
  */
 export type ContainerReadablePath =
   | {

@@ -59,6 +59,7 @@ jobs:
       test_layout: ${{ steps.scope.outputs.test_layout }}
       test_focus: ${{ steps.scope.outputs.test_focus }}
       docs_site: ${{ steps.scope.outputs.docs_site }}
+      claude_plugins: ${{ steps.scope.outputs.claude_plugins }}
       draft: ${{ steps.scope.outputs.draft }}
       test_files: ${{ steps.scope.outputs.test_files }}
       test_shards: ${{ steps.scope.outputs.test_shards }}
@@ -1115,6 +1116,7 @@ jobs:
       - name: Check Desktop Doctor classifications
         run: bun test --config /dev/null tests/doctor-desktop-check-ids.test.ts
       - name: Validate Claude plugins
+        if: ${{ needs.changes.outputs.claude_plugins != 'false' }}
         run: bun run validate:claude-plugins
       - name: Install dependencies
         if: ${{ needs.changes.outputs.test_focus != '' }}

@@ -14,6 +14,8 @@ async function main(): Promise<void> {
     ...process.env,
     HOME: isolatedHome,
     CLAUDE_CONFIG_DIR: claudeConfigDir,
+    DISABLE_AUTOUPDATER: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   };
 
   try {
@@ -38,8 +40,8 @@ async function main(): Promise<void> {
         }
       );
       const exitCode = await proc.exited;
-      if (exitCode !== 0) {
-        process.exitCode = exitCode;
+      if (exitCode !== 0 || proc.signalCode !== null) {
+        process.exitCode = exitCode !== 0 ? exitCode : 1;
         return;
       }
     }

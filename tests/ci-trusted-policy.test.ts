@@ -359,6 +359,12 @@ test("protected PR deferral passes the required fan-in only with successful sele
 test.each([
   "src/lib/project-env-envelope.ts",
   "src/lib/project-env-key-override.ts",
+  "src/lib/env-hydrate-input.ts",
+  "src/lib/env-value-stdin.ts",
+  "src/lib/hack-env-status.ts",
+  "src/lib/legacy-env-cleanup-receipt.ts",
+  "src/lib/secrets-hygiene.ts",
+  "src/lib/upgrade-key-permissions.ts",
   "src/commands/project.ts",
   "src/init/discovery.ts",
   "tests/e2e/harness.ts",

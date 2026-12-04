@@ -145,8 +145,10 @@ jobs:
                 case "$path" in
                   src/commands/env.ts|src/commands/env-migrate.ts|src/commands/project.ts|\
                   src/lib/project-env-*.ts|src/lib/doctor-env-key.ts|src/lib/doctor-secret-integrity.ts|\
-                  src/lib/env.ts|src/lib/hack-env.ts|src/lib/env-layer-*.ts|src/lib/env-migration*.ts|\
+                  src/lib/env.ts|src/lib/hack-env*.ts|src/lib/env-layer-*.ts|src/lib/env-migration*.ts|\
+                  src/lib/env-hydrate-input.ts|src/lib/env-value-stdin.ts|src/lib/legacy-env-cleanup-receipt.ts|\
                   src/lib/private-env-file.ts|src/lib/secret-store*.ts|src/lib/keychain.ts|src/lib/native-keychain.ts|\
+                  src/lib/secrets-hygiene.ts|src/lib/upgrade-key-permissions.ts|\
                   src/lib/compose-env-at-rest.ts|src/lib/compose-managed-env.ts|\
                   src/lib/native-compose-adoption-env-inputs.ts|\
                   src/init/*|src/lib/init-existing-project.ts|src/agents/init-*.ts|tests/e2e/*)
@@ -1252,7 +1254,9 @@ jobs:
     # succeed; when it runs a focus instead, the focused job must. A cancelled
     # result fails, as do a failure, a failed scope or any skip of
     # the job in scope still fails rather than surfacing as a skipped check.
-    # Selected PR Docker shards also have to pass before this required check goes green.
+    # This dependency waits for Docker on any event that selects the shards.
+    # The result gates this required check on PRs; integration and release
+    # events continue to account for Docker via their workflow results.
     needs: [changes, test-shard, test-focus, linux-process-lifetime, config-compiler, guest-protocol, resource-e2e, docker-e2e]
     if: ${{ always() }}
     runs-on: ubuntu-latest

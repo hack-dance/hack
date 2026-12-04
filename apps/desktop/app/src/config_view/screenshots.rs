@@ -22,6 +22,7 @@ use serde_json::json;
 
 use super::{CliState, Load, Mode, Selection, TAB, config_path};
 use crate::view::HackApp;
+use hack_desktop_core::config_edit::lifecycle::{AddKind, Stage};
 
 const ROOT: &str = "/work/storefront";
 
@@ -49,14 +50,53 @@ const LEGACY: &str = r#"{
   "dev_host": "storefront.example.test",
   "internal": { "dns": true, "tls": true },
   "lifecycle": {
-    "up": { "before": [{ "name": "migrate", "run": "bun run db:migrate" }] }
+    "up": { "before": ["aws sso login", { "name": "migrate", "command": "bun run db:migrate", "persistent": true }] },
+    "processes": [{ "name": "queue-ui", "command": "bun run queue:ui" }]
   },
+  "startup": [{ "run": "bun run dev", "persistent": true }],
   "sessions": { "mux": "tmux" },
   "tools": { "bun": { "version": "1.3" } }
 }
 "#;
 
-const FRAMES: [&str; 9] = [
+/// A native file with every stage in use, for Overview and Lifecycle.
+const FULL: &str = r#"{
+  "schema_version": 1,
+  "name": "storefront",
+  "services": {
+    "api": { "image": "ghcr.io/storefront/api:dev", "depends_on": [{ "service": "postgres", "condition": "healthy" }, { "service": "redis", "condition": "started" }] },
+    "web": { "image": "ghcr.io/storefront/web:dev", "depends_on": [{ "service": "api", "condition": "started" }] },
+    "worker": { "image": "ghcr.io/storefront/worker:dev", "depends_on": [{ "service": "postgres", "condition": "healthy" }] },
+    "postgres": { "image": "postgres:17" },
+    "redis": { "image": "redis:7" }
+  },
+  "routes": { "http": {
+    "api": { "service": "api", "port": 3000, "hostname": "api" },
+    "web": { "service": "web", "port": 5173, "hostname": "www" }
+  } },
+  "host": {
+    "up": {
+      "before": [
+        { "name": "aws-login", "command": { "shell": "aws sso login" } },
+        { "name": "migrate", "command": { "exec": ["bun", "run", "db:migrate"] }, "cwd": "packages/db" }
+      ],
+      "after": [{ "name": "seed", "command": { "exec": ["bun", "run", "db:seed"] }, "cwd": "packages/db" }]
+    },
+    "down": { "before": [{ "name": "flush", "command": { "exec": ["bun", "run", "queue:flush"] } }] },
+    "processes": {
+      "queue-ui": { "command": { "exec": ["bun", "run", "queue:ui"] } },
+      "tunnel": { "command": { "exec": ["cloudflared", "tunnel", "run", "storefront"] } }
+    }
+  }
+}
+"#;
+
+const FRAMES: [&str; 14] = [
+    "config-overview",
+    "config-lifecycle",
+    "config-add-step",
+    "config-add-helper",
+    "config-lifecycle-legacy",
     "config-source",
     "config-form-syntax",
     "config-loading",
@@ -80,7 +120,12 @@ fn install(app: &mut HackApp, buffer: Buffer) {
     app.config.refresh_issues();
 }
 
-fn setup(app: &mut HackApp, frame: &str) {
+fn setup(
+    app: &mut HackApp,
+    frame: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<HackApp>,
+) {
     app.tab = TAB;
     app.config.selection = Selection {
         root: ROOT.into(),
@@ -114,7 +159,7 @@ fn setup(app: &mut HackApp, frame: &str) {
             let mut draft = buffer(LEGACY);
             draft
                 .edit(Op::Set {
-                    path: JsonPath::parse("/lifecycle/up/before/0/run"),
+                    path: JsonPath::parse("/lifecycle/up/before/1/command"),
                     value: json!("bun run db:migrate --seed"),
                 })
                 .expect("fixture edit");
@@ -134,7 +179,7 @@ fn setup(app: &mut HackApp, frame: &str) {
             let mut draft = buffer(LEGACY);
             draft
                 .edit(Op::Set {
-                    path: JsonPath::parse("/lifecycle/up/before/0/run"),
+                    path: JsonPath::parse("/lifecycle/up/before/1/command"),
                     value: json!(""),
                 })
                 .expect("fixture edit");
@@ -155,6 +200,49 @@ fn setup(app: &mut HackApp, frame: &str) {
             draft.set_read_only(true);
             install(app, draft);
             app.config.section = Section::Settings;
+        }
+        "config-overview" => {
+            install(app, buffer(FULL));
+            app.config.section = Section::Overview;
+        }
+        "config-lifecycle" => {
+            let mut draft = buffer(FULL);
+            // The user is renaming migrate and typed a name the compiler refuses.
+            draft
+                .edit(Op::Set {
+                    path: JsonPath::parse("/host/up/before/1/name"),
+                    value: json!("Migrate DB"),
+                })
+                .expect("fixture edit");
+            install(app, draft);
+            app.config.section = Section::Lifecycle;
+            app.config.expanded = Some(JsonPath::parse("/host/up/before/1"));
+        }
+        "config-add-step" | "config-add-helper" => {
+            install(app, buffer(FULL));
+            app.config.section = Section::Lifecycle;
+            let helper = frame == "config-add-helper";
+            let kind = if helper {
+                AddKind::SharedHelper
+            } else {
+                AddKind::Stage(Stage::BeforeStart)
+            };
+            app.open_add_step(kind, window, cx);
+            let (name, command) = if helper {
+                ("dev-proxy", "bunx http-server -p 4010")
+            } else {
+                ("check-vpn", "scutil --nc status storefront-vpn")
+            };
+            if let Some(dialog) = app.config.add.as_ref() {
+                for (state, value) in [(&dialog.name, name), (&dialog.command, command)] {
+                    let value = value.to_owned();
+                    state.update(cx, |state, cx| state.set_value(value, window, cx));
+                }
+            }
+        }
+        "config-lifecycle-legacy" => {
+            install(app, buffer(LEGACY));
+            app.config.section = Section::Lifecycle;
         }
         _ => unreachable!(),
     }
@@ -189,7 +277,7 @@ pub(crate) fn run(dir: &Path) {
                             let mut app =
                                 HackApp::new(crate::source_for(Some(fixture)), false, window, cx);
                             app.select(fixtures::selected(fixture));
-                            setup(&mut app, frame);
+                            setup(&mut app, frame, window, cx);
                             app
                         })
                     })

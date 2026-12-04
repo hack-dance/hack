@@ -34,6 +34,8 @@ pub enum Op {
         from: usize,
         to: usize,
     },
+    /// Rename an object member's key in place, keeping its value's text.
+    Rename { path: JsonPath, to: String },
 }
 
 impl Op {
@@ -55,6 +57,11 @@ impl Op {
                 }
             }
             Self::Insert { array, .. } | Self::Move { array, .. } => array.clone(),
+            // A rename depends on the whole object: a sibling with the new
+            // name would collide.
+            Self::Rename { path, .. } => path
+                .parent()
+                .map_or_else(JsonPath::root, |(parent, _)| parent),
         }
     }
 }
@@ -110,6 +117,39 @@ pub fn apply(text: &str, op: &Op) -> Result<Patched, PatchError> {
             text: doc.remove(path)?,
             created: Vec::new(),
         }),
+        Op::Rename { path, to } => {
+            let (parent, segment) = path
+                .parent()
+                .ok_or_else(|| PatchError::Missing(path.clone()))?;
+            let key = match segment {
+                Segment::Key(key) => key.clone(),
+                Segment::Index(index) => index.to_string(),
+            };
+            let node = doc.node(&parent)?;
+            if key == *to {
+                return Ok(Patched {
+                    text: text.to_owned(),
+                    created: Vec::new(),
+                });
+            }
+            if node.members().iter().any(|member| &member.key == to) {
+                return Err(PatchError::Missing(parent.key(to.clone())));
+            }
+            let member = node
+                .members()
+                .iter()
+                .find(|member| member.key == key)
+                .ok_or_else(|| PatchError::Missing(path.clone()))?;
+            let mut out = text.to_owned();
+            out.replace_range(
+                member.key_span.clone(),
+                &Value::String(to.clone()).to_string(),
+            );
+            Ok(Patched {
+                text: out,
+                created: Vec::new(),
+            })
+        }
         Op::Move { array, from, to } => {
             let node = doc.node(array)?;
             let items = node.items();
@@ -648,6 +688,31 @@ mod tests {
         assert_eq!(patched.text, "{\n\t\"before\": [\n\t\t\"a\"\n\t]\n}");
         let patched = set("{ \"a\": {} }", "/a/b", json!(1));
         assert_eq!(patched.text, "{ \"a\": { \"b\": 1 } }");
+    }
+
+    #[test]
+    fn rename_changes_only_the_key() {
+        let text = "{\n  \"processes\": {\n    \"dev\": { \"command\": { \"shell\": \"x\" } },\n    \"tunnel\": {}\n  }\n}";
+        let renamed = apply(
+            text,
+            &Op::Rename {
+                path: JsonPath::parse("/processes/dev"),
+                to: "dev-proxy".into(),
+            },
+        )
+        .unwrap()
+        .text;
+        assert_eq!(renamed, text.replace("\"dev\":", "\"dev-proxy\":"));
+        assert!(matches!(
+            apply(
+                text,
+                &Op::Rename {
+                    path: JsonPath::parse("/processes/dev"),
+                    to: "tunnel".into()
+                }
+            ),
+            Err(PatchError::Missing(_))
+        ));
     }
 
     #[test]

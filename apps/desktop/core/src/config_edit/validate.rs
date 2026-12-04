@@ -12,7 +12,7 @@
 //! Nothing here calls a file valid; only a clean CLI result does.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
@@ -305,6 +305,67 @@ impl Checker<'_> {
         }
     }
 
+    /// The supervisor starts persistent `up.before` hooks, then
+    /// `lifecycle.processes`, then persistent `startup[]` entries, each by
+    /// name, and skips a name that already started. Flag the entry a clash
+    /// silences; when that is a read-only startup entry, flag the editable
+    /// step that took its name instead.
+    fn process_names(&mut self) {
+        let root = self.root;
+        // Arrays are read once, then indexed.
+        let items = |array: &JsonPath| root.get(array).map(Node::items).unwrap_or_default();
+        let mut order: Vec<(JsonPath, &Node, String, bool)> = Vec::new();
+        let hooks = JsonPath::parse("/lifecycle/up/before");
+        let hook_items = items(&hooks);
+        for (index, name) in lifecycle_hook_names(root) {
+            let (path, node) = named_entry(&hooks, hook_items, index);
+            order.push((path, node, name, false));
+        }
+        let processes = JsonPath::parse("/lifecycle/processes");
+        for (index, process) in items(&processes).iter().enumerate() {
+            let Some(node) = process.get(&JsonPath::parse("/name")) else {
+                continue;
+            };
+            if let Some(name) = node.as_str().map(str::trim).filter(|name| !name.is_empty()) {
+                order.push((
+                    processes.index(index).key("name"),
+                    node,
+                    name.to_owned(),
+                    false,
+                ));
+            }
+        }
+        let startup = JsonPath::parse("/startup");
+        let startup_items = items(&startup);
+        for (index, name) in startup_process_names(root) {
+            let (path, node) = named_entry(&startup, startup_items, index);
+            order.push((path, node, name, true));
+        }
+        let mut first: HashMap<&str, usize> = HashMap::new();
+        let mut flagged: HashSet<usize> = HashSet::new();
+        for (at, (_, _, name, from_startup)) in order.iter().enumerate() {
+            let Some(&earlier) = first.get(name.as_str()) else {
+                first.insert(name, at);
+                continue;
+            };
+            let earlier_startup = order[earlier].3;
+            let (target, message) = if *from_startup && !earlier_startup {
+                (
+                    earlier,
+                    format!("An older startup entry already runs as {name}."),
+                )
+            } else if *from_startup {
+                (at, format!("Another startup entry already runs as {name}."))
+            } else {
+                (at, format!("Another process is already called {name}."))
+            };
+            if flagged.insert(target) {
+                let (path, node, ..) = &order[target];
+                self.error_at(path.clone(), Some(node), message);
+            }
+        }
+    }
+
     fn names(&self, pointer: &str) -> BTreeSet<String> {
         self.root
             .get(&JsonPath::parse(pointer))
@@ -401,6 +462,31 @@ impl Checker<'_> {
                 );
             }
         }
+        // The CLI skips a process without a name (parseLifecycleProcess).
+        // A clash in the supervisor's namespace is checked below with the
+        // hooks and startup entries.
+        let processes = JsonPath::parse("/lifecycle/processes");
+        let root = self.root;
+        let items = root.get(&processes).map(Node::items).unwrap_or_default();
+        for (index, process) in items.iter().enumerate() {
+            let name = process.get(&JsonPath::parse("/name"));
+            if name
+                .and_then(Node::as_str)
+                .is_some_and(|name| !name.trim().is_empty())
+            {
+                continue;
+            }
+            let (at, node) = match name {
+                Some(name) => (processes.index(index).key("name"), name),
+                None => (processes.index(index), process),
+            };
+            self.error_at(
+                at,
+                Some(node),
+                "Add a name. Hack skips a process without one.",
+            );
+        }
+        self.process_names();
         let helpers = JsonPath::parse("/lifecycle/sharedHelpers");
         let root = self.root;
         let items = root.get(&helpers).map(Node::items).unwrap_or_default();
@@ -587,6 +673,97 @@ pub fn read_result(stdout: &str) -> CliCheck {
 /// Errors block Save; warnings don't.
 pub fn blocks_save(issues: &[Issue]) -> bool {
     issues.iter().any(|issue| issue.severity == Severity::Error)
+}
+
+/// Where an issue about entry `index` of `array` points: its `name` if
+/// written, else the entry itself.
+fn named_entry<'n>(array: &JsonPath, items: &'n [Node], index: usize) -> (JsonPath, &'n Node) {
+    let entry = &items[index];
+    match entry.get(&JsonPath::parse("/name")) {
+        Some(name) => (array.index(index).key("name"), name),
+        None => (array.index(index), entry),
+    }
+}
+
+/// The names the CLI starts persistent legacy `lifecycle.up.before` hooks
+/// under, by index in `up.before`. Mirrors `parseLifecycleCommand` then
+/// `resolveLifecycleCommandServiceName`: an entry without a non-blank
+/// `command` is dropped; the name is trimmed and kept when non-empty, else
+/// `hook-{n}`, n being the hook's 1-based position among those kept.
+pub fn lifecycle_hook_names(root: &Node) -> Vec<(usize, String)> {
+    let mut kept = 0;
+    let mut names = Vec::new();
+    for (index, entry) in root
+        .get(&JsonPath::parse("/lifecycle/up/before"))
+        .map(Node::items)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let command = match &entry.kind {
+            Kind::String(line) => Some(line.trim().to_owned()),
+            _ => entry
+                .get(&JsonPath::parse("/command"))
+                .and_then(Node::as_str)
+                .map(|command| command.trim().to_owned()),
+        };
+        if command.is_none_or(|command| command.is_empty()) {
+            continue;
+        }
+        kept += 1;
+        let persistent = entry
+            .get(&JsonPath::parse("/persistent"))
+            .is_some_and(|flag| flag.to_value() == serde_json::Value::Bool(true));
+        if !persistent {
+            continue;
+        }
+        let name = entry
+            .get(&JsonPath::parse("/name"))
+            .and_then(Node::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| format!("hook-{kept}"), ToOwned::to_owned);
+        names.push((index, name));
+    }
+    names
+}
+
+/// The process names the CLI gives persistent legacy `startup[]` entries,
+/// by index in `startup[]`. Mirrors `parseStartupEntry` then
+/// `mapStartupEntriesToLifecycle`: an entry without a non-blank `run` (or,
+/// when `run` isn't a string, `command`) is dropped; the name is trimmed and
+/// kept only when non-empty, else `startup-{k}`, k counting the persistent
+/// entries kept so far from 1.
+pub fn startup_process_names(root: &Node) -> Vec<(usize, String)> {
+    let field = |entry: &Node, key: &str| {
+        entry
+            .get(&JsonPath::parse(&format!("/{key}")))
+            .and_then(Node::as_str)
+            .map(|value| value.trim().to_owned())
+    };
+    let mut generated = 0;
+    let mut names = Vec::new();
+    for (index, entry) in root
+        .get(&JsonPath::parse("/startup"))
+        .map(Node::items)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let persistent = entry
+            .get(&JsonPath::parse("/persistent"))
+            .is_some_and(|flag| flag.to_value() == serde_json::Value::Bool(true));
+        let run = field(entry, "run").or_else(|| field(entry, "command"));
+        if !persistent || run.is_none_or(|run| run.is_empty()) {
+            continue;
+        }
+        generated += 1;
+        let name = field(entry, "name")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("startup-{generated}"));
+        names.push((index, name));
+    }
+    names
 }
 
 #[cfg(test)]
@@ -796,6 +973,106 @@ mod tests {
             found
                 .iter()
                 .all(|(_, _, message)| !message.contains("lowercase"))
+        );
+    }
+
+    #[test]
+    fn a_legacy_process_needs_a_name() {
+        let text = r#"{"lifecycle": {"processes": [{"name": "", "command": "x"}, {"command": "y"}, {"name": "ok", "command": "z"}]}}"#;
+        let found = messages(text);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert!(
+            found
+                .iter()
+                .all(|(_, _, message)| message.starts_with("Add a name"))
+        );
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+        assert_eq!(found[1].0, "/lifecycle/processes/1");
+        let twice = r#"{"lifecycle": {"processes": [{"name": "dev", "command": "x"}, {"name": "dev", "command": "y"}]}}"#;
+        let found = messages(twice);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/1/name");
+        assert!(found[0].2.contains("already called dev"));
+    }
+
+    #[test]
+    fn legacy_process_names_scale_with_the_file() {
+        // First occurrences are a map lookup, not a scan of earlier names.
+        let n = 30_000;
+        let hooks: Vec<String> = (0..n)
+            .map(|i| format!("{{\"command\": \"h\", \"persistent\": true, \"name\": \"h{i}\"}}"))
+            .collect();
+        let processes: Vec<String> = (0..n)
+            .map(|i| format!("{{\"name\": \"p{i}\", \"command\": \"x\"}}"))
+            .collect();
+        // Many top-level keys too: no entry is looked up from the root.
+        let keys: Vec<String> = (0..n).map(|i| format!("\"k{i}\": {i}")).collect();
+        let text = format!(
+            "{{{}, \"lifecycle\": {{\"up\": {{\"before\": [{}]}}, \"processes\": [{}, {{\"name\": \"h7\", \"command\": \"y\"}}, {{\"command\": \"z\"}}]}}}}",
+            keys.join(","),
+            hooks.join(","),
+            processes.join(",")
+        );
+        let root = json::parse(&text).unwrap();
+        let started = std::time::Instant::now();
+        let found = messages(&text);
+        let steps = super::super::lifecycle::read(&root, DocKind::Legacy);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].0, format!("/lifecycle/processes/{}", n + 1));
+        assert_eq!(found[1].0, format!("/lifecycle/processes/{n}/name"));
+        assert_eq!(steps.len(), 2 * n + 2);
+    }
+
+    #[test]
+    fn persistent_hooks_share_the_process_namespace() {
+        // Persistent up.before hooks start first, as `name` or `hook-{n}`
+        // (n counts the kept hooks); a process with that name never starts.
+        let text = r#"{"lifecycle": {"up": {"before": [{"command": " "}, "aws sso login", {"command": "a", "persistent": true}, {"name": " db ", "command": "b", "persistent": true}]},
+          "processes": [{"name": "hook-2", "command": "x"}, {"name": "db", "command": "y"}, {"name": "hook-1", "command": "z"}]}}"#;
+        let found: Vec<_> = messages(text)
+            .into_iter()
+            .filter(|(_, _, message)| message.contains("already"))
+            .collect();
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+        assert_eq!(found[1].0, "/lifecycle/processes/1/name");
+        let root = json::parse(text).unwrap();
+        assert_eq!(
+            lifecycle_hook_names(&root),
+            [(2, "hook-2".to_owned()), (3, "db".to_owned())]
+        );
+        // A hook renamed to a process's name silences that process.
+        let renamed = r#"{"lifecycle": {"up": {"before": [{"name": "web", "command": "a", "persistent": true}]}, "processes": [{"name": "web", "command": "x"}]}}"#;
+        let found = messages(renamed);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+    }
+
+    #[test]
+    fn a_legacy_process_cannot_take_a_startup_entrys_name() {
+        // The CLI runs persistent startup entries after lifecycle processes,
+        // as `startup-{k}` when unnamed; a clash means the entry never runs.
+        let text = r#"{"startup": [{"run": "a"}, {"run": "b", "persistent": true}, {"run": "c", "persistent": true, "name": "web"}],
+          "lifecycle": {"processes": [{"name": "startup-1", "command": "x"}, {"name": "web", "command": "y"}, {"name": "startup-2", "command": "z"}]}}"#;
+        let found = messages(text);
+        assert_eq!(found.len(), 2, "{found:#?}");
+        assert_eq!(found[0].0, "/lifecycle/processes/0/name");
+        assert!(found[0].2.contains("already runs as startup-1"));
+        assert_eq!(found[1].0, "/lifecycle/processes/1/name");
+        // As the CLI parses them: a blank name is generated, a name is
+        // trimmed, and an entry with no command is dropped before counting.
+        let parsed = r#"{"startup": [{"run": " ", "persistent": true}, {"run": "a", "persistent": true, "name": "  "}, {"command": "b", "persistent": true, "name": " web "}],
+          "lifecycle": {"processes": [{"name": "startup-1", "command": "x"}, {"name": "web", "command": "y"}, {"name": "startup-2", "command": "z"}]}}"#;
+        let found = messages(parsed);
+        assert_eq!(found.len(), 3, "{found:#?}");
+        assert_eq!(found[0].0, "/startup/0/run");
+        assert_eq!(found[1].0, "/lifecycle/processes/0/name");
+        assert_eq!(found[2].0, "/lifecycle/processes/1/name");
+        let root = json::parse(parsed).unwrap();
+        assert_eq!(
+            startup_process_names(&root),
+            [(1, "startup-1".to_owned()), (2, "web".to_owned())]
         );
     }
 

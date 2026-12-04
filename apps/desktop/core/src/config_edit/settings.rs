@@ -377,11 +377,15 @@ pub fn read(root: &Node, field: Field) -> Option<Shown> {
     })
 }
 
-/// Add `field` with its default.
-pub fn add(field: Field) -> Op {
-    Op::Set {
-        path: field.path(),
-        value: field.default_value(),
+/// Add `field` with its default. A pair writes its two keys one by one, so
+/// other members of the object (`internal.extra_hosts`) stay.
+pub fn add(field: Field) -> Vec<Op> {
+    match field.control {
+        Control::Pair(..) => set_on(field, field.default == "true"),
+        _ => vec![Op::Set {
+            path: field.path(),
+            value: field.default_value(),
+        }],
     }
 }
 
@@ -417,7 +421,27 @@ pub fn set_text(field: Field, text: &str) -> Option<Op> {
 }
 
 /// Remove `field`, and its parent object when nothing else is left in it.
+/// A pair removes only its two keys (and the object, if they were all).
 pub fn remove(root: &Node, field: Field) -> Vec<Op> {
+    if let Control::Pair(a, b) = field.control {
+        let object = field.path();
+        let Some(node) = root.get(&object) else {
+            return Vec::new();
+        };
+        let present: Vec<&str> = [a, b]
+            .into_iter()
+            .filter(|key| node.get(&JsonPath::parse(&format!("/{key}"))).is_some())
+            .collect();
+        if present.len() == node.members().len() {
+            return vec![Op::Remove { path: object }];
+        }
+        return present
+            .into_iter()
+            .map(|key| Op::Remove {
+                path: object.key(key),
+            })
+            .collect();
+    }
     let path = field.path();
     match path.parent() {
         Some((parent, _))
@@ -589,18 +613,54 @@ mod tests {
         let mux = field("sessions.mux").unwrap();
         assert_eq!(
             add(mux),
-            Op::Set {
+            [Op::Set {
                 path: JsonPath::parse("/sessions/mux"),
                 value: json!("auto")
-            }
+            }]
         );
         let timeout = field("native.startTimeoutSeconds").unwrap();
         assert_eq!(
             add(timeout),
-            Op::Set {
+            [Op::Set {
                 path: JsonPath::parse("/native/startTimeoutSeconds"),
                 value: json!(300)
-            }
+            }]
+        );
+        // The DNS/TLS pair adds and removes its own keys only.
+        let pair = field("internal").unwrap();
+        let hosts = root(r#"{"internal": {"extra_hosts": {"db": "10.0.0.2"}}}"#);
+        assert_eq!(
+            add(pair),
+            [
+                Op::Set {
+                    path: JsonPath::parse("/internal/dns"),
+                    value: json!(true)
+                },
+                Op::Set {
+                    path: JsonPath::parse("/internal/tls"),
+                    value: json!(true)
+                }
+            ]
+        );
+        assert!(remove(&hosts, pair).is_empty());
+        let both = root(r#"{"internal": {"dns": true, "tls": true, "extra_hosts": {}}}"#);
+        assert_eq!(
+            remove(&both, pair),
+            [
+                Op::Remove {
+                    path: JsonPath::parse("/internal/dns")
+                },
+                Op::Remove {
+                    path: JsonPath::parse("/internal/tls")
+                }
+            ]
+        );
+        let only = root(r#"{"internal": {"dns": false, "tls": false}}"#);
+        assert_eq!(
+            remove(&only, pair),
+            [Op::Remove {
+                path: JsonPath::parse("/internal")
+            }]
         );
         let alone = root(r#"{"sessions": {"mux": "tmux"}}"#);
         assert_eq!(

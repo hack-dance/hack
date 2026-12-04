@@ -631,7 +631,7 @@ impl HackApp {
         self.config.new_option = Some(field.key);
         self.config.focus_option = Some(field.key);
         self.config.scroll_option = Some((field.key, 2));
-        self.apply_settings(vec![settings::add(field)], cx);
+        self.apply_settings(settings::add(field), cx);
     }
 
     fn add_option_popover(

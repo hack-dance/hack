@@ -5,6 +5,8 @@ case "$transport" in raw|reservation-v1) :;; *) exit 1;; esac
 action=$1; allocation=$2; marker=$3; socket=$4; digest=$5; target=$6; ticks=$7; port=$8
 test "$(findmnt -n -o FSTYPE --target /run/hack-local)" = tmpfs
 base=/run/hack-local/graph-relays
+bin_dir=/run/hack-local/bin
+cached="$bin_dir/stream-relay-$digest"
 root="$base/$allocation"
 private_dir() { test ! -L "$1" && test -d "$1" && test "$(stat -c %u:%g:%a "$1")" = 0:0:700; }
 private_file() {
@@ -12,6 +14,31 @@ private_file() {
  test "$(stat -c %s "$1")" -le 256
 }
 start_ticks() { sed 's/.*) //' "/proc/$1/stat" | awk '{print $20}'; }
+cached_binary() {
+ private_dir "$bin_dir" &&
+ test ! -L "$cached" && test -f "$cached" && test -x "$cached" &&
+ test "$(stat -c %u:%g:%a:%h "$cached")" = 0:0:500:1 &&
+ test "$(sha256sum "$cached" | cut -d' ' -f1)" = "$digest"
+}
+stage_cached_binary() {
+ if test -e "$cached" || test -L "$cached"; then
+  cached_binary || return 1
+  cat >/dev/null
+  return 0
+ fi
+ test ! -L "$bin_dir"
+ test -e "$bin_dir" || mkdir -m 700 "$bin_dir" 2>/dev/null || test -d "$bin_dir"
+ private_dir "$bin_dir"
+ test ! -L "$cached"
+ tmp="$bin_dir/stream-relay-$digest.tmp.$$"
+ if ! { base64 -d | gzip -d > "$tmp"; } || test "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$digest"; then
+  rm -f "$tmp"
+  return 1
+ fi
+ chmod 500 "$tmp"
+ mv -f "$tmp" "$cached"
+ cached_binary
+}
 check_binary() {
  test ! -L "$root/relay"; test -f "$root/relay"
  test "$(stat -c %u:%g:%a:%h "$root/relay")" = 0:0:500:1
@@ -71,12 +98,11 @@ if test "$action" = start; then
  test ! -L "$socket"; test ! -e "$socket"
  mkdir -m 700 "$root"
  printf '%s\n' "$marker" > "$root/owner"
- base64 -d | gzip -d > "$root/relay.pending"
- test "$(sha256sum "$root/relay.pending" | cut -d' ' -f1)" = "$digest"
+ stage_cached_binary
+ cat "$cached" > "$root/relay.pending"
  chmod 500 "$root/relay.pending"
  mv "$root/relay.pending" "$root/relay"
- test ! -L "$root/relay"; test -f "$root/relay"
- test "$(stat -c %u:%g:%a:%h "$root/relay")" = 0:0:500:1
+ check_binary
  if test "$serial" -ne 0; then fence_write launching; fi
  # This shell records its own PID before exec: no detached child can start after recorded exit.
  /bin/sh -c '

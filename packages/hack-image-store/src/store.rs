@@ -33,13 +33,14 @@
 //!   an earlier crash are swept during [`ErofsLayerStore::gc_unreferenced`].
 
 use crate::erofs::{
-    ErofsBlockSize, ErofsBuildOptions, ErofsStreamWriter, ErofsSummary,
-    verify_erofs_header_with_block_size, verify_erofs_image,
+    EROFS_BLOCK_SIZE_16K, ErofsBlockSize, ErofsBuildOptions, ErofsStreamWriter, ErofsSummary,
+    verify_erofs_header_from_block0, verify_erofs_header_with_block_size, verify_erofs_image,
 };
 use crate::error::StoreError;
 use crate::index::{
-    LayerIndex, LayerRecord, blob_path_for_hex_and_block_size, format_sha256_digest,
-    layer_index_key, parse_blob_filename, sync_dir, validate_owner_ref, validate_sha256_digest,
+    LayerIndex, LayerRecord, OciImageRecord, blob_path_for_hex_and_block_size,
+    format_sha256_digest, image_index_key, layer_index_key, parse_blob_filename, sync_dir,
+    validate_owner_ref, validate_sha256_digest,
 };
 use flate2::read::MultiGzDecoder;
 use ruzstd::decoding::{
@@ -61,7 +62,7 @@ static INGEST_SEQ: AtomicU64 = AtomicU64::new(1);
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const ZSTD_SKIP_MAGIC_TAIL: [u8; 3] = [0x2A, 0x4D, 0x18];
-const HASH_READ_BUF_SIZE: usize = 64 * 1024;
+const HASH_READ_BUF_SIZE: usize = 256 * 1024;
 const MAX_TRAILING_DRAIN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Compression format of an incoming OCI layer stream.
@@ -433,39 +434,44 @@ impl ErofsLayerStore {
         let mut writer = ErofsStreamWriter::new(staging_file, request.build_options.clone())?;
 
         // Single-pass pipeline:
-        //   reader -> HashingReader (compressed_digest) -> BufReader -> Decompressor
-        //          -> HashingReader (diff_id) -> tar::Archive -> ErofsStreamWriter
+        //   reader -> HashingReader (compressed_digest) -> BufReader (256 KiB)
+        //          -> Decompressor -> HashingReader (diff_id) -> BufReader (256 KiB)
+        //          -> tar::Archive -> ErofsStreamWriter (256 KiB BufWriter)
         let mut compressed_buf =
             BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(reader));
         let codec = resolve_compression(&mut compressed_buf, request.compression)?;
 
-        let diff_id_bytes = match codec {
+        let (diff_id_bytes, compressed_bytes) = match codec {
             ResolvedCompression::Plain => {
-                let mut uncompressed = HashingReader::new(&mut compressed_buf);
-                writer.ingest_tar_archive(&mut uncompressed)?;
-                drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES)?;
-                uncompressed.finalize_bytes()
+                // For uncompressed tar streams, compressed_digest == diff_id; hash once.
+                writer.ingest_tar_archive(&mut compressed_buf)?;
+                drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
+                let digest = compressed_buf.into_inner().finalize_bytes();
+                (digest, digest)
             }
             ResolvedCompression::Gzip => {
                 let gz = MultiGzDecoder::new(&mut compressed_buf);
-                let mut uncompressed = HashingReader::new(gz);
+                let mut uncompressed =
+                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(gz));
                 writer.ingest_tar_archive(&mut uncompressed)?;
                 drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES)?;
-                uncompressed.finalize_bytes()
+                let diff_bytes = uncompressed.into_inner().finalize_bytes();
+                drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
+                let comp_bytes = compressed_buf.into_inner().finalize_bytes();
+                (diff_bytes, comp_bytes)
             }
             ResolvedCompression::Zstd => {
                 let zstd = MultiZstdDecoder::new(&mut compressed_buf);
-                let mut uncompressed = HashingReader::new(zstd);
+                let mut uncompressed =
+                    BufReader::with_capacity(HASH_READ_BUF_SIZE, HashingReader::new(zstd));
                 writer.ingest_tar_archive(&mut uncompressed)?;
                 drain_bounded(&mut uncompressed, MAX_TRAILING_DRAIN_BYTES)?;
-                uncompressed.finalize_bytes()
+                let diff_bytes = uncompressed.into_inner().finalize_bytes();
+                drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
+                let comp_bytes = compressed_buf.into_inner().finalize_bytes();
+                (diff_bytes, comp_bytes)
             }
         };
-
-        // Drain any remaining trailing bytes in the compressed stream so compressed_digest
-        // hashes 100% of the caller's stream.
-        drain_bounded(&mut compressed_buf, MAX_TRAILING_DRAIN_BYTES)?;
-        let compressed_bytes = compressed_buf.into_inner().finalize_bytes();
 
         let diff_id = format_sha256_digest(&diff_id_bytes);
         let compressed_digest = format_sha256_digest(&compressed_bytes);
@@ -497,8 +503,14 @@ impl ErofsLayerStore {
         // Finalize EROFS superblock with deterministic UUID derived from `diff_id`.
         let (mut finalized_file, report) = writer.finish(diff_id.as_bytes())?;
 
-        // Compute SHA-256 of the finalized EROFS image sequentially from hot page cache.
-        let erofs_sha256 = hash_file_sha256(&mut finalized_file, &staging_path)?;
+        // Compute SHA-256 of the finalized EROFS image sequentially from hot page cache AND
+        // verify block 0's CRC32C / block_size / image_bytes in the same pass (zero re-open).
+        let erofs_sha256 = hash_and_verify_erofs_file(
+            &mut finalized_file,
+            &staging_path,
+            block_size,
+            report.image_bytes,
+        )?;
 
         finalized_file.sync_all().map_err(|e| {
             StoreError::io(
@@ -508,15 +520,6 @@ impl ErofsLayerStore {
             )
         })?;
         drop(finalized_file);
-
-        // Sanity-check finalized header and block size before publishing.
-        let header = verify_erofs_header_with_block_size(&staging_path, block_size)?;
-        if header.image_bytes != report.image_bytes {
-            return Err(StoreError::invalid_erofs(
-                Some(staging_path),
-                "finalized EROFS image size diverged from build report",
-            ));
-        }
 
         // Mark immutable read-only (0o444) before atomic publication.
         set_readonly_mode(&staging_path)?;
@@ -679,12 +682,94 @@ impl ErofsLayerStore {
         Ok(touched)
     }
 
+    /// Record an ordered multi-layer [`OciImageRecord`] in `index.json`.
+    ///
+    /// Fails closed if `record.layer_diff_ids` is empty or any referenced `(diff_id, block_size)`
+    /// layer is absent from the store index.
+    pub fn record_image(&self, mut record: OciImageRecord) -> Result<OciImageRecord, StoreError> {
+        validate_owner_ref(&record.image_ref)?;
+        if record.layer_diff_ids.is_empty() {
+            return Err(StoreError::invalid_plan(
+                "image record must contain at least 1 layer diff_id",
+            ));
+        }
+        for diff_id in &record.layer_diff_ids {
+            validate_sha256_digest(diff_id)?;
+        }
+        if let Some(digest) = &record.manifest_digest {
+            validate_sha256_digest(digest)?;
+        }
+        if let Some(digest) = &record.config_digest {
+            validate_sha256_digest(digest)?;
+        }
+        if record.created_unix_s == 0 {
+            record.created_unix_s = unix_now_s();
+        }
+
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let mut index = LayerIndex::load(&self.index_path())?;
+        for diff_id in &record.layer_diff_ids {
+            let layer_key = layer_index_key(diff_id, record.block_size);
+            if !index.layers.contains_key(&layer_key) {
+                return Err(StoreError::LayerNotFound {
+                    diff_id: diff_id.clone(),
+                });
+            }
+        }
+        let key = image_index_key(&record.image_ref, record.block_size);
+        index.images.insert(key, record.clone());
+        index.save_atomic(&self.index_path())?;
+        Ok(record)
+    }
+
+    /// Read-only lookup of a recorded multi-layer [`OciImageRecord`] by `(image_ref, block_size)`.
+    pub fn get_image(
+        &self,
+        image_ref: &str,
+        block_size: ErofsBlockSize,
+    ) -> Result<Option<OciImageRecord>, StoreError> {
+        validate_owner_ref(image_ref)?;
+        let index = LayerIndex::load(&self.index_path())?;
+        let key = image_index_key(image_ref, block_size);
+        Ok(index.images.get(&key).cloned())
+    }
+
+    /// Read-only snapshot of all recorded multi-layer [`OciImageRecord`]s in deterministic key order.
+    pub fn list_images(&self) -> Result<Vec<OciImageRecord>, StoreError> {
+        let index = LayerIndex::load(&self.index_path())?;
+        Ok(index.images.into_values().collect())
+    }
+
+    /// Remove a recorded [`OciImageRecord`] from `index.json` without deleting underlying layers.
+    pub fn remove_image(
+        &self,
+        image_ref: &str,
+        block_size: ErofsBlockSize,
+    ) -> Result<bool, StoreError> {
+        validate_owner_ref(image_ref)?;
+        let _guard = self
+            .mutation_lock
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        let mut index = LayerIndex::load(&self.index_path())?;
+        let key = image_index_key(image_ref, block_size);
+        let removed = index.images.remove(&key).is_some();
+        if removed {
+            index.save_atomic(&self.index_path())?;
+        }
+        Ok(removed)
+    }
+
     /// Garbage-collect unreferenced layers, orphan blobs, and orphan staging temp files.
     ///
     /// Crash-safety order:
     /// 1. Under lock, reload `index.json` and identify all records with `refs.is_empty()`.
-    /// 2. Remove those records from `index.json` and atomically persist `index.json` first
-    ///    (commit point—no future reader can observe a dangling index entry).
+    /// 2. Remove those records (and any image records referencing removed layers) from `index.json`
+    ///    and atomically persist `index.json` first (commit point—no future reader can observe a
+    ///    dangling index entry).
     /// 3. Unlink the removed blobs.
     /// 4. Sweep any unindexed `.erofs` blobs in `blobs/sha256/` (left behind if a prior
     ///    crash occurred between blob rename and index persistence).
@@ -708,6 +793,13 @@ impl ErofsLayerStore {
             for (key, _) in &to_remove {
                 index.layers.remove(key);
             }
+            // Prune any recorded images whose layers were just removed.
+            let remaining_layers = &index.layers;
+            index.images.retain(|_, img| {
+                img.layer_diff_ids.iter().all(|diff_id| {
+                    remaining_layers.contains_key(&layer_index_key(diff_id, img.block_size))
+                })
+            });
             // Commit index update BEFORE unlinking blobs.
             index.save_atomic(&self.index_path())?;
 
@@ -1028,7 +1120,12 @@ fn drain_bounded<R: Read>(reader: &mut R, max_bytes: u64) -> Result<(), StoreErr
     }
 }
 
-fn hash_file_sha256(file: &mut File, path: &Path) -> Result<String, StoreError> {
+fn hash_and_verify_erofs_file(
+    file: &mut File,
+    path: &Path,
+    expected_block_size: ErofsBlockSize,
+    expected_image_bytes: u64,
+) -> Result<String, StoreError> {
     file.seek(SeekFrom::Start(0)).map_err(|e| {
         StoreError::io(
             "failed to rewind EROFS file for hashing",
@@ -1037,7 +1134,12 @@ fn hash_file_sha256(file: &mut File, path: &Path) -> Result<String, StoreError> 
         )
     })?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; HASH_READ_BUF_SIZE];
+    let mut buf = vec![0u8; HASH_READ_BUF_SIZE];
+    let mut block0 = [0u8; EROFS_BLOCK_SIZE_16K];
+    let block0_target = expected_block_size.bytes();
+    let mut block0_filled = 0usize;
+    let mut total_read = 0u64;
+
     loop {
         let n = file.read(&mut buf).map_err(|e| {
             StoreError::io(
@@ -1049,8 +1151,44 @@ fn hash_file_sha256(file: &mut File, path: &Path) -> Result<String, StoreError> 
         if n == 0 {
             break;
         }
+        if block0_filled < block0_target {
+            let take = (block0_target - block0_filled).min(n);
+            block0[block0_filled..block0_filled + take].copy_from_slice(&buf[..take]);
+            block0_filled += take;
+        }
+        total_read = total_read.saturating_add(n as u64);
         hasher.update(&buf[..n]);
     }
+
+    if total_read != expected_image_bytes || block0_filled < block0_target {
+        return Err(StoreError::invalid_erofs(
+            Some(path.to_path_buf()),
+            format!(
+                "finalized EROFS image size {total_read} diverged from build report {expected_image_bytes}"
+            ),
+        ));
+    }
+
+    let header =
+        verify_erofs_header_from_block0(&mut block0[..block0_target], total_read, Some(path))?;
+    if header.block_size != expected_block_size.bytes_u32() {
+        return Err(StoreError::invalid_erofs(
+            Some(path.to_path_buf()),
+            format!(
+                "unexpected EROFS block size {} bytes, expected {} ({} bytes)",
+                header.block_size,
+                expected_block_size.human_label(),
+                expected_block_size.bytes()
+            ),
+        ));
+    }
+    if header.image_bytes != expected_image_bytes {
+        return Err(StoreError::invalid_erofs(
+            Some(path.to_path_buf()),
+            "finalized EROFS image size diverged from build report",
+        ));
+    }
+
     let digest = hasher.finalize();
     Ok(format_sha256_digest(&digest))
 }

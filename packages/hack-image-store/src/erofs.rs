@@ -36,7 +36,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -228,7 +228,9 @@ const OPAQUE_XATTR_ICOUNT: u16 = 6;
 const OPAQUE_XATTR_BYTES: usize = 32;
 
 const MAX_COMPONENT_LEN: usize = 255;
-const STREAM_COPY_BUF_SIZE: usize = 64 * 1024;
+const STREAM_COPY_BUF_SIZE: usize = 256 * 1024;
+const EROFS_WRITE_BUF_SIZE: usize = 256 * 1024;
+static ZERO_BLOCK: [u8; EROFS_BLOCK_SIZE_16K] = [0u8; EROFS_BLOCK_SIZE_16K];
 
 /// Castagnoli CRC32C lookup table (reflected polynomial `0x82F63B78`).
 const CRC32C_TABLE: [u32; 256] = {
@@ -448,6 +450,14 @@ pub struct ErofsDirEntry {
 /// Rejects NUL bytes, leading `/` (absolute paths), `..` parent traversal segments,
 /// component lengths above 255 bytes, and excessive total path length or depth.
 pub fn sanitize_tar_path(raw: &str, limits: &ErofsBuildLimits) -> Result<Vec<String>, StoreError> {
+    let slices = sanitize_tar_path_slices(raw, limits)?;
+    Ok(slices.into_iter().map(str::to_owned).collect())
+}
+
+fn sanitize_tar_path_slices<'a>(
+    raw: &'a str,
+    limits: &ErofsBuildLimits,
+) -> Result<Vec<&'a str>, StoreError> {
     if raw.len() > limits.max_path_bytes {
         return Err(StoreError::LimitExceeded {
             limit: "max_path_bytes",
@@ -485,7 +495,7 @@ pub fn sanitize_tar_path(raw: &str, limits: &ErofsBuildLimits) -> Result<Vec<Str
                 reason: format!("path component exceeds {MAX_COMPONENT_LEN} bytes"),
             });
         }
-        components.push(segment.to_owned());
+        components.push(segment);
         if components.len() > limits.max_path_depth {
             return Err(StoreError::LimitExceeded {
                 limit: "max_path_depth",
@@ -600,11 +610,11 @@ impl Node {
 
 /// Streaming single-pass EROFS v1 image writer.
 ///
-/// Writes regular file and symlink payloads directly to 16 KiB-aligned blocks of the
-/// target [`File`] as entries arrive, then emits directory blocks, inode metadata, and
-/// the CRC32C-verified superblock in [`Self::finish`].
+/// Writes regular file and symlink payloads directly to block-aligned blocks of the
+/// target [`File`] via a 256 KiB [`BufWriter`] as entries arrive, then emits directory
+/// blocks, inode metadata, and the CRC32C-verified superblock in [`Self::finish`].
 pub struct ErofsStreamWriter {
-    file: File,
+    writer: BufWriter<File>,
     options: ErofsBuildOptions,
     nodes: Vec<Node>,
     next_blk: u32,
@@ -623,12 +633,13 @@ impl ErofsStreamWriter {
             .map_err(|e| StoreError::io("failed to truncate EROFS output file", None, e))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| StoreError::io("failed to seek EROFS output file", None, e))?;
-        let zero_block = [0u8; EROFS_BLOCK_SIZE_16K];
-        file.write_all(&zero_block[..block_size])
+        let mut writer = BufWriter::with_capacity(EROFS_WRITE_BUF_SIZE, file);
+        writer
+            .write_all(&ZERO_BLOCK[..block_size])
             .map_err(|e| StoreError::io("failed to reserve EROFS superblock", None, e))?;
 
         Ok(Self {
-            file,
+            writer,
             options,
             nodes: vec![Node::new_dir(0o755, 0, 0)],
             next_blk: 1,
@@ -638,7 +649,7 @@ impl ErofsStreamWriter {
         })
     }
 
-    /// Stream every entry of a tar archive directly into 16 KiB-aligned EROFS data blocks.
+    /// Stream every entry of a tar archive directly into block-aligned EROFS data blocks.
     pub fn ingest_tar_archive<R: Read>(&mut self, reader: R) -> Result<(), StoreError> {
         let mut archive = tar::Archive::new(reader);
         let entries = archive.entries().map_err(|e| StoreError::Decompression {
@@ -663,34 +674,41 @@ impl ErofsStreamWriter {
                 continue;
             }
 
-            let raw_path_cow = entry.path().map_err(|e| StoreError::UnsafeTarPath {
-                raw_path: "<non-utf8>".to_owned(),
-                reason: e.to_string(),
-            })?;
-            let raw_path = raw_path_cow
-                .to_str()
-                .ok_or_else(|| StoreError::UnsafeTarPath {
-                    raw_path: raw_path_cow.to_string_lossy().into_owned(),
-                    reason: "path is not valid UTF-8".to_owned(),
-                })?
-                .to_owned();
-
-            let components = sanitize_tar_path(&raw_path, &self.options.limits)?;
-
-            self.entries_seen = self.entries_seen.saturating_add(1);
-            if self.entries_seen > self.options.limits.max_entries {
-                return Err(StoreError::LimitExceeded {
-                    limit: "max_entries",
-                    max: self.options.limits.max_entries,
-                    actual: self.entries_seen,
-                });
-            }
-
             let mode_perm = (entry.header().mode().unwrap_or(0o644) & 0o7777) as u16;
             let uid = u32::try_from(entry.header().uid().unwrap_or(0)).unwrap_or(0);
             let gid = u32::try_from(entry.header().gid().unwrap_or(0)).unwrap_or(0);
 
-            if components.is_empty() {
+            let (parent_id, name, is_root) = {
+                let raw_path_cow = entry.path().map_err(|e| StoreError::UnsafeTarPath {
+                    raw_path: "<non-utf8>".to_owned(),
+                    reason: e.to_string(),
+                })?;
+                let raw_path = raw_path_cow
+                    .to_str()
+                    .ok_or_else(|| StoreError::UnsafeTarPath {
+                        raw_path: raw_path_cow.to_string_lossy().into_owned(),
+                        reason: "path is not valid UTF-8".to_owned(),
+                    })?;
+                let components = sanitize_tar_path_slices(raw_path, &self.options.limits)?;
+
+                self.entries_seen = self.entries_seen.saturating_add(1);
+                if self.entries_seen > self.options.limits.max_entries {
+                    return Err(StoreError::LimitExceeded {
+                        limit: "max_entries",
+                        max: self.options.limits.max_entries,
+                        actual: self.entries_seen,
+                    });
+                }
+
+                if components.is_empty() {
+                    (0usize, String::new(), true)
+                } else {
+                    let (pid, leaf) = self.ensure_parent_dirs_slices(&components)?;
+                    (pid, leaf.to_owned(), false)
+                }
+            };
+
+            if is_root {
                 if entry_type.is_dir()
                     && let Some(root) = self.nodes.first_mut()
                 {
@@ -700,8 +718,6 @@ impl ErofsStreamWriter {
                 }
                 continue;
             }
-
-            let (parent_id, name) = self.ensure_parent_dirs(&components)?;
 
             if self.options.whiteout_mode == WhiteoutMode::OverlayFs {
                 if name == ".wh..wh..opq" {
@@ -765,14 +781,21 @@ impl ErofsStreamWriter {
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 tar::EntryType::Symlink => {
+                    let raw_path_for_err = || {
+                        entry
+                            .path()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone())
+                    };
                     let target_cow = entry
                         .link_name()
                         .map_err(|e| StoreError::UnsafeTarPath {
-                            raw_path: raw_path.clone(),
+                            raw_path: raw_path_for_err(),
                             reason: format!("invalid symlink target: {e}"),
                         })?
                         .ok_or_else(|| StoreError::UnsafeTarPath {
-                            raw_path: raw_path.clone(),
+                            raw_path: raw_path_for_err(),
                             reason: "symlink entry missing target".to_owned(),
                         })?;
                     let target_bytes = target_cow.as_os_str().as_encoded_bytes();
@@ -785,7 +808,7 @@ impl ErofsStreamWriter {
                     }
                     if target_bytes.contains(&0) {
                         return Err(StoreError::UnsafeTarPath {
-                            raw_path,
+                            raw_path: raw_path_for_err(),
                             reason: "symlink target contains NUL byte".to_owned(),
                         });
                     }
@@ -800,30 +823,40 @@ impl ErofsStreamWriter {
                     self.insert_child(parent_id, name, node_id)?;
                 }
                 tar::EntryType::Link => {
+                    let raw_path_for_err = || {
+                        entry
+                            .path()
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.clone())
+                    };
                     let link_cow = entry
                         .link_name()
                         .map_err(|e| StoreError::UnsafeTarPath {
-                            raw_path: raw_path.clone(),
+                            raw_path: raw_path_for_err(),
                             reason: format!("invalid hardlink target: {e}"),
                         })?
                         .ok_or_else(|| StoreError::UnsafeTarPath {
-                            raw_path: raw_path.clone(),
+                            raw_path: raw_path_for_err(),
                             reason: "hardlink entry missing target".to_owned(),
                         })?;
                     let link_str = link_cow.to_str().ok_or_else(|| StoreError::UnsafeTarPath {
                         raw_path: link_cow.to_string_lossy().into_owned(),
                         reason: "hardlink target is not valid UTF-8".to_owned(),
                     })?;
-                    let target_components = sanitize_tar_path(link_str, &self.options.limits)?;
-                    let target_id = self.resolve_path(&target_components).ok_or_else(|| {
-                        StoreError::UnsafeTarPath {
-                            raw_path: raw_path.clone(),
-                            reason: format!("hardlink target '{link_str}' does not exist in layer"),
-                        }
-                    })?;
+                    let target_components =
+                        sanitize_tar_path_slices(link_str, &self.options.limits)?;
+                    let target_id =
+                        self.resolve_path_slices(&target_components)
+                            .ok_or_else(|| StoreError::UnsafeTarPath {
+                                raw_path: raw_path_for_err(),
+                                reason: format!(
+                                    "hardlink target '{link_str}' does not exist in layer"
+                                ),
+                            })?;
                     if self.nodes[target_id].is_dir() {
                         return Err(StoreError::UnsafeTarPath {
-                            raw_path,
+                            raw_path: raw_path_for_err(),
                             reason: "hardlinks to directories are forbidden".to_owned(),
                         });
                     }
@@ -879,12 +912,13 @@ impl ErofsStreamWriter {
             .unwrap_or(uuid_seed);
         let uuid = derive_erofs_uuid(seed);
 
-        // 1. Collect all reachable nodes in deterministic tree order & compute nlinks.
-        let mut order: Vec<usize> = Vec::new();
-        let mut visited: BTreeSet<usize> = BTreeSet::new();
-        let mut nlinks: BTreeMap<usize, u32> = BTreeMap::new();
-        let mut parents: BTreeMap<usize, usize> = BTreeMap::new();
-        parents.insert(0, 0);
+        // 1. Collect all reachable nodes in deterministic tree order & compute nlinks
+        //    using flat O(1) arrays indexed directly by `node_id`.
+        let node_count = self.nodes.len();
+        let mut order: Vec<usize> = Vec::with_capacity(node_count);
+        let mut visited: Vec<bool> = vec![false; node_count];
+        let mut nlinks: Vec<u32> = vec![0; node_count];
+        let mut parents: Vec<usize> = vec![0; node_count];
         self.collect_reachable(0, &mut order, &mut visited, &mut nlinks, &mut parents);
 
         let block_size = self.options.block_size.bytes();
@@ -894,46 +928,71 @@ impl ErofsStreamWriter {
         //    so slot 0 is reserved zero padding and no inode ever has `nid == 0`).
         //    Also ensure no inode + inline xattr straddles a block boundary.
         let slots_per_block = (block_size / EROFS_ISLOT_SIZE) as u64;
-        let mut nids: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut nids: Vec<u64> = vec![0; node_count];
         let mut next_slot: u64 = 1;
         for &node_id in &order {
-            let nlink = *nlinks.get(&node_id).unwrap_or(&1);
+            let nlink = nlinks[node_id];
             let slots_needed = self.nodes[node_id].metadata_slots(nlink);
             let slot_in_block = next_slot % slots_per_block;
             if slot_in_block + slots_needed > slots_per_block {
                 next_slot += slots_per_block - slot_in_block;
             }
-            nids.insert(node_id, next_slot);
+            nids[node_id] = next_slot;
             next_slot += slots_needed;
         }
 
-        let root_nid = u16::try_from(*nids.get(&0).unwrap_or(&1))
+        let root_nid = u16::try_from(nids[0])
             .map_err(|_| StoreError::invalid_erofs(None, "root_nid exceeded u16 range"))?;
 
-        // 3. Write all directory blocks starting at `self.next_blk`.
-        for &node_id in &order {
-            let children_snapshot = match &self.nodes[node_id].kind {
-                NodeKind::Dir { children, .. } => children.clone(),
-                _ => continue,
-            };
+        // 3. Write all directory blocks starting at `self.next_blk` without cloning
+        //    child BTreeMaps or re-sorting already byte-sorted entries.
+        let mut dir_updates: Vec<(usize, u32, u64)> = Vec::new();
+        let mut dir_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
+        {
+            let nodes = &self.nodes;
+            let mut entries: Vec<(&str, u64, u8)> = Vec::new();
+            for &node_id in &order {
+                let NodeKind::Dir { children, .. } = &nodes[node_id].kind else {
+                    continue;
+                };
 
-            let self_nid = *nids.get(&node_id).unwrap_or(&1);
-            let parent_node_id = *parents.get(&node_id).unwrap_or(&0);
-            let parent_nid = *nids.get(&parent_node_id).unwrap_or(&1);
+                let self_nid = nids[node_id];
+                let parent_nid = nids[parents[node_id]];
 
-            let mut entries: Vec<(String, u64, u8)> =
-                Vec::with_capacity(children_snapshot.len() + 2);
-            entries.push((".".to_owned(), self_nid, EROFS_FT_DIR));
-            entries.push(("..".to_owned(), parent_nid, EROFS_FT_DIR));
-            for (name, child_id) in children_snapshot {
-                let child_nid = *nids.get(&child_id).unwrap_or(&1);
-                let child_ft = self.nodes[child_id].file_type();
-                entries.push((name, child_nid, child_ft));
+                entries.clear();
+                entries.reserve(children.len() + 2);
+                let mut emitted_dot = false;
+                let mut emitted_dotdot = false;
+                for (name, &child_id) in children {
+                    if !emitted_dot && name.as_bytes() > b"." {
+                        entries.push((".", self_nid, EROFS_FT_DIR));
+                        emitted_dot = true;
+                    }
+                    if !emitted_dotdot && name.as_bytes() > b".." {
+                        entries.push(("..", parent_nid, EROFS_FT_DIR));
+                        emitted_dotdot = true;
+                    }
+                    entries.push((name.as_str(), nids[child_id], nodes[child_id].file_type()));
+                }
+                if !emitted_dot {
+                    entries.push((".", self_nid, EROFS_FT_DIR));
+                }
+                if !emitted_dotdot {
+                    entries.push(("..", parent_nid, EROFS_FT_DIR));
+                }
+
+                let dir_start_blk = self.next_blk;
+                let dir_size = write_directory_blocks_buffered(
+                    &mut self.writer,
+                    &mut self.next_blk,
+                    self.options.block_size,
+                    &entries,
+                    &mut dir_block_buf,
+                )?;
+                dir_updates.push((node_id, dir_start_blk, dir_size));
             }
-            entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-
-            let dir_start_blk = self.next_blk;
-            let dir_size = self.write_directory_blocks(&entries)?;
+        }
+        for (node_id, dir_start_blk, dir_size) in dir_updates {
             if let NodeKind::Dir {
                 raw_blkaddr, size, ..
             } = &mut self.nodes[node_id].kind
@@ -943,23 +1002,42 @@ impl ErofsStreamWriter {
             }
         }
 
-        // 4. Write the inode metadata area starting at `meta_blkaddr = self.next_blk`.
+        // 4. Stream the inode metadata area one block at a time into `self.writer`
+        //    starting at `meta_blkaddr = self.next_blk` (O(1) memory, zero giant Vec alloc).
         let meta_blkaddr = self.next_blk;
         let total_meta_bytes = (next_slot as usize) * EROFS_ISLOT_SIZE;
         let meta_blocks = total_meta_bytes.div_ceil(block_size);
-        let padded_meta_bytes = meta_blocks * block_size;
-        let mut meta_buf = vec![0u8; padded_meta_bytes];
+        let mut meta_block_buf = [0u8; EROFS_BLOCK_SIZE_16K];
+        let mut current_meta_block = 0usize;
 
         for &node_id in &order {
-            let nid = *nids.get(&node_id).unwrap_or(&1);
-            let offset = (nid as usize) * EROFS_ISLOT_SIZE;
-            let nlink = *nlinks.get(&node_id).unwrap_or(&1);
-            encode_inode(&self.nodes[node_id], nid, nlink, &mut meta_buf[offset..])?;
+            let nid = nids[node_id];
+            let byte_off = (nid as usize) * EROFS_ISLOT_SIZE;
+            let target_block = byte_off / block_size;
+            while current_meta_block < target_block {
+                self.writer
+                    .write_all(&meta_block_buf[..block_size])
+                    .map_err(|e| {
+                        StoreError::io("failed to write EROFS metadata blocks", None, e)
+                    })?;
+                meta_block_buf[..block_size].fill(0);
+                current_meta_block += 1;
+            }
+            let off_in_block = byte_off % block_size;
+            encode_inode(
+                &self.nodes[node_id],
+                nid,
+                nlinks[node_id],
+                &mut meta_block_buf[off_in_block..block_size],
+            )?;
         }
-
-        self.file
-            .write_all(&meta_buf)
-            .map_err(|e| StoreError::io("failed to write EROFS metadata blocks", None, e))?;
+        while current_meta_block < meta_blocks {
+            self.writer
+                .write_all(&meta_block_buf[..block_size])
+                .map_err(|e| StoreError::io("failed to write EROFS metadata blocks", None, e))?;
+            meta_block_buf[..block_size].fill(0);
+            current_meta_block += 1;
+        }
         self.advance_blocks(u32::try_from(meta_blocks).map_err(|_| {
             StoreError::invalid_erofs(None, "metadata block count overflowed u32")
         })?)?;
@@ -993,14 +1071,14 @@ impl ErofsStreamWriter {
         block0[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8]
             .copy_from_slice(&checksum.to_le_bytes());
 
-        self.file
-            .seek(SeekFrom::Start(0))
+        let mut file = self.writer.into_inner().map_err(|e| {
+            StoreError::io("failed to flush EROFS image buffer", None, e.into_error())
+        })?;
+        file.seek(SeekFrom::Start(0))
             .map_err(|e| StoreError::io("failed to seek to EROFS block 0", None, e))?;
-        self.file
-            .write_all(block0)
+        file.write_all(block0)
             .map_err(|e| StoreError::io("failed to write EROFS superblock", None, e))?;
-        self.file
-            .flush()
+        file.flush()
             .map_err(|e| StoreError::io("failed to flush EROFS image", None, e))?;
 
         let report = ErofsBuildReport {
@@ -1014,7 +1092,7 @@ impl ErofsStreamWriter {
             checksum,
             uuid,
         };
-        Ok((self.file, report))
+        Ok((file, report))
     }
 
     fn push_node(&mut self, node: Node) -> usize {
@@ -1048,35 +1126,38 @@ impl ErofsStreamWriter {
         }
     }
 
-    fn ensure_parent_dirs(&mut self, components: &[String]) -> Result<(usize, String), StoreError> {
+    fn ensure_parent_dirs_slices<'a>(
+        &mut self,
+        components: &[&'a str],
+    ) -> Result<(usize, &'a str), StoreError> {
         let mut current = 0usize;
-        let (last, parents) = components
+        let (&last, parents) = components
             .split_last()
             .ok_or_else(|| StoreError::invalid_erofs(None, "empty path components"))?;
 
-        for segment in parents {
+        for &segment in parents {
             let next_id = if let Some(existing) = self.lookup_child(current, segment) {
                 if self.nodes[existing].is_dir() {
                     existing
                 } else {
                     let dir_id = self.push_node(Node::new_dir(0o755, 0, 0));
-                    self.insert_child(current, segment.clone(), dir_id)?;
+                    self.insert_child(current, segment.to_owned(), dir_id)?;
                     dir_id
                 }
             } else {
                 let dir_id = self.push_node(Node::new_dir(0o755, 0, 0));
-                self.insert_child(current, segment.clone(), dir_id)?;
+                self.insert_child(current, segment.to_owned(), dir_id)?;
                 dir_id
             };
             current = next_id;
         }
 
-        Ok((current, last.clone()))
+        Ok((current, last))
     }
 
-    fn resolve_path(&self, components: &[String]) -> Option<usize> {
+    fn resolve_path_slices(&self, components: &[&str]) -> Option<usize> {
         let mut current = 0usize;
-        for segment in components {
+        for &segment in components {
             current = self.lookup_child(current, segment)?;
         }
         Some(current)
@@ -1117,7 +1198,7 @@ impl ErofsStreamWriter {
                     actual: self.unpacked_bytes,
                 });
             }
-            self.file
+            self.writer
                 .write_all(&self.copy_buf[..n])
                 .map_err(|e| StoreError::io("failed writing EROFS file data block", None, e))?;
         }
@@ -1130,9 +1211,8 @@ impl ErofsStreamWriter {
         let rem = (written as usize) % block_size;
         if rem != 0 {
             let pad = block_size - rem;
-            let zeros = [0u8; EROFS_BLOCK_SIZE_16K];
-            self.file
-                .write_all(&zeros[..pad])
+            self.writer
+                .write_all(&ZERO_BLOCK[..pad])
                 .map_err(|e| StoreError::io("failed padding EROFS data block", None, e))?;
         }
 
@@ -1160,14 +1240,13 @@ impl ErofsStreamWriter {
         }
         let block_size = self.options.block_size.bytes();
         let start_blk = self.next_blk;
-        self.file
+        self.writer
             .write_all(bytes)
             .map_err(|e| StoreError::io("failed writing EROFS payload block", None, e))?;
         let rem = bytes.len() % block_size;
         if rem != 0 {
-            let zeros = [0u8; EROFS_BLOCK_SIZE_16K];
-            self.file
-                .write_all(&zeros[..block_size - rem])
+            self.writer
+                .write_all(&ZERO_BLOCK[..block_size - rem])
                 .map_err(|e| StoreError::io("failed padding EROFS payload block", None, e))?;
         }
         let blocks = bytes.len().div_ceil(block_size);
@@ -1177,66 +1256,6 @@ impl ErofsStreamWriter {
             })?,
         )?;
         Ok((start_blk, len))
-    }
-
-    fn write_directory_blocks(&mut self, entries: &[(String, u64, u8)]) -> Result<u64, StoreError> {
-        let block_size = self.options.block_size.bytes();
-        let mut chunks: Vec<&[(String, u64, u8)]> = Vec::new();
-        let mut start = 0usize;
-        while start < entries.len() {
-            let mut end = start;
-            let mut used = 0usize;
-            while end < entries.len() {
-                let entry_cost = EROFS_DIRENT_SIZE + entries[end].0.len();
-                if used + entry_cost > block_size {
-                    break;
-                }
-                used += entry_cost;
-                end += 1;
-            }
-            if end == start {
-                return Err(StoreError::invalid_erofs(
-                    None,
-                    format!(
-                        "single directory entry exceeded {} block size",
-                        self.options.block_size.human_label()
-                    ),
-                ));
-            }
-            chunks.push(&entries[start..end]);
-            start = end;
-        }
-
-        let mut last_used = 0usize;
-        for chunk in &chunks {
-            let mut block_storage = [0u8; EROFS_BLOCK_SIZE_16K];
-            let block = &mut block_storage[..block_size];
-            let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
-            for (idx, (name, nid, file_type)) in chunk.iter().enumerate() {
-                let off = idx * EROFS_DIRENT_SIZE;
-                block[off..off + 8].copy_from_slice(&nid.to_le_bytes());
-                block[off + 8..off + 10].copy_from_slice(&(nameoff as u16).to_le_bytes());
-                block[off + 10] = *file_type;
-                block[off + 11] = 0;
-
-                let name_bytes = name.as_bytes();
-                block[nameoff..nameoff + name_bytes.len()].copy_from_slice(name_bytes);
-                nameoff += name_bytes.len();
-            }
-            last_used = nameoff;
-            self.file
-                .write_all(block)
-                .map_err(|e| StoreError::io("failed writing EROFS directory block", None, e))?;
-            self.advance_blocks(1)?;
-        }
-
-        let num_blocks = chunks.len();
-        let total_size = if num_blocks == 0 {
-            0
-        } else {
-            ((num_blocks - 1) * block_size + last_used) as u64
-        };
-        Ok(total_size)
     }
 
     fn advance_blocks(&mut self, count: u32) -> Result<(), StoreError> {
@@ -1250,15 +1269,16 @@ impl ErofsStreamWriter {
         &self,
         node_id: usize,
         order: &mut Vec<usize>,
-        visited: &mut BTreeSet<usize>,
-        nlinks: &mut BTreeMap<usize, u32>,
-        parents: &mut BTreeMap<usize, usize>,
+        visited: &mut [bool],
+        nlinks: &mut [u32],
+        parents: &mut [usize],
     ) {
-        if !visited.insert(node_id) {
+        if visited[node_id] {
             // Hardlink to an already-visited non-directory node: just bump nlink.
-            *nlinks.entry(node_id).or_insert(0) += 1;
+            nlinks[node_id] = nlinks[node_id].saturating_add(1);
             return;
         }
+        visited[node_id] = true;
         order.push(node_id);
 
         match &self.nodes[node_id].kind {
@@ -1270,20 +1290,89 @@ impl ErofsStreamWriter {
                         subdir_count = subdir_count.saturating_add(1);
                     }
                 }
-                nlinks.insert(node_id, 2u32.saturating_add(subdir_count));
+                nlinks[node_id] = 2u32.saturating_add(subdir_count);
 
                 for &child_id in children.values() {
                     if self.nodes[child_id].is_dir() {
-                        parents.insert(child_id, node_id);
+                        parents[child_id] = node_id;
                     }
                     self.collect_reachable(child_id, order, visited, nlinks, parents);
                 }
             }
             _ => {
-                *nlinks.entry(node_id).or_insert(0) += 1;
+                nlinks[node_id] = nlinks[node_id].saturating_add(1);
             }
         }
     }
+}
+
+fn write_directory_blocks_buffered<W: Write>(
+    writer: &mut W,
+    next_blk: &mut u32,
+    erofs_block_size: ErofsBlockSize,
+    entries: &[(&str, u64, u8)],
+    block_storage: &mut [u8; EROFS_BLOCK_SIZE_16K],
+) -> Result<u64, StoreError> {
+    let block_size = erofs_block_size.bytes();
+    let mut start = 0usize;
+    let mut num_blocks = 0usize;
+    let mut last_used = 0usize;
+
+    while start < entries.len() {
+        let mut end = start;
+        let mut used = 0usize;
+        while end < entries.len() {
+            let entry_cost = EROFS_DIRENT_SIZE + entries[end].0.len();
+            if used + entry_cost > block_size {
+                break;
+            }
+            used += entry_cost;
+            end += 1;
+        }
+        if end == start {
+            return Err(StoreError::invalid_erofs(
+                None,
+                format!(
+                    "single directory entry exceeded {} block size",
+                    erofs_block_size.human_label()
+                ),
+            ));
+        }
+
+        let chunk = &entries[start..end];
+        let block = &mut block_storage[..block_size];
+        let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
+        for (idx, (name, nid, file_type)) in chunk.iter().enumerate() {
+            let off = idx * EROFS_DIRENT_SIZE;
+            block[off..off + 8].copy_from_slice(&nid.to_le_bytes());
+            block[off + 8..off + 10].copy_from_slice(&(nameoff as u16).to_le_bytes());
+            block[off + 10] = *file_type;
+            block[off + 11] = 0;
+
+            let name_bytes = name.as_bytes();
+            block[nameoff..nameoff + name_bytes.len()].copy_from_slice(name_bytes);
+            nameoff += name_bytes.len();
+        }
+        if nameoff < block_size {
+            block[nameoff..block_size].fill(0);
+        }
+        last_used = nameoff;
+        writer
+            .write_all(block)
+            .map_err(|e| StoreError::io("failed writing EROFS directory block", None, e))?;
+        *next_blk = next_blk.checked_add(1).ok_or_else(|| {
+            StoreError::invalid_erofs(None, "EROFS total block count overflowed u32")
+        })?;
+        num_blocks += 1;
+        start = end;
+    }
+
+    let total_size = if num_blocks == 0 {
+        0
+    } else {
+        ((num_blocks - 1) * block_size + last_used) as u64
+    };
+    Ok(total_size)
 }
 
 /// In-memory filesystem tree builder for constructing deterministic 16 KiB-aligned
@@ -1486,8 +1575,9 @@ impl ErofsTreeBuilder {
                 continue;
             }
 
-            let components = sanitize_tar_path(path, &writer.options.limits)?;
-            let (parent_id, name) = writer.ensure_parent_dirs(&components)?;
+            let components = sanitize_tar_path_slices(path, &writer.options.limits)?;
+            let (parent_id, leaf) = writer.ensure_parent_dirs_slices(&components)?;
+            let name = leaf.to_owned();
 
             match entry {
                 TreeEntry::Dir {
@@ -1680,6 +1770,39 @@ fn verify_erofs_header_from_file(
     file.read_exact(&mut block0_storage[..EROFS_BLOCK_SIZE_4K])
         .map_err(|e| StoreError::io("failed to read EROFS block 0", path_buf.clone(), e))?;
 
+    let blkszbits = block0_storage[EROFS_SUPER_OFFSET + 12];
+    if let Some(erofs_block_size) = ErofsBlockSize::from_blkszbits(blkszbits) {
+        let block_size = erofs_block_size.bytes();
+        if block_size > EROFS_BLOCK_SIZE_4K && file_len >= block_size as u64 {
+            file.read_exact(&mut block0_storage[EROFS_BLOCK_SIZE_4K..block_size])
+                .map_err(|e| {
+                    StoreError::io(
+                        "failed to read remaining EROFS block 0",
+                        path_buf.clone(),
+                        e,
+                    )
+                })?;
+        }
+    }
+
+    verify_erofs_header_from_block0(&mut block0_storage, file_len, path)
+}
+
+/// Validate an EROFS superblock and CRC32C checksum directly from a mutable block-0 slice
+/// (at least `block_size` bytes), avoiding extra file opens or heap allocations.
+pub(crate) fn verify_erofs_header_from_block0(
+    block0_storage: &mut [u8],
+    file_len: u64,
+    path: Option<&Path>,
+) -> Result<ErofsHeaderInfo, StoreError> {
+    let path_buf = path.map(Path::to_path_buf);
+    if file_len < EROFS_BLOCK_SIZE_4K as u64 || block0_storage.len() < EROFS_BLOCK_SIZE_4K {
+        return Err(StoreError::invalid_erofs(
+            path_buf,
+            format!("image too small: {file_len} bytes (min {EROFS_BLOCK_SIZE_4K})"),
+        ));
+    }
+
     let sb = &block0_storage[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
     let magic = read_u32_le(sb, 0);
     if magic != EROFS_SUPER_MAGIC_V1 {
@@ -1711,7 +1834,7 @@ fn verify_erofs_header_from_file(
     let block_size = erofs_block_size.bytes();
     let block_size_u64 = erofs_block_size.bytes_u64();
 
-    if file_len < block_size_u64 {
+    if file_len < block_size_u64 || block0_storage.len() < block_size {
         return Err(StoreError::invalid_erofs(
             path_buf,
             format!(
@@ -1736,20 +1859,18 @@ fn verify_erofs_header_from_file(
         ));
     }
 
-    if block_size > EROFS_BLOCK_SIZE_4K {
-        file.read_exact(&mut block0_storage[EROFS_BLOCK_SIZE_4K..block_size])
-            .map_err(|e| {
-                StoreError::io(
-                    "failed to read remaining EROFS block 0",
-                    path_buf.clone(),
-                    e,
-                )
-            })?;
-    }
-
-    let mut check_region = block0_storage[EROFS_SUPER_OFFSET..block_size].to_vec();
-    check_region[4..8].copy_from_slice(&[0u8; 4]);
-    let computed_checksum = erofs_crc32c(0xFFFF_FFFF, &check_region);
+    // Zero checksum slot in-place to compute CRC32C without allocating a temporary Vec,
+    // then restore the original bytes.
+    let saved_cksum = [
+        block0_storage[EROFS_SUPER_OFFSET + 4],
+        block0_storage[EROFS_SUPER_OFFSET + 5],
+        block0_storage[EROFS_SUPER_OFFSET + 6],
+        block0_storage[EROFS_SUPER_OFFSET + 7],
+    ];
+    block0_storage[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8].fill(0);
+    let computed_checksum =
+        erofs_crc32c(0xFFFF_FFFF, &block0_storage[EROFS_SUPER_OFFSET..block_size]);
+    block0_storage[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8].copy_from_slice(&saved_cksum);
     if computed_checksum != stored_checksum {
         return Err(StoreError::invalid_erofs(
             path_buf,

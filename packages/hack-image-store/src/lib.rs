@@ -21,6 +21,9 @@
 //!   [`containerd_runtime::GuestRuntimeTransport`].
 //! - [`runtime`]: Typed `ContainerRuntime` trait decoupling container orchestration from
 //!   `dockerd`, plus a deterministic [`runtime::MockContainerRuntime`] for contract testing.
+//! - [`vmm_plan`]: Deterministic multi-layer EROFS rootfs planner for `hack-vmm` emitting
+//!   verified read-only `virtio-blk` disk attachments and topmost-first OverlayFS `lowerdir`
+//!   device order.
 //! - [`error`]: Contextual, inspectable [`error::StoreError`] and [`error::RuntimeError`] types.
 
 pub mod containerd;
@@ -31,6 +34,7 @@ pub mod index;
 pub mod oci_manifest;
 pub mod runtime;
 pub mod store;
+pub mod vmm_plan;
 
 pub use containerd::{
     ContainerdErofsPlan, ContainerdPlanOptions, DEFAULT_CONTAINER_PATH, DEFAULT_CPU_PERIOD_MICROS,
@@ -56,8 +60,8 @@ pub use erofs::{
 pub use error::{RuntimeError, StoreError};
 pub use index::{
     LAYER_INDEX_SCHEMA_VERSION, LAYER_INDEX_SCHEMA_VERSION_V1, LayerIndex, LayerRecord,
-    format_sha256_digest, is_valid_sha256_hex, layer_index_key, parse_blob_filename,
-    validate_owner_ref, validate_sha256_digest,
+    OciImageRecord, format_sha256_digest, image_index_key, is_valid_sha256_hex, layer_index_key,
+    parse_blob_filename, validate_owner_ref, validate_sha256_digest,
 };
 pub use oci_manifest::{
     DOCKER_IMAGE_CONFIG_MEDIA_TYPE, DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE,
@@ -78,4 +82,8 @@ pub use runtime::{
 pub use store::{
     ErofsLayerStore, GcReport, IngestLayerRequest, IngestLayerResult, InspectedLayer,
     LayerCompression, StoreInspection,
+};
+pub use vmm_plan::{
+    MAX_VMM_ROOTFS_LAYERS, VMM_DISK_FORMAT_RAW, VmmDiskAttachment, VmmOverlayLayerEntry,
+    VmmRootfsPlan, VmmRootfsPlanBuilder, vmm_virtio_blk_device_path,
 };

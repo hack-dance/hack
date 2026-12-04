@@ -77,6 +77,18 @@ pub enum StoreError {
         /// Missing `diff_id`.
         diff_id: String,
     },
+    /// Requested image reference does not exist in the store for the target block size.
+    ImageNotFound {
+        /// Missing image reference.
+        image_ref: String,
+        /// Target EROFS block size label (`"4k"` or `"16k"`).
+        block_size: &'static str,
+    },
+    /// Requested VMM rootfs plan failed validation (e.g. empty layers, ambiguous ref, bounds).
+    InvalidPlan {
+        /// Specific plan validation failure detail.
+        detail: String,
+    },
     /// Requested path inside an EROFS image was not found or had an unexpected entry type.
     EntryNotFound {
         /// Normalized path inside the EROFS image.
@@ -115,6 +127,13 @@ impl StoreError {
     pub(crate) fn invalid_manifest(path: Option<PathBuf>, detail: impl Into<String>) -> Self {
         Self::InvalidManifest {
             path,
+            detail: detail.into(),
+        }
+    }
+
+    /// Construct a VMM rootfs plan validation error.
+    pub(crate) fn invalid_plan(detail: impl Into<String>) -> Self {
+        Self::InvalidPlan {
             detail: detail.into(),
         }
     }
@@ -168,6 +187,18 @@ impl fmt::Display for StoreError {
             }
             Self::LayerNotFound { diff_id } => {
                 write!(f, "layer '{diff_id}' not found in EROFS store")
+            }
+            Self::ImageNotFound {
+                image_ref,
+                block_size,
+            } => {
+                write!(
+                    f,
+                    "image '{image_ref}' (block_size={block_size}) not found in EROFS store"
+                )
+            }
+            Self::InvalidPlan { detail } => {
+                write!(f, "invalid VMM rootfs plan: {detail}")
             }
             Self::EntryNotFound { entry_path } => {
                 write!(f, "entry '{entry_path}' not found in EROFS image")

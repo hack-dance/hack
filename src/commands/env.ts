@@ -22,7 +22,10 @@ import {
 } from "../cli/env-arguments.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
 import { optEnv, optJson, optPath, optProject } from "../cli/options.ts";
-import { resolveRegisteredProjectOption } from "../cli/project-selector.ts";
+import {
+  parseProjectSelectorOption,
+  resolveRegisteredProjectOption,
+} from "../cli/project-selector.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
 import { updateGlobalConfig } from "../lib/config.ts";
@@ -78,11 +81,15 @@ import {
 import { appendHackHostTrustEnvironment } from "../lib/local-ca.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
+import { readNativeConfigInput } from "../lib/native-config-compiler.ts";
 import type { ProjectContext } from "../lib/project.ts";
 import {
+  buildProjectContext,
+  defaultProjectSlugFromPath,
   findProjectContext,
   parseEnvConfigSelection,
   resolveEffectiveProjectName,
+  sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
   assertMachineLocalFileGitPrivate,
@@ -125,6 +132,14 @@ import {
   parseProjectEnvKeyOverride,
   runWithProjectEnvKeyOverride,
 } from "../lib/project-env-key-override.ts";
+import {
+  discoverProjectInputs,
+  inspectProjectInputsAtRoot,
+} from "../lib/project-input-selection.ts";
+import {
+  readProjectsRegistry,
+  selectRegisteredProjectByName,
+} from "../lib/projects-registry.ts";
 import {
   formatSecretStoreDescriptor,
   provisionEncryptedFileKey,
@@ -791,9 +806,11 @@ async function resolveProjectForEnv(opts: {
   }
 
   if (opts.projectOpt !== undefined) {
-    const registered = await resolveRegisteredProjectOption({
-      projectOpt: opts.projectOpt,
-    });
+    const registered =
+      (await registeredNativeFormatEnvProject(opts.projectOpt)) ??
+      (await resolveRegisteredProjectOption({
+        projectOpt: opts.projectOpt,
+      }));
     await assertEnvMigrationFinished(registered);
     return registered;
   }
@@ -801,7 +818,9 @@ async function resolveProjectForEnv(opts: {
   const startDir = opts.pathOpt
     ? resolve(opts.ctx.cwd, opts.pathOpt)
     : opts.ctx.cwd;
-  const project = await findProjectContext(startDir);
+  const project =
+    (await nativeFormatEnvProject(startDir)) ??
+    (await findProjectContext(startDir));
   if (!project) {
     throw new MissingProjectContextError();
   }
@@ -809,8 +828,108 @@ async function resolveProjectForEnv(opts: {
   return project;
 }
 
+/**
+ * Native-format projects keep the same env layers under `.hack/` as Compose
+ * projects (the native engine reads them there), so env commands select them
+ * too (HACK-2904). Their service names come from the native file.
+ */
+const nativeEnvProjects = new WeakMap<
+  ProjectContext,
+  { readonly nativeFile: string }
+>();
+
+/** `--project <name>`: a registered exact root that is native-format. */
+async function registeredNativeFormatEnvProject(
+  projectOpt: string
+): Promise<ProjectContext | null> {
+  const selector = parseProjectSelectorOption({ projectOpt });
+  const match = selectRegisteredProjectByName({
+    projects: (await readProjectsRegistry()).projects,
+    name: selector.name,
+  });
+  if (!match) {
+    return null;
+  }
+  const selected = await inspectProjectInputsAtRoot({
+    projectRoot: match.repoRoot,
+  });
+  return selected.kind === "native" ? nativeEnvProject(selected) : null;
+}
+
+function nativeEnvProject(selected: {
+  readonly projectRoot: string;
+  readonly nativeFile: string;
+}): ProjectContext {
+  const project = buildProjectContext(selected.projectRoot, ".hack");
+  nativeEnvProjects.set(project, { nativeFile: selected.nativeFile });
+  return project;
+}
+
+async function nativeFormatEnvProject(
+  startDir: string
+): Promise<ProjectContext | null> {
+  const selected = await discoverProjectInputs({ startDir });
+  return selected?.kind === "native" ? nativeEnvProject(selected) : null;
+}
+
 async function resolveProjectName(project: ProjectContext): Promise<string> {
+  const native = nativeEnvProjects.get(project);
+  if (native) {
+    const name = (await readNativeEnvDocument(native.nativeFile)).name;
+    return typeof name === "string" && name.trim().length > 0
+      ? sanitizeProjectSlug(name.trim())
+      : defaultProjectSlugFromPath(project.projectRoot);
+  }
   return await resolveEffectiveProjectName(project);
+}
+
+async function readNativeEnvDocument(
+  nativeFile: string
+): Promise<Record<string, unknown>> {
+  const bytes = await readNativeConfigInput({ path: nativeFile });
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return isRecord(parsed) ? parsed : {};
+  } catch {
+    // An unparsable native file is `hack config validate`'s to report; env
+    // commands then know no service names and fall back to the folder name.
+    return {};
+  }
+}
+
+/** Service names for `--service`: Compose services, or a native file's declared workloads. */
+async function envServiceNames(
+  project: ProjectContext
+): Promise<readonly string[]> {
+  const native = nativeEnvProjects.get(project);
+  if (!native) {
+    return await discoverComposeServiceNames({
+      composeFile: project.composeFile,
+    });
+  }
+  const document = await readNativeEnvDocument(native.nativeFile);
+  return [
+    ...new Set([
+      ...(isRecord(document.services) ? Object.keys(document.services) : []),
+      ...(isRecord(document.jobs) ? Object.keys(document.jobs) : []),
+    ]),
+  ].sort((left, right) => left.localeCompare(right));
+}
+
+/**
+ * Whether a mutation uses the YAML env layers. A native-format project has
+ * no legacy `.hack/.env` or keychain path (the native engine reads only the
+ * layers), so its mutations always use the layers; the locked layer
+ * writer creates the default layer on the first one.
+ */
+async function envLayersForMutation(project: ProjectContext): Promise<boolean> {
+  // The locked layer writer creates the default layer on the first write.
+  if (nativeEnvProjects.has(project)) {
+    return true;
+  }
+  return await projectEnvConfigExistsForMutation({
+    projectDir: project.projectDir,
+  });
 }
 
 async function resolveConfiguredSecretStore(input: {
@@ -853,9 +972,7 @@ async function loadModernProjectEnv(input: {
   readonly project: ProjectContext;
   readonly envName: string | null | undefined;
 }): Promise<Awaited<ReturnType<typeof resolveProjectEnvConfig>>> {
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: input.project.composeFile,
-  });
+  const serviceNames = await envServiceNames(input.project);
   const resolved = await resolveProjectEnvConfig({
     projectRoot: input.project.projectRoot,
     projectDir: input.project.projectDir,
@@ -888,9 +1005,7 @@ async function resolveEnvInjection(input: {
     envName: input.envName,
   });
   if (modern) {
-    const serviceNames = await discoverComposeServiceNames({
-      composeFile: input.project.composeFile,
-    });
+    const serviceNames = await envServiceNames(input.project);
     const env = selectProjectEnvValuesForExecutionTarget({
       resolved: modern,
       scopeName: input.serviceName,
@@ -915,9 +1030,7 @@ async function resolveEnvInjection(input: {
     throw new CliUsageError("Unable to resolve project env state.");
   }
 
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: input.project.composeFile,
-  });
+  const serviceNames = await envServiceNames(input.project);
   return {
     env: await adaptEnvForHostExecution({
       env: selectHackEnvValues({
@@ -1048,6 +1161,10 @@ async function maybeMigrateLegacyProjectEnv(input: {
   readonly projectName: string;
   readonly reason: "mutation" | "runtime";
 }): Promise<boolean> {
+  // A native-format project's env is its layers; there is nothing to migrate.
+  if (nativeEnvProjects.has(input.project)) {
+    return false;
+  }
   await assertEnvMigrationFinished(input.project);
   if (
     await projectEnvConfigExists({
@@ -1064,9 +1181,7 @@ async function maybeMigrateLegacyProjectEnv(input: {
     return false;
   }
 
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: input.project.composeFile,
-  });
+  const serviceNames = await envServiceNames(input.project);
 
   if (canPrompt() && input.reason === "runtime") {
     const ok = await confirm({
@@ -1127,9 +1242,7 @@ async function promptForEnvAddInput(input: {
     throw new CliUsageError("Canceled.");
   }
 
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: input.project.composeFile,
-  });
+  const serviceNames = await envServiceNames(input.project);
   const scopeChoice = await select({
     message: "Target scope:",
     options: [
@@ -1205,9 +1318,7 @@ const handleEnvGet: CommandHandlerFor<typeof getSpec> = async ({
     projectOpt: args.options.project,
   });
   const envName = resolveRequestedEnvName({ envOption: args.options.env });
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: project.composeFile,
-  });
+  const serviceNames = await envServiceNames(project);
   const modern = await resolveProjectEnvValue({
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -1247,11 +1358,7 @@ const handleEnvProtect: CommandHandlerFor<typeof protectSpec> = async ({
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
-  if (
-    !(await projectEnvConfigExistsForMutation({
-      projectDir: project.projectDir,
-    }))
-  ) {
+  if (!(await envLayersForMutation(project))) {
     throw new CliUsageError(
       "This command requires YAML env layers. Run hack doctor --migrate-env-config first."
     );
@@ -1536,9 +1643,7 @@ async function loadEnvListMetadata(input: {
     projectDir: input.project.projectDir,
     envName: input.envName,
     fileDiagnostics: true,
-    serviceNames: await discoverComposeServiceNames({
-      composeFile: input.project.composeFile,
-    }),
+    serviceNames: await envServiceNames(input.project),
   };
   if (!input.plaintextValues) {
     return {
@@ -2324,9 +2429,7 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
 
   // A layer entry that is not a usable file is refused here instead of
   // silently selecting the legacy .hack/.env.
-  const modernExists = await projectEnvConfigExistsForMutation({
-    projectDir: project.projectDir,
-  });
+  const modernExists = await envLayersForMutation(project);
   if (modernExists) {
     return await handleEnvAdd({
       ctx,
@@ -2514,9 +2617,7 @@ const handleEnvMaterialize: CommandHandlerFor<typeof materializeSpec> = async ({
   const envName = resolveRequestedEnvName({
     envOption: args.options.env,
   });
-  const serviceNames = await discoverComposeServiceNames({
-    composeFile: project.composeFile,
-  });
+  const serviceNames = await envServiceNames(project);
   // Materialize replaces only `.hack/.env`, so overlay values stay where they are.
   const unmigrated = await findUnmigratedLegacyDotenv({
     projectRoot: project.projectRoot,
@@ -2767,9 +2868,7 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
     envOption: args.options.env,
   });
 
-  const modernExists = await projectEnvConfigExistsForMutation({
-    projectDir: project.projectDir,
-  });
+  const modernExists = await envLayersForMutation(project);
   if (!modernExists) {
     // The legacy .hack/.env has no per-service values: refuse a scope rather
     // than remove the global value. Validate the scope and key before
@@ -2850,7 +2949,9 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
 const handleEnvBackendStatus: CommandHandlerFor<
   typeof backendStatusSpec
 > = async ({ ctx, args }): Promise<number> => {
-  const project = await findProjectContext(ctx.cwd);
+  const project =
+    (await nativeFormatEnvProject(ctx.cwd)) ??
+    (await findProjectContext(ctx.cwd));
   const controlPlane = await readControlPlaneConfig({
     ...(project ? { projectDir: project.projectDir } : {}),
   });

@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use gpui_kit::{Context, Task, div, prelude::*};
 use hack_desktop_core::git_changes::{ChangedFile, Changes, REFUSED};
@@ -18,6 +21,9 @@ pub(crate) struct ChangesPane {
     /// The checkout `result` describes.
     root: Option<PathBuf>,
     result: Option<Result<Changes, &'static str>>,
+    /// The last result for each other checkout read in this window, so
+    /// going back to one shows it while it is read again.
+    earlier: HashMap<PathBuf, Result<Changes, &'static str>>,
     pending: Option<Task<()>>,
     /// Another read was asked for while one ran (after a save, or for
     /// another checkout); it runs when this one ends.
@@ -57,8 +63,13 @@ impl HackApp {
             return;
         }
         if self.changes.root.as_ref() != Some(&root) {
+            if let (Some(old), Some(result)) =
+                (self.changes.root.take(), self.changes.result.take())
+            {
+                self.changes.earlier.insert(old, result);
+            }
+            self.changes.result = self.changes.earlier.remove(&root);
             self.changes.root = Some(root.clone());
-            self.changes.result = None;
         }
         self.changes.pending = Some(cx.spawn(async move |this, cx| {
             let status = cx
@@ -91,7 +102,7 @@ impl HackApp {
         if self.changes.root.as_deref() == Some(root) {
             self.changes.result.as_ref()
         } else {
-            None
+            self.changes.earlier.get(root)
         }
     }
 

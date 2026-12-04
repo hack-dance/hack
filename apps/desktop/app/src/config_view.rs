@@ -875,7 +875,15 @@ impl HackApp {
                 .spawn({
                     let path = path.clone();
                     async move {
-                        let result = Buffer::open(&path, Format::Text);
+                        // Read-only is about the file's role, not its
+                        // format: JSON stays JSON, so it is parsed and
+                        // checked if it later becomes the config Hack reads.
+                        let format = if path.extension().is_some_and(|ext| ext == "json") {
+                            Format::Json
+                        } else {
+                            Format::Text
+                        };
+                        let result = Buffer::open(&path, format);
                         (path, result)
                     }
                 })
@@ -967,6 +975,7 @@ impl HackApp {
             return;
         };
         if !self.live
+            || self.config.viewing.is_some()
             || buffer.format() != Format::Json
             || self.config.kind() != DocKind::Native
             || validate::blocks_save(&self.config.issues)

@@ -1315,9 +1315,10 @@ impl HackApp {
         if to == 2 {
             self.read_env(cx);
         }
-        // The uncommitted tag on Config is the way to the changes list, so
-        // opening Config reads Git status again (files change outside).
-        if to == crate::config_view::TAB {
+        // Opening Config reads Git status again (files change outside), and
+        // so does leaving it: Config can show another checkout than the
+        // selected instance's, and the count and Files marks follow back.
+        if to == crate::config_view::TAB || from == crate::config_view::TAB {
             self.read_changes(cx);
         }
         cx.notify();

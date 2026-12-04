@@ -33,6 +33,18 @@ pub trait BootstrapOps: Send + Sync {
     /// Mount a virtiofs share identified by `tag` at `guest_path`.
     fn mount_virtiofs(&self, tag: &str, guest_path: &Path, readonly: bool) -> io::Result<()>;
 
+    /// Mount a block device (e.g. `/dev/vda`) with filesystem `fstype` (e.g. `"erofs"`) at
+    /// `guest_path`.
+    fn mount_disk(
+        &self,
+        _device: &Path,
+        _guest_path: &Path,
+        _fstype: &str,
+        _readonly: bool,
+    ) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
     /// Configure the guest primary network interface MTU (`576..=65535`).
     fn set_network_mtu(&self, mtu: u16) -> io::Result<()>;
 
@@ -166,23 +178,27 @@ pub fn find_virtiofs_mount(mounts_content: &str, tag: &str) -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `/proc/mounts` already lists `tag` mounted as `virtiofs` at `guest_path`.
-pub fn is_mounted_virtiofs(mounts_content: &str, tag: &str, guest_path: &Path) -> bool {
+/// Returns true if `/proc/mounts` already lists `source` mounted as `fstype` at `guest_path`.
+pub fn is_mounted_fs(mounts_content: &str, source: &str, guest_path: &Path, fstype: &str) -> bool {
     for line in mounts_content.lines() {
         let mut fields = line.split_ascii_whitespace();
-        let (Some(source), Some(target), Some(fstype)) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(src), Some(target), Some(fs)) = (fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        if fstype == "virtiofs"
-            && unescape_proc_mount_field(source) == tag
+        if fs == fstype
+            && unescape_proc_mount_field(src) == source
             && Path::new(&unescape_proc_mount_field(target)) == guest_path
         {
             return true;
         }
     }
     false
+}
+
+/// Returns true if `/proc/mounts` already lists `tag` mounted as `virtiofs` at `guest_path`.
+pub fn is_mounted_virtiofs(mounts_content: &str, tag: &str, guest_path: &Path) -> bool {
+    is_mounted_fs(mounts_content, tag, guest_path, "virtiofs")
 }
 
 /// Select the primary guest network interface deterministically from `/sys/class/net` names.
@@ -231,6 +247,48 @@ pub fn configure_mount(
             }
             Response::BootstrapOk {
                 detail: "mounted".into(),
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::InvalidInput => Response::Invalid {},
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Response::Conflict {},
+        Err(_) => Response::Unknown {},
+    }
+}
+
+/// Handle `Request::MountDisk` (e.g. read-only `erofs` on `/dev/vda` or `/dev/vdb`).
+pub fn mount_disk(
+    ops: &dyn BootstrapOps,
+    mounts: &Mutex<HashMap<String, PathBuf>>,
+    device: &str,
+    guest_path: &str,
+    fstype: &str,
+    readonly: bool,
+) -> Response {
+    let valid_device = device.len() > 5
+        && device.starts_with("/dev/")
+        && !device.bytes().any(|b| b.is_ascii_control())
+        && device
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        && device.split('/').all(|seg| seg != "..");
+    let valid_target = guest_path.starts_with('/')
+        && !guest_path.bytes().any(|b| b.is_ascii_control())
+        && guest_path.split('/').all(|seg| seg != "..");
+    let valid_fs = matches!(fstype, "erofs" | "ext4" | "xfs" | "squashfs" | "iso9660");
+    if !valid_device || !valid_target || !valid_fs {
+        return Response::Invalid {};
+    }
+
+    // Read-only image filesystems always mount with MS_RDONLY.
+    let effective_ro = readonly || matches!(fstype, "erofs" | "squashfs" | "iso9660");
+    let target = PathBuf::from(guest_path);
+    match ops.mount_disk(Path::new(device), &target, fstype, effective_ro) {
+        Ok(()) => {
+            if let Ok(mut table) = mounts.lock() {
+                table.insert(device.to_owned(), target);
+            }
+            Response::BootstrapOk {
+                detail: format!("mounted-{fstype}"),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::InvalidInput => Response::Invalid {},
@@ -348,6 +406,67 @@ impl BootstrapOps for OsBootstrap {
 
     #[cfg(not(target_os = "linux"))]
     fn mount_virtiofs(&self, _tag: &str, _guest_path: &Path, _readonly: bool) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount_disk(
+        &self,
+        device: &Path,
+        guest_path: &Path,
+        fstype: &str,
+        readonly: bool,
+    ) -> io::Result<()> {
+        use std::ffi::CString;
+
+        fs::create_dir_all(guest_path)?;
+        let device_str = device
+            .to_str()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if let Ok(mounts) = read_bounded(Path::new("/proc/mounts"), MAX_CONTROL_FILE_BYTES)
+            && is_mounted_fs(&mounts, device_str, guest_path, fstype)
+        {
+            return Ok(());
+        }
+        let source = CString::new(device.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let target = CString::new(guest_path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let fs_cstr =
+            CString::new(fstype).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let flags: libc::c_ulong = if readonly { libc::MS_RDONLY } else { 0 };
+        // SAFETY: `source`, `target`, and `fs_cstr` are valid NUL-terminated C strings for the
+        // duration of `mount(2)`, and `data` is null.
+        let rc = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                target.as_ptr(),
+                fs_cstr.as_ptr(),
+                flags,
+                std::ptr::null(),
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBUSY)
+            && let Ok(mounts) = read_bounded(Path::new("/proc/mounts"), MAX_CONTROL_FILE_BYTES)
+            && is_mounted_fs(&mounts, device_str, guest_path, fstype)
+        {
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn mount_disk(
+        &self,
+        _device: &Path,
+        _guest_path: &Path,
+        _fstype: &str,
+        _readonly: bool,
+    ) -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
@@ -548,4 +667,97 @@ space\\040tag /mnt/my\\040share virtiofs rw 0 0
         assert!(!constant_time_eq(b"secret", b"secrex"));
         assert!(!constant_time_eq(b"secret", b"secret2"));
     }
+
+    #[test]
+    fn mount_disk_validates_and_enforces_erofs_readonly() {
+        struct RecordingBootstrap {
+            calls: Mutex<Vec<(PathBuf, PathBuf, String, bool)>>,
+        }
+        impl BootstrapOps for RecordingBootstrap {
+            fn mount_virtiofs(&self, _: &str, _: &Path, _: bool) -> io::Result<()> {
+                Ok(())
+            }
+            fn mount_disk(
+                &self,
+                device: &Path,
+                guest_path: &Path,
+                fstype: &str,
+                readonly: bool,
+            ) -> io::Result<()> {
+                self.calls.lock().unwrap().push((
+                    device.to_path_buf(),
+                    guest_path.to_path_buf(),
+                    fstype.to_owned(),
+                    readonly,
+                ));
+                Ok(())
+            }
+            fn set_network_mtu(&self, _: u16) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_resolv_conf(&self, _: &str) -> io::Result<()> {
+                Ok(())
+            }
+            fn register_rosetta(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn read_owner_token(&self) -> io::Result<String> {
+                Ok("tok".into())
+            }
+        }
+
+        let ops = RecordingBootstrap {
+            calls: Mutex::new(Vec::new()),
+        };
+        let mounts = Mutex::new(HashMap::new());
+
+        // EROFS forces readonly=true even if caller passes false.
+        assert_eq!(
+            mount_disk(&ops, &mounts, "/dev/vda", "/mnt/erofs", "erofs", false),
+            Response::BootstrapOk {
+                detail: "mounted-erofs".into()
+            }
+        );
+        let calls = ops.calls.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            (
+                PathBuf::from("/dev/vda"),
+                PathBuf::from("/mnt/erofs"),
+                "erofs".to_owned(),
+                true
+            )
+        );
+        drop(calls);
+
+        // Invalid devices, paths, or filesystems return Invalid without calling ops.
+        assert_eq!(
+            mount_disk(&ops, &mounts, "/etc/passwd", "/mnt/erofs", "erofs", true),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            mount_disk(&ops, &mounts, "/dev/vda", "/mnt/../erofs", "erofs", true),
+            Response::Invalid {}
+        );
+        assert_eq!(
+            mount_disk(&ops, &mounts, "/dev/vda", "/mnt/erofs", "proc", true),
+            Response::Invalid {}
+        );
+        assert_eq!(ops.calls.lock().unwrap().len(), 1);
+
+        let proc_mounts = "/dev/vda /mnt/erofs erofs ro,relatime 0 0\n";
+        assert!(is_mounted_fs(
+            proc_mounts,
+            "/dev/vda",
+            Path::new("/mnt/erofs"),
+            "erofs"
+        ));
+        assert!(!is_mounted_fs(
+            proc_mounts,
+            "/dev/vdb",
+            Path::new("/mnt/erofs"),
+            "erofs"
+        ));
+    }
 }
+

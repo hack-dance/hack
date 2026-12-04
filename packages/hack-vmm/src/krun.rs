@@ -49,6 +49,27 @@ impl KernelFormat {
     }
 }
 
+/// Disk image format values matching `KRUN_DISK_FORMAT_*` in `libkrun.h`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum DiskFormat {
+    /// Raw block image (`KRUN_DISK_FORMAT_RAW = 0`, used for EROFS / ext4 raw images).
+    #[default]
+    Raw = 0,
+    /// QCOW2 copy-on-write disk image (`KRUN_DISK_FORMAT_QCOW2 = 1`).
+    Qcow2 = 1,
+    /// VMDK disk image (`KRUN_DISK_FORMAT_VMDK = 2`).
+    Vmdk = 2,
+}
+
+impl DiskFormat {
+    /// Return the raw `uint32_t` constant expected by `krun_add_disk2`.
+    pub const fn as_raw(self) -> u32 {
+        self as u32
+    }
+}
+
 /// Flag bit for `krun_set_live_resize`: enable live vCPU hotplug growth (up to 16 vCPUs).
 ///
 /// Exported by Hack's patched `smol-machines/libkrun` (`int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags)`).
@@ -120,6 +141,7 @@ pub const OPTIONAL_SYMBOLS: &[&str] = &[
     "krun_set_root_disk_remount",
     "krun_add_disk2",
     "krun_add_virtiofs2",
+    "krun_add_vsock",
     "krun_add_vsock_port",
     "krun_set_env",
     "krun_get_max_vcpus",
@@ -128,6 +150,9 @@ pub const OPTIONAL_SYMBOLS: &[&str] = &[
     "krun_set_control_socket",
     "krun_get_guest_ram",
     "krun_disable_implicit_init",
+    "krun_set_kernel_console",
+    "krun_add_serial_console_default",
+    "krun_add_virtio_console_default",
     "krun_set_snapshot",
     "krun_has_feature",
     "krun_get_last_error",
@@ -316,6 +341,55 @@ pub trait KrunApi: Send + Sync {
         })
     }
 
+    /// Return true when the loaded `libkrun` library exports `krun_set_root`.
+    fn supports_set_root(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_add_disk2`.
+    fn supports_add_disk2(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_root_disk_remount`.
+    fn supports_root_disk_remount(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_disable_implicit_init`.
+    fn supports_disable_implicit_init(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_kernel_console`.
+    fn supports_kernel_console(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_add_serial_console_default`.
+    fn supports_serial_console_default(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_add_virtio_console_default`.
+    fn supports_virtio_console_default(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_add_vsock`.
+    fn supports_add_vsock(&self) -> bool {
+        false
+    }
+
+    /// Attach a virtio-vsock device with optional TSI feature flags (`krun_add_vsock`).
+    ///
+    /// Required by newer `libkrun` builds before calling `krun_add_vsock_port2`.
+    fn add_vsock(&self, _ctx_id: u32, _tsi_features: u32) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_vsock",
+        })
+    }
+
     /// Configure a snapshot directory for fork/restore boot (`krun_set_snapshot`).
     ///
     /// Returns [`VmmError::UnsupportedSymbol`] when the loaded library does not
@@ -324,6 +398,81 @@ pub trait KrunApi: Send + Sync {
         Err(VmmError::UnsupportedSymbol {
             symbol: "krun_set_snapshot",
         })
+    }
+
+    /// Attach a virtio-blk disk image with an explicit [`DiskFormat`] (`krun_add_disk2`).
+    fn add_disk2(
+        &self,
+        _ctx_id: u32,
+        _block_id: &str,
+        _disk_path: &str,
+        _format: DiskFormat,
+        _read_only: bool,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_disk2",
+        })
+    }
+
+    /// Configure root block device remount parameters (`krun_set_root_disk_remount`).
+    fn set_root_disk_remount(
+        &self,
+        _ctx_id: u32,
+        _device: &str,
+        _fstype: Option<&str>,
+        _options: Option<&str>,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_root_disk_remount",
+        })
+    }
+
+    /// Disable `libkrun`'s implicit `/init.krun` wrapper so the kernel executes
+    /// the configured binary directly as PID 1 (`krun_disable_implicit_init`).
+    fn disable_implicit_init(&self, _ctx_id: u32) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_disable_implicit_init",
+        })
+    }
+
+    /// Override the guest kernel console device (`krun_set_kernel_console`, e.g. `"hvc0"`).
+    fn set_kernel_console(&self, _ctx_id: u32, _console: &str) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_kernel_console",
+        })
+    }
+
+    /// Attach a default serial console backed by host file descriptors
+    /// (`krun_add_serial_console_default`).
+    fn add_serial_console_default(
+        &self,
+        _ctx_id: u32,
+        _input_fd: i32,
+        _output_fd: i32,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_serial_console_default",
+        })
+    }
+
+    /// Attach a default virtio-console backed by host file descriptors
+    /// (`krun_add_virtio_console_default`).
+    fn add_virtio_console_default(
+        &self,
+        _ctx_id: u32,
+        _input_fd: i32,
+        _output_fd: i32,
+        _err_fd: i32,
+    ) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_virtio_console_default",
+        })
+    }
+
+    /// Return the thread-local diagnostic string from `krun_get_last_error`, if exported
+    /// and populated.
+    fn get_last_error(&self) -> Option<String> {
+        None
     }
 }
 
@@ -511,6 +660,16 @@ type KrunSetControlSocketFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
 type KrunSetLiveResizeFn = unsafe extern "C" fn(u32, u32) -> i32;
 type KrunGetGuestRamFn = unsafe extern "C" fn(u32, *mut u64, u32, *mut u64) -> i32;
 type KrunSetSnapshotFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
+type KrunAddDisk2Fn = unsafe extern "C" fn(u32, *const c_char, *const c_char, u32, bool) -> i32;
+type KrunSetRootDiskRemountFn =
+    unsafe extern "C" fn(u32, *const c_char, *const c_char, *const c_char) -> i32;
+type KrunDisableImplicitInitFn = unsafe extern "C" fn(u32) -> i32;
+type KrunSetKernelConsoleFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
+type KrunAddSerialConsoleDefaultFn = unsafe extern "C" fn(u32, libc::c_int, libc::c_int) -> i32;
+type KrunAddVirtioConsoleDefaultFn =
+    unsafe extern "C" fn(u32, libc::c_int, libc::c_int, libc::c_int) -> i32;
+type KrunGetLastErrorFn = unsafe extern "C" fn() -> *const c_char;
+type KrunAddVsockFn = unsafe extern "C" fn(u32, u32) -> i32;
 
 fn path_to_c_string(field: &'static str, path: &Path) -> Result<CString, VmmError> {
     let path_str = path
@@ -561,10 +720,9 @@ unsafe fn resolve_optional<F: Copy>(
 /// Dynamically loaded `libkrun` C ABI implementation backed by `libc::dlopen`.
 ///
 /// All required symbols are validated at [`Self::load`] time. Optional
-/// elastic/control/snapshot symbols (`krun_set_control_socket`,
-/// `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are
-/// resolved via `dlsym` when present. The underlying library handle is closed
-/// automatically when this struct is dropped.
+/// elastic/control/snapshot/console symbols are resolved via `dlsym` when
+/// present. The underlying library handle is closed automatically when this
+/// struct is dropped.
 pub struct DlopenKrunApi {
     _handle: DlHandle,
     library_path: PathBuf,
@@ -575,7 +733,10 @@ pub struct DlopenKrunApi {
     f_set_root: Option<KrunSetRootFn>,
     f_set_root_disk: Option<KrunSetRootDiskFn>,
     f_add_disk: KrunAddDiskFn,
+    f_add_disk2: Option<KrunAddDisk2Fn>,
+    f_set_root_disk_remount: Option<KrunSetRootDiskRemountFn>,
     f_add_virtiofs: KrunAddVirtiofsFn,
+    f_add_vsock: Option<KrunAddVsockFn>,
     f_add_vsock_port2: KrunAddVsockPort2Fn,
     f_set_exec: KrunSetExecFn,
     f_set_kernel: KrunSetKernelFn,
@@ -588,6 +749,11 @@ pub struct DlopenKrunApi {
     f_set_live_resize: Option<KrunSetLiveResizeFn>,
     f_get_guest_ram: Option<KrunGetGuestRamFn>,
     f_set_snapshot: Option<KrunSetSnapshotFn>,
+    f_disable_implicit_init: Option<KrunDisableImplicitInitFn>,
+    f_set_kernel_console: Option<KrunSetKernelConsoleFn>,
+    f_add_serial_console_default: Option<KrunAddSerialConsoleDefaultFn>,
+    f_add_virtio_console_default: Option<KrunAddVirtioConsoleDefaultFn>,
+    f_get_last_error: Option<KrunGetLastErrorFn>,
 }
 
 impl DlopenKrunApi {
@@ -607,7 +773,10 @@ impl DlopenKrunApi {
             f_set_root,
             f_set_root_disk,
             f_add_disk,
+            f_add_disk2,
+            f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_vsock,
             f_add_vsock_port2,
             f_set_exec,
             f_set_kernel,
@@ -616,10 +785,6 @@ impl DlopenKrunApi {
             f_set_rlimits,
             f_start_enter,
             f_set_log_level,
-            f_set_control_socket,
-            f_set_live_resize,
-            f_get_guest_ram,
-            f_set_snapshot,
         ) = unsafe {
             (
                 resolve_required::<KrunCreateCtxFn>(&handle, "krun_create_ctx")?,
@@ -628,7 +793,13 @@ impl DlopenKrunApi {
                 resolve_optional::<KrunSetRootFn>(&handle, "krun_set_root")?,
                 resolve_optional::<KrunSetRootDiskFn>(&handle, "krun_set_root_disk")?,
                 resolve_required::<KrunAddDiskFn>(&handle, "krun_add_disk")?,
+                resolve_optional::<KrunAddDisk2Fn>(&handle, "krun_add_disk2")?,
+                resolve_optional::<KrunSetRootDiskRemountFn>(
+                    &handle,
+                    "krun_set_root_disk_remount",
+                )?,
                 resolve_required::<KrunAddVirtiofsFn>(&handle, "krun_add_virtiofs")?,
+                resolve_optional::<KrunAddVsockFn>(&handle, "krun_add_vsock")?,
                 resolve_required::<KrunAddVsockPort2Fn>(&handle, "krun_add_vsock_port2")?,
                 resolve_required::<KrunSetExecFn>(&handle, "krun_set_exec")?,
                 resolve_required::<KrunSetKernelFn>(&handle, "krun_set_kernel")?,
@@ -637,10 +808,40 @@ impl DlopenKrunApi {
                 resolve_required::<KrunSetRlimitsFn>(&handle, "krun_set_rlimits")?,
                 resolve_required::<KrunStartEnterFn>(&handle, "krun_start_enter")?,
                 resolve_required::<KrunSetLogLevelFn>(&handle, "krun_set_log_level")?,
+            )
+        };
+
+        // SAFETY: Optional extension signatures match Hack's patched `libkrun`.
+        let (
+            f_set_control_socket,
+            f_set_live_resize,
+            f_get_guest_ram,
+            f_set_snapshot,
+            f_disable_implicit_init,
+            f_set_kernel_console,
+            f_add_serial_console_default,
+            f_add_virtio_console_default,
+            f_get_last_error,
+        ) = unsafe {
+            (
                 resolve_optional::<KrunSetControlSocketFn>(&handle, "krun_set_control_socket")?,
                 resolve_optional::<KrunSetLiveResizeFn>(&handle, "krun_set_live_resize")?,
                 resolve_optional::<KrunGetGuestRamFn>(&handle, "krun_get_guest_ram")?,
                 resolve_optional::<KrunSetSnapshotFn>(&handle, "krun_set_snapshot")?,
+                resolve_optional::<KrunDisableImplicitInitFn>(
+                    &handle,
+                    "krun_disable_implicit_init",
+                )?,
+                resolve_optional::<KrunSetKernelConsoleFn>(&handle, "krun_set_kernel_console")?,
+                resolve_optional::<KrunAddSerialConsoleDefaultFn>(
+                    &handle,
+                    "krun_add_serial_console_default",
+                )?,
+                resolve_optional::<KrunAddVirtioConsoleDefaultFn>(
+                    &handle,
+                    "krun_add_virtio_console_default",
+                )?,
+                resolve_optional::<KrunGetLastErrorFn>(&handle, "krun_get_last_error")?,
             )
         };
 
@@ -654,7 +855,10 @@ impl DlopenKrunApi {
             f_set_root,
             f_set_root_disk,
             f_add_disk,
+            f_add_disk2,
+            f_set_root_disk_remount,
             f_add_virtiofs,
+            f_add_vsock,
             f_add_vsock_port2,
             f_set_exec,
             f_set_kernel,
@@ -667,6 +871,11 @@ impl DlopenKrunApi {
             f_set_live_resize,
             f_get_guest_ram,
             f_set_snapshot,
+            f_disable_implicit_init,
+            f_set_kernel_console,
+            f_add_serial_console_default,
+            f_add_virtio_console_default,
+            f_get_last_error,
         })
     }
 
@@ -883,6 +1092,34 @@ impl KrunApi for DlopenKrunApi {
         self.f_set_snapshot.is_some()
     }
 
+    fn supports_set_root(&self) -> bool {
+        self.f_set_root.is_some()
+    }
+
+    fn supports_add_disk2(&self) -> bool {
+        self.f_add_disk2.is_some()
+    }
+
+    fn supports_root_disk_remount(&self) -> bool {
+        self.f_set_root_disk_remount.is_some()
+    }
+
+    fn supports_disable_implicit_init(&self) -> bool {
+        self.f_disable_implicit_init.is_some()
+    }
+
+    fn supports_kernel_console(&self) -> bool {
+        self.f_set_kernel_console.is_some()
+    }
+
+    fn supports_serial_console_default(&self) -> bool {
+        self.f_add_serial_console_default.is_some()
+    }
+
+    fn supports_virtio_console_default(&self) -> bool {
+        self.f_add_virtio_console_default.is_some()
+    }
+
     fn set_control_socket(&self, ctx_id: u32, socket_path: &Path) -> Result<(), VmmError> {
         let f = self
             .f_set_control_socket
@@ -987,6 +1224,144 @@ impl KrunApi for DlopenKrunApi {
         let rc = unsafe { f(ctx_id, c_dir.as_ptr()) };
         check_krun_rc("krun_set_snapshot", rc)
     }
+
+    fn add_disk2(
+        &self,
+        ctx_id: u32,
+        block_id: &str,
+        disk_path: &str,
+        format: DiskFormat,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let f = self.f_add_disk2.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_disk2",
+        })?;
+        let c_id = to_c_string("block_id", block_id)?;
+        let c_path = to_c_string("disk_path", disk_path)?;
+        // SAFETY: `f` matches `int32_t krun_add_disk2(uint32_t, const char *, const char *, uint32_t, bool)`
+        // and both C strings live across the call.
+        let rc = unsafe {
+            f(
+                ctx_id,
+                c_id.as_ptr(),
+                c_path.as_ptr(),
+                format.as_raw(),
+                read_only,
+            )
+        };
+        check_krun_rc("krun_add_disk2", rc)
+    }
+
+    fn set_root_disk_remount(
+        &self,
+        ctx_id: u32,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<(), VmmError> {
+        let f = self
+            .f_set_root_disk_remount
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_set_root_disk_remount",
+            })?;
+        let c_device = to_c_string("device", device)?;
+        let c_fstype = fstype.map(|v| to_c_string("fstype", v)).transpose()?;
+        let c_options = options.map(|v| to_c_string("options", v)).transpose()?;
+        let fstype_ptr = c_fstype.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let options_ptr = c_options.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        // SAFETY: `f` matches `int32_t krun_set_root_disk_remount(uint32_t, const char *, const char *, const char *)`;
+        // non-null strings live across the call and NULL is accepted for optional fstype/options.
+        let rc = unsafe { f(ctx_id, c_device.as_ptr(), fstype_ptr, options_ptr) };
+        check_krun_rc("krun_set_root_disk_remount", rc)
+    }
+
+    fn disable_implicit_init(&self, ctx_id: u32) -> Result<(), VmmError> {
+        let f = self
+            .f_disable_implicit_init
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_disable_implicit_init",
+            })?;
+        // SAFETY: `f` matches `int32_t krun_disable_implicit_init(uint32_t)`.
+        let rc = unsafe { f(ctx_id) };
+        check_krun_rc("krun_disable_implicit_init", rc)
+    }
+
+    fn set_kernel_console(&self, ctx_id: u32, console: &str) -> Result<(), VmmError> {
+        let f = self
+            .f_set_kernel_console
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_set_kernel_console",
+            })?;
+        let c_console = to_c_string("console", console)?;
+        // SAFETY: `f` matches `int32_t krun_set_kernel_console(uint32_t, const char *)`
+        // and `c_console` lives across the call.
+        let rc = unsafe { f(ctx_id, c_console.as_ptr()) };
+        check_krun_rc("krun_set_kernel_console", rc)
+    }
+
+    fn add_serial_console_default(
+        &self,
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+    ) -> Result<(), VmmError> {
+        let f = self
+            .f_add_serial_console_default
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_add_serial_console_default",
+            })?;
+        // SAFETY: `f` matches `int32_t krun_add_serial_console_default(uint32_t, int, int)`.
+        // Caller is responsible for passing valid open file descriptors (or -1).
+        let rc = unsafe { f(ctx_id, input_fd, output_fd) };
+        check_krun_rc("krun_add_serial_console_default", rc)
+    }
+
+    fn add_virtio_console_default(
+        &self,
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+        err_fd: i32,
+    ) -> Result<(), VmmError> {
+        let f = self
+            .f_add_virtio_console_default
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_add_virtio_console_default",
+            })?;
+        // SAFETY: `f` matches `int32_t krun_add_virtio_console_default(uint32_t, int, int, int)`.
+        // Caller is responsible for passing valid open file descriptors (or -1).
+        let rc = unsafe { f(ctx_id, input_fd, output_fd, err_fd) };
+        check_krun_rc("krun_add_virtio_console_default", rc)
+    }
+
+    fn supports_add_vsock(&self) -> bool {
+        self.f_add_vsock.is_some()
+    }
+
+    fn add_vsock(&self, ctx_id: u32, tsi_features: u32) -> Result<(), VmmError> {
+        let f = self.f_add_vsock.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_add_vsock",
+        })?;
+        // SAFETY: `f` matches `int32_t krun_add_vsock(uint32_t, uint32_t)`.
+        let rc = unsafe { f(ctx_id, tsi_features) };
+        check_krun_rc("krun_add_vsock", rc)
+    }
+
+    fn get_last_error(&self) -> Option<String> {
+        let f = self.f_get_last_error?;
+        // SAFETY: `f` matches `const char *krun_get_last_error(void)` returning
+        // either NULL or a valid NUL-terminated thread-local diagnostic string.
+        let ptr = unsafe { f() };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `ptr` is non-null and NUL-terminated per libkrun contract.
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .trim()
+            .to_owned();
+        if text.is_empty() { None } else { Some(text) }
+    }
 }
 
 fn sum_guest_ram_region_lengths(regions: &[u64], count: usize) -> u64 {
@@ -1085,6 +1460,37 @@ pub enum KrunCallRecord {
         ctx_id: u32,
         snapshot_dir: PathBuf,
     },
+    AddDisk2 {
+        ctx_id: u32,
+        block_id: String,
+        disk_path: String,
+        format: DiskFormat,
+        read_only: bool,
+    },
+    SetRootDiskRemount {
+        ctx_id: u32,
+        device: String,
+        fstype: Option<String>,
+        options: Option<String>,
+    },
+    DisableImplicitInit {
+        ctx_id: u32,
+    },
+    SetKernelConsole {
+        ctx_id: u32,
+        console: String,
+    },
+    AddSerialConsoleDefault {
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+    },
+    AddVirtioConsoleDefault {
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+        err_fd: i32,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -1096,6 +1502,7 @@ struct MockState {
     unsupported_symbols: BTreeSet<&'static str>,
     configured_ram_mib: BTreeMap<u32, u32>,
     guest_ram_mib: BTreeMap<u32, u64>,
+    last_error: Option<String>,
 }
 
 /// Deterministic in-memory mock implementing [`KrunApi`] for host unit tests.
@@ -1167,6 +1574,15 @@ impl MockKrunApi {
                 state.guest_ram_mib.remove(&ctx_id);
             }
         }
+    }
+
+    /// Override the diagnostic string returned by [`KrunApi::get_last_error`].
+    pub fn set_mock_last_error(&self, message: Option<String>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.last_error = message;
     }
 
     /// Return a snapshot of every recorded call in invocation order.
@@ -1274,6 +1690,7 @@ impl KrunApi for MockKrunApi {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_root")?;
         Self::check_injected(&state, "krun_set_root")?;
         Self::require_live_ctx(&state, "krun_set_root", ctx_id)?;
         state.calls.push(KrunCallRecord::SetRoot {
@@ -1289,6 +1706,7 @@ impl KrunApi for MockKrunApi {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_root_disk")?;
         Self::check_injected(&state, "krun_set_root_disk")?;
         Self::require_live_ctx(&state, "krun_set_root_disk", ctx_id)?;
         state.calls.push(KrunCallRecord::SetRootDisk {
@@ -1506,6 +1924,34 @@ impl KrunApi for MockKrunApi {
         self.is_symbol_supported("krun_set_snapshot")
     }
 
+    fn supports_set_root(&self) -> bool {
+        self.is_symbol_supported("krun_set_root")
+    }
+
+    fn supports_add_disk2(&self) -> bool {
+        self.is_symbol_supported("krun_add_disk2")
+    }
+
+    fn supports_root_disk_remount(&self) -> bool {
+        self.is_symbol_supported("krun_set_root_disk_remount")
+    }
+
+    fn supports_disable_implicit_init(&self) -> bool {
+        self.is_symbol_supported("krun_disable_implicit_init")
+    }
+
+    fn supports_kernel_console(&self) -> bool {
+        self.is_symbol_supported("krun_set_kernel_console")
+    }
+
+    fn supports_serial_console_default(&self) -> bool {
+        self.is_symbol_supported("krun_add_serial_console_default")
+    }
+
+    fn supports_virtio_console_default(&self) -> bool {
+        self.is_symbol_supported("krun_add_virtio_console_default")
+    }
+
     fn set_control_socket(&self, ctx_id: u32, socket_path: &Path) -> Result<(), VmmError> {
         let _ = path_to_c_string("control_socket", socket_path)?;
         let mut state = self
@@ -1569,6 +2015,148 @@ impl KrunApi for MockKrunApi {
             snapshot_dir: snapshot_dir.to_path_buf(),
         });
         Ok(())
+    }
+
+    fn add_disk2(
+        &self,
+        ctx_id: u32,
+        block_id: &str,
+        disk_path: &str,
+        format: DiskFormat,
+        read_only: bool,
+    ) -> Result<(), VmmError> {
+        let _ = to_c_string("block_id", block_id)?;
+        let _ = to_c_string("disk_path", disk_path)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_disk2")?;
+        Self::check_injected(&state, "krun_add_disk2")?;
+        Self::require_live_ctx(&state, "krun_add_disk2", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddDisk2 {
+            ctx_id,
+            block_id: block_id.to_owned(),
+            disk_path: disk_path.to_owned(),
+            format,
+            read_only,
+        });
+        Ok(())
+    }
+
+    fn set_root_disk_remount(
+        &self,
+        ctx_id: u32,
+        device: &str,
+        fstype: Option<&str>,
+        options: Option<&str>,
+    ) -> Result<(), VmmError> {
+        let _ = to_c_string("device", device)?;
+        if let Some(v) = fstype {
+            let _ = to_c_string("fstype", v)?;
+        }
+        if let Some(v) = options {
+            let _ = to_c_string("options", v)?;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_root_disk_remount")?;
+        Self::check_injected(&state, "krun_set_root_disk_remount")?;
+        Self::require_live_ctx(&state, "krun_set_root_disk_remount", ctx_id)?;
+        state.calls.push(KrunCallRecord::SetRootDiskRemount {
+            ctx_id,
+            device: device.to_owned(),
+            fstype: fstype.map(ToOwned::to_owned),
+            options: options.map(ToOwned::to_owned),
+        });
+        Ok(())
+    }
+
+    fn disable_implicit_init(&self, ctx_id: u32) -> Result<(), VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_disable_implicit_init")?;
+        Self::check_injected(&state, "krun_disable_implicit_init")?;
+        Self::require_live_ctx(&state, "krun_disable_implicit_init", ctx_id)?;
+        state
+            .calls
+            .push(KrunCallRecord::DisableImplicitInit { ctx_id });
+        Ok(())
+    }
+
+    fn set_kernel_console(&self, ctx_id: u32, console: &str) -> Result<(), VmmError> {
+        let _ = to_c_string("console", console)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_kernel_console")?;
+        Self::check_injected(&state, "krun_set_kernel_console")?;
+        Self::require_live_ctx(&state, "krun_set_kernel_console", ctx_id)?;
+        state.calls.push(KrunCallRecord::SetKernelConsole {
+            ctx_id,
+            console: console.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn add_serial_console_default(
+        &self,
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+    ) -> Result<(), VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_serial_console_default")?;
+        Self::check_injected(&state, "krun_add_serial_console_default")?;
+        Self::require_live_ctx(&state, "krun_add_serial_console_default", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddSerialConsoleDefault {
+            ctx_id,
+            input_fd,
+            output_fd,
+        });
+        Ok(())
+    }
+
+    fn add_virtio_console_default(
+        &self,
+        ctx_id: u32,
+        input_fd: i32,
+        output_fd: i32,
+        err_fd: i32,
+    ) -> Result<(), VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_add_virtio_console_default")?;
+        Self::check_injected(&state, "krun_add_virtio_console_default")?;
+        Self::require_live_ctx(&state, "krun_add_virtio_console_default", ctx_id)?;
+        state.calls.push(KrunCallRecord::AddVirtioConsoleDefault {
+            ctx_id,
+            input_fd,
+            output_fd,
+            err_fd,
+        });
+        Ok(())
+    }
+
+    fn get_last_error(&self) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.unsupported_symbols.contains("krun_get_last_error") {
+            return None;
+        }
+        state.last_error.clone()
     }
 }
 
@@ -1774,5 +2362,73 @@ mod tests {
         assert!(!arr.ptrs[0].is_null());
         assert!(!arr.ptrs[1].is_null());
         assert!(arr.ptrs[2].is_null());
+    }
+
+    #[test]
+    fn mock_krun_optional_disk2_init_console_and_last_error() {
+        let mock = MockKrunApi::new();
+        assert!(mock.supports_set_root());
+        assert!(mock.supports_add_disk2());
+        assert!(mock.supports_root_disk_remount());
+        assert!(mock.supports_disable_implicit_init());
+        assert!(mock.supports_kernel_console());
+        assert!(mock.supports_serial_console_default());
+        assert!(mock.supports_virtio_console_default());
+
+        let ctx = mock.krun_create_ctx().unwrap();
+        mock.add_disk2(ctx, "erofs0", "/tmp/layer.erofs", DiskFormat::Raw, true)
+            .unwrap();
+        mock.set_root_disk_remount(ctx, "/dev/vda", Some("erofs"), Some("ro"))
+            .unwrap();
+        mock.disable_implicit_init(ctx).unwrap();
+        mock.set_kernel_console(ctx, "hvc0").unwrap();
+        mock.add_serial_console_default(ctx, 0, 1).unwrap();
+        mock.add_virtio_console_default(ctx, 0, 1, 2).unwrap();
+
+        mock.set_mock_last_error(Some("hvf entitlement missing".to_owned()));
+        assert_eq!(
+            mock.get_last_error().as_deref(),
+            Some("hvf entitlement missing")
+        );
+
+        mock.disable_optional_symbol("krun_disable_implicit_init");
+        assert!(!mock.supports_disable_implicit_init());
+        let err = mock.disable_implicit_init(ctx).unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::UnsupportedSymbol {
+                symbol: "krun_disable_implicit_init"
+            }
+        ));
+
+        mock.disable_optional_symbol("krun_add_disk2");
+        assert!(!mock.supports_add_disk2());
+        assert!(matches!(
+            mock.add_disk2(ctx, "d", "/tmp/d", DiskFormat::Qcow2, false),
+            Err(VmmError::UnsupportedSymbol {
+                symbol: "krun_add_disk2"
+            })
+        ));
+
+        mock.disable_optional_symbol("krun_get_last_error");
+        assert_eq!(mock.get_last_error(), None);
+
+        let calls = mock.calls();
+        assert!(calls.contains(&KrunCallRecord::AddDisk2 {
+            ctx_id: ctx,
+            block_id: "erofs0".to_owned(),
+            disk_path: "/tmp/layer.erofs".to_owned(),
+            format: DiskFormat::Raw,
+            read_only: true,
+        }));
+        assert!(calls.contains(&KrunCallRecord::DisableImplicitInit { ctx_id: ctx }));
+        assert!(calls.contains(&KrunCallRecord::AddVirtioConsoleDefault {
+            ctx_id: ctx,
+            input_fd: 0,
+            output_fd: 1,
+            err_fd: 2,
+        }));
+
+        mock.krun_free_ctx(ctx).unwrap();
     }
 }

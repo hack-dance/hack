@@ -357,6 +357,12 @@ macro_rules! field_doc {
     (count) => {
         "Number of paths successfully revalidated/invalidated."
     };
+    (device) => {
+        "Absolute guest block device path (e.g. /dev/vda)."
+    };
+    (fstype) => {
+        "Allowlisted block filesystem type (erofs, ext4, xfs, squashfs, iso9660)."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -430,7 +436,9 @@ messages!(Request,1;
     /// Stop and remove a bridged Unix socket (v2, requires `CAP_SOCKETS`).
     22=>RemoveSocket{guest_path:Directory},
     /// Revalidate/invalidate guest dentries for changed paths under a mount (v2, requires `CAP_FS_NOTIFY`).
-    23=>InvalidatePaths{mount_tag:MountTag,paths:PathList}
+    23=>InvalidatePaths{mount_tag:MountTag,paths:PathList},
+    /// Mount a virtio-blk disk device at `guest_path` with `fstype` (v2, requires `CAP_BOOTSTRAP`).
+    24=>MountDisk{device:BlockDevice,guest_path:Directory,fstype:FsType,readonly:Flag}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -496,6 +504,7 @@ impl Request {
             Self::MemoryStats {} | Self::MemoryReclaim { .. } => CAP_MEMORY,
             Self::Shutdown { .. } | Self::SyncClock { .. } => CAP_POWER,
             Self::ConfigureMount { .. }
+            | Self::MountDisk { .. }
             | Self::ConfigureNetwork { .. }
             | Self::EnableRosetta { .. }
             | Self::VerifyOwner { .. } => CAP_BOOTSTRAP,

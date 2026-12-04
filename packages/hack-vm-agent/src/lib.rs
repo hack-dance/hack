@@ -13,22 +13,24 @@ use bootstrap::{BootstrapOps, OsBootstrap};
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, Frame, Handle, MAX_FRAME, MAX_JOBS, Request, Response, client::Exchange,
-    negotiate, read_frame, write_frame,
+    ALL_CAPABILITIES, Frame, Handle, MAX_FRAME, MAX_JOBS, Request, Response, negotiate, read_frame,
+    write_frame,
 };
 use jobs::Job;
 use sockets::{OsSocketOps, SocketManager, SocketOps};
 use std::{
     collections::HashMap,
-    fs, io,
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsFd, AsRawFd, BorrowedFd},
         unix::{
             fs::MetadataExt,
             net::{UnixListener, UnixStream},
         },
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -40,6 +42,12 @@ use system::{OsSystem, SystemOps};
 
 /// Capabilities advertised by this guest agent when protocol version >= 2 is negotiated.
 pub const AGENT_CAPABILITIES: u64 = ALL_CAPABILITIES;
+
+/// Default guest `AF_VSOCK` listening port used when running as PID 1 / `--init`.
+pub const DEFAULT_VSOCK_PORT: u32 = 5000;
+
+/// Maximum bytes returned by `--read-file` helper mode (matches `hack-vm-protocol` `Bytes` bound).
+const MAX_READ_FILE_BYTES: u64 = 32 * 1024;
 
 #[derive(Default)]
 struct Registry {
@@ -218,6 +226,21 @@ impl Agent {
                     *readonly,
                 );
             }
+            MountDisk {
+                device,
+                guest_path,
+                fstype,
+                readonly,
+            } => {
+                return bootstrap::mount_disk(
+                    self.bootstrap.as_ref(),
+                    &self.mounts,
+                    device,
+                    guest_path,
+                    fstype,
+                    *readonly,
+                );
+            }
             ConfigureNetwork {
                 mtu,
                 nameservers,
@@ -335,10 +358,121 @@ impl Agent {
     }
 }
 
-/// Serve a single accepted client stream until peer disconnect, protocol violation, or shutdown.
-pub fn serve_connection(stream: UnixStream, agent: &Agent) {
-    let mut io = Exchange {
-        stream: &stream,
+/// Poll-based deadline-bounded stream I/O adapter working over any connected
+/// stream socket descriptor (`AF_UNIX` or Linux `AF_VSOCK`).
+struct FdExchange<'a> {
+    fd: BorrowedFd<'a>,
+    deadline: Instant,
+}
+
+impl FdExchange<'_> {
+    fn transfer(&self, events: i16, op: impl Fn() -> isize) -> io::Result<usize> {
+        loop {
+            let remaining = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(io::ErrorKind::TimedOut)?;
+            let mut pfd = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events,
+                revents: 0,
+            };
+            let ms = remaining
+                .as_nanos()
+                .div_ceil(1_000_000)
+                .min(i32::MAX as u128) as i32;
+            // SAFETY: `self.fd` is a live borrowed socket fd and `pfd` is a valid single-element array.
+            let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let n = op();
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                return Err(err);
+            }
+        }
+    }
+}
+
+impl Read for FdExchange<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let ptr = buf.as_mut_ptr();
+        // SAFETY: `buf` remains exclusively borrowed for the duration of `recv`.
+        self.transfer(libc::POLLIN, || unsafe {
+            libc::recv(
+                self.fd.as_raw_fd(),
+                ptr.cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        })
+    }
+}
+
+impl Write for FdExchange<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(target_vendor = "apple")]
+        let buf = {
+            let mut low: libc::c_int = 0;
+            let mut len = std::mem::size_of_val(&low) as libc::socklen_t;
+            // SAFETY: `self.fd` is live and `low`/`len` are valid writable out-parameters.
+            let status = unsafe {
+                libc::getsockopt(
+                    self.fd.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDLOWAT,
+                    (&mut low as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            let limit = if status == 0 { low.max(1) as usize } else { 1 };
+            &buf[..buf.len().min(limit)]
+        };
+        // SAFETY: `buf` is valid readable memory and `self.fd` stays live across `send`.
+        self.transfer(libc::POLLOUT, || unsafe {
+            libc::send(
+                self.fd.as_raw_fd(),
+                buf.as_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serve a single accepted client socket descriptor (`AF_UNIX` or `AF_VSOCK`)
+/// until peer disconnect, protocol violation, or shutdown.
+pub fn serve_fd(fd: BorrowedFd<'_>, agent: &Agent) {
+    let mut io = FdExchange {
+        fd,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     let Ok(Frame {
@@ -419,20 +553,26 @@ pub fn serve_connection(stream: UnixStream, agent: &Agent) {
     }
 }
 
-/// Run the supervisor thread and accept loop for `listener` until `Shutdown` is triggered.
-pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<()> {
-    listener.set_nonblocking(true)?;
-    let supervisor = agent.clone();
-    let supervisor_handle = thread::Builder::new().spawn(move || {
+/// Serve a single accepted client stream until peer disconnect, protocol violation, or shutdown.
+pub fn serve_connection(stream: UnixStream, agent: &Agent) {
+    serve_fd(stream.as_fd(), agent);
+}
+
+fn spawn_job_supervisor(agent: Arc<Agent>) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().spawn(move || {
         loop {
-            let mut jobs = supervisor
+            let guard = agent
+                .jobs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut jobs = agent
                 .work
-                .wait_while(supervisor.jobs.lock().unwrap(), |registry| {
-                    !supervisor.is_shutting_down()
+                .wait_while(guard, |registry| {
+                    !agent.is_shutting_down()
                         && !registry.live.values().flatten().any(Job::needs_refresh)
                 })
-                .unwrap();
-            if supervisor.is_shutting_down() {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if agent.is_shutting_down() {
                 break;
             }
             for job in jobs.live.values_mut().flatten() {
@@ -441,7 +581,20 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
             drop(jobs);
             thread::sleep(Duration::from_millis(5));
         }
-    })?;
+    })
+}
+
+fn wait_for_peers_drain(peers: &AtomicUsize, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while peers.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Run the supervisor thread and accept loop for `listener` until `Shutdown` is triggered.
+pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let supervisor_handle = spawn_job_supervisor(agent.clone())?;
     let peers = Arc::new(AtomicUsize::new(0));
     while !agent.is_shutting_down() {
         let mut pfd = libc::pollfd {
@@ -480,47 +633,491 @@ pub fn serve_listener(listener: UnixListener, agent: Arc<Agent>) -> io::Result<(
         if peers.load(Ordering::Relaxed) >= 16 {
             continue;
         }
-        peers.fetch_add(1, Ordering::Relaxed);
+        peers.fetch_add(1, Ordering::AcqRel);
         let active = peers.clone();
         let agent = agent.clone();
         if thread::Builder::new()
             .spawn(move || {
                 serve_connection(stream, &agent);
-                active.fetch_sub(1, Ordering::Relaxed);
+                active.fetch_sub(1, Ordering::AcqRel);
             })
             .is_err()
         {
-            peers.fetch_sub(1, Ordering::Relaxed);
+            peers.fetch_sub(1, Ordering::AcqRel);
         }
     }
     agent.work.notify_all();
     let _ = supervisor_handle.join();
+    wait_for_peers_drain(&peers, Duration::from_millis(50));
     Ok(())
 }
 
-/// Entrypoint for the production guest agent binary.
-pub fn run() -> io::Result<()> {
-    let socket = std::env::args_os()
-        .nth(1)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let agent = Arc::new(Agent::from_proc(Arc::new(OsSystem))?);
-    let parent = std::path::Path::new(&socket)
-        .parent()
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let meta = fs::symlink_metadata(parent)?;
-    // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o777 != 0o700 {
-        return Err(io::ErrorKind::PermissionDenied.into());
+/// Bind a Linux `AF_VSOCK` stream listener on `(VMADDR_CID_ANY, port)` and serve
+/// `hack-vm-protocol` v2 connections until `Shutdown` is triggered.
+#[cfg(target_os = "linux")]
+pub fn serve_vsock_port(port: u32, agent: Arc<Agent>) -> io::Result<()> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    if port == 0 || port == u32::MAX {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    // Single-threaded startup. An inherited SIG_IGN would auto-reap children.
-    // SAFETY: Setting SIGCHLD disposition to SIG_DFL is async-signal-safe at startup.
-    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+    // SAFETY: `socket(2)` creates a fresh nonblocking cloexec AF_VSOCK stream socket.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_VSOCK,
+            libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        )
+    };
+    if raw < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: Single-threaded startup; restore previous umask immediately after bind.
-    let previous = unsafe { libc::umask(0o177) };
-    let bound = UnixListener::bind(&socket);
-    unsafe { libc::umask(previous) };
-    let listener = bound?;
-    serve_listener(listener, agent)
+    // SAFETY: `raw` is a newly created valid fd owned exclusively by `listener`.
+    let listener = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::sockaddr_vm` is a C POD struct valid when zero-initialized.
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
+    addr.svm_cid = libc::VMADDR_CID_ANY;
+    addr.svm_port = port;
+    // SAFETY: `listener` is live and `addr` has size `size_of::<sockaddr_vm>()`.
+    if unsafe {
+        libc::bind(
+            listener.as_raw_fd(),
+            (&addr as *const libc::sockaddr_vm).cast(),
+            std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `listener` is a bound stream socket.
+    if unsafe { libc::listen(listener.as_raw_fd(), 16) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let supervisor_handle = spawn_job_supervisor(agent.clone())?;
+    let peers = Arc::new(AtomicUsize::new(0));
+    while !agent.is_shutting_down() {
+        let mut pfd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `listener` owns `pfd.fd` and `pfd` is a valid single-element array.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // SAFETY: `listener` is a valid listening AF_VSOCK socket; null peer address is allowed.
+        let conn_raw = unsafe {
+            libc::accept4(
+                listener.as_raw_fd(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                libc::SOCK_CLOEXEC,
+            )
+        };
+        if conn_raw < 0 {
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            continue;
+        }
+        // SAFETY: `conn_raw` is a newly accepted valid fd owned exclusively by `conn_fd`.
+        let conn_fd = unsafe { OwnedFd::from_raw_fd(conn_raw) };
+        if peers.load(Ordering::Relaxed) >= 16 {
+            continue;
+        }
+        peers.fetch_add(1, Ordering::AcqRel);
+        let active = peers.clone();
+        let agent = agent.clone();
+        if thread::Builder::new()
+            .spawn(move || {
+                serve_fd(conn_fd.as_fd(), &agent);
+                active.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            peers.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    agent.work.notify_all();
+    let _ = supervisor_handle.join();
+    wait_for_peers_drain(&peers, Duration::from_millis(50));
+    Ok(())
 }
+
+/// Bind a Linux `AF_VSOCK` stream listener (unsupported on non-Linux hosts).
+#[cfg(not(target_os = "linux"))]
+pub fn serve_vsock_port(_port: u32, _agent: Arc<Agent>) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// Parsed runtime startup mode for the `hack-vm-agent` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMode {
+    /// Listen on Linux `AF_VSOCK` port (e.g. PID 1 `/init` or `--vsock-port <port>`).
+    Vsock {
+        /// Guest vsock port to bind on `VMADDR_CID_ANY`.
+        port: u32,
+        /// Mount minimal `/proc`, `/sys`, `/dev`, `/run`, `/tmp` best-effort before listening.
+        init_mounts: bool,
+    },
+    /// Listen on a Unix domain socket in an owner-only `0o700` directory.
+    UnixSocket {
+        /// Unix socket filesystem path to bind.
+        path: PathBuf,
+        /// Mount minimal guest pseudo-filesystems best-effort before listening.
+        init_mounts: bool,
+    },
+    /// Bounded read-only file helper (`hack-vm-agent --read-file <abs_path>`) for
+    /// verifying mounted EROFS/virtiofs files inside minimal rootfs images without BusyBox.
+    ReadFile {
+        /// Absolute path to read (up to 32 KiB).
+        path: PathBuf,
+    },
+}
+
+fn parse_vsock_port(raw: &str) -> io::Result<u32> {
+    let port: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid vsock port"))?;
+    if port == 0 || port == u32::MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "vsock port must be in 1..=u32::MAX-1",
+        ));
+    }
+    Ok(port)
+}
+
+/// Resolve [`AgentMode`] from CLI arguments (excluding `argv[0]`), optional
+/// `HACK_AGENT_VSOCK_PORT` / `HACK_AGENT_INIT` environment values, and current PID.
+pub fn parse_agent_mode(
+    args: &[OsString],
+    vsock_env: Option<&str>,
+    init_env: Option<&str>,
+    pid: u32,
+) -> io::Result<AgentMode> {
+    let mut init_mounts = pid == 1
+        || init_env.is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        });
+    let mut vsock_port: Option<u32> = match vsock_env {
+        Some(v) if !v.trim().is_empty() => Some(parse_vsock_port(v)?),
+        _ => None,
+    };
+    let mut unix_socket: Option<PathBuf> = None;
+
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--read-file" {
+            let Some(path_arg) = args.get(idx + 1) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing path after --read-file",
+                ));
+            };
+            return Ok(AgentMode::ReadFile {
+                path: PathBuf::from(path_arg),
+            });
+        } else if arg == "--init" {
+            init_mounts = true;
+            idx += 1;
+        } else if arg == "--vsock-port" {
+            let Some(port_arg) = args.get(idx + 1) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "missing port after --vsock-port",
+                ));
+            };
+            let port_str = port_arg
+                .to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 port"))?;
+            vsock_port = Some(parse_vsock_port(port_str)?);
+            idx += 2;
+        } else if let Some(raw_str) = arg.to_str()
+            && let Some(rest) = raw_str.strip_prefix("--vsock-port=")
+        {
+            vsock_port = Some(parse_vsock_port(rest)?);
+            idx += 1;
+        } else if unix_socket.is_none() {
+            unix_socket = Some(PathBuf::from(arg));
+            idx += 1;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected extra argument",
+            ));
+        }
+    }
+
+    if let Some(path) = unix_socket {
+        return Ok(AgentMode::UnixSocket { path, init_mounts });
+    }
+    if let Some(port) = vsock_port {
+        return Ok(AgentMode::Vsock { port, init_mounts });
+    }
+    if init_mounts {
+        return Ok(AgentMode::Vsock {
+            port: DEFAULT_VSOCK_PORT,
+            init_mounts: true,
+        });
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "expected Unix socket path, --vsock-port <port>, or --init",
+    ))
+}
+
+/// Read up to 32 KiB from an absolute guest path (rejecting `..` traversal) and
+/// return its raw bytes.
+pub fn read_bounded_guest_file(path: &Path) -> io::Result<Vec<u8>> {
+    let raw_str = path
+        .to_str()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    if !raw_str.starts_with('/') || raw_str.split('/').any(|seg| seg == "..") {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let file = File::open(path)?;
+    let mut out = Vec::new();
+    file.take(MAX_READ_FILE_BYTES).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+/// Best-effort early mount of `/proc`, `/sys`, `/dev`, `/run`, and `/tmp` when
+/// running as PID 1 (`/init`) inside a minimal Linux microVM rootfs.
+#[cfg(target_os = "linux")]
+pub fn mount_pid1_filesystems() {
+    use std::ffi::CStr;
+
+    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 5] = [
+        (
+            c"proc",
+            c"/proc",
+            c"proc",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        ),
+        (
+            c"sysfs",
+            c"/sys",
+            c"sysfs",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        ),
+        (c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID),
+        (c"tmpfs", c"/run", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV),
+        (c"tmpfs", c"/tmp", c"tmpfs", libc::MS_NOSUID | libc::MS_NODEV),
+    ];
+
+    for (src, dst, fstype, flags) in specs {
+        if let Ok(dst_str) = dst.to_str() {
+            let _ = fs::create_dir_all(dst_str);
+        }
+        // SAFETY: `src`, `dst`, and `fstype` are static NUL-terminated C strings;
+        // `data` is null. Failures (e.g. EBUSY when already mounted by kernel or
+        // init.krun) are intentionally ignored because these mounts are best-effort.
+        unsafe {
+            let _ = libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                fstype.as_ptr(),
+                flags,
+                std::ptr::null(),
+            );
+        }
+    }
+    let _ = fs::create_dir_all("/mnt");
+    let _ = fs::create_dir_all("/etc");
+}
+
+/// No-op on non-Linux hosts.
+#[cfg(not(target_os = "linux"))]
+pub fn mount_pid1_filesystems() {}
+
+/// Flush buffers and power off a Linux microVM cleanly when exiting as PID 1 so
+/// the kernel does not panic with `Attempted to kill init`.
+#[cfg(target_os = "linux")]
+fn poweroff_if_pid1() {
+    if std::process::id() == 1 {
+        // Give the vsock transport a brief moment to deliver the ShuttingDown FIN
+        // before PSCI SYSTEM_OFF tears down the vCPUs.
+        thread::sleep(Duration::from_millis(15));
+        // SAFETY: `sync(2)` and `reboot(LINUX_REBOOT_CMD_POWER_OFF)` take no
+        // pointer arguments and cleanly power off the guest when running as PID 1.
+        unsafe {
+            libc::sync();
+            let _ = libc::reboot(libc::LINUX_REBOOT_CMD_POWER_OFF);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn poweroff_if_pid1() {}
+
+/// Entrypoint for the production guest agent binary.
+pub fn run() -> io::Result<()> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let vsock_env = std::env::var("HACK_AGENT_VSOCK_PORT").ok();
+    let init_env = std::env::var("HACK_AGENT_INIT").ok();
+    let mode = parse_agent_mode(
+        &args,
+        vsock_env.as_deref(),
+        init_env.as_deref(),
+        std::process::id(),
+    )?;
+
+    match mode {
+        AgentMode::ReadFile { path } => {
+            let bytes = read_bounded_guest_file(&path)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&bytes)?;
+            stdout.flush()
+        }
+        AgentMode::Vsock { port, init_mounts } => {
+            if init_mounts {
+                mount_pid1_filesystems();
+            }
+            let agent = Arc::new(Agent::from_proc(Arc::new(OsSystem))?);
+            // Single-threaded startup. An inherited SIG_IGN would auto-reap children.
+            // SAFETY: Setting SIGCHLD disposition to SIG_DFL is async-signal-safe at startup.
+            if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            let res = serve_vsock_port(port, agent.clone());
+            if agent.is_shutting_down() {
+                poweroff_if_pid1();
+            }
+            res
+        }
+        AgentMode::UnixSocket { path, init_mounts } => {
+            if init_mounts {
+                mount_pid1_filesystems();
+            }
+            let agent = Arc::new(Agent::from_proc(Arc::new(OsSystem))?);
+            let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            let meta = fs::symlink_metadata(parent)?;
+            // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
+            if !meta.is_dir()
+                || meta.uid() != unsafe { libc::geteuid() }
+                || meta.mode() & 0o777 != 0o700
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            // Single-threaded startup. An inherited SIG_IGN would auto-reap children.
+            // SAFETY: Setting SIGCHLD disposition to SIG_DFL is async-signal-safe at startup.
+            if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: Single-threaded startup; restore previous umask immediately after bind.
+            let previous = unsafe { libc::umask(0o177) };
+            let bound = UnixListener::bind(&path);
+            unsafe { libc::umask(previous) };
+            let listener = bound?;
+            let res = serve_listener(listener, agent.clone());
+            if agent.is_shutting_down() {
+                poweroff_if_pid1();
+            }
+            res
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_agent_mode_supports_pid1_vsock_env_unix_socket_and_read_file() {
+        // PID 1 with no args defaults to vsock port 5000 + init mounts.
+        assert_eq!(
+            parse_agent_mode(&[], None, None, 1).unwrap(),
+            AgentMode::Vsock {
+                port: DEFAULT_VSOCK_PORT,
+                init_mounts: true,
+            }
+        );
+        // Non-PID-1 with --init defaults to vsock port 5000 + init mounts.
+        assert_eq!(
+            parse_agent_mode(&os_args(&["--init"]), None, None, 42).unwrap(),
+            AgentMode::Vsock {
+                port: DEFAULT_VSOCK_PORT,
+                init_mounts: true,
+            }
+        );
+        // Env HACK_AGENT_VSOCK_PORT + HACK_AGENT_INIT=1.
+        assert_eq!(
+            parse_agent_mode(&[], Some("5123"), Some("1"), 42).unwrap(),
+            AgentMode::Vsock {
+                port: 5123,
+                init_mounts: true,
+            }
+        );
+        // Explicit --vsock-port flag overrides env.
+        assert_eq!(
+            parse_agent_mode(&os_args(&["--vsock-port", "6000"]), Some("5000"), None, 42).unwrap(),
+            AgentMode::Vsock {
+                port: 6000,
+                init_mounts: false,
+            }
+        );
+        // Backward-compatible positional Unix socket path.
+        assert_eq!(
+            parse_agent_mode(&os_args(&["/run/hack/agent.sock"]), None, None, 42).unwrap(),
+            AgentMode::UnixSocket {
+                path: PathBuf::from("/run/hack/agent.sock"),
+                init_mounts: false,
+            }
+        );
+        // --read-file helper mode.
+        assert_eq!(
+            parse_agent_mode(&os_args(&["--read-file", "/mnt/erofs/hello.txt"]), None, None, 42)
+                .unwrap(),
+            AgentMode::ReadFile {
+                path: PathBuf::from("/mnt/erofs/hello.txt"),
+            }
+        );
+        // Reject invalid ports and missing args.
+        assert!(parse_agent_mode(&[], None, None, 42).is_err());
+        assert!(parse_agent_mode(&os_args(&["--vsock-port", "0"]), None, None, 42).is_err());
+        assert!(parse_agent_mode(&os_args(&["--read-file"]), None, None, 42).is_err());
+    }
+
+    #[test]
+    fn read_bounded_guest_file_reads_valid_file_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "hack-vm-agent-readfile-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("probe.txt");
+        fs::write(&file, b"hello-erofs-probe").unwrap();
+
+        let bytes = read_bounded_guest_file(&file).unwrap();
+        assert_eq!(bytes, b"hello-erofs-probe");
+        assert!(read_bounded_guest_file(Path::new("relative/path")).is_err());
+        assert!(read_bounded_guest_file(Path::new("/tmp/../etc/passwd")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+

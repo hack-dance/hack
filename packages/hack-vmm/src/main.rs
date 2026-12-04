@@ -1,11 +1,16 @@
 //! `hack-vmm` CLI for version reporting, `libkrun` ABI inspection, `VmConfig`
-//! validation, pure-Rust initramfs building, and microVM boot/dry-run readiness.
+//! validation, pure-Rust initramfs building, minimal rootfs staging, and
+//! microVM boot/dry-run/live probe orchestration.
 
 use hack_vmm::{
     CRATE_VERSION, VmmError,
-    config::{UmaskGuard, VmConfig, VmmLauncher, evaluate_boot_readiness},
+    config::{VmConfig, evaluate_boot_readiness},
     initramfs::{AgentInitramfsSpec, build_agent_initramfs},
-    krun::{DlopenKrunApi, KrunApi},
+    krun::DlopenKrunApi,
+    live_boot::{
+        DEFAULT_BOOT_TIMEOUT, DEFAULT_EROFS_DEVICE, DEFAULT_SHUTDOWN_TIMEOUT, ErofsVerifySpec,
+        LiveBootOptions, LiveBootRunner, run_vmm_worker, stage_minimal_rootfs,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -14,6 +19,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
 /// Upper bound on config files read by `validate-config` and `boot` (1 MiB).
@@ -38,11 +44,26 @@ enum Command {
         owner_token: Option<String>,
         json: bool,
     },
+    StageRootfs {
+        agent: PathBuf,
+        out_dir: PathBuf,
+        owner_token: Option<String>,
+        json: bool,
+    },
     Boot {
         config: PathBuf,
         libkrun: PathBuf,
         dry_run: bool,
+        probe_and_exit: bool,
+        verify_erofs: Option<ErofsVerifySpec>,
+        console_log: Option<PathBuf>,
+        timeout_ms: Option<u64>,
         json: bool,
+    },
+    InternalVmmWorker {
+        config: PathBuf,
+        libkrun: PathBuf,
+        console_log: Option<PathBuf>,
     },
 }
 
@@ -65,6 +86,110 @@ struct ValidationSummary {
     shares: usize,
     vsock_bridges: usize,
     share_umask_octal: String,
+}
+
+fn parse_boot_flags<I>(
+    subcommand: &str,
+    default_probe_and_exit: bool,
+    mut iter: I,
+) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut config: Option<PathBuf> = None;
+    let mut libkrun: Option<PathBuf> = None;
+    let mut dry_run = false;
+    let mut probe_and_exit = default_probe_and_exit;
+    let mut verify_erofs_args: Option<(String, String)> = None;
+    let mut erofs_device = DEFAULT_EROFS_DEVICE.to_owned();
+    let mut console_log: Option<PathBuf> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--config'".to_owned())?;
+                config = Some(PathBuf::from(val));
+            }
+            "--libkrun" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                libkrun = Some(PathBuf::from(val));
+            }
+            "--dry-run" => {
+                if default_probe_and_exit {
+                    return Err("'--dry-run' is not supported for 'probe-boot'".to_owned());
+                }
+                dry_run = true;
+            }
+            "--probe-and-exit" => probe_and_exit = true,
+            "--verify-erofs" => {
+                let mount_point = iter
+                    .next()
+                    .ok_or_else(|| "missing <mount_point> after '--verify-erofs'".to_owned())?;
+                let rel_path = iter
+                    .next()
+                    .ok_or_else(|| "missing <rel_path> after '--verify-erofs <mount_point>'".to_owned())?;
+                verify_erofs_args = Some((mount_point, rel_path));
+            }
+            "--erofs-device" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing device path after '--erofs-device'".to_owned())?;
+                erofs_device = val;
+            }
+            "--console-log" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--console-log'".to_owned())?;
+                console_log = Some(PathBuf::from(val));
+            }
+            "--timeout-ms" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing milliseconds after '--timeout-ms'".to_owned())?;
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+                if parsed == 0 {
+                    return Err("'--timeout-ms' must be greater than zero".to_owned());
+                }
+                timeout_ms = Some(parsed);
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown flag for '{subcommand}': {other}")),
+        }
+    }
+
+    if dry_run && probe_and_exit {
+        return Err("'--dry-run' and '--probe-and-exit' are mutually exclusive".to_owned());
+    }
+    if verify_erofs_args.is_some() && !probe_and_exit {
+        return Err("'--verify-erofs' requires '--probe-and-exit' (or 'probe-boot')".to_owned());
+    }
+
+    let config =
+        config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
+    let libkrun =
+        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    let verify_erofs = verify_erofs_args.map(|(mount_point, rel_path)| {
+        ErofsVerifySpec::new(mount_point, rel_path).with_device(erofs_device)
+    });
+
+    Ok(Command::Boot {
+        config,
+        libkrun,
+        dry_run,
+        probe_and_exit,
+        verify_erofs,
+        console_log,
+        timeout_ms,
+        json,
+    })
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -165,11 +290,52 @@ where
                 json,
             })
         }
-        "boot" => {
+        "stage-rootfs" => {
+            let mut agent: Option<PathBuf> = None;
+            let mut out_dir: Option<PathBuf> = None;
+            let mut owner_token: Option<String> = None;
+            let mut json = false;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--agent" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--agent'".to_owned())?;
+                        agent = Some(PathBuf::from(val));
+                    }
+                    "--out-dir" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing directory after '--out-dir'".to_owned())?;
+                        out_dir = Some(PathBuf::from(val));
+                    }
+                    "--owner-token" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing token after '--owner-token'".to_owned())?;
+                        owner_token = Some(val);
+                    }
+                    "--json" => json = true,
+                    other => return Err(format!("unknown flag for 'stage-rootfs': {other}")),
+                }
+            }
+            let agent = agent
+                .ok_or_else(|| "required flag '--agent <path>' was not provided".to_owned())?;
+            let out_dir = out_dir
+                .ok_or_else(|| "required flag '--out-dir <dir>' was not provided".to_owned())?;
+            Ok(Command::StageRootfs {
+                agent,
+                out_dir,
+                owner_token,
+                json,
+            })
+        }
+        "boot" => parse_boot_flags("boot", false, iter),
+        "probe-boot" => parse_boot_flags("probe-boot", true, iter),
+        "--internal-vmm-worker" => {
             let mut config: Option<PathBuf> = None;
             let mut libkrun: Option<PathBuf> = None;
-            let mut dry_run = false;
-            let mut json = false;
+            let mut console_log: Option<PathBuf> = None;
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "--config" => {
@@ -184,20 +350,25 @@ where
                             .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
                         libkrun = Some(PathBuf::from(val));
                     }
-                    "--dry-run" => dry_run = true,
-                    "--json" => json = true,
-                    other => return Err(format!("unknown flag for 'boot': {other}")),
+                    "--console-log" => {
+                        let val = iter
+                            .next()
+                            .ok_or_else(|| "missing path after '--console-log'".to_owned())?;
+                        console_log = Some(PathBuf::from(val));
+                    }
+                    other => {
+                        return Err(format!("unknown flag for '--internal-vmm-worker': {other}"));
+                    }
                 }
             }
             let config = config
                 .ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
             let libkrun = libkrun
                 .ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
-            Ok(Command::Boot {
+            Ok(Command::InternalVmmWorker {
                 config,
                 libkrun,
-                dry_run,
-                json,
+                console_log,
             })
         }
         other => Err(format!("unknown subcommand '{other}'")),
@@ -243,7 +414,9 @@ fn usage() -> &'static str {
      \x20 hack-vmm inspect-abi --libkrun <path>\n\
      \x20 hack-vmm validate-config --config <path>\n\
      \x20 hack-vmm build-initramfs --agent <path> --out <path> [--gzip] [--owner-token <tok>] [--json]\n\
-     \x20 hack-vmm boot --config <path> --libkrun <path> [--dry-run] [--json]\n"
+     \x20 hack-vmm stage-rootfs --agent <path> --out-dir <dir> [--owner-token <tok>] [--json]\n\
+     \x20 hack-vmm boot --config <path> --libkrun <path> [--dry-run] [--probe-and-exit] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \x20 hack-vmm probe-boot --config <path> --libkrun <path> [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n"
 }
 
 fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
@@ -338,11 +511,42 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
                 ))
             }
         }
+        Command::StageRootfs {
+            agent,
+            out_dir,
+            owner_token,
+            json,
+        } => {
+            let report = stage_minimal_rootfs(&agent, &out_dir, owner_token.as_deref())?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                    context: "serializing stage-rootfs report",
+                    reason: err.to_string(),
+                })?;
+                Ok((format!("{text}\n"), ExitCode::SUCCESS))
+            } else {
+                Ok((
+                    format!(
+                        "staged {} (init={}, bytes={}, elf={}, owner_token={})\n",
+                        report.root_dir.display(),
+                        report.init_path.display(),
+                        report.agent_bytes,
+                        report.is_elf,
+                        report.has_owner_token
+                    ),
+                    ExitCode::SUCCESS,
+                ))
+            }
+        }
         Command::Boot {
             config,
             libkrun,
             dry_run,
-            json: _json,
+            probe_and_exit,
+            verify_erofs,
+            console_log,
+            timeout_ms,
+            json,
         } => {
             let cfg = load_and_validate_config(&config)?;
             if dry_run {
@@ -368,27 +572,61 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
                 return Ok((format!("{text}\n"), code));
             }
 
-            let api = DlopenKrunApi::load(&libkrun)?;
-            let report = evaluate_boot_readiness(&cfg, api.inspect_symbols(), &config, false)?;
-            if !report.ready {
-                let missing: Vec<String> = report
-                    .features
-                    .iter()
-                    .filter(|f| !f.satisfied)
-                    .map(|f| format!("{} ({})", f.feature, f.symbol))
-                    .collect();
-                return Err(VmmError::invalid_input(
-                    "libkrun",
+            if probe_and_exit {
+                let options = LiveBootOptions {
+                    config_path: config,
+                    libkrun_path: libkrun,
+                    timeout: timeout_ms
+                        .map(Duration::from_millis)
+                        .unwrap_or(DEFAULT_BOOT_TIMEOUT),
+                    shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+                    console_log,
+                    verify_erofs,
+                    probe_and_exit: true,
+                };
+                let report = LiveBootRunner::new().run_probe(&options)?;
+                if json {
+                    let text =
+                        serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                            context: "serializing live boot probe report",
+                            reason: err.to_string(),
+                        })?;
+                    return Ok((format!("{text}\n"), ExitCode::SUCCESS));
+                }
+                let erofs_line = report
+                    .erofs_verify
+                    .as_ref()
+                    .map(|e| {
+                        format!(
+                            " erofs={}({:.1}ms mount, {:.1}ms read, {}B)",
+                            e.guest_path, e.mount_ms, e.read_ms, e.bytes_read
+                        )
+                    })
+                    .unwrap_or_default();
+                return Ok((
                     format!(
-                        "loaded libkrun is missing symbols required by enabled config features: {}",
-                        missing.join(", ")
+                        "ready=true proto=v{} caps=0x{:x} kernel={} hello={:.1}ms ready={:.1}ms total={:.1}ms{}\n",
+                        report.protocol_version,
+                        report.negotiated_capabilities,
+                        report.facts.kernel,
+                        report.spawn_to_hello_ms,
+                        report.spawn_to_ready_ms,
+                        report.total_ms,
+                        erofs_line
                     ),
+                    ExitCode::SUCCESS,
                 ));
             }
 
-            let _umask = UmaskGuard::apply(cfg.share_umask);
-            let ctx_id = VmmLauncher::new().configure(&api, &cfg)?;
-            api.krun_start_enter(ctx_id)?;
+            run_vmm_worker(&config, &libkrun, console_log.as_deref())?;
+            Ok((String::new(), ExitCode::SUCCESS))
+        }
+        Command::InternalVmmWorker {
+            config,
+            libkrun,
+            console_log,
+        } => {
+            run_vmm_worker(&config, &libkrun, console_log.as_deref())?;
             Ok((String::new(), ExitCode::SUCCESS))
         }
     }
@@ -480,6 +718,24 @@ mod tests {
         );
         assert_eq!(
             parse_args([
+                "stage-rootfs".to_owned(),
+                "--agent".to_owned(),
+                "/tmp/hack-vm-agent".to_owned(),
+                "--out-dir".to_owned(),
+                "/tmp/rootfs".to_owned(),
+                "--owner-token".to_owned(),
+                "tok-9".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::StageRootfs {
+                agent: PathBuf::from("/tmp/hack-vm-agent"),
+                out_dir: PathBuf::from("/tmp/rootfs"),
+                owner_token: Some("tok-9".to_owned()),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
                 "boot".to_owned(),
                 "--config".to_owned(),
                 "/tmp/vm.json".to_owned(),
@@ -492,7 +748,58 @@ mod tests {
                 config: PathBuf::from("/tmp/vm.json"),
                 libkrun: PathBuf::from("/tmp/libkrun.dylib"),
                 dry_run: true,
+                probe_and_exit: false,
+                verify_erofs: None,
+                console_log: None,
+                timeout_ms: None,
                 json: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "probe-boot".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--verify-erofs".to_owned(),
+                "/mnt/erofs".to_owned(),
+                "etc/os-release".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vdb".to_owned(),
+                "--console-log".to_owned(),
+                "/tmp/console.log".to_owned(),
+                "--timeout-ms".to_owned(),
+                "8000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::Boot {
+                config: PathBuf::from("/tmp/vm.json"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+                dry_run: false,
+                probe_and_exit: true,
+                verify_erofs: Some(
+                    ErofsVerifySpec::new("/mnt/erofs", "etc/os-release").with_device("/dev/vdb")
+                ),
+                console_log: Some(PathBuf::from("/tmp/console.log")),
+                timeout_ms: Some(8000),
+                json: true,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "--internal-vmm-worker".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--console-log".to_owned(),
+                "/tmp/c.log".to_owned(),
+            ]),
+            Ok(Command::InternalVmmWorker {
+                config: PathBuf::from("/tmp/vm.json"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+                console_log: Some(PathBuf::from("/tmp/c.log")),
             })
         );
         assert!(parse_args(["inspect-abi".to_owned()]).is_err());
@@ -513,7 +820,63 @@ mod tests {
             ])
             .is_err()
         );
+        assert!(
+            parse_args([
+                "boot".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--dry-run".to_owned(),
+                "--probe-and-exit".to_owned(),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_args([
+                "boot".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--verify-erofs".to_owned(),
+                "/mnt/erofs".to_owned(),
+                "hello.txt".to_owned(),
+            ])
+            .is_err()
+        );
         assert!(parse_args(["bogus".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn stage_rootfs_cli_creates_minimal_rootfs_and_json_report() {
+        let dir = env::temp_dir().join(format!(
+            "hack-vmm-cli-stage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let agent = dir.join("hack-vm-agent");
+        fs::write(&agent, b"\x7fELF-static-musl-agent").unwrap();
+        let out_dir = dir.join("staged");
+
+        let (stdout, code) = run_command(Command::StageRootfs {
+            agent,
+            out_dir: out_dir.clone(),
+            owner_token: Some("stage-tok".to_owned()),
+            json: true,
+        })
+        .expect("stage-rootfs --json must succeed");
+        assert_eq!(code, ExitCode::SUCCESS);
+        let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(parsed["is_elf"], true);
+        assert_eq!(parsed["has_owner_token"], true);
+        assert!(out_dir.join("init").is_file());
+        assert!(out_dir.join("mnt").is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -639,6 +1002,10 @@ mod tests {
             config: cfg_path.clone(),
             libkrun: PathBuf::from("/nonexistent/hack-vmm/libkrun.dylib"),
             dry_run: true,
+            probe_and_exit: false,
+            verify_erofs: None,
+            console_log: None,
+            timeout_ms: None,
             json: true,
         })
         .expect_err("missing libkrun must fail");

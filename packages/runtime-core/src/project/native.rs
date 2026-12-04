@@ -178,10 +178,15 @@ pub struct RouteIntent {
 ///
 /// `Ok(None)` means the project declares no routing at all. Every other shape
 /// refuses with `native_graph_subset`: more than one route, another hostname,
-/// an alias (authored or derived from `oauth`), an `open` preference (authored or
-/// worktree-local), a branch
-/// instance, an HTTPS upstream, an inactive or job target, or a resolution that
-/// is absent or disagrees with the plan. Pure: no provider, DNS or TLS effect.
+/// an alias (authored or derived from `oauth`), an `open` preference (authored
+/// or worktree-local), a branch instance, an HTTPS upstream, an inactive or job
+/// target, or a missing resolution.
+///
+/// `plan` and `resolution` must come from the same compiler call, as
+/// [`review_route`] supplies them. The checks catch a pair that disagrees on
+/// the route's name, service, port, protocol or hostname kind, but two plans
+/// that differ only in their project origin accept each other's resolution;
+/// the caller's review identity binds that. Pure: no provider, DNS or TLS effect.
 pub fn route_intent(
     plan: &Plan,
     resolution: Option<&RoutingResolution>,

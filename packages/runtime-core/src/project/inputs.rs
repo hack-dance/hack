@@ -559,6 +559,26 @@ pub fn compile_scoped_normalized(
     )
 }
 
+/// Re-verify the bound original Compose file on disk against `expected_compose_sha256`
+/// without repeating full planning/compilation. Used when normalized compilation runs
+/// before foreground owner publication and must confirm the original Compose input has
+/// not changed before admitting graph effects.
+pub fn verify_normalized_original_compose(
+    compiled: &ScopedExecutionInputs,
+    expected_compose_sha256: &str,
+) -> Result<(), CandidateError> {
+    let plan = &compiled.executable.review.plan;
+    let path = source::resolve(&plan.source, &plan.source, &plan.compose_file, false)?;
+    let original = source::read_compose(&path)?;
+    if format!("{:x}", crate::Hex(Sha256::digest(&original))) != expected_compose_sha256 {
+        return Err(error(
+            "execution_plan_changed",
+            "Original Compose input changed after normalized review.",
+        ));
+    }
+    Ok(())
+}
+
 fn compile_inner(
     candidate: &Candidate,
     options: PlanOptions<'_>,

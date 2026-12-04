@@ -823,6 +823,18 @@ pub(super) fn wait_for_image_fence(
     )
 }
 
+/// Non-blocking shared image fence for the warm fast path: if reclaim/build holds
+/// the exclusive fence, returns `Ok(None)` so the caller falls back to full CLI wait.
+pub(super) fn try_image_fence(
+    candidate: &Candidate,
+) -> Result<Option<impl Drop + use<>>, CandidateError> {
+    match image_fence(candidate, libc::LOCK_SH) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(error) if error.code == "provider_busy" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Refuse to stop the engine while a build operation is admitted. The caller holds the
 /// provider lease, which prevents further build admission while it stops the engine.
 pub(super) fn require_no_active_build(candidate: &Candidate) -> Result<(), CandidateError> {

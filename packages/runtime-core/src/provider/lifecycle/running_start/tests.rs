@@ -113,7 +113,12 @@ impl Home {
 
     fn check(&self) -> Result<(), CandidateError> {
         let lease = state::Lock::acquire(&root(&self.candidate)).unwrap();
-        verify_trees(&self.candidate, &self.owner, &lease)
+        verify_trees(&self.candidate, &self.owner, &lease, true)
+    }
+
+    fn check_read_only(&self) -> Result<(), CandidateError> {
+        let lease = state::Lock::acquire(&root(&self.candidate)).unwrap();
+        verify_trees(&self.candidate, &self.owner, &lease, false)
     }
 
     /// Content proofs the check ran: zero means the cheap witness path was taken.
@@ -169,6 +174,18 @@ fn a_running_pool_without_a_witness_proves_its_trees_by_content_and_records_one(
     // Later commands of the same provider hash nothing.
     assert_eq!(home.proofs().unwrap(), 0);
     assert_eq!(home.proofs().unwrap(), 0);
+}
+
+#[test]
+fn read_only_tree_verification_writes_no_witness() {
+    let home = Home::new("read-only-no-witness");
+    assert!(home.witness().is_none());
+    assert!(!home.witness_path().exists());
+    let before = tree_witness::content_proofs();
+    home.check_read_only().unwrap();
+    assert_eq!(tree_witness::content_proofs() - before, 3);
+    assert!(home.witness().is_none());
+    assert!(!home.witness_path().exists());
 }
 
 #[test]
@@ -639,7 +656,7 @@ fn a_fifo_at_the_witness_path_is_refused_without_blocking() {
         let candidate = Candidate::discover(&directory).unwrap();
         let lease = state::Lock::acquire(&root(&candidate)).unwrap();
         let before = tree_witness::content_proofs();
-        let result = verify_trees(&candidate, &owner, &lease);
+        let result = verify_trees(&candidate, &owner, &lease, true);
         let _ = sender.send((result, tree_witness::content_proofs() - before));
     });
     let (result, proofs) = receiver

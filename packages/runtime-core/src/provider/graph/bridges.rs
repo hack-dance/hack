@@ -342,15 +342,105 @@ fn inspect_targets(
     inspect_targets_scoped(candidate, engine, run, services, None)
 }
 
-fn inspect_targets_scoped(
+struct TargetRecordContext<'a> {
+    receipt: &'a Receipt,
+    networks: &'a BTreeMap<String, Option<Value>>,
+    boot: &'a str,
+    ready_scoped: bool,
+}
+
+#[derive(Default)]
+struct TargetAccumulator {
+    endpoints: BTreeMap<String, GuestEndpoint>,
+    port_endpoints: BTreeMap<String, GuestEndpoint>,
+    pids: BTreeMap<String, u32>,
+    pending_ports: bool,
+}
+
+impl TargetAccumulator {
+    fn record_service(
+        &mut self,
+        ctx: &TargetRecordContext<'_>,
+        resource: &Resource,
+        value: &Value,
+        observation: Observation,
+    ) -> Result<(), CandidateError> {
+        let service = resource.key.as_str();
+        self.pending_ports |= ctx.ready_scoped
+            && !resource.loopback_ports.is_empty()
+            && observation
+                == (Observation::Running {
+                    health: Health::Starting,
+                });
+        if ctx.ready_scoped
+            && !ctx
+                .receipt
+                .readiness
+                .get(service)
+                .is_some_and(|goal| observation.satisfies(*goal))
+        {
+            return Ok(());
+        }
+        if !matches!(observation, Observation::Running { .. })
+            || endpoint_network(ctx.receipt, value, ctx.networks)?.is_none()
+        {
+            return Ok(());
+        }
+        let scope = endpoints::EndpointScope {
+            receipt: ctx.receipt,
+            boot: ctx.boot,
+            service,
+        };
+        if observation
+            == (Observation::Running {
+                health: Health::Healthy,
+            })
+            && let Some(probe) = ctx.receipt.probes.get(service)
+        {
+            self.endpoints.insert(
+                service.to_owned(),
+                endpoints::resolve_attached(value, ctx.networks, probe.config.port, &scope)?,
+            );
+        }
+        if matches!(
+            observation,
+            Observation::Running {
+                health: Health::Healthy | Health::None
+            }
+        ) {
+            for port in &resource.loopback_ports {
+                self.port_endpoints.insert(
+                    port_endpoint_key(service, port.target),
+                    endpoints::resolve_attached(value, ctx.networks, port.target, &scope)?,
+                );
+            }
+        }
+        if let Some(pid) = value["State"]["Pid"]
+            .as_u64()
+            .filter(|p| (2..=i32::MAX as u64).contains(p))
+        {
+            self.pids.insert(service.to_owned(), pid as u32);
+        }
+        Ok(())
+    }
+
+    fn apply_to(self, targets: &mut Targets) {
+        targets.endpoints = self.endpoints;
+        targets.port_endpoints = self.port_endpoints;
+        targets.pids = self.pids;
+        targets.pending_ports = self.pending_ports;
+    }
+}
+
+fn load_admitted_targets(
     candidate: &Candidate,
     engine: &impl Inspection,
     run: &str,
-    services: &std::collections::BTreeSet<&str>,
+    services: &BTreeSet<&str>,
     ready_service: Option<(&str, &str)>,
-) -> Result<Targets, CandidateError> {
+) -> Result<(Targets, bool), CandidateError> {
     let (receipt, root) = load_at(directory(candidate, run)?, run, engine.incarnation())?;
-    let mut targets = Targets {
+    let targets = Targets {
         receipt,
         endpoints: BTreeMap::new(),
         port_endpoints: BTreeMap::new(),
@@ -375,98 +465,17 @@ fn inspect_targets_scoped(
         }
         None => receipt.phase == "ready-observed",
     };
-    if !admitted
-        || root.join("state.pending").exists()
-        || root.join("state.pending").is_symlink()
-        || startup::require_dependency_rebind_complete(&root, receipt).is_err()
-    {
-        return Ok(targets);
-    }
-    let networks = inspect_selected_networks(engine, receipt, services)?;
-    let boot = engine.boot_id()?;
-    let mut endpoints = BTreeMap::new();
-    let mut port_endpoints = BTreeMap::new();
-    let mut pids = BTreeMap::new();
-    for service in services {
-        let Some(resource) = receipt
-            .resources
-            .get(&format!("container:{service}"))
-            .filter(|r| r.kind == Kind::Container && r.key == *service && r.id.is_some())
-        else {
-            continue;
-        };
-        let Some(value) = inspect_resource(engine, receipt, resource)? else {
-            continue;
-        };
-        let observation = probes::observe(engine, receipt, service, &value)?;
-        targets.pending_ports |= ready_service.is_some()
-            && !resource.loopback_ports.is_empty()
-            && observation
-                == (Observation::Running {
-                    health: Health::Starting,
-                });
-        if ready_service.is_some()
-            && !receipt
-                .readiness
-                .get(*service)
-                .is_some_and(|goal| observation.satisfies(*goal))
-        {
-            continue;
-        }
-        if !matches!(observation, Observation::Running { .. })
-            || endpoint_network(receipt, &value, &networks)?.is_none()
-        {
-            continue;
-        }
-        let scope = endpoints::EndpointScope {
-            receipt,
-            boot,
-            service,
-        };
-        if observation
-            == (Observation::Running {
-                health: Health::Healthy,
-            })
-            && let Some(probe) = receipt.probes.get(*service)
-        {
-            endpoints.insert(
-                (*service).to_owned(),
-                endpoints::resolve_attached(&value, &networks, probe.config.port, &scope)?,
-            );
-        }
-        if matches!(
-            observation,
-            Observation::Running {
-                health: Health::Healthy | Health::None
-            }
-        ) {
-            for port in &resource.loopback_ports {
-                port_endpoints.insert(
-                    port_endpoint_key(service, port.target),
-                    endpoints::resolve_attached(&value, &networks, port.target, &scope)?,
-                );
-            }
-        }
-        if let Some(pid) = value["State"]["Pid"]
-            .as_u64()
-            .filter(|p| (2..=i32::MAX as u64).contains(p))
-        {
-            pids.insert((*service).to_owned(), pid as u32);
-        }
-    }
-    targets.endpoints = endpoints;
-    targets.port_endpoints = port_endpoints;
-    targets.pids = pids;
-    Ok(targets)
+    let ready = admitted
+        && !root.join("state.pending").exists()
+        && !root.join("state.pending").is_symlink()
+        && startup::require_dependency_rebind_complete(&root, receipt).is_ok();
+    Ok((targets, ready))
 }
 
-/// Do not make an established publisher depend on the identity of a network
-/// that only belongs to an incomplete extension.
-fn inspect_selected_networks(
-    engine: &impl Inspection,
-    receipt: &Receipt,
+fn selected_network_resources<'a>(
+    receipt: &'a Receipt,
     services: &BTreeSet<&str>,
-) -> Result<BTreeMap<String, Option<Value>>, CandidateError> {
+) -> Vec<(&'a str, &'a Resource)> {
     let selected = services
         .iter()
         .filter_map(|name| receipt.resources.get(&format!("container:{name}")))
@@ -482,8 +491,338 @@ fn inspect_selected_networks(
                     .as_ref()
                     .is_none_or(|keys| keys.contains(&resource.key))
         })
-        .map(|(key, resource)| Ok((key.clone(), inspect_resource(engine, receipt, resource)?)))
+        .map(|(key, resource)| (key.as_str(), resource))
         .collect()
+}
+
+fn selected_container_resources<'a>(
+    receipt: &'a Receipt,
+    services: &BTreeSet<&'a str>,
+) -> Vec<(&'a str, &'a Resource)> {
+    services
+        .iter()
+        .filter_map(|service| {
+            let resource = receipt
+                .resources
+                .get(&format!("container:{service}"))
+                .filter(|r| r.kind == Kind::Container && r.key == *service && r.id.is_some())?;
+            Some((*service, resource))
+        })
+        .collect()
+}
+
+fn inspect_targets_scoped_serial(
+    candidate: &Candidate,
+    engine: &impl Inspection,
+    run: &str,
+    services: &BTreeSet<&str>,
+    ready_service: Option<(&str, &str)>,
+) -> Result<Targets, CandidateError> {
+    let (mut targets, ready) =
+        load_admitted_targets(candidate, engine, run, services, ready_service)?;
+    if !ready {
+        return Ok(targets);
+    }
+    let acc = {
+        let receipt = &targets.receipt;
+        let networks = selected_network_resources(receipt, services)
+            .into_iter()
+            .map(|(key, resource)| {
+                Ok((key.to_owned(), inspect_resource(engine, receipt, resource)?))
+            })
+            .collect::<Result<BTreeMap<_, _>, CandidateError>>()?;
+        let boot = engine.boot_id()?;
+        let ctx = TargetRecordContext {
+            receipt,
+            networks: &networks,
+            boot,
+            ready_scoped: ready_service.is_some(),
+        };
+        let mut acc = TargetAccumulator::default();
+        for (service, resource) in selected_container_resources(receipt, services) {
+            let Some(value) = inspect_resource(engine, receipt, resource)? else {
+                continue;
+            };
+            let observation = probes::observe(engine, receipt, service, &value)?;
+            acc.record_service(&ctx, resource, &value, observation)?;
+        }
+        acc
+    };
+    acc.apply_to(&mut targets);
+    Ok(targets)
+}
+
+enum TargetFetchTask<'a> {
+    Network {
+        index: usize,
+        resource: &'a Resource,
+    },
+    Container {
+        index: usize,
+        resource: &'a Resource,
+    },
+    ProbeExec {
+        index: usize,
+        service: &'a str,
+    },
+    ProbeStatus {
+        index: usize,
+        container_id: &'a str,
+    },
+}
+
+enum TargetFetchOutcome {
+    Network(usize, Result<Option<Value>, CandidateError>),
+    Container(usize, Result<Option<Value>, CandidateError>),
+    ProbeExec(usize, Result<Option<Value>, CandidateError>),
+    ProbeStatus(usize, Result<Option<String>, CandidateError>),
+}
+
+fn run_target_fetch_task(
+    engine: &(impl Inspection + Sync),
+    receipt: &Receipt,
+    task: &TargetFetchTask<'_>,
+) -> TargetFetchOutcome {
+    match *task {
+        TargetFetchTask::Network { index, resource } => {
+            TargetFetchOutcome::Network(index, inspect_resource(engine, receipt, resource))
+        }
+        TargetFetchTask::Container { index, resource } => {
+            TargetFetchOutcome::Container(index, inspect_resource(engine, receipt, resource))
+        }
+        TargetFetchTask::ProbeExec { index, service } => {
+            TargetFetchOutcome::ProbeExec(index, probes::exec(engine, receipt, service))
+        }
+        TargetFetchTask::ProbeStatus {
+            index,
+            container_id,
+        } => TargetFetchOutcome::ProbeStatus(index, engine.probe_status(container_id)),
+    }
+}
+
+/// Inspect bridge target networks, containers, and probe state.
+///
+/// When `parallel` is true, flattens all read-only Docker HTTP GETs (selected
+/// networks, selected containers, plus probe exec and status archive reads for
+/// probed services with an active `exec_id`) into bounded concurrent waves of
+/// [`crate::project::execution::MAX_WAVE_CONCURRENCY`]. Results are reassembled
+/// in deterministic network-then-service order with identical fail-closed error
+/// precedence to [`inspect_targets_scoped_serial`].
+fn inspect_targets_scoped_parallel(
+    candidate: &Candidate,
+    engine: &(impl Inspection + Sync),
+    run: &str,
+    services: &BTreeSet<&str>,
+    ready_service: Option<(&str, &str)>,
+    parallel: bool,
+) -> Result<Targets, CandidateError> {
+    if !parallel {
+        return inspect_targets_scoped_serial(candidate, engine, run, services, ready_service);
+    }
+    let (mut targets, ready) =
+        load_admitted_targets(candidate, engine, run, services, ready_service)?;
+    if !ready {
+        return Ok(targets);
+    }
+    let acc = {
+        let receipt = &targets.receipt;
+        let network_resources = selected_network_resources(receipt, services);
+        let container_resources = selected_container_resources(receipt, services);
+        let mut tasks = Vec::with_capacity(network_resources.len() + container_resources.len() * 3);
+        for (index, &(_, resource)) in network_resources.iter().enumerate() {
+            tasks.push(TargetFetchTask::Network { index, resource });
+        }
+        for (index, &(service, resource)) in container_resources.iter().enumerate() {
+            tasks.push(TargetFetchTask::Container { index, resource });
+            if receipt
+                .probes
+                .get(service)
+                .is_some_and(|probe| probe.exec_id.is_some())
+                && let Some(container_id) = resource.id.as_deref()
+            {
+                tasks.push(TargetFetchTask::ProbeExec { index, service });
+                tasks.push(TargetFetchTask::ProbeStatus {
+                    index,
+                    container_id,
+                });
+            }
+        }
+        let mut network_results: Vec<Option<Result<Option<Value>, CandidateError>>> =
+            (0..network_resources.len()).map(|_| None).collect();
+        let mut container_results: Vec<Option<Result<Option<Value>, CandidateError>>> =
+            (0..container_resources.len()).map(|_| None).collect();
+        let mut exec_results: Vec<Option<Result<Option<Value>, CandidateError>>> =
+            (0..container_resources.len()).map(|_| None).collect();
+        let mut sample_results: Vec<Option<Result<Option<String>, CandidateError>>> =
+            (0..container_resources.len()).map(|_| None).collect();
+
+        for chunk in tasks.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+            let outcomes: Vec<TargetFetchOutcome> = if chunk.len() == 1 {
+                vec![run_target_fetch_task(engine, receipt, &chunk[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|task| {
+                            scope.spawn(move || run_target_fetch_task(engine, receipt, task))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .zip(chunk.iter())
+                        .map(|(handle, task)| {
+                            handle.join().unwrap_or_else(|_| {
+                                let failure = error(
+                                    "graph_inspect",
+                                    "Bridge target inspection worker terminated unexpectedly.",
+                                );
+                                match *task {
+                                    TargetFetchTask::Network { index, .. } => {
+                                        TargetFetchOutcome::Network(index, Err(failure))
+                                    }
+                                    TargetFetchTask::Container { index, .. } => {
+                                        TargetFetchOutcome::Container(index, Err(failure))
+                                    }
+                                    TargetFetchTask::ProbeExec { index, .. } => {
+                                        TargetFetchOutcome::ProbeExec(index, Err(failure))
+                                    }
+                                    TargetFetchTask::ProbeStatus { index, .. } => {
+                                        TargetFetchOutcome::ProbeStatus(index, Err(failure))
+                                    }
+                                }
+                            })
+                        })
+                        .collect()
+                })
+            };
+            for outcome in outcomes {
+                match outcome {
+                    TargetFetchOutcome::Network(index, res) => network_results[index] = Some(res),
+                    TargetFetchOutcome::Container(index, res) => {
+                        container_results[index] = Some(res);
+                    }
+                    TargetFetchOutcome::ProbeExec(index, res) => exec_results[index] = Some(res),
+                    TargetFetchOutcome::ProbeStatus(index, res) => {
+                        sample_results[index] = Some(res);
+                    }
+                }
+            }
+        }
+
+        let mut networks = BTreeMap::new();
+        for ((key, _), result) in network_resources.iter().zip(network_results) {
+            let value = result.expect("network result")?;
+            networks.insert((*key).to_owned(), value);
+        }
+        let boot = engine.boot_id()?;
+        let ctx = TargetRecordContext {
+            receipt,
+            networks: &networks,
+            boot,
+            ready_scoped: ready_service.is_some(),
+        };
+        let mut acc = TargetAccumulator::default();
+        for (svc_index, (service, resource)) in container_resources.into_iter().enumerate() {
+            let Some(value) = container_results[svc_index]
+                .take()
+                .expect("container result")?
+            else {
+                continue;
+            };
+            let exec_res = exec_results[svc_index].take().unwrap_or(Ok(None));
+            let sample_res = sample_results[svc_index].take().unwrap_or(Ok(None));
+            let observation =
+                probes::observe_prefetched(receipt, service, &value, exec_res, sample_res)?;
+            acc.record_service(&ctx, resource, &value, observation)?;
+        }
+        acc
+    };
+    acc.apply_to(&mut targets);
+    Ok(targets)
+}
+
+fn inspect_targets_scoped_engine(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    services: &BTreeSet<&str>,
+    ready_service: Option<(&str, &str)>,
+) -> Result<Targets, CandidateError> {
+    inspect_targets_scoped_parallel(
+        candidate,
+        engine,
+        run,
+        services,
+        ready_service,
+        !engine.is_fixture_active(),
+    )
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn inspect_targets_scoped(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    services: &BTreeSet<&str>,
+    ready_service: Option<(&str, &str)>,
+) -> Result<Targets, CandidateError> {
+    inspect_targets_scoped_engine(candidate, engine, run, services, ready_service)
+}
+
+#[cfg(test)]
+fn inspect_targets_scoped(
+    candidate: &Candidate,
+    engine: &impl Inspection,
+    run: &str,
+    services: &BTreeSet<&str>,
+    ready_service: Option<(&str, &str)>,
+) -> Result<Targets, CandidateError> {
+    inspect_targets_scoped_serial(candidate, engine, run, services, ready_service)
+}
+
+/// Do not make an established publisher depend on the identity of a network
+/// that only belongs to an incomplete extension.
+#[cfg(target_os = "macos")]
+fn inspect_selected_networks(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    services: &BTreeSet<&str>,
+) -> Result<BTreeMap<String, Option<Value>>, CandidateError> {
+    let resources = selected_network_resources(receipt, services);
+    if engine.is_fixture_active() || resources.len() <= 1 {
+        return resources
+            .into_iter()
+            .map(|(key, resource)| {
+                Ok((key.to_owned(), inspect_resource(engine, receipt, resource)?))
+            })
+            .collect();
+    }
+    let mut networks = BTreeMap::new();
+    for chunk in resources.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<Option<Value>, CandidateError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&(_, resource)| {
+                    scope.spawn(move || inspect_resource(engine, receipt, resource))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "graph_inspect",
+                            "Network inspection worker terminated unexpectedly.",
+                        ))
+                    })
+                })
+                .collect()
+        });
+        for ((key, _), result) in chunk.iter().zip(results) {
+            networks.insert((*key).to_owned(), result?);
+        }
+    }
+    Ok(networks)
 }
 
 fn matches_endpoint(a: &Assignment, e: &GuestEndpoint, boot: &str) -> bool {
@@ -812,7 +1151,7 @@ pub(super) fn admit_ready_service(
     let candidate = engine.guest().candidate();
     let scope = Some((service, container_id));
     let mut targets =
-        inspect_targets_scoped(candidate, engine, run, &BTreeSet::from([service]), scope)?;
+        inspect_targets_scoped_engine(candidate, engine, run, &BTreeSet::from([service]), scope)?;
     if targets.pending_ports {
         return Err(error(
             "bridge_endpoint_pending",
@@ -1188,6 +1527,18 @@ trait RelayGuest {
     fn start_relays(&self, selected: &[(u8, &Assignment)]) -> Result<(), CandidateError>;
     /// The ordinary durable stop of one started slot.
     fn stop_slot(&self, store: &mut Store, slot: u8) -> Result<(), CandidateError>;
+    /// Inspect fenced targets for the selected services. Production leased relays
+    /// override this to overlap read-only Docker inspection calls via `Engine`.
+    fn inspect_targets_scoped(
+        &self,
+        candidate: &Candidate,
+        inspection: &impl Inspection,
+        run: &str,
+        services: &BTreeSet<&str>,
+        ready_service: Option<(&str, &str)>,
+    ) -> Result<Targets, CandidateError> {
+        inspect_targets_scoped_serial(candidate, inspection, run, services, ready_service)
+    }
 }
 
 struct LeasedRelays<'a, 'e> {
@@ -1208,6 +1559,16 @@ impl RelayGuest for LeasedRelays<'_, '_> {
     }
     fn stop_slot(&self, store: &mut Store, slot: u8) -> Result<(), CandidateError> {
         stop_slot(self.candidate, self.engine, store, slot)
+    }
+    fn inspect_targets_scoped(
+        &self,
+        candidate: &Candidate,
+        _inspection: &impl Inspection,
+        run: &str,
+        services: &BTreeSet<&str>,
+        ready_service: Option<(&str, &str)>,
+    ) -> Result<Targets, CandidateError> {
+        inspect_targets_scoped_engine(candidate, self.engine, run, services, ready_service)
     }
 }
 
@@ -1247,7 +1608,7 @@ fn start_selected(
         initial_targets,
     } = selection;
     let inspect = |services: &std::collections::BTreeSet<&str>| {
-        inspect_targets_scoped(candidate, inspection, run, services, ready_service)
+        guest.inspect_targets_scoped(candidate, inspection, run, services, ready_service)
     };
     let mut picked = BTreeMap::new();
     for (slot, reservation) in selected {
@@ -1538,16 +1899,30 @@ pub(super) fn publication_upstream(
                     .is_some_and(|r| r.transport == relay::Transport::ReservationV1)
         })
         .ok_or_else(invalid)?;
-    let targets = inspect_targets_scoped(
-        candidate,
-        engine,
-        run,
-        &std::collections::BTreeSet::from([a.service.as_str()]),
-        ready_service,
-    )?;
-    if !targets.current(a, engine.guest().boot_id())
-        || relay::operate(engine, slot, a, "inspect", None)? != "running"
-    {
+    let services = std::collections::BTreeSet::from([a.service.as_str()]);
+    let (targets_res, relay_res) = if !engine.is_fixture_active() {
+        std::thread::scope(|scope| {
+            let relay_handle = scope.spawn(|| relay::operate(engine, slot, a, "inspect", None));
+            let targets_res =
+                inspect_targets_scoped_engine(candidate, engine, run, &services, ready_service);
+            let relay_res = relay_handle.join().unwrap_or_else(|_| Err(invalid()));
+            (targets_res, Some(relay_res))
+        })
+    } else {
+        (
+            inspect_targets_scoped_engine(candidate, engine, run, &services, ready_service),
+            None,
+        )
+    };
+    let targets = targets_res?;
+    if !targets.current(a, engine.guest().boot_id()) {
+        return Err(invalid());
+    }
+    let relay_status = match relay_res {
+        Some(res) => res?,
+        None => relay::operate(engine, slot, a, "inspect", None)?,
+    };
+    if relay_status != "running" {
         return Err(invalid());
     }
     let resource = targets
@@ -1624,17 +1999,80 @@ pub(super) fn inspect_bridges_using(
 ) -> Result<Value, CandidateError> {
     let snapshot = inspect_using(candidate, engine, run)?;
     let store = load_store(candidate, engine, false)?;
-    let slots = store
+    let boot_id = engine.guest().boot_id();
+    let owned: Vec<(u8, &Assignment)> = store
         .slots
         .iter()
         .filter(|(_, a)| a.run == run)
-        .map(|(slot, a)| {
-            let current = bridge_endpoint(&snapshot, a)
-                .is_some_and(|e| matches_endpoint(a, e, engine.guest().boot_id()));
-            let status = if a.relay.is_some() && a.boot_id == engine.guest().boot_id() && a.phase != "stopped" {
-                relay::operate(engine, *slot, a, "inspect", None)?
-            } else { "not-running".into() };
-            Ok((slot.to_string(), json!({"assignment":a,"current":current,"relay_started":status == "running","relay_status":status})))
+        .map(|(slot, a)| (*slot, a))
+        .collect();
+    let inspect_indices: Vec<usize> = owned
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, a))| {
+            (a.relay.is_some() && a.boot_id == boot_id && a.phase != "stopped").then_some(idx)
+        })
+        .collect();
+    let mut statuses: Vec<Option<Result<String, CandidateError>>> =
+        (0..owned.len()).map(|_| None).collect();
+    if engine.is_fixture_active() || inspect_indices.len() <= 1 {
+        for idx in inspect_indices {
+            let (slot, a) = owned[idx];
+            statuses[idx] = Some(relay::operate(engine, slot, a, "inspect", None));
+        }
+    } else {
+        for chunk in inspect_indices.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+            let results: Vec<(usize, Result<String, CandidateError>)> =
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&idx| {
+                            let (slot, a) = owned[idx];
+                            scope.spawn(move || {
+                                (idx, relay::operate(engine, slot, a, "inspect", None))
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .zip(chunk.iter())
+                        .map(|(handle, &idx)| {
+                            handle.join().unwrap_or_else(|_| {
+                                (
+                                    idx,
+                                    Err(error(
+                                        "bridge_relay",
+                                        "Bridge relay inspection worker terminated unexpectedly.",
+                                    )),
+                                )
+                            })
+                        })
+                        .collect()
+                });
+            for (idx, result) in results {
+                statuses[idx] = Some(result);
+            }
+        }
+    }
+    let slots = owned
+        .into_iter()
+        .zip(statuses)
+        .map(|((slot, a), status)| {
+            let current =
+                bridge_endpoint(&snapshot, a).is_some_and(|e| matches_endpoint(a, e, boot_id));
+            let status = match status {
+                Some(res) => res?,
+                None => "not-running".into(),
+            };
+            Ok((
+                slot.to_string(),
+                json!({
+                    "assignment": a,
+                    "current": current,
+                    "relay_started": status == "running",
+                    "relay_status": status
+                }),
+            ))
         })
         .collect::<Result<BTreeMap<_, _>, CandidateError>>()?;
     Ok(json!({"run":run,"slots":slots,"scope":"graph-owned-guest-relay"}))
@@ -2548,6 +2986,453 @@ mod tests {
     fn legacy_publication_remains_subject_to_existing_publication_validation() {
         validate_route_publication(None, 3000, Some(8080), &[]).unwrap();
         validate_route_publication(None, 3000, None, &["legacy.example".into()]).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parallel_target_tests {
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    const OWNER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const RUN: &str = "ffffffffffffffffffffffffffffffff";
+    const BOOT: &str = "12345678-1234-1234-1234-123456789abc";
+    const NETWORK: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    fn hex_id(seed: u8) -> String {
+        format!("{seed:02x}").repeat(32)
+    }
+
+    fn hex_token(seed: u8) -> String {
+        format!("{seed:02x}").repeat(16)
+    }
+
+    fn write_receipt_fixture(receipt: &Receipt) -> (super::super::tests::Fixture, Candidate) {
+        let fixture = super::super::tests::Fixture::new();
+        let candidate = Candidate::discover(&fixture.0).unwrap();
+        let run_dir = directory(&candidate, &receipt.run).unwrap();
+        state::private_directory(run_dir.parent().unwrap()).unwrap();
+        state::private_directory(&run_dir).unwrap();
+        state::write(&run_dir.join("state.json"), receipt).unwrap();
+        (fixture, candidate)
+    }
+
+    fn build_receipt(services: &[(&str, bool, Option<u16>)]) -> Receipt {
+        let image = format!("sha256:{}", "3".repeat(64));
+        let mut resources = serde_json::Map::new();
+        resources.insert(
+            "network:default".into(),
+            json!({
+                "kind": "network",
+                "key": "default",
+                "name": format!("hkg-{RUN}-network-0"),
+                "id": NETWORK,
+                "phase": "created"
+            }),
+        );
+        let mut readiness = serde_json::Map::new();
+        let mut probes = serde_json::Map::new();
+        for (idx, &(name, probed, loopback_port)) in services.iter().enumerate() {
+            let cid = hex_id(0x20 + idx as u8);
+            let mut res = json!({
+                "kind": "container",
+                "key": name,
+                "name": format!("hkg-{RUN}-container-{idx}"),
+                "id": cid,
+                "image": image,
+                "phase": "started"
+            });
+            if probed {
+                res["routing"] = json!({
+                    "hostnames": [format!("{name}.example.test")],
+                    "port": 8080 + idx as u16
+                });
+                probes.insert(
+                    name.into(),
+                    json!({
+                        "config": {
+                            "port": 8080 + idx as u16,
+                            "path": "/health",
+                            "interval_ms": 5000,
+                            "timeout_ms": 1000,
+                            "retries": 3,
+                            "start_period_ms": 0
+                        },
+                        "allocation": hex_token(0x40 + idx as u8),
+                        "generation": hex_token(0x60 + idx as u8),
+                        "binary": format!("/run/hack-local/bin/hack-http-probe-{}", "f".repeat(64)),
+                        "uid": 1000,
+                        "gid": 1000,
+                        "exec_id": hex_id(0x80 + idx as u8),
+                        "started_ms": 1,
+                        "phase": "running",
+                        "start_interval_argv": true
+                    }),
+                );
+            }
+            if let Some(host_port) = loopback_port {
+                res["loopback_ports"] = json!([{"host_port": host_port, "target": 3000}]);
+            }
+            resources.insert(format!("container:{name}"), res);
+            readiness.insert(name.into(), json!("started"));
+        }
+        serde_json::from_value(json!({
+            "version": 1,
+            "run": RUN,
+            "owner": OWNER,
+            "namespace": "c".repeat(64),
+            "plan_id": "d".repeat(64),
+            "phase": "ready-observed",
+            "readiness": readiness,
+            "resources": resources,
+            "probes": probes
+        }))
+        .unwrap()
+    }
+
+    struct SyncTargetInspection {
+        receipt: Receipt,
+        barrier: Option<Barrier>,
+        delay: Option<Duration>,
+        in_flight: AtomicUsize,
+        peak: AtomicUsize,
+        fail_network: Option<(&'static str, &'static str)>,
+        fail_services: BTreeMap<String, (&'static str, &'static str)>,
+        exited_services: BTreeSet<String>,
+        foreign_exec_services: BTreeSet<String>,
+        fail_probe_status_services: BTreeSet<String>,
+    }
+
+    impl SyncTargetInspection {
+        fn new(receipt: Receipt) -> Self {
+            Self {
+                receipt,
+                barrier: None,
+                delay: None,
+                in_flight: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                fail_network: None,
+                fail_services: BTreeMap::new(),
+                exited_services: BTreeSet::new(),
+                foreign_exec_services: BTreeSet::new(),
+                fail_probe_status_services: BTreeSet::new(),
+            }
+        }
+
+        fn enter(&self) {
+            let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(current, Ordering::SeqCst);
+            if let Some(barrier) = &self.barrier {
+                barrier.wait();
+            }
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
+        }
+
+        fn leave(&self) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Inspection for SyncTargetInspection {
+        fn incarnation(&self) -> &str {
+            OWNER
+        }
+        fn boot_id(&self) -> Result<&str, CandidateError> {
+            Ok(BOOT)
+        }
+        fn verify(&self) -> Result<(), CandidateError> {
+            Ok(())
+        }
+        fn get(&self, path: &str) -> Result<Value, CandidateError> {
+            self.enter();
+            let result: Result<Value, CandidateError> = (|| {
+                let network = &self.receipt.resources["network:default"];
+                if path == format!("/v1.53/networks/{NETWORK}") {
+                    if let Some((code, msg)) = self.fail_network {
+                        return Err(error(code, msg));
+                    }
+                    let mut containers = serde_json::Map::new();
+                    for (idx, resource) in self
+                        .receipt
+                        .resources
+                        .values()
+                        .filter(|r| r.kind == Kind::Container)
+                        .enumerate()
+                    {
+                        let cid = resource.id.as_ref().unwrap();
+                        containers.insert(
+                            cid.clone(),
+                            json!({
+                                "EndpointID": hex_id(0xa0 + idx as u8),
+                                "IPv4Address": format!("172.18.0.{}/16", 2 + idx)
+                            }),
+                        );
+                    }
+                    return Ok(json!({
+                        "Id": NETWORK,
+                        "Name": network.name,
+                        "Driver": "bridge",
+                        "Internal": true,
+                        "Labels": expected_labels(&self.receipt, network),
+                        "Containers": containers
+                    }));
+                }
+                for (name, probe) in &self.receipt.probes {
+                    if path == format!("/v1.53/exec/{}/json", probe.exec_id.as_ref().unwrap()) {
+                        let cid = if self.foreign_exec_services.contains(name) {
+                            "9".repeat(64)
+                        } else {
+                            self.receipt.resources[&format!("container:{name}")]
+                                .id
+                                .clone()
+                                .unwrap()
+                        };
+                        return Ok(json!({
+                            "ContainerID": cid,
+                            "Running": true,
+                            "ProcessConfig": {
+                                "entrypoint": "/run/hack-http-probe",
+                                "arguments": probe.launch_arguments()?
+                            }
+                        }));
+                    }
+                }
+                for (idx, resource) in self
+                    .receipt
+                    .resources
+                    .values()
+                    .filter(|r| r.kind == Kind::Container)
+                    .enumerate()
+                {
+                    let cid = resource.id.as_ref().unwrap();
+                    if path == format!("/v1.53/containers/{cid}/json") {
+                        if let Some(&(code, msg)) = self.fail_services.get(&resource.key) {
+                            return Err(error(code, msg));
+                        }
+                        let running = !self.exited_services.contains(&resource.key);
+                        let state = if running {
+                            json!({
+                                "Status": "running",
+                                "Running": true,
+                                "Restarting": false,
+                                "Pid": 200 + idx as u32,
+                                "StartedAt": "2026-11-20T00:00:00Z"
+                            })
+                        } else {
+                            json!({
+                                "Status": "exited",
+                                "Running": false,
+                                "Restarting": false,
+                                "ExitCode": 0,
+                                "Pid": 0,
+                                "StartedAt": "2026-11-20T00:00:00Z"
+                            })
+                        };
+                        return Ok(json!({
+                            "Id": cid,
+                            "Name": format!("/{}", resource.name),
+                            "Image": resource.image,
+                            "Config": {"Labels": expected_labels(&self.receipt, resource)},
+                            "State": state,
+                            "HostConfig": {"NetworkMode": network.name},
+                            "NetworkSettings": {
+                                "Networks": {
+                                    network.name.clone(): {
+                                        "NetworkID": NETWORK,
+                                        "EndpointID": hex_id(0xa0 + idx as u8),
+                                        "IPAddress": format!("172.18.0.{}", 2 + idx)
+                                    }
+                                }
+                            }
+                        }));
+                    }
+                }
+                panic!("unexpected path {path}");
+            })();
+            self.leave();
+            result
+        }
+        fn probe_status(&self, id: &str) -> Result<Option<String>, CandidateError> {
+            self.enter();
+            let result = (|| {
+                let resource = self
+                    .receipt
+                    .resources
+                    .values()
+                    .find(|r| r.kind == Kind::Container && r.id.as_deref() == Some(id))
+                    .expect("known container id");
+                if self.fail_probe_status_services.contains(&resource.key) {
+                    return Err(error(
+                        "probe_status_failed",
+                        "synthetic probe archive error",
+                    ));
+                }
+                let generation = &self.receipt.probes[&resource.key].generation;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis();
+                Ok(Some(format!("v1 {generation} 5 1 0 {now} 2\n")))
+            })();
+            self.leave();
+            result
+        }
+    }
+
+    #[test]
+    fn parallel_target_inspection_overlaps_network_container_and_probe_reads_and_matches_serial() {
+        let receipt = build_receipt(&[("api", true, Some(8787)), ("web", true, None)]);
+        let (_fixture, candidate) = write_receipt_fixture(&receipt);
+        let services = BTreeSet::from(["api", "web"]);
+
+        // 1 network + 2 * (container + exec + probe_status) = 7 concurrent tasks.
+        let mut parallel_engine = SyncTargetInspection::new(receipt.clone());
+        parallel_engine.barrier = Some(Barrier::new(7));
+        let serial_engine = SyncTargetInspection::new(receipt);
+
+        let parallel = inspect_targets_scoped_parallel(
+            &candidate,
+            &parallel_engine,
+            RUN,
+            &services,
+            None,
+            true,
+        )
+        .unwrap();
+        let serial = inspect_targets_scoped_parallel(
+            &candidate,
+            &serial_engine,
+            RUN,
+            &services,
+            None,
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(parallel_engine.peak.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            serde_json::to_value(&parallel.endpoints).unwrap(),
+            serde_json::to_value(&serial.endpoints).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&parallel.port_endpoints).unwrap(),
+            serde_json::to_value(&serial.port_endpoints).unwrap()
+        );
+        assert_eq!(parallel.pids, serial.pids);
+        assert_eq!(parallel.pending_ports, serial.pending_ports);
+        assert_eq!(parallel.endpoints.len(), 2);
+        assert_eq!(parallel.port_endpoints.len(), 1);
+        assert_eq!(parallel.pids.len(), 2);
+    }
+
+    #[test]
+    fn parallel_target_inspection_bounds_concurrency_to_max_wave_concurrency() {
+        // 1 network + 4 * (container + exec + probe_status) = 13 tasks (> MAX_WAVE_CONCURRENCY).
+        let receipt = build_receipt(&[
+            ("svc0", true, None),
+            ("svc1", true, Some(8101)),
+            ("svc2", true, None),
+            ("svc3", true, Some(8103)),
+        ]);
+        let (_fixture, candidate) = write_receipt_fixture(&receipt);
+        let services = BTreeSet::from(["svc0", "svc1", "svc2", "svc3"]);
+
+        let mut parallel_engine = SyncTargetInspection::new(receipt.clone());
+        parallel_engine.delay = Some(Duration::from_millis(10));
+        let serial_engine = SyncTargetInspection::new(receipt);
+
+        let parallel = inspect_targets_scoped_parallel(
+            &candidate,
+            &parallel_engine,
+            RUN,
+            &services,
+            None,
+            true,
+        )
+        .unwrap();
+        let serial = inspect_targets_scoped_parallel(
+            &candidate,
+            &serial_engine,
+            RUN,
+            &services,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let peak = parallel_engine.peak.load(Ordering::SeqCst);
+        assert!(
+            (2..=crate::project::execution::MAX_WAVE_CONCURRENCY).contains(&peak),
+            "expected peak concurrency in 2..={}, got {peak}",
+            crate::project::execution::MAX_WAVE_CONCURRENCY
+        );
+        assert_eq!(
+            serde_json::to_value(&parallel.endpoints).unwrap(),
+            serde_json::to_value(&serial.endpoints).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&parallel.port_endpoints).unwrap(),
+            serde_json::to_value(&serial.port_endpoints).unwrap()
+        );
+        assert_eq!(parallel.pids, serial.pids);
+        assert_eq!(parallel.endpoints.len(), 4);
+        assert_eq!(parallel.port_endpoints.len(), 2);
+    }
+
+    #[test]
+    fn parallel_target_inspection_preserves_fail_closed_error_precedence() {
+        let receipt = build_receipt(&[("api", true, None), ("web", true, None)]);
+        let (_fixture, candidate) = write_receipt_fixture(&receipt);
+        let services = BTreeSet::from(["api", "web"]);
+
+        // 1. Network error takes precedence over container errors.
+        let mut engine = SyncTargetInspection::new(receipt.clone());
+        engine.fail_network = Some(("network_err", "network failed"));
+        engine
+            .fail_services
+            .insert("api".into(), ("api_err", "api failed"));
+        let err = inspect_targets_scoped_parallel(&candidate, &engine, RUN, &services, None, true)
+            .err()
+            .expect("expected network error");
+        assert_eq!(err.code, "network_err");
+
+        // 2. Deterministic service order: "api" error precedes "web" error.
+        let mut engine = SyncTargetInspection::new(receipt.clone());
+        engine
+            .fail_services
+            .insert("api".into(), ("api_err", "api failed"));
+        engine
+            .fail_services
+            .insert("web".into(), ("web_err", "web failed"));
+        let err = inspect_targets_scoped_parallel(&candidate, &engine, RUN, &services, None, true)
+            .err()
+            .expect("expected api error");
+        assert_eq!(err.code, "api_err");
+
+        // 3. Foreign probe exec identity fails closed even when sample is healthy.
+        let mut engine = SyncTargetInspection::new(receipt.clone());
+        engine.foreign_exec_services.insert("web".into());
+        let err = inspect_targets_scoped_parallel(&candidate, &engine, RUN, &services, None, true)
+            .err()
+            .expect("expected probe identity error");
+        assert_eq!(err.code, "graph_probe_identity");
+
+        // 4. Exited container ignores prefetched probe status errors and is omitted cleanly.
+        let mut engine = SyncTargetInspection::new(receipt);
+        engine.exited_services.insert("web".into());
+        engine.fail_probe_status_services.insert("web".into());
+        let targets =
+            inspect_targets_scoped_parallel(&candidate, &engine, RUN, &services, None, true)
+                .unwrap();
+        assert!(targets.endpoints.contains_key("api"));
+        assert!(!targets.endpoints.contains_key("web"));
+        assert!(!targets.pids.contains_key("web"));
     }
 }
 

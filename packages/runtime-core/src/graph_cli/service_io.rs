@@ -105,7 +105,11 @@ fn parse<'a>(action: &str, args: &[&'a str]) -> Result<Options<'a>, CandidateErr
         return Err(invalid());
     }
     let pins = ["--expect-plan", "--expect-container", "--expect-generation"];
-    let expected = if environment {
+    let any_pin = pins.iter().any(|key| values.contains_key(key));
+    let expected = if environment || any_pin {
+        if action != "exec" {
+            return Err(invalid());
+        }
         let p = pins.map(|key| values.get(key).copied());
         let [Some(plan), Some(container), Some(generation)] = p else {
             return Err(invalid());
@@ -120,9 +124,6 @@ fn parse<'a>(action: &str, args: &[&'a str]) -> Result<Options<'a>, CandidateErr
         }
         Some((plan, container, generation))
     } else {
-        if pins.iter().any(|key| values.contains_key(key)) {
-            return Err(invalid());
-        }
         None
     };
     Ok(Options {
@@ -239,15 +240,43 @@ mod tests {
             "/bin/true",
         ];
         assert!(parse("exec", &args).unwrap().environment);
-        for index in [4, 5, 7, 9] {
+        // Without --environment-stdin, all three pins are still accepted together to bind
+        // ordinary exec to the observed container/plan/generation.
+        let mut without_env = args.to_vec();
+        without_env.remove(4);
+        let parsed = parse("exec", &without_env).unwrap();
+        assert!(!parsed.environment);
+        assert_eq!(
+            parsed.expected,
+            Some((hash.as_str(), hash.as_str(), hash.as_str()))
+        );
+        // Dropping any single pin is refused both with and without --environment-stdin.
+        for index in [5, 7, 9] {
             let mut bad = args.to_vec();
-            if index == 4 {
-                bad.remove(index);
-            } else {
-                bad.drain(index..index + 2);
-            }
+            bad.drain(index..index + 2);
+            assert!(parse("exec", &bad).is_err());
+            bad.remove(4);
             assert!(parse("exec", &bad).is_err());
         }
+        // Pins are never accepted on non-exec actions.
+        assert!(
+            parse(
+                "logs",
+                &[
+                    "--run-id",
+                    RUN,
+                    "--service",
+                    "web",
+                    "--expect-plan",
+                    &hash,
+                    "--expect-container",
+                    &hash,
+                    "--expect-generation",
+                    &hash,
+                ]
+            )
+            .is_err()
+        );
         assert!(
             parse(
                 "exec-selection",

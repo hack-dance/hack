@@ -75,9 +75,29 @@ pub(super) fn cleanup_with_relay_captured(
     expected_generation: Option<(&str, std::time::Instant)>,
     failure: Option<startup_failure::Failure>,
 ) -> Result<Receipt, CandidateError> {
-    use crate::provider::relay_owner::lifecycle_intent::Coordinator;
     let engine = Engine::connect_cleanup_wait(candidate)?;
-    let (mut receipt, root) = load(candidate, &engine, run)?;
+    cleanup_with_relay_captured_with_engine(
+        candidate,
+        &engine,
+        run,
+        remove_data,
+        endpoint,
+        expected_generation,
+        failure,
+    )
+}
+
+pub(super) fn cleanup_with_relay_captured_with_engine(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    remove_data: bool,
+    endpoint: &crate::provider::relay_owner::publication::PinnedEndpoint,
+    expected_generation: Option<(&str, std::time::Instant)>,
+    failure: Option<startup_failure::Failure>,
+) -> Result<Receipt, CandidateError> {
+    use crate::provider::relay_owner::lifecycle_intent::Coordinator;
+    let (mut receipt, root) = load(candidate, engine, run)?;
     // Compare under the same mutation lease that performs cleanup. A stale client
     // cannot stop the newer execution between observation and retirement.
     if let Some((expected, deadline)) = expected_generation {
@@ -89,7 +109,7 @@ pub(super) fn cleanup_with_relay_captured(
     if failure.is_some_and(|failure| !startup_failure::capture_for_cleanup(&mut receipt, failure)) {
         startup_failure::unrecorded();
     }
-    cleanup_preflight(&engine, &receipt, &root, remove_data)?;
+    cleanup_preflight(engine, &receipt, &root, remove_data)?;
     if receipt
         .relay_startup
         .as_ref()
@@ -111,9 +131,9 @@ pub(super) fn cleanup_with_relay_captured(
         }
     }
     let scope = graph_scope(context(&receipt.owner, engine.guest().boot_id())?, run)?;
-    let environment = environment::cleanup_inventory(candidate, &engine, &receipt, &root)?;
-    bridges::cleanup::retire_exited_for_cleanup(candidate, &engine, &receipt)?;
-    let bridge_selection = bridges::cleanup::capture(candidate, &engine, &receipt)?;
+    let environment = environment::cleanup_inventory(candidate, engine, &receipt, &root)?;
+    bridges::cleanup::retire_exited_for_cleanup(candidate, engine, &receipt)?;
+    let bridge_selection = bridges::cleanup::capture(candidate, engine, &receipt)?;
     let effect = cleanup_effect(
         &receipt,
         engine.guest().boot_id(),
@@ -142,14 +162,14 @@ pub(super) fn cleanup_with_relay_captured(
         if let Some((_, deadline)) = expected_generation {
             super::check_environment_deadline(deadline)?;
         }
-        cleanup_owned(candidate, &engine, receipt, &root, remove_data)
+        cleanup_owned(candidate, engine, receipt, &root, remove_data)
     })?;
     #[cfg(test)]
     fault_pause(&root, run, "relay-after-effect")?;
     coordinator.confirm(effect, || {
         inspect_cleanup(
             candidate,
-            &engine,
+            engine,
             &cleaned,
             remove_data,
             &environment,
@@ -467,13 +487,30 @@ pub(super) fn cleanup_preflight(
             ));
         }
     }
-    for resource in receipt
+    let volumes: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Volume)
-    {
-        let present = inspect_resource(engine, receipt, resource)?.is_some();
-        require_retained_volume(resource, present, remove_data)?;
+        .collect();
+    for chunk in volumes.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<Option<Value>, CandidateError>> = if chunk.len() == 1 {
+            vec![inspect_resource(engine, receipt, chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|resource| scope.spawn(|| inspect_resource(engine, receipt, resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
+                    .collect()
+            })
+        };
+        for (resource, outcome) in chunk.iter().zip(outcomes) {
+            let present = outcome?.is_some();
+            require_retained_volume(resource, present, remove_data)?;
+        }
     }
     Ok(())
 }
@@ -753,7 +790,8 @@ fn inspect_cleanup_selected(
         return Err(refused());
     }
     let mut observations = BTreeMap::new();
-    for (key, resource) in &receipt.resources {
+    let entries: Vec<(&String, &Resource)> = receipt.resources.iter().collect();
+    let inspect_one = |resource: &Resource| -> Result<Option<Value>, CandidateError> {
         let value = inspect_resource(engine, &receipt, resource)?;
         if cleanup_requires_absence(resource, remove_data)? {
             if value.is_some() {
@@ -768,7 +806,26 @@ fn inspect_cleanup_selected(
             }
         }
         require_retained_volume(resource, value.is_some(), remove_data)?;
-        observations.insert(key, value);
+        Ok(value)
+    };
+    for chunk in entries.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<Option<Value>, CandidateError>> = if chunk.len() == 1 {
+            vec![inspect_one(chunk[0].1)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(_, resource)| scope.spawn(|| inspect_one(resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
+                    .collect()
+            })
+        };
+        for ((key, _), outcome) in chunk.iter().zip(outcomes) {
+            observations.insert(*key, outcome?);
+        }
     }
     let recorded = match proof {
         SelectedCleanupProof::Absence(witness) => {

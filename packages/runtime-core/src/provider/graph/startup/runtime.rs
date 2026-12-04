@@ -913,9 +913,9 @@ impl HostRelayRuntime {
                 .stop_relay_listener(child, Duration::from_secs(10))?;
             self.children.remove(&name);
         }
-        drop(engine);
-        let receipt = host_relay::cleanup_with_relay_captured(
+        let receipt = host_relay::cleanup_with_relay_captured_with_engine(
             candidate,
+            &engine,
             &run,
             remove_data,
             &self.endpoint(),
@@ -923,10 +923,11 @@ impl HostRelayRuntime {
             captured.startup_failure,
         )?;
         self.children.clear();
-        let cleanup_engine = Engine::connect_cleanup_wait(candidate)?;
-        startup::verify_cleanup(&cleanup_engine, &receipt)?;
+        // `cleanup_with_relay_captured_with_engine` already verified `startup::verify_cleanup`
+        // inside `inspect_cleanup_selected` under this continuously held `engine` lease.
         rebind::archive_after_cleanup(&root, &before, &receipt, &boot)?;
         self.release_dependency_reservation()?;
+        drop(engine);
         Ok(receipt)
     }
     // Caller retains the provider lease after verified graph cleanup. Close the

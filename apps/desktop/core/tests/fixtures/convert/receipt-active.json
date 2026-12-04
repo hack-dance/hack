@@ -1,0 +1,34 @@
+{
+  "adoption_receipt_version": 3,
+  "kind": "legacy-compose-adopted",
+  "checkout": {
+    "root": { "dev": 2064, "ino": 31379620 },
+    "project": { "dev": 2064, "ino": 31379623 },
+    "git": { "dev": 2064, "ino": 31379626 }
+  },
+  "prepared": {
+    "id": "b24604e7d84f412596d41526a96aceb9",
+    "manifest": {
+      "dev": 2064,
+      "ino": 31379765,
+      "hash": "6482299491af7a54a766e973ae473f41894209ded6f28f69d733de49068359a6"
+    }
+  },
+  "publication": {
+    "generation": {
+      "id": "b24604e7d84f412596d41526a96aceb9",
+      "manifest": {
+        "dev": 2064,
+        "ino": 31379765,
+        "hash": "6482299491af7a54a766e973ae473f41894209ded6f28f69d733de49068359a6"
+      }
+    },
+    "phase": "active",
+    "native": {
+      "dev": 2064,
+      "ino": 31379766,
+      "hash": "d2c63f250350dacfac0273a57e0943f8249a0f919bd98c65d24333b77868a2f4"
+    }
+  },
+  "pendingOperation": null
+}

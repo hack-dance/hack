@@ -1,13 +1,13 @@
 use super::super::{Profile, admission};
 use crate::CandidateError;
-use std::cell::Cell;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// A live Development connection carries its observed swapout baseline across
 /// effects. Failed observations never refresh the last successful check.
 pub(super) struct OperatingGuard {
     swapouts: u64,
-    last: Cell<Instant>,
+    last: Mutex<Instant>,
 }
 
 impl OperatingGuard {
@@ -19,7 +19,7 @@ impl OperatingGuard {
         admission::validate_operating(&sample, sample.swapouts, footprint, profile)?;
         Ok(Self {
             swapouts: sample.swapouts,
-            last: Cell::new(Instant::now()),
+            last: Mutex::new(Instant::now()),
         })
     }
 
@@ -37,10 +37,14 @@ impl OperatingGuard {
         profile: Profile,
         observe: impl FnOnce() -> Result<(admission::OperatingSample, u64), CandidateError>,
     ) -> Result<(), CandidateError> {
-        if now.duration_since(self.last.get()) >= Duration::from_secs(2) {
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if now.duration_since(*last) >= Duration::from_secs(2) {
             let (sample, footprint) = observe()?;
             admission::validate_operating(&sample, self.swapouts, footprint, profile)?;
-            self.last.set(Instant::now());
+            *last = Instant::now();
         }
         Ok(())
     }
@@ -49,7 +53,7 @@ impl OperatingGuard {
     pub(super) fn fixture(swapouts: u64, last: Instant) -> Self {
         Self {
             swapouts,
-            last: Cell::new(last),
+            last: Mutex::new(last),
         }
     }
 }
@@ -58,8 +62,16 @@ impl OperatingGuard {
 mod tests {
     use super::*;
     use admission::{MemoryPressure, OperatingSample};
+    use std::cell::Cell;
 
     const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn last_checked(guard: &OperatingGuard) -> Instant {
+        *guard
+            .last
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
 
     fn observation(
         level: Option<u32>,
@@ -118,7 +130,7 @@ mod tests {
                 .map(|()| mutation.set(true));
             assert!(matches!(refused, Err(error) if error.code == "runtime_pressure"));
             assert!(!mutation.get());
-            assert_eq!(guard.last.get(), last);
+            assert_eq!(last_checked(&guard), last);
             let rechecks = Cell::new(0);
             guard
                 .before_effect(Profile::Development, || {
@@ -127,7 +139,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(rechecks.get(), 1);
-            assert!(guard.last.get() > last);
+            assert!(last_checked(&guard) > last);
         }
     }
 
@@ -139,14 +151,14 @@ mod tests {
         .unwrap();
         guard
             .check_at(
-                guard.last.get() + Duration::from_secs(1),
+                last_checked(&guard) + Duration::from_secs(1),
                 Profile::Development,
                 || panic!("fresh guard must not repeat a host probe"),
             )
             .unwrap();
         guard
             .check_at(
-                guard.last.get() + Duration::from_secs(2),
+                last_checked(&guard) + Duration::from_secs(2),
                 Profile::Development,
                 || Ok((observation(Some(2), 4 * GIB, 42, true), 8 * GIB)),
             )

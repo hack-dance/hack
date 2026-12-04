@@ -166,11 +166,142 @@ fn dispatch_container_wave<'e>(
     Ok(())
 }
 
+fn inspect_container_wave<'e>(
+    engine: &Engine<'e>,
+    receipt: &Receipt,
+    resources: &[&Resource],
+) -> Result<Vec<Option<Value>>, CandidateError> {
+    if resources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(resources.len());
+    for chunk in resources.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        if chunk.len() == 1 || engine.is_fixture_active() {
+            for resource in chunk {
+                out.push(inspect_resource(engine, receipt, resource)?);
+            }
+            continue;
+        }
+        let outcomes: Vec<Result<Option<Value>, CandidateError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|resource| scope.spawn(move || inspect_resource(engine, receipt, resource)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(error(
+                            "engine_protocol",
+                            "Container inspection worker panicked.",
+                        ))
+                    })
+                })
+                .collect()
+        });
+        for outcome in outcomes {
+            out.push(outcome?);
+        }
+    }
+    Ok(out)
+}
+
+fn condition_str(condition: Condition) -> &'static str {
+    match condition {
+        Condition::Started => "started",
+        Condition::Healthy => "healthy",
+        Condition::Completed => "completed",
+    }
+}
+
+fn wake_service_summary(
+    receipt: &Receipt,
+    resource: &Resource,
+    observed: &Value,
+) -> Result<Value, CandidateError> {
+    let obs = observation(observed)?;
+    let (state, health, exit_code): (&str, Option<&str>, Option<i64>) = match obs {
+        Observation::Running { health } => (
+            "running",
+            Some(match health {
+                Health::None => "none",
+                Health::Starting => "starting",
+                Health::Healthy => "healthy",
+                Health::Unhealthy => "unhealthy",
+            }),
+            None,
+        ),
+        Observation::Created => ("created", None, None),
+        Observation::Exited { code } => ("exited", None, Some(code)),
+        Observation::Dead => ("dead", None, None),
+        Observation::Restarting => ("restarting", None, None),
+    };
+    let readiness = receipt.readiness.get(&resource.key).copied().map(condition_str);
+    Ok(json!({
+        "service": resource.key,
+        "container": resource.id,
+        "state": state,
+        "health": health,
+        "readiness": readiness,
+        "exit_code": exit_code,
+    }))
+}
+
 fn trigger_guest_memory_return_best_effort(engine: &Engine<'_>) {
     let deadline = Instant::now() + SLEEP_MEMORY_RETURN_TRIGGER_BUDGET;
     let _ = engine
         .guest()
         .execute_cleanup_until(SLEEP_MEMORY_RETURN_TRIGGER_SCRIPT, &[], deadline);
+}
+
+#[cfg(not(test))]
+struct DetachedMemoryReturn {
+    agent_sock: PathBuf,
+    boot_id: String,
+    incarnation: String,
+}
+
+#[cfg(not(test))]
+fn prepare_detached_memory_return(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+) -> Option<DetachedMemoryReturn> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let incarnation = engine.guest().incarnation().to_owned();
+    let boot_id = engine.guest().boot_id().to_owned();
+    let owner = state::Owner::load(candidate).ok()?;
+    if owner.token != incarnation {
+        return None;
+    }
+    let real_sock = owner.real_data_dir(candidate).ok()?.join("agent.sock");
+    let meta = fs::symlink_metadata(&real_sock).ok()?;
+    // SAFETY: geteuid is a thread-safe scalar syscall with no preconditions.
+    if !meta.file_type().is_socket() || meta.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
+    Some(DetachedMemoryReturn {
+        agent_sock: owner.data_dir().join("agent.sock"),
+        boot_id,
+        incarnation,
+    })
+}
+
+#[cfg(not(test))]
+fn spawn_detached_memory_return(target: DetachedMemoryReturn) {
+    let _ = std::thread::Builder::new()
+        .name("hack-sleep-reclaim".into())
+        .spawn(move || {
+            let script = format!(
+                "set -eu\ntest \"$(cat /proc/sys/kernel/random/boot_id)\" = \"$1\"\ntest \"$(cat /storage/.hack-local-owner)\" = \"$2\"\ntest \"$(findmnt -n -o FSTYPE --mountpoint /storage)\" = ext4\nshift 2\n{SLEEP_MEMORY_RETURN_TRIGGER_SCRIPT}"
+            );
+            let deadline = Instant::now() + SLEEP_MEMORY_RETURN_TRIGGER_BUDGET;
+            let _ = crate::provider::agent::exec_until(
+                &target.agent_sock,
+                &script,
+                &[&target.boot_id, &target.incarnation],
+                deadline,
+            );
+        });
 }
 
 fn require_mutable_sleep_receipt(
@@ -211,10 +342,14 @@ pub fn sleep(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> 
 
     match receipt.phase.as_str() {
         SLEEPING => {
-            let mut paused_count = 0usize;
-            for resource in container_resources(&receipt) {
+            let resources = container_resources(&receipt);
+            for resource in &resources {
                 require_started_container_id(resource, "graph_sleep_uncertain")?;
-                let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
+            }
+            let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+            let mut paused_count = 0usize;
+            for (resource, maybe_observed) in resources.into_iter().zip(observations) {
+                let observed = maybe_observed.ok_or_else(|| {
                     error(
                         "graph_sleep_uncertain",
                         format!(
@@ -258,34 +393,43 @@ pub fn sleep(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> 
     }
 
     let mut to_pause = Vec::new();
-    for resource in container_resources(&receipt) {
-        let id = require_started_container_id(resource, "graph_sleep_uncertain")?;
-        let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            error(
-                "graph_sleep_uncertain",
-                format!(
-                    "Owned container '{}' is absent before sleep.",
-                    resource.key
-                ),
-            )
-        })?;
-        let state = parse_pause_state(&observed, "graph_sleep_uncertain")?;
-        if state.paused {
-            continue;
+    {
+        let resources = container_resources(&receipt);
+        let mut ids = Vec::with_capacity(resources.len());
+        for resource in &resources {
+            ids.push(require_started_container_id(resource, "graph_sleep_uncertain")?.to_owned());
         }
-        if is_completed_service(&receipt, resource) && !state.running {
-            continue;
+        let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+        for ((resource, id), maybe_observed) in
+            resources.into_iter().zip(ids).zip(observations)
+        {
+            let observed = maybe_observed.ok_or_else(|| {
+                error(
+                    "graph_sleep_uncertain",
+                    format!(
+                        "Owned container '{}' is absent before sleep.",
+                        resource.key
+                    ),
+                )
+            })?;
+            let state = parse_pause_state(&observed, "graph_sleep_uncertain")?;
+            if state.paused {
+                continue;
+            }
+            if is_completed_service(&receipt, resource) && !state.running {
+                continue;
+            }
+            if !state.running {
+                return Err(error(
+                    "graph_sleep_uncertain",
+                    format!(
+                        "Owned container '{}' is not running and cannot be frozen.",
+                        resource.key
+                    ),
+                ));
+            }
+            to_pause.push(id);
         }
-        if !state.running {
-            return Err(error(
-                "graph_sleep_uncertain",
-                format!(
-                    "Owned container '{}' is not running and cannot be frozen.",
-                    resource.key
-                ),
-            ));
-        }
-        to_pause.push(id.to_owned());
     }
 
     // Durable intent BEFORE any engine pause effect.
@@ -298,35 +442,60 @@ pub fn sleep(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> 
 
     // Independent post-effect observation: never claim `sleeping` without proof.
     let mut paused_count = 0usize;
-    for resource in container_resources(&receipt) {
-        let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            error(
-                "graph_sleep_uncertain",
-                format!(
-                    "Owned container '{}' disappeared during sleep verification.",
-                    resource.key
-                ),
-            )
-        })?;
-        let state = parse_pause_state(&observed, "graph_sleep_uncertain")?;
-        if state.paused {
-            paused_count += 1;
-        } else if is_completed_service(&receipt, resource) && !state.running {
-            // Exited completed service stays unpaused.
-        } else {
-            return Err(error(
-                "graph_sleep_uncertain",
-                format!(
-                    "Owned container '{}' did not report State.Paused == true after pause.",
-                    resource.key
-                ),
-            ));
+    {
+        let resources = container_resources(&receipt);
+        let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+        for (resource, maybe_observed) in resources.into_iter().zip(observations) {
+            let observed = maybe_observed.ok_or_else(|| {
+                error(
+                    "graph_sleep_uncertain",
+                    format!(
+                        "Owned container '{}' disappeared during sleep verification.",
+                        resource.key
+                    ),
+                )
+            })?;
+            let state = parse_pause_state(&observed, "graph_sleep_uncertain")?;
+            if state.paused {
+                paused_count += 1;
+            } else if is_completed_service(&receipt, resource) && !state.running {
+                // Exited completed service stays unpaused.
+            } else {
+                return Err(error(
+                    "graph_sleep_uncertain",
+                    format!(
+                        "Owned container '{}' did not report State.Paused == true after pause.",
+                        resource.key
+                    ),
+                ));
+            }
         }
     }
 
     receipt.set_phase(SLEEPING);
     state::write(&root.join("state.json"), &receipt)?;
-    trigger_guest_memory_return_best_effort(&engine);
+    #[cfg(test)]
+    {
+        trigger_guest_memory_return_best_effort(&engine);
+        drop(engine);
+    }
+    #[cfg(not(test))]
+    {
+        if engine.is_fixture_active()
+            || std::env::var_os("HACK_NATIVE_SYNC_MEMORY_RETURN").is_some()
+        {
+            trigger_guest_memory_return_best_effort(&engine);
+            drop(engine);
+        } else {
+            let detached = prepare_detached_memory_return(candidate, &engine);
+            // Release the provider lease before triggering best-effort guest memory return
+            // so an immediate `hack up` / `wake` / `ps` never hits `provider_busy`.
+            drop(engine);
+            if let Some(target) = detached {
+                spawn_detached_memory_return(target);
+            }
+        }
+    }
 
     Ok(json!({
         "run": run,
@@ -348,9 +517,14 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
 
     match receipt.phase.as_str() {
         "ready-observed" => {
-            for resource in container_resources(&receipt) {
+            let resources = container_resources(&receipt);
+            for resource in &resources {
                 require_started_container_id(resource, "graph_wake_uncertain")?;
-                let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
+            }
+            let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+            let mut services = Vec::with_capacity(resources.len());
+            for (resource, maybe_observed) in resources.into_iter().zip(observations) {
+                let observed = maybe_observed.ok_or_else(|| {
                     error(
                         "graph_wake_uncertain",
                         format!(
@@ -369,6 +543,7 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
                         ),
                     ));
                 }
+                services.push(wake_service_summary(&receipt, resource, &observed)?);
             }
             return Ok(json!({
                 "run": run,
@@ -376,6 +551,7 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
                 "containers_unpaused": 0usize,
                 "already_awake": true,
                 "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "services": services,
             }));
         }
         SLEEPING | SLEEP_INTENT | WAKE_INTENT => {}
@@ -390,20 +566,29 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     }
 
     let mut to_unpause = Vec::new();
-    for resource in container_resources(&receipt) {
-        let id = require_started_container_id(resource, "graph_wake_uncertain")?;
-        let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            error(
-                "graph_wake_uncertain",
-                format!(
-                    "Owned container '{}' is absent before wake.",
-                    resource.key
-                ),
-            )
-        })?;
-        let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
-        if state.paused {
-            to_unpause.push(id.to_owned());
+    {
+        let resources = container_resources(&receipt);
+        let mut ids = Vec::with_capacity(resources.len());
+        for resource in &resources {
+            ids.push(require_started_container_id(resource, "graph_wake_uncertain")?.to_owned());
+        }
+        let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+        for ((resource, id), maybe_observed) in
+            resources.into_iter().zip(ids).zip(observations)
+        {
+            let observed = maybe_observed.ok_or_else(|| {
+                error(
+                    "graph_wake_uncertain",
+                    format!(
+                        "Owned container '{}' is absent before wake.",
+                        resource.key
+                    ),
+                )
+            })?;
+            let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
+            if state.paused {
+                to_unpause.push(id);
+            }
         }
     }
 
@@ -417,25 +602,32 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     dispatch_container_wave(&engine, &to_unpause, Engine::unpause_container)?;
 
     // Independent post-effect observation: never claim `ready-observed` while any container is paused.
-    for resource in container_resources(&receipt) {
-        let observed = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            error(
-                "graph_wake_uncertain",
-                format!(
-                    "Owned container '{}' disappeared during wake verification.",
-                    resource.key
-                ),
-            )
-        })?;
-        let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
-        if state.paused {
-            return Err(error(
-                "graph_wake_uncertain",
-                format!(
-                    "Owned container '{}' still reports State.Paused == true after unpause.",
-                    resource.key
-                ),
-            ));
+    let mut services = Vec::new();
+    {
+        let resources = container_resources(&receipt);
+        let observations = inspect_container_wave(&engine, &receipt, &resources)?;
+        services.reserve(resources.len());
+        for (resource, maybe_observed) in resources.into_iter().zip(observations) {
+            let observed = maybe_observed.ok_or_else(|| {
+                error(
+                    "graph_wake_uncertain",
+                    format!(
+                        "Owned container '{}' disappeared during wake verification.",
+                        resource.key
+                    ),
+                )
+            })?;
+            let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
+            if state.paused {
+                return Err(error(
+                    "graph_wake_uncertain",
+                    format!(
+                        "Owned container '{}' still reports State.Paused == true after unpause.",
+                        resource.key
+                    ),
+                ));
+            }
+            services.push(wake_service_summary(&receipt, resource, &observed)?);
         }
     }
 
@@ -448,6 +640,7 @@ pub fn wake(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
         "containers_unpaused": unpaused_count,
         "already_awake": false,
         "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "services": services,
     }))
 }
 
@@ -469,19 +662,23 @@ pub(super) fn thaw_for_cleanup(
     }
     fence()?;
     let mut to_unpause = Vec::new();
-    for resource in container_resources(receipt) {
-        let Some(observed) = inspect_resource(engine, receipt, resource)? else {
-            continue;
-        };
-        let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
-        if state.paused {
-            let id = observed["Id"].as_str().ok_or_else(|| {
-                error(
-                    "graph_wake_uncertain",
-                    "Paused container inspection did not include an immutable Id.",
-                )
-            })?;
-            to_unpause.push(id.to_owned());
+    {
+        let resources = container_resources(receipt);
+        let observations = inspect_container_wave(engine, receipt, &resources)?;
+        for maybe_observed in observations {
+            let Some(observed) = maybe_observed else {
+                continue;
+            };
+            let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
+            if state.paused {
+                let id = observed["Id"].as_str().ok_or_else(|| {
+                    error(
+                        "graph_wake_uncertain",
+                        "Paused container inspection did not include an immutable Id.",
+                    )
+                })?;
+                to_unpause.push(id.to_owned());
+            }
         }
     }
 
@@ -496,8 +693,10 @@ pub(super) fn thaw_for_cleanup(
         dispatch_container_wave(engine, &to_unpause, Engine::unpause_container)?;
     }
 
-    for resource in container_resources(receipt) {
-        let Some(observed) = inspect_resource(engine, receipt, resource)? else {
+    let resources = container_resources(receipt);
+    let observations = inspect_container_wave(engine, receipt, &resources)?;
+    for (resource, maybe_observed) in resources.into_iter().zip(observations) {
+        let Some(observed) = maybe_observed else {
             continue;
         };
         let state = parse_pause_state(&observed, "graph_wake_uncertain")?;
@@ -885,6 +1084,33 @@ mod tests {
         assert_eq!(wake_out["phase"], "ready-observed");
         assert_eq!(wake_out["containers_unpaused"], 2);
         assert_eq!(wake_out["already_awake"], false);
+        let expected_services = json!([
+            {
+                "service": "db",
+                "container": db_id,
+                "state": "running",
+                "health": "none",
+                "readiness": "healthy",
+                "exit_code": null,
+            },
+            {
+                "service": "migrate",
+                "container": init_id,
+                "state": "exited",
+                "health": null,
+                "readiness": "completed",
+                "exit_code": 0,
+            },
+            {
+                "service": "web",
+                "container": web_id,
+                "state": "running",
+                "health": "none",
+                "readiness": "started",
+                "exit_code": null,
+            },
+        ]);
+        assert_eq!(wake_out["services"], expected_services);
         assert_eq!(write_phases(&wake_writes), vec![WAKE_INTENT, "ready-observed"]);
         assert_eq!(
             *wake_events.borrow(),
@@ -921,6 +1147,7 @@ mod tests {
         assert_eq!(idem_wake["phase"], "ready-observed");
         assert_eq!(idem_wake["containers_unpaused"], 0);
         assert_eq!(idem_wake["already_awake"], true);
+        assert_eq!(idem_wake["services"], expected_services);
         assert!(idem_wake_writes.is_empty());
     }
 

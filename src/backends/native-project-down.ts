@@ -1131,6 +1131,52 @@ async function nativeProjectDownOnce(opts: {
       return await leased();
     }
   };
+  const sleepOptIn =
+    opts.sleep === true ||
+    (opts.sleep !== false && isNativeSleepOptInEnabled());
+  if (
+    sleepOptIn &&
+    opts.recover !== true &&
+    opts.deferFinalization !== true &&
+    opts.bootEnded !== true
+  ) {
+    const preFinalization = await captureFinalization({
+      scope: opts.scope,
+      run,
+    });
+    const preFrontendGone =
+      preFinalization.version !== 1 &&
+      (await nativeFrontendGone(preFinalization));
+    if (!preFrontendGone) {
+      try {
+        const slept = await sleepNativeProjectRun({
+          runtime: opts.runtime,
+          projectRoot: opts.scope.projectRoot,
+          run: run.run,
+          invoke,
+        });
+        return {
+          backend: "native",
+          status: "stopped (sleeping)",
+          run: run.run,
+          dataPreserved: true,
+          sleeping: true,
+          containersPaused: slept.containersPaused,
+          elapsedMs: slept.elapsedMs,
+        } as const;
+      } catch (error) {
+        const fallBackToInspect =
+          isNativeRuntimeNotRunning(error) ||
+          (error instanceof NativeRuntimeRequestError &&
+            (error.nativeCode === "graph_sleep_refused" ||
+              error.nativeCode === "graph_not_found" ||
+              error.nativeCode === "provider_not_running"));
+        if (!fallBackToInspect) {
+          throw error;
+        }
+      }
+    }
+  }
   let initial = await inspectOrStartStoppedPool({
     inspect,
     startStoppedPool: opts.startStoppedPool === true,
@@ -1404,9 +1450,6 @@ async function nativeProjectDownOnce(opts: {
       dataPreserved: true,
     } as const;
   }
-  const sleepOptIn =
-    opts.sleep === true ||
-    (opts.sleep !== false && isNativeSleepOptInEnabled());
   const initialPhase =
     isRecord(initial) && isRecord(initial.receipt)
       ? initial.receipt.phase

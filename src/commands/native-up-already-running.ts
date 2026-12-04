@@ -597,11 +597,30 @@ export async function answerNativeAlreadyRunning(opts: {
       projectRoot: observed.project.projectRoot,
       run: observed.saved.run,
     });
-    const afterWake = await observePs({
-      runtime: opts.native,
-      scope: observed.scope,
-      includeReadiness: true,
-    });
+    const afterWake: NativeProjectPsResult =
+      woken.services && woken.services.length > 0
+        ? {
+            backend: "native",
+            status: "observed",
+            run: woken.run,
+            phase: woken.phase,
+            items: woken.services.map((svc) => ({
+              service: svc.service,
+              container: svc.container,
+              phase: "started",
+              state: svc.state,
+              health: svc.health,
+              exitCode: svc.exitCode,
+              ...(svc.readiness !== undefined
+                ? { readiness: svc.readiness }
+                : {}),
+            })),
+          }
+        : await observePs({
+            runtime: opts.native,
+            scope: observed.scope,
+            includeReadiness: true,
+          });
     const postState = classifyPostWake(afterWake);
     if (postState.kind === "partial") {
       if (postState.resumable) {

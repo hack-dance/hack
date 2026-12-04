@@ -708,7 +708,11 @@ test("an unknown tool keeps the in-band isError shape without echoing its name",
   expect(await readStubInvocations(fixture.argvLog)).toEqual([]);
 });
 
-const READ_ONLY = { readOnlyHint: true, openWorldHint: false };
+const READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+};
 const ADDITIVE = {
   readOnlyHint: false,
   destructiveHint: false,
@@ -861,4 +865,24 @@ test("tools/list publishes names, annotations and required inputs for every tool
   });
   expect(run?.outputSchema?.properties).toHaveProperty("spawned");
   expect(run?.outputSchema?.properties).toHaveProperty("error");
+});
+
+test("every registered MCP tool declares explicit readOnlyHint, destructiveHint and openWorldHint booleans", async () => {
+  const fixture = await startContractFixture();
+  const listed = await fixture.client.listTools();
+  expect(listed.tools.length).toBeGreaterThan(0);
+  for (const tool of listed.tools) {
+    const hints = {
+      name: tool.name,
+      readOnlyHint: typeof tool.annotations?.readOnlyHint,
+      destructiveHint: typeof tool.annotations?.destructiveHint,
+      openWorldHint: typeof tool.annotations?.openWorldHint,
+    };
+    expect(hints).toEqual({
+      name: tool.name,
+      readOnlyHint: "boolean",
+      destructiveHint: "boolean",
+      openWorldHint: "boolean",
+    });
+  }
 });

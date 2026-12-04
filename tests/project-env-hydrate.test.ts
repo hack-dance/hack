@@ -738,21 +738,16 @@ test("a layer changed by another writer during an import is not overwritten", as
   await readUntil(worker.stdout, "prepared\n");
   // A writer that takes no lock (an editor, Hack v4) changes the layer
   // meanwhile; only the compare-and-swap can notice it.
-  const edited = layerValues(await readFile(repo.localFile, "utf8"));
-  edited.global = { ...edited.global, OPERATOR_OVERRIDE: "operator-value" };
-  await writeFile(
-    repo.localFile,
-    YAML.stringify(
-      {
-        version: 1,
-        environment: "default",
-        secretsprovider: "project_key",
-        values: edited,
-      },
-      null,
-      2
-    )
-  );
+  // The edit keeps the rest of the document: a format-2 layer's `version`
+  // and `id` are what its v2 secrets are bound to.
+  const document = YAML.parse(await readFile(repo.localFile, "utf8")) as {
+    values: Record<string, Record<string, unknown>>;
+  };
+  document.values.global = {
+    ...document.values.global,
+    OPERATOR_OVERRIDE: "operator-value",
+  };
+  await writeFile(repo.localFile, YAML.stringify(document, null, 2));
   const concurrent = await readFile(repo.localFile);
   await writeFile(resolve(repo.projectDir, "go"), "");
 

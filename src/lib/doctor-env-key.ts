@@ -10,6 +10,10 @@ import {
   resolveProjectEnvKeyPath,
   resolveProjectEnvSharedKeyLocation,
 } from "./project-env-config.ts";
+import {
+  PROJECT_ENV_V2_KEY_PREFIX,
+  projectEnvKeyFormat,
+} from "./project-env-envelope.ts";
 import { exec } from "./shell.ts";
 
 /**
@@ -38,7 +42,14 @@ export type EnvKeyDiagnosticCode =
   | "env-key-unignored"
   | "env-key-public-path"
   | "env-key-wrong-length"
-  | "env-key-low-entropy";
+  | "env-key-low-entropy"
+  | "env-key-malformed-v2";
+
+/**
+ * Format of the key readers use. `v2` writes the v2 envelope; the legacy
+ * formats keep v1. This reports the text's format, never its randomness.
+ */
+export type EnvKeyFormat = "v2" | "legacy" | "legacy-typed";
 
 export type EnvKeyFindingStatus = "ok" | "warn" | "error";
 
@@ -55,6 +66,8 @@ export type EnvKeyInspection = {
   readonly status: EnvKeyFindingStatus;
   /** Ordered most severe first; a clean result is one `env-key-ok` or `env-key-absent` finding. */
   readonly findings: readonly EnvKeyFinding[];
+  /** Format of the first readable key in resolution order; null when none is readable or valid. */
+  readonly keyFormat: EnvKeyFormat | null;
 };
 
 /** Where a candidate key file lives relative to the project. */
@@ -175,7 +188,14 @@ function remedyFor(
  */
 export function classifyEnvKeyText(
   keyText: string
-): "env-key-wrong-length" | "env-key-low-entropy" | null {
+):
+  | "env-key-wrong-length"
+  | "env-key-low-entropy"
+  | "env-key-malformed-v2"
+  | null {
+  if (keyText.startsWith(PROJECT_ENV_V2_KEY_PREFIX)) {
+    return envKeyFormat(keyText) === null ? "env-key-malformed-v2" : null;
+  }
   if (GENERATED_KEY_PATTERN.test(keyText)) {
     return null;
   }
@@ -199,6 +219,15 @@ export function classifyEnvKeyText(
     return "env-key-low-entropy";
   }
   return null;
+}
+
+/** The key text's format, or null for a malformed text with the v2 prefix. */
+function envKeyFormat(keyText: string): EnvKeyFormat | null {
+  try {
+    return projectEnvKeyFormat(keyText);
+  } catch {
+    return null;
+  }
 }
 
 class EnvKeyUnreadableError extends Error {}
@@ -269,6 +298,8 @@ async function inspectCandidate(opts: {
 }): Promise<{
   readonly present: boolean;
   readonly findings: readonly EnvKeyFinding[];
+  /** Set only when the key text was read. */
+  readonly keyFormat?: EnvKeyFormat | null;
 }> {
   const { role, path } = opts.candidate;
   const subject = SUBJECT_LABEL[role];
@@ -352,7 +383,18 @@ async function inspectCandidate(opts: {
   // Empty or whitespace-only files are skipped by key resolution.
   const strength =
     keyText === null ? "env-key-wrong-length" : classifyEnvKeyText(keyText);
-  if (strength) {
+  if (strength === "env-key-malformed-v2") {
+    findings.push({
+      code: strength,
+      status: "error",
+      subject,
+      remedy: remedyFor(
+        role,
+        (p) =>
+          `restore ${p()} from where you keep the project key; the file starts with the v2 prefix but is not a complete v2 key`
+      ),
+    });
+  } else if (strength) {
     findings.push({
       code: strength,
       status: "warn",
@@ -360,7 +402,11 @@ async function inspectCandidate(opts: {
       remedy: remedyFor(role, rotateRemedy),
     });
   }
-  return { present: true, findings };
+  return {
+    present: true,
+    findings,
+    keyFormat: keyText === null ? null : envKeyFormat(keyText),
+  };
 }
 
 const PORTABLE_RELATIVE_PATH = /^[A-Za-z0-9._/-]+$/;
@@ -572,6 +618,8 @@ export async function inspectProjectEnvKey(
 ): Promise<EnvKeyInspection> {
   const findings: EnvKeyFinding[] = [];
   let anyPresent = false;
+  // Undefined until a key text is read; readers use the first key present.
+  let keyFormat: EnvKeyFormat | null | undefined;
   const presence: CandidatePresence[] = [];
   const seen = new Set<string>();
   for (const candidate of opts.candidates) {
@@ -581,6 +629,9 @@ export async function inspectProjectEnvKey(
     seen.add(candidate.path);
     const inspected = await inspectCandidate({ candidate, uid: opts.uid });
     anyPresent ||= inspected.present;
+    if (keyFormat === undefined && inspected.keyFormat !== undefined) {
+      keyFormat = inspected.keyFormat;
+    }
     presence.push({ role: candidate.role, present: inspected.present });
     findings.push(...inspected.findings);
   }
@@ -611,11 +662,12 @@ export async function inspectProjectEnvKey(
     const envKey = opts.env[ENV_KEY_ENV_NAME]?.trim() ?? "";
     if (envKey.length > 0) {
       anyPresent = true;
+      keyFormat = envKeyFormat(envKey);
       const strength = classifyEnvKeyText(envKey);
       if (strength) {
         findings.push({
           code: strength,
-          status: "warn",
+          status: strength === "env-key-malformed-v2" ? "error" : "warn",
           subject: `$${ENV_KEY_ENV_NAME}`,
           remedy: `keep the current value somewhere private until every secret is re-added, set ${ENV_KEY_ENV_NAME} to a 256-bit key such as the output of 'openssl rand -base64 32', then ${READD_SECRET}.`,
         });
@@ -634,10 +686,15 @@ export async function inspectProjectEnvKey(
           remedy: null,
         },
       ],
+      keyFormat: keyFormat ?? null,
     };
   }
   const sorted = sortFindings(findings);
-  return { status: sorted[0]?.status ?? "ok", findings: sorted };
+  return {
+    status: sorted[0]?.status ?? "ok",
+    findings: sorted,
+    keyFormat: keyFormat ?? null,
+  };
 }
 
 async function canonicalPath(path: string): Promise<string> {
@@ -737,17 +794,32 @@ const SUMMARY: Record<EnvKeyDiagnosticCode, string> = {
   "env-key-public-path": "is present in a public artifact directory",
   "env-key-wrong-length": "is shorter than a 256-bit key",
   "env-key-low-entropy": "has too little entropy for a 256-bit key",
+  "env-key-malformed-v2":
+    "starts with the v2 key prefix but is not a valid v2 key",
+};
+
+/** What each key format means for the values Hack writes. Value-free. */
+const KEY_FORMAT_SUMMARY: Record<EnvKeyFormat, string> = {
+  v2: "key format: v2 (secrets use the v2 envelope, bound to their layer, scope and name)",
+  legacy:
+    "key format: legacy (secrets use the v1 envelope, which is not bound to where a value lives)",
+  "legacy-typed":
+    "key format: legacy, not a generated key (secrets use the v1 envelope; the key is only as strong as its text)",
 };
 
 /** Value-free human summary of an inspection; Doctor never applies the suggestions. */
 export function describeEnvKeyInspection(inspection: EnvKeyInspection): string {
-  return inspection.findings
-    .map((finding) => {
-      const text =
-        finding.code === "env-key-ok" || finding.code === "env-key-absent"
-          ? `${finding.code}: ${SUMMARY[finding.code]}`
-          : `${finding.code}: ${finding.subject} ${SUMMARY[finding.code]}`;
-      return finding.remedy ? `${text}. Suggested: ${finding.remedy}` : text;
-    })
-    .join("; ");
+  const findings = inspection.findings.map((finding) => {
+    const text =
+      finding.code === "env-key-ok" || finding.code === "env-key-absent"
+        ? `${finding.code}: ${SUMMARY[finding.code]}`
+        : `${finding.code}: ${finding.subject} ${SUMMARY[finding.code]}`;
+    return finding.remedy ? `${text}. Suggested: ${finding.remedy}` : text;
+  });
+  return [
+    ...findings,
+    ...(inspection.keyFormat === null
+      ? []
+      : [KEY_FORMAT_SUMMARY[inspection.keyFormat]]),
+  ].join("; ");
 }

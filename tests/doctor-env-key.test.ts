@@ -104,6 +104,57 @@ function expectValueFree(opts: {
 }
 
 describe("env key doctor diagnostic", () => {
+  test("the key format is reported for v2, legacy and typed keys, without key bytes", async () => {
+    const v2 = `hack-env-key-v2:${generatedKey()}`;
+    for (const [text, format, phrase] of [
+      [v2, "v2", "key format: v2"],
+      [generatedKey(), "legacy", "key format: legacy (secrets use the v1"],
+      [
+        "a typed passphrase that is long enough to pass the length check",
+        "legacy-typed",
+        "key format: legacy, not a generated key",
+      ],
+    ] as const) {
+      const root = await tempProject();
+      await writeKey({ path: join(root, KEY_FILE), text, mode: 0o600 });
+      const inspection = await inspect(root);
+      expect(inspection.keyFormat).toBe(format);
+      const output = serialized(inspection);
+      expect(output).toContain(phrase);
+      expectValueFree({ output, root, secrets: [text, text.slice(-43)] });
+    }
+    // A v2 key is not judged by the legacy length and entropy heuristics.
+    const root = await tempProject();
+    await writeKey({ path: join(root, KEY_FILE), text: v2, mode: 0o600 });
+    expect(codes(await inspect(root))).toEqual(["env-key-ok"]);
+  });
+
+  test("a malformed v2 key is an error and reports no format", async () => {
+    const root = await tempProject();
+    const text = `hack-env-key-v2:${generatedKey().slice(0, 20)}`;
+    await writeKey({ path: join(root, KEY_FILE), text, mode: 0o600 });
+    const inspection = await inspect(root);
+    expect(inspection.status).toBe("error");
+    expect(codes(inspection)).toEqual(["env-key-malformed-v2"]);
+    expect(inspection.keyFormat).toBeNull();
+    expectValueFree({
+      output: serialized(inspection),
+      root,
+      secrets: [text, text.slice(-20)],
+    });
+  });
+
+  test("the format of HACK_ENV_SECRET_KEY is reported when no key file exists", async () => {
+    const root = await tempProject();
+    const v2 = `hack-env-key-v2:${generatedKey()}`;
+    const inspection = await inspect(root, {
+      env: { HACK_ENV_SECRET_KEY: v2 },
+    });
+    expect(inspection.keyFormat).toBe("v2");
+    expect(codes(inspection)).toEqual(["env-key-ok"]);
+    expect((await inspect(root)).keyFormat).toBeNull();
+  });
+
   test("a private generated key reports env-key-ok without key bytes", async () => {
     const root = await tempProject();
     const key = generatedKey();

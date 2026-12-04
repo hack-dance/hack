@@ -125,6 +125,15 @@ import {
   readProjectDefaultEnvConfig,
 } from "./project.ts";
 import {
+  decryptProjectEnvValueV2,
+  encryptProjectEnvValueV2,
+  generateProjectEnvLayerId,
+  generateProjectEnvV2KeyText,
+  isProjectEnvLayerId,
+  type ProjectEnvValueContext,
+  projectEnvKeyFormat,
+} from "./project-env-envelope.ts";
+import {
   currentProjectEnvKeyOverride,
   type ProjectEnvKeyOverride,
 } from "./project-env-key-override.ts";
@@ -156,6 +165,8 @@ import {
 } from "./worktree-local-config.ts";
 
 const PROJECT_ENV_CONFIG_VERSION = 1 as const;
+/** A layer that holds v2 secrets: it carries an `id` and v4 CLIs refuse it. */
+const PROJECT_ENV_CONFIG_VERSION_2 = 2 as const;
 const PROJECT_ENV_SECRETS_PROVIDER = "project_key" as const;
 const NATIVE_ENV_WORKLOAD_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const NATIVE_ENV_OVERLAY_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -205,12 +216,132 @@ export type ProjectEnvValuesByScope = Record<
   Record<string, ProjectEnvStoredValue>
 >;
 
+/**
+ * One env layer file. Format 2 (`version: 2` with an `id`) is the format of a
+ * layer that holds v2 secrets; a format-1 layer never carries an `id`. Every
+ * builder that rewrites a layer keeps `version` and `id`.
+ */
 export type ProjectEnvConfig = {
-  readonly version: typeof PROJECT_ENV_CONFIG_VERSION;
+  readonly version:
+    | typeof PROJECT_ENV_CONFIG_VERSION
+    | typeof PROJECT_ENV_CONFIG_VERSION_2;
   readonly environment: string;
   readonly secretsprovider: typeof PROJECT_ENV_SECRETS_PROVIDER;
+  /** Format 2 only: canonical base64url of 16 random bytes, bound into every v2 value. */
+  readonly id?: string;
   readonly values: ProjectEnvValuesByScope;
 };
+
+/**
+ * The file-name label of a layer read from disk (`default`, `staging.local`),
+ * bound into its v2 values. It is derived from the file name, never from text
+ * inside the file, and is never serialized.
+ */
+const projectEnvLayerLabels = new WeakMap<ProjectEnvConfig, string>();
+
+function projectEnvLayerLabelFromPath(path: string): string | null {
+  const name = basename(path);
+  if (
+    !(
+      name.startsWith(PROJECT_ENV_CONFIG_FILENAME_PREFIX) &&
+      name.endsWith(PROJECT_ENV_CONFIG_FILENAME_SUFFIX)
+    )
+  ) {
+    return null;
+  }
+  const label = name.slice(
+    PROJECT_ENV_CONFIG_FILENAME_PREFIX.length,
+    -PROJECT_ENV_CONFIG_FILENAME_SUFFIX.length
+  );
+  return label.length > 0 ? label : null;
+}
+
+function labelProjectEnvLayer<T extends ProjectEnvConfig>(
+  config: T,
+  path: string
+): T {
+  const label = projectEnvLayerLabelFromPath(path);
+  if (label !== null) {
+    projectEnvLayerLabels.set(config, label);
+  }
+  return config;
+}
+
+/** A changed copy of a layer that keeps its format, `id` and file-name label. */
+function copyProjectEnvLayer(
+  config: ProjectEnvConfig,
+  patch: Partial<ProjectEnvConfig>
+): ProjectEnvConfig {
+  const next = { ...config, ...patch };
+  const label = projectEnvLayerLabels.get(config);
+  if (label !== undefined) {
+    projectEnvLayerLabels.set(next, label);
+  }
+  return next;
+}
+
+/** Where a value lives, for a v2 value. Null for a format-1 or unlabelled layer. */
+function projectEnvValueContext(
+  config: ProjectEnvConfig | null | undefined,
+  scope: string,
+  name: string
+): ProjectEnvValueContext | null {
+  if (
+    !config ||
+    config.version !== PROJECT_ENV_CONFIG_VERSION_2 ||
+    config.id === undefined
+  ) {
+    return null;
+  }
+  const layer = projectEnvLayerLabels.get(config);
+  return layer === undefined
+    ? null
+    : { layerId: config.id, layer, scope, name };
+}
+
+/**
+ * The layer a secret is about to be written to under `keyText`. Under a v2 key
+ * a format-1 layer becomes format 2 with a fresh `id`, in the same file
+ * replacement that writes its first v2 value. A legacy key changes nothing.
+ */
+function projectEnvLayerForSecretWrite(
+  config: ProjectEnvConfig,
+  keyText: string
+): ProjectEnvConfig {
+  if (
+    projectEnvKeyFormat(keyText) !== "v2" ||
+    (config.version === PROJECT_ENV_CONFIG_VERSION_2 && config.id !== undefined)
+  ) {
+    return config;
+  }
+  return copyProjectEnvLayer(config, {
+    version: PROJECT_ENV_CONFIG_VERSION_2,
+    id: generateProjectEnvLayerId(),
+  });
+}
+
+/** Every secret in a layer with the context its v2 form is bound to. */
+function projectEnvLayerSecrets(config: ProjectEnvConfig): {
+  readonly scope: string;
+  readonly name: string;
+  readonly secure: string;
+  readonly context: ProjectEnvValueContext | null;
+}[] {
+  return Object.entries(config.values).flatMap(([scope, scopeValues]) =>
+    Object.entries(scopeValues).flatMap(([name, value]) =>
+      value !== null && isProjectEnvSecretValue(value)
+        ? [
+            {
+              scope,
+              name,
+              secure: value.secure,
+              context: projectEnvValueContext(config, scope, name),
+            },
+          ]
+        : []
+    )
+  );
+}
 
 export type LegacyComposeEnvFileReference = {
   readonly service: string;
@@ -1277,7 +1408,10 @@ export function parseProjectEnvConfigText(opts: {
     return {
       path: opts.path,
       exists: false,
-      config: defaultProjectEnvConfig({ environment: opts.environment }),
+      config: labelProjectEnvLayer(
+        defaultProjectEnvConfig({ environment: opts.environment }),
+        opts.path
+      ),
     };
   }
 
@@ -1309,7 +1443,7 @@ export function parseProjectEnvConfigText(opts: {
   return {
     path: opts.path,
     exists: true,
-    config: parsedConfig.config,
+    config: labelProjectEnvLayer(parsedConfig.config, opts.path),
   };
 }
 
@@ -1324,10 +1458,22 @@ function parseProjectEnvConfig(opts: {
   }
 
   const version = opts.parsed.version;
-  if (version !== PROJECT_ENV_CONFIG_VERSION) {
+  if (
+    version !== PROJECT_ENV_CONFIG_VERSION &&
+    version !== PROJECT_ENV_CONFIG_VERSION_2
+  ) {
     return {
       ok: false,
-      error: `Env config version must be ${PROJECT_ENV_CONFIG_VERSION}.`,
+      error: `Env config version must be ${PROJECT_ENV_CONFIG_VERSION} or ${PROJECT_ENV_CONFIG_VERSION_2}.`,
+    };
+  }
+  // The id is file content and is not echoed.
+  const id = opts.parsed.id;
+  if (version === PROJECT_ENV_CONFIG_VERSION_2 && !isProjectEnvLayerId(id)) {
+    return {
+      ok: false,
+      error:
+        'Env config version 2 needs a valid "id" (22 base64url characters).',
     };
   }
 
@@ -1391,12 +1537,21 @@ function parseProjectEnvConfig(opts: {
 
   return {
     ok: true,
-    config: {
-      version: PROJECT_ENV_CONFIG_VERSION,
-      environment,
-      secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
-      values,
-    },
+    config:
+      version === PROJECT_ENV_CONFIG_VERSION_2 && isProjectEnvLayerId(id)
+        ? {
+            version,
+            environment,
+            secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
+            id,
+            values,
+          }
+        : {
+            version: PROJECT_ENV_CONFIG_VERSION,
+            environment,
+            secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
+            values,
+          },
   };
 }
 
@@ -1662,7 +1817,11 @@ export async function resolveProjectEnvValue(opts: {
       })
     : null;
   return {
-    value: decryptProjectEnvStoredValue({ storedValue: entry.value, keyText }),
+    value: decryptProjectEnvStoredValue({
+      storedValue: entry.value,
+      keyText,
+      context: projectEnvValueContext(entry.layer, entry.scope, opts.key),
+    }),
   };
 }
 
@@ -2331,7 +2490,11 @@ async function readNativeEnvLayer(opts: {
   if (bytes === undefined) {
     return null;
   }
-  return parseNativeEnvLayer({ bytes, environment: opts.environment });
+  // The file name is the layer's label; v2 values are bound to it.
+  return labelProjectEnvLayer(
+    parseNativeEnvLayer({ bytes, environment: opts.environment }),
+    opts.filename
+  );
 }
 
 function parseNativeEnvLayer(opts: {
@@ -2380,7 +2543,10 @@ async function readNativeLocalBase(opts: {
   const local =
     tracked === true
       ? null
-      : parseNativeEnvLayer({ bytes, environment: "default" });
+      : labelProjectEnvLayer(
+          parseNativeEnvLayer({ bytes, environment: "default" }),
+          "hack.env.local.yaml"
+        );
   if (tracked ?? local?.environment === "local") {
     return await readNativeEnvLayer({
       ...opts,
@@ -2654,6 +2820,7 @@ async function resolveNativeProjectEnvValues(opts: {
         const value = decryptProjectEnvStoredValue({
           storedValue: entry.value,
           keyText,
+          context: projectEnvValueContext(entry.layer, entry.scope, key),
         });
         bytes += Buffer.byteLength(JSON.stringify({ [key]: value }));
         if (bytes > NATIVE_CONFIG_INPUT_LIMIT) {
@@ -3193,41 +3360,29 @@ function mergeProjectEnvConfigLayers(opts: {
   };
 }
 
-function resolveProjectEnvScopeValues(opts: {
-  readonly values: Readonly<Record<string, ProjectEnvStoredValue>>;
-  readonly keyText: string | null;
-}): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [key, storedValue] of Object.entries(opts.values)) {
-    if (storedValue === null) {
-      continue;
-    }
-    out[key] = decryptProjectEnvStoredValue({
-      storedValue,
-      keyText: opts.keyText,
-    });
-  }
-  return out;
-}
-
 /**
  * Resolve env precedence by source layer first, then target specificity within
  * each layer. A named overlay's global value therefore overrides a base-file
  * host/service value, while an overlay host/service value still overrides the
- * overlay global value.
+ * overlay global value. Each winning entry is opened with the context of the
+ * layer and scope it came from.
  */
 function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
 }): Record<string, string> {
-  const entries = resolveEffectiveStoredEntries(opts);
-  return resolveProjectEnvScopeValues({
-    values: Object.fromEntries(
-      Object.entries(entries).map(([key, entry]) => [key, entry.value])
-    ),
-    keyText: opts.keyText,
-  });
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(
+    resolveEffectiveStoredEntries(opts)
+  )) {
+    out[key] = decryptProjectEnvStoredValue({
+      storedValue: entry.value,
+      keyText: opts.keyText,
+      context: projectEnvValueContext(entry.layer, entry.scope, key),
+    });
+  }
+  return out;
 }
 
 /** Shared traversal keeps runtime values and disclosure metadata in lockstep. */
@@ -3237,15 +3392,23 @@ function resolveEffectiveStoredEntries(opts: {
 }) {
   const entries: Record<
     string,
-    { scope: string; value: Exclude<ProjectEnvStoredValue, null> }
+    {
+      scope: string;
+      value: Exclude<ProjectEnvStoredValue, null>;
+      /** The source layer; with `scope` and the key it is the v2 context. */
+      layer: ProjectEnvConfig;
+    }
   > = {};
   for (const layer of opts.layers) {
+    if (!layer) {
+      continue;
+    }
     for (const scope of opts.scopeNames) {
-      for (const [key, value] of Object.entries(layer?.values[scope] ?? {})) {
+      for (const [key, value] of Object.entries(layer.values[scope] ?? {})) {
         if (value === null) {
           delete entries[key];
         } else {
-          entries[key] = { scope, value };
+          entries[key] = { scope, value, layer };
         }
       }
     }
@@ -3286,6 +3449,7 @@ function isProjectEnvSecretValue(
 function decryptProjectEnvStoredValue(opts: {
   readonly storedValue: Exclude<ProjectEnvStoredValue, null>;
   readonly keyText: string | null;
+  readonly context: ProjectEnvValueContext | null;
 }): string {
   if (!isProjectEnvSecretValue(opts.storedValue)) {
     return String(opts.storedValue);
@@ -3298,6 +3462,7 @@ function decryptProjectEnvStoredValue(opts: {
   return decryptProjectEnvValue({
     ciphertext: opts.storedValue.secure,
     keyText: opts.keyText,
+    context: opts.context,
   });
 }
 
@@ -3310,11 +3475,17 @@ function decryptProjectEnvStoredValue(opts: {
  * textual: an absent, plain, removed, malformed, wrong-key or different entry
  * gets a new ciphertext with a fresh IV. Decryption failures are not reported;
  * they only select rotation.
+ *
+ * A v2 value is reused only when it opens under this key and this exact
+ * context; otherwise a fresh salt is drawn, so a one-use v2 key and nonce
+ * never encrypt two different messages.
  */
 function stableProjectEnvSecretValue(opts: {
   readonly previous: ProjectEnvStoredValue | undefined;
   readonly plaintext: string;
   readonly keyText: string;
+  /** Null under a legacy key; required under a v2 key. */
+  readonly context: ProjectEnvValueContext | null;
 }): ProjectEnvSecretValue {
   const previous = opts.previous;
   if (
@@ -3325,6 +3496,7 @@ function stableProjectEnvSecretValue(opts: {
       ciphertext: previous.secure,
       plaintext: opts.plaintext,
       keyText: opts.keyText,
+      context: opts.context,
     })
   ) {
     return { secure: previous.secure };
@@ -3333,6 +3505,7 @@ function stableProjectEnvSecretValue(opts: {
     secure: encryptProjectEnvValue({
       plaintext: opts.plaintext,
       keyText: opts.keyText,
+      context: opts.context,
     }),
   };
 }
@@ -3341,12 +3514,14 @@ function opensToPlaintext(opts: {
   readonly ciphertext: string;
   readonly plaintext: string;
   readonly keyText: string;
+  readonly context: ProjectEnvValueContext | null;
 }): boolean {
   try {
     return (
       decryptProjectEnvValue({
         ciphertext: opts.ciphertext,
         keyText: opts.keyText,
+        context: opts.context,
       }) === opts.plaintext
     );
   } catch {
@@ -3502,7 +3677,7 @@ async function protectionKey(
   }
 ): Promise<string | null> {
   const matched = new Set<number>();
-  const ciphertexts: string[] = [];
+  const ciphertexts: ReturnType<typeof projectEnvLayerSecrets> = [];
   let hasPlaintext = false;
   for (const layer of await protectionLayers({ ...opts, envName: undefined })) {
     const { read } = await readProjectEnvLayerForMutation({
@@ -3510,11 +3685,9 @@ async function protectionKey(
       path: layer.filePath,
       environment: layer.environment ?? "default",
     });
+    ciphertexts.push(...projectEnvLayerSecrets(read.config));
     for (const [scope, entries] of Object.entries(read.config.values)) {
       for (const [key, value] of Object.entries(entries)) {
-        if (isProjectEnvSecretValue(value)) {
-          ciphertexts.push(value.secure);
-        }
         if (opts.envName !== undefined && opts.envName !== layer.environment) {
           continue;
         }
@@ -3547,8 +3720,8 @@ async function protectionKey(
     throw new ProjectEnvKeyMissingError(missingProjectEnvKeyHint());
   }
   const keyText = existing ?? (await ensureProjectEnvSecretKey(opts)).keyText;
-  for (const ciphertext of ciphertexts) {
-    decryptProjectEnvValue({ ciphertext, keyText });
+  for (const { secure, context } of ciphertexts) {
+    decryptProjectEnvValue({ ciphertext: secure, keyText, context });
   }
   return keyText;
 }
@@ -3603,13 +3776,10 @@ export async function protectProjectEnvEntries(
         if (selected.length === 0) {
           return [];
         }
-        for (const entries of Object.values(read.config.values)) {
-          for (const value of Object.values(entries)) {
-            if (isProjectEnvSecretValue(value)) {
-              decryptProjectEnvValue({ ciphertext: value.secure, keyText });
-            }
-          }
+        for (const { secure, context } of projectEnvLayerSecrets(read.config)) {
+          decryptProjectEnvValue({ ciphertext: secure, keyText, context });
         }
+        const target = projectEnvLayerForSecretWrite(read.config, keyText);
         const values: ProjectEnvValuesByScope = Object.fromEntries(
           Object.entries(read.config.values).map(([scope, entries]) => [
             scope,
@@ -3631,12 +3801,13 @@ export async function protectProjectEnvEntries(
             previous: value,
             plaintext: String(value),
             keyText,
+            context: projectEnvValueContext(target, entry.scope, entry.key),
           });
         }
         await writeProjectEnvConfigFile({
           projectRoot: opts.projectRoot,
           path: layer.filePath,
-          config: { ...read.config, values },
+          config: copyProjectEnvLayer(target, { values }),
           expectedExisting: text,
           machineLocal: layer.local,
         });
@@ -3685,10 +3856,12 @@ export function projectEnvLayerFits(opts: {
   }
   // AES-GCM ciphertext and its YAML representation depend on length, not
   // the project key. The temporary key only exists in memory for this check.
+  // It is a v2 key: the v2 envelope and layer `id` are the larger form, so
+  // the estimate holds for either key format.
   const keyText = opts.changes.some(
     (change) => change.op === "set" && change.secret
   )
-    ? randomBytes(32).toString("base64")
+    ? generateProjectEnvV2KeyText()
     : null;
   const next = nextProjectEnvLayer({ ...opts, config, keyText });
   return (
@@ -3850,14 +4023,22 @@ function nextProjectEnvLayer(opts: {
   readonly keyText: string | null;
 }) {
   const values: ProjectEnvValuesByScope = structuredClone(opts.config.values);
+  const layer =
+    opts.keyText !== null &&
+    opts.changes.some((change) => change.op === "set" && change.secret)
+      ? projectEnvLayerForSecretWrite(opts.config, opts.keyText)
+      : opts.config;
   let changed = false;
   for (const change of opts.changes) {
     changed =
-      applyProjectEnvLayerChange({ ...opts, values, change }) || changed;
+      applyProjectEnvLayerChange({ ...opts, layer, values, change }) || changed;
   }
   return {
     changed,
-    config: { ...opts.config, environment: opts.envName ?? "default", values },
+    config: copyProjectEnvLayer(layer, {
+      environment: opts.envName ?? "default",
+      values,
+    }),
   };
 }
 
@@ -3878,7 +4059,7 @@ async function projectEnvMutationKey(
   }
   const result = await resolveProjectEnvHydrationKey({
     projectRoot: opts.projectRoot,
-    config: { ...config, values },
+    config: copyProjectEnvLayer(config, { values }),
     secret: true,
     refuse: projectEnvSetKeyRefusal,
   });
@@ -3889,6 +4070,8 @@ async function projectEnvMutationKey(
 }
 
 function applyProjectEnvLayerChange(opts: {
+  /** The layer being written, already in the format its key needs. */
+  readonly layer: ProjectEnvConfig;
   readonly values: ProjectEnvValuesByScope;
   readonly change: ProjectEnvLayerChange;
   readonly inheritsLocal: boolean;
@@ -3903,6 +4086,11 @@ function applyProjectEnvLayerChange(opts: {
             previous: entries[change.key],
             plaintext: change.value,
             keyText: opts.keyText,
+            context: projectEnvValueContext(
+              opts.layer,
+              change.scope,
+              change.key
+            ),
           })
         : change.value;
   } else if (opts.inheritsLocal) {
@@ -4159,10 +4347,15 @@ async function hydrateLockedProjectEnvLayer(opts: {
     // A plain import would silently drop at-rest encryption for that key.
     throw opts.refuse("secret_downgrade");
   }
+  const target =
+    key.keyText === null
+      ? layer.config
+      : projectEnvLayerForSecretWrite(layer.config, key.keyText);
   const plan = planProjectEnvHydration({
     previousScope,
     entries: opts.entries,
     keyText: key.keyText,
+    context: (name) => projectEnvValueContext(target, opts.scope, name),
   });
   const result = {
     filePath: opts.filePath,
@@ -4189,12 +4382,7 @@ async function hydrateLockedProjectEnvLayer(opts: {
     await writeProjectEnvConfigFile({
       projectRoot: opts.projectRoot,
       path: opts.filePath,
-      config: {
-        version: PROJECT_ENV_CONFIG_VERSION,
-        environment,
-        secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
-        values: nextValues,
-      },
+      config: copyProjectEnvLayer(target, { environment, values: nextValues }),
       expectedExisting: layer.text,
       machineLocal: true,
     });
@@ -4263,19 +4451,14 @@ async function resolveProjectEnvHydrationKey(opts: {
     : process.env[PROJECT_ENV_SECRET_KEY_ENV]?.trim() || null;
   // The same priority `resolveProjectEnvKey` gives readers of this layer.
   const readerKey = fileKey ?? environmentKey;
-  const existingSecrets = Object.values(opts.config.values).flatMap(
-    (scopeValues) =>
-      Object.values(scopeValues).filter(
-        (value): value is ProjectEnvSecretValue =>
-          value !== null && isProjectEnvSecretValue(value)
-      )
-  );
+  const existingSecrets = projectEnvLayerSecrets(opts.config);
   const opensAll =
     readerKey !== null &&
     existingSecrets.every((secret) =>
       canDecryptProjectEnvValue({
         ciphertext: secret.secure,
         keyText: readerKey,
+        context: secret.context,
       })
     );
   if (existingSecrets.length > 0 && !opensAll) {
@@ -4356,6 +4539,8 @@ function planProjectEnvHydration(opts: {
   readonly entries: ReadonlyMap<string, string>;
   /** Encrypts every imported value when set; stores plain values when null. */
   readonly keyText: string | null;
+  /** The v2 context of a key in the target layer and scope. */
+  readonly context: (name: string) => ProjectEnvValueContext | null;
 }) {
   const nextScope: Record<string, ProjectEnvStoredValue> = {
     ...opts.previousScope,
@@ -4378,6 +4563,7 @@ function planProjectEnvHydration(opts: {
             previous,
             plaintext,
             keyText: opts.keyText,
+            context: opts.context(key),
           });
     if (sameProjectEnvStoredValue(previous, stored)) {
       unchanged.push(key);
@@ -4426,6 +4612,7 @@ function sameProjectEnvStoredValue(
 function canDecryptProjectEnvValue(opts: {
   readonly ciphertext: string;
   readonly keyText: string;
+  readonly context: ProjectEnvValueContext | null;
 }): boolean {
   try {
     decryptProjectEnvValue(opts);
@@ -4792,14 +4979,7 @@ function projectEnvLayerKeyReport(opts: {
   if (read.parseError !== undefined) {
     return "unparsed";
   }
-  const secrets = Object.entries(read.config.values).flatMap(
-    ([scope, scopeValues]) =>
-      Object.entries(scopeValues).flatMap(([name, value]) =>
-        value !== null && isProjectEnvSecretValue(value)
-          ? [{ scope, name, value }]
-          : []
-      )
-  );
+  const secrets = projectEnvLayerSecrets(read.config);
   if (secrets.length === 0) {
     return null;
   }
@@ -4811,8 +4991,9 @@ function projectEnvLayerKeyReport(opts: {
           .filter(
             (secret) =>
               !canDecryptProjectEnvValue({
-                ciphertext: secret.value.secure,
+                ciphertext: secret.secure,
                 keyText: readerKey,
+                context: secret.context,
               })
           )
           .map(({ scope, name }) => ({ scope, name }));
@@ -4919,7 +5100,24 @@ function isProcessAlive(pid: number): boolean {
 }
 
 function serializeProjectEnvConfig(config: ProjectEnvConfig): string {
-  const yaml = YAML.stringify(config, null, 2);
+  // Written field by field so a format-1 layer never gains an `id` and a
+  // format-2 layer never loses one.
+  const document =
+    config.version === PROJECT_ENV_CONFIG_VERSION_2 && config.id !== undefined
+      ? {
+          version: config.version,
+          environment: config.environment,
+          secretsprovider: config.secretsprovider,
+          id: config.id,
+          values: config.values,
+        }
+      : {
+          version: PROJECT_ENV_CONFIG_VERSION,
+          environment: config.environment,
+          secretsprovider: config.secretsprovider,
+          values: config.values,
+        };
+  const yaml = YAML.stringify(document, null, 2);
   return yaml.endsWith("\n") ? yaml : `${yaml}\n`;
 }
 
@@ -6181,6 +6379,12 @@ export type EnsureProjectEnvSecretKeyResult = {
  */
 export async function ensureProjectEnvSecretKey(opts: {
   readonly projectRoot: string;
+  /**
+   * Format of a key this call has to create. The first key of a project is a
+   * v2 key. The v4 migration keeps the legacy format, so the project it
+   * converts stays readable by the v4 CLIs of the people who share it.
+   */
+  readonly newKeyFormat?: "v2" | "legacy";
 }): Promise<EnsureProjectEnvSecretKeyResult> {
   if (currentProjectEnvKeyOverride()) {
     // A one-run override never creates, copies or adopts a key file.
@@ -6276,6 +6480,7 @@ function isProjectEnvKeyLockUnavailable(error: unknown): boolean {
 
 async function ensureProjectEnvSecretKeyUnlocked(opts: {
   readonly projectRoot: string;
+  readonly newKeyFormat?: "v2" | "legacy";
 }): Promise<EnsureProjectEnvSecretKeyResult> {
   await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
   const keyPath = resolveProjectEnvKeyPath({ projectRoot: opts.projectRoot });
@@ -6335,7 +6540,12 @@ async function ensureProjectEnvSecretKeyUnlocked(opts: {
     };
   }
 
-  const keyText = randomBytes(32).toString("base64url");
+  // The first key of a project is a v2 key. Its layers become format 2 as
+  // they receive secrets, and v4 CLIs refuse those layers.
+  const keyText =
+    opts.newKeyFormat === "legacy"
+      ? randomBytes(32).toString("base64url")
+      : generateProjectEnvV2KeyText();
   const written = await writeProjectEnvKeyWithFallback({
     projectRoot: opts.projectRoot,
     preferredKeyPath: sharedKeyPath,
@@ -6590,10 +6800,28 @@ async function resolveInheritedProjectEnvKey(opts: {
   };
 }
 
+/**
+ * Encrypt with the construction the key format selects. A v2 key needs the
+ * value's context; a legacy key keeps the v1 envelope and ignores it.
+ */
 function encryptProjectEnvValue(opts: {
   readonly plaintext: string;
   readonly keyText: string;
+  readonly context: ProjectEnvValueContext | null;
 }): string {
+  if (projectEnvKeyFormat(opts.keyText) === "v2") {
+    if (opts.context === null) {
+      // A v2 secret can only live in a format-2 layer file with a known name.
+      throw new Error(
+        "Cannot encrypt this value: its env layer has no v2 layer id or is not an env layer file."
+      );
+    }
+    return encryptProjectEnvValueV2({
+      plaintext: opts.plaintext,
+      keyText: opts.keyText,
+      context: opts.context,
+    });
+  }
   const iv = randomBytes(PROJECT_ENV_IV_BYTES);
   const key = deriveProjectEnvKey({ keyText: opts.keyText });
   const cipher = createCipheriv(PROJECT_ENV_ALGORITHM, key, iv, {
@@ -6617,16 +6845,32 @@ function invalidSecureEnvValueError(): Error {
 }
 
 /**
- * Parses and opens a v1 value `v1:<iv>:<tag>:<ciphertext>`. Each segment must
- * be canonical padded base64; the IV must be 12 bytes, the tag 16 bytes and the
- * ciphertext at most the env input bound. An empty ciphertext segment is the
- * authenticated empty plaintext. Malformed, oversized, truncated, tampered and
- * wrong-key inputs all throw the same fixed, value-free error.
+ * Opens a value with the construction the key format selects. A v2 key opens
+ * only `v2:` values in their own context; a legacy key opens only `v1:`
+ * values. A value of the other generation is the same error as a wrong key.
+ *
+ * v1 is `v1:<iv>:<tag>:<ciphertext>`. Each segment must be canonical padded
+ * base64; the IV must be 12 bytes, the tag 16 bytes and the ciphertext at most
+ * the env input bound. An empty ciphertext segment is the authenticated empty
+ * plaintext. Malformed, oversized, truncated, tampered and wrong-key inputs
+ * all throw the same fixed, value-free error.
  */
 function decryptProjectEnvValue(opts: {
   readonly ciphertext: string;
   readonly keyText: string;
+  readonly context: ProjectEnvValueContext | null;
 }): string {
+  if (projectEnvKeyFormat(opts.keyText) === "v2") {
+    if (opts.context === null) {
+      throw invalidSecureEnvValueError();
+    }
+    return decryptProjectEnvValueV2({
+      ciphertext: opts.ciphertext,
+      keyText: opts.keyText,
+      context: opts.context,
+      maxCiphertextBytes: PROJECT_ENV_CIPHERTEXT_LIMIT,
+    });
+  }
   const parts = opts.ciphertext.split(":");
   const [prefix, ivText, tagText, ciphertextText] = parts;
   if (
@@ -7460,12 +7704,22 @@ async function prepareContractMigrationLayers(
         true
       );
     }
+    const secretsPath = resolveProjectEnvConfigPath({
+      ...opts,
+      envName: entry.name,
+    });
+    const secretsLayer = migratedSecretLayer({
+      path: secretsPath,
+      environment: entry.name ?? "default",
+      keyText,
+    });
     const secrets = buildMigratedValues({
       resolvedValues: entry.values.filter(
         (value) => value.source === "keychain"
       ),
       baseValues: entry.name === null ? null : baseValues,
       keyText,
+      layer: secretsLayer,
     });
     if (
       entry.name === null ||
@@ -7474,13 +7728,15 @@ async function prepareContractMigrationLayers(
     ) {
       await addLayer(
         {
-          path: resolveProjectEnvConfigPath({
-            ...opts,
-            envName: entry.name,
-          }),
+          path: secretsPath,
           config: buildMigratedProjectEnvConfig({
             environment: entry.name ?? "default",
             values: secrets,
+            layer: hasSecretEntries({
+              config: copyProjectEnvLayer(secretsLayer, { values: secrets }),
+            })
+              ? secretsLayer
+              : null,
           }),
         },
         false
@@ -8165,7 +8421,10 @@ async function migrateLegacyProjectEnvWithSources(opts: {
     });
   }
   const keyInfo = migratesSecrets
-    ? await ensureProjectEnvSecretKey({ projectRoot: opts.projectRoot })
+    ? await ensureProjectEnvSecretKey({
+        projectRoot: opts.projectRoot,
+        newKeyFormat: "legacy",
+      })
     : null;
   if (
     [baseResolved, ...overlaysResolved].some((resolved) =>
@@ -8237,19 +8496,18 @@ async function migrateLegacyProjectEnvWithSources(opts: {
     envName: null,
     baseValues: null,
   });
-  const defaultConfig = buildMigratedProjectEnvConfig({
-    environment: "default",
-    values: buildMigratedValues({
-      resolvedValues: baseResolved.values.filter(
-        (entry) => entry.source === "keychain"
-      ),
-      baseValues: null,
-      keyText: keyInfo?.keyText ?? null,
-    }),
-  });
   const defaultPath = resolveProjectEnvConfigPath({
     projectDir: opts.projectDir,
     envName: null,
+  });
+  const defaultConfig = buildMigratedSecretConfig({
+    path: defaultPath,
+    environment: "default",
+    resolvedValues: baseResolved.values.filter(
+      (entry) => entry.source === "keychain"
+    ),
+    baseValues: null,
+    keyText: keyInfo?.keyText ?? null,
   });
   if (
     await writeProjectEnvConfigFile({
@@ -8275,17 +8533,19 @@ async function migrateLegacyProjectEnvWithSources(opts: {
         baseResolved.values.map((value) => [value.key, value.value])
       ),
     });
-    const overlayConfig = buildMigratedProjectEnvConfig({
-      environment: overlayName,
-      values: buildMigratedValues({
-        resolvedValues: overlayValues.filter(
-          (entry) => entry.source === "keychain"
-        ),
-        baseValues: new Map(
-          baseResolved.values.map((value) => [value.key, value.value])
-        ),
-        keyText: keyInfo?.keyText ?? null,
+    const overlayConfig = buildMigratedSecretConfig({
+      path: resolveProjectEnvConfigPath({
+        projectDir: opts.projectDir,
+        envName: overlayName,
       }),
+      environment: overlayName,
+      resolvedValues: overlayValues.filter(
+        (entry) => entry.source === "keychain"
+      ),
+      baseValues: new Map(
+        baseResolved.values.map((value) => [value.key, value.value])
+      ),
+      keyText: keyInfo?.keyText ?? null,
     });
     const hasOverlayEntries = Object.entries(overlayConfig.values).some(
       ([scope, values]) => scope !== "global" || Object.keys(values).length > 0
@@ -11677,14 +11937,62 @@ async function discoverLegacyOverlayNames(opts: {
 function buildMigratedProjectEnvConfig(opts: {
   readonly environment: string;
   readonly values: ProjectEnvValuesByScope;
+  /** The layer the values were sealed for; it carries the format and `id`. */
+  readonly layer?: ProjectEnvConfig | null;
 }): ProjectEnvConfig {
-  return {
-    version: PROJECT_ENV_CONFIG_VERSION,
+  const values =
+    "global" in opts.values ? opts.values : { global: {}, ...opts.values };
+  return opts.layer
+    ? copyProjectEnvLayer(opts.layer, {
+        environment: opts.environment,
+        values,
+      })
+    : {
+        version: PROJECT_ENV_CONFIG_VERSION,
+        environment: opts.environment,
+        secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
+        values,
+      };
+}
+
+/**
+ * The empty layer migrated secrets are sealed for at `path`. Under a v2 key
+ * it is format 2 with a fresh `id`; under a legacy key (or none) it is the
+ * plain format-1 layer.
+ */
+function migratedSecretLayer(opts: {
+  readonly path: string;
+  readonly environment: string;
+  readonly keyText: string | null;
+}): ProjectEnvConfig {
+  const layer = labelProjectEnvLayer(
+    defaultProjectEnvConfig({ environment: opts.environment }),
+    opts.path
+  );
+  return opts.keyText === null
+    ? layer
+    : projectEnvLayerForSecretWrite(layer, opts.keyText);
+}
+
+/** A migrated shared layer: its secrets sealed for `path` in the key's format. */
+function buildMigratedSecretConfig(opts: {
+  readonly path: string;
+  readonly environment: string;
+  readonly resolvedValues: Parameters<
+    typeof buildMigratedValues
+  >[0]["resolvedValues"];
+  readonly baseValues: ReadonlyMap<string, string | null> | null;
+  readonly keyText: string | null;
+}): ProjectEnvConfig {
+  const layer = migratedSecretLayer(opts);
+  const values = buildMigratedValues({ ...opts, layer });
+  return buildMigratedProjectEnvConfig({
     environment: opts.environment,
-    secretsprovider: PROJECT_ENV_SECRETS_PROVIDER,
-    values:
-      "global" in opts.values ? opts.values : { global: {}, ...opts.values },
-  };
+    values,
+    layer: hasSecretEntries({ config: copyProjectEnvLayer(layer, { values }) })
+      ? layer
+      : null,
+  });
 }
 
 function buildMigratedValues(opts: {
@@ -11696,6 +12004,8 @@ function buildMigratedValues(opts: {
   }[];
   readonly baseValues: ReadonlyMap<string, string | null> | null;
   readonly keyText: string | null;
+  /** The layer secrets are sealed for; needed when `keyText` is a v2 key. */
+  readonly layer?: ProjectEnvConfig | null;
 }): ProjectEnvValuesByScope {
   const values: ProjectEnvValuesByScope = {
     global: {},
@@ -11730,6 +12040,11 @@ function buildMigratedValues(opts: {
                       "Missing project env key for secret migration."
                     );
                   })(),
+                context: projectEnvValueContext(
+                  opts.layer,
+                  normalizedScope,
+                  valueState.key
+                ),
               }),
             }
           : valueState.value;

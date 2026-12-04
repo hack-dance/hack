@@ -325,7 +325,6 @@ struct DerivedOauth<'a> {
     plan: &'a model::Plan,
     source: ProjectOriginSource,
     project_origin: &'a str,
-    domain: &'a str,
     branch: Option<&'a str>,
 }
 
@@ -341,7 +340,8 @@ pub fn oauth_alias_host(host: &str, tld: &str) -> Option<String> {
 /// The OAuth tld as v4 reads it: trimmed and lowercased; anything that is not
 /// a single label falls back to the default.
 fn oauth_tld(raw: Option<&str>) -> String {
-    let label = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    // Unicode lowercasing, as v4's toLowerCase (for example U+212A becomes k).
+    let label = raw.unwrap_or_default().trim().to_lowercase();
     let valid = label
         .bytes()
         .next()
@@ -356,7 +356,13 @@ fn oauth_tld(raw: Option<&str>) -> String {
     }
 }
 
-fn derived_oauth_origin(opts: &DerivedOauth<'_>) -> Option<String> {
+struct DerivedOauthAlias {
+    origin: String,
+    /// The alias host without a branch prefix.
+    unbranched: String,
+}
+
+fn derived_oauth_origin(opts: &DerivedOauth<'_>) -> Option<DerivedOauthAlias> {
     let oauth = opts.plan.oauth.as_ref()?;
     if oauth.enabled != Some(true) {
         return None;
@@ -370,7 +376,9 @@ fn derived_oauth_origin(opts: &DerivedOauth<'_>) -> Option<String> {
     // The unbranched project host the alias is derived from.
     let base = match opts.source {
         ProjectOriginSource::DevHost => opts.plan.dev_host.clone()?,
-        ProjectOriginSource::Generated => format!("{}.{}", opts.plan.name, opts.domain),
+        // v4 derives from <checkout>.hack whatever the routing domain; native
+        // uses `name` in place of the checkout directory name.
+        ProjectOriginSource::Generated => format!("{}.hack", opts.plan.name),
         ProjectOriginSource::RouteOrigin => {
             let host = opts.project_origin.split_once("://")?.1;
             if host.contains(':') || host.contains('[') {
@@ -382,13 +390,19 @@ fn derived_oauth_origin(opts: &DerivedOauth<'_>) -> Option<String> {
     let alias = oauth_alias_host(&base, &oauth_tld(oauth.tld.as_deref()))?;
     // Branch instances qualify the alias as v4 qualifies its hosts; a pinned
     // routes.origin stays pinned, and so does its alias.
+    if !(dns_labels(&alias) && !numeric_last_label(&alias)) {
+        return None;
+    }
     let hostname = match (opts.branch, opts.source) {
         (Some(branch), ProjectOriginSource::DevHost | ProjectOriginSource::Generated) => {
             format!("{branch}.{alias}")
         }
-        _ => alias,
+        _ => alias.clone(),
     };
-    (dns_labels(&hostname) && !numeric_last_label(&hostname)).then(|| format!("https://{hostname}"))
+    (dns_labels(&hostname) && !numeric_last_label(&hostname)).then(|| DerivedOauthAlias {
+        origin: format!("https://{hostname}"),
+        unbranched: alias,
+    })
 }
 
 fn dev_host_origin(host: &str, branch: Option<&str>) -> Option<String> {
@@ -708,13 +722,13 @@ pub(crate) fn resolve(
     }
     // HACK-2854: `oauth` derives the v4 OAuth alias, unless the project
     // declares its own (an `oauth` alias or `routes.oauth_alias` wins).
-    let derived_oauth_alias = derived_oauth_origin(&DerivedOauth {
+    let derived_oauth = derived_oauth_origin(&DerivedOauth {
         plan,
         source: project_origin_source,
         project_origin: &project_origin,
-        domain: &domain_value,
         branch: ctx.request.branch.as_deref(),
     });
+    let derived_oauth_alias = derived_oauth.as_ref().map(|derived| derived.origin.clone());
     if let Some(value) = &derived_oauth_alias {
         if !bases.insert(value.clone()) {
             return Err(at(
@@ -731,9 +745,14 @@ pub(crate) fn resolve(
         .as_ref()
         .and_then(|r| r.oauth_alias.clone())
         .or_else(|| {
-            derived_oauth_alias
-                .as_ref()
-                .map(|_| DERIVED_OAUTH_ALIAS.to_owned())
+            // A derived alias, or a declared alias named `oauth` when oauth is
+            // enabled, is the OAuth alias (v4 has exactly one).
+            let declared = plan.oauth.as_ref().is_some_and(|o| o.enabled == Some(true))
+                && plan
+                    .routes
+                    .as_ref()
+                    .is_some_and(|r| r.aliases.contains_key(DERIVED_OAUTH_ALIAS));
+            (derived_oauth_alias.is_some() || declared).then(|| DERIVED_OAUTH_ALIAS.to_owned())
         });
     let selected_alias = oauth_alias.as_ref().and_then(|name| aliases.get(name));
     let open_origin = match preference {
@@ -785,14 +804,21 @@ pub(crate) fn resolve(
             let selected = plan.services.contains_key(&route.service);
             let mut route_aliases = BTreeMap::new();
             for (alias, base) in &aliases {
-                let alias_origin = expand(base, &route.hostname).ok_or_else(|| {
-                    at(
-                        &ctx.compiled.positions,
-                        DocumentRole::Project,
-                        "invalid_origin",
-                        &child(&pointer, "hostname"),
-                    )
-                })?;
+                // As for the primary route: under dev_host, a hostname already
+                // ending in `.<branch>` uses the unbranched derived alias.
+                let unbranched = derived_oauth
+                    .as_ref()
+                    .filter(|_| alias == DERIVED_OAUTH_ALIAS && unqualified.is_some())
+                    .map(|derived| format!("https://{}", derived.unbranched));
+                let alias_origin = expand(unbranched.as_ref().unwrap_or(base), &route.hostname)
+                    .ok_or_else(|| {
+                        at(
+                            &ctx.compiled.positions,
+                            DocumentRole::Project,
+                            "invalid_origin",
+                            &child(&pointer, "hostname"),
+                        )
+                    })?;
                 budget.charge(alias_origin.len() * 2 + alias.len() + 64, &ctx, &pointer)?;
                 if !claimed.insert(alias_origin.clone()) {
                     return Err(at(

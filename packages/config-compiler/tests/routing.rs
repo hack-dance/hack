@@ -591,3 +591,58 @@ fn a_declared_alias_wins_and_oauth_off_or_absent_changes_nothing() {
         "route_collision"
     );
 }
+#[test]
+fn oauth_follows_v4_for_domains_tlds_branch_suffixes_and_a_declared_oauth_alias() {
+    let mut p = project();
+    p["oauth"] = json!({"enabled": true});
+    p["routes"] = json!({"http":{"web":route("web","project")}});
+    // v4 derives from <checkout>.hack whatever the routing domain.
+    let mut r = request(&p);
+    r["explicit_domain"] = json!("example.test");
+    assert_eq!(
+        result(&r)["routing_resolution"]["derived_oauth_alias"],
+        "https://example.hack.gy"
+    );
+    // Labels v4 accepts but that cannot form an origin give no alias.
+    for tld in ["dev-", "123"] {
+        let mut t = p.clone();
+        t["oauth"]["tld"] = json!(tld);
+        let out = result(&request(&t));
+        assert!(
+            out["routing_resolution"]
+                .get("derived_oauth_alias")
+                .is_none(),
+            "{tld}"
+        );
+    }
+    // Unicode lowercasing, as v4's toLowerCase (KELVIN SIGN becomes k).
+    let mut k = p.clone();
+    k["oauth"]["tld"] = json!("\u{212A}");
+    assert_eq!(
+        result(&request(&k))["routing_resolution"]["derived_oauth_alias"],
+        "https://example.hack.k"
+    );
+    // A route already ending in .<branch> keeps one branch on its alias too.
+    let mut b = p.clone();
+    b["dev_host"] = json!("acme.hack");
+    b["routes"]["http"] = json!({"api":route("web","api.feature")});
+    let mut br = request(&b);
+    br["branch"] = json!("feature");
+    let api = result(&br)["routing_resolution"]["routes"]["api"].clone();
+    assert_eq!(api["origin"], "https://api.feature.acme.hack");
+    assert_eq!(api["aliases"]["oauth"], "https://api.feature.acme.hack.gy");
+    // A declared alias named oauth is the OAuth alias when oauth is enabled.
+    let mut d = p.clone();
+    d["routes"]["aliases"] = json!({"oauth":{"origin":"https://login.example.test"}});
+    let out = result(&request(&d));
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    assert_eq!(out["routing_resolution"]["oauth_alias"], "oauth");
+    assert_eq!(
+        out["routing_resolution"]["open_origin"],
+        "https://login.example.test"
+    );
+}

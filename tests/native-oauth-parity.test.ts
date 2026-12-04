@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { nativeAuthoredRuntimeMetadata } from "../src/lib/native-authored-runtime-metadata.ts";
+import { resolveNativeComposeOpenOrigin } from "../src/lib/native-compose-open.ts";
 import {
   compileNativeConfig,
   NativeConfigCompilerError,
@@ -170,37 +171,92 @@ const ROUTES = {
   http: { web: { service: "web", port: 3000, hostname: "project" } },
 };
 
-test("the TS cross-check accepts the derived alias and refuses a changed or missing one", async () => {
+function matches(
+  result: Awaited<ReturnType<typeof resolved>>,
+  resolution: unknown,
+  branch?: string
+): boolean {
+  const parsed = parseNativeRoutingResolution(resolution);
+  return (
+    parsed !== null &&
+    nativeRoutingSelectionMatches({
+      plan: result.plan as Record<string, unknown>,
+      declared: result.declared_workloads,
+      resolution: parsed,
+      ...(branch === undefined ? {} : { branch }),
+    })
+  );
+}
+
+test("the TS cross-check accepts the derived alias and refuses a consistent resolution derived differently", async () => {
   for (const branch of [undefined, "feature"]) {
     const result = await resolved(
       { oauth: { enabled: true }, routes: ROUTES },
       branch
     );
-    const resolution = result.routing_resolution;
-    const check = (value: unknown) => {
-      const parsed = parseNativeRoutingResolution(value);
-      return (
-        parsed !== null &&
-        nativeRoutingSelectionMatches({
-          plan: result.plan as Record<string, unknown>,
-          declared: result.declared_workloads,
-          resolution: parsed,
-          ...(branch === undefined ? {} : { branch }),
-        })
-      );
-    };
-    expect(check(resolution)).toBe(true);
-    const changed = "https://other.hack.gy";
-    expect(
-      check({
-        ...resolution,
-        derived_oauth_alias: changed,
-        aliases: { oauth: changed },
-      })
-    ).toBe(false);
-    const { derived_oauth_alias: _derived, ...missing } = resolution ?? {};
-    expect(check({ ...missing, aliases: {}, oauth_alias: null })).toBe(false);
+    expect(matches(result, result.routing_resolution, branch)).toBe(true);
+    // Internally consistent resolutions from other plans: only recomputing
+    // the derivation from this plan can refuse them.
+    const otherTld = await resolved(
+      { oauth: { enabled: true, tld: "dev" }, routes: ROUTES },
+      branch
+    );
+    expect(matches(result, otherTld.routing_resolution, branch)).toBe(false);
+    const noOauth = await resolved({ routes: ROUTES }, branch);
+    expect(matches(result, noOauth.routing_resolution, branch)).toBe(false);
   }
+});
+
+test("the TS cross-check agrees with the compiler on branch suffixes, unusable tlds and a declared oauth alias", async () => {
+  const suffixed = await resolved(
+    {
+      dev_host: "acme.hack",
+      oauth: { enabled: true },
+      routes: {
+        http: { api: { service: "web", port: 3000, hostname: "api.feature" } },
+      },
+    },
+    "feature"
+  );
+  expect(suffixed.routing_resolution?.routes.api?.aliases.oauth).toBe(
+    "https://api.feature.acme.hack.gy"
+  );
+  expect(matches(suffixed, suffixed.routing_resolution, "feature")).toBe(true);
+  for (const tld of ["dev-", "123"]) {
+    const unusable = await resolved({
+      oauth: { enabled: true, tld },
+      routes: ROUTES,
+    });
+    expect(unusable.routing_resolution?.derived_oauth_alias).toBeUndefined();
+    expect(matches(unusable, unusable.routing_resolution)).toBe(true);
+  }
+  const declared = await resolved({
+    oauth: { enabled: true },
+    routes: {
+      ...ROUTES,
+      aliases: { oauth: { origin: "https://login.example.test" } },
+    },
+  });
+  expect(declared.routing_resolution?.oauth_alias).toBe("oauth");
+  expect(matches(declared, declared.routing_resolution)).toBe(true);
+});
+
+test("an explicit --prefer auto opens the OAuth alias over a saved dev preference, as v4", async () => {
+  const result = await resolved({
+    oauth: { enabled: true },
+    open: { prefer: "dev" },
+    routes: ROUTES,
+  });
+  const resolution = parseNativeRoutingResolution(result.routing_resolution);
+  if (!resolution) {
+    throw new Error("expected a resolution");
+  }
+  expect(resolveNativeComposeOpenOrigin({ resolution })).toBe(
+    "https://acme-web.hack.local"
+  );
+  expect(resolveNativeComposeOpenOrigin({ resolution, prefer: "auto" })).toBe(
+    "https://acme-web.hack.gy"
+  );
 });
 
 test("without routes, the OAuth alias still reaches runtime metadata, as in v4", async () => {

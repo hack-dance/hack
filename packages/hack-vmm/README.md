@@ -1,0 +1,65 @@
+# `hack-vmm`
+
+Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration, live control-socket client, pure-Rust `newc` CPIO initramfs builder, elastic live memory return controller, and idle freeze/thaw power controller).
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI plus optional elastic/control/snapshot extensions (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`), `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
+| `src/config.rs` | Typed `VmConfig`, `VmmBuilder`, strict boundary validation, `UmaskGuard` (`0o077`), `evaluate_boot_readiness` dry-run feature check, and `VmmLauncher::configure` with RAII context cleanup (`krun_free_ctx` on any error). |
+| `src/control_client.rs` | Bounded, timeout-guarded `libkrun` control-socket client (`ControlTransport` trait, `UnixControlClient` / `ControlSocketClient` supporting newline-delimited JSON and HTTP-over-Unix, and deterministic `MockControlClient`) for `resize_memory_mib`, `resize_vcpus`, `query_memory_mib`, `pause`, `resume`, and `snapshot`. |
+| `src/initramfs.rs` | Pure-Rust SVR4 `070701` `newc` CPIO initramfs builder (`InitramfsBuilder`, `build_agent_initramfs`), deterministic gzip compression (`.cpio.gz` with `mtime = 0`), atomic temp-file + `sync_all` + rename publication, FIPS 180-4 SHA-256 reporting, and strict archive verifier (`verify_newc_cpio`). |
+| `src/memory_controller.rs` | Pure deterministic `MemoryController` state machine consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry + host memory pressure (with macOS Mach `host_statistics64` / `vm_statistics64` sampler). |
+| `src/power.rs` | Pure deterministic `PowerController` managing `Running -> Quiescing -> Frozen -> Thawing { sync_clock_ns } -> Running` with `CAP_POWER` `SyncClock` on wake. |
+| `src/supervisor.rs` | End-to-end `VmmSupervisor` orchestrating all six `hack-vm-protocol` v2 capabilities (`CAP_BOOTSTRAP`, `CAP_SOCKETS`, `CAP_DAEMON`, `CAP_MEMORY`, `CAP_FS_NOTIFY`, `CAP_POWER`) over a live `Session` and automatically dispatching live `ControlTransport` resize/pause/resume/snapshot operations. |
+| `src/main.rs` | `hack-vmm` CLI (`version`, `inspect-abi`, `validate-config`, `build-initramfs`, `boot [--dry-run]`). |
+
+## Key Invariants
+
+### 1. Safe `libkrun` FFI & Dynamic Loading
+- Every string passed across the C ABI is validated NUL-free (`CString::new`) before calling into `libkrun`.
+- String pointer arrays (`argv`, `envp`, `port_map`, `rlimits`) hold owned `CString` buffers and a trailing `NULL` pointer for the entire FFI call.
+- `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Optional elastic/control/snapshot symbols (`krun_set_control_socket`, `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are resolved dynamically via `dlsym`, cleanly skipped when absent on older `libkrun` builds, and surfaced via `inspect_symbols(&self)`.
+- `VmmLauncher::configure` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `CtxGuard` that frees `ctx_id` automatically if any subsequent configuration call fails.
+
+### 2. Bounded Live `libkrun` Control Socket
+- `UnixControlClient` (`ControlSocketClient`) enforces socket path validation (`<= 103` bytes on macOS), wall-clock deadlines on writes and reads, and strict response byte caps (`64 KiB` default, `4 MiB` ceiling) across both `JsonLines` and `HttpOverUnix` framing.
+- `VmmSupervisor` accepts an optional `ControlTransport` (via `with_control_transport` or per-call `*_with_control(..., Option<&dyn ControlTransport>, ...)`) and dispatches `resize_memory_mib` / `resize_vcpus` on `AdjustBalloon` / `ScaleVcpus` and `pause` / `resume` on `Frozen` / `Thawing` transitions alongside guest `CAP_MEMORY` / `CAP_POWER` RPCs.
+
+### 3. Pure-Rust Deterministic `newc` CPIO Initramfs
+- Zero external tools (`cpio`, `gzip`, `find`) are invoked.
+- Packages a static Linux `hack-vm-agent` binary as `/init` (`0o100755`), essential root directories (`dev`, `proc`, `sys`, `run`, `mnt`, `storage`, `etc` with strict modes), optional `/etc/hack-owner` (`0o100600`), and `TRAILER!!!` with 4-byte record alignment and optional 512-byte CPIO block padding.
+- Deterministic inode numbering (`1..`), `mtime = 0`, and deterministic gzip headers (`mtime = 0`, Unix OS byte `3`) yield identical SHA-256 digests across builds; archives are self-verified via `verify_newc_cpio` and published atomically via sibling temp-file + `sync_all` + `rename`.
+
+### 4. Elastic Small-Start Config & Zero Pre-Boot Tree Walk
+- Defaults: `initial_vcpus = 2`, `max_vcpus = 4`, `initial_memory_mib = 2048`, `max_memory_mib = 6144`, `share_umask = 0o077`, PID 1 `/sbin/hack-vm-agent`.
+- Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths (`vsock_ports` and `control_socket`) exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
+- `VmmLauncher::configure` never walks VirtioFS host directories before boot; shares are validated as strings and registered directly with `krun_add_virtiofs`.
+
+### 5. Live Memory Return & 15-Second Quiet-Grace Debounce
+- After `active_workloads` drops to `0` under `HostMemoryPressure::Normal`, `MemoryController` enforces a 15-second (`15_000 ms`) quiet-grace debounce so immediate warm restarts keep the guest's hot page cache intact. Returning `active_workloads > 0` before 15s cancels the grace window cleanly.
+- Once quiet grace expires under `Normal` host pressure: emits page-cache-only `Reclaim { sync_first: false, drop_caches: 1, compact: true }` and inflates the virtio-balloon toward the `256 MiB` active idle floor.
+- Under `Warn` or `Critical` host pressure: immediately bypasses quiet grace and escalates to `Reclaim { sync_first: true, drop_caches: 3, compact: true }` plus aggressive balloon inflation.
+- Under active workload pressure (`psi_some_avg10_x100 >= 500`, `psi_full_avg10_x100 > 0`, or `available_kib` below watermark): immediately deflates the balloon in `512 MiB` steps up to `max_memory_mib` and scales online vCPUs up to `max_vcpus`.
+
+### 6. Freeze / Thaw & Post-Thaw Clock Sync
+- After continuous `0` active workloads for `idle_freeze_delay_ms` (default `60_000 ms`), `PowerController` transitions `Running -> Quiescing -> Frozen`.
+- Incoming socket activity (`on_socket_activity`) while `Frozen` transitions immediately to `Thawing { sync_clock_ns }` and emits `ThawVcpus` followed by `SyncClock { host_unix_ns }` (`hack-vm-protocol` v2 `CAP_POWER`).
+
+## Verification
+
+Tests never spawn a real VM or hypervisor process:
+
+```bash
+cd packages/hack-vmm
+cargo fmt --check
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo run --locked -- version --json
+cargo run --locked -- inspect-abi --libkrun /path/to/libkrun.dylib
+cargo run --locked -- build-initramfs --agent /path/to/hack-vm-agent --out /tmp/initramfs.cpio.gz --gzip --json
+cargo run --locked -- boot --config /path/to/vm.json --libkrun /path/to/libkrun.dylib --dry-run --json
+```
+

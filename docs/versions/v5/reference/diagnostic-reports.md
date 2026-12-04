@@ -816,6 +816,7 @@ Source: `packages/config-compiler/generated/native-config.ts` (RoutingResolution
 | `project_origin` | `string` | required |
 | `project_origin_source` | `ProjectOriginSource` | optional; present only when the project sets `dev_host` |
 | `overridden_dev_host` | `string` | optional; set when `routes.origin` wins over `dev_host` |
+| `derived_oauth_alias` | `string` | optional; the OAuth alias origin derived from `oauth` as in v4 (alias name `oauth`) |
 | `aliases` | `{ [key in string]: string }` | required |
 | `oauth_alias` | `string \| null` | required |
 | `open_preference` | `OpenPreference` | required |

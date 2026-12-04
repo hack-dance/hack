@@ -19,7 +19,6 @@ const NOT_APPLIED: readonly {
   readonly set: (document: Record<string, unknown>) => boolean;
 }[] = [
   { key: "internal", set: (document) => Object.hasOwn(document, "internal") },
-  { key: "oauth", set: (document) => Object.hasOwn(document, "oauth") },
   { key: "logs", set: (document) => Object.hasOwn(document, "logs") },
   {
     key: "native.startTimeoutSeconds",

@@ -216,6 +216,7 @@ function runtimeValues(
   return nativeAuthoredRuntimeMetadata({
     projectName: name,
     ...(typeof devHost === "string" ? { devHost } : {}),
+    ...(result.plan.oauth === undefined ? {} : { oauth: result.plan.oauth }),
     declaredWorkloads: declared,
     routing: result.routing_resolution,
     selection,

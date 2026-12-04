@@ -13,6 +13,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -189,6 +190,46 @@ test("a repository whose layout cannot be read stops resolution before any progr
       await writeFile(join(repo, ".git", "commondir"), "../missing\n");
       return repo;
     },
+    "a .git link that points nowhere": async () => {
+      const project = join(root, "e");
+      await mkdir(project, { recursive: true });
+      await symlink(join(root, "missing-git"), join(project, ".git"));
+      return project;
+    },
+    "a .git file that points at a file": async () => {
+      const project = join(root, "f");
+      await mkdir(project, { recursive: true });
+      await writeFile(join(root, "f-not-a-directory"), "x\n");
+      await writeFile(
+        join(project, ".git"),
+        `gitdir: ${root}/f-not-a-directory\n`
+      );
+      return project;
+    },
+    "a commondir that points at a file": async () => {
+      const repo = await repository("g");
+      await writeFile(join(repo, ".git", "commondir"), "HEAD\n");
+      return repo;
+    },
+    "a git directory outside its checkout whose config names no checkout":
+      async () => {
+        // Neither a bare repository nor one that records where its files are.
+        const repo = await repository("h");
+        const linked = join(root, "h-linked");
+        await git(repo, ["worktree", "add", "--quiet", "-b", "h", linked]);
+        await rename(join(repo, ".git"), join(root, "h-git-data"));
+        await writeFile(
+          join(linked, ".git"),
+          `gitdir: ${root}/h-git-data/worktrees/h-linked\n`
+        );
+        return linked;
+      },
+    "a broken repository above a sound one": async () => {
+      const outer = join(root, "i");
+      await mkdir(outer, { recursive: true });
+      await writeFile(join(outer, ".git"), "not a git pointer\n");
+      return await repository("i/inner");
+    },
   };
   for (const [name, make] of Object.entries(broken)) {
     const project = await make();
@@ -210,6 +251,118 @@ test("a repository whose layout cannot be read stops resolution before any progr
     }
   }
   expect(await ranOp()).toBe(false);
+});
+
+test("a nested repository or a submodule does not hide the repository around it", async () => {
+  const outer = await repository("outer");
+  const planted = await fakeOp(join(outer, "bin", "op"));
+
+  // A separate repository inside the outer one.
+  const nested = await repository("outer/packages/app");
+  const nestedRoots = await secretSourceForbiddenRoots({ projectRoot: nested });
+  expect(nestedRoots).toContain(nested);
+  expect(nestedRoots).toContain(outer);
+  expect((await resolveWith(nested, planted)).ok).toBe(false);
+
+  // A submodule: its `.git` is a file that points into the outer `.git`,
+  // and its own config records where its files are.
+  const source = await repository("library");
+  const add = await runFixtureGit({
+    args: [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      source,
+      "vendor/library",
+    ],
+    cwd: outer,
+  });
+  expect(add.exitCode).toBe(0);
+  const submodule = join(outer, "vendor", "library");
+  expect(
+    (await readFile(join(submodule, ".git"), "utf8")).startsWith("gitdir: ")
+  ).toBe(true);
+  const submoduleRoots = await secretSourceForbiddenRoots({
+    projectRoot: submodule,
+  });
+  expect(submoduleRoots).not.toBe("unknown");
+  expect(submoduleRoots).toContain(submodule);
+  expect(submoduleRoots).toContain(outer);
+  expect((await resolveWith(submodule, planted)).ok).toBe(false);
+  expect(await ranOp()).toBe(false);
+});
+
+test("a git directory kept somewhere else does not hide the main checkout", async () => {
+  // Moved and linked back: `.git` in the main checkout is a link.
+  const linkedBack = await repository("moved");
+  const sibling = join(root, "moved-sibling");
+  await git(linkedBack, ["worktree", "add", "--quiet", "-b", "s", sibling]);
+  await mkdir(join(root, "storage"));
+  await rename(join(linkedBack, ".git"), join(root, "storage", "git-data"));
+  await symlink(join(root, "storage", "git-data"), join(linkedBack, ".git"));
+  for (const projectRoot of [linkedBack, sibling]) {
+    const roots = await secretSourceForbiddenRoots({ projectRoot });
+    expect(roots).toContain(linkedBack);
+    expect(roots).toContain(sibling);
+  }
+  const inMain = await fakeOp(join(linkedBack, "bin", "op"));
+  expect((await resolveWith(sibling, inMain)).ok).toBe(false);
+
+  // Created apart from its files: the config records where they are.
+  const apart = join(root, "apart");
+  await mkdir(apart);
+  await git(apart, [
+    "init",
+    "--quiet",
+    "-b",
+    "main",
+    `--separate-git-dir=${join(root, "storage", "apart-git")}`,
+  ]);
+  await writeFile(join(apart, "README"), "fixture\n");
+  await git(apart, ["add", "README"]);
+  await git(apart, ["commit", "--quiet", "-m", "fixture"]);
+  const apartSibling = join(root, "apart-sibling");
+  await git(apart, ["worktree", "add", "--quiet", "-b", "a", apartSibling]);
+  // From the main checkout everything is known.
+  const fromMain = await secretSourceForbiddenRoots({ projectRoot: apart });
+  expect(fromMain).toContain(apart);
+  expect(fromMain).toContain(apartSibling);
+  // From the linked one, git records nowhere which directory the main
+  // checkout is, so it cannot be ruled out and nothing is resolved.
+  expect(await secretSourceForbiddenRoots({ projectRoot: apartSibling })).toBe(
+    "unknown"
+  );
+  const inApart = await fakeOp(join(apart, "bin", "op"));
+  const outside = await fakeOp(join(root, "tools", "op"));
+  for (const op of [inApart, outside]) {
+    const result = await resolveWith(apartSibling, op);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error).toMatchObject({ failure: "repository_unknown" });
+    }
+  }
+  expect(await ranOp()).toBe(false);
+});
+
+test("a bare repository has no main checkout and its worktrees still count", async () => {
+  const origin = await repository("origin");
+  const bare = join(root, "bare.git");
+  await git(root, ["clone", "--quiet", "--bare", origin, bare]);
+  const first = join(root, "bare-first");
+  const second = join(root, "bare-second");
+  await git(bare, ["worktree", "add", "--quiet", "-b", "first", first]);
+  await git(bare, ["worktree", "add", "--quiet", "-b", "second", second]);
+  const roots = await secretSourceForbiddenRoots({ projectRoot: first });
+  expect(roots).not.toBe("unknown");
+  expect(roots).toContain(first);
+  expect(roots).toContain(second);
+  const planted = await fakeOp(join(second, "bin", "op"));
+  expect((await resolveWith(first, planted)).ok).toBe(false);
+  expect(await ranOp()).toBe(false);
+  const outside = await fakeOp(join(root, "tools", "op"));
+  expect(await resolveWith(first, outside)).toEqual({ ok: true, value: VALUE });
 });
 
 test("finding the checkouts never runs a git program", async () => {

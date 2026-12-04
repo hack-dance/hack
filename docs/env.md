@@ -280,13 +280,23 @@ read, that prompt is 1Password's own.
   `PATH`. Relative and empty `PATH` entries are skipped. An `op` that lies
   inside the project, or inside any checkout of its repository, is never run,
   directly or through a link: a repository must not be able to supply the
-  program that reads your vault. "Any checkout" means the checkout the project
-  is in, even when the project is a subdirectory of it, the repository's main
-  checkout and each of its linked worktrees. Hack reads that from the
-  repository's own files and does not run `git` for it. If a repository is
-  there but its layout cannot be read, Hack runs no provider program and says
-  so. A separate clone of the same repository somewhere else on disk is not
-  covered.
+  program that reads your vault. "Any checkout" means every checkout found
+  going up from the project folder (so a submodule or a nested repository does
+  not hide the repository around it), and for each of those its main checkout
+  and its linked worktrees. Hack reads that from the repositories' own files
+  and does not run `git` for it. If a repository is there but its layout
+  cannot be followed all the way, Hack runs no provider program and says so.
+  One case that always ends that way: a linked worktree of a repository made
+  with `git init --separate-git-dir`, because git records nowhere which folder
+  the main checkout is.
+  - If your home directory, or another folder above the project, is itself a
+    git checkout, an `op` anywhere under it is refused too. Install `op`
+    outside it, for example in a system directory.
+  - A separate clone of the same repository somewhere else on disk is not
+    covered.
+  - This rule is about which program Hack will use as the secret provider.
+    Hack still runs other tools, such as `git`, from your `PATH` as it always
+    has. Do not put a repository's own directories on your `PATH`.
 - When it fails, Hack says which variable and gives one of a few fixed
   reasons: the program was not found, it did not answer in time, or it did not
   return the value. 1Password's own message is never shown, logged or stored,

@@ -7,7 +7,7 @@
  * knows nothing about projects. This module is the only place that joins it
  * to a command.
  */
-import { readdir, realpath, stat } from "node:fs/promises";
+import { lstat, readdir, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { HackCliError } from "./cli-result.ts";
 import { isRecord } from "./guards.ts";
@@ -73,10 +73,18 @@ const GIT_FILE_PREFIX = "gitdir: ";
 /** Larger than any path a git pointer file holds. */
 const GIT_POINTER_LIMIT_BYTES = 16 * 1024;
 
+/**
+ * Only "no such entry". A path that runs through something that is not a
+ * directory is a broken layout, not an absent file.
+ */
 function isMissing(error: unknown): boolean {
-  return (
-    isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")
-  );
+  return isRecord(error) && error.code === "ENOENT";
+}
+
+async function assertDirectory(path: string): Promise<void> {
+  if (!(await stat(path)).isDirectory()) {
+    throw new Error("not a directory");
+  }
 }
 
 /**
@@ -101,76 +109,166 @@ async function readGitPointer(path: string): Promise<string | null> {
   return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
-/** The git directory of the checkout whose `.git` entry is in `directory`. */
-async function gitDirectoryAt(directory: string): Promise<string | null> {
+const GIT_CONFIG_LIMIT_BYTES = 1024 * 1024;
+const GIT_CONFIG_SECTION = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"[^"]*")?\s*\]$/;
+const GIT_CONFIG_ENTRY = /^([A-Za-z][A-Za-z0-9-]*)\s*=\s*(.*)$/;
+const GIT_CONFIG_TRUE = new Set(["true", "yes", "on", "1"]);
+
+/**
+ * Where a repository's main checkout is, when its shared git directory is
+ * not a `.git` directory inside that checkout: `core.worktree` from the
+ * repository's own config file, or `null` for a bare repository, which has
+ * none. Throws when the config does not say, or says it in a form this small
+ * reader does not take (quoting, escapes, an include): an unknown main
+ * checkout must stop resolution, not be assumed away.
+ */
+async function mainCheckoutFromConfig(
+  commonDirectory: string
+): Promise<string | null> {
+  const file = Bun.file(join(commonDirectory, "config"));
+  if (file.size > GIT_CONFIG_LIMIT_BYTES) {
+    throw new Error("git config too large");
+  }
+  const core = gitConfigCoreEntries(await file.text());
+  const worktree = core.get("worktree");
+  if (worktree !== undefined) {
+    if (worktree === "" || worktree.includes('"') || worktree.includes("\\")) {
+      throw new Error("git config not understood");
+    }
+    return resolve(commonDirectory, worktree);
+  }
+  if (GIT_CONFIG_TRUE.has((core.get("bare") ?? "").toLowerCase())) {
+    return null;
+  }
+  throw new Error("main checkout not recorded");
+}
+
+/**
+ * The entries of the `[core]` section of a git config file, names in lower
+ * case, the last one of each name winning as it does for git. Throws on a
+ * section header it cannot read and on any include, because either could
+ * hold the entries that matter.
+ */
+function gitConfigCoreEntries(text: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  let section = "";
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#") || line.startsWith(";")) {
+      continue;
+    }
+    if (line.startsWith("[")) {
+      section = GIT_CONFIG_SECTION.exec(line)?.[1]?.toLowerCase() ?? "";
+      if (section === "" || section.startsWith("include")) {
+        throw new Error("git config not understood");
+      }
+      continue;
+    }
+    const entry = GIT_CONFIG_ENTRY.exec(line);
+    if (section === "core" && entry?.[1] !== undefined) {
+      entries.set(entry[1].toLowerCase(), entry[2] ?? "");
+    }
+  }
+  return entries;
+}
+
+/**
+ * Every checkout of the repository whose `.git` entry is in `directory`: that
+ * directory, the repository's main checkout and each linked worktree. `null`
+ * when `directory` has no `.git` entry. Throws when it has one that cannot be
+ * followed all the way.
+ *
+ * Paths are followed as written as well as canonically. A `.git` that is a
+ * link to a directory stored elsewhere still names its checkout by where the
+ * link is, and that is the name the other checkouts' pointer files use.
+ */
+async function checkoutFamilyAt(directory: string): Promise<string[] | null> {
   const entry = join(directory, GIT_ENTRY);
-  let kind: Awaited<ReturnType<typeof stat>>;
   try {
-    kind = await stat(entry);
+    // Presence is judged without following a link: a link to nowhere is a
+    // broken repository, not the absence of one.
+    await lstat(entry);
   } catch (error: unknown) {
     if (isMissing(error)) {
       return null;
     }
     throw error;
   }
-  if (kind.isDirectory()) {
-    return await realpath(entry);
+  let gitDirectory = entry;
+  if ((await stat(entry)).isFile()) {
+    const pointer = await readGitPointer(entry);
+    if (!pointer?.startsWith(GIT_FILE_PREFIX)) {
+      throw new Error("unreadable git pointer file");
+    }
+    gitDirectory = resolve(directory, pointer.slice(GIT_FILE_PREFIX.length));
   }
-  const pointer = await readGitPointer(entry);
-  if (!pointer?.startsWith(GIT_FILE_PREFIX)) {
-    throw new Error("unreadable git pointer file");
-  }
-  return await realpath(
-    resolve(directory, pointer.slice(GIT_FILE_PREFIX.length))
+  await assertDirectory(gitDirectory);
+  // A linked worktree's git directory names the shared one in `commondir`.
+  const common = await readGitPointer(join(gitDirectory, "commondir"));
+  const commonDirectory =
+    common === null ? gitDirectory : resolve(gitDirectory, common);
+  await assertDirectory(commonDirectory);
+  const canonicalCommon = await realpath(commonDirectory);
+
+  const roots = [directory];
+  const insideCheckout = [commonDirectory, canonicalCommon].filter(
+    (path) => basename(path) === GIT_ENTRY
   );
+  if (insideCheckout.length > 0) {
+    roots.push(...insideCheckout.map((path) => dirname(path)));
+  } else if (common !== null) {
+    // A linked worktree of a repository whose git directory is not inside
+    // its main checkout: only the repository's config can say where that
+    // checkout is. (With no `commondir`, `directory` is itself the main
+    // checkout or a submodule's, and is already in the list.)
+    const main = await mainCheckoutFromConfig(canonicalCommon);
+    if (main !== null) {
+      roots.push(main);
+    }
+  }
+  roots.push(...(await linkedWorktreeRoots(canonicalCommon)));
+  return roots;
 }
 
 /**
- * The canonical directories a provider program must not live in: the project,
- * the checkout it is in, and every other checkout of the same repository (the
- * main one and each linked worktree).
+ * The directories a provider program must not live in: the project, and
+ * every checkout of every repository the project is inside. That is each
+ * checkout found going up from the project (a submodule or nested repository
+ * does not hide the one around it), each one's main checkout, and each one's
+ * linked worktrees. Every directory is given as written and canonically.
  *
- * This is read from the repository's own files, not by running `git`: the
+ * This is read from the repositories' own files, not by running `git`: the
  * answer decides which program may read the user's vault, and a `git` found
  * on `PATH` is a program a repository could supply. It returns `unknown`
- * when a repository is there but its layout cannot be read, and the caller
- * then refuses. Only a project with no `.git` entry in it or above it counts
- * as outside any repository. A separate clone of the same repository
- * elsewhere on disk is not part of this.
+ * when a repository is there but its layout cannot be followed all the way,
+ * and the caller then refuses. Only a project with no `.git` entry in it or
+ * anywhere above it counts as outside any repository. A separate clone of the
+ * same repository elsewhere on disk is not part of this.
  */
 export async function secretSourceForbiddenRoots(opts: {
   readonly projectRoot: string;
 }): Promise<readonly string[] | "unknown"> {
   try {
     const project = await realpath(opts.projectRoot);
-    const roots = new Set<string>([opts.projectRoot, project]);
-    let checkout: string | null = null;
-    let gitDirectory: string | null = null;
+    const found = new Set<string>([opts.projectRoot, project]);
     for (let directory = project; ; directory = dirname(directory)) {
-      gitDirectory = await gitDirectoryAt(directory);
-      if (gitDirectory !== null) {
-        checkout = directory;
-        break;
+      for (const root of (await checkoutFamilyAt(directory)) ?? []) {
+        found.add(root);
       }
       if (dirname(directory) === directory) {
         break;
       }
     }
-    if (checkout === null || gitDirectory === null) {
-      return [...roots];
-    }
-    roots.add(checkout);
-    // A linked worktree's git directory names the shared one in `commondir`.
-    const common = await readGitPointer(join(gitDirectory, "commondir"));
-    const commonDirectory =
-      common === null
-        ? gitDirectory
-        : await realpath(resolve(gitDirectory, common));
-    if (basename(commonDirectory) === GIT_ENTRY) {
-      roots.add(dirname(commonDirectory));
-    }
-    for (const worktree of await linkedWorktreeRoots(commonDirectory)) {
-      roots.add(worktree);
+    const roots = new Set<string>(found);
+    for (const root of found) {
+      try {
+        roots.add(await realpath(root));
+      } catch (error: unknown) {
+        // A checkout that is recorded but gone holds no program.
+        if (!isMissing(error)) {
+          throw error;
+        }
+      }
     }
     return [...roots];
   } catch {
@@ -199,17 +297,9 @@ async function linkedWorktreeRoots(commonDirectory: string): Promise<string[]> {
     if (pointer === null || pointer === "") {
       throw new Error("unreadable worktree entry");
     }
-    const worktree = dirname(resolve(join(registry, name), pointer));
-    roots.push(worktree);
-    try {
-      roots.push(await realpath(worktree));
-    } catch (error: unknown) {
-      // A worktree that was removed without `git worktree prune` holds no
-      // program; anything else is not known.
-      if (!isMissing(error)) {
-        throw error;
-      }
-    }
+    // A worktree that was removed without `git worktree prune` is still
+    // listed; the caller drops what no longer exists.
+    roots.push(dirname(resolve(join(registry, name), pointer)));
   }
   return roots;
 }

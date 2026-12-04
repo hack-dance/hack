@@ -472,6 +472,30 @@ pub trait Source: Send + Sync {
         self.act(root, false, target.branch.as_deref(), Action::Restart)
     }
 
+    /// Convert to Hack config, previewed: `hack config import --dry-run
+    /// --json` maps the files, and when that maps everything, `hack config
+    /// adopt --dry-run --json` checks the exact conversion (the instance
+    /// and its data included). Nothing is written.
+    fn config_convert_preview(&self, _root: &Path) -> crate::config_edit::convert::Preview {
+        crate::config_edit::convert::Preview {
+            mapping: Err("Conversion isn't available for this source.".into()),
+            conversion: None,
+        }
+    }
+
+    /// `hack config adopt --stop` (convert) or `--rollback` (undo) for the
+    /// terminal drawer, in the checked execution context with the Compose
+    /// backend the converter needs. `cleanup`, when set, is a private
+    /// directory the command uses (the checked Docker plugin overlay): the
+    /// caller removes it once the command has finished.
+    fn config_convert_command(
+        &self,
+        _root: &Path,
+        _undo: bool,
+    ) -> Result<crate::config_edit::convert::Handoff, String> {
+        Err("Conversion isn't available for this source.".into())
+    }
+
     fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {
         Err("The Hack CLI is unavailable.".into())
     }
@@ -1115,6 +1139,34 @@ pub(crate) fn checked_cli_runner(runner: &CliRunner) -> Result<(CliRunner, Strin
 
 /// `hack daemon status --json` as JSON, without starting the daemon. Exit
 /// status 1 still carries the report when hackd is not running.
+/// Docker plugin discovery for `runner`, checked as Doctor checks it
+/// (`doctor_plugins::checked_overlay`), into `private`: the environment a
+/// command must run with, empty when the selected config is safe as it is.
+/// With an overlay, Docker reads it (`DOCKER_CONFIG`) and keeps the original
+/// certificates (`DOCKER_CERT_PATH`, unless set), as Doctor's wrapper does.
+fn docker_checked_env(runner: &CliRunner, private: &Path) -> Result<Vec<(String, String)>, String> {
+    let discovery = crate::doctor_plugins::Discovery::from_runner(runner);
+    let overlay = crate::doctor_plugins::checked_overlay(&discovery, private)
+        .map_err(|why| format!("Hack won't run Docker Compose for this: {why}"))?;
+    let Some(overlay) = overlay else {
+        return Ok(Vec::new());
+    };
+    let text = |path: &Path| {
+        path.to_str()
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| "Docker's config path isn't UTF-8.".to_owned())
+    };
+    let mut env = vec![("DOCKER_CONFIG".to_owned(), text(&overlay)?)];
+    if runner
+        .env_value("DOCKER_CERT_PATH")
+        .is_none_or(|path| path.is_empty())
+        && let Some(original) = &discovery.config_dir
+    {
+        env.push(("DOCKER_CERT_PATH".to_owned(), text(original)?));
+    }
+    Ok(env)
+}
+
 pub(crate) fn read_daemon_status(
     runner: &CliRunner,
     timeout: Duration,
@@ -2997,6 +3049,124 @@ impl Source for LiveSource {
     /// `HACK_HOME` and drop `HACK_GLOBAL_CONFIG_PATH`. `hack daemon status
     /// --json` reports the socket in that home, so the home is read from
     /// it. A failed lookup returns `None` rather than guess a file.
+    fn config_convert_preview(&self, root: &Path) -> crate::config_edit::convert::Preview {
+        use crate::config_edit::convert::{self, Preview};
+        // Both previews reach `docker compose`, which loads plugins from the
+        // selected client config: only when that discovery is owner-only,
+        // and with the verified overlay when one was needed.
+        let private = match crate::doctor_plugins::private_dir("convert-preview") {
+            Ok(dir) => dir,
+            Err(why) => {
+                return Preview {
+                    mapping: Err(why),
+                    conversion: None,
+                };
+            }
+        };
+        let docker = match docker_checked_env(&self.runner_for(false), &private) {
+            Ok(env) => env,
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                return Preview {
+                    mapping: Err(why),
+                    conversion: None,
+                };
+            }
+        };
+        let ask = |args: &[&str],
+                   read: fn(&str) -> Result<convert::Report, String>|
+         -> Result<convert::Report, String> {
+            let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+            let path = root.to_string_lossy().into_owned();
+            let mut args = args.to_vec();
+            args.extend(["--json", "--path", path.as_str()]);
+            // A refused preview exits 1 with its report on stdout.
+            let (stdout, _, _) = checked_cli_runner(&self.runner_for(false))
+                .map(|(runner, _)| {
+                    docker
+                        .iter()
+                        .fold(runner, |runner, (key, value)| runner.with_env(key, value))
+                        .with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1")
+                })?
+                .run_raw(&args, Some(&root), Self::READ)
+                .map_err(|_| "The CLI didn't answer. Check again.".to_owned())?;
+            read(&stdout).map_err(|_| convert::cli_error(&stdout))
+        };
+        let mapping = ask(&["config", "import", "--dry-run"], convert::parse);
+        // The same adoption Convert runs, with --stop so running original
+        // containers are planned to stop rather than refused. Always asked:
+        // the import preview refuses named volumes, which adoption needs,
+        // so it can't gate this (`config_edit::convert::Preview`).
+        let conversion = Some(ask(
+            &["config", "adopt", "--dry-run", "--stop"],
+            convert::parse_adoption,
+        ));
+        let _ = std::fs::remove_dir_all(&private);
+        Preview {
+            mapping,
+            conversion,
+        }
+    }
+
+    fn config_convert_command(
+        &self,
+        root: &Path,
+        undo: bool,
+    ) -> Result<crate::config_edit::convert::Handoff, String> {
+        let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
+        let runner = self.runner_for(false);
+        let program = runner
+            .resolve_program()
+            .map_err(|_| "The Hack CLI is unavailable.")?;
+        // The verified plugin overlay must outlive this call: it is the
+        // command's DOCKER_CONFIG until the drawer run ends.
+        let private = crate::doctor_plugins::private_dir("convert")?;
+        let built = (|| {
+            let docker = docker_checked_env(&runner, &private)?;
+            let mut context =
+                crate::execution::ExecutionContext::capture(&runner)?.for_conversion()?;
+            for (key, value) in &docker {
+                context = context.with_value(key, value)?;
+            }
+            Ok::<_, String>((context, docker.is_empty()))
+        })();
+        let (context, unused) = match built {
+            Ok(built) => built,
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                return Err(why);
+            }
+        };
+        if unused {
+            let _ = std::fs::remove_dir_all(&private);
+        }
+        let spec = context.bind(&crate::terminal::CommandSpec {
+            program: program
+                .to_str()
+                .ok_or("The Hack CLI path is unavailable.")?
+                .into(),
+            args: vec![
+                "config".into(),
+                "adopt".into(),
+                if undo { "--rollback" } else { "--stop" }.into(),
+                "--path".into(),
+                root.to_str()
+                    .ok_or("The checkout path isn't UTF-8.")?
+                    .into(),
+            ],
+        });
+        match spec {
+            Ok(spec) => Ok(crate::config_edit::convert::Handoff {
+                spec,
+                cleanup: (!unused).then_some(private),
+            }),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&private);
+                Err(why)
+            }
+        }
+    }
+
     fn global_config_path(&self) -> Option<PathBuf> {
         let runner = self.runner.fixed();
         let context = crate::execution::ExecutionContext::capture(&runner).ok()?;
@@ -4724,6 +4894,50 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Convert runs `docker compose` with the selected client config: a
+    /// plugin directory another account can write is refused before any
+    /// preview or command runs.
+    #[test]
+    fn conversion_refuses_docker_plugins_others_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("convert-plugin-dir", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let client = root.join("client");
+        let plugins = client.join("cli-plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = plugins.join("docker-compose");
+        std::fs::write(&plugin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let discovery = crate::doctor_plugins::Discovery {
+            config_dir: Some(client.clone()),
+            unsupported_extra_selector: false,
+            docker_host: None,
+            context: None,
+            system_dirs: vec![],
+        };
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        // Owner-only: safe as it is, nothing private needed.
+        assert_eq!(
+            crate::doctor_plugins::checked_overlay(&discovery, &private),
+            Ok(None),
+            "positive control"
+        );
+        let _ = std::fs::remove_dir_all(&private);
+        // Each check gets its own private directory, as each command does.
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        let runner = fixture_runner(&hack).with_env("DOCKER_CONFIG", client.to_str().unwrap());
+        assert_eq!(docker_checked_env(&runner, &private), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(&private);
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        assert!(crate::doctor_plugins::checked_overlay(&discovery, &private).is_err());
+        let _ = std::fs::remove_dir_all(&private);
+        let private = crate::doctor_plugins::private_dir("convert-test").unwrap();
+        assert!(docker_checked_env(&runner, &private).is_err());
+        let _ = std::fs::remove_dir_all(&private);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

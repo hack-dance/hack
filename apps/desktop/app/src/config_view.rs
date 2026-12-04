@@ -42,6 +42,7 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+mod convert;
 mod global;
 mod lifecycle;
 mod overview;
@@ -194,9 +195,19 @@ pub(crate) struct ConfigPane {
     settings_scroll: gpui_kit::ScrollHandle,
     /// The global `sessions.mux`, for "Overrides global".
     global_mux: settings::GlobalMux,
+    /// Convert to Hack config, for a legacy project.
+    convert: convert::Flow,
+    /// The open file is a converted project's `hack.project.json`, which
+    /// the CLI pins: it is shown read-only (HACK-2905).
+    converted: bool,
+    /// Not now: Overview's Convert panel is folded to the strip.
+    convert_dismissed: bool,
     /// The service row expanded in Services and routes, by name.
     expanded_service: Option<String>,
     service_inputs: Option<services::ServiceInputs>,
+    /// Focus the expanded service's Route host (`true`) or Image once its
+    /// inputs exist: Edit route or Edit service from the Services tab.
+    focus_service: Option<bool>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -216,6 +227,12 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
+    }
+
+    /// Services and routes shows `name` expanded (Edit service).
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn edits_service(&self, name: &str) -> bool {
+        self.section == Section::Services && self.expanded_service.as_deref() == Some(name)
     }
 
     pub(crate) fn is_global(&self) -> bool {
@@ -242,6 +259,10 @@ impl ConfigPane {
         self.copies_task = None;
         if matches!(self.global_mux, settings::GlobalMux::Reading(_)) {
             self.global_mux = settings::GlobalMux::Unread;
+        }
+        // A preview's answer would land on the other pane: ask again.
+        if matches!(self.convert, convert::Flow::Checking(_)) {
+            self.convert = convert::Flow::Closed;
         }
     }
 
@@ -698,8 +719,15 @@ impl HackApp {
         self.config.checkout_untrusted = verdict.clone();
         // A file opened from Files that Hack doesn't read is only looked at.
         let viewing = self.config.viewing.is_some();
+        // Until HACK-2905 is fixed, a converted project's file must not
+        // change: the real CLI refuses `hack up` and Undo after any change,
+        // even the same valid edit written in place (same inode). So it is
+        // never saved; Undo conversion is the way back.
+        let converted = self.config.file.ends_with(PROJECT_FILE)
+            && hack_desktop_core::config_edit::convert::converted(&self.config.selection.root);
+        self.config.converted = converted;
         if let Some(buffer) = self.config.buffer_mut() {
-            buffer.set_read_only(verdict.is_some() || viewing);
+            buffer.set_read_only(verdict.is_some() || viewing || converted);
         }
     }
 
@@ -1108,6 +1136,9 @@ impl HackApp {
             return;
         }
         self.config.selection = selection;
+        // A preview (or one being asked for) describes the checkout it was
+        // made for; Convert must never run it against another.
+        self.config.convert = convert::Flow::Closed;
         self.config.viewing = None;
         self.config.editor = None;
         self.config.saved_at = None;
@@ -1677,11 +1708,14 @@ impl HackApp {
     fn config_ready(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bar = self.config_bar(ui, cx);
         let read_only = self.config.buffer().is_some_and(Buffer::read_only);
-        let body = if self.config.mode == Mode::Source {
+        let body = if self.config.convert.is_open() {
+            self.convert_view(ui, cx)
+        } else if self.config.mode == Mode::Source {
             self.config_source(ui, window, cx)
         } else {
             self.config_form(ui, window, cx)
         };
+        let strip = self.convert_strip(ui, cx);
         div()
             .flex()
             .flex_col()
@@ -1690,8 +1724,13 @@ impl HackApp {
             .px(space::S7)
             .child(bar)
             .when(self.config.global, |d| d.child(self.global_path_line(ui)))
+            .children(strip)
             .when_some(self.viewed_note(ui, cx), |d, note| d.child(note))
-            .when(read_only && self.config.viewing.is_none(), |d| {
+            .when(
+                read_only && self.config.viewing.is_none() && self.config.converted,
+                |d| d.child(self.converted_note(ui, cx)),
+            )
+            .when(read_only && self.config.viewing.is_none() && !self.config.converted, |d| {
                 let reason = self
                     .config
                     .checkout_untrusted

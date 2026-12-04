@@ -40,7 +40,7 @@ const spec = defineCommand({
   summary: "Validate project configuration without starting workloads",
   group: "Project",
   description:
-    "Reads a Compose config patch on stdin with --json when --file, --profile and --domain are omitted. Otherwise checks the on-disk configuration, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.",
+    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code. Neither mode decrypts env secrets, writes state, or starts workloads.",
   options: [
     defineOption({
       name: "file",
@@ -64,6 +64,13 @@ const spec = defineCommand({
       valueHint: "<suffix>",
       description: "Select the generated native routing domain suffix",
     } as const),
+    defineOption({
+      name: "stdin",
+      type: "boolean",
+      long: "--stdin",
+      description:
+        "Read a JSON Compose config patch from stdin and check it (requires --json; not with --file, --profile or --domain)",
+    } as const),
     optPath,
     optBranch,
     optEnv,
@@ -77,13 +84,12 @@ export const configValidateCommand = withHandler(
   spec,
   async ({ ctx, args }) => {
     const file = args.options.file;
-    const patch = await validatePatchWhenRequested(ctx.cwd, args.options);
-    if (patch !== null) {
-      return patch;
+    if (args.options.stdin) {
+      return await validatePatchFromStdin(ctx.cwd, args.options);
     }
     if (args.options.branch !== undefined) {
       throw new CliUsageError(
-        "--branch requires a JSON config patch on stdin."
+        "--branch requires --stdin with a JSON config patch on stdin."
       );
     }
     if (file !== undefined && !file.trim()) {
@@ -223,7 +229,12 @@ async function reportSettingsNotApplied(opts: {
   });
 }
 
-async function validatePatchWhenRequested(
+/**
+ * Patch mode reads stdin only when asked with --stdin (HACK-2899): an
+ * inherited open pipe or socket that never sends EOF must not hang a plain
+ * validation.
+ */
+async function validatePatchFromStdin(
   cwd: string,
   options: {
     readonly json?: boolean;
@@ -234,16 +245,25 @@ async function validatePatchWhenRequested(
     readonly env?: string;
     readonly branch?: string;
   }
-): Promise<number | null> {
+): Promise<number> {
+  if (!options.json) {
+    throw new CliUsageError("--stdin requires --json.");
+  }
   if (
-    !options.json ||
     options.file !== undefined ||
     options.profile !== undefined ||
     options.domain !== undefined
   ) {
-    return null;
+    throw new CliUsageError(
+      "--stdin checks a Compose config patch and cannot be combined with --file, --profile or --domain."
+    );
   }
-  return await validateConfigEditorStdin({ cwd, ...options });
+  return await validateConfigEditorStdin({
+    cwd,
+    path: options.path,
+    env: options.env,
+    branch: options.branch,
+  });
 }
 
 async function validateComposeConfiguration(

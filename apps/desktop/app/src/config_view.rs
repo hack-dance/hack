@@ -29,7 +29,7 @@ use hack_desktop_core::{
         clock::short_time,
         disk,
         json::{self, Node},
-        sections,
+        sections, settings as settings_catalog,
         validate::{self, CliCheck, DocKind, Issue, Severity},
     },
     viewmodel::InstanceKey,
@@ -42,6 +42,7 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+mod global;
 mod lifecycle;
 mod overview;
 #[cfg(feature = "screenshots")]
@@ -132,6 +133,13 @@ struct SourceEditor {
 /// lives, so switching tabs, instances or projects never loses an edit.
 #[derive(Default)]
 pub(crate) struct ConfigPane {
+    /// Machine › Global config: the global `hack.config.json` rather than a
+    /// checkout's. No discovery, trust gate, Git status, CLI check or
+    /// Restart; the path is the CLI's own (`file`).
+    global: bool,
+    /// Set when the pane was parked with a check pending or about to be
+    /// queued: `Some(true)` for a legacy file's after-save check.
+    recheck: Option<bool>,
     project: Option<InstanceKey>,
     selection: Selection,
     choices: Vec<(String, Selection)>,
@@ -200,6 +208,7 @@ impl ConfigPane {
     pub(crate) fn switch_cli(&mut self, cli: Option<PathBuf>) {
         let buffers = std::mem::take(&mut self.buffers);
         *self = Self {
+            global: self.global,
             selection: Selection {
                 cli,
                 ..Selection::default()
@@ -207,6 +216,42 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
+    }
+
+    pub(crate) fn is_global(&self) -> bool {
+        self.global
+    }
+
+    /// Set aside the work whose result applies to whichever pane is shown
+    /// (CLI checks, the Source debounce, the copies and global reads), so
+    /// none of it lands on the other pane. What was pending is remembered
+    /// and run again when this pane comes back.
+    fn park(&mut self) {
+        let checking = matches!(self.cli, CliState::Checking) || self.check_task.is_some();
+        if checking || self.source_task.is_some() {
+            let legacy_saved = matches!(self.cli, CliState::Checking)
+                && self.kind() == DocKind::Legacy
+                && self.saved_at.is_some();
+            self.recheck = Some(legacy_saved);
+        }
+        if matches!(self.cli, CliState::Checking) {
+            self.cli = CliState::Idle;
+        }
+        self.check_task = None;
+        self.source_task = None;
+        self.copies_task = None;
+        if matches!(self.global_mux, settings::GlobalMux::Reading(_)) {
+            self.global_mux = settings::GlobalMux::Unread;
+        }
+    }
+
+    /// Which option catalog the Settings form uses.
+    fn scope(&self) -> settings_catalog::Scope {
+        if self.global {
+            settings_catalog::Scope::Global
+        } else {
+            settings_catalog::Scope::Project
+        }
     }
 
     /// No file is open yet: look again.
@@ -254,13 +299,21 @@ impl ConfigPane {
     fn refresh_issues(&mut self) {
         self.revision += 1;
         self.issues = match self.buffer() {
-            Some(buffer) if buffer.format() == Format::Json => validate::check(buffer.draft()),
+            Some(buffer) if buffer.format() == Format::Json => self.fast_checks(buffer.draft()),
             _ => Vec::new(),
         };
         // A CLI result is about the text it checked: a draft before save or
         // the saved file after. Once the draft changes, it no longer applies
         // and must not keep Save off for a fix.
         self.cli = CliState::Idle;
+    }
+
+    fn fast_checks(&self, text: &str) -> Vec<Issue> {
+        if self.global {
+            validate::check_global(text)
+        } else {
+            validate::check(text)
+        }
     }
 
     fn all_issues(&self) -> Vec<Issue> {
@@ -309,6 +362,11 @@ impl ConfigPane {
     /// judge, such as an unsupported `schema_version`, never reaches disk
     /// unchecked. A legacy file is checked after saving instead.
     fn cli_settled(&self) -> bool {
+        // The CLI has no check for the global file; the fast checks cover
+        // the options the form writes.
+        if self.global {
+            return true;
+        }
         let native = self
             .buffer()
             .is_some_and(|buffer| buffer.format() == Format::Json)
@@ -532,6 +590,10 @@ fn open_file(root: &Path) -> (PathBuf, Result<Buffer, OpenError>) {
 
 impl HackApp {
     pub(crate) fn sync_config_tab(&mut self, cx: &mut Context<Self>) {
+        // Global config is open; the project pane is parked until it closes.
+        if self.config.global {
+            return;
+        }
         if self.tab != TAB || !self.live {
             self.config.watch = None;
             return;
@@ -615,6 +677,12 @@ impl HackApp {
     /// gate every other project action uses) and mark the open file
     /// read-only while it fails.
     fn refresh_checkout_trust(&mut self) {
+        // The global file belongs to no checkout: only the file's own
+        // access checks (owner, permissions, links) apply.
+        if self.config.global {
+            self.config.checkout_untrusted = None;
+            return;
+        }
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         // Recreating a deleted file, or repairing one whose disk copy no
         // longer marks a native project (broken, or saved without
@@ -640,6 +708,10 @@ impl HackApp {
     fn open_config(&mut self, cx: &mut Context<Self>) {
         let root = self.config.selection.root.clone();
         if !self.live || root.as_os_str().is_empty() {
+            return;
+        }
+        if self.config.global {
+            self.open_global_file(cx);
             return;
         }
         // The conflict probe reads files, so it runs off the UI thread.
@@ -670,6 +742,46 @@ impl HackApp {
                 cx.notify();
             });
         }));
+    }
+
+    /// Global config: reuse the open draft, else read the file at the CLI's
+    /// global path. There is nothing to discover and nothing to conflict.
+    fn open_global_file(&mut self, cx: &mut Context<Self>) {
+        let file = self.config.file.clone();
+        self.config
+            .buffers
+            .retain(|_, buffer| buffer.is_dirty() || !buffer.moved());
+        if let Some(buffer) = self.config.buffers.get_mut(&file) {
+            buffer.recheck_access();
+            self.config.load = Load::Ready;
+            self.config.editor = None;
+            self.config.refresh_issues();
+            self.check_config_disk(cx);
+            return;
+        }
+        if !self.config.retry_open() {
+            self.config.load = Load::Loading;
+        }
+        self.config.disk_epoch = next_read();
+        let selection = self.config.selection.clone();
+        self.config.load_task = Some(cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = Buffer::open(&file, Format::Json);
+                    (file, result)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.config.global || app.config.selection != selection {
+                    return;
+                }
+                app.config.load_task = None;
+                app.settle_open(opened, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Open the config once no conflict blocks it: reuse an open draft for
@@ -738,8 +850,10 @@ impl HackApp {
                 self.config.load = Load::Ready;
                 self.refresh_checkout_trust();
                 self.config.refresh_issues();
-                self.queue_config_check(cx);
-                self.read_changes(cx);
+                if !self.config.global {
+                    self.queue_config_check(cx);
+                    self.read_changes(cx);
+                }
             }
             Err(OpenError::Missing) => self.config.load = Load::Missing,
             Err(OpenError::NotText) => {
@@ -812,11 +926,19 @@ impl HackApp {
         if self.config.watch.is_some() {
             return;
         }
+        // Each pane keeps its own watch; it acts only while its pane is the
+        // one shown.
+        let global = self.config.global;
         self.config.watch = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(WATCH_EVERY).await;
                 let Ok(open) = this.update(cx, |app, cx| {
-                    let visible = app.tab == TAB && app.pane == crate::doctor_view::Pane::Project;
+                    let visible = app.config.global == global
+                        && if global {
+                            app.pane == crate::doctor_view::Pane::Configuration
+                        } else {
+                            app.tab == TAB && app.pane == crate::doctor_view::Pane::Project
+                        };
                     if visible {
                         if app.config.retry_open() {
                             // The file may have appeared or become readable.
@@ -1020,6 +1142,7 @@ impl HackApp {
             return;
         };
         if !self.live
+            || self.config.global
             || self.config.viewing.is_some()
             || buffer.format() != Format::Json
             || self.config.kind() != DocKind::Native
@@ -1091,7 +1214,7 @@ impl HackApp {
         if let Some(buffer) = self.config.buffer()
             && buffer.format() == Format::Json
         {
-            self.config.issues = validate::check(buffer.draft());
+            self.config.issues = self.config.fast_checks(buffer.draft());
         }
         if !self.live || !self.config.can_save() {
             cx.notify();
@@ -1101,6 +1224,7 @@ impl HackApp {
         // config appeared, or the project now conflicts); a save would then
         // change a file the CLI doesn't read. The draft is kept.
         if let Some(open) = self.config.buffer().map(|buffer| buffer.path().to_owned())
+            && !self.config.global
             && let Some(why) = save_blocked_by_discovery(&self.config.selection.root, &open)
         {
             self.config.error = Some(why);
@@ -1133,13 +1257,17 @@ impl HackApp {
                 }
             }
             Ok(Saved::Written { verified: true }) => {
-                self.read_changes(cx);
                 self.config.saved_at = Some(SystemTime::now());
                 self.config.reloaded_at = None;
                 self.config.refresh_issues();
-                if legacy {
+                if self.config.global {
+                    // Nothing to check against: the CLI reads the global
+                    // file when a command next needs it.
+                } else if legacy {
+                    self.read_changes(cx);
                     self.check_saved_checkout(cx);
                 } else {
+                    self.read_changes(cx);
                     self.queue_config_check(cx);
                 }
             }
@@ -1231,15 +1359,20 @@ impl HackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.model.source_epoch() != epoch || app.config.selection != selection {
+                if app.model.source_epoch() != epoch {
                     return;
                 }
-                app.config.restarting = false;
+                // The project's pane, even while Global config is open.
+                let pane = app.project_pane();
+                if pane.selection != selection {
+                    return;
+                }
+                pane.restarting = false;
                 if outcome.is_ok() {
-                    app.config.saved_at = None;
+                    pane.saved_at = None;
                     app.refresh_now_async(cx);
                 } else {
-                    app.config.error =
+                    pane.error =
                         Some("Restart failed. Check the instance's status and try again.".into());
                 }
                 cx.notify();
@@ -1556,6 +1689,7 @@ impl HackApp {
             .min_h_0()
             .px(space::S7)
             .child(bar)
+            .when(self.config.global, |d| d.child(self.global_path_line(ui)))
             .when_some(self.viewed_note(ui, cx), |d, note| d.child(note))
             .when(read_only && self.config.viewing.is_none(), |d| {
                 let reason = self
@@ -1567,6 +1701,10 @@ impl HackApp {
                     Some(why) => format!(
                         "Hack won't save this file: {why}. You can look, copy and open it in your editor."
                     ),
+                    None if self.config.global => {
+                        "This file is read-only. You can look, copy and open it, but not save."
+                            .to_owned()
+                    }
                     None => "This checkout is read-only. You can look, copy and open files, but not save."
                         .to_owned(),
                 };
@@ -1623,10 +1761,19 @@ impl HackApp {
         let path = pane.file.clone();
         // This file's own Git state, from the shared read; nothing until
         // that read is in.
-        let meta = match self.config_file_committed() {
-            Some(true) => format!("{} · committed", pane.relative_path()),
-            Some(false) => format!("{} · not committed", pane.relative_path()),
-            None => pane.relative_path(),
+        let meta = if pane.global {
+            self.global_state_line()
+        } else {
+            match self.config_file_committed() {
+                Some(true) => format!("{} · committed", pane.relative_path()),
+                Some(false) => format!("{} · not committed", pane.relative_path()),
+                None => pane.relative_path(),
+            }
+        };
+        let (glyph, title) = if pane.global {
+            (Glyph::Sliders, "Global config".to_owned())
+        } else {
+            (Glyph::FileText, pane.file_name())
         };
         let segment = |id: &'static str, label: &'static str, glyph: Glyph, mode: Mode, ui: &Ui| {
             let selected = pane.mode == mode;
@@ -1664,12 +1811,12 @@ impl HackApp {
                     .flex()
                     .items_center()
                     .gap(space::S4)
-                    .child(icon(Glyph::FileText, px(14.), ui.p.text_secondary))
+                    .child(icon(glyph, px(14.), ui.p.text_secondary))
                     .child(
                         div()
                             .type_step(text::HEADLINE)
                             .text_color(ui.p.text_primary)
-                            .child(pane.file_name()),
+                            .child(title),
                     ),
             )
             .child(
@@ -1681,14 +1828,19 @@ impl HackApp {
                     .text_color(ui.p.text_muted)
                     .child(meta),
             )
-            .child(
-                action_button("config-copy-path", Glyph::Copy, "Copy path", true, ui)
-                    .w(PAIRED_W)
-                    .justify_center()
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()))
-                    }),
-            )
+            // Global config names its path on the line below instead.
+            .when(!pane.global, |bar| {
+                bar.child(
+                    action_button("config-copy-path", Glyph::Copy, "Copy path", true, ui)
+                        .w(PAIRED_W)
+                        .justify_center()
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                path.display().to_string(),
+                            ))
+                        }),
+                )
+            })
             .child(
                 self.editor_button(pane.file.clone(), ui, cx)
                     .w(PAIRED_W)
@@ -1749,6 +1901,10 @@ impl HackApp {
             .filter(|buffer| buffer.format() == Format::Json)
             .and_then(Buffer::tree)
         {
+            // Global config is one form: its options.
+            if self.config.global {
+                return self.config_settings(ui, window, cx);
+            }
             match self.config.section {
                 Section::Lifecycle => return self.config_lifecycle(ui, window, cx),
                 Section::Settings => return self.config_settings(ui, window, cx),
@@ -2476,31 +2632,35 @@ impl HackApp {
                                 })),
                         )
                     })
-                    .child(
-                        action_button(
-                            "config-restart",
-                            Glyph::Restart,
-                            if pane.restarting {
-                                "Restarting…"
-                            } else {
-                                "Restart"
-                            },
-                            !pane.restarting,
-                            ui,
-                        )
-                        .w(DOCK_BUTTON_W)
-                        .justify_center()
-                        .on_click(cx.listener(|app, _, _, cx| app.restart_config(cx))),
-                    )
-                    .child(
-                        action_button("config-later", Glyph::Clock, "Later", true, ui)
+                    // A project restarts to pick up its config; the CLI reads
+                    // the global file on its next command.
+                    .when(!pane.global, |d| {
+                        d.child(
+                            action_button(
+                                "config-restart",
+                                Glyph::Restart,
+                                if pane.restarting {
+                                    "Restarting…"
+                                } else {
+                                    "Restart"
+                                },
+                                !pane.restarting,
+                                ui,
+                            )
                             .w(DOCK_BUTTON_W)
                             .justify_center()
-                            .on_click(cx.listener(|app, _, _, cx| {
-                                app.config.saved_at = None;
-                                cx.notify();
-                            })),
-                    )
+                            .on_click(cx.listener(|app, _, _, cx| app.restart_config(cx))),
+                        )
+                        .child(
+                            action_button("config-later", Glyph::Clock, "Later", true, ui)
+                                .w(DOCK_BUTTON_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.config.saved_at = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .into_any_element(),
             );
         }

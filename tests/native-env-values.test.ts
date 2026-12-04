@@ -1340,3 +1340,24 @@ test("an external secret reference stops native delivery by name and is planned 
   await layer(p, "hack.env.local.yaml", { web: { API_TOKEN: "local-value" } });
   expect((await values(p)).workloadEnv.web?.API_TOKEN).toBe("local-value");
 });
+
+test("native delivery names every reference before it looks for a key", async () => {
+  const p = await project();
+  // Ciphertext with no key anywhere, and references in two workloads. A key
+  // lookup or a decryption attempt would fail first with the generic error.
+  await layer(p, "hack.env.default.yaml", {
+    global: { SEALED: { secure: "v1:synthetic:synthetic:synthetic" } },
+    web: { WEB_TOKEN: { ref: "op://synthetic-vault/web/field" } },
+    job: { JOB_TOKEN: { ref: "vault2:kv/data/job#token" } },
+  });
+  const error = await values(p).then(
+    () => null,
+    (caught: unknown) => caught
+  );
+  expect(error).toMatchObject({ code: "E_ENV_SOURCE_UNAVAILABLE" });
+  const text = String((error as Error).message);
+  expect(text).toContain("WEB_TOKEN (op)");
+  expect(text).toContain("JOB_TOKEN (vault2)");
+  expect(text).not.toContain("synthetic-vault");
+  expect(text).not.toContain("SEALED");
+});

@@ -381,6 +381,100 @@ test("a command that would hand out values refuses once, naming every reference"
   expect(await keyExists(project)).toBe(false);
 });
 
+test("one name given to two providers in different scopes is reported as two pairs", async () => {
+  const project = await createProject({
+    api: { TOKEN: { ref: REFERENCE } },
+    web: { TOKEN: { ref: "vault2:kv/data/web#token" } },
+  });
+  const error = await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(error.message).toContain("TOKEN (op)");
+  expect(error.message).toContain("TOKEN (vault2)");
+});
+
+test("a host reference blocks only while it wins for a host target", async () => {
+  const project = await createProject({
+    host: { TOKEN: { ref: REFERENCE } },
+  });
+  // Nothing replaces it: host commands would receive it, so it refuses.
+  const error = await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(error.message).toContain("TOKEN (op)");
+
+  // A later layer's global value wins for every host target (layers first,
+  // then scope), so the reference is delivered nowhere.
+  await writeLayer(
+    project,
+    { global: { TOKEN: "local-value" } },
+    { local: true }
+  );
+  const config = await resolveProjectEnvConfig(target(project));
+  expect(config?.hostTargetEnv.global?.TOKEN).toBe("local-value");
+  expect(config?.hostTargetEnv.api?.TOKEN).toBe("local-value");
+  expect(config?.globalEnv.TOKEN).toBe("local-value");
+  // The bare host scope is not a delivered map and never holds the reference.
+  expect(config?.hostEnv).toEqual({});
+
+  // A later layer's removal marker, in either scope, removes the name from
+  // every host target, so the reference is delivered nowhere.
+  for (const scope of ["global", "host"]) {
+    await writeLayer(project, { [scope]: { TOKEN: null } }, { local: true });
+    const removed = await resolveProjectEnvConfig(target(project));
+    expect(removed?.hostTargetEnv.global).toEqual({});
+    expect(removed?.hostTargetEnv.api).toEqual({});
+    expect(removed?.globalEnv).toEqual({});
+  }
+});
+
+test("a project with no encrypted value never touches the project key", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+  });
+  // A leftover key that cannot be read as a file at all. Anything that
+  // looked for the key would fail on it.
+  await mkdir(resolve(project.projectRoot, PROJECT_ENV_KEY_FILENAME));
+
+  const view = await resolveProjectEnvConfig({
+    ...target(project),
+    external: "omit",
+  });
+  expect(view?.globalEnv).toEqual({ PLAIN: "plain" });
+  expect(
+    (await resolveProjectEnvMetadata(target(project)))?.effectiveMetadata.api
+      ?.API_TOKEN?.external
+  ).toEqual({ provider: "op" });
+  await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(
+    await resolveProjectEnvValue({ ...target(project), key: "PLAIN" })
+  ).toEqual({ value: "plain" });
+
+  await hydrateProjectEnvLocalLayer({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    scope: "global",
+    entries: new Map([["API_TOKEN", "hydrated-local"]]),
+    secret: false,
+  });
+  const config = await resolveProjectEnvConfig(target(project));
+  expect(config?.globalEnv).toEqual({
+    PLAIN: "plain",
+    API_TOKEN: "hydrated-local",
+  });
+});
+
+test("a reference is refused before a missing key is noticed", async () => {
+  // Ciphertext with no key anywhere, next to a reference: the refusal is
+  // about the reference, which is checked before any key is looked for.
+  const project = await createProject({
+    global: {
+      SEALED: { secure: "v1:synthetic:synthetic:synthetic" },
+      API_TOKEN: { ref: REFERENCE },
+    },
+  });
+  const error = await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(error.message).toContain("API_TOKEN (op)");
+  expect(error.message).not.toContain("SEALED");
+});
+
 test("the unresolved view keeps ordinary values and leaves references out", async () => {
   const project = await createProject({
     global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },

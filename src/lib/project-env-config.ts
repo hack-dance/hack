@@ -3013,6 +3013,12 @@ async function resolveNativeProjectEnvValues(opts: {
         return target.hostScopeNames;
       }),
     ];
+    // Before the key is read or any value is opened, and across every
+    // requested map, so the refusal names them all.
+    assertNoWinningExternalEntries({
+      layers: selected.envLayers,
+      scopeSets: requestedScopes,
+    });
     const required = requestedScopes.some((scopeNames) =>
       Object.values(
         resolveEffectiveStoredEntries({
@@ -3549,30 +3555,32 @@ export async function resolveProjectEnvConfig(
   const external = opts.external ?? "refuse";
   if (external === "refuse") {
     // Refuse once, naming every winning reference, before any key is read.
-    const names = new Map<string, { key: string; provider: string }>();
-    for (const scopeNames of [
-      ["global"],
-      projection.hostScopeNames,
-      projection.globalHostScopeNames,
-      ...projection.serviceTargets.flatMap((target) => [
-        target.composeScopeNames,
-        target.hostScopeNames,
-      ]),
-    ]) {
-      for (const entry of externalEntryNames(
-        resolveEffectiveStoredEntries({ layers: envLayers, scopeNames })
-      )) {
-        names.set(entry.key, entry);
-      }
-    }
-    if (names.size > 0) {
-      throw new ProjectEnvSourceUnavailableError([...names.values()]);
-    }
+    // Only the maps a command can deliver count: the bare `host` scope is not
+    // one of them, because a host target is `global` and the service with
+    // `host` on top, and a later layer can replace a `host` entry there.
+    assertNoWinningExternalEntries({
+      layers: envLayers,
+      scopeSets: [
+        ["global"],
+        projection.globalHostScopeNames,
+        ...projection.serviceTargets.flatMap((target) => [
+          target.composeScopeNames,
+          target.hostScopeNames,
+        ]),
+      ],
+    });
   }
-  const keyText = await resolveProjectEnvKey({
-    projectRoot: opts.projectRoot,
-    required: hasSecretEntries({ config: merged }),
-  });
+  // The key is touched only when a winning entry is encrypted. Every winning
+  // entry is also the merged value of its own scope, so a merged view with no
+  // encrypted value means nothing here needs the key: plain values and
+  // external references are readable whatever state the key is in.
+  const needsKey = hasSecretEntries({ config: merged });
+  const keyText = needsKey
+    ? await resolveProjectEnvKey({
+        projectRoot: opts.projectRoot,
+        required: true,
+      })
+    : null;
   const resolveScopes = (scopeNames: readonly string[]) =>
     resolveLayeredProjectEnvValuesForScopes({
       layers: envLayers,
@@ -3581,7 +3589,14 @@ export async function resolveProjectEnvConfig(
       external,
     });
   const globalEnv = resolveScopes(["global"]);
-  const hostEnv = resolveScopes(projection.hostScopeNames);
+  // The bare `host` scope on its own is a description of the overrides, not a
+  // delivered map, so a reference in it is left out rather than refused.
+  const hostEnv = resolveLayeredProjectEnvValuesForScopes({
+    layers: envLayers,
+    scopeNames: projection.hostScopeNames,
+    keyText,
+    external: "omit",
+  });
   const serviceEnv: Record<string, Record<string, string>> = {};
   const hostTargetEnv: Record<string, Record<string, string>> = {};
   for (const {
@@ -3601,6 +3616,29 @@ export async function resolveProjectEnvConfig(
     hostTargetEnv,
     serviceEnv,
   };
+}
+
+/**
+ * Refuse once when any of these delivered maps has an external reference as
+ * a winning entry, naming every variable and provider pair. It reads no key
+ * and opens no value, so callers run it before both.
+ */
+function assertNoWinningExternalEntries(opts: {
+  readonly layers: readonly (ProjectEnvConfig | null)[];
+  readonly scopeSets: readonly (readonly string[])[];
+}): void {
+  // Two scopes can give one name to different providers; keep both pairs.
+  const found = new Map<string, { key: string; provider: string }>();
+  for (const scopeNames of opts.scopeSets) {
+    for (const entry of externalEntryNames(
+      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames })
+    )) {
+      found.set(`${entry.key}\u0000${entry.provider}`, entry);
+    }
+  }
+  if (found.size > 0) {
+    throw new ProjectEnvSourceUnavailableError([...found.values()]);
+  }
 }
 
 function mergeProjectEnvConfigLayers(opts: {
@@ -4852,6 +4890,12 @@ async function resolveProjectEnvHydrationKey(opts: {
   readonly secret: boolean;
   readonly refuse: ProjectEnvHydrationRefuse;
 }): Promise<{ readonly keyText: string | null; readonly createdKey: boolean }> {
+  const existingSecrets = projectEnvLayerSecrets(opts.config);
+  if (!opts.secret && existingSecrets.length === 0) {
+    // Plain values into a layer with no ciphertext: no key takes part, so
+    // none is looked for, whatever state a leftover key is in.
+    return { keyText: null, createdKey: false };
+  }
   const override = currentProjectEnvKeyOverride();
   const fileKey = override
     ? null
@@ -4863,7 +4907,6 @@ async function resolveProjectEnvHydrationKey(opts: {
     : process.env[PROJECT_ENV_SECRET_KEY_ENV]?.trim() || null;
   // The same priority `resolveProjectEnvKey` gives readers of this layer.
   const readerKey = fileKey ?? environmentKey;
-  const existingSecrets = projectEnvLayerSecrets(opts.config);
   const opensAll =
     readerKey !== null &&
     existingSecrets.every((secret) =>

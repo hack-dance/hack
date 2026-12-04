@@ -157,6 +157,19 @@ pub enum Field {
 /// when the row has none (the form offers Source for that).
 pub fn set(row: &Row, field: Field) -> Option<Vec<Op>> {
     let path = service(&row.name);
+    // An emptied command means the image's own: drop the override rather
+    // than write one the compiler refuses.
+    if let Field::Command(command) = &field
+        && command.line().trim().is_empty()
+    {
+        return Some(if row.command.is_some() {
+            vec![Op::Remove {
+                path: path.key("command"),
+            }]
+        } else {
+            Vec::new()
+        });
+    }
     Some(vec![match field {
         Field::Image(image) => Op::Set {
             path: path.key("image"),
@@ -316,6 +329,18 @@ mod tests {
                 path: JsonPath::parse("/services/api/command"),
                 value: json!({ "shell": "api serve" })
             }]
+        );
+        // Clearing the command removes the override.
+        assert_eq!(
+            set(api, Field::Command(Command::Program(Vec::new()))).unwrap(),
+            [Op::Remove {
+                path: JsonPath::parse("/services/api/command")
+            }]
+        );
+        assert!(
+            set(&rows[1], Field::Command(Command::Shell("  ".into())))
+                .unwrap()
+                .is_empty()
         );
         // No route: the route fields have nowhere to go.
         assert!(set(&rows[1], Field::Hostname("db".into())).is_none());

@@ -264,8 +264,14 @@ impl HackApp {
             return div().into_any_element();
         };
         let expanded = self.config.expanded_service.clone();
+        let read_only = self
+            .config
+            .buffer()
+            .is_some_and(|buffer| buffer.read_only());
         match rows.iter().find(|row| Some(&row.name) == expanded.as_ref()) {
-            Some(row) if services::editable(row) => {
+            // A read-only file is only looked at: no inputs that could
+            // change a draft nobody can save.
+            Some(row) if services::editable(row) && !read_only => {
                 let row = row.clone();
                 self.service_inputs(&row, window, cx);
             }
@@ -273,10 +279,6 @@ impl HackApp {
         }
         let live = self.live_services();
         let issues = self.config.all_issues();
-        let read_only = self
-            .config
-            .buffer()
-            .is_some_and(|buffer| buffer.read_only());
         let mut table = div().flex().flex_col().child(
             div()
                 .h(px(28.))
@@ -481,6 +483,9 @@ impl HackApp {
             .flex()
             .flex_col()
             .gap(space::S6);
+        if read_only && services::editable(row) {
+            return editor.child(read_only_service(row, ui)).into_any_element();
+        }
         let Some(inputs) = self
             .config
             .service_inputs
@@ -581,7 +586,34 @@ impl HackApp {
         let first = div()
             .flex()
             .gap(space::S6)
-            .child(field("Image", &inputs.image, None, ui).flex_1())
+            .child(if row.build {
+                // `build` and `image` exclude each other: switching how a
+                // service is acquired is a Source edit.
+                let line = super::key_line(&self.config, &format!("services.{}.build", row.name));
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(space::S2)
+                    .child(label("Image", ui))
+                    .child(
+                        div()
+                            .h(FIELD_H)
+                            .flex()
+                            .items_center()
+                            .gap(space::S4)
+                            .child(muted("Built from source", ui))
+                            .child(
+                                text_link("config-service-build", "Edit in Source", ui).on_click(
+                                    cx.listener(move |app, _, _, cx| {
+                                        app.open_config_source_at(line, cx)
+                                    }),
+                                ),
+                            ),
+                    )
+            } else {
+                field("Image", &inputs.image, None, ui).flex_1()
+            })
             .child(
                 div()
                     .w(px(360.))
@@ -738,6 +770,42 @@ impl HackApp {
             .child(third)
             .into_any_element()
     }
+}
+
+/// A service in a file that can't be saved: its values, no controls.
+fn read_only_service(row: &Row, ui: &Ui) -> gpui_kit::Div {
+    let pair = |title: &'static str, value: String| {
+        div()
+            .flex()
+            .flex_col()
+            .gap(space::S2)
+            .child(label(title, ui))
+            .child(mono(
+                if value.is_empty() {
+                    "—".to_owned()
+                } else {
+                    value
+                },
+                ui,
+            ))
+    };
+    let values = row_values(row);
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(space::S7)
+        .child(pair(
+            "Image",
+            if row.build {
+                "built from source".into()
+            } else {
+                values[0].clone()
+            },
+        ))
+        .child(pair("Route hostname", values[1].clone()))
+        .child(pair("To port", values[2].clone()))
+        .child(pair("Restart", row.restart.clone().unwrap_or_default()))
+        .child(pair("Command", values[3].clone()))
 }
 
 /// What the four inputs show for a row: image, route hostname, route port,

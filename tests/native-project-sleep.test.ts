@@ -1,0 +1,974 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { nativeProjectDown } from "../src/backends/native-project-down.ts";
+import { nativeProjectExec } from "../src/backends/native-project-exec.ts";
+import { beginNativeProjectFinalization } from "../src/backends/native-project-finalization.ts";
+import {
+  type NativeProjectRun,
+  type NativeProjectRunScope,
+  saveNativeProjectRun,
+} from "../src/backends/native-project-run.ts";
+import {
+  isNativeSleepOptInEnabled,
+  isSleepableReceiptPhase,
+  isSleepingReceiptPhase,
+  isWakeableReceiptPhase,
+  sleepNativeProjectRun,
+  wakeNativeProjectRun,
+} from "../src/backends/native-project-sleep.ts";
+import { startNativeProject } from "../src/backends/native-project-start.ts";
+import {
+  NativeRuntimeRequestError,
+  type NativeRuntimeSelection,
+} from "../src/backends/native-runtime-client.ts";
+import {
+  answerNativeAlreadyRunning,
+  classifyNativeAlreadyRunning,
+  classifyPostWake,
+} from "../src/commands/native-up-already-running.ts";
+import type { ProjectContext } from "../src/lib/project.ts";
+import { expectClosedRefusal } from "./helpers/closed-refusal.ts";
+import { restoreEnv } from "./helpers/env.ts";
+
+const roots: string[] = [];
+const savedSleepEnv = process.env.HACK_NATIVE_SLEEP;
+
+afterEach(async () => {
+  restoreEnv("HACK_NATIVE_SLEEP", savedSleepEnv);
+  await Promise.all(
+    roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))
+  );
+});
+
+const run: NativeProjectRun = {
+  run: "a".repeat(32),
+  owner: "b".repeat(32),
+  namespace: "c".repeat(64),
+  planId: "d".repeat(64),
+};
+
+const containerId = "e".repeat(64);
+
+async function makeScope(savedRun: NativeProjectRun = run): Promise<{
+  readonly runtime: NativeRuntimeSelection;
+  readonly scope: NativeProjectRunScope;
+}> {
+  const projectRoot = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-sleep-ts-"))
+  );
+  roots.push(projectRoot);
+  const projectDir = join(projectRoot, ".hack");
+  const nativeHome = join(projectRoot, "candidate");
+  await mkdir(projectDir);
+  await mkdir(nativeHome, { mode: 0o700 });
+  const scope: NativeProjectRunScope = {
+    projectRoot,
+    projectDir,
+    nativeHome,
+    branch: null,
+  };
+  await saveNativeProjectRun({ ...scope, run: savedRun });
+  const finalization = await beginNativeProjectFinalization({
+    scope,
+    run: savedRun,
+  });
+  await finalization.complete();
+  const runtime: NativeRuntimeSelection = {
+    binary: "/bin/echo",
+    home: nativeHome,
+  };
+  return { runtime, scope };
+}
+
+function makeSnapshot(phase: string, state = "running") {
+  return {
+    receipt: {
+      ...run,
+      plan_id: run.planId,
+      phase,
+      resources: {
+        "container:web": {
+          kind: "container",
+          key: "web",
+          id: containerId,
+          phase: "started",
+        },
+      },
+    },
+    journal_incomplete: false,
+    observations: {
+      "container:web": {
+        state,
+      },
+    },
+  };
+}
+
+test("isNativeSleepOptInEnabled requires explicit HACK_NATIVE_SLEEP=1", () => {
+  expect(isNativeSleepOptInEnabled({})).toBe(false);
+  expect(isNativeSleepOptInEnabled({ HACK_NATIVE_SLEEP: "" })).toBe(false);
+  expect(isNativeSleepOptInEnabled({ HACK_NATIVE_SLEEP: "0" })).toBe(false);
+  expect(isNativeSleepOptInEnabled({ HACK_NATIVE_SLEEP: "true" })).toBe(false);
+  expect(isNativeSleepOptInEnabled({ HACK_NATIVE_SLEEP: "1" })).toBe(true);
+  expect(isNativeSleepOptInEnabled({ HACK_NATIVE_SLEEP: " 1 " })).toBe(true);
+});
+
+test("receipt phase predicates match closed sleep and wake phases", () => {
+  for (const phase of ["ready-observed", "sleep-intent", "sleeping"]) {
+    expect(isSleepableReceiptPhase(phase)).toBe(true);
+  }
+  for (const phase of [
+    "wake-intent",
+    "cleanup-intent",
+    "stopped-data-retained",
+    "preparing",
+    undefined,
+  ]) {
+    expect(isSleepableReceiptPhase(phase)).toBe(false);
+  }
+  for (const phase of [
+    "sleeping",
+    "sleep-intent",
+    "wake-intent",
+    "ready-observed",
+  ]) {
+    expect(isWakeableReceiptPhase(phase)).toBe(true);
+  }
+  for (const phase of ["cleanup-intent", "stopped-data-retained", "removed"]) {
+    expect(isWakeableReceiptPhase(phase)).toBe(false);
+  }
+});
+
+test("sleepNativeProjectRun and wakeNativeProjectRun invoke expected graph commands and validate replies", async () => {
+  const { runtime, scope } = await makeScope();
+  const seen: string[][] = [];
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    seen.push([...opts.args]);
+    if (opts.args[1] === "sleep") {
+      return {
+        run: run.run,
+        phase: "sleeping",
+        containers_paused: 2,
+        already_sleeping: false,
+        elapsed_ms: 14,
+      };
+    }
+    if (opts.args[1] === "wake") {
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 2,
+        already_awake: false,
+        elapsed_ms: 9,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const slept = await sleepNativeProjectRun({
+    runtime,
+    projectRoot: scope.projectRoot,
+    run: run.run,
+    invoke,
+  });
+  expect(slept).toEqual({
+    run: run.run,
+    phase: "sleeping",
+    containersPaused: 2,
+    alreadySleeping: false,
+    elapsedMs: 14,
+  });
+
+  const woke = await wakeNativeProjectRun({
+    runtime,
+    projectRoot: scope.projectRoot,
+    run: run.run,
+    invoke,
+  });
+  expect(woke).toEqual({
+    run: run.run,
+    phase: "ready-observed",
+    containersUnpaused: 2,
+    alreadyAwake: false,
+    elapsedMs: 9,
+  });
+
+  expect(seen).toEqual([
+    ["graph", "sleep", "--run-id", run.run, "--json"],
+    ["graph", "wake", "--run-id", run.run, "--json"],
+  ]);
+});
+
+test("sleepNativeProjectRun and wakeNativeProjectRun fail closed on malformed replies", async () => {
+  const { runtime, scope } = await makeScope();
+  const badInvoke = (async () => ({
+    run: run.run,
+    phase: "sleep-intent",
+  })) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expectClosedRefusal(
+    sleepNativeProjectRun({
+      runtime,
+      projectRoot: scope.projectRoot,
+      run: run.run,
+      invoke: badInvoke,
+    }),
+    "Native project sleep returned an unconfirmed response"
+  );
+  await expectClosedRefusal(
+    wakeNativeProjectRun({
+      runtime,
+      projectRoot: scope.projectRoot,
+      run: run.run,
+      invoke: badInvoke,
+    }),
+    "Native project wake returned an unconfirmed response"
+  );
+});
+
+test("nativeProjectDown keeps default stop/remove semantics unless sleep opt-in is enabled", async () => {
+  restoreEnv("HACK_NATIVE_SLEEP", undefined);
+  const { runtime, scope } = await makeScope();
+  const calls: string[][] = [];
+  let stopped = false;
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot(
+        stopped ? "stopped-data-retained" : "ready-observed",
+        stopped ? "absent" : "running"
+      );
+    }
+    if (opts.args[1] === "cleanup") {
+      stopped = true;
+      return { phase: "stopped-data-retained" };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const result = await nativeProjectDown({ runtime, scope, invoke });
+  expect(result).toEqual({
+    backend: "native",
+    status: "stopped",
+    run: run.run,
+    dataPreserved: true,
+  });
+  expect(calls.some((args) => args[1] === "cleanup")).toBe(true);
+  expect(calls.some((args) => args[1] === "sleep")).toBe(false);
+});
+
+test("nativeProjectDown routes to graph sleep when HACK_NATIVE_SLEEP=1 or sleep: true is set", async () => {
+  restoreEnv("HACK_NATIVE_SLEEP", "1");
+  const { runtime, scope } = await makeScope();
+  const calls: string[][] = [];
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot("ready-observed", "running");
+    }
+    if (opts.args[1] === "sleep") {
+      return {
+        run: run.run,
+        phase: "sleeping",
+        containers_paused: 1,
+        already_sleeping: false,
+        elapsed_ms: 12,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const result = await nativeProjectDown({ runtime, scope, invoke });
+  expect(result).toEqual({
+    backend: "native",
+    status: "stopped (sleeping)",
+    run: run.run,
+    dataPreserved: true,
+    sleeping: true,
+    containersPaused: 1,
+    elapsedMs: 12,
+  });
+  expect(calls).toEqual([["graph", "sleep", "--run-id", run.run, "--json"]]);
+
+  // Explicit sleep: false overrides HACK_NATIVE_SLEEP=1 and performs a full stop.
+  let stopped = false;
+  const overrideCalls: string[][] = [];
+  const stopInvoke = (async (opts: { readonly args: readonly string[] }) => {
+    overrideCalls.push([...opts.args]);
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot(
+        stopped ? "stopped-data-retained" : "sleeping",
+        stopped ? "absent" : "paused"
+      );
+    }
+    if (opts.args[1] === "cleanup") {
+      stopped = true;
+      return { phase: "stopped-data-retained" };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const fullStop = await nativeProjectDown({
+    runtime,
+    scope,
+    sleep: false,
+    invoke: stopInvoke,
+  });
+  expect(fullStop).toEqual({
+    backend: "native",
+    status: "stopped",
+    run: run.run,
+    dataPreserved: true,
+  });
+  expect(overrideCalls.some((args) => args[1] === "cleanup")).toBe(true);
+  expect(overrideCalls.some((args) => args[1] === "sleep")).toBe(false);
+});
+
+test("isSleepingReceiptPhase and classifyNativeAlreadyRunning recognize sleeping phases", () => {
+  for (const phase of ["sleeping", "sleep-intent", "wake-intent"]) {
+    expect(isSleepingReceiptPhase(phase)).toBe(true);
+    expect(
+      classifyNativeAlreadyRunning({
+        backend: "native",
+        status: "observed",
+        run: run.run,
+        phase,
+        items: [
+          {
+            service: "web",
+            container: containerId,
+            phase: "started",
+            state: "paused",
+            health: null,
+            exitCode: null,
+            readiness: "started",
+          },
+        ],
+      })
+    ).toEqual({ kind: "sleeping" });
+  }
+  expect(isSleepingReceiptPhase("ready-observed")).toBe(false);
+  expect(isSleepingReceiptPhase("stopped-data-retained")).toBe(false);
+  expect(isSleepingReceiptPhase(undefined)).toBe(false);
+});
+
+test("answerNativeAlreadyRunning auto-wakes a sleeping run and refuses mismatched selection without waking", async () => {
+  const { runtime, scope } = await makeScope();
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  const configFile = join(scope.projectDir, "hack.config.json");
+  await writeFile(
+    composeFile,
+    "services:\n  web:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  await writeFile(
+    configFile,
+    JSON.stringify({ name: "sleep-demo", dev_host: "sleep-demo.hack" }),
+    "utf8"
+  );
+  const project: ProjectContext = {
+    projectRoot: scope.projectRoot,
+    projectDirName: ".hack",
+    projectDir: scope.projectDir,
+    composeFile,
+    envFile: join(scope.projectDir, ".env"),
+    configFile,
+  };
+  const savedRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+  };
+
+  let wakeCalls = 0;
+  let psCalls = 0;
+  let stdout = "";
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    stdout +=
+      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+
+  try {
+    const code = await answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        psCalls += 1;
+        return psCalls === 1
+          ? {
+              backend: "native",
+              status: "observed",
+              run: run.run,
+              phase: "sleeping",
+              items: [
+                {
+                  service: "web",
+                  container: containerId,
+                  phase: "started",
+                  state: "paused",
+                  health: null,
+                  exitCode: null,
+                  readiness: "started",
+                },
+              ],
+            }
+          : {
+              backend: "native",
+              status: "observed",
+              run: run.run,
+              phase: "ready-observed",
+              items: [
+                {
+                  service: "web",
+                  container: containerId,
+                  phase: "started",
+                  state: "running",
+                  health: null,
+                  exitCode: null,
+                  readiness: "started",
+                },
+              ],
+            };
+      },
+      wake: async (wakeOpts) => {
+        wakeCalls += 1;
+        expect(wakeOpts.run).toBe(run.run);
+        return {
+          run: run.run,
+          phase: "ready-observed",
+          containersUnpaused: 1,
+          alreadyAwake: false,
+          elapsedMs: 18,
+        };
+      },
+    });
+    expect(code).toBe(0);
+    expect(wakeCalls).toBe(1);
+    expect(psCalls).toBe(2);
+    const parsed = JSON.parse(stdout) as {
+      ok: boolean;
+      data: {
+        action: string;
+        woken: boolean;
+        alreadyRunning: boolean;
+        wakeElapsedMs: number;
+        containersUnpaused: number;
+        services: { started: string[] };
+      };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data.action).toBe("up");
+    expect(parsed.data.woken).toBe(true);
+    expect(parsed.data.alreadyRunning).toBe(false);
+    expect(parsed.data.wakeElapsedMs).toBe(18);
+    expect(parsed.data.containersUnpaused).toBe(1);
+    expect(parsed.data.services.started).toEqual(["web"]);
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+
+  // Mismatched --env selection must fail before waking.
+  let mismatchedWakeCalls = 0;
+  await expect(
+    answerNativeAlreadyRunning({
+      native: runtime,
+      json: false,
+      selection: { env: "staging" },
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => ({
+        backend: "native",
+        status: "observed",
+        run: run.run,
+        phase: "sleeping",
+        items: [
+          {
+            service: "web",
+            container: containerId,
+            phase: "started",
+            state: "paused",
+            health: null,
+            exitCode: null,
+            readiness: "started",
+          },
+        ],
+      }),
+      wake: async () => {
+        mismatchedWakeCalls += 1;
+        return {
+          run: run.run,
+          phase: "ready-observed",
+          containersUnpaused: 1,
+          alreadyAwake: false,
+          elapsedMs: 10,
+        };
+      },
+    })
+  ).rejects.toThrow("different or unknown environment/profile selection");
+  expect(mismatchedWakeCalls).toBe(0);
+});
+
+test("startNativeProject foreground path wakes a sleeping run when retained preflight sees live owner", async () => {
+  const { runtime, scope } = await makeScope({
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+    aws: null,
+  });
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  await writeFile(
+    composeFile,
+    "services:\n  web:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  const calls: string[][] = [];
+  const progressPhases: string[] = [];
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "retained-preflight") {
+      throw new NativeRuntimeRequestError({
+        message: "owner running",
+        nativeCode: "graph_foreground_owner_running",
+      });
+    }
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot("sleeping", "paused");
+    }
+    if (opts.args[1] === "wake") {
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 11,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const code = await startNativeProject({
+    runtime,
+    scope,
+    composeFile,
+    sharedSource: true,
+    watchPool: false,
+    before: async () => ({
+      cleanup: async () => {},
+    }),
+    onProgress: (event) => {
+      progressPhases.push(event.phase);
+    },
+    dependencies: {
+      invoke,
+    },
+  });
+  expect(code).toBe(0);
+  expect(progressPhases).toEqual(["ready"]);
+  expect(calls).toEqual([
+    ["graph", "retained-preflight", "--run-id", run.run, "--json"],
+    ["graph", "inspect", "--run-id", run.run, "--json"],
+    ["graph", "wake", "--run-id", run.run, "--json"],
+  ]);
+});
+
+test("classifyPostWake treats running services with stale pause-window healthchecks as warming and fails genuinely stopped/paused services", () => {
+  const afterStaleHealth = classifyPostWake({
+    backend: "native",
+    status: "observed",
+    run: run.run,
+    phase: "ready-observed",
+    items: [
+      {
+        service: "web",
+        container: containerId,
+        phase: "started",
+        state: "running",
+        health: "healthy",
+        exitCode: null,
+        readiness: "started",
+      },
+      {
+        service: "db",
+        container: "1".repeat(64),
+        phase: "started",
+        state: "running",
+        health: "unhealthy",
+        exitCode: null,
+        readiness: "healthy",
+      },
+      {
+        service: "cache",
+        container: "2".repeat(64),
+        phase: "started",
+        state: "running",
+        health: "starting",
+        exitCode: null,
+        readiness: "healthy",
+      },
+      {
+        service: "migrate",
+        container: "3".repeat(64),
+        phase: "started",
+        state: "exited",
+        health: null,
+        exitCode: 0,
+        readiness: "completed",
+      },
+    ],
+  });
+  expect(afterStaleHealth).toEqual({
+    kind: "running",
+    started: ["web"],
+    completed: ["migrate"],
+    warming: ["cache", "db"],
+    readiness: "warming",
+  });
+
+  const stillPaused = classifyPostWake({
+    backend: "native",
+    status: "observed",
+    run: run.run,
+    phase: "ready-observed",
+    items: [
+      {
+        service: "web",
+        container: containerId,
+        phase: "started",
+        state: "running",
+        health: null,
+        exitCode: null,
+        readiness: "started",
+      },
+      {
+        service: "db",
+        container: "1".repeat(64),
+        phase: "started",
+        state: "paused",
+        health: "unhealthy",
+        exitCode: null,
+        readiness: "healthy",
+      },
+    ],
+  });
+  expect(stillPaused).toEqual({
+    kind: "partial",
+    down: ["db"],
+    resumable: false,
+  });
+});
+
+test("wakeNativeProjectRun parses optional services summary and fails closed on malformed services", async () => {
+  const { runtime, scope } = await makeScope();
+  const validInvoke = (async () => ({
+    run: run.run,
+    phase: "ready-observed",
+    containers_unpaused: 2,
+    already_awake: false,
+    elapsed_ms: 7,
+    services: [
+      {
+        service: "web",
+        container: containerId,
+        state: "running",
+        health: "healthy",
+        readiness: "started",
+        exit_code: null,
+      },
+      {
+        service: "migrate",
+        container: "1".repeat(64),
+        state: "exited",
+        health: null,
+        readiness: "completed",
+        exit_code: 0,
+      },
+    ],
+  })) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const woke = await wakeNativeProjectRun({
+    runtime,
+    projectRoot: scope.projectRoot,
+    run: run.run,
+    invoke: validInvoke,
+  });
+  expect(woke).toEqual({
+    run: run.run,
+    phase: "ready-observed",
+    containersUnpaused: 2,
+    alreadyAwake: false,
+    elapsedMs: 7,
+    services: [
+      {
+        service: "web",
+        container: containerId,
+        state: "running",
+        health: "healthy",
+        readiness: "started",
+        exitCode: null,
+      },
+      {
+        service: "migrate",
+        container: "1".repeat(64),
+        state: "exited",
+        health: null,
+        readiness: "completed",
+        exitCode: 0,
+      },
+    ],
+  });
+
+  const malformedServicesInvoke = (async () => ({
+    run: run.run,
+    phase: "ready-observed",
+    containers_unpaused: 1,
+    already_awake: false,
+    elapsed_ms: 5,
+    services: [
+      {
+        service: "web",
+        container: "not-a-container-id",
+        state: "running",
+        health: null,
+        readiness: "started",
+        exit_code: null,
+      },
+    ],
+  })) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  await expectClosedRefusal(
+    wakeNativeProjectRun({
+      runtime,
+      projectRoot: scope.projectRoot,
+      run: run.run,
+      invoke: malformedServicesInvoke,
+    }),
+    "Native project wake returned an unconfirmed response"
+  );
+});
+
+test("answerNativeAlreadyRunning skips second observePs when wake returns services", async () => {
+  const { runtime, scope } = await makeScope();
+  const composeFile = join(scope.projectDir, "docker-compose.yml");
+  const configFile = join(scope.projectDir, "hack.config.json");
+  await writeFile(
+    composeFile,
+    "services:\n  web:\n    image: alpine:3.20\n",
+    "utf8"
+  );
+  await writeFile(
+    configFile,
+    JSON.stringify({
+      name: "sleep-fast-wake",
+      dev_host: "sleep-fast-wake.hack",
+    }),
+    "utf8"
+  );
+  const project: ProjectContext = {
+    projectRoot: scope.projectRoot,
+    projectDirName: ".hack",
+    projectDir: scope.projectDir,
+    composeFile,
+    envFile: join(scope.projectDir, ".env"),
+    configFile,
+  };
+  const savedRun: NativeProjectRun = {
+    ...run,
+    effectiveEnvName: null,
+    profiles: [],
+  };
+
+  let psCalls = 0;
+  let wakeCalls = 0;
+  let stdout = "";
+  const originalWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    stdout +=
+      typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    return true;
+  }) as typeof process.stdout.write;
+
+  try {
+    const code = await answerNativeAlreadyRunning({
+      native: runtime,
+      json: true,
+      selection: {},
+      resolveProject: async () => project,
+      resolveBranch: async () => null,
+      loadRun: async () => savedRun,
+      ps: async () => {
+        psCalls += 1;
+        return {
+          backend: "native",
+          status: "observed",
+          run: run.run,
+          phase: "sleeping",
+          items: [
+            {
+              service: "web",
+              container: containerId,
+              phase: "started",
+              state: "paused",
+              health: null,
+              exitCode: null,
+              readiness: "started",
+            },
+          ],
+        };
+      },
+      wake: async () => {
+        wakeCalls += 1;
+        return {
+          run: run.run,
+          phase: "ready-observed",
+          containersUnpaused: 1,
+          alreadyAwake: false,
+          elapsedMs: 6,
+          services: [
+            {
+              service: "web",
+              container: containerId,
+              state: "running",
+              health: "none",
+              readiness: "started",
+              exitCode: null,
+            },
+          ],
+        };
+      },
+    });
+    expect(code).toBe(0);
+    expect(wakeCalls).toBe(1);
+    expect(psCalls).toBe(1);
+    const parsed = JSON.parse(stdout) as {
+      ok: boolean;
+      data: {
+        woken: boolean;
+        wakeElapsedMs: number;
+        services: { started: string[] };
+      };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.data.woken).toBe(true);
+    expect(parsed.data.wakeElapsedMs).toBe(6);
+    expect(parsed.data.services.started).toEqual(["web"]);
+  } finally {
+    process.stdout.write = originalWrite;
+  }
+});
+
+test("nativeProjectDown with sleep opt-in falls back to graph inspect on graph_sleep_refused", async () => {
+  restoreEnv("HACK_NATIVE_SLEEP", "1");
+  const { runtime, scope } = await makeScope();
+  const calls: string[][] = [];
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "sleep") {
+      throw new NativeRuntimeRequestError({
+        message: "Graph phase 'stopped-data-retained' cannot enter sleep.",
+        nativeCode: "graph_sleep_refused",
+      });
+    }
+    if (opts.args[1] === "inspect") {
+      return makeSnapshot("stopped-data-retained", "absent");
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const result = await nativeProjectDown({ runtime, scope, invoke });
+  expect(result).toEqual({
+    backend: "native",
+    status: "stopped",
+    run: run.run,
+    dataPreserved: true,
+  });
+  expect(calls).toEqual([
+    ["graph", "sleep", "--run-id", run.run, "--json"],
+    ["graph", "inspect", "--run-id", run.run, "--json"],
+  ]);
+});
+
+test("nativeProjectExec automatically wakes a sleeping project before refreshing dependencies and executing", async () => {
+  const { runtime, scope } = await makeScope();
+  const calls: string[][] = [];
+  let awake = false;
+  const generation = "f".repeat(64);
+  const invoke = (async (opts: { readonly args: readonly string[] }) => {
+    calls.push([...opts.args]);
+    if (opts.args[1] === "status") {
+      return makeSnapshot(
+        awake ? "ready-observed" : "sleeping",
+        awake ? "running" : "paused"
+      );
+    }
+    if (opts.args[1] === "wake") {
+      awake = true;
+      return {
+        run: run.run,
+        phase: "ready-observed",
+        containers_unpaused: 1,
+        already_awake: false,
+        elapsed_ms: 8,
+        services: [
+          {
+            service: "web",
+            container: containerId,
+            state: "running",
+            health: "none",
+            readiness: "started",
+            exit_code: null,
+          },
+        ],
+      };
+    }
+    if (opts.args[1] === "refresh-dependencies") {
+      expect(awake).toBe(true);
+      return {
+        ok: true,
+        run: run.run,
+        plan: run.planId,
+        owner: run.owner,
+        namespace: run.namespace,
+        generation,
+        changed_slots: [],
+      };
+    }
+    if (opts.args[1] === "exec") {
+      expect(awake).toBe(true);
+      return {
+        exit_code: 0,
+        stdout_base64: Buffer.from("woke-and-ran\n").toString("base64"),
+        stderr_base64: "",
+        truncated: false,
+      };
+    }
+    throw new Error(`unexpected args: ${opts.args.join(" ")}`);
+  }) as unknown as typeof import("../src/backends/native-runtime-client.ts").invokeNativeRuntime;
+
+  const result = await nativeProjectExec({
+    runtime,
+    scope,
+    service: "web",
+    argv: ["echo", "woke-and-ran"],
+    invoke,
+  });
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout.toString("utf8")).toBe("woke-and-ran\n");
+  expect(result.stderr.toString("utf8")).toBe("");
+  expect(result.truncated).toBe(false);
+  expect(calls.map((args) => args.slice(0, 2))).toEqual([
+    ["graph", "status"],
+    ["graph", "wake"],
+    ["graph", "refresh-dependencies"],
+    ["graph", "exec"],
+    ["graph", "status"],
+  ]);
+});

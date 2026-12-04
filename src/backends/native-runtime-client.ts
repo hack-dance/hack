@@ -1800,6 +1800,9 @@ type NativeServiceOp =
   | "graph.retained_preflight"
   | "graph.restore_selection"
   | "graph.source_compatibility"
+  | "graph.sleep"
+  | "graph.wake"
+  | "graph.cleanup"
   | "project.plan"
   | "project.source_size";
 
@@ -2017,13 +2020,16 @@ function selectGraphServiceRequest(
   if (reportLeaseWait) {
     return undefined;
   }
-  const readOps: Readonly<Record<string, NativeServiceOp>> = {
+  const graphOps: Readonly<Record<string, NativeServiceOp>> = {
     status: "graph.status",
     observe: "graph.observe",
     "owner-status": "graph.owner_status",
     "foreground-owner": "graph.foreground_owner",
+    sleep: "graph.sleep",
+    wake: "graph.wake",
+    cleanup: "graph.cleanup",
   };
-  const op = args[1] !== undefined ? readOps[args[1]] : undefined;
+  const op = args[1] !== undefined ? graphOps[args[1]] : undefined;
   return op ? { op, args: { run_id: runId }, unwrapSingle: false } : undefined;
 }
 

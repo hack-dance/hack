@@ -103,6 +103,7 @@ Usage:
   hack-local graph unpublish-bridge --run-id <32-hex> --expect-reservation <32-hex> [--json]
   hack-local graph release-bridge --run-id <32-hex> --slot <index> --expect-reservation <32-hex> [--json]
   hack-local graph bridges|reconcile-bridges --run-id <32-hex> [--json]
+  hack-local graph sleep|wake --run-id <32-hex> [--json]
   hack-local runtime probe|up --profile research|development [--json]
   hack-local runtime up --profile research|development [--bridge-sockets <1..32> | --minimum-bridge-sockets <1..32>] [--dependency-sockets <1..32> | --minimum-dependency-sockets <1..32>] [--json]
   hack-local runtime up --profile development --project-share <exact-project-root> --unfiltered-source [--json]

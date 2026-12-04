@@ -1537,6 +1537,8 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             )
             .unwrap();
             assert!(owner["ok"].is_boolean(), "{owner}");
+            let cleanup = call(&state_root, "graph.cleanup", json!({ "run_id": run_id })).unwrap();
+            assert!(cleanup["ok"].is_boolean(), "{cleanup}");
         }
 
         // Reuse a single session across multiple calls and verify strict protocol bounds.
@@ -1557,6 +1559,9 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             "graph.restore_selection",
             "graph.source_compatibility",
             "graph.foreground_owner",
+            "graph.sleep",
+            "graph.wake",
+            "graph.cleanup",
             "project.plan",
             "project.source_size",
         ] {
@@ -1623,6 +1628,13 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
                 }),
             ),
             ("graph.foreground_owner", json!({ "run_id": "invalid" })),
+            ("graph.sleep", json!({ "run_id": "invalid" })),
+            ("graph.wake", json!({ "run_id": "invalid" })),
+            ("graph.cleanup", json!({ "run_id": "invalid" })),
+            (
+                "graph.cleanup",
+                json!({ "run_id": run_id, "remove_data": true }),
+            ),
         ] {
             let reply = ask(
                 &mut stream,

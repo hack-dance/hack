@@ -56,10 +56,14 @@ fn selected(receipt: &Receipt) -> Result<String, CandidateError> {
         &serde_json::to_vec_pretty(receipt).map_err(|_| refused())?,
     ))
 }
-/// A graph whose start completed: ready, or (with `--report-started`) every service
-/// started. Both are live runs a dead owner may leave behind across a boot.
+/// A graph whose start completed: ready, sleeping (or mid sleep/wake intent), or
+/// (with `--report-started`) every service started. All are live runs a dead owner
+/// may leave behind across a boot.
 fn live(phase: &str) -> bool {
-    matches!(phase, "ready-observed" | STARTED_OBSERVED)
+    matches!(
+        phase,
+        "ready-observed" | STARTED_OBSERVED | SLEEP_INTENT | SLEEPING | WAKE_INTENT
+    )
 }
 
 /// A start whose owner died before it was ready, recovered across a boot

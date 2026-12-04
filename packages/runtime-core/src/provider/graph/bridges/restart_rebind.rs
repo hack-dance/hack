@@ -126,6 +126,9 @@ fn current(
         &BTreeSet::from([selected.previous.service.as_str()]),
         None,
     )?;
+    if sleep::is_sleep_phase(&targets.receipt.phase) {
+        return Err(refused());
+    }
     let resource = targets
         .receipt
         .resources
@@ -160,6 +163,9 @@ pub(in crate::provider::graph) fn changed_publications(
         || Engine::connect_cleanup(candidate),
         |engine| {
             let (receipt, _) = load(candidate, &engine, run)?;
+            if sleep::is_sleep_phase(&receipt.phase) {
+                return Ok(Vec::new());
+            }
             let store = match load_store(candidate, &engine, false) {
                 // An interrupted extension can leave a shared pending bridge
                 // write. Existing probes still run, while bridge mutations
@@ -341,6 +347,9 @@ pub(in crate::provider::graph) fn supervise_probes(
         },
         |engine| {
             let (receipt, _) = load(candidate, engine, run)?;
+            if sleep::is_sleep_phase(&receipt.phase) {
+                return Ok(BTreeMap::new());
+            }
             let mut observed = BTreeMap::new();
             for resource in receipt
                 .resources
@@ -358,6 +367,9 @@ pub(in crate::provider::graph) fn supervise_probes(
             // Observation's lease has been released. Reload the receipt and full
             // endpoint under this independently admitted mutation lease.
             let (mut receipt, root) = load(candidate, engine, run)?;
+            if sleep::is_sleep_phase(&receipt.phase) {
+                return Ok(false);
+            }
             check()?;
             let pending = root.join("state.pending");
             if pending.exists() || pending.is_symlink() {

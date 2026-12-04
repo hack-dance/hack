@@ -27,6 +27,10 @@ import {
   type NativeProjectRunScope,
 } from "./native-project-run.ts";
 import {
+  isSleepingReceiptPhase,
+  wakeNativeProjectRun,
+} from "./native-project-sleep.ts";
+import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
@@ -197,6 +201,41 @@ async function nativeProjectExecAttempt(opts: {
       process.stderr.write(`${line}\n`);
     },
   });
+  // Auto-wake a sleeping project before refreshing dependencies or executing:
+  // dependency refresh requires `ready-observed`, and waking preserves the
+  // transparent sleep/wake experience for `hack exec`.
+  if (
+    readyPs?.status === "observed" &&
+    isSleepingReceiptPhase(readyPs.phase) &&
+    readyPs.run
+  ) {
+    const woken = await wakeNativeProjectRun({
+      runtime: opts.runtime,
+      projectRoot: opts.scope.projectRoot,
+      run: readyPs.run,
+      invoke: opts.invoke,
+    });
+    readyPs =
+      woken.services && woken.services.length > 0
+        ? {
+            backend: "native",
+            status: "observed",
+            run: woken.run,
+            phase: woken.phase,
+            items: woken.services.map((svc) => ({
+              service: svc.service,
+              container: svc.container,
+              phase: "started",
+              state: svc.state,
+              health: svc.health,
+              exitCode: svc.exitCode,
+              ...(svc.readiness !== undefined
+                ? { readiness: svc.readiness }
+                : {}),
+            })),
+          }
+        : undefined;
+  }
   // Both requests that may wait for the lock (the refresh, then the exec) share
   // one progress line (HACK-2729).
   const onLeaseWait = nativeCommandLeaseWaitReporter({

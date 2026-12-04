@@ -106,6 +106,9 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.source_compatibility",
+    "graph.sleep",
+    "graph.wake",
+    "graph.cleanup",
     "project.plan",
     "project.source_size",
 ];
@@ -131,6 +134,9 @@ const OPS: &[&str] = &[
     "graph.retained_preflight",
     "graph.restore_selection",
     "graph.source_compatibility",
+    "graph.sleep",
+    "graph.wake",
+    "graph.cleanup",
     "project.plan",
     "project.source_size",
     "test.hold",
@@ -1477,6 +1483,53 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
         "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
         "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
+        "graph.sleep" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::sleep(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.wake" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::wake(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "graph.cleanup" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                match crate::provider::graph::foreground_owned(candidate, run_id) {
+                    Ok(true) => encode_result(crate::provider::graph::foreground::cleanup_request(
+                        candidate, run_id, false,
+                    )),
+                    Ok(false) => {
+                        encode_result(crate::provider::graph::cleanup(candidate, run_id, false))
+                    }
+                    Err(error) => encode_result::<()>(Err(error)),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
         "project.plan" => project_plan_rpc(shared, &request.args),
         "project.source_size" => project_source_size_rpc(shared, &request.args),
         #[cfg(feature = "service-test-hooks")]

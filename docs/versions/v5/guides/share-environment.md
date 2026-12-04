@@ -103,7 +103,9 @@ an env file in the checkout already holds encrypted values.
 ### Key format and who can read the secrets
 
 The first `--secret` value in a project creates its key, `.hack.secret.key`.
-`hack doctor` reports the key's format.
+`hack doctor --json` reports the key's format in the detail of its `env key`
+check. Plain `hack doctor` lists only checks that need attention, so it does
+not show the format of a healthy key.
 
 - **A project started with this version** gets a key that begins with
   `hack-env-key-v2:`. Its secrets are stored as `v2:...`, and an env file that

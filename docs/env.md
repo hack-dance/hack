@@ -1427,7 +1427,10 @@ it cannot spell portably as `<unprintable-path>/.hack.secret.key`.
 | `env-key-public-path` | error | a key copy sits directly in `public/`, `static/`, `dist/`, `build/`, `out/`, `www/`, `_site/`, `.next/` or `.output/`, at the project root or in a nested package such as `apps/web/public/` |
 
 The check also reports the key format: `v2`, `legacy`, or `legacy text` for any
-other text. The length and entropy codes apply to legacy keys only.
+other text. To see it for a healthy key, run `hack doctor --json` and read the
+detail of the `env key` check. Plain `hack doctor` lists only the checks that
+need attention, so it shows the format only next to a warning or an error.
+The length and entropy codes apply to legacy keys only.
 The format describes the text; it is not a measure of how random the key is.
 
 For a legacy key, Hack derives the AES-256-GCM key by hashing the key text with

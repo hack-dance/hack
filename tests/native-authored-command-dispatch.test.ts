@@ -24,6 +24,7 @@ const roots: string[] = [];
 const invocations = new Map<AbortController, Promise<unknown>>();
 const PRIVATE = "synthetic-private-dispatch-diagnostic";
 const CLI_TIMEOUT_MS = 15_000;
+const FOREGROUND_ERROR = /^ERROR: (.+)$/m;
 // The source CLI cases need time for fixture setup, subprocess exit and assertions.
 // The setup inspection and Ctrl-C cases use their own deadlines.
 setDefaultTimeout(CLI_TIMEOUT_MS + 5000);
@@ -322,7 +323,7 @@ test.each([
   { flags: ["-d"] },
   { flags: ["--detach", "--json"] },
   { flags: ["--json"] },
-])("source CLI native up %j reports unconfirmed background startup", async ({
+])("source CLI native up %j reports the foreground refusal for a start that started nothing", async ({
   flags,
 }) => {
   const selected = await fixture();
@@ -335,9 +336,31 @@ test.each([
     backend: "native",
   });
   expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).toContain("E_STARTUP_INCOMPLETE");
   expect(value.stdout + value.stderr).not.toContain(PRIVATE);
   expect(value.stdout + value.stderr).not.toMatch(/^\s+at /m);
+  // HACK-2909: nothing was started or reserved, so the detached start reports
+  // the foreground's own code and sentence, never "was not confirmed".
+  const foreground = await invoke({
+    selected,
+    args: ["up"],
+    backend: "native",
+    logger: "console",
+  });
+  const refusal = FOREGROUND_ERROR.exec(foreground.stdout + foreground.stderr);
+  if (!refusal?.[1]) {
+    throw new Error("Missing foreground refusal");
+  }
+  // Off macOS the request is refused before input; on macOS the malformed
+  // input fails admission. Both start nothing.
+  expect(refusal[1]).toStartWith(
+    process.platform === "darwin"
+      ? "E_STARTUP_INCOMPLETE: Native authored startup failed"
+      : "E_NATIVE_PROJECT_UNSUPPORTED: Native authored execution requires"
+  );
+  const [code, ...sentence] = refusal[1].split(": ");
+  expect(value.stdout + value.stderr).toContain(code ?? "missing");
+  expect(value.stdout + value.stderr).toContain(sentence.join(": "));
+  expect(value.stdout + value.stderr).not.toContain("was not confirmed");
   expect(await Bun.file(join(selected.root, "runtime-called")).exists()).toBe(
     false
   );
@@ -368,6 +391,8 @@ test.each([
     const info = await lstat(diagnostic);
     expect(info.isFile()).toBe(true);
     expect(info.mode & 0o777).toBe(0o600);
+    // HACK-2909: the message never points at an empty file.
+    expect(info.size).toBeGreaterThan(0);
     expect(info.size).toBeLessThanOrEqual(64 * 1024);
     const message = flags.some((flag) => flag === "--json")
       ? JSON.parse(value.stdout).error.message
@@ -561,6 +586,25 @@ macTest.each(
     expect(
       await readdir(join(selected.root, ".hack/.internal/native-authored-runs"))
     ).toEqual([".gitignore"]);
+    // HACK-2909: the detached start reports the same code and sentence.
+    const refusal = (value.stdout + value.stderr)
+      .trimEnd()
+      .split("\n")[1]
+      ?.replace("ERROR: ", "");
+    const detached = await invoke({
+      selected: { ...selected, compiler: realCompiler },
+      args: ["up", "-d", "--env", "base"],
+      backend: "native",
+      logger: "console",
+    });
+    expect(detached.code).toBe(1);
+    expect(detached.stdout + detached.stderr).toContain(refusal ?? "missing");
+    expect(detached.stdout + detached.stderr).not.toContain(
+      "E_STARTUP_INCOMPLETE"
+    );
+    expect(detached.stdout + detached.stderr).not.toContain(
+      "was not confirmed"
+    );
   }
 );
 macTest.each([

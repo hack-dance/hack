@@ -1753,7 +1753,9 @@ const handleEnvApply: CommandHandlerFor<typeof applySpec> = async ({
     pathOpt: args.options.path,
     projectOpt: args.options.project,
   });
-  const invocation = await resolveHackInvocation();
+  // The same CLI restarts the service: a different `hack` on PATH may not
+  // read this project at all (HACK-2927).
+  const invocation = await resolveHackInvocation({ self: true });
   const command = [
     invocation.bin,
     ...invocation.args,

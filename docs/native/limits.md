@@ -47,6 +47,10 @@ for other frontend operations.
   or override it with `HACK_NATIVE_START_TIMEOUT_SECONDS`. Values must be whole
   seconds from 60 to 600. Invalid settings give `E_CONFIG_INVALID`. The
   runtime reports expiry as `graph_timeout`.
+- A native-format project restarts as a whole: `hack restart <service>`
+  refuses with `E_NATIVE_PROJECT_UNSUPPORTED` and says to run `hack restart`
+  (both backends). On the native engine, `hack restart --json` is a detached
+  restart that reports one JSON value, as for an image project.
 - Authored native startup uses `HACK_COMPOSE_STARTUP_TIMEOUT_MS` with a
   90,000 ms default and a 300,000 ms maximum. Out-of-range values give
   `E_USAGE`. This is separate from the detached launcher ceiling.

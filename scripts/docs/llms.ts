@@ -30,15 +30,28 @@ interface MdastNode {
   readonly position?: MdastPosition;
 }
 
-type FromMarkdownFn = (value: string) => MdastNode;
+type FromMarkdownFn = (
+  value: string,
+  options?: {
+    readonly extensions?: readonly unknown[];
+    readonly mdastExtensions?: readonly unknown[];
+  }
+) => MdastNode;
 type ToStringFn = (node: MdastNode) => string;
 type SluggerCtor = new () => { slug(value: string): string };
+type GfmTableExtensionFn = () => unknown;
 
 const repositoryRoot = resolve(import.meta.dir, "../..");
 const siteRequire = createRequire(resolve(repositoryRoot, "site/package.json"));
 const { fromMarkdown } = (await import(
   siteRequire.resolve("mdast-util-from-markdown")
 )) as { fromMarkdown: FromMarkdownFn };
+const { gfmTable } = (await import(
+  siteRequire.resolve("micromark-extension-gfm-table")
+)) as { gfmTable: GfmTableExtensionFn };
+const { gfmTableFromMarkdown } = (await import(
+  siteRequire.resolve("mdast-util-gfm-table")
+)) as { gfmTableFromMarkdown: GfmTableExtensionFn };
 const { toString: mdastToString } = (await import(
   siteRequire.resolve("mdast-util-to-string")
 )) as { toString: ToStringFn };
@@ -575,9 +588,22 @@ export function extractBacktickCodeTokens(text: string): string[] {
   return tokens;
 }
 
+export interface MarkdownTableRow {
+  readonly headers: readonly string[];
+  readonly cells: readonly string[];
+}
+
+export interface MarkdownProseExtract {
+  readonly blocks: readonly string[];
+  readonly tableRows: readonly MarkdownTableRow[];
+}
+
 function serializeMdastProse(node: MdastNode): string {
   if (node.type === "code" || node.type === "html") {
     return "";
+  }
+  if (node.type === "break") {
+    return " ";
   }
   if (node.type === "inlineCode") {
     return `\`${node.value ?? ""}\``;
@@ -588,23 +614,56 @@ function serializeMdastProse(node: MdastNode): string {
   return (node.children ?? []).map(serializeMdastProse).join("");
 }
 
-/** Extract prose blocks (excluding code and HTML blocks) with inline code preserved and table rows separated. */
-export function extractMarkdownProseBlocks(content: string): string[] {
-  const blocks: string[] = [];
-  visitMdast(fromMarkdown(content), (node) => {
-    if (node.type !== "paragraph" && node.type !== "heading") {
-      return;
+function normalizeProseText(node: MdastNode): string {
+  return serializeMdastProse(node).replace(/\s+/g, " ").trim();
+}
+
+function collectMarkdownTableProse(
+  tableNode: MdastNode,
+  blocks: string[],
+  tableRows: MarkdownTableRow[]
+): void {
+  const rows = (tableNode.children ?? []).filter(
+    (child) => child.type === "tableRow"
+  );
+  const headers = (rows[0]?.children ?? []).map(normalizeProseText);
+  for (const row of rows.slice(1)) {
+    const cells = (row.children ?? []).map(normalizeProseText);
+    for (const cell of cells) {
+      if (cell) {
+        blocks.push(cell);
+      }
     }
-    const raw = serializeMdastProse(node);
-    const parts = raw.includes("\n|") ? raw.split("\n") : [raw];
-    for (const part of parts) {
-      const normalized = part.replace(/\s+/g, " ").trim();
+    if (cells.length > 0) {
+      tableRows.push({ headers, cells });
+    }
+  }
+}
+
+/**
+ * Extract prose blocks and GFM table rows (excluding code and HTML blocks)
+ * with inline code spans preserved using the same GFM table grammar as Fumadocs.
+ */
+export function extractMarkdownProse(content: string): MarkdownProseExtract {
+  const blocks: string[] = [];
+  const tableRows: MarkdownTableRow[] = [];
+  const tree = fromMarkdown(content, {
+    extensions: [gfmTable()],
+    mdastExtensions: [gfmTableFromMarkdown()],
+  });
+  visitMdast(tree, (node) => {
+    if (node.type === "paragraph" || node.type === "heading") {
+      const normalized = normalizeProseText(node);
       if (normalized) {
         blocks.push(normalized);
       }
+      return;
+    }
+    if (node.type === "table") {
+      collectMarkdownTableProse(node, blocks, tableRows);
     }
   });
-  return blocks;
+  return { blocks, tableRows };
 }
 
 /** Build the raw Markdown document served at `<page-url>.md`. */

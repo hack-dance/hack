@@ -738,6 +738,7 @@ const linkRewriteFixture = [
   "multiline code `spans",
   "[literal2](/docs/v5/install)` stay untouched, and [wrapped",
   "guide](/docs/v5/guides/cloud-environments#linux).",
+  "",
   "[ref]: </docs/v5/upgrade>",
   "```md",
   "Keep [fenced](/docs/v5/install) untouched inside code fences.",
@@ -987,6 +988,42 @@ if (
     "Setext underline inside an HTML block altered leading prose or headings"
   );
 }
+const listBlockquotedCommentDoc =
+  "- > <!--\n  > ```\n  > -->\n  > [real](/docs/v5/install)";
+if (
+  rewriteMarkdownExportLinks(listBlockquotedCommentDoc) !==
+    "- > <!--\n  > ```\n  > -->\n  > [real](https://hack.foo/docs/v5/install.md)" ||
+  extractMarkdownLinkTargets(listBlockquotedCommentDoc)[0] !==
+    "/docs/v5/install"
+) {
+  throw new Error(
+    "Fence marker inside a list-nested blockquoted HTML comment hid a subsequent link"
+  );
+}
+const tabBlankIndentedCodeDoc = "# Title\n\t\n\t[literal](/docs/v5/install)";
+if (
+  rewriteMarkdownExportLinks(tabBlankIndentedCodeDoc) !==
+    tabBlankIndentedCodeDoc ||
+  extractMarkdownLinkTargets(tabBlankIndentedCodeDoc).length !== 0
+) {
+  throw new Error(
+    "Indented code after a tab-only blank line was treated as prose"
+  );
+}
+const lowercaseDoctypeSetextDoc =
+  "Intro paragraph.\n<!doctype html\n=====\n>\n\nAnother paragraph.";
+if (
+  extractLeadingMarkdownH1(lowercaseDoctypeSetextDoc) !== null ||
+  stripLeadingMarkdownH1(lowercaseDoctypeSetextDoc) !==
+    lowercaseDoctypeSetextDoc ||
+  normalizeMarkdownTitle(lowercaseDoctypeSetextDoc, "Canonical Title") !==
+    `# Canonical Title\n\n${lowercaseDoctypeSetextDoc}` ||
+  extractMarkdownHeadingSlugs(lowercaseDoctypeSetextDoc).has("intro-paragraph")
+) {
+  throw new Error(
+    "Setext underline inside a lowercase HTML declaration altered leading prose or headings"
+  );
+}
 const multilineSetextDoc = "First line\nSecond line\n=====\n\nBody text.";
 if (
   extractLeadingMarkdownH1(multilineSetextDoc) !== "First line Second line" ||
@@ -1147,7 +1184,9 @@ const descriptionClaimRules: readonly {
 ];
 
 const descriptionUnsupportedQualifier =
-  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated|(?:test|check|verify)\s+(?:whether|if)|before\s+(?:trying|running|using)|only\s+(?:if|when|after))\b/i;
+  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated|(?:test|check|verify)\s+(?:whether|if))\b/i;
+const descriptionPrerequisiteRequirement =
+  /(?<!\b(?:no|not|never|without|doesn't|does not|don't|do not)\s+)\b(?:requires?|needs?)\s+(?!(?:no|removing|disabling|without)\b)/i;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1160,6 +1199,20 @@ function splitDescriptionClauses(description: string): string[] {
     .filter((part) => part.length > 0);
 }
 
+function isClauseQualifiedForToken(clause: string, token: string): boolean {
+  if (
+    descriptionUnsupportedQualifier.test(clause) ||
+    descriptionPrerequisiteRequirement.test(clause)
+  ) {
+    return true;
+  }
+  const escapedMarker = escapeRegExp(`\`${token}\``);
+  return new RegExp(
+    `\\bbefore\\s+(?:trying|running|using)\\s+${escapedMarker}`,
+    "i"
+  ).test(clause);
+}
+
 function isTokenQualifiedInDescription(
   description: string,
   token: string
@@ -1170,7 +1223,7 @@ function isTokenQualifiedInDescription(
   );
   return (
     clauses.length > 0 &&
-    clauses.every((clause) => descriptionUnsupportedQualifier.test(clause))
+    clauses.every((clause) => isClauseQualifiedForToken(clause, token))
   );
 }
 
@@ -1488,6 +1541,12 @@ assertLlmsDescriptionMatchesPage({
     "Test whether Docker is reachable before trying `hack up` in OpenAI Codex cloud.",
   pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
 });
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "guides/cloud-codex",
+  description: "OpenAI Codex cloud requires Docker for `hack up`.",
+  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+});
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
 for (const badDesc of [
@@ -1548,6 +1607,21 @@ for (const badDesc of [
     slug: "guides/cloud-codex",
     description:
       "Run `hack up` in OpenAI Codex cloud without Docker. Legacy environments are unsupported.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "Run `hack up` in OpenAI Codex cloud only after removing Docker.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "OpenAI Codex cloud does not require Docker for `hack up`.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

@@ -1,24 +1,50 @@
-export const SITE_ORIGIN = "https://hack.foo";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 
-const atxH1Pattern = /^ {0,3}#[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
-const setextH1UnderlinePattern = /^ {0,3}=+[ \t]*$/;
-export const inlineLinkPattern =
-  /(!?\[(?:[^[\]\n]|\n(?![ \t]*\n)|\[[^[\]\n]*\])*\]\([ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|[^\s)]+)((?:[^)\n]|\n(?![ \t]*\n))*\))/g;
-export const definitionLinkPattern =
-  /^([ \t]{0,3}(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*\[[^\]\n]+\]:[ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|\S+)(.*)$/gm;
-const autolinkPattern = /(<)(https:\/\/hack\.foo\/[^>\s]+)(>)/g;
+export const SITE_ORIGIN = "https://hack.foo";
 
 const docTargetPattern =
   /^(?:https:\/\/hack\.foo)?(\/docs\/(?:v4|v5)(?:\.md\/?|\/[^?#\s)>]*)?)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
 const llmsTargetPattern =
   /^(?:https:\/\/hack\.foo)?(\/(?:v4|v5)\/llms(?:-full)?\.txt)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
-const fenceOpenPattern =
-  /^([ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
-const atxHeadingPattern = /^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
-const setextUnderlinePattern = /^ {0,3}(?:=+|-+)[ \t]*$/;
-const nonSetextParagraphLinePattern =
-  /^[ \t]*(?:$|>|#{1,6}(?:[ \t]|$)|(?:[-*+]|\d+[.)])[ \t]|\[[^\]\n]+\]:[ \t]|(?:[-*_][ \t]*){3,}$)/;
 const customHeadingIdPattern = /\s*\[#([^\]]+)\]\s*$/;
+const htmlCommentOnlyPattern = /^(?:<!--(?:(?!-->)[\s\S])*-->[ \t\r\n]*)+$/;
+
+interface MdastPoint {
+  readonly line: number;
+  readonly column: number;
+  readonly offset?: number;
+}
+
+interface MdastPosition {
+  readonly start: MdastPoint;
+  readonly end: MdastPoint;
+}
+
+interface MdastNode {
+  readonly type: string;
+  readonly depth?: number;
+  readonly url?: string;
+  readonly value?: string;
+  readonly children?: readonly MdastNode[];
+  readonly position?: MdastPosition;
+}
+
+type FromMarkdownFn = (value: string) => MdastNode;
+type ToStringFn = (node: MdastNode) => string;
+type SluggerCtor = new () => { slug(value: string): string };
+
+const repositoryRoot = resolve(import.meta.dir, "../..");
+const siteRequire = createRequire(resolve(repositoryRoot, "site/package.json"));
+const { fromMarkdown } = (await import(
+  siteRequire.resolve("mdast-util-from-markdown")
+)) as { fromMarkdown: FromMarkdownFn };
+const { toString: mdastToString } = (await import(
+  siteRequire.resolve("mdast-util-to-string")
+)) as { toString: ToStringFn };
+const { default: GithubSlugger } = (await import(
+  siteRequire.resolve("github-slugger")
+)) as { default: SluggerCtor };
 
 export interface LlmsPageEntry {
   readonly slug: string;
@@ -40,501 +66,320 @@ export interface MarkdownDocumentInput {
   readonly source: MarkdownDocumentSource;
 }
 
-export type MarkdownBlockKind =
-  | "prose"
-  | "fenced"
-  | "indented-code"
-  | "html-comment"
-  | "html-block";
+export type DocsVersion = "v4" | "v5";
 
-export interface MarkdownBlock {
-  readonly text: string;
-  readonly fenced: boolean;
-  readonly kind: MarkdownBlockKind;
+export interface RewriteMarkdownLinksOptions {
+  readonly rewriteAutolinks: boolean;
+  readonly transform: (target: string) => string;
+  readonly shouldConvertImageToLink?: (
+    rawTarget: string,
+    replacement: string
+  ) => boolean;
 }
 
-interface BlockContainer {
-  readonly quoteDepth: number;
-  readonly listContentIndent: number;
+interface TextEdit {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
 }
 
-interface ActiveFence extends BlockContainer {
-  readonly char: "`" | "~";
-  readonly length: number;
+interface DestinationToken {
+  readonly start: number;
+  readonly end: number;
+  readonly isAngle: boolean;
+  readonly rawUrl: string;
 }
 
-interface ActiveHtmlBlock extends BlockContainer {
-  readonly kind: "html-comment" | "html-block";
-  readonly endPattern: RegExp | null;
-}
-
-interface LineContainer {
-  readonly quoteDepth: number;
-  readonly afterQuotes: string;
-  readonly listContentIndent: number;
-  readonly content: string;
-}
-
-const listItemPrefixPattern = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)/;
-const quotePrefixPattern = /^(?: {0,3}>[ \t]?)+/;
-const htmlBlockType1Start = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
-const htmlBlockType1End = /<\/(?:pre|script|style|textarea)>/i;
-const htmlBlockType2Start = /^<!--/;
-const htmlBlockType2End = /-->/;
-const htmlBlockType3Start = /^<\?/;
-const htmlBlockType3End = /\?>/;
-const htmlBlockType4Start = /^<![A-Z]/;
-const htmlBlockType4End = />/;
-const htmlBlockType5Start = /^<!\[CDATA\[/;
-const htmlBlockType5End = /\]\]>/;
-const htmlBlockType6Start =
-  /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|$|\/?>)/i;
-const htmlBlockType7Open =
-  /^<[a-zA-Z][a-zA-Z0-9-]*(?:[ \t]+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^"'=<>`\s]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>[ \t]*$/;
-const htmlBlockType7Close = /^<\/[a-zA-Z][a-zA-Z0-9-]*[ \t]*>[ \t]*$/;
-
-function columnWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    width += ch === "\t" ? 4 - (width % 4) : 1;
+function visitMdast(node: MdastNode, visitor: (node: MdastNode) => void): void {
+  visitor(node);
+  for (const child of node.children ?? []) {
+    visitMdast(child, visitor);
   }
-  return width;
 }
 
-function leadingIndentWidth(text: string): number {
-  let width = 0;
-  for (const ch of text) {
-    if (ch === " ") {
-      width += 1;
-    } else if (ch === "\t") {
-      width += 4 - (width % 4);
+function skipDestinationLeadingWhitespace(
+  content: string,
+  from: number,
+  limit: number
+): number {
+  let pos = from;
+  while (pos < limit) {
+    const ch = content[pos];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      pos += 1;
+    } else if (ch === "\n") {
+      pos += 1;
+      while (
+        pos < limit &&
+        (content[pos] === " " || content[pos] === "\t" || content[pos] === ">")
+      ) {
+        pos += 1;
+      }
     } else {
       break;
     }
   }
-  return width;
+  return pos;
 }
 
-function stripLeadingColumns(text: string, columns: number): string {
-  if (columns <= 0) {
-    return text;
-  }
-  let width = 0;
-  let index = 0;
-  while (index < text.length && width < columns) {
-    const ch = text[index];
-    if (ch === " ") {
-      width += 1;
-      index += 1;
-    } else if (ch === "\t") {
-      width += 4 - (width % 4);
-      index += 1;
+function readAngleDestinationToken(
+  content: string,
+  tokenStart: number,
+  limit: number
+): DestinationToken | null {
+  let pos = tokenStart + 1;
+  while (pos < limit) {
+    if (content[pos] === "\\" && pos + 1 < limit) {
+      pos += 2;
+    } else if (content[pos] === ">") {
+      return {
+        start: tokenStart,
+        end: pos + 1,
+        isAngle: true,
+        rawUrl: content.slice(tokenStart + 1, pos),
+      };
     } else {
-      break;
+      pos += 1;
     }
-  }
-  return text.slice(index);
-}
-
-function countQuoteDepth(prefix: string): number {
-  let count = 0;
-  for (const ch of prefix) {
-    if (ch === ">") {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function stripQuotePrefix(line: string, depth: number): string | null {
-  let cursor = 0;
-  for (let i = 0; i < depth; i += 1) {
-    while (line[cursor] === " " || line[cursor] === "\t") {
-      cursor += 1;
-    }
-    if (line[cursor] !== ">") {
-      return null;
-    }
-    cursor += 1;
-    if (line[cursor] === " " || line[cursor] === "\t") {
-      cursor += 1;
-    }
-  }
-  return line.slice(cursor);
-}
-
-function extractLineContainer(
-  line: string,
-  activeListIndent: number
-): LineContainer {
-  const quoteMatch = quotePrefixPattern.exec(line);
-  const quotePrefix = quoteMatch?.[0] ?? "";
-  const quoteDepth = countQuoteDepth(quotePrefix);
-  const afterQuotes = line.slice(quotePrefix.length);
-  const listMatch = listItemPrefixPattern.exec(afterQuotes);
-  if (
-    listMatch?.[1] &&
-    leadingIndentWidth(afterQuotes) < activeListIndent + 4
-  ) {
-    const listPrefix = listMatch[1];
-    return {
-      quoteDepth,
-      afterQuotes,
-      listContentIndent: columnWidth(listPrefix),
-      content: afterQuotes.slice(listPrefix.length),
-    };
-  }
-  if (
-    activeListIndent > 0 &&
-    leadingIndentWidth(afterQuotes) >= activeListIndent
-  ) {
-    return {
-      quoteDepth,
-      afterQuotes,
-      listContentIndent: activeListIndent,
-      content: stripLeadingColumns(afterQuotes, activeListIndent),
-    };
-  }
-  return {
-    quoteDepth,
-    afterQuotes,
-    listContentIndent: 0,
-    content: afterQuotes,
-  };
-}
-
-function matchFenceOpen(
-  line: string,
-  activeListIndent: number
-): ActiveFence | null {
-  const match = fenceOpenPattern.exec(line);
-  if (!match) {
-    return null;
-  }
-  const prefix = match[1] ?? "";
-  const fence = match[2] ?? "";
-  const info = match[3] ?? "";
-  const char = fence[0] as "`" | "~";
-  if (char === "`" && info.includes("`")) {
-    return null;
-  }
-  const quoteDepth = countQuoteDepth(prefix);
-  const afterQuotePrefix = stripQuotePrefix(prefix, quoteDepth) ?? "";
-  let listContentIndent = 0;
-  if (listItemPrefixPattern.test(afterQuotePrefix)) {
-    listContentIndent = columnWidth(afterQuotePrefix);
-  } else if (
-    activeListIndent > 0 &&
-    leadingIndentWidth(afterQuotePrefix) >= activeListIndent
-  ) {
-    listContentIndent = activeListIndent;
-  }
-  return {
-    quoteDepth,
-    listContentIndent,
-    char,
-    length: fence.length,
-  };
-}
-
-function isFenceClose(line: string, fence: ActiveFence): boolean {
-  const remainder = stripQuotePrefix(line, fence.quoteDepth);
-  if (remainder === null) {
-    return false;
-  }
-  const trimmed = remainder.trim();
-  if (trimmed.length < fence.length) {
-    return false;
-  }
-  for (const ch of trimmed) {
-    if (ch !== fence.char) {
-      return false;
-    }
-  }
-  return true;
-}
-
-const nonParagraphProseLinePattern =
-  /^ {0,3}(?:$|#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$)/;
-
-function classifyHtmlBlockStart(
-  trimmed: string,
-  inParagraph: boolean
-): {
-  readonly kind: "html-comment" | "html-block";
-  readonly endPattern: RegExp | null;
-} | null {
-  if (htmlBlockType2Start.test(trimmed)) {
-    return { kind: "html-comment", endPattern: htmlBlockType2End };
-  }
-  if (htmlBlockType1Start.test(trimmed)) {
-    return { kind: "html-block", endPattern: htmlBlockType1End };
-  }
-  if (htmlBlockType3Start.test(trimmed)) {
-    return { kind: "html-block", endPattern: htmlBlockType3End };
-  }
-  if (htmlBlockType4Start.test(trimmed)) {
-    return { kind: "html-block", endPattern: htmlBlockType4End };
-  }
-  if (htmlBlockType5Start.test(trimmed)) {
-    return { kind: "html-block", endPattern: htmlBlockType5End };
-  }
-  if (htmlBlockType6Start.test(trimmed)) {
-    return { kind: "html-block", endPattern: null };
-  }
-  if (
-    !inParagraph &&
-    (htmlBlockType7Open.test(trimmed) || htmlBlockType7Close.test(trimmed))
-  ) {
-    return { kind: "html-block", endPattern: null };
   }
   return null;
 }
 
-function matchHtmlBlockOpen(
-  container: LineContainer,
-  inParagraph: boolean
-): {
-  readonly block: ActiveHtmlBlock;
-  readonly closedOnStartLine: boolean;
-} | null {
-  if (leadingIndentWidth(container.content) >= 4) {
+function readBareDestinationToken(
+  content: string,
+  tokenStart: number,
+  limit: number
+): DestinationToken | null {
+  let pos = tokenStart;
+  let parenDepth = 0;
+  while (pos < limit) {
+    const ch = content[pos];
+    if (ch === "\\" && pos + 1 < limit) {
+      pos += 2;
+    } else if (ch === "(") {
+      parenDepth += 1;
+      pos += 1;
+    } else if (ch === ")") {
+      if (parenDepth === 0) {
+        break;
+      }
+      parenDepth -= 1;
+      pos += 1;
+    } else if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      break;
+    } else {
+      pos += 1;
+    }
+  }
+  if (pos === tokenStart) {
     return null;
   }
-  const trimmed = container.content.trimStart();
-  if (!trimmed.startsWith("<")) {
-    return null;
-  }
-  const classified = classifyHtmlBlockStart(trimmed, inParagraph);
-  if (!classified) {
-    return null;
-  }
-  const closedOnStartLine = classified.endPattern?.test(trimmed) ?? false;
   return {
-    block: {
-      quoteDepth: container.quoteDepth,
-      listContentIndent: container.listContentIndent,
-      kind: classified.kind,
-      endPattern: classified.endPattern,
-    },
-    closedOnStartLine,
+    start: tokenStart,
+    end: pos,
+    isAngle: false,
+    rawUrl: content.slice(tokenStart, pos),
   };
 }
 
-function didBlockContainerEnd(
-  line: string,
-  container: BlockContainer
-): boolean {
-  const remainder = stripQuotePrefix(line, container.quoteDepth);
-  if (container.quoteDepth > 0 && remainder === null) {
-    return true;
+function readDestinationToken(
+  content: string,
+  from: number,
+  limit: number
+): DestinationToken | null {
+  const pos = skipDestinationLeadingWhitespace(content, from, limit);
+  if (pos >= limit) {
+    return null;
   }
-  return (
-    container.listContentIndent > 0 &&
-    remainder !== null &&
-    remainder.trim().length > 0 &&
-    leadingIndentWidth(remainder) < container.listContentIndent
-  );
+  return content[pos] === "<"
+    ? readAngleDestinationToken(content, pos, limit)
+    : readBareDestinationToken(content, pos, limit);
 }
 
-function nextActiveListIndent(afterQuotes: string, current: number): number {
-  const listMatch = listItemPrefixPattern.exec(afterQuotes);
-  if (listMatch?.[1] && leadingIndentWidth(afterQuotes) < current + 4) {
-    return columnWidth(listMatch[1]);
+function findLinkDestinationStart(
+  content: string,
+  node: MdastNode,
+  start: number,
+  end: number
+): number | null {
+  const lastChild = node.children?.at(-1);
+  let pos = lastChild?.position?.end.offset ?? start + 1;
+  while (pos + 1 < end) {
+    if (content[pos] === "\\" && pos + 1 < end) {
+      pos += 2;
+      continue;
+    }
+    if (content[pos] === "]" && content[pos + 1] === "(") {
+      return pos + 2;
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+function skipInlineCodeSpan(
+  content: string,
+  start: number,
+  end: number
+): number {
+  let fenceLen = 0;
+  while (start + fenceLen < end && content[start + fenceLen] === "`") {
+    fenceLen += 1;
+  }
+  const fence = "`".repeat(fenceLen);
+  let close = content.indexOf(fence, start + fenceLen);
+  while (close !== -1 && close + fenceLen <= end) {
+    if (content[close - 1] !== "`" && content[close + fenceLen] !== "`") {
+      return close + fenceLen;
+    }
+    close = content.indexOf(fence, close + 1);
+  }
+  return start + fenceLen;
+}
+
+function findImageDestinationStart(
+  content: string,
+  start: number,
+  end: number
+): number | null {
+  let pos = start + 2;
+  let depth = 1;
+  while (pos < end) {
+    const ch = content[pos];
+    if (ch === "\\" && pos + 1 < end) {
+      pos += 2;
+      continue;
+    }
+    if (ch === "`") {
+      pos = skipInlineCodeSpan(content, pos, end);
+      continue;
+    }
+    if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0 && content[pos + 1] === "(") {
+        return pos + 2;
+      }
+    }
+    pos += 1;
+  }
+  return null;
+}
+
+function findInlineDestinationStart(
+  content: string,
+  node: MdastNode,
+  start: number,
+  end: number
+): number | null {
+  return node.type === "link"
+    ? findLinkDestinationStart(content, node, start, end)
+    : findImageDestinationStart(content, start, end);
+}
+
+function findDefinitionDestinationStart(
+  content: string,
+  start: number,
+  end: number
+): number | null {
+  let pos = start + 1;
+  while (pos + 1 < end) {
+    if (content[pos] === "\\" && pos + 1 < end) {
+      pos += 2;
+    } else if (content[pos] === "]" && content[pos + 1] === ":") {
+      return pos + 2;
+    } else {
+      pos += 1;
+    }
+  }
+  return null;
+}
+
+function collectLinkEdit(
+  content: string,
+  node: MdastNode,
+  options: RewriteMarkdownLinksOptions,
+  edits: TextEdit[]
+): void {
+  const start = node.position?.start.offset;
+  const end = node.position?.end.offset;
+  if (start === undefined || end === undefined) {
+    return;
   }
   if (
-    current > 0 &&
-    afterQuotes.trim().length > 0 &&
-    leadingIndentWidth(afterQuotes) < current
+    node.type === "link" &&
+    content[start] === "<" &&
+    content[end - 1] === ">"
   ) {
-    return 0;
+    if (!options.rewriteAutolinks) {
+      return;
+    }
+    const rawUrl = content.slice(start + 1, end - 1);
+    const nextUrl = options.transform(rawUrl);
+    if (nextUrl !== rawUrl) {
+      edits.push({ start, end, replacement: `<${nextUrl}>` });
+    }
+    return;
   }
-  return current;
-}
-
-interface BlockScanState {
-  readonly blocks: MarkdownBlock[];
-  buffer: string[];
-  bufferKind: MarkdownBlockKind;
-  activeFence: ActiveFence | null;
-  activeHtml: ActiveHtmlBlock | null;
-  activeListIndent: number;
-  inParagraph: boolean;
-}
-
-function flushBlockState(
-  state: BlockScanState,
-  kind: MarkdownBlockKind = state.bufferKind
-): void {
-  if (state.buffer.length > 0) {
-    state.blocks.push({
-      text: state.buffer.join("\n"),
-      fenced: kind !== "prose",
-      kind,
+  const destStart =
+    node.type === "definition"
+      ? findDefinitionDestinationStart(content, start, end)
+      : findInlineDestinationStart(content, node, start, end);
+  if (destStart === null) {
+    return;
+  }
+  const token = readDestinationToken(content, destStart, end);
+  if (!token) {
+    return;
+  }
+  const nextUrl = options.transform(token.rawUrl);
+  if (nextUrl !== token.rawUrl) {
+    edits.push({
+      start: token.start,
+      end: token.end,
+      replacement: token.isAngle ? `<${nextUrl}>` : nextUrl,
     });
-    state.buffer = [];
   }
-  state.bufferKind = "prose";
-}
-
-function consumeActiveFenceLine(state: BlockScanState, line: string): boolean {
-  const fence = state.activeFence;
-  if (!fence) {
-    return false;
+  if (
+    node.type === "image" &&
+    content[start] === "!" &&
+    options.shouldConvertImageToLink?.(token.rawUrl, nextUrl)
+  ) {
+    edits.push({ start, end: start + 1, replacement: "View image: " });
   }
-  if (didBlockContainerEnd(line, fence)) {
-    flushBlockState(state, "fenced");
-    state.activeFence = null;
-    state.activeListIndent = 0;
-    state.inParagraph = false;
-    return false;
-  }
-  state.buffer.push(line);
-  if (isFenceClose(line, fence)) {
-    flushBlockState(state, "fenced");
-    state.activeFence = null;
-    state.inParagraph = false;
-  }
-  return true;
-}
-
-function consumeActiveHtmlLine(state: BlockScanState, line: string): boolean {
-  const html = state.activeHtml;
-  if (!html) {
-    return false;
-  }
-  if (didBlockContainerEnd(line, html)) {
-    flushBlockState(state, html.kind);
-    state.activeHtml = null;
-    state.activeListIndent = 0;
-    state.inParagraph = false;
-    return false;
-  }
-  const remainder = stripQuotePrefix(line, html.quoteDepth) ?? line;
-  if (html.endPattern === null) {
-    if (remainder.trim().length === 0) {
-      flushBlockState(state, html.kind);
-      state.activeHtml = null;
-      state.inParagraph = false;
-      return false;
-    }
-    state.buffer.push(line);
-    return true;
-  }
-  state.buffer.push(line);
-  if (html.endPattern.test(remainder)) {
-    flushBlockState(state, html.kind);
-    state.activeHtml = null;
-    state.inParagraph = false;
-  }
-  return true;
-}
-
-function consumeActiveBlockLine(state: BlockScanState, line: string): boolean {
-  if (state.activeFence) {
-    return consumeActiveFenceLine(state, line);
-  }
-  if (state.activeHtml) {
-    return consumeActiveHtmlLine(state, line);
-  }
-  return false;
-}
-
-function consumeSpecialBlockStart(
-  state: BlockScanState,
-  line: string,
-  container: LineContainer
-): boolean {
-  const indentedCode =
-    !state.inParagraph &&
-    container.content.trim().length > 0 &&
-    leadingIndentWidth(container.content) >= 4;
-  if (indentedCode) {
-    if (state.bufferKind !== "indented-code") {
-      flushBlockState(state);
-      state.bufferKind = "indented-code";
-    }
-    state.buffer.push(line);
-    return true;
-  }
-  if (state.bufferKind === "indented-code") {
-    flushBlockState(state, "indented-code");
-  }
-  const htmlMatch = matchHtmlBlockOpen(container, state.inParagraph);
-  if (htmlMatch) {
-    flushBlockState(state);
-    state.bufferKind = htmlMatch.block.kind;
-    state.buffer.push(line);
-    if (htmlMatch.closedOnStartLine) {
-      flushBlockState(state, htmlMatch.block.kind);
-      state.inParagraph = false;
-    } else {
-      state.activeHtml = htmlMatch.block;
-    }
-    return true;
-  }
-  const opened = matchFenceOpen(line, state.activeListIndent);
-  if (opened) {
-    flushBlockState(state);
-    state.activeFence = opened;
-    state.bufferKind = "fenced";
-    state.buffer.push(line);
-    state.inParagraph = false;
-    return true;
-  }
-  return false;
-}
-
-function endsParagraphAfterLine(
-  content: string,
-  inParagraph: boolean
-): boolean {
-  if (nonParagraphProseLinePattern.test(content)) {
-    return true;
-  }
-  return inParagraph && setextUnderlinePattern.test(content);
 }
 
 /**
- * Partition Markdown into prose, fenced-code, indented-code, HTML-comment, and
- * HTML blocks (including blockquote and list containers).
+ * Rewrite Markdown links, images, definitions, and (optionally) autolinks using
+ * CommonMark AST positions so code blocks, inline code, and HTML blocks remain
+ * byte-for-byte untouched.
  */
-export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
-  const state: BlockScanState = {
-    blocks: [],
-    buffer: [],
-    bufferKind: "prose",
-    activeFence: null,
-    activeHtml: null,
-    activeListIndent: 0,
-    inParagraph: false,
-  };
-
-  for (const line of content.split("\n")) {
-    if (consumeActiveBlockLine(state, line)) {
-      continue;
+export function rewriteMarkdownLinks(
+  content: string,
+  options: RewriteMarkdownLinksOptions
+): string {
+  const tree = fromMarkdown(content);
+  const edits: TextEdit[] = [];
+  visitMdast(tree, (node) => {
+    if (
+      node.type === "link" ||
+      node.type === "image" ||
+      node.type === "definition"
+    ) {
+      collectLinkEdit(content, node, options, edits);
     }
-    const container = extractLineContainer(line, state.activeListIndent);
-    if (consumeSpecialBlockStart(state, line, container)) {
-      continue;
-    }
-    state.activeListIndent = nextActiveListIndent(
-      container.afterQuotes,
-      state.activeListIndent
-    );
-    state.inParagraph = !endsParagraphAfterLine(
-      container.content,
-      state.inParagraph
-    );
-    state.buffer.push(line);
+  });
+  if (edits.length === 0) {
+    return content;
   }
-  const finalKind: MarkdownBlockKind = state.activeFence
-    ? "fenced"
-    : state.activeHtml
-      ? state.activeHtml.kind
-      : state.bufferKind;
-  flushBlockState(state, finalKind);
-  return state.blocks;
+  edits.sort((a, b) => b.start - a.start);
+  let output = content;
+  for (const edit of edits) {
+    output =
+      output.slice(0, edit.start) + edit.replacement + output.slice(edit.end);
+  }
+  return output;
 }
 
 /** Public Markdown route for a versioned docs page (same URL as HTML plus `.md`). */
@@ -570,232 +415,28 @@ export function rewriteMarkdownExportTarget(target: string): string {
   return target;
 }
 
-function rewriteTargetToken(rawTarget: string): string {
-  if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
-    const inner = rawTarget.slice(1, -1);
-    const rewritten = rewriteMarkdownExportTarget(inner);
-    return rewritten === inner ? rawTarget : `<${rewritten}>`;
-  }
-  return rewriteMarkdownExportTarget(rawTarget);
-}
-
-/**
- * Split a non-fenced Markdown prose block into alternating prose and inline-code
- * segments (including multiline code spans within a paragraph) so backtick code
- * spans are preserved byte-for-byte.
- */
-export function splitInlineCodeSpans(
-  text: string
-): { readonly text: string; readonly code: boolean }[] {
-  const segments: { text: string; code: boolean }[] = [];
-  let cursor = 0;
-  let proseStart = 0;
-  while (cursor < text.length) {
-    if (text[cursor] !== "`") {
-      cursor += 1;
-      continue;
-    }
-    let fenceLen = 0;
-    while (text[cursor + fenceLen] === "`") {
-      fenceLen += 1;
-    }
-    const fence = "`".repeat(fenceLen);
-    let close = text.indexOf(fence, cursor + fenceLen);
-    while (close !== -1) {
-      const beforeOk = text[close - 1] !== "`";
-      const afterOk = text[close + fenceLen] !== "`";
-      if (beforeOk && afterOk) {
-        break;
-      }
-      close = text.indexOf(fence, close + 1);
-    }
-    if (
-      close === -1 ||
-      /\n[ \t]*\n/.test(text.slice(cursor + fenceLen, close))
-    ) {
-      cursor += fenceLen;
-      continue;
-    }
-    if (cursor > proseStart) {
-      segments.push({ text: text.slice(proseStart, cursor), code: false });
-    }
-    const end = close + fenceLen;
-    segments.push({ text: text.slice(cursor, end), code: true });
-    cursor = end;
-    proseStart = end;
-  }
-  if (proseStart < text.length) {
-    segments.push({ text: text.slice(proseStart), code: false });
-  }
-  return segments;
-}
-
-const codeSpanPlaceholderPrefix = "\u0001HACKCODE";
-const codeSpanPlaceholderPattern = /\u0001HACKCODE(\d+)\u0002/g;
-
-export function maskInlineCodeSpans(text: string): {
-  readonly masked: string;
-  readonly codeSpans: readonly string[];
-} {
-  const codeSpans: string[] = [];
-  const masked = splitInlineCodeSpans(text)
-    .map((segment) => {
-      if (!segment.code) {
-        return segment.text;
-      }
-      const index = codeSpans.push(segment.text) - 1;
-      return `${codeSpanPlaceholderPrefix}${index}\u0002`;
-    })
-    .join("");
-  return { masked, codeSpans };
-}
-
-export function unmaskInlineCodeSpans(
-  text: string,
-  codeSpans: readonly string[]
-): string {
-  return text.replace(
-    codeSpanPlaceholderPattern,
-    (_, rawIndex: string) => codeSpans[Number(rawIndex)] ?? ""
-  );
-}
-
-function rewriteProseChunk(chunk: string, patterns: readonly RegExp[]): string {
-  let rewritten = chunk;
-  for (const pattern of patterns) {
-    rewritten = rewritten.replace(
-      pattern,
-      (full, prefix: string, rawTarget: string, suffix: string) => {
-        if (!rawTarget) {
-          return full;
-        }
-        const replacement = rewriteTargetToken(rawTarget);
-        if (replacement === rawTarget) {
-          return full;
-        }
-        return `${prefix}${replacement}${suffix}`;
-      }
-    );
-  }
-  return rewritten;
-}
-
-/** Rewrite internal docs links outside fenced and inline code to absolute `.md` URLs. */
+/** Rewrite internal docs links outside fenced, indented, HTML, and inline code to absolute `.md` URLs. */
 export function rewriteMarkdownExportLinks(content: string): string {
-  const patterns = [inlineLinkPattern, definitionLinkPattern, autolinkPattern];
-  return splitMarkdownBlocks(content)
-    .map((block) => {
-      if (block.fenced) {
-        return block.text;
-      }
-      const { masked, codeSpans } = maskInlineCodeSpans(block.text);
-      const rewritten = rewriteProseChunk(masked, patterns);
-      return unmaskInlineCodeSpans(rewritten, codeSpans);
-    })
-    .join("\n");
+  return rewriteMarkdownLinks(content, {
+    rewriteAutolinks: true,
+    transform: rewriteMarkdownExportTarget,
+  });
 }
 
-/** Extract all non-code Markdown link destinations, reference definitions, and hack.foo autolinks. */
+/** Extract all CommonMark link, image, definition, and autolink destinations. */
 export function extractMarkdownLinkTargets(content: string): string[] {
   const targets: string[] = [];
-  for (const block of splitMarkdownBlocks(content)) {
-    if (block.fenced) {
-      continue;
+  visitMdast(fromMarkdown(content), (node) => {
+    if (
+      (node.type === "link" ||
+        node.type === "image" ||
+        node.type === "definition") &&
+      node.url
+    ) {
+      targets.push(node.url);
     }
-    const { masked } = maskInlineCodeSpans(block.text);
-    for (const pattern of [
-      inlineLinkPattern,
-      definitionLinkPattern,
-      autolinkPattern,
-    ]) {
-      for (const match of masked.matchAll(pattern)) {
-        const raw = match[2] ?? "";
-        if (!raw) {
-          continue;
-        }
-        targets.push(
-          raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw
-        );
-      }
-    }
-  }
+  });
   return targets;
-}
-
-const namedHtmlEntities: Readonly<Record<string, string>> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: "\u00a0",
-  mdash: "—",
-  ndash: "–",
-};
-
-function decodeHtmlEntities(text: string): string {
-  return text.replace(
-    /&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi,
-    (full, dec?: string, hex?: string, named?: string) => {
-      if (dec) {
-        const code = Number.parseInt(dec, 10);
-        return code > 0 && code <= 0x10_ff_ff
-          ? String.fromCodePoint(code)
-          : full;
-      }
-      if (hex) {
-        const code = Number.parseInt(hex, 16);
-        return code > 0 && code <= 0x10_ff_ff
-          ? String.fromCodePoint(code)
-          : full;
-      }
-      if (named) {
-        return namedHtmlEntities[named.toLowerCase()] ?? full;
-      }
-      return full;
-    }
-  );
-}
-
-function unwrapCodeSpan(span: string): string {
-  let fenceLen = 0;
-  while (span[fenceLen] === "`") {
-    fenceLen += 1;
-  }
-  let inner = span.slice(fenceLen, span.length - fenceLen);
-  if (
-    inner.length >= 2 &&
-    inner.startsWith(" ") &&
-    inner.endsWith(" ") &&
-    /[^ ]/.test(inner)
-  ) {
-    inner = inner.slice(1, -1);
-  }
-  return inner;
-}
-
-function flattenHeadingText(raw: string): string {
-  const { masked, codeSpans } = maskInlineCodeSpans(raw);
-  const flattened = decodeHtmlEntities(masked)
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/(?<!\w)__([^_]+)__(?!\w)/g, "$1")
-    .replace(/(?<!\w)_([^_]+)_(?!\w)/g, "$1")
-    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1");
-  return flattened
-    .replace(codeSpanPlaceholderPattern, (_, rawIndex: string) =>
-      unwrapCodeSpan(codeSpans[Number(rawIndex)] ?? "")
-    )
-    .trim();
-}
-
-function githubSlug(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}_ -]/gu, "")
-    .replace(/ /g, "-");
 }
 
 /**
@@ -805,9 +446,12 @@ function githubSlug(value: string): string {
  */
 export function extractMarkdownHeadingSlugs(content: string): Set<string> {
   const slugs = new Set<string>();
-  const occurrences = new Map<string, number>();
-
-  const recordHeading = (rawHeading: string) => {
+  const slugger = new GithubSlugger();
+  visitMdast(fromMarkdown(content), (node) => {
+    if (node.type !== "heading") {
+      return;
+    }
+    const rawHeading = mdastToString(node).trim();
     const customMatch = customHeadingIdPattern.exec(rawHeading);
     if (customMatch?.[1]) {
       const id = customMatch[1].trim();
@@ -816,202 +460,86 @@ export function extractMarkdownHeadingSlugs(content: string): Set<string> {
       }
       return;
     }
-    const base = githubSlug(flattenHeadingText(rawHeading));
-    if (!base) {
-      return;
+    const slug = slugger.slug(rawHeading);
+    if (slug) {
+      slugs.add(slug);
     }
-    let result = base;
-    while (occurrences.has(result)) {
-      const next = (occurrences.get(base) ?? 0) + 1;
-      occurrences.set(base, next);
-      result = `${base}-${next}`;
-    }
-    occurrences.set(result, 0);
-    slugs.add(result);
-  };
-
-  for (const block of splitMarkdownBlocks(content)) {
-    if (block.fenced) {
-      continue;
-    }
-    const lines = block.text.split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      const atx = atxHeadingPattern.exec(line);
-      if (atx?.[1]) {
-        recordHeading(atx[1]);
-        continue;
-      }
-      const nextLine = lines[i + 1];
-      if (
-        nextLine !== undefined &&
-        setextUnderlinePattern.test(nextLine) &&
-        !nonSetextParagraphLinePattern.test(line)
-      ) {
-        recordHeading(line);
-        i += 1;
-      }
-    }
-  }
+  });
   return slugs;
-}
-
-export type DocsVersion = "v4" | "v5";
-
-interface LeadingH1Location {
-  readonly blockIndex: number;
-  readonly startLine: number;
-  readonly endLine: number;
-  readonly text: string;
 }
 
 function trimBlankLines(content: string): string {
   return content.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
 }
 
-function skipLeadingBlanks(lines: readonly string[]): number {
-  let i = 0;
-  while (i < lines.length && (lines[i] ?? "").trim().length === 0) {
-    i += 1;
-  }
-  return i;
-}
-
-function matchSetextH1(
-  lines: readonly string[],
-  startLine: number,
-  blockIndex: number
-): LeadingH1Location | null {
-  const firstLine = lines[startLine] ?? "";
-  if (
-    leadingIndentWidth(firstLine) >= 4 ||
-    nonSetextParagraphLinePattern.test(firstLine)
-  ) {
+function findLeadingH1Node(tree: MdastNode): MdastNode | null {
+  for (const child of tree.children ?? []) {
+    if (
+      child.type === "html" &&
+      htmlCommentOnlyPattern.test((child.value ?? "").trim())
+    ) {
+      continue;
+    }
+    if (child.type === "heading" && child.depth === 1) {
+      return child;
+    }
     return null;
   }
-  let end = startLine;
-  while (end + 1 < lines.length) {
-    const nextLine = lines[end + 1] ?? "";
-    if (setextH1UnderlinePattern.test(nextLine)) {
-      return {
-        blockIndex,
-        startLine,
-        endLine: end + 1,
-        text: lines
-          .slice(startLine, end + 1)
-          .map((part) => part.trim())
-          .join(" "),
-      };
-    }
-    if (
-      nextLine.trim().length === 0 ||
-      nonSetextParagraphLinePattern.test(nextLine)
-    ) {
-      return null;
-    }
-    end += 1;
-  }
   return null;
 }
 
-function findLeadingMarkdownH1(
-  blocks: readonly MarkdownBlock[]
-): LeadingH1Location | null {
-  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
-    const block = blocks[blockIndex];
-    if (!block || block.kind === "html-comment") {
-      continue;
-    }
-    if (block.kind !== "prose") {
-      return null;
-    }
-    const lines = block.text.split("\n");
-    const startLine = skipLeadingBlanks(lines);
-    if (startLine >= lines.length) {
-      continue;
-    }
-    const line = lines[startLine] ?? "";
-    if (leadingIndentWidth(line) >= 4) {
-      return null;
-    }
-    const atx = atxH1Pattern.exec(line);
-    if (atx?.[1]) {
-      return {
-        blockIndex,
-        startLine,
-        endLine: startLine,
-        text: atx[1].trim(),
-      };
-    }
-    return matchSetextH1(lines, startLine, blockIndex);
-  }
-  return null;
-}
-
-/** Return the leading top-level H1 text outside fenced and indented code blocks, if present. */
+/** Return the leading top-level H1 text outside code and HTML blocks, if present. */
 export function extractLeadingMarkdownH1(content: string): string | null {
-  return findLeadingMarkdownH1(splitMarkdownBlocks(content))?.text ?? null;
+  const heading = findLeadingH1Node(fromMarkdown(content));
+  if (!heading) {
+    return null;
+  }
+  return mdastToString(heading).replace(/\s+/g, " ").trim();
 }
 
-/** Strip a leading top-level H1 outside fenced/indented code blocks without losing code indentation. */
+/** Strip a leading top-level H1 outside code and HTML blocks without altering code indentation. */
 export function stripLeadingMarkdownH1(content: string): string {
-  const blocks = splitMarkdownBlocks(content);
-  const location = findLeadingMarkdownH1(blocks);
-  if (!location) {
+  const heading = findLeadingH1Node(fromMarkdown(content));
+  const start = heading?.position?.start.offset;
+  const end = heading?.position?.end.offset;
+  if (start === undefined || end === undefined) {
     return trimBlankLines(content);
   }
-  const updated = blocks.map((block, index) => {
-    if (index !== location.blockIndex) {
-      return block.text;
-    }
-    const lines = block.text.split("\n");
-    lines.splice(location.startLine, location.endLine - location.startLine + 1);
-    return lines.join("\n");
-  });
-  return trimBlankLines(updated.join("\n"));
+  const spliceEnd = content[end] === "\n" ? end + 1 : end;
+  return trimBlankLines(content.slice(0, start) + content.slice(spliceEnd));
 }
 
 /**
  * Align the document's leading H1 with the canonical manifest title so the
  * HTML page `<DocsTitle>`, `llms.txt` link text, and `.md` twin H1 agree,
- * without treating `# ` lines inside fenced or indented code blocks as headings.
+ * without treating `# ` or Setext lines inside code or HTML blocks as headings.
  */
 export function normalizeMarkdownTitle(content: string, title: string): string {
   const trimmed = trimBlankLines(content);
-  const blocks = splitMarkdownBlocks(trimmed);
-  const location = findLeadingMarkdownH1(blocks);
-  if (!location) {
+  const heading = findLeadingH1Node(fromMarkdown(trimmed));
+  const start = heading?.position?.start.offset;
+  const end = heading?.position?.end.offset;
+  if (start === undefined || end === undefined) {
     return trimmed.trim().length > 0
       ? `# ${title}\n\n${trimmed}`
       : `# ${title}`;
   }
-  const updated = blocks.map((block, index) => {
-    if (index !== location.blockIndex) {
-      return block.text;
-    }
-    const lines = block.text.split("\n");
-    lines.splice(
-      location.startLine,
-      location.endLine - location.startLine + 1,
-      `# ${title}`
-    );
-    return lines.join("\n");
-  });
-  return trimBlankLines(updated.join("\n"));
+  return trimBlankLines(
+    `${trimmed.slice(0, start)}# ${title}${trimmed.slice(end)}`
+  );
 }
 
 /** Extract inline backtick code span values from a short prose string such as an `llms.txt` description. */
 export function extractBacktickCodeTokens(text: string): string[] {
   const tokens: string[] = [];
-  for (const segment of splitInlineCodeSpans(text)) {
-    if (!segment.code) {
-      continue;
+  visitMdast(fromMarkdown(text), (node) => {
+    if (node.type === "inlineCode") {
+      const token = (node.value ?? "").trim();
+      if (token) {
+        tokens.push(token);
+      }
     }
-    const token = unwrapCodeSpan(segment.text).trim();
-    if (token) {
-      tokens.push(token);
-    }
-  }
+  });
   return tokens;
 }
 

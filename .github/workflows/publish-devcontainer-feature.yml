@@ -49,7 +49,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          npx --yes @devcontainers/cli features test \
+          npx --yes @devcontainers/cli@0.92.0 features test \
             --features hack \
             --base-image mcr.microsoft.com/devcontainers/base:ubuntu-24.04 \
             devcontainer
@@ -72,7 +72,7 @@ jobs:
           # Use a 3-segment namespace (<owner>/hack/features) so the Feature
           # collection index (<owner>/hack/features:latest) never collides with
           # the container image tag (<owner>/hack:latest).
-          npx --yes @devcontainers/cli features publish devcontainer/src \
+          npx --yes @devcontainers/cli@0.92.0 features publish devcontainer/src \
             --registry ghcr.io \
             --namespace "${owner}/hack/features"
 

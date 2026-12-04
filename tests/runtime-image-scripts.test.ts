@@ -236,23 +236,33 @@ describe("Dockerfiles and image/feature workflows", () => {
     expect(await legacyDockerfile.exists()).toBe(true);
   });
 
-  test("publish workflows have safe defaults, no inline ${{ in run steps, and isolated Feature namespace", async () => {
-    const publishImages = Bun.YAML.parse(
-      await Bun.file(
-        path.join(repoRoot, ".github/workflows/publish-runtime-images.yml")
-      ).text()
-    ) as {
+  test("publish workflows have safe defaults, no inline ${{ in run steps, native amd64+arm64 smoke gate, pinned CLI, and isolated Feature namespace", async () => {
+    const publishImagesRaw = await Bun.file(
+      path.join(repoRoot, ".github/workflows/publish-runtime-images.yml")
+    ).text();
+    const publishImages = Bun.YAML.parse(publishImagesRaw) as {
       on: {
         workflow_dispatch: { inputs: { push?: { default?: unknown } } };
       };
       jobs: Record<
         string,
         {
+          needs?: string | string[];
+          strategy?: {
+            matrix?: {
+              include?: Array<{ os?: string; platform?: string }>;
+            };
+          };
           steps?: Array<{ run?: string }>;
         }
       >;
     };
     expect(publishImages.on.workflow_dispatch.inputs.push?.default).toBe(false);
+    expect(publishImages.jobs.verify?.strategy?.matrix?.include).toEqual([
+      { os: "ubuntu-24.04", platform: "linux/amd64" },
+      { os: "ubuntu-24.04-arm", platform: "linux/arm64" },
+    ]);
+    expect(publishImages.jobs.publish?.needs).toBe("verify");
 
     const publishFeatureRaw = await Bun.file(
       path.join(repoRoot, ".github/workflows/publish-devcontainer-feature.yml")
@@ -274,6 +284,14 @@ describe("Dockerfiles and image/feature workflows", () => {
     // 3-segment namespace prevents devcontainer-collection.json from overwriting
     // the container image tag `ghcr.io/<owner>/hack:latest`.
     expect(publishFeatureRaw).toContain('--namespace "${owner}/hack/features"');
+    expect(publishFeatureRaw).not.toMatch(/@devcontainers\/cli\s/);
+    expect(publishFeatureRaw).toMatch(/@devcontainers\/cli@\d+\.\d+\.\d+/);
+
+    const ciWorkflowRaw = await Bun.file(
+      path.join(repoRoot, ".github/workflows/ci.yml")
+    ).text();
+    expect(ciWorkflowRaw).not.toMatch(/@devcontainers\/cli\s/);
+    expect(ciWorkflowRaw).toMatch(/@devcontainers\/cli@\d+\.\d+\.\d+/);
 
     for (const workflow of [publishImages, publishFeature]) {
       for (const job of Object.values(workflow.jobs)) {

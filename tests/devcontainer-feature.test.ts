@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -42,13 +42,14 @@ function sha256(content: string): string {
 }
 
 describe("Dev Container Feature metadata and install script", () => {
-  test("devcontainer-feature.json defines hack feature with next/latest/5.x version option", async () => {
+  test("devcontainer-feature.json defines hack feature with next/latest/5.x version option and HACK_ASSETS_DIR", async () => {
     const manifest = (await Bun.file(
       path.join(featureDir, "devcontainer-feature.json")
     ).json()) as {
       id: string;
       version: string;
       name: string;
+      containerEnv?: Record<string, string>;
       options: {
         version: {
           type: string;
@@ -60,6 +61,9 @@ describe("Dev Container Feature metadata and install script", () => {
 
     expect(manifest.id).toBe("hack");
     expect(manifest.version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(manifest.containerEnv?.HACK_ASSETS_DIR).toBe(
+      "/usr/local/share/hack/assets"
+    );
     expect(manifest.options.version.type).toBe("string");
     expect(manifest.options.version.default).toBe("next");
     expect(manifest.options.version.proposals).toEqual(
@@ -156,7 +160,7 @@ describe("Dev Container Feature metadata and install script", () => {
     expect(prefix6.stdout.trim()).toBe("");
   });
 
-  test("extract_checksum and verify_bundle_checksums accept valid digests and reject tampering or path traversal", async () => {
+  test("extract_checksum and verify_bundle_checksums accept valid digests and reject tampering, globs, unlisted files, or path traversal", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "hack-feature-test-"));
     try {
       const cliContent = "#!/bin/sh\necho hack v5.0.0-next.35\n";
@@ -171,16 +175,35 @@ describe("Dev Container Feature metadata and install script", () => {
       const sumsPath = path.join(dir, "SHA256SUMS");
       await writeFile(sumsPath, `${sumsContent}\n`);
 
+      // Run inside dir so any unquoted glob expansion of `*hack-v5` would trigger.
       const extracted = await runFeatureHelper(
-        `extract_checksum "${sumsPath}" "hack-v5"`
+        `cd "${dir}" && extract_checksum "${sumsPath}" "hack-v5"`
       );
       expect(extracted.exitCode).toBe(0);
       expect(extracted.stdout.trim()).toBe(sha256(launcherContent));
 
       const validVerify = await runFeatureHelper(
-        `verify_bundle_checksums "${dir}"`
+        `cd "${dir}" && verify_bundle_checksums "${dir}"`
       );
       expect(validVerify.exitCode).toBe(0);
+
+      // Unlisted extra file must be rejected
+      await writeFile(path.join(dir, "extra.bin"), "unverified\n");
+      const unlistedFileVerify = await runFeatureHelper(
+        `verify_bundle_checksums "${dir}"`
+      );
+      expect(unlistedFileVerify.exitCode).not.toBe(0);
+      expect(unlistedFileVerify.stderr).toContain("Unlisted file");
+      await rm(path.join(dir, "extra.bin"));
+
+      // Unlisted dangling symlink must also be rejected
+      await symlink("/nonexistent/target", path.join(dir, "evil-link"));
+      const unlistedLinkVerify = await runFeatureHelper(
+        `verify_bundle_checksums "${dir}"`
+      );
+      expect(unlistedLinkVerify.exitCode).not.toBe(0);
+      expect(unlistedLinkVerify.stderr).toContain("Unlisted file");
+      await rm(path.join(dir, "evil-link"));
 
       // Tamper with hack-cli
       await writeFile(path.join(dir, "hack-cli"), "tampered\n");

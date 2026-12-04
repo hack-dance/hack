@@ -4,7 +4,9 @@ export function requiresWorkflowFull(paths: readonly string[] | null): boolean {
     !paths?.length ||
     paths.some(
       (path) =>
-        /^(?:scripts\/|\.github\/|tests\/helpers\/)/.test(path) ||
+        /^(?:scripts\/|\.github\/|docker\/|devcontainer\/|tests\/helpers\/)/.test(
+          path
+        ) ||
         [
           "tests/preload.ts",
           "src/lib/guards.ts",

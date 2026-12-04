@@ -33,11 +33,10 @@ extract_checksum() {
   sums_file=$1
   asset_name=$2
   found=""
-  while IFS= read -r line || [ -n "$line" ]; do
-    # Standard sha256sum format: "<64-hex>  <filename>" (or single space)
-    set -- $line
-    sum=${1:-}
-    name=${2:-}
+  while read -r sum name extra || [ -n "${sum:-}" ]; do
+    # Standard sha256sum format: "<64-hex>  <filename>" (or "*<filename>" binary mode)
+    [ -n "${sum:-}" ] || continue
+    [ -z "${extra:-}" ] || continue
     name=${name#\*}
     if [ "$name" = "$asset_name" ]; then
       found="$sum"
@@ -241,19 +240,18 @@ ensure_prerequisites() {
 verify_bundle_checksums() {
   bundle_dir=$1
   sums_file="${bundle_dir}/SHA256SUMS"
-  [ -f "$sums_file" ] || fail "Prerelease bundle is missing inner SHA256SUMS."
+  [ -f "$sums_file" ] && [ ! -L "$sums_file" ] || fail "Prerelease bundle is missing inner SHA256SUMS."
 
   seen_cli=0
   seen_launcher=0
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    set -- $line
-    sum=${1:-}
-    name=${2:-}
+  verified_names=""
+  while read -r sum name extra || [ -n "${sum:-}" ]; do
+    [ -n "${sum:-}" ] || continue
+    [ -z "${extra:-}" ] || fail "Malformed line in bundle SHA256SUMS."
     name=${name#\*}
     validate_sha256 "$sum" || fail "Invalid SHA-256 entry in bundle SHA256SUMS."
     case "$name" in
-      ""|*/*|..|-*) fail "Unsafe path in bundle SHA256SUMS: ${name}" ;;
+      ""|*/*|.|..|-*) fail "Unsafe path in bundle SHA256SUMS: ${name}" ;;
     esac
     [ -f "${bundle_dir}/${name}" ] && [ ! -L "${bundle_dir}/${name}" ] ||
       fail "Missing regular file listed in bundle SHA256SUMS: ${name}"
@@ -261,6 +259,8 @@ verify_bundle_checksums() {
     if [ "$actual" != "$sum" ]; then
       fail "Inner bundle checksum mismatch for ${name}: expected ${sum}, got ${actual}."
     fi
+    verified_names="${verified_names}${name}
+"
     if [ "$name" = "hack-cli" ]; then
       seen_cli=1
     elif [ "$name" = "hack-v5" ]; then
@@ -271,6 +271,21 @@ verify_bundle_checksums() {
   if [ "$seen_cli" -ne 1 ] || [ "$seen_launcher" -ne 1 ]; then
     fail "Prerelease bundle SHA256SUMS did not verify hack-cli and hack-v5."
   fi
+
+  for entry in "$bundle_dir"/* "$bundle_dir"/.[!.]* "$bundle_dir"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=${entry##*/}
+    if [ "$base" = "SHA256SUMS" ]; then
+      continue
+    fi
+    case "
+${verified_names}" in
+      *"
+${base}
+"*) ;;
+      *) fail "Unlisted file in prerelease bundle: ${base}" ;;
+    esac
+  done
 }
 
 write_launcher_wrapper() {
@@ -371,8 +386,9 @@ install_stable() {
   fi
 
   mkdir -p "$install_bin" "$install_assets" "$scratch/home"
-  # Keep install_bin on PATH so hack-install.sh skips shell rc edits, and
-  # decline the interactive 'hack global install' prompt during image build.
+  # Keep install_bin on PATH so hack-install.sh skips shell rc edits, leave
+  # HACK_INSTALL_NONINTERACTIVE unset (setting it auto-answers 'y' to
+  # 'hack global install'), and pipe 'n' to decline global install during build.
   printf 'n\n' | \
     HOME="$scratch/home" \
     PATH="${install_bin}:${PATH}" \

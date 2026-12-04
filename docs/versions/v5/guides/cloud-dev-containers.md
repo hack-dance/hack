@@ -50,7 +50,9 @@ A project with lifecycle processes also needs `tmux` (see
 If you prefer a prebuilt base image instead of a Feature, use
 `"image": "ghcr.io/hack-dance/hack:next"` (`:latest` at v5.0.0), which already
 includes `hack`, Docker CLI, Compose v2, and `tmux`, paired with
-`docker-in-docker` or `docker-outside-of-docker`.
+`docker-in-docker` or `docker-outside-of-docker`. That plain Debian image runs
+as `root` and does not create a `vscode` user, so either omit `"remoteUser"` or
+add `ghcr.io/devcontainers/features/common-utils:2` if you want a non-root user.
 
 The key is not in the file. In Codespaces, add `HACK_ENV_SECRET_KEY` as a
 Codespaces secret for the repository (**Settings → Secrets and variables →

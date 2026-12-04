@@ -37,7 +37,7 @@ Each page says at the top whether it was run, when, and with which build.
 | Environment | Status | Page |
 | --- | --- | --- |
 | Any Linux machine with Docker | Verified 2026-11-19 (`next` at `6447491b33`) | [Any Linux machine with Docker](cloud-linux-docker.md) |
-| Dev containers (local) | Verified 2026-11-19 (`next` at `6447491b33`) | [Codespaces and dev containers](cloud-dev-containers.md) |
+| Dev containers (local) | Verified 2026-11-19 (`next` at `6447491b33`, source build); Feature tested locally 2026-12-04 | [Codespaces and dev containers](cloud-dev-containers.md) |
 | GitHub Codespaces | Not run yet | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Not run yet | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Not run yet | [Cursor cloud agents](cloud-cursor.md) |

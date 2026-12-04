@@ -16,7 +16,7 @@ on:
         type: string
         required: true
       push:
-        description: "Push multi-arch images after local smoke verification"
+        description: "Push multi-arch images after native amd64 and arm64 smoke verification"
         type: boolean
         default: true
     secrets:
@@ -50,7 +50,89 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: verify (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validate channel and version
+        id: tags
+        env:
+          IMAGE_CHANNEL: ${{ inputs.channel }}
+          IMAGE_VERSION: ${{ inputs.version }}
+          GHCR_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          bun scripts/resolve-runtime-image-tags.ts \
+            --channel "$IMAGE_CHANNEL" \
+            --version "$IMAGE_VERSION" \
+            --ghcr-owner "$GHCR_OWNER" \
+            --no-dockerhub \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Build and smoke runtime image
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="hack-runtime-verify:${IMAGE_VERSION}"
+          bun run scripts/build-node-runtime-image.ts \
+            --variant runtime \
+            --platform "$IMAGE_PLATFORM" \
+            --version "$IMAGE_VERSION" \
+            --tag "$tag"
+          bun run scripts/runtime-image-smoke.ts \
+            --variant runtime \
+            --platform "$IMAGE_PLATFORM" \
+            --image "$tag" \
+            --expected-version "$IMAGE_VERSION"
+
+      - name: Build and smoke slim image
+        env:
+          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
+          IMAGE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          tag="hack-runtime-verify:${IMAGE_VERSION}-slim"
+          bun run scripts/build-node-runtime-image.ts \
+            --variant slim \
+            --platform "$IMAGE_PLATFORM" \
+            --version "$IMAGE_VERSION" \
+            --tag "$tag"
+          bun run scripts/runtime-image-smoke.ts \
+            --variant slim \
+            --platform "$IMAGE_PLATFORM" \
+            --image "$tag" \
+            --expected-version "$IMAGE_VERSION"
+          bash scripts/portable-container-smoke.sh "$tag" "$IMAGE_PLATFORM"
+
   publish:
+    needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -97,39 +179,6 @@ jobs:
             fi
           fi
           bun scripts/resolve-runtime-image-tags.ts "${args[@]}"
-
-      - name: Build and smoke runtime image (linux/amd64)
-        env:
-          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
-        run: |
-          set -euo pipefail
-          tag="hack-runtime-verify:${IMAGE_VERSION}"
-          bun run scripts/build-node-runtime-image.ts \
-            --variant runtime \
-            --platform linux/amd64 \
-            --version "$IMAGE_VERSION" \
-            --tag "$tag"
-          bun run scripts/runtime-image-smoke.ts \
-            --variant runtime \
-            --image "$tag" \
-            --expected-version "$IMAGE_VERSION"
-
-      - name: Build and smoke slim image (linux/amd64)
-        env:
-          IMAGE_VERSION: ${{ steps.tags.outputs.version }}
-        run: |
-          set -euo pipefail
-          tag="hack-runtime-verify:${IMAGE_VERSION}-slim"
-          bun run scripts/build-node-runtime-image.ts \
-            --variant slim \
-            --platform linux/amd64 \
-            --version "$IMAGE_VERSION" \
-            --tag "$tag"
-          bun run scripts/runtime-image-smoke.ts \
-            --variant slim \
-            --image "$tag" \
-            --expected-version "$IMAGE_VERSION"
-          bash scripts/portable-container-smoke.sh "$tag" linux/amd64
 
       - name: Login to GHCR
         if: ${{ inputs.push }}
@@ -204,6 +253,7 @@ jobs:
             echo ""
             echo "- Channel: \`${IMAGE_CHANNEL}\`"
             echo "- Version: \`${IMAGE_VERSION}\`"
+            echo "- Verified natively on: \`linux/amd64\`, \`linux/arm64\`"
             echo "- GHCR repo: \`${GHCR_IMAGE}\`"
             if [ -n "$DOCKERHUB_IMAGE" ]; then
               echo "- Docker Hub repo: \`${DOCKERHUB_IMAGE}\`"

@@ -73,6 +73,15 @@ export class ProjectEnvKeyFormatError extends Error {
   }
 }
 
+/** The value is not well-formed Unicode. The message never shows the value. */
+export class ProjectEnvValueTextError extends Error {
+  constructor() {
+    super(
+      "Cannot store this secret: the value is not valid Unicode text (it contains an unpaired surrogate). The value is not shown."
+    );
+  }
+}
+
 function invalidValue(): Error {
   return new Error("Invalid secure env value.");
 }
@@ -193,6 +202,11 @@ export function encryptProjectEnvValueV2(opts: {
   readonly salt?: Buffer;
 }): string {
   const master = v2MasterKey(opts.keyText);
+  // UTF-8 encoding would replace an unpaired surrogate with U+FFFD, so the
+  // value that came back would not be the value that was stored.
+  if (!opts.plaintext.isWellFormed()) {
+    throw new ProjectEnvValueTextError();
+  }
   const salt = opts.salt ?? randomBytes(SALT_BYTES);
   if (salt.length !== SALT_BYTES) {
     throw invalidValue();

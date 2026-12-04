@@ -115,8 +115,6 @@ The first `--secret` value in a project creates its key, `.hack.secret.key`.
 - **An existing project is unchanged.** It keeps its key and its `v1:...`
   secrets, and v4 can still read them.
 
-[Keys and formats](../../env.md#keys-and-formats) has the details.
-
 ### Use another key for one run
 
 ```sh

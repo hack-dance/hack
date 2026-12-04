@@ -36,6 +36,7 @@ import {
   PROJECT_ENV_V2_KEY_PREFIX,
   ProjectEnvKeyFormatError,
   type ProjectEnvValueContext,
+  ProjectEnvValueTextError,
   projectEnvKeyFormat,
 } from "../src/lib/project-env-envelope.ts";
 import { runFixtureGit } from "./helpers/fixture-git.ts";
@@ -253,6 +254,37 @@ test("values round-trip exactly, including a leading byte-order mark and an empt
     expect(opened).toBe(plaintext);
     expect(opened?.length).toBe(plaintext.length);
   }
+});
+
+test("a value with an unpaired surrogate is refused instead of being stored changed", () => {
+  const keyText = generateProjectEnvV2KeyText();
+  for (const illFormed of ["\ud800token", "token\udc00", "a\ud800b"]) {
+    let caught: unknown;
+    try {
+      encryptProjectEnvValueV2({
+        plaintext: illFormed,
+        keyText,
+        context: context(),
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(ProjectEnvValueTextError);
+    expect(String(caught)).not.toContain("token");
+  }
+  // A well-formed pair is fine.
+  const pair = "🔑";
+  expect(
+    opens(
+      encryptProjectEnvValueV2({
+        plaintext: pair,
+        keyText,
+        context: context(),
+      }),
+      keyText,
+      context()
+    )
+  ).toBe(pair);
 });
 
 test("every encryption draws a fresh salt, so equal inputs give different ciphertext", () => {

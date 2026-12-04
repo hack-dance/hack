@@ -79,7 +79,10 @@ test.each([
 const unsupported: readonly Partial<NativeComposeCommandOptions>[] = [
   { operation: "restart", services: ["web"] },
   { operation: "restart", detach: true },
-  { operation: "restart", json: true },
+  // HACK-2927: macOS runs `restart --json` as a detached restart.
+  ...(process.platform === "darwin"
+    ? []
+    : [{ operation: "restart" as const, json: true }]),
   { operation: "restart", recover: true },
   { operation: "restart", unsupportedOptions: true },
   { operation: "restart", service: "web" },

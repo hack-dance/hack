@@ -51,6 +51,10 @@ for other frontend operations.
   refuses with `E_NATIVE_PROJECT_UNSUPPORTED` and says to run `hack restart`
   (both backends). On the native engine, `hack restart --json` is a detached
   restart that reports one JSON value, as for an image project.
+- While a native-format project runs, `exec`, `run` and `logs` check that its
+  file (and `.hack/hack.local.json`) still has the bytes it started with. An
+  editor's save of the same bytes keeps working; any changed byte refuses until
+  `hack restart`.
 - Authored native startup uses `HACK_COMPOSE_STARTUP_TIMEOUT_MS` with a
   90,000 ms default and a 300,000 ms maximum. Out-of-range values give
   `E_USAGE`. This is separate from the detached launcher ceiling.

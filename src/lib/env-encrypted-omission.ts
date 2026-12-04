@@ -28,49 +28,44 @@ export function encryptedEnvOmissionCommand():
 }
 
 /**
- * Whether a stand-in for `name` could change what a command acts on or make
- * Compose reject its file: any Docker transport variable (the shared list in
- * docker-helper-environment.ts), any `COMPOSE_*` control (project name,
- * profiles, files, env files, ...), or any variable the project's Compose file
- * or its `.env` interpolates (its `name:`, a dotenv `COMPOSE_PROJECT_NAME`,
- * typed fields such as ports). Only Hack's own generated override, whose
- * values are plain strings, ever receives the stand-in.
+ * Whether a stand-in for `name` could change which engine or Compose project
+ * a command acts on before Compose even reads its file: any Docker transport
+ * variable (the shared list in docker-helper-environment.ts) or any
+ * `COMPOSE_*` control.
  */
-function needsRealValue(opts: {
-  readonly name: string;
-  readonly interpolatedVariables: ReadonlySet<string>;
-}): boolean {
-  return (
-    isDockerTransportName(opts.name) ||
-    opts.name.startsWith("COMPOSE_") ||
-    opts.interpolatedVariables.has(opts.name)
-  );
+function selectsTarget(name: string): boolean {
+  return isDockerTransportName(name) || name.startsWith("COMPOSE_");
 }
 
 /**
- * Refuse, as when no key is found, if an omitted encrypted name could select
- * the engine or the Compose project. The refusal names variables, never values.
+ * Refuse, as when no key is found, if an omitted encrypted value could change
+ * what the command acts on: a target-selecting variable, or any value the
+ * project's Compose model uses (`modelCheck` from
+ * composeModelUsesOmittedValues; anything but `clean` refuses). Names only,
+ * never values.
  */
-export function assertOmittedEncryptedNamesAreSafe(opts: {
+export async function assertOmittedEncryptedNamesAreSafe(opts: {
   readonly command: EncryptedEnvOmissionCommand;
   readonly omitted: readonly string[];
-  readonly interpolatedVariables: readonly string[];
-  /** COMPOSE_ENV_FILES or COMPOSE_FILE points Compose at other files. */
-  readonly composeInputsRedirected?: boolean;
-}): void {
-  const interpolatedVariables = new Set(opts.interpolatedVariables);
-  const selecting = opts.omitted.filter((name) =>
-    needsRealValue({ name, interpolatedVariables })
-  );
+  readonly modelCheck: () => Promise<"clean" | "uses" | "unknown">;
+}): Promise<void> {
+  if (opts.omitted.length === 0) {
+    return;
+  }
+  const fix =
+    "Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.";
+  const selecting = opts.omitted.filter(selectsTarget);
   if (selecting.length > 0) {
     throw new ProjectEnvKeyMissingError(
-      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project, or the Compose file uses ${selecting.length === 1 ? "it" : "them"}. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
+      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project. ${fix}`
     );
   }
-  // Checked after the named variables, whose message is more specific.
-  if (opts.composeInputsRedirected && opts.omitted.length > 0) {
+  const check = await opts.modelCheck();
+  if (check !== "clean") {
     throw new ProjectEnvKeyMissingError(
-      `hack ${opts.command} needs the project env key here: COMPOSE_ENV_FILES or COMPOSE_FILE makes Compose read other files, which may use the encrypted ${opts.omitted.join(", ")}. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
+      check === "uses"
+        ? `hack ${opts.command} needs the project env key here: the project's Compose model uses an encrypted value (one of ${opts.omitted.join(", ")}). ${fix}`
+        : `hack ${opts.command} needs the project env key here: Compose could not render the project's model without the encrypted ${opts.omitted.join(", ")}. ${fix}`
     );
   }
 }

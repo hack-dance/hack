@@ -22,10 +22,16 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 const CLI = resolve(import.meta.dir, "..", "index.ts");
 const SECRET = "synthetic-service-secret-not-real";
 
+// `compose config` stands in for Compose rendering the model: it prints
+// capture/config.out (default: a clean model) and exits with capture/config.exit.
 const STUB = [
   "#!/bin/sh",
-  'printf "%s\\n" "$*" >> "${0%/*}/../capture/docker-args.log"',
+  'cap="${0%/*}/../capture"',
+  'printf "%s\\n" "$*" >> "$cap/docker-args.log"',
   'case " $* " in',
+  '  *" config "*)',
+  '    if [ -f "$cap/config.out" ]; then cat "$cap/config.out"; else printf "%s\\n" "{\\"name\\":\\"nokey\\",\\"services\\":{}}"; fi',
+  '    exit "$(cat "$cap/config.exit" 2>/dev/null || echo 0)" ;;',
   '  *" logs "*) printf "%s\\n" "web-1  | stub log line"; exit 0 ;;',
   "esac",
   "exit 0",
@@ -168,18 +174,6 @@ test("with the key present, an encrypted DOCKER_HOST is decrypted as before", as
   expect(logs.all).not.toContain("E_ENV_KEY_MISSING");
 }, 60_000);
 
-test("without the key, a variable the Compose name interpolates is refused", async () => {
-  await writeFile(
-    join(project, ".hack", "docker-compose.yml"),
-    "name: app-${STACK_ID:-fallback}\nservices:\n  web:\n    image: alpine:3.22\n"
-  );
-  await storeSecretThenDropKey("STACK_ID", "global");
-  const down = await hack(["down"]);
-  expect(down.code).not.toBe(0);
-  expect(down.all).toContain("STACK_ID is encrypted");
-  expect(await composeCalls("down")).toEqual([]);
-}, 60_000);
-
 test.each([
   "CONTAINER_HOST",
   "COMPOSE_ENV_FILES",
@@ -198,46 +192,30 @@ test("a service-only encrypted DOCKER_HOST does not block down or logs", async (
   expect(down.code).toBe(0);
 }, 60_000);
 
-test("without the key, a variable a dotenv project name uses is refused", async () => {
-  // No top-level name: the project name comes from the dotenv beside the
-  // Compose file (review finding on #1428).
-  await writeFile(
-    join(project, ".hack", ".env"),
-    "COMPOSE_PROJECT_NAME=app-${STACK_ID:-fallback}\n"
-  );
-  await storeSecretThenDropKey("STACK_ID", "global");
-  const down = await hack(["down"]);
-  expect(down.code).not.toBe(0);
-  expect(down.all).toContain("STACK_ID is encrypted");
-  expect(await composeCalls("down")).toEqual([]);
-}, 60_000);
-
-test("without the key, a variable the Compose file uses in a typed field is refused", async () => {
-  await writeFile(
-    join(project, ".hack", "docker-compose.yml"),
-    'services:\n  web:\n    image: alpine:3.22\n    ports: ["${APP_PORT}:80"]\n'
-  );
-  await storeSecretThenDropKey("APP_PORT", "global");
-  const down = await hack(["down"]);
-  expect(down.code).not.toBe(0);
-  expect(down.all).toContain("APP_PORT is encrypted");
-  expect(await composeCalls("down")).toEqual([]);
-}, 60_000);
-
-test("without the key, a global secret the Compose file never uses does not block", async () => {
+test("without the key, a global secret the Compose model never uses does not block", async () => {
   await storeSecretThenDropKey("API_TOKEN", "global");
   const down = await hack(["down"]);
   expect(down.code).toBe(0);
   expect((await composeCalls("down")).length).toBeGreaterThan(0);
 }, 60_000);
 
-test("without the key, COMPOSE_ENV_FILES pointing elsewhere makes any omitted global value refuse", async () => {
+test("without the key, a Compose model that renders with an omitted value is refused", async () => {
+  await storeSecretThenDropKey("STACK_ID", "global");
   await writeFile(
-    join(project, ".hack", "hack.env.default.yaml"),
-    "version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  global:\n    COMPOSE_ENV_FILES: other.env\n"
+    join(root, "capture", "config.out"),
+    '{"name":"app-hack-encrypted-value-not-decrypted","services":{}}\n'
   );
-  await storeSecretThenDropKey("API_TOKEN", "global");
   const down = await hack(["down"]);
   expect(down.code).not.toBe(0);
-  expect(down.all).toContain("COMPOSE_ENV_FILES or COMPOSE_FILE");
+  expect(down.all).toContain("Compose model uses an encrypted value");
+  expect(await composeCalls("down")).toEqual([]);
+}, 60_000);
+
+test("without the key, a Compose model that cannot render is refused", async () => {
+  await storeSecretThenDropKey("APP_PORT", "global");
+  await writeFile(join(root, "capture", "config.out"), "");
+  await writeFile(join(root, "capture", "config.exit"), "15");
+  const logs = await hack(["logs", "--no-follow", "web"]);
+  expect(logs.code).not.toBe(0);
+  expect(logs.all).toContain("could not render the project's model");
 }, 60_000);

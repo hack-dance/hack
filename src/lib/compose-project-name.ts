@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { YAML } from "bun";
 import { childEnvironment } from "./child-environment.ts";
 import { readTextFile } from "./fs.ts";
@@ -219,35 +219,6 @@ export function branchComposeProjectName(opts: {
   readonly branch: string;
 }): string {
   return `${opts.base}--${opts.branch}`;
-}
-
-const INTERPOLATED_NAME =
-  /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))/g;
-
-/**
- * Every variable the project's own Compose file and the `.env` beside it
- * interpolate (`${NAME}`, `${NAME:-x}`, `$NAME`), anywhere: the project
- * `name:`, a dotenv `COMPOSE_PROJECT_NAME`, ports, volumes and so on. A
- * keyless `down` or `logs` cannot substitute a stand-in for any of these
- * without risking the wrong project or an invalid file (HACK-2939).
- */
-export async function composeInterpolatedVariables(
-  composeFile: string
-): Promise<readonly string[]> {
-  const texts = await Promise.all([
-    readTextFile(composeFile),
-    readTextFile(join(dirname(composeFile), ".env")),
-  ]);
-  const names = new Set<string>();
-  for (const text of texts) {
-    for (const match of (text ?? "").matchAll(INTERPOLATED_NAME)) {
-      const found = match[1] ?? match[2];
-      if (found) {
-        names.add(found);
-      }
-    }
-  }
-  return [...names];
 }
 
 async function readComposeProjectName(

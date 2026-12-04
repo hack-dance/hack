@@ -6,10 +6,12 @@ import {
   readdir,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { resolveProjectEnvConfigForNativeSelection } from "../src/lib/project-env-config.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
@@ -380,6 +382,16 @@ test(
     const inherited = await hack(linked, ["env", "get", "PRIMARY_LOCAL"]);
     expectOk(inherited);
     expect(inherited.stdout).toBe("p1");
+    // The native start ignores HACK_WORKTREE_INHERIT_LOCAL, so env does too.
+    const optOut = await hack(
+      linked,
+      ["env", "get", "PRIMARY_LOCAL"],
+      undefined,
+      {
+        HACK_WORKTREE_INHERIT_LOCAL: "0",
+      }
+    );
+    expect(optOut.stdout).toBe("p1");
   },
   CLI_TEST_TIMEOUT_MS
 );
@@ -424,6 +436,64 @@ test(
     }
     expectOk(read);
     expect(read.stdout).toBe("r1");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "two concurrent first writes keep both values",
+  async () => {
+    const root = await nativeProject();
+    const [first, second] = await Promise.all([
+      hack(root, ["env", "set", "ONE", "1"]),
+      hack(root, ["env", "set", "TWO", "2"]),
+    ]);
+    expectOk(first);
+    expectOk(second);
+    expect((await hack(root, ["env", "get", "ONE"])).stdout).toBe("1");
+    expect((await hack(root, ["env", "get", "TWO"])).stdout).toBe("2");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "a linked layer is refused, as the native engine refuses it",
+  async () => {
+    const root = await nativeProject();
+    expectOk(await hack(root, ["env", "set", "FOO", "bar"]));
+    const real = join(root, ".hack/real.yaml");
+    await Bun.write(
+      real,
+      await Bun.file(join(root, ".hack/hack.env.default.yaml")).text()
+    );
+    await rm(join(root, ".hack/hack.env.default.yaml"));
+    await symlink("real.yaml", join(root, ".hack/hack.env.default.yaml"));
+    const got = await hack(root, ["env", "get", "FOO"]);
+    expect(got.exit).not.toBe(0);
+    expect(got.stdout).not.toContain("bar");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "what env get reads is what the native start resolves, per service and global",
+  async () => {
+    const root = await nativeProject();
+    expectOk(await hack(root, ["env", "set", "SHARED", "g"]));
+    expectOk(await hack(root, ["env", "set", "SVC", "w", "--service", "web"]));
+    const cli = {
+      shared: (await hack(root, ["env", "get", "SHARED"])).stdout,
+      svc: (await hack(root, ["env", "get", "SVC", "--service", "web"])).stdout,
+    };
+    const native = await resolveProjectEnvConfigForNativeSelection({
+      projectRoot: root,
+      overlay: null,
+      inheritLocal: true,
+      declaredWorkloadNames: ["api", "migrate", "web"],
+    });
+    expect(native.globalEnv.SHARED).toBe(cli.shared);
+    expect(native.workloadEnv.web?.SVC).toBe(cli.svc);
+    expect(native.workloadEnv.api?.SVC).toBeUndefined();
   },
   CLI_TEST_TIMEOUT_MS
 );

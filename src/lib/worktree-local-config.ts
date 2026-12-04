@@ -602,11 +602,20 @@ export async function resolvePrimaryLocalProjectDir(opts: {
   readonly projectDir: string;
   readonly inheritLocal?: boolean;
 }): Promise<string | null> {
+  // A native-format project inherits as its start does (HACK-2904): its
+  // compiled inherit_local and the shared policy, not the legacy variable.
+  const { nativeEnvLocalSelection } = await import(
+    "./native-env-local-selection.ts"
+  );
+  const native =
+    opts.inheritLocal === undefined
+      ? await nativeEnvLocalSelection(opts.projectRoot)
+      : null;
   if (
     !shouldInheritPrimaryLocalInputs({
-      inheritLocal: opts.inheritLocal ?? true,
+      inheritLocal: opts.inheritLocal ?? native?.inheritLocal ?? true,
     }) ||
-    isLocalInheritanceDisabledByEnv()
+    (!native && isLocalInheritanceDisabledByEnv())
   ) {
     return null;
   }
@@ -622,17 +631,6 @@ export async function resolvePrimaryLocalProjectDir(opts: {
     () => null
   );
   if (!marker?.isFile()) {
-    return null;
-  }
-  // A native-format project's inheritance is its start's (HACK-2904).
-  const { nativeEnvLocalSelection } = await import(
-    "./native-env-local-selection.ts"
-  );
-  const native =
-    opts.inheritLocal === undefined
-      ? await nativeEnvLocalSelection(opts.projectRoot)
-      : null;
-  if (native && !native.inheritLocal) {
     return null;
   }
   if (opts.inheritLocal === undefined && !native) {

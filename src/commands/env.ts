@@ -26,7 +26,6 @@ import {
   parseProjectSelectorOption,
   resolveRegisteredProjectOption,
 } from "../cli/project-selector.ts";
-import { PROJECT_ENV_CONFIG_DEFAULT_FILENAME } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
 import { updateGlobalConfig } from "../lib/config.ts";
@@ -45,7 +44,7 @@ import {
   assertEnvValueStdinUsage,
   readEnvValueFromStdin,
 } from "../lib/env-value-stdin.ts";
-import { readTextFile, writeTextFileAtomicIfChanged } from "../lib/fs.ts";
+import { readTextFile } from "../lib/fs.ts";
 import { ensureHackGitInfoExclude } from "../lib/git-info-exclude.ts";
 import { isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
@@ -133,7 +132,6 @@ import {
   parseProjectEnvKeyOverride,
   runWithProjectEnvKeyOverride,
 } from "../lib/project-env-key-override.ts";
-import { assertProjectEnvLayerPath } from "../lib/project-env-layer-path.ts";
 import {
   discoverProjectInputs,
   inspectProjectInputsAtRoot,
@@ -149,7 +147,6 @@ import {
 } from "../lib/secret-store.ts";
 import { run } from "../lib/shell.ts";
 import { CONTAINER_ONLY_HOSTS, HOST_LOOPBACK } from "../lib/vetted-env.ts";
-import { renderProjectEnvConfigYaml } from "../templates.ts";
 import { display } from "../ui/display.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import { envMigrateCommand } from "./env-migrate.ts";
@@ -922,29 +919,12 @@ async function envServiceNames(
 /**
  * Whether a mutation uses the YAML env layers. A native-format project has
  * no legacy `.hack/.env` or keychain path (the native engine reads only the
- * layers), so its first mutation writes the default layer `hack init`
- * writes, and never falls back to the legacy format.
+ * layers), so its mutations always use the layers; the locked layer
+ * writer creates the default layer on the first one.
  */
 async function envLayersForMutation(project: ProjectContext): Promise<boolean> {
+  // The locked layer writer creates the default layer on the first write.
   if (nativeEnvProjects.has(project)) {
-    const file = resolve(
-      project.projectDir,
-      PROJECT_ENV_CONFIG_DEFAULT_FILENAME
-    );
-    if (
-      !(await projectEnvConfigExistsForMutation({
-        projectDir: project.projectDir,
-      }))
-    ) {
-      await writeTextFileAtomicIfChanged(file, renderProjectEnvConfigYaml(), {
-        createMode: 0o644,
-        validatePath: async (path) =>
-          await assertProjectEnvLayerPath({
-            projectRoot: project.projectRoot,
-            path,
-          }),
-      });
-    }
     return true;
   }
   return await projectEnvConfigExistsForMutation({

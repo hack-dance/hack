@@ -75,12 +75,35 @@ function env(extra: Record<string, string | undefined> = {}) {
   return { PATH: `${bin}:/usr/bin:/bin`, ...extra };
 }
 
-function context(extra: Record<string, string | undefined> = {}) {
+function context(
+  extra: Record<string, string | undefined> = {},
+  timeoutMs = 5000
+) {
   return {
-    timeoutMs: 5000,
+    deadline: performance.now() + timeoutMs,
     forbiddenRoots: [project],
     env: env(extra),
   };
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pidFrom(path: string): Promise<number> {
+  const pid = Number((await readFile(path, "utf8")).trim());
+  expect(pid).toBeGreaterThan(1);
+  return pid;
+}
+
+/** A descendant that leaves the program's group and session. */
+function escaped(pidFile: string, redirect: string): string {
+  return `perl -MPOSIX -e 'POSIX::setsid(); open(my $f, ">", "${pidFile}"); print $f $$; close($f); sleep 30' ${redirect} &`;
 }
 
 async function recordedCalls(): Promise<string[][]> {
@@ -266,15 +289,102 @@ test("a timeout ends the whole process group, a grandchild included", async () =
     ].join("\n")
   );
   const started = performance.now();
-  const resolved = await onePasswordSecretSource.resolve(REFERENCE, {
-    ...context(),
-    timeoutMs: 300,
-  });
+  const resolved = await onePasswordSecretSource.resolve(
+    REFERENCE,
+    context({}, 300)
+  );
   expect(resolved).toEqual({ ok: false, code: "timeout" });
+  // 300 ms, then the polite signal's 500 ms, then the kill: well under 30 s.
   expect(performance.now() - started).toBeLessThan(5000);
-  const pid = Number((await readFile(pidFile, "utf8")).trim());
-  expect(pid).toBeGreaterThan(1);
-  expect(() => process.kill(pid, 0)).toThrow();
+  expect(alive(await pidFrom(pidFile))).toBe(false);
+});
+
+test("a descendant left in the group is ended even when the program succeeds", async () => {
+  const pidFile = join(root, "left-behind.pid");
+  // It closes its own output, so the pipe closes when the program exits.
+  await fakeOp(
+    [
+      `sh -c 'echo $$ > "${pidFile}"; exec sleep 30' > /dev/null 2>&1 &`,
+      `while [ ! -s "${pidFile}" ]; do :; done`,
+      `printf '%s' '${VALUE}'`,
+    ].join("\n")
+  );
+  const resolved = await onePasswordSecretSource.resolve(REFERENCE, context());
+  expect(resolved).toEqual({ ok: true, value: VALUE });
+  expect(alive(await pidFrom(pidFile))).toBe(false);
+});
+
+test("a descendant that left the group cannot hold the call, and its open pipe fails it", async () => {
+  const pidFile = join(root, "escaped.pid");
+  const pids: number[] = [];
+  try {
+    // The program exits at once with a value; the escaped process keeps the
+    // output pipe open for 30 s. The call fails instead of trusting output
+    // from a pipe something else can still write to.
+    await fakeOp(
+      [
+        escaped(pidFile, ""),
+        `while [ ! -s "${pidFile}" ]; do :; done`,
+        `printf '%s' '${VALUE}'`,
+      ].join("\n")
+    );
+    let started = performance.now();
+    expect(await onePasswordSecretSource.resolve(REFERENCE, context())).toEqual(
+      { ok: false, code: "failed" }
+    );
+    expect(performance.now() - started).toBeLessThan(3000);
+    pids.push(await pidFrom(pidFile));
+    await rm(pidFile);
+
+    // The same with a program that never exits: the deadline still holds.
+    await fakeOp(
+      [
+        escaped(pidFile, ""),
+        `while [ ! -s "${pidFile}" ]; do :; done`,
+        "sleep 30",
+      ].join("\n")
+    );
+    started = performance.now();
+    expect(
+      await onePasswordSecretSource.resolve(REFERENCE, context({}, 300))
+    ).toEqual({ ok: false, code: "timeout" });
+    expect(performance.now() - started).toBeLessThan(5000);
+    pids.push(await pidFrom(pidFile));
+    // Not contained, by design: a process that leaves the group is not found.
+    expect(pids.every(alive)).toBe(true);
+  } finally {
+    for (const pid of pids) {
+      try {
+        // This test started these two processes itself.
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }
+  }
+});
+
+test("running a program adds no process signal listener", async () => {
+  await fakeOp("sleep 1; printf ok");
+  const before = [
+    process.listenerCount("SIGINT"),
+    process.listenerCount("SIGTERM"),
+  ];
+  const pending = onePasswordSecretSource.resolve(REFERENCE, context());
+  await Bun.sleep(200);
+  expect([
+    process.listenerCount("SIGINT"),
+    process.listenerCount("SIGTERM"),
+  ]).toEqual(before);
+  expect(await pending).toEqual({ ok: true, value: "ok" });
+});
+
+test("nothing starts at or after the deadline", async () => {
+  await fakeOp(`printf '%s' '${VALUE}'`);
+  expect(
+    await onePasswordSecretSource.resolve(REFERENCE, context({}, 0))
+  ).toEqual({ ok: false, code: "timeout" });
+  expect(await recordedCalls()).toEqual([]);
 });
 
 test("cancelling stops the program and reports a failure", async () => {
@@ -295,7 +405,7 @@ test("cancelling stops the program and reports a failure", async () => {
     await runSecretSourceProgram({
       program: join(bin, "op"),
       args: [],
-      timeoutMs: 1000,
+      deadline: performance.now() + 1000,
       signal: controller.signal,
     })
   ).toEqual({ ok: false, code: "failed" });
@@ -345,6 +455,10 @@ test("the program is looked up only in absolute PATH entries or an absolute HACK
       forbiddenRoots,
     })
   ).toEqual({ found: false, reason: "absent" });
+  // Set but empty is a mistake to report, never a fall back to the `op` on PATH.
+  expect(
+    await findOpProgram({ env: env({ HACK_OP_PATH: "" }), forbiddenRoots })
+  ).toEqual({ found: false, reason: "refused" });
 });
 
 test("a program inside the project is refused, directly or through a link, and never run", async () => {
@@ -550,4 +664,127 @@ test("a session with the real provider calls the fake program once per distinct 
     `arg=${other}`,
   ]);
   session.end();
+});
+
+test("cancelling after a value was resolved stops the session handing it out", async () => {
+  const log: string[] = [];
+  const controller = new AbortController();
+  const session = createSecretSourceSession({
+    forbiddenRoots: [],
+    providers: [countingProvider({ log })],
+    signal: controller.signal,
+  });
+  expect((await session.resolve(["fake:ok/a"])).ok).toBe(true);
+  controller.abort();
+  // Only a value the session already holds is asked for: still refused.
+  expect(await session.resolve(["fake:ok/a"])).toEqual({
+    ok: false,
+    failure: { reference: "fake:ok/a", code: "failed" },
+  });
+  expect(log.length).toBe(1);
+});
+
+test("cancelling while a reference is being resolved fails the session", async () => {
+  const log: string[] = [];
+  const controller = new AbortController();
+  const session = createSecretSourceSession({
+    forbiddenRoots: [],
+    providers: [countingProvider({ log, delayMs: 150 })],
+    signal: controller.signal,
+  });
+  const pending = session.resolve(["fake:ok/a", "fake:ok/b"]);
+  setTimeout(() => controller.abort(), 30);
+  expect((await pending).ok).toBe(false);
+  // `b` was never started.
+  expect(log).toEqual(["start fake:ok/a active=1"]);
+});
+
+test("the session enforces the deadline itself and refuses a late result", async () => {
+  // A provider that ignores its deadline and its signal, and succeeds late.
+  // It is the only reference, so no later one could notice the time.
+  const log: string[] = [];
+  const session = createSecretSourceSession({
+    forbiddenRoots: [],
+    providers: [countingProvider({ log, delayMs: 400 })],
+    limits: { maxReferences: 8, perReferenceMs: 60, totalMs: 10_000 },
+  });
+  const started = performance.now();
+  expect(await session.resolve(["fake:ok/slow"])).toEqual({
+    ok: false,
+    failure: { reference: "fake:ok/slow", code: "timeout" },
+  });
+  // Not waited for: the answer comes at the deadline, not after 400 ms.
+  expect(performance.now() - started).toBeLessThan(300);
+  // And the session is over, so the late value is never handed out.
+  await Bun.sleep(450);
+  expect((await session.resolve(["fake:ok/slow"])).ok).toBe(false);
+
+  const total = createSecretSourceSession({
+    forbiddenRoots: [],
+    providers: [countingProvider({ log, delayMs: 400 })],
+    limits: { maxReferences: 8, perReferenceMs: 10_000, totalMs: 60 },
+  });
+  expect(await total.resolve(["fake:ok/slow"])).toEqual({
+    ok: false,
+    failure: { reference: "fake:ok/slow", code: "timeout" },
+  });
+});
+
+test("a provider is told to stop at the deadline", async () => {
+  let seen: { aborted: boolean; late: boolean } | undefined;
+  const provider: SecretSourceProvider = {
+    id: "fake",
+    validate: () => null,
+    async resolve(_reference, context) {
+      await Bun.sleep(120);
+      seen = {
+        aborted: context.signal?.aborted === true,
+        late: performance.now() > context.deadline,
+      };
+      return { ok: true, value: "late" };
+    },
+  };
+  const session = createSecretSourceSession({
+    forbiddenRoots: [],
+    providers: [provider],
+    limits: { maxReferences: 8, perReferenceMs: 40, totalMs: 10_000 },
+  });
+  expect((await session.resolve(["fake:x"])).ok).toBe(false);
+  await Bun.sleep(150);
+  expect(seen).toEqual({ aborted: true, late: true });
+});
+
+test("a provider that throws, in its check or while resolving, gives a code and none of its text", async () => {
+  const sentinel = "synthetic-exception-text-must-not-appear";
+  for (const where of ["validate", "resolve"] as const) {
+    const log: string[] = [];
+    const good = countingProvider({ log });
+    const throwing: SecretSourceProvider = {
+      id: "bad",
+      validate: () => {
+        if (where === "validate") {
+          throw new Error(sentinel);
+        }
+        return null;
+      },
+      resolve: () => Promise.reject(new Error(sentinel)),
+    };
+    const session = createSecretSourceSession({
+      forbiddenRoots: [],
+      providers: [good, throwing],
+    });
+    expect((await session.resolve(["fake:ok/a"])).ok).toBe(true);
+    const failed = await session.resolve(["bad:x"]).then(
+      (result) => result,
+      (error: unknown) => ({ rejected: String(error) })
+    );
+    expect(failed).toEqual({
+      ok: false,
+      failure: { reference: "bad:x", code: "failed" },
+    });
+    expect(JSON.stringify(failed)).not.toContain(sentinel);
+    // The session is over: the value resolved earlier is not handed out.
+    expect((await session.resolve(["fake:ok/a"])).ok).toBe(false);
+    expect(log.length).toBe(1);
+  }
 });

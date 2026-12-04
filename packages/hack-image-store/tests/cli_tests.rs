@@ -480,12 +480,290 @@ fn cli_ingest_oci_parallel_multi_layer_and_dedup() {
     let human = String::from_utf8_lossy(&out_dup.stdout);
     assert!(human.contains("layers=3 deduplicated=3"), "stdout: {human}");
 
-    // 4. Missing required `--layout` returns usage exit code 2.
+    // 4. Plan VMM rootfs directly from the ingested OCI image by both manifest ref and owner ref.
+    for ref_name in ["ghcr.io/hack/cli-oci:v1", "img:cli-oci"] {
+        let plan_out = Command::new(cli_bin())
+            .args([
+                "plan-vmm",
+                "--store",
+                store_dir.to_str().unwrap(),
+                "--ref",
+                ref_name,
+                "--block-size",
+                "4k",
+                "--verify-full",
+                "--json",
+            ])
+            .output()
+            .expect("run plan-vmm after ingest-oci");
+        assert!(
+            plan_out.status.success(),
+            "plan-vmm for '{ref_name}' failed: {}",
+            String::from_utf8_lossy(&plan_out.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&plan_out.stdout).expect("parse plan-vmm JSON");
+        assert_eq!(plan["image_ref"], ref_name);
+        assert_eq!(plan["block_size"], "4k");
+        assert_eq!(plan["layer_count"], 3);
+        assert_eq!(
+            plan["erofs_devices"],
+            json!(["/dev/vdc", "/dev/vdb", "/dev/vda"])
+        );
+        assert_eq!(plan["disks"][0]["id"], "layer-0");
+        assert_eq!(plan["disks"][0]["diff_id"], diff0);
+        assert_eq!(plan["disks"][1]["id"], "layer-1");
+        assert_eq!(plan["disks"][1]["diff_id"], diff1);
+        assert_eq!(plan["disks"][2]["id"], "layer-2");
+        assert_eq!(plan["disks"][2]["diff_id"], diff2);
+    }
+
+    // 5. Missing required `--layout` returns usage exit code 2.
     let bad = Command::new(cli_bin())
         .args(["ingest-oci", "--store", store_dir.to_str().unwrap()])
         .output()
         .expect("run ingest-oci missing layout");
     assert_eq!(bad.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_plan_vmm_multi_tar_ref_lookup_and_fail_closed() {
+    let root = temp_cli_dir("plan-vmm");
+    let store_dir = root.join("store");
+
+    let tar_base = build_fixture_tar(&[
+        ("etc/app.conf", b"version=base\n"),
+        ("etc/obsolete.conf", b"remove-me\n"),
+        ("usr/share/base.txt", b"base-only\n"),
+    ]);
+    let tar_mid = build_fixture_tar(&[
+        ("etc/app.conf", b"version=mid\n"),
+        ("etc/.wh.obsolete.conf", b""),
+        ("app/mid.txt", b"middle-layer\n"),
+    ]);
+    let tar_top = build_fixture_tar(&[
+        ("etc/app.conf", b"version=top\n"),
+        ("app/top.txt", b"top-layer\n"),
+    ]);
+
+    let base_path = root.join("00-base.tar.gz");
+    let mid_path = root.join("01-mid.tar.zst");
+    let top_path = root.join("02-top.tar");
+    fs::write(&base_path, gzip_bytes(&tar_base)).unwrap();
+    fs::write(
+        &mid_path,
+        compress_to_vec(tar_mid.as_slice(), CompressionLevel::Fastest),
+    )
+    .unwrap();
+    fs::write(&top_path, &tar_top).unwrap();
+
+    // 1. Direct multi-tar `plan-vmm --tar ... --ref app:multi --block-size 4k --verify-full --json`.
+    let out = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--tar",
+            base_path.to_str().unwrap(),
+            "--tar",
+            mid_path.to_str().unwrap(),
+            "--tar",
+            top_path.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size",
+            "4k",
+            "--verify-full",
+            "--json",
+        ])
+        .output()
+        .expect("run plan-vmm multi-tar");
+    assert!(
+        out.status.success(),
+        "plan-vmm multi-tar failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&out.stdout).expect("parse multi-tar plan JSON");
+    assert_eq!(plan["image_ref"], "app:multi");
+    assert_eq!(plan["block_size"], "4k");
+    assert_eq!(plan["block_size_bytes"], 4096);
+    assert_eq!(plan["start_device_index"], 0);
+    assert_eq!(plan["layer_count"], 3);
+    assert_eq!(
+        plan["erofs_devices"],
+        json!(["/dev/vdc", "/dev/vdb", "/dev/vda"])
+    );
+
+    let disks = plan["disks"].as_array().unwrap();
+    assert_eq!(disks.len(), 3);
+    for (idx, dev) in ["/dev/vda", "/dev/vdb", "/dev/vdc"].iter().enumerate() {
+        assert_eq!(disks[idx]["id"], format!("layer-{idx}"));
+        assert_eq!(disks[idx]["format"], "raw");
+        assert_eq!(disks[idx]["read_only"], true);
+        assert_eq!(disks[idx]["guest_device"], *dev);
+        assert_eq!(disks[idx]["oci_layer_index"], idx);
+        let p = PathBuf::from(disks[idx]["path"].as_str().unwrap());
+        assert!(p.is_absolute());
+        assert!(p.exists());
+        assert!(p.to_string_lossy().ends_with(".4k.erofs"));
+    }
+
+    let lower = plan["overlay_lowerdir_order"].as_array().unwrap();
+    assert_eq!(lower.len(), 3);
+    assert_eq!(lower[0]["lowerdir_index"], 0);
+    assert_eq!(lower[0]["oci_layer_index"], 2);
+    assert_eq!(lower[0]["disk_id"], "layer-2");
+    assert_eq!(lower[0]["guest_device"], "/dev/vdc");
+    assert_eq!(lower[2]["lowerdir_index"], 2);
+    assert_eq!(lower[2]["oci_layer_index"], 0);
+    assert_eq!(lower[2]["disk_id"], "layer-0");
+    assert_eq!(lower[2]["guest_device"], "/dev/vda");
+
+    // 2. Subsequent `plan-vmm --ref app:multi` without `--tar` produces the identical plan.
+    let ref_out = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size=4k",
+            "--json",
+        ])
+        .output()
+        .expect("run plan-vmm by ref");
+    assert!(
+        ref_out.status.success(),
+        "plan-vmm by ref failed: {}",
+        String::from_utf8_lossy(&ref_out.stderr)
+    );
+    let plan_by_ref: Value = serde_json::from_slice(&ref_out.stdout).expect("parse ref plan JSON");
+    assert_eq!(plan_by_ref, plan);
+
+    // 3. Offset `--start-device-index=3` shifts guest devices to /dev/vdd..vdf and reverses erofs_devices.
+    let shifted_out = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size",
+            "4k",
+            "--start-device-index",
+            "3",
+            "--json",
+        ])
+        .output()
+        .expect("run plan-vmm shifted");
+    assert!(shifted_out.status.success());
+    let shifted: Value = serde_json::from_slice(&shifted_out.stdout).unwrap();
+    assert_eq!(shifted["start_device_index"], 3);
+    assert_eq!(
+        shifted["erofs_devices"],
+        json!(["/dev/vdf", "/dev/vde", "/dev/vdd"])
+    );
+
+    // 4. Human output mode prints topmost-first erofs_devices.
+    let human_out = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size",
+            "4k",
+        ])
+        .output()
+        .expect("run plan-vmm human");
+    assert!(human_out.status.success());
+    let human = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        human.contains("erofs_devices=/dev/vdc,/dev/vdb,/dev/vda"),
+        "human output: {human}"
+    );
+
+    // 5. Fail-closed: block-size mismatch (16k requested when only 4k exists).
+    let wrong_bs = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size",
+            "16k",
+        ])
+        .output()
+        .expect("run plan-vmm wrong block size");
+    assert_eq!(wrong_bs.status.code(), Some(1));
+
+    // 6. Fail-closed: unknown ref.
+    let unknown_ref = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "does-not-exist:v0",
+            "--block-size",
+            "4k",
+        ])
+        .output()
+        .expect("run plan-vmm unknown ref");
+    assert_eq!(unknown_ref.status.code(), Some(1));
+
+    // 7. Fail-closed: nonexistent store dir must fail AND not create the directory.
+    let missing_store = root.join("nonexistent-plan-store");
+    let no_store = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            missing_store.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+        ])
+        .output()
+        .expect("run plan-vmm missing store");
+    assert_eq!(no_store.status.code(), Some(1));
+    assert!(!missing_store.exists());
+
+    // 8. Fail-closed: >26 --tar layers rejected before ingestion.
+    let mut too_many_args = vec![
+        "plan-vmm".to_owned(),
+        "--store".to_owned(),
+        store_dir.to_str().unwrap().to_owned(),
+        "--block-size".to_owned(),
+        "4k".to_owned(),
+    ];
+    for _ in 0..27 {
+        too_many_args.push("--tar".to_owned());
+        too_many_args.push(top_path.to_str().unwrap().to_owned());
+    }
+    let too_many = Command::new(cli_bin())
+        .args(&too_many_args)
+        .output()
+        .expect("run plan-vmm >26 layers");
+    assert_eq!(too_many.status.code(), Some(1));
+
+    // 9. Fail-closed: missing EROFS blob on disk fails closed.
+    let mid_blob = PathBuf::from(disks[1]["path"].as_str().unwrap());
+    fs::remove_file(&mid_blob).expect("remove middle EROFS blob");
+    let missing_blob = Command::new(cli_bin())
+        .args([
+            "plan-vmm",
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--ref",
+            "app:multi",
+            "--block-size",
+            "4k",
+        ])
+        .output()
+        .expect("run plan-vmm missing blob");
+    assert_eq!(missing_blob.status.code(), Some(1));
 
     let _ = fs::remove_dir_all(&root);
 }

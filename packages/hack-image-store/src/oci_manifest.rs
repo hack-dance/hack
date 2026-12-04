@@ -19,7 +19,9 @@
 use crate::containerd::MAX_PLAN_LAYERS;
 use crate::erofs::{ErofsBlockSize, ErofsBuildOptions};
 use crate::error::StoreError;
-use crate::index::{format_sha256_digest, validate_owner_ref, validate_sha256_digest};
+use crate::index::{
+    OciImageRecord, format_sha256_digest, validate_owner_ref, validate_sha256_digest,
+};
 use crate::runtime::{
     ErofsLayerInput, ImageDigest, ImageLayerSpec, PreparedImage, RuntimeKind, compute_snapshot_key,
 };
@@ -910,6 +912,30 @@ pub fn ingest_oci_layout(
         .or_else(|| manifest.annotations.get(OCI_REF_NAME_ANNOTATION).cloned())
         .unwrap_or_else(|| manifest_desc.digest.clone());
     let snapshot_key = compute_snapshot_key(&platform, &runtime_layers);
+
+    let layer_diff_ids: Vec<String> = ingested_layers.iter().map(|l| l.diff_id.clone()).collect();
+    if validate_owner_ref(&image_ref).is_ok() {
+        store.record_image(OciImageRecord {
+            image_ref: image_ref.clone(),
+            block_size: options.block_size,
+            layer_diff_ids: layer_diff_ids.clone(),
+            manifest_digest: Some(manifest_desc.digest.clone()),
+            config_digest: Some(manifest.config.digest.clone()),
+            platform: Some(platform.clone()),
+            created_unix_s: 0,
+        })?;
+    }
+    if options.owner_ref != image_ref {
+        store.record_image(OciImageRecord {
+            image_ref: options.owner_ref.clone(),
+            block_size: options.block_size,
+            layer_diff_ids,
+            manifest_digest: Some(manifest_desc.digest.clone()),
+            config_digest: Some(manifest.config.digest.clone()),
+            platform: Some(platform.clone()),
+            created_unix_s: 0,
+        })?;
+    }
 
     let prepared = PreparedImage {
         image_digest: image_digest.clone(),

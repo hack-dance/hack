@@ -79,13 +79,51 @@ impl LayerRecord {
     }
 }
 
-/// On-disk manifest index tracking all EROFS layers keyed by `(diff_id, block_size)`.
+/// Ordered multi-layer OCI image record stored in `index.json`.
+///
+/// Tracks the exact OCI base-to-top `diff_id` order (`layer_diff_ids[0]` = base layer,
+/// `layer_diff_ids[N - 1]` = topmost layer) so `plan-vmm --ref <image-ref>` can reconstruct
+/// deterministic multi-layer VMM disk attachments and topmost-first OverlayFS `lowerdir` order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OciImageRecord {
+    /// Image reference / owner key (e.g. `"alpine:3.20"`, `"app:dev"`).
+    pub image_ref: String,
+    /// Target EROFS block size for this image's layers (`4k` or `16k`).
+    pub block_size: ErofsBlockSize,
+    /// Ordered base-to-top uncompressed tar `diff_id`s (`layers[0]` = base, `layers[N-1]` = top).
+    pub layer_diff_ids: Vec<String>,
+    /// Optional OCI manifest digest (`"sha256:..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_digest: Option<String>,
+    /// Optional OCI config digest (`"sha256:..."`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_digest: Option<String>,
+    /// Optional target platform string (e.g. `"linux/arm64"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    /// Creation/update timestamp (Unix seconds).
+    #[serde(default)]
+    pub created_unix_s: u64,
+}
+
+impl OciImageRecord {
+    /// Canonical v2 image index key (`"<image_ref>@<4k|16k>"`).
+    pub fn index_key(&self) -> String {
+        image_index_key(&self.image_ref, self.block_size)
+    }
+}
+
+/// On-disk manifest index tracking all EROFS layers keyed by `(diff_id, block_size)`
+/// and optional ordered multi-layer OCI image records keyed by `(image_ref, block_size)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerIndex {
     /// Schema version (`LAYER_INDEX_SCHEMA_VERSION`).
     pub version: u32,
     /// Mapping from canonical key (`"sha256:<hex>@<4k|16k>"`) to its immutable layer record.
     pub layers: BTreeMap<String, LayerRecord>,
+    /// Optional mapping from canonical image key (`"<image_ref>@<4k|16k>"`) to its ordered layer list.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub images: BTreeMap<String, OciImageRecord>,
 }
 
 impl Default for LayerIndex {
@@ -93,6 +131,7 @@ impl Default for LayerIndex {
         Self {
             version: LAYER_INDEX_SCHEMA_VERSION,
             layers: BTreeMap::new(),
+            images: BTreeMap::new(),
         }
     }
 }
@@ -261,6 +300,34 @@ impl LayerIndex {
             }
         }
 
+        for (key, image) in &self.images {
+            validate_owner_ref(&image.image_ref)?;
+            let expected_key = image_index_key(&image.image_ref, image.block_size);
+            if key != &expected_key {
+                return Err(StoreError::CorruptIndex {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "image index key '{key}' does not match expected key '{expected_key}'"
+                    ),
+                });
+            }
+            if image.layer_diff_ids.is_empty() {
+                return Err(StoreError::CorruptIndex {
+                    path: path.to_path_buf(),
+                    detail: format!("image record '{}' has an empty layer list", image.image_ref),
+                });
+            }
+            for diff_id in &image.layer_diff_ids {
+                validate_sha256_digest(diff_id)?;
+            }
+            if let Some(digest) = &image.manifest_digest {
+                validate_sha256_digest(digest)?;
+            }
+            if let Some(digest) = &image.config_digest {
+                validate_sha256_digest(digest)?;
+            }
+        }
+
         Ok(())
     }
 }
@@ -297,12 +364,19 @@ fn migrate_v1_index(v1: LayerIndex, path: &Path) -> Result<LayerIndex, StoreErro
     Ok(LayerIndex {
         version: LAYER_INDEX_SCHEMA_VERSION,
         layers: migrated,
+        images: BTreeMap::new(),
     })
 }
 
 /// Build the canonical v2 index key for a `(diff_id, block_size)` pair (`"<diff_id>@<4k|16k>"`).
 pub fn layer_index_key(diff_id: &str, block_size: ErofsBlockSize) -> String {
     format!("{diff_id}@{}", block_size.label())
+}
+
+/// Build the canonical v2 image index key for an `(image_ref, block_size)` pair
+/// (`"<image_ref>@<4k|16k>"`).
+pub fn image_index_key(image_ref: &str, block_size: ErofsBlockSize) -> String {
+    format!("{image_ref}@{}", block_size.label())
 }
 
 /// Parse a managed blob filename inside `blobs/sha256/`.

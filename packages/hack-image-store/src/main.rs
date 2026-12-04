@@ -3,8 +3,9 @@
 
 use hack_image_store::{
     ErofsBlockSize, ErofsLayerStore, ErofsSummary, GcReport, IngestLayerRequest, IngestLayerResult,
-    IngestedOciImage, OciImageDefaults, OciIngestOptions, StoreInspection, format_erofs_uuid,
-    ingest_oci_layout, verify_erofs_image,
+    IngestedOciImage, MAX_VMM_ROOTFS_LAYERS, OciImageDefaults, OciImageRecord, OciIngestOptions,
+    StoreInspection, VmmRootfsPlan, VmmRootfsPlanBuilder, format_erofs_uuid, ingest_oci_layout,
+    verify_erofs_image,
 };
 use serde::Serialize;
 use std::env;
@@ -34,6 +35,15 @@ enum Command {
         owner_ref: String,
         platform: Option<String>,
         manifest_digest: Option<String>,
+        json: bool,
+    },
+    PlanVmm {
+        store: PathBuf,
+        image_ref: Option<String>,
+        tars: Vec<PathBuf>,
+        block_size: ErofsBlockSize,
+        start_device_index: usize,
+        verify_full: bool,
         json: bool,
     },
     Verify {
@@ -276,6 +286,83 @@ where
                 json,
             })
         }
+        "plan-vmm" => {
+            let mut store: Option<PathBuf> = None;
+            let mut image_ref: Option<String> = None;
+            let mut tars: Vec<PathBuf> = Vec::new();
+            let mut block_size = ErofsBlockSize::Kib16;
+            let mut start_device_index: usize = 0;
+            let mut verify_full = false;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--ref" => {
+                        image_ref = Some(next_flag_value(&mut iter, "--ref", inline)?);
+                    }
+                    "--tar" => {
+                        let val = next_flag_value(&mut iter, "--tar", inline)?;
+                        tars.push(PathBuf::from(val));
+                    }
+                    "--block-size" => {
+                        let val = next_flag_value(&mut iter, "--block-size", inline)?;
+                        block_size = val
+                            .parse::<ErofsBlockSize>()
+                            .map_err(|e| format!("invalid '--block-size': {e}"))?;
+                    }
+                    "--start-device-index" => {
+                        let val = next_flag_value(&mut iter, "--start-device-index", inline)?;
+                        let parsed = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid '--start-device-index': '{val}'"))?;
+                        if parsed >= MAX_VMM_ROOTFS_LAYERS {
+                            return Err(format!(
+                                "'--start-device-index' must be in 0..{} (got {parsed})",
+                                MAX_VMM_ROOTFS_LAYERS
+                            ));
+                        }
+                        start_device_index = parsed;
+                    }
+                    "--verify-full" => {
+                        if inline.is_some() {
+                            return Err("flag '--verify-full' does not accept a value".to_owned());
+                        }
+                        verify_full = true;
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'plan-vmm': {other}")),
+                }
+            }
+
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            if image_ref.is_none() && tars.is_empty() {
+                return Err(
+                    "either '--ref <image-ref>' or one or more '--tar <path>' flags must be provided for 'plan-vmm'"
+                        .to_owned(),
+                );
+            }
+            Ok(Command::PlanVmm {
+                store,
+                image_ref,
+                tars,
+                block_size,
+                start_device_index,
+                verify_full,
+                json,
+            })
+        }
         "verify" => {
             let mut image: Option<PathBuf> = None;
             let mut json = false;
@@ -367,6 +454,7 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
   hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--json]
+  hack-image-store plan-vmm --store <dir> [--ref <image-ref>] [--tar <path>...] [--block-size 4k|16k] [--start-device-index <0..25>] [--verify-full] [--json]
   hack-image-store verify --image <path> [--json]
   hack-image-store inspect --store <dir> [--json]
   hack-image-store gc --store <dir> [--json]
@@ -374,11 +462,14 @@ USAGE:
   hack-image-store --help
 
 OPTIONS:
-  --block-size <4k|16k>   Target EROFS block size for ingest/ingest-oci (default: 16k)
-  --ref <owner>           Owner reference pinned on ingested layers (default: {default_ref})
-  --platform <os/arch>    Optional platform selector for multi-arch OCI layouts
-  --manifest <digest>     Optional manifest digest selector for OCI layouts
-  --json                  Emit machine-readable JSON output",
+  --block-size <4k|16k>          Target EROFS block size for ingest/ingest-oci/plan-vmm (default: 16k)
+  --ref <owner>                  Owner or image reference (default for ingest: {default_ref})
+  --tar <path>                   Layer tar archive (repeatable in base-to-top order for plan-vmm)
+  --start-device-index <0..25>   Starting virtio-blk device index for plan-vmm (default: 0 -> /dev/vda)
+  --verify-full                  Run full EROFS inode/directory tree verification on every planned layer
+  --platform <os/arch>           Optional platform selector for multi-arch OCI layouts
+  --manifest <digest>            Optional manifest digest selector for OCI layouts
+  --json                         Emit machine-readable JSON output",
         version = env!("CARGO_PKG_VERSION"),
         default_ref = DEFAULT_OWNER_REF,
     );
@@ -516,6 +607,117 @@ fn run_ingest_oci(
                 layer.erofs_bytes,
                 layer.entry_count,
                 layer.erofs_path.display(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_plan_vmm(
+    store_dir: &Path,
+    image_ref: Option<String>,
+    tars: &[PathBuf],
+    block_size: ErofsBlockSize,
+    start_device_index: usize,
+    verify_full: bool,
+    json: bool,
+) -> Result<(), String> {
+    let plan: VmmRootfsPlan = if tars.is_empty() {
+        let Some(ref_name) = image_ref else {
+            return Err("required flag '--ref <image-ref>' was not provided".to_owned());
+        };
+        if !store_dir.is_dir() {
+            return Err(format!(
+                "EROFS store directory '{}' does not exist",
+                store_dir.display()
+            ));
+        }
+        let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+        VmmRootfsPlan::from_store_ref_with_options(
+            &store,
+            &ref_name,
+            block_size,
+            start_device_index,
+            verify_full,
+        )
+        .map_err(|e| e.to_string())?
+    } else {
+        if tars.len() > MAX_VMM_ROOTFS_LAYERS {
+            return Err(format!(
+                "plan-vmm supports at most {MAX_VMM_ROOTFS_LAYERS} --tar layers (got {})",
+                tars.len()
+            ));
+        }
+        if start_device_index
+            .checked_add(tars.len())
+            .is_none_or(|end| end > MAX_VMM_ROOTFS_LAYERS)
+        {
+            return Err(format!(
+                "start_device_index ({start_device_index}) + {} layers exceeds maximum of {MAX_VMM_ROOTFS_LAYERS} virtio-blk devices (/dev/vda../dev/vdz)",
+                tars.len()
+            ));
+        }
+
+        let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+        let owner_ref = image_ref
+            .clone()
+            .unwrap_or_else(|| DEFAULT_OWNER_REF.to_owned());
+        let mut diff_ids = Vec::with_capacity(tars.len());
+        for tar_path in tars {
+            let tar_file = File::open(tar_path)
+                .map_err(|e| format!("opening input tar archive '{}': {e}", tar_path.display()))?;
+            let request = IngestLayerRequest::with_block_size(owner_ref.clone(), block_size);
+            let result = store
+                .ingest_layer_stream(tar_file, &request)
+                .map_err(|e| e.to_string())?;
+            diff_ids.push(result.record.diff_id);
+        }
+
+        if let Some(ref ref_name) = image_ref {
+            store
+                .record_image(OciImageRecord {
+                    image_ref: ref_name.clone(),
+                    block_size,
+                    layer_diff_ids: diff_ids.clone(),
+                    manifest_digest: None,
+                    config_digest: None,
+                    platform: None,
+                    created_unix_s: 0,
+                })
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut builder = VmmRootfsPlanBuilder::from_diff_ids(&store, diff_ids, block_size)
+            .start_device_index(start_device_index)
+            .verify_full_erofs(verify_full);
+        if let Some(ref_name) = image_ref {
+            builder = builder.image_ref(ref_name);
+        }
+        builder.build().map_err(|e| e.to_string())?
+    };
+
+    if json {
+        emit_json(&plan)?;
+    } else {
+        println!(
+            "image_ref={} block_size={} layers={} total_erofs_bytes={} erofs_devices={}",
+            plan.image_ref.as_deref().unwrap_or("<anonymous>"),
+            plan.block_size.label(),
+            plan.layer_count,
+            plan.total_erofs_bytes,
+            plan.erofs_devices.join(","),
+        );
+        for disk in &plan.disks {
+            println!(
+                "  {} device={} oci_layer={} format={} ro={} bytes={} diff_id={} path={}",
+                disk.id,
+                disk.guest_device,
+                disk.oci_layer_index,
+                disk.format,
+                disk.read_only,
+                disk.erofs_bytes,
+                disk.diff_id,
+                disk.path.display(),
             );
         }
     }
@@ -675,6 +877,23 @@ fn main() -> ExitCode {
             manifest_digest,
             json,
         ),
+        Command::PlanVmm {
+            store,
+            image_ref,
+            tars,
+            block_size,
+            start_device_index,
+            verify_full,
+            json,
+        } => run_plan_vmm(
+            &store,
+            image_ref,
+            &tars,
+            block_size,
+            start_device_index,
+            verify_full,
+            json,
+        ),
         Command::Verify { image, json } => run_verify(&image, json),
         Command::Inspect { store, json } => run_inspect(&store, json),
         Command::Gc { store, json } => run_gc(&store, json),
@@ -790,6 +1009,91 @@ mod tests {
         );
         assert!(parse_args(vec_s(&["ingest-oci", "--store", "/s"])).is_err());
         assert!(parse_args(vec_s(&["ingest-oci", "--layout", "/l"])).is_err());
+    }
+
+    #[test]
+    fn parse_plan_vmm_defaults_overrides_and_errors() {
+        let cmd_ref = parse_args(vec_s(&[
+            "plan-vmm",
+            "--store",
+            "/tmp/store",
+            "--ref",
+            "ghcr.io/hack/app:v1",
+        ]))
+        .expect("parse plan-vmm ref");
+        assert_eq!(
+            cmd_ref,
+            Command::PlanVmm {
+                store: PathBuf::from("/tmp/store"),
+                image_ref: Some("ghcr.io/hack/app:v1".to_owned()),
+                tars: Vec::new(),
+                block_size: ErofsBlockSize::Kib16,
+                start_device_index: 0,
+                verify_full: false,
+                json: false,
+            }
+        );
+
+        let cmd_tars = parse_args(vec_s(&[
+            "plan-vmm",
+            "--store=/var/store",
+            "--tar=base.tar.gz",
+            "--tar",
+            "mid.tar.zst",
+            "--tar=top.tar",
+            "--ref=app:stack",
+            "--block-size=4k",
+            "--start-device-index=2",
+            "--verify-full",
+            "--json",
+        ]))
+        .expect("parse plan-vmm multi-tar");
+        assert_eq!(
+            cmd_tars,
+            Command::PlanVmm {
+                store: PathBuf::from("/var/store"),
+                image_ref: Some("app:stack".to_owned()),
+                tars: vec![
+                    PathBuf::from("base.tar.gz"),
+                    PathBuf::from("mid.tar.zst"),
+                    PathBuf::from("top.tar"),
+                ],
+                block_size: ErofsBlockSize::Kib4,
+                start_device_index: 2,
+                verify_full: true,
+                json: true,
+            }
+        );
+
+        // Missing both --ref and --tar -> error.
+        assert!(parse_args(vec_s(&["plan-vmm", "--store", "/s"])).is_err());
+        // Missing --store -> error.
+        assert!(parse_args(vec_s(&["plan-vmm", "--ref", "app:v1"])).is_err());
+        // Invalid start-device-index (>= 26 or non-numeric) -> error.
+        assert!(
+            parse_args(vec_s(&[
+                "plan-vmm",
+                "--store",
+                "/s",
+                "--ref",
+                "app:v1",
+                "--start-device-index",
+                "26"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_args(vec_s(&[
+                "plan-vmm",
+                "--store",
+                "/s",
+                "--ref",
+                "app:v1",
+                "--start-device-index",
+                "abc"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

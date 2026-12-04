@@ -857,15 +857,18 @@ fn build_oci_runtime_spec(
 
     let mut annotations = spec.labels.clone();
     annotations.insert(
-        "io.hack.image.digest".to_owned(),
+        "io.hack-local.image.digest".to_owned(),
         prepared.image_digest.as_str().to_owned(),
     );
-    annotations.insert("io.hack.image.ref".to_owned(), prepared.image_ref.clone());
     annotations.insert(
-        "io.hack.snapshot.key".to_owned(),
+        "io.hack-local.image.ref".to_owned(),
+        prepared.image_ref.clone(),
+    );
+    annotations.insert(
+        "io.hack-local.snapshot.key".to_owned(),
         prepared.snapshot_key.clone(),
     );
-    annotations.insert("io.hack.runtime".to_owned(), "crun".to_owned());
+    annotations.insert("io.hack-local.runtime".to_owned(), "crun".to_owned());
 
     Ok(OciRuntimeSpec {
         oci_version: OCI_RUNTIME_SPEC_VERSION.to_owned(),

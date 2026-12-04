@@ -360,3 +360,31 @@ test("rendered routing guidance distinguishes new defaults and legacy aliases", 
     );
   }
 });
+
+test("guidance describes both engines and both project formats without stale names", () => {
+  for (const surface of ["docs", "skill"] as const) {
+    const rendered = RENDERED_SURFACES[surface];
+    expect(rendered).toContain("`schema_version`");
+    expect(rendered).toContain("`hack config validate`");
+    expect(rendered).toContain(
+      "https://schemas.hack.local/hack.config.schema.json"
+    );
+    expect(rendered).toContain("needs detached mode (`--detach`");
+    expect(rendered).toContain("Hack Desktop");
+    expect(rendered).toContain("`hack commands read <id> --follow`");
+    expect(rendered).not.toContain("default is compose");
+    expect(rendered).not.toContain("is not distributed with the CLI");
+    expect(rendered).not.toContain("authored `.hack/hack.project.json`");
+  }
+  for (const rendered of Object.values(RENDERED_SURFACES)) {
+    expect(rendered).toContain("Two engines run a project's services");
+    expect(rendered).not.toContain("Docker Desktop UI");
+  }
+  // Init still writes the Compose format; guidance must not claim otherwise.
+  const formats = INSTRUCTION_SECTIONS.filter((section) =>
+    ["core-objects", "config", "config-formats"].includes(section.id)
+  )
+    .flatMap((section) => section.bullets)
+    .join("\n");
+  expect(formats).not.toMatch(/hack init[^\n]*native/i);
+});

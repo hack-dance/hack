@@ -19,6 +19,7 @@
 
 pub mod buffer;
 pub mod clock;
+pub mod convert;
 pub mod diff;
 pub mod disk;
 pub mod json;

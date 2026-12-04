@@ -16,6 +16,14 @@ Inspect masked values and provenance rather than printing credentials. Scope
 values to the intended service/overlay. A linked worktree can inherit the primary
 checkout's key; a separate host needs its own approved runtime delivery mechanism.
 
+The same commands work in a native-format project (a `.hack/hack.config.json`
+with `schema_version`, or `.hack/hack.project.json`): the same layers under
+`.hack/`, scopes and keys. `--service` names come from the native file's
+`services` and `jobs`. The first `hack env set` there writes
+`.hack/hack.env.default.yaml`, never the legacy `.hack/.env`, which the native
+engine does not read. `hack env migrate` and `hack env materialize` are for
+Compose-format projects only.
+
 New to the words? An **overlay** is a named environment such as `qa`. A
 **scope** says who receives a value. See
 [Overlay and scope](run-commands.md#overlay-and-scope).

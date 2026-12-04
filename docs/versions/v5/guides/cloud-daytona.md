@@ -14,14 +14,13 @@ of at least 2 vCPU and 4 GiB.
 
 ## Set up
 
-- **Snapshot** from a Dockerfile: Ubuntu with Docker installed (Daytona's docs
-  use `curl -fsSL https://get.docker.com | VERSION=28.3.3 sh -`), the Compose
-  plugin, `tmux` if the project has lifecycle processes, and `hack` from the
-  release installer, in the Dockerfile:
-  `RUN curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | HACK_INSTALL_NONINTERACTIVE=1 HACK_INSTALL_BIN=/usr/local/bin bash`.
-  No Docker engine runs during the build, so the installer's own
-  `hack global install` step cannot start the proxy.
-  Build it with the CLI:
+- **Snapshot** from a Dockerfile: start `FROM ghcr.io/hack-dance/hack:next`
+  (`:latest` once v5.0.0 ships) — which already includes `hack`,
+  `hack-lifecycle-supervisor`, `hack-config-compiler`, the Docker CLI, Compose
+  v2, `git`, `curl`, and `tmux` with no custom entrypoint — and install Docker
+  Engine (`dockerd`) on top (for example Daytona's documented
+  `curl -fsSL https://get.docker.com | VERSION=28.3.3 sh -`), plus your
+  project's language toolchains. Build it with the CLI:
   `daytona-v0 snapshot create <name> --dockerfile ./Dockerfile` (the dashboard
   builds image-based snapshots only).
 - **Create the sandbox** with `HACK_ENV_SECRET_KEY` in `envVars`. Daytona

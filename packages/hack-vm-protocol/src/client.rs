@@ -146,6 +146,25 @@ pub struct MemoryReclaimed {
     pub available_after_kib: u64,
 }
 
+/// Managed guest daemon state returned by `Session::daemon_*` methods (`CAP_DAEMON`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DaemonState {
+    /// Current lifecycle state of the managed daemon.
+    pub state: DaemonLifecycle,
+    /// Daemon process identifier (`0` when [`DaemonLifecycle::Stopped`]).
+    pub pid: u32,
+}
+
+/// Active guest Unix socket bridge metadata returned by `Session::expose_unix_socket`
+/// and `Session::mount_unix_socket` (`CAP_SOCKETS`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketReady {
+    /// Absolute guest Unix socket path.
+    pub guest_path: String,
+    /// Enforced Unix permission bits (`0o600..=0o770`, never world-accessible).
+    pub mode: u32,
+}
+
 /// Host-side command transport. Each call uses a new channel on the session.
 pub trait GuestClient {
     /// Submit one command and collect its final response.
@@ -173,9 +192,9 @@ pub struct Session<'a> {
 }
 impl<'a> Session<'a> {
     /// Capabilities offered by default when negotiating with a v2 peer.
-    pub const DEFAULT_CAPABILITIES: u64 = CAP_MEMORY | CAP_POWER;
+    pub const DEFAULT_CAPABILITIES: u64 = ALL_CAPABILITIES;
 
-    /// Offer all implemented versions and default client capabilities (`CAP_MEMORY | CAP_POWER`).
+    /// Offer all implemented versions and default client capabilities ([`ALL_CAPABILITIES`]).
     /// Falls back cleanly to version 1 with zero capabilities against v1 peers.
     pub fn negotiate(stream: &'a UnixStream, timeout: Duration) -> Result<Self, Error> {
         Self::offer(stream, timeout, (1, VERSION), Self::DEFAULT_CAPABILITIES)
@@ -333,6 +352,178 @@ impl<'a> Session<'a> {
             _ => Err(Error::Invalid),
         }
     }
+
+    /// Mount a virtiofs share at `guest_path` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn configure_mount(
+        &mut self,
+        tag: impl Into<String>,
+        guest_path: impl Into<String>,
+        readonly: bool,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::ConfigureMount {
+            tag: tag.into(),
+            guest_path: guest_path.into(),
+            readonly,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Configure guest network MTU (`576..=65535`) and `/etc/resolv.conf` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn configure_network(
+        &mut self,
+        mtu: u16,
+        nameservers: Vec<String>,
+        search_domains: Vec<String>,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::ConfigureNetwork {
+            mtu,
+            nameservers,
+            search_domains,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Register Rosetta x86_64 ELF translation with `binfmt_misc` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or `binfmt_path` is invalid.
+    pub fn enable_rosetta(&mut self, binfmt_path: impl Into<String>) -> Result<String, Error> {
+        match self.execute(&Request::EnableRosetta {
+            binfmt_path: binfmt_path.into(),
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Verify the guest owner token matches `expected_token` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` if
+    /// `CAP_BOOTSTRAP` was not negotiated or the peer did not reply `BootstrapOk`.
+    pub fn verify_owner(&mut self, expected_token: impl Into<String>) -> Result<String, Error> {
+        match self.execute(&Request::VerifyOwner {
+            expected_token: expected_token.into(),
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Start a managed container runtime daemon directly without a shell (`CAP_DAEMON`).
+    /// Returns the observed [`DaemonState`], or `Error::Invalid` before sending if
+    /// `CAP_DAEMON` was not negotiated or any field is invalid.
+    pub fn daemon_start(
+        &mut self,
+        kind: DaemonKind,
+        socket_path: impl Into<String>,
+        data_root: impl Into<String>,
+        args: Vec<String>,
+    ) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonStart {
+            kind,
+            socket_path: socket_path.into(),
+            data_root: data_root.into(),
+            args,
+        })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Query lifecycle state and PID of a managed guest daemon (`CAP_DAEMON`).
+    /// Returns `Error::Invalid` before sending if `CAP_DAEMON` was not negotiated.
+    pub fn daemon_status(&mut self, kind: DaemonKind) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonStatus { kind })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully quiesce a managed guest daemon within `timeout_ms` (`CAP_DAEMON`).
+    /// Returns the resulting [`DaemonState`], or `Error::Invalid` before sending if
+    /// `CAP_DAEMON` was not negotiated.
+    pub fn daemon_quiesce(
+        &mut self,
+        kind: DaemonKind,
+        timeout_ms: u32,
+    ) -> Result<DaemonState, Error> {
+        match self.execute(&Request::DaemonQuiesce { kind, timeout_ms })? {
+            Response::DaemonState { state, pid } => Ok(DaemonState { state, pid }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Expose a guest Unix socket over a vsock port (`CAP_SOCKETS`).
+    /// `mode` must be in `0o600..=0o770` with no world bits set.
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or any field is invalid.
+    pub fn expose_unix_socket(
+        &mut self,
+        guest_path: impl Into<String>,
+        vsock_port: u32,
+        mode: u32,
+    ) -> Result<SocketReady, Error> {
+        match self.execute(&Request::ExposeUnixSocket {
+            guest_path: guest_path.into(),
+            vsock_port,
+            mode,
+        })? {
+            Response::SocketReady { guest_path, mode } => Ok(SocketReady { guest_path, mode }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Mount a host vsock service as a guest Unix socket with exact `mode` (`CAP_SOCKETS`).
+    /// `mode` must be in `0o600..=0o770` with no world bits set.
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or any field is invalid.
+    pub fn mount_unix_socket(
+        &mut self,
+        guest_path: impl Into<String>,
+        vsock_port: u32,
+        mode: u32,
+    ) -> Result<SocketReady, Error> {
+        match self.execute(&Request::MountUnixSocket {
+            guest_path: guest_path.into(),
+            vsock_port,
+            mode,
+        })? {
+            Response::SocketReady { guest_path, mode } => Ok(SocketReady { guest_path, mode }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Stop and remove a bridged Unix socket (`CAP_SOCKETS`).
+    /// Returns `Error::Invalid` before sending if `CAP_SOCKETS` was not negotiated or `guest_path` is invalid.
+    pub fn remove_socket(&mut self, guest_path: impl Into<String>) -> Result<(), Error> {
+        match self.execute(&Request::RemoveSocket {
+            guest_path: guest_path.into(),
+        })? {
+            Response::Ack {} => Ok(()),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Invalidate/revalidate guest dentries for relative paths under `mount_tag` (`CAP_FS_NOTIFY`).
+    /// Returns the number of revalidated paths, or `Error::Invalid` before sending if
+    /// `CAP_FS_NOTIFY` was not negotiated or any path is invalid (absolute, `..`, or NUL).
+    pub fn invalidate_paths(
+        &mut self,
+        mount_tag: impl Into<String>,
+        paths: Vec<String>,
+    ) -> Result<u32, Error> {
+        match self.execute(&Request::InvalidatePaths {
+            mount_tag: mount_tag.into(),
+            paths,
+        })? {
+            Response::Invalidated { count } => Ok(count),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 impl GuestClient for Session<'_> {
     fn execute(&mut self, req: &Request) -> Result<Response, Error> {
@@ -347,27 +538,44 @@ impl GuestClient for Session<'_> {
             | Request::Output { handle, .. }
             | Request::Release { handle } => Some(handle),
             Request::Hello { .. } => return Err(Error::Invalid),
-            Request::MemoryReclaim { drop_caches, .. } if *drop_caches > 3 => {
-                return Err(Error::Invalid);
-            }
             Request::Facts {}
             | Request::List {}
             | Request::MemoryStats {}
             | Request::MemoryReclaim { .. }
             | Request::Shutdown { .. }
-            | Request::SyncClock { .. } => None,
+            | Request::SyncClock { .. }
+            | Request::ConfigureMount { .. }
+            | Request::ConfigureNetwork { .. }
+            | Request::EnableRosetta { .. }
+            | Request::VerifyOwner { .. }
+            | Request::DaemonStart { .. }
+            | Request::DaemonStatus { .. }
+            | Request::DaemonQuiesce { .. }
+            | Request::ExposeUnixSocket { .. }
+            | Request::MountUnixSocket { .. }
+            | Request::RemoveSocket { .. }
+            | Request::InvalidatePaths { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);
         }
-        let channel = self.next.take().ok_or(Error::Closed)?;
+        let channel = self.next.ok_or(Error::Closed)?;
+        let mut encoded = Vec::new();
+        req.encode(&mut encoded, channel, true)?;
+        if encoded.len() > self.max_frame as usize {
+            return Err(Error::Size);
+        }
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(Error::Invalid)?;
+        // Only consume/retire the channel once local validation has succeeded.
+        self.next = None;
         let mut io = Exchange {
             stream: self.stream,
-            deadline: Instant::now()
-                .checked_add(self.timeout)
-                .ok_or(Error::Invalid)?,
+            deadline,
         };
-        write_frame_limited(&mut io, channel, true, req, self.max_frame as usize)?;
+        io.write_all(&(encoded.len() as u32).to_be_bytes())?;
+        io.write_all(&encoded)?;
         let reply = read_frame(&mut io)?;
         if reply.channel != channel || !reply.end {
             return Err(Error::Invalid);

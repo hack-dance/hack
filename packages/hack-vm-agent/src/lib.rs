@@ -1,14 +1,23 @@
-//! Guest agent library implementing v1 job supervision and v2 `CAP_MEMORY` & `CAP_POWER` RPCs.
+//! Guest agent library implementing v1 job supervision and the full v2 control plane
+//! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`).
+pub mod bootstrap;
+pub mod daemon;
+pub mod fs_notify;
 pub mod jobs;
 pub mod memory;
 pub mod power;
+pub mod sockets;
 pub mod system;
 
+use bootstrap::{BootstrapOps, OsBootstrap};
+use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
+use fs_notify::{FsNotifyOps, OsFsNotify};
 use hack_vm_protocol::{
-    CAP_MEMORY, CAP_POWER, Frame, Handle, MAX_FRAME, MAX_JOBS, Request, Response, client::Exchange,
+    ALL_CAPABILITIES, Frame, Handle, MAX_FRAME, MAX_JOBS, Request, Response, client::Exchange,
     negotiate, read_frame, write_frame,
 };
 use jobs::Job;
+use sockets::{OsSocketOps, SocketManager, SocketOps};
 use std::{
     collections::HashMap,
     fs, io,
@@ -19,6 +28,7 @@ use std::{
             net::{UnixListener, UnixStream},
         },
     },
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -29,7 +39,7 @@ use std::{
 use system::{OsSystem, SystemOps};
 
 /// Capabilities advertised by this guest agent when protocol version >= 2 is negotiated.
-pub const AGENT_CAPABILITIES: u64 = CAP_MEMORY | CAP_POWER;
+pub const AGENT_CAPABILITIES: u64 = ALL_CAPABILITIES;
 
 #[derive(Default)]
 struct Registry {
@@ -46,16 +56,26 @@ pub struct Agent {
     work: Condvar,
     shutdown: AtomicBool,
     system: Arc<dyn SystemOps>,
+    bootstrap: Arc<dyn BootstrapOps>,
+    daemons: DaemonManager,
+    sockets: SocketManager,
+    fs_notify: Arc<dyn FsNotifyOps>,
+    mounts: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl Agent {
     /// Construct an agent with explicit guest identity and injectable [`SystemOps`].
+    ///
+    /// Other v2 capability boundaries default to their production OS implementations and can
+    /// be overridden with [`Self::with_bootstrap`], [`Self::with_daemons`],
+    /// [`Self::with_sockets`], and [`Self::with_fs_notify`].
     pub fn new(
         boot: String,
         incarnation: String,
         kernel: String,
         system: Arc<dyn SystemOps>,
     ) -> Self {
+        let proc_root = system.proc_root().to_path_buf();
         Self {
             boot,
             incarnation,
@@ -64,7 +84,36 @@ impl Agent {
             work: Condvar::new(),
             shutdown: AtomicBool::new(false),
             system,
+            bootstrap: Arc::new(OsBootstrap),
+            daemons: DaemonManager::new(Arc::new(OsDaemonOps)),
+            sockets: SocketManager::new(Arc::new(OsSocketOps)),
+            fs_notify: Arc::new(OsFsNotify::new(proc_root)),
+            mounts: Mutex::default(),
         }
+    }
+
+    /// Override the [`BootstrapOps`] boundary (for tests or custom guest layouts).
+    pub fn with_bootstrap(mut self, bootstrap: Arc<dyn BootstrapOps>) -> Self {
+        self.bootstrap = bootstrap;
+        self
+    }
+
+    /// Override the [`DaemonOps`] boundary (for tests or custom daemon supervision).
+    pub fn with_daemons(mut self, daemons: Arc<dyn DaemonOps>) -> Self {
+        self.daemons = DaemonManager::new(daemons);
+        self
+    }
+
+    /// Override the [`SocketOps`] boundary (for tests or non-Linux hosts).
+    pub fn with_sockets(mut self, sockets: Arc<dyn SocketOps>) -> Self {
+        self.sockets = SocketManager::new(sockets);
+        self
+    }
+
+    /// Override the [`FsNotifyOps`] boundary (for tests or custom mount resolution).
+    pub fn with_fs_notify(mut self, fs_notify: Arc<dyn FsNotifyOps>) -> Self {
+        self.fs_notify = fs_notify;
+        self
     }
 
     /// Construct an agent by reading Linux boot UUID, fresh incarnation UUID, and kernel release
@@ -88,7 +137,8 @@ impl Agent {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    /// Mark the agent as shutting down, wake the job supervisor, and invoke `SystemOps::on_shutdown`.
+    /// Mark the agent as shutting down, wake the job supervisor, tear down active socket
+    /// bridges and managed daemons, and invoke `SystemOps::on_shutdown`.
     pub fn trigger_shutdown(&self) {
         let already = {
             let _guard = self.jobs.lock().unwrap();
@@ -96,6 +146,8 @@ impl Agent {
         };
         self.work.notify_all();
         if !already {
+            self.sockets.stop_all();
+            self.daemons.stop_all();
             self.system.on_shutdown();
         }
     }
@@ -152,6 +204,66 @@ impl Agent {
             }
             SyncClock { host_unix_ns } => {
                 return power::sync_clock(self.system.as_ref(), *host_unix_ns);
+            }
+            ConfigureMount {
+                tag,
+                guest_path,
+                readonly,
+            } => {
+                return bootstrap::configure_mount(
+                    self.bootstrap.as_ref(),
+                    &self.mounts,
+                    tag,
+                    guest_path,
+                    *readonly,
+                );
+            }
+            ConfigureNetwork {
+                mtu,
+                nameservers,
+                search_domains,
+            } => {
+                return bootstrap::configure_network(
+                    self.bootstrap.as_ref(),
+                    *mtu,
+                    nameservers,
+                    search_domains,
+                );
+            }
+            EnableRosetta { binfmt_path } => {
+                return bootstrap::enable_rosetta(self.bootstrap.as_ref(), binfmt_path);
+            }
+            VerifyOwner { expected_token } => {
+                return bootstrap::verify_owner(self.bootstrap.as_ref(), expected_token);
+            }
+            DaemonStart {
+                kind,
+                socket_path,
+                data_root,
+                args,
+            } => {
+                return self.daemons.start(*kind, socket_path, data_root, args);
+            }
+            DaemonStatus { kind } => return self.daemons.status(*kind),
+            DaemonQuiesce { kind, timeout_ms } => return self.daemons.quiesce(*kind, *timeout_ms),
+            ExposeUnixSocket {
+                guest_path,
+                vsock_port,
+                mode,
+            } => return self.sockets.expose(guest_path, *vsock_port, *mode),
+            MountUnixSocket {
+                guest_path,
+                vsock_port,
+                mode,
+            } => return self.sockets.mount(guest_path, *vsock_port, *mode),
+            RemoveSocket { guest_path } => return self.sockets.remove(guest_path),
+            InvalidatePaths { mount_tag, paths } => {
+                return fs_notify::invalidate_paths(
+                    self.fs_notify.as_ref(),
+                    &self.mounts,
+                    mount_tag,
+                    paths,
+                );
             }
             Hello { .. } => return Response::Invalid {},
             Start { handle, .. }

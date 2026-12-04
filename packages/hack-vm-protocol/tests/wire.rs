@@ -509,3 +509,500 @@ fn v2_capabilities_version_negotiation_and_bounds() {
     );
     assert_eq!(format!("{:?}", Response::ShuttingDown {}), "ShuttingDown");
 }
+
+#[test]
+fn v2_control_plane_roundtrip_and_required_capabilities() {
+    assert_eq!(
+        ALL_CAPABILITIES,
+        CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY
+    );
+
+    let requests = [
+        (
+            Request::ConfigureMount {
+                tag: "hack-engine".into(),
+                guest_path: "/opt/hack-engine".into(),
+                readonly: true,
+            },
+            CAP_BOOTSTRAP,
+            13u8,
+            "ConfigureMount",
+        ),
+        (
+            Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec!["1.1.1.1".into(), "2606:4700:4700::1111".into()],
+                search_domains: vec!["hack.internal".into(), "svc.local.".into()],
+            },
+            CAP_BOOTSTRAP,
+            14u8,
+            "ConfigureNetwork",
+        ),
+        (
+            Request::EnableRosetta {
+                binfmt_path: "/mnt/rosetta/rosetta".into(),
+            },
+            CAP_BOOTSTRAP,
+            15u8,
+            "EnableRosetta",
+        ),
+        (
+            Request::VerifyOwner {
+                expected_token: "owner-secret-token-abc123".into(),
+            },
+            CAP_BOOTSTRAP,
+            16u8,
+            "VerifyOwner",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Dockerd,
+                socket_path: "/run/hack-local/docker.sock".into(),
+                data_root: "/var/lib/docker".into(),
+                args: vec!["--bridge=none".into(), "--log-level=warn".into()],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Containerd,
+                socket_path: "/run/containerd/containerd.sock".into(),
+                data_root: "/var/lib/containerd".into(),
+                args: vec![],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStart {
+                kind: DaemonKind::Buildkitd,
+                socket_path: "/run/buildkit/buildkitd.sock".into(),
+                data_root: "/var/lib/buildkit".into(),
+                args: vec!["--oci-worker=true".into()],
+            },
+            CAP_DAEMON,
+            17u8,
+            "DaemonStart",
+        ),
+        (
+            Request::DaemonStatus {
+                kind: DaemonKind::Dockerd,
+            },
+            CAP_DAEMON,
+            18u8,
+            "DaemonStatus",
+        ),
+        (
+            Request::DaemonQuiesce {
+                kind: DaemonKind::Buildkitd,
+                timeout_ms: 30_000,
+            },
+            CAP_DAEMON,
+            19u8,
+            "DaemonQuiesce",
+        ),
+        (
+            Request::ExposeUnixSocket {
+                guest_path: "/run/hack-local/docker.sock".into(),
+                vsock_port: 2375,
+                mode: 0o600,
+            },
+            CAP_SOCKETS,
+            20u8,
+            "ExposeUnixSocket",
+        ),
+        (
+            Request::MountUnixSocket {
+                guest_path: "/run/hack-local/host.sock".into(),
+                vsock_port: 5000,
+                mode: 0o660,
+            },
+            CAP_SOCKETS,
+            21u8,
+            "MountUnixSocket",
+        ),
+        (
+            Request::RemoveSocket {
+                guest_path: "/run/hack-local/host.sock".into(),
+            },
+            CAP_SOCKETS,
+            22u8,
+            "RemoveSocket",
+        ),
+        (
+            Request::InvalidatePaths {
+                mount_tag: "workspace_0".into(),
+                paths: vec!["src/main.rs".into(), "dir/a..b/file.txt".into(), ".".into()],
+            },
+            CAP_FS_NOTIFY,
+            23u8,
+            "InvalidatePaths",
+        ),
+    ];
+
+    for (req, expected_cap, expected_opcode, expected_debug) in requests {
+        assert_eq!(req.required_capability(), expected_cap);
+        assert_eq!(format!("{req:?}"), expected_debug);
+        let wire = encoded(&req);
+        assert_eq!(wire[4], 1);
+        assert_eq!(wire[5], expected_opcode);
+        check(req);
+    }
+
+    let responses = [
+        (
+            Response::BootstrapOk {
+                detail: "mounted".into(),
+            },
+            20u8,
+            "BootstrapOk",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Stopped,
+                pid: 0,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Starting,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Running,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::DaemonState {
+                state: DaemonLifecycle::Quiescing,
+                pid: 42,
+            },
+            21u8,
+            "DaemonState",
+        ),
+        (
+            Response::SocketReady {
+                guest_path: "/run/hack-local/docker.sock".into(),
+                mode: 0o770,
+            },
+            22u8,
+            "SocketReady",
+        ),
+        (Response::Invalidated { count: 3 }, 23u8, "Invalidated"),
+    ];
+
+    for (resp, expected_opcode, expected_debug) in responses {
+        assert_eq!(format!("{resp:?}"), expected_debug);
+        let wire = encoded(&resp);
+        assert_eq!(wire[4], 2);
+        assert_eq!(wire[5], expected_opcode);
+        check(resp);
+    }
+}
+
+#[test]
+fn v2_control_plane_rejects_malformed_and_boundary_inputs() {
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    // 1. ConfigureMount bounds.
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "".into(),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "bad/tag".into(),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "a".repeat(65),
+            guest_path: "/mnt/a".into(),
+            readonly: false,
+        },
+        Error::Size,
+    );
+    refuses_req(
+        &Request::ConfigureMount {
+            tag: "valid".into(),
+            guest_path: "relative/path".into(),
+            readonly: false,
+        },
+        Error::Invalid,
+    );
+
+    // 2. ConfigureNetwork MTU, IP, and domain bounds (encode & decode).
+    for bad_mtu in [0u16, 68, 575] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: bad_mtu,
+                nameservers: vec![],
+                search_domains: vec![],
+            },
+            Error::Invalid,
+        );
+        let mut frame = encoded(&Request::ConfigureNetwork {
+            mtu: 576,
+            nameservers: vec![],
+            search_domains: vec![],
+        });
+        frame[11..13].copy_from_slice(&bad_mtu.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+    check(Request::ConfigureNetwork {
+        mtu: 576,
+        nameservers: vec![],
+        search_domains: vec![],
+    });
+    check(Request::ConfigureNetwork {
+        mtu: 65535,
+        nameservers: vec!["8.8.8.8".into(); 8],
+        search_domains: vec!["a.example".into(); 8],
+    });
+    refuses_req(
+        &Request::ConfigureNetwork {
+            mtu: 1500,
+            nameservers: vec!["1.1.1.1".into(); 9],
+            search_domains: vec![],
+        },
+        Error::Size,
+    );
+    for bad_ip in ["", "not-an-ip", "1.1.1.1\nnameserver 2.2.2.2", "1.1.1.1:53"] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec![bad_ip.into()],
+                search_domains: vec![],
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::ConfigureNetwork {
+            mtu: 1500,
+            nameservers: vec![],
+            search_domains: vec!["a.example".into(); 9],
+        },
+        Error::Size,
+    );
+    for bad_domain in [
+        "",
+        ".",
+        "..",
+        "-bad.example",
+        "bad-.example",
+        "a..b.example",
+        "bad domain",
+        "bad\nnameserver 9.9.9.9",
+        &"a".repeat(64),
+    ] {
+        refuses_req(
+            &Request::ConfigureNetwork {
+                mtu: 1500,
+                nameservers: vec![],
+                search_domains: vec![bad_domain.into()],
+            },
+            Error::Invalid,
+        );
+    }
+
+    // 3. EnableRosetta and VerifyOwner bounds.
+    for bad_path in [
+        "mnt/rosetta",
+        "/mnt/rosetta:bad",
+        "/mnt/rosetta\nfoo",
+        "/mnt/../etc/passwd",
+    ] {
+        refuses_req(
+            &Request::EnableRosetta {
+                binfmt_path: bad_path.into(),
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "".into(),
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "line1\nline2".into(),
+        },
+        Error::Invalid,
+    );
+    refuses_req(
+        &Request::VerifyOwner {
+            expected_token: "x".repeat(129),
+        },
+        Error::Size,
+    );
+
+    // 4. DaemonKind / DaemonLifecycle wire code bounds and DaemonArgs limit.
+    let mut status_frame = encoded(&Request::DaemonStatus {
+        kind: DaemonKind::Dockerd,
+    });
+    for bad_kind in [0u8, 4, 255] {
+        status_frame[11] = bad_kind;
+        assert_eq!(
+            read_frame::<Request>(&status_frame[..]),
+            Err(Error::Invalid)
+        );
+    }
+    let mut state_frame = encoded(&Response::DaemonState {
+        state: DaemonLifecycle::Running,
+        pid: 100,
+    });
+    for bad_state in [0u8, 5, 255] {
+        state_frame[11] = bad_state;
+        assert_eq!(
+            read_frame::<Response>(&state_frame[..]),
+            Err(Error::Invalid)
+        );
+    }
+    refuses_req(
+        &Request::DaemonStart {
+            kind: DaemonKind::Dockerd,
+            socket_path: "/run/docker.sock".into(),
+            data_root: "/var/lib/docker".into(),
+            args: vec!["--flag".into(); 129],
+        },
+        Error::Size,
+    );
+
+    // 5. Socket FileMode (0o600..=0o770, never world-accessible) and VsockPort bounds.
+    for good_mode in [0o600u32, 0o640, 0o660, 0o700, 0o750, 0o770] {
+        check(Request::ExposeUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: good_mode,
+        });
+        check(Request::MountUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: good_mode,
+        });
+        check(Response::SocketReady {
+            guest_path: "/run/s.sock".into(),
+            mode: good_mode,
+        });
+    }
+    for bad_mode in [
+        0u32, 0o400, 0o500, 0o602, 0o604, 0o606, 0o644, 0o666, 0o755, 0o775, 0o777, 0o1770, 0o4600,
+    ] {
+        refuses_req(
+            &Request::ExposeUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: 1024,
+                mode: bad_mode,
+            },
+            Error::Invalid,
+        );
+        refuses_req(
+            &Request::MountUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: 1024,
+                mode: bad_mode,
+            },
+            Error::Invalid,
+        );
+        assert_eq!(
+            write_frame(
+                Vec::new(),
+                1,
+                true,
+                &Response::SocketReady {
+                    guest_path: "/run/s.sock".into(),
+                    mode: bad_mode,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+        // Verify decode also refuses corrupted wire mode bytes.
+        let mut frame = encoded(&Request::MountUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: 0o600,
+        });
+        let mode_offset = frame.len() - 4;
+        frame[mode_offset..].copy_from_slice(&bad_mode.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+    for bad_port in [0u32, u32::MAX] {
+        refuses_req(
+            &Request::ExposeUnixSocket {
+                guest_path: "/run/s.sock".into(),
+                vsock_port: bad_port,
+                mode: 0o600,
+            },
+            Error::Invalid,
+        );
+        let mut frame = encoded(&Request::ExposeUnixSocket {
+            guest_path: "/run/s.sock".into(),
+            vsock_port: 1024,
+            mode: 0o600,
+        });
+        let port_offset = frame.len() - 8;
+        frame[port_offset..port_offset + 4].copy_from_slice(&bad_port.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&frame[..]), Err(Error::Invalid));
+    }
+
+    // 6. InvalidatePaths rejects traversal, absolute paths, NUL bytes, and oversized lists.
+    for bad_rel in [
+        "",
+        "/etc/passwd",
+        "..",
+        "../secret",
+        "a/../b",
+        "a/b/..",
+        "a\0b",
+    ] {
+        refuses_req(
+            &Request::InvalidatePaths {
+                mount_tag: "work".into(),
+                paths: vec![bad_rel.into()],
+            },
+            Error::Invalid,
+        );
+    }
+    refuses_req(
+        &Request::InvalidatePaths {
+            mount_tag: "work".into(),
+            paths: vec!["a".into(); 129],
+        },
+        Error::Size,
+    );
+    // Corrupt valid InvalidatePaths path on wire to contain ".." and verify decode rejects it.
+    let mut inv = encoded(&Request::InvalidatePaths {
+        mount_tag: "work".into(),
+        paths: vec!["ab".into()],
+    });
+    let len = inv.len();
+    inv[len - 2] = b'.';
+    inv[len - 1] = b'.';
+    assert_eq!(read_frame::<Request>(&inv[..]), Err(Error::Invalid));
+}

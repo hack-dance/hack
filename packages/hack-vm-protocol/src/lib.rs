@@ -21,6 +21,9 @@ pub const CAP_MEMORY: u64 = 1 << 3;
 pub const CAP_POWER: u64 = 1 << 4;
 /// Host filesystem event notifications to guest invalidation.
 pub const CAP_FS_NOTIFY: u64 = 1 << 5;
+/// Bitmask of all implemented v2 capabilities.
+pub const ALL_CAPABILITIES: u64 =
+    CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -127,6 +130,28 @@ pub enum Signal {
 pub enum Stream {
     Stdout,
     Stderr,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Supported container runtime daemon kinds (`CAP_DAEMON`).
+pub enum DaemonKind {
+    /// Docker engine daemon (`dockerd`).
+    Dockerd,
+    /// containerd runtime daemon (`containerd`).
+    Containerd,
+    /// BuildKit builder daemon (`buildkitd`).
+    Buildkitd,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Observed lifecycle state of a managed guest daemon (`CAP_DAEMON`).
+pub enum DaemonLifecycle {
+    /// No active daemon process is running.
+    Stopped,
+    /// Daemon process spawned and awaiting readiness.
+    Starting,
+    /// Daemon process is alive and its control socket is ready.
+    Running,
+    /// Graceful termination has been initiated and shutdown is in progress.
+    Quiescing,
 }
 
 /// Wire implementations are sealed; field limits apply before allocation.
@@ -269,6 +294,69 @@ macro_rules! field_doc {
     (guest_unix_ns) => {
         "Guest wall clock in Unix nanoseconds after synchronization."
     };
+    (tag) => {
+        "Virtiofs mount tag."
+    };
+    (guest_path) => {
+        "Absolute guest filesystem path."
+    };
+    (readonly) => {
+        "True when the mount must be read-only."
+    };
+    (mtu) => {
+        "Network interface MTU in bytes (576..=65535)."
+    };
+    (nameservers) => {
+        "Ordered list of DNS nameserver IP addresses."
+    };
+    (search_domains) => {
+        "Ordered list of DNS search domains."
+    };
+    (binfmt_path) => {
+        "Absolute guest path to the Rosetta x86_64 translator binary."
+    };
+    (expected_token) => {
+        "Expected guest owner token value."
+    };
+    (detail) => {
+        "Short bounded bootstrap status detail."
+    };
+    (kind) => {
+        "Container runtime daemon kind."
+    };
+    (socket_path) => {
+        "Absolute guest Unix socket path for the daemon."
+    };
+    (data_root) => {
+        "Absolute guest state/data root directory for the daemon."
+    };
+    (args) => {
+        "Additional discrete command-line arguments for the daemon."
+    };
+    (timeout_ms) => {
+        "Graceful quiesce wait budget in milliseconds."
+    };
+    (state) => {
+        "Observed daemon lifecycle state."
+    };
+    (pid) => {
+        "Observed guest daemon PID (0 when stopped)."
+    };
+    (vsock_port) => {
+        "Vsock port number (1..=u32::MAX-1)."
+    };
+    (mode) => {
+        "Unix socket file permission bits (0o600..=0o770, never world-accessible)."
+    };
+    (mount_tag) => {
+        "Virtiofs mount tag whose dentries should be revalidated."
+    };
+    (paths) => {
+        "Relative paths under the mount root to invalidate (no '..' or NUL)."
+    };
+    (count) => {
+        "Number of paths successfully revalidated/invalidated."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -320,7 +408,29 @@ messages!(Request,1;
     /// Flush buffers and initiate graceful guest-agent shutdown (v2, requires `CAP_POWER`).
     11=>Shutdown{sync_first:Flag},
     /// Synchronize guest `CLOCK_REALTIME` to host Unix nanoseconds (v2, requires `CAP_POWER`).
-    12=>SyncClock{host_unix_ns:U64}
+    12=>SyncClock{host_unix_ns:U64},
+    /// Mount a virtiofs share at `guest_path` (v2, requires `CAP_BOOTSTRAP`).
+    13=>ConfigureMount{tag:MountTag,guest_path:Directory,readonly:Flag},
+    /// Configure guest network MTU and `/etc/resolv.conf` (v2, requires `CAP_BOOTSTRAP`).
+    14=>ConfigureNetwork{mtu:Mtu,nameservers:Nameservers,search_domains:SearchDomains},
+    /// Register Rosetta x86_64 ELF translation via `binfmt_misc` (v2, requires `CAP_BOOTSTRAP`).
+    15=>EnableRosetta{binfmt_path:BinfmtPath},
+    /// Verify the guest owner token matches `expected_token` (v2, requires `CAP_BOOTSTRAP`).
+    16=>VerifyOwner{expected_token:OwnerToken},
+    /// Start a managed container runtime daemon without a shell (v2, requires `CAP_DAEMON`).
+    17=>DaemonStart{kind:DaemonKindCode,socket_path:Directory,data_root:Directory,args:DaemonArgs},
+    /// Query lifecycle state and PID of a managed daemon (v2, requires `CAP_DAEMON`).
+    18=>DaemonStatus{kind:DaemonKindCode},
+    /// Gracefully stop and quiesce a managed daemon (v2, requires `CAP_DAEMON`).
+    19=>DaemonQuiesce{kind:DaemonKindCode,timeout_ms:U32},
+    /// Expose a guest Unix socket to the host over a vsock port (v2, requires `CAP_SOCKETS`).
+    20=>ExposeUnixSocket{guest_path:Directory,vsock_port:VsockPort,mode:FileMode},
+    /// Mount a host vsock service as a guest Unix socket with exact mode (v2, requires `CAP_SOCKETS`).
+    21=>MountUnixSocket{guest_path:Directory,vsock_port:VsockPort,mode:FileMode},
+    /// Stop and remove a bridged Unix socket (v2, requires `CAP_SOCKETS`).
+    22=>RemoveSocket{guest_path:Directory},
+    /// Revalidate/invalidate guest dentries for changed paths under a mount (v2, requires `CAP_FS_NOTIFY`).
+    23=>InvalidatePaths{mount_tag:MountTag,paths:PathList}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -360,7 +470,15 @@ messages!(Response,2;
     /// Guest agent accepted shutdown and is exiting gracefully (v2, `CAP_POWER`).
     18=>ShuttingDown{},
     /// Guest `CLOCK_REALTIME` value after synchronization (v2, `CAP_POWER`).
-    19=>ClockSynced{guest_unix_ns:U64}
+    19=>ClockSynced{guest_unix_ns:U64},
+    /// Guest bootstrap configuration step succeeded (v2, `CAP_BOOTSTRAP`).
+    20=>BootstrapOk{detail:Text<128>},
+    /// Observed daemon lifecycle state and PID (v2, `CAP_DAEMON`).
+    21=>DaemonState{state:DaemonLifecycleCode,pid:U32},
+    /// Guest Unix socket bridge is active with exact validated mode (v2, `CAP_SOCKETS`).
+    22=>SocketReady{guest_path:Directory,mode:FileMode},
+    /// Guest dentry invalidation count (v2, `CAP_FS_NOTIFY`).
+    23=>Invalidated{count:U32}
 );
 
 impl Request {
@@ -377,6 +495,17 @@ impl Request {
             | Self::List {} => 0,
             Self::MemoryStats {} | Self::MemoryReclaim { .. } => CAP_MEMORY,
             Self::Shutdown { .. } | Self::SyncClock { .. } => CAP_POWER,
+            Self::ConfigureMount { .. }
+            | Self::ConfigureNetwork { .. }
+            | Self::EnableRosetta { .. }
+            | Self::VerifyOwner { .. } => CAP_BOOTSTRAP,
+            Self::DaemonStart { .. } | Self::DaemonStatus { .. } | Self::DaemonQuiesce { .. } => {
+                CAP_DAEMON
+            }
+            Self::ExposeUnixSocket { .. }
+            | Self::MountUnixSocket { .. }
+            | Self::RemoveSocket { .. } => CAP_SOCKETS,
+            Self::InvalidatePaths { .. } => CAP_FS_NOTIFY,
         }
     }
 }

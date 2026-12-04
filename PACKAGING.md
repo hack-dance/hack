@@ -136,6 +136,8 @@ Environment overrides:
 - `HACK_INSTALL_VERSION`: override version (top-level installer)
 - `HACK_RELEASE_BASE_URL`: override the archive download base URL (top-level installer).
   The digest never comes from this URL.
+- `TMPDIR`: where the top-level installer keeps its download and extraction scratch
+  (`/tmp` when unset), on Linux and macOS alike. The scratch is removed on exit.
 - `HACK_INSTALL_SHA256`: the expected archive SHA-256 (top-level installer); overrides
   the digest written into the installer.
 
@@ -143,7 +145,9 @@ Archive verification (top-level installer, `scripts/installer/stable-download.ts
 the archive is checked before it is unpacked, against `HACK_INSTALL_SHA256`, else the
 digest rendered into the installer, else `hack-<version>-SHA256SUMS` from the official
 release. The release workflow renders the installers and that checksum file once, in
-its publish job, from all four final archives. A local `bun run build:release` pins
+its publish job, from all four final archives, and then checks the folder it is about
+to publish (`scripts/installer/check-stable-release-assets.ts`). A `stable-dry-run` runs
+the same download, render and check steps on the dry-run archives and publishes nothing. A local `bun run build:release` pins
 only the archive it built. The `SHA256SUMS` inside the archive lists the payload files
 and cannot vouch for the archive itself.
 

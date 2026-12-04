@@ -186,6 +186,13 @@ impl ExecutionContext {
         values.push(("HACK_RUNTIME_BACKEND".into(), backend.into()));
         Self::from_values(&values)
     }
+    /// The context `hack config adopt` runs in from the app: the Compose
+    /// backend the converter needs, and only controlled `PATH` directories,
+    /// so a directory another account can write never chooses the `docker`
+    /// it runs (the preview's checked reads already drop them).
+    pub fn for_conversion(&self) -> Result<Self, String> {
+        self.with_controlled_path()?.with_backend("compose")
+    }
     /// The same context with `PATH` reduced to directories no other user can
     /// change; with none left, the context's system default PATH applies.
     pub fn with_controlled_path(&self) -> Result<Self, String> {

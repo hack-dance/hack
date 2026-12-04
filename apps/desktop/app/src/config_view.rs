@@ -373,11 +373,17 @@ fn save_blocked_by_discovery(root: &Path, open: &Path) -> Option<String> {
         return Some(format!("{conflict} Nothing was saved."));
     }
     let files: Vec<PathBuf> = candidates(root).into_iter().map(|(file, _)| file).collect();
-    // With nothing on disk, the open file may be recreated only if it is
-    // still where discovery looks (the project folder can have moved).
-    let active = match files.iter().find(|file| file.is_file()) {
-        Some(active) => active.clone(),
-        None if files.iter().any(|file| file == open) => return None,
+    // The open file may be written (or recreated) while it is still where
+    // discovery looks and nothing ahead of it exists: a lower fallback on
+    // disk doesn't matter, since the written file comes first again. The
+    // project folder can also have moved, leaving the open file out.
+    let rank = files.iter().position(|file| file == open);
+    let active_rank = files.iter().position(|file| file.is_file());
+    if rank.is_some() && active_rank.is_none_or(|active| Some(active) >= rank) {
+        return None;
+    }
+    let active = match active_rank {
+        Some(active) => files[active].clone(),
         None => files
             .iter()
             .find(|file| file.ends_with(CONFIG_FILE))?
@@ -2759,8 +2765,12 @@ mod tests {
             why.starts_with(".hack/hack.config.json now comes first"),
             "{why}"
         );
+        // A deleted hack.config.json can be recreated even with hack.toml
+        // still there: written, it comes first again.
+        let json = root.join(".hack/hack.config.json");
+        std::fs::remove_file(&json).unwrap();
+        assert_eq!(save_blocked_by_discovery(&root, &json), None);
         // A deleted file with nothing ahead of it can be recreated.
-        std::fs::remove_file(root.join(".hack/hack.config.json")).unwrap();
         std::fs::remove_file(&toml).unwrap();
         assert_eq!(save_blocked_by_discovery(&root, &toml), None);
         // The project folder moved: .dev's config isn't where the CLI looks.

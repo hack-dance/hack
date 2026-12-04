@@ -10,6 +10,7 @@ use hack_config_compiler::{
         Source, SourceMode, Workload, WorktreePolicy,
     },
     process::{Entrypoint, Restart, ShutdownSignal},
+    routing::{HttpProtocol, OpenPreferenceOrigin, RoutingResolution},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -153,6 +154,125 @@ fn refused() -> CandidateError {
         "native_graph_subset",
         "Native graph adapter requires images, exec readiness and a closed source, storage or two-owned-bridge intent; mixed source/storage/topology, acquisition, other mounts, external networks, routing, endpoints, host effects and automatic restart remain unsupported; values omitted.",
     )
+}
+
+/// One HTTP route of a native-format project, in the same reviewed form the
+/// Compose-format graph publishes: canonical hostnames and the service's port.
+///
+/// This is intent only. It claims no slot, publication, readiness or HTTPS
+/// lease, and [`compile`] and [`review`] still refuse a project that sets
+/// `routes`: no native graph owner publishes a route yet, and a start whose
+/// host never answers is worse than the refusal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteIntent {
+    /// The selected service that serves the route.
+    pub service: String,
+    pub routing: super::RoutingPlan,
+}
+
+/// Lower the compiler's resolved routing into the one route shape the native
+/// graph will publish first: exactly one `routes.http` entry, on the project
+/// hostname, to a plain-HTTP port of a selected service, on an HTTPS origin
+/// with the default port.
+///
+/// `Ok(None)` means the project declares no routing at all. Every other shape
+/// refuses with `native_graph_subset`: more than one route, another hostname,
+/// an alias (authored or derived from `oauth`), an `open` preference (authored
+/// or worktree-local), a branch instance, an HTTPS upstream, an inactive or job
+/// target, or a missing resolution.
+///
+/// `plan` and `resolution` must come from the same compiler call, as
+/// [`review_route`] supplies them. The checks catch a pair that disagrees on
+/// the route's name, service, port, protocol or hostname kind, but two plans
+/// that differ only in their project origin accept each other's resolution;
+/// the caller's review identity binds that. Pure: no provider, DNS or TLS effect.
+pub fn route_intent(
+    plan: &Plan,
+    resolution: Option<&RoutingResolution>,
+) -> Result<Option<RouteIntent>, CandidateError> {
+    let Some(routes) = &plan.routes else {
+        return if plan.open.is_some() || resolution.is_some() {
+            Err(refused())
+        } else {
+            Ok(None)
+        };
+    };
+    let resolution = resolution.ok_or_else(refused)?;
+    let (Some((name, authored)), Some((resolved_name, resolved))) =
+        (routes.http.iter().next(), resolution.routes.iter().next())
+    else {
+        return Err(refused());
+    };
+    if plan.open.is_some()
+        || routes.http.len() != 1
+        || resolution.routes.len() != 1
+        || name != resolved_name
+        || !routes.aliases.is_empty()
+        || routes.oauth_alias.is_some()
+        || !resolution.aliases.is_empty()
+        || resolution.oauth_alias.is_some()
+        || resolution.derived_oauth_alias.is_some()
+        || resolution.branch.is_some()
+        // A worktree-local `open` preference never reaches `plan.open`.
+        || !matches!(
+            resolution.open_preference_origin,
+            OpenPreferenceOrigin::Default
+        )
+        // Bind the hostname to the authored plan, not only to the resolution.
+        || authored.hostname != "project"
+        || !resolved.aliases.is_empty()
+        || !matches!(authored.protocol, HttpProtocol::Http)
+        || !matches!(resolved.protocol, HttpProtocol::Http)
+        || authored.service != resolved.service
+        || authored.port != resolved.port
+        || resolved.port == 0
+        || !plan.services.contains_key(&resolved.service)
+        || resolved.origin != resolution.project_origin
+    {
+        return Err(refused());
+    }
+    // An origin with a port, path, userinfo, wildcard or IP address is not a
+    // canonical DNS name, so the publication normalizer refuses it.
+    let host = resolved
+        .origin
+        .strip_prefix("https://")
+        .ok_or_else(refused)?;
+    if crate::provider::publication::normalize_hostname(host)
+        .ok()
+        .as_deref()
+        != Some(host)
+    {
+        return Err(refused());
+    }
+    Ok(Some(RouteIntent {
+        service: resolved.service.clone(),
+        routing: super::RoutingPlan {
+            hostnames: vec![host.to_owned()],
+            port: resolved.port,
+        },
+    }))
+}
+
+/// Review the route a native-format request declares, through the owning
+/// compiler, without acquiring private values. Planning failures and every
+/// unsupported shape refuse; see [`route_intent`].
+pub fn review_route(
+    request: &[u8],
+    profiles: &[String],
+) -> Result<Option<RouteIntent>, CandidateError> {
+    let PlanResult::Success {
+        plan,
+        routing_resolution,
+        ..
+    } = hack_config_compiler::environment::plan(request, profiles)
+    else {
+        return Err(CandidateError::new(
+            "native_graph_compile",
+            "Native compiler metadata planning failed; values omitted.",
+        ));
+    };
+    route_intent(&plan, routing_resolution.as_deref())
 }
 
 fn private_refused() -> CandidateError {

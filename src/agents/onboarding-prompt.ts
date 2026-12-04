@@ -280,7 +280,7 @@ function renderIntro(opts: { readonly mode: OnboardingMode }): string[] {
       ? "Your goal: make the requested local development workflow work with Hack and verify it. Full containerization, backing-services-only, or toolchain-only adoption are all valid."
       : "Your goal: complete the requested parts of this project's Hack setup and verify the chosen container and host workflows.";
   return [
-    "You are a coding agent setting this repository up to run with the hack CLI (local-first runtime orchestration: compose, DNS/TLS, logs, env).",
+    "You are a coding agent setting this repository up to run with the hack CLI (local-first runtime orchestration: services on the Compose or native engine, project config in `.hack/`, managed env, routed HTTPS URLs, logs).",
     goal,
     "Use the phases relevant to the requested scope; infer routine details from existing config and ask only for unresolved blockers. Prefer `hack` commands over raw `docker` / `docker compose`. Run `hack help <cmd>` when unsure about flags.",
   ];

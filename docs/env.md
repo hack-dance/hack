@@ -209,6 +209,41 @@ values:
 
 Plaintext values are written as scalars. Secret values are written as `{ secure: ... }`.
 
+### External secret references
+
+A value can also be a reference to a secret that lives in an outside secret
+store. The layer holds the pointer; the secret itself is never written to the
+file:
+
+```yaml
+values:
+  api:
+    SERVICE_TOKEN:
+      ref: op://example-vault/example-item/token
+```
+
+- The form is `{ ref: <provider>:<reference> }` and nothing else in the object.
+  The provider is a lowercase name such as `op`. The reference is one printable
+  line of at most 1,024 bytes. A value is a scalar, a `secure` value or a `ref`,
+  never two of them. References work in `version: 1` and `version: 2` layers and
+  need no project key.
+- Hack treats a reference as a secret everywhere it reports on values.
+- **This version records references but does not resolve them yet.** Any
+  command that loads the project's env values stops with
+  `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
+  variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
+  `hack env get`, `hack env exec`, `hack env materialize` and host commands.
+  It stops before it reads a key, starts a process or writes a file. Unattended
+  start does not start such a project. The message names each variable and its
+  provider, never the reference. To run now, give the variable a value on this
+  machine with `hack env set --local KEY`; the machine-local value wins and the
+  shared reference stays in the file.
+- Commands that only read the env files never resolve a reference and start no
+  provider program: `hack env list` (it shows `<external:provider>` with
+  `--show-values`, and an `external` field with `--json`), `hack env explain`,
+  the env checks in `hack doctor`, and project metadata. A reference can name a
+  vault or an item, so only `hack env explain KEY` prints the reference itself.
+
 A layer that holds secrets written under a v2 project key has `version: 2` and an
 `id`:
 
@@ -673,8 +708,10 @@ hack env explain GITHUB_TOKEN --env runner --service installer --target compose
 ```
 
 `hack env explain` never prints the value. It reports availability, secret classification,
+how the winning entry is stored (`kind`: `plain`, `encrypted` or `external`),
 selected/effective scope, source file and precedence, and whether the value is delivered to host
-lifecycle code or Compose. Recreate just one service after an env change with:
+lifecycle code or Compose. For an [external secret reference](#external-secret-references) it also
+prints the reference. Recreate just one service after an env change with:
 
 ```bash
 hack env apply --service api --env qa

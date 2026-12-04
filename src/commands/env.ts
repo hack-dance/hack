@@ -100,11 +100,13 @@ import {
   listProjectEnvPlaintextEntries,
   materializeProjectEnv,
   PROJECT_ENV_OVERLAY_NAME_INVALID_MESSAGE,
+  type ProjectEnvExternalMode,
   type ProjectEnvKeySource,
   type ProjectEnvKeyState,
   type ProjectEnvOverlayEntry,
   ProjectEnvOverlayExistsError,
   type ProjectEnvResolvedMetadata,
+  ProjectEnvSourceUnavailableError,
   parseProjectEnvTarget,
   probeProjectEnvKey,
   projectEnvConfigExists,
@@ -282,6 +284,42 @@ const MODERN_LOCAL_PLAINTEXT_CLASSIFICATION = {
   portability: "local_only",
   shared_state: "compatibility_only",
 } as const;
+/**
+ * An external secret reference: the layer holds a pointer, the value stays
+ * with the provider, and no project key takes part.
+ */
+const MODERN_EXTERNAL_REFERENCE_CLASSIFICATION = {
+  trust_model: "external_secret_reference",
+  custody: "external_secret_provider",
+  portability: "portable_with_provider_access",
+  shared_state: "repo_managed_overlay",
+} as const;
+/** How one listed row is held: by a provider, under the project key, or as plain text. */
+function modernEnvRowClassification(opts: {
+  readonly external: boolean;
+  readonly secret: boolean;
+}):
+  | typeof MODERN_EXTERNAL_REFERENCE_CLASSIFICATION
+  | typeof MODERN_ENV_STATUS_CLASSIFICATION
+  | typeof MODERN_LOCAL_PLAINTEXT_CLASSIFICATION {
+  if (opts.external) {
+    return MODERN_EXTERNAL_REFERENCE_CLASSIFICATION;
+  }
+  return opts.secret
+    ? MODERN_ENV_STATUS_CLASSIFICATION
+    : MODERN_LOCAL_PLAINTEXT_CLASSIFICATION;
+}
+
+/** What `--show-values` prints for a row; a reference is shown by provider, never resolved. */
+function shownModernEnvValue(opts: {
+  readonly external: { readonly provider: string } | undefined;
+  readonly value: string | undefined;
+}): string {
+  return opts.external
+    ? `<external:${opts.external.provider}>`
+    : (opts.value ?? "");
+}
+
 const MODERN_LOCAL_SECRET_CLASSIFICATION = {
   trust_model: "local_secret_key",
   custody: "local_secret_key",
@@ -852,6 +890,12 @@ async function assertLegacyDotenvGitPrivate(opts: {
 async function loadModernProjectEnv(input: {
   readonly project: ProjectContext;
   readonly envName: string | null | undefined;
+  /**
+   * `omit` for a command that only shows env state (list, explain): an
+   * external reference is listed and never resolved. A command that hands
+   * values to a process leaves the default, which refuses.
+   */
+  readonly external?: ProjectEnvExternalMode;
 }): Promise<Awaited<ReturnType<typeof resolveProjectEnvConfig>>> {
   const serviceNames = await discoverComposeServiceNames({
     composeFile: input.project.composeFile,
@@ -861,6 +905,7 @@ async function loadModernProjectEnv(input: {
     projectDir: input.project.projectDir,
     envName: input.envName,
     serviceNames,
+    external: input.external,
   });
   // After a successful read, so a refusal stays one line.
   await reportLooseEnvLayerModes({ projectDir: input.project.projectDir });
@@ -1215,7 +1260,19 @@ const handleEnvGet: CommandHandlerFor<typeof getSpec> = async ({
     serviceNames,
     scope,
     key,
+  }).catch((error: unknown) => {
+    if (error instanceof ProjectEnvSourceUnavailableError) {
+      // This command's other failures share one fixed text. This one names
+      // only the variable and its provider, and says what to do, so it is
+      // reported as it is; stdout stays empty.
+      return error;
+    }
+    throw error;
   });
+  if (modern instanceof ProjectEnvSourceUnavailableError) {
+    process.stderr.write(`${modern.code}: ${modern.message}\n`);
+    return 1;
+  }
   const value =
     modern === null
       ? await resolveHackEnvValue({
@@ -1337,7 +1394,7 @@ const handleEnvList: CommandHandlerFor<typeof listSpec> = async ({
   });
 
   const revealedModern = showSecrets
-    ? await loadModernProjectEnv({ project, envName })
+    ? await loadModernProjectEnv({ project, envName, external: "omit" })
     : null;
   const withPlaintext = showSecrets
     ? null
@@ -1445,7 +1502,11 @@ const handleEnvList: CommandHandlerFor<typeof listSpec> = async ({
     });
     await display.section("Resolved env vars");
     for (const [key, entry] of Object.entries(selectedMetadata)) {
-      const value = showSecrets ? `\t${envValues[key] ?? ""}` : "";
+      const shown = shownModernEnvValue({
+        external: entry.external,
+        value: envValues[key],
+      });
+      const value = showSecrets ? `\t${shown}` : "";
       process.stdout.write(
         `${key}\t${entry.scope}\tset\t${sourceFiles[key] ?? "unknown"}${value}\n`
       );
@@ -1560,6 +1621,13 @@ type EnvExplainPayload = {
   readonly key: string;
   readonly available: boolean;
   readonly secret: boolean;
+  /**
+   * How the winning entry is stored in an env layer; `null` when the key is
+   * not available. Absent for the legacy env contract, which has no layers.
+   */
+  readonly kind?: "plain" | "encrypted" | "external" | null;
+  /** Present only for an external reference: stored text, never a value. */
+  readonly external?: { readonly provider: string; readonly ref: string };
   readonly format: "project_env_config_v1" | "legacy_env_contract";
   readonly environment: string | null;
   readonly requested_scope: string;
@@ -1580,6 +1648,10 @@ function renderEnvExplain(payload: EnvExplainPayload, json: boolean): void {
       `key\t${payload.key}`,
       `available\t${payload.available ? "yes" : "no"}`,
       `secret\t${payload.secret ? "yes" : "no"}`,
+      ...(payload.kind === undefined
+        ? []
+        : [`kind\t${payload.kind ?? "none"}`]),
+      ...(payload.external ? [`reference\t${payload.external.ref}`] : []),
       `environment\t${payload.environment ?? "base"}`,
       `requested_scope\t${payload.requested_scope}`,
       `effective_scope\t${payload.effective_scope ?? "none"}`,
@@ -1589,6 +1661,20 @@ function renderEnvExplain(payload: EnvExplainPayload, json: boolean): void {
       `precedence\t${payload.precedence.join(" -> ") || "none"}`,
     ].join("\n")}\n`
   );
+}
+
+function explainStoredKind(
+  metadata:
+    | { readonly secret: boolean; readonly external?: unknown }
+    | undefined
+): "plain" | "encrypted" | "external" | null {
+  if (!metadata) {
+    return null;
+  }
+  if (metadata.external) {
+    return "external";
+  }
+  return metadata.secret ? "encrypted" : "plain";
 }
 
 function resolveEnvExplainDelivery(opts: {
@@ -1606,6 +1692,20 @@ async function findModernEnvSourceFile(opts: {
   readonly scope: string;
   readonly key: string;
 }): Promise<string | null> {
+  return (await findModernEnvWinner(opts))?.file ?? null;
+}
+
+type ModernEnvWinner = {
+  readonly file: string;
+  /** The stored external reference text, when the winning entry is one. */
+  readonly reference: string | null;
+};
+
+async function findModernEnvWinner(opts: {
+  readonly files: readonly string[];
+  readonly scope: string;
+  readonly key: string;
+}): Promise<ModernEnvWinner | null> {
   for (const file of [...opts.files].reverse()) {
     const text = await readTextFile(file);
     if (!text) {
@@ -1615,10 +1715,17 @@ async function findModernEnvSourceFile(opts: {
       const parsed: unknown = YAML.parse(text);
       const values = isRecord(parsed) ? parsed.values : undefined;
       const scopes = isRecord(values) ? values : undefined;
-      const scope =
-        scopes && isRecord(scopes[opts.scope]) ? scopes[opts.scope] : null;
+      const candidate = scopes?.[opts.scope];
+      const scope = isRecord(candidate) ? candidate : null;
       if (scope && Object.hasOwn(scope, opts.key)) {
-        return file;
+        const stored = scope[opts.key];
+        return {
+          file,
+          reference:
+            isRecord(stored) && typeof stored.ref === "string"
+              ? stored.ref
+              : null,
+        };
       }
     } catch {
       // The resolver already reports malformed env files; explanation stays redacted and best-effort.
@@ -1641,18 +1748,27 @@ async function resolveModernEnvExplain(opts: {
       : opts.modern.effectiveMetadata
   )[opts.scope]?.[opts.key];
   const effectiveScope = metadata?.scope ?? null;
-  const sourceFile =
+  const winner =
     effectiveScope === null
       ? null
-      : await findModernEnvSourceFile({
+      : await findModernEnvWinner({
           files: opts.modern.files,
           scope: effectiveScope,
           key: opts.key,
         });
+  const sourceFile = winner?.file ?? null;
+  // Explain is the one view that shows the reference itself: it is what the
+  // reader needs to find the item, and it is stored text, never a value.
+  const external =
+    metadata?.external && winner?.reference
+      ? { provider: metadata.external.provider, ref: winner.reference }
+      : undefined;
   return {
     key: opts.key,
     available: metadata !== undefined,
     secret: metadata?.secret ?? false,
+    kind: explainStoredKind(metadata),
+    ...(external ? { external } : {}),
     format: "project_env_config_v1",
     environment: opts.modern.selection.effectiveEnv,
     requested_scope: opts.scope,
@@ -1687,7 +1803,11 @@ const handleEnvExplain: CommandHandlerFor<typeof explainSpec> = async ({
     projectOpt: args.options.project,
   });
   const projectName = await resolveProjectName(project);
-  const modern = await loadModernProjectEnv({ project, envName });
+  const modern = await loadModernProjectEnv({
+    project,
+    envName,
+    external: "omit",
+  });
   if (modern) {
     renderEnvExplain(
       await resolveModernEnvExplain({
@@ -1947,9 +2067,16 @@ function buildModernEnvJsonPayload(input: {
         resolvedValue?.scope && resolvedValue.scope !== "global"
           ? [resolvedValue.scope]
           : null;
+      const classification = modernEnvRowClassification({
+        external: resolvedValue?.external !== undefined,
+        secret,
+      });
       return {
         key,
         required: false,
+        // `source` and `storage.kind` keep their two compatibility labels: a
+        // reference is sensitive, so it reads as a secret; `external` and the
+        // classification say what it really is.
         source: secret ? "keychain" : "plain_env",
         services,
         resolved_from: "project_env_config",
@@ -1958,17 +2085,18 @@ function buildModernEnvJsonPayload(input: {
           backend: "project_env_config",
           location: input.modern.files.join(", "),
           mode: "yaml",
-          trust_model: secret
-            ? MODERN_ENV_STATUS_CLASSIFICATION.trust_model
-            : MODERN_LOCAL_PLAINTEXT_CLASSIFICATION.trust_model,
-          classification: secret
-            ? MODERN_ENV_STATUS_CLASSIFICATION
-            : MODERN_LOCAL_PLAINTEXT_CLASSIFICATION,
+          trust_model: classification.trust_model,
+          classification,
         },
         has_value: true,
         layer: input.sourceFiles[key],
         scope: resolvedValue?.scope ?? input.selectedScope,
-        ...(input.showSecrets ? { value } : {}),
+        // An external reference is listed by provider; it is never resolved
+        // here, so it has no `value` in any mode.
+        ...(resolvedValue?.external
+          ? { external: resolvedValue.external }
+          : {}),
+        ...(input.showSecrets && !resolvedValue?.external ? { value } : {}),
         ...(!(input.showSecrets || secret) &&
         input.plaintextValues !== null &&
         Object.hasOwn(input.plaintextValues, key)
@@ -1987,7 +2115,11 @@ function resolveModernStoredValue(input: {
   readonly modern: ProjectEnvResolvedMetadata;
   readonly scope: string;
   readonly key: string;
-}): { readonly scope: string; readonly secret: boolean } | null {
+}): {
+  readonly scope: string;
+  readonly secret: boolean;
+  readonly external?: { readonly provider: string };
+} | null {
   return input.modern.effectiveMetadata[input.scope]?.[input.key] ?? null;
 }
 

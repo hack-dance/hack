@@ -1,0 +1,682 @@
+/**
+ * External secret references in env layers (HACK-2882, first part): the
+ * stored shape, and that every command either refuses by name or lists
+ * without resolving. No provider exists yet, so nothing may start one.
+ *
+ * Every reference, key and value here is synthetic. The `op` on PATH is a
+ * fake that only records that it was started.
+ */
+import { afterEach, expect, test } from "bun:test";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { YAML } from "bun";
+import { PROJECT_ENV_KEY_FILENAME } from "../src/constants.ts";
+import {
+  classifyMaterializedDotenv,
+  hydrateProjectEnvLocalLayer,
+  inspectProjectEnvMaterialization,
+  materializeProjectEnv,
+  parseProjectEnvConfigText,
+  protectProjectEnvEntries,
+  resolveProjectEnvConfig,
+  resolveProjectEnvConfigPath,
+  resolveProjectEnvLocalConfigPath,
+  resolveProjectEnvMetadata,
+  resolveProjectEnvMetadataWithPlaintext,
+  resolveProjectEnvValue,
+  setProjectEnvValue,
+  unsetProjectEnvValue,
+} from "../src/lib/project-env-config.ts";
+import { resolveEnvMeta } from "../src/lib/project-meta.ts";
+import { privateCliEnv } from "./helpers/private-cli-env.ts";
+
+const ENTRYPOINT = resolve(import.meta.dir, "..", "index.ts");
+const CLI_TEST_TIMEOUT_MS = 60_000;
+const REFERENCE = "op://synthetic-vault/synthetic-item/field";
+const OTHER_REFERENCE = "op://synthetic-vault/other-item/field";
+const VAULT_WORD = "synthetic-vault";
+const SERVICES = ["api", "web"] as const;
+
+const roots: string[] = [];
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await rm(root, { recursive: true, force: true });
+  }
+  Reflect.deleteProperty(process.env, "HACK_ENV_SECRET_KEY");
+});
+
+type Values = Record<string, Record<string, unknown>>;
+
+async function createProject(values: Values, version: 1 | 2 = 1) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "hack-env-ref-")));
+  roots.push(root);
+  const projectRoot = resolve(root, "repo");
+  const projectDir = resolve(projectRoot, ".hack");
+  const fakeBin = resolve(root, "fake-bin");
+  const providerMarker = resolve(root, "provider-started");
+  await mkdir(projectDir, { recursive: true });
+  await mkdir(fakeBin, { recursive: true });
+  await writeFile(
+    resolve(fakeBin, "op"),
+    `#!/bin/sh\necho started >> "${providerMarker}"\nexit 1\n`
+  );
+  await chmod(resolve(fakeBin, "op"), 0o755);
+  await writeFile(
+    resolve(projectDir, "docker-compose.yml"),
+    "services:\n  api:\n    image: alpine:3.20\n  web:\n    image: alpine:3.20\n"
+  );
+  await writeFile(
+    resolve(projectDir, "hack.config.json"),
+    `${JSON.stringify({ name: "env-ref", dev_host: "env-ref.hack" })}\n`
+  );
+  await writeFile(
+    resolve(projectRoot, ".gitignore"),
+    `${PROJECT_ENV_KEY_FILENAME}\n`
+  );
+  const project = { root, projectRoot, projectDir, fakeBin, providerMarker };
+  await writeLayer(project, values, { version });
+  return project;
+}
+
+type Project = Awaited<ReturnType<typeof createProject>>;
+
+function basePath(project: Project): string {
+  return resolveProjectEnvConfigPath({
+    projectDir: project.projectDir,
+    envName: null,
+  });
+}
+
+function localPath(project: Project): string {
+  return resolveProjectEnvLocalConfigPath({
+    projectDir: project.projectDir,
+    envName: null,
+  });
+}
+
+async function writeLayer(
+  project: Pick<Project, "projectDir">,
+  values: Values,
+  opts: { readonly version?: 1 | 2; readonly local?: boolean } = {}
+): Promise<void> {
+  const path = opts.local
+    ? resolveProjectEnvLocalConfigPath({
+        projectDir: project.projectDir,
+        envName: null,
+      })
+    : resolveProjectEnvConfigPath({
+        projectDir: project.projectDir,
+        envName: null,
+      });
+  await writeFile(
+    path,
+    YAML.stringify({
+      version: opts.version ?? 1,
+      ...(opts.version === 2 ? { id: "oKGio6SlpqeoqaqrrK2urw" } : {}),
+      environment: "default",
+      secretsprovider: "project_key",
+      values,
+    })
+  );
+}
+
+async function storedValues(path: string): Promise<Values> {
+  const parsed = YAML.parse(await readFile(path, "utf8")) as {
+    values: Values;
+  };
+  return parsed.values;
+}
+
+function target(project: Project) {
+  return {
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    serviceNames: SERVICES,
+  };
+}
+
+async function refusal(run: () => Promise<unknown>): Promise<Error> {
+  const caught = await run().then(
+    () => null,
+    (error: unknown) => error
+  );
+  expect(caught).toBeInstanceOf(Error);
+  expect(caught).toMatchObject({ code: "E_ENV_SOURCE_UNAVAILABLE" });
+  const error = caught as Error;
+  // Names and providers only: never the reference, which can name a vault.
+  expect(error.message).not.toContain(VAULT_WORD);
+  expect(error.message).not.toContain("//");
+  return error;
+}
+
+async function keyExists(project: Project): Promise<boolean> {
+  return await Bun.file(
+    resolve(project.projectRoot, PROJECT_ENV_KEY_FILENAME)
+  ).exists();
+}
+
+async function providerStarted(project: Project): Promise<boolean> {
+  return await Bun.file(project.providerMarker).exists();
+}
+
+async function runHack(project: Project, args: readonly string[]) {
+  const proc = Bun.spawn([process.execPath, ENTRYPOINT, ...args], {
+    cwd: project.projectRoot,
+    env: privateCliEnv({
+      root: project.root,
+      env: {
+        HACK_GLOBAL_CONFIG_PATH: join(project.root, "hack-config.json"),
+        HACK_HOME: join(project.root, "hack-home"),
+        HACK_NO_INTERACTIVE: "1",
+        HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
+        NO_COLOR: "1",
+        PATH: [project.fakeBin, process.env.PATH ?? "/usr/bin:/bin"].join(
+          delimiter
+        ),
+      },
+    }),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { stdout, stderr, exitCode };
+}
+
+/** `--show-values` works only in an interactive terminal, so give it one. */
+async function runHackInTerminal(
+  project: Project,
+  args: readonly string[]
+): Promise<string> {
+  let output = "";
+  const ended = Promise.withResolvers<void>();
+  const terminal: Bun.TerminalOptions = {
+    cols: 200,
+    rows: 40,
+    data(_terminal, data) {
+      output += new TextDecoder().decode(data);
+    },
+    exit() {
+      ended.resolve();
+    },
+  };
+  const child = Bun.spawn([process.execPath, ENTRYPOINT, ...args], {
+    cwd: project.projectRoot,
+    env: privateCliEnv({
+      root: project.root,
+      env: {
+        HACK_GLOBAL_CONFIG_PATH: join(project.root, "hack-config.json"),
+        HACK_HOME: join(project.root, "hack-home"),
+        HACK_NO_INTERACTIVE: undefined,
+        HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
+        NO_COLOR: "1",
+        PATH: [project.fakeBin, process.env.PATH ?? "/usr/bin:/bin"].join(
+          delimiter
+        ),
+      },
+    }),
+    terminal,
+    timeout: 20_000,
+  });
+  try {
+    expect(await child.exited).toBe(0);
+    // Process exit can precede the final PTY data callback.
+    const timeout = setTimeout(() => {
+      ended.reject(new Error("PTY output did not end within 5 seconds"));
+    }, 5000);
+    try {
+      await ended.promise;
+    } finally {
+      clearTimeout(timeout);
+    }
+    return output;
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+    child.terminal?.close();
+  }
+}
+
+function parse(text: string) {
+  return parseProjectEnvConfigText({
+    path: "hack.env.default.yaml",
+    environment: "default",
+    text,
+  });
+}
+
+function layerText(value: unknown, version: 1 | 2 = 1): string {
+  return YAML.stringify({
+    version,
+    ...(version === 2 ? { id: "oKGio6SlpqeoqaqrrK2urw" } : {}),
+    environment: "default",
+    secretsprovider: "project_key",
+    values: { global: { API_TOKEN: value } },
+  });
+}
+
+test("a stored value is a scalar, a secure value or a reference, and never two of them", () => {
+  for (const version of [1, 2] as const) {
+    const read = parse(layerText({ ref: REFERENCE }, version));
+    expect(read.parseError).toBeUndefined();
+    expect(read.config.values.global?.API_TOKEN).toEqual({ ref: REFERENCE });
+  }
+  for (const accepted of [
+    "op://v/i/f",
+    "op:x",
+    "vault2:kv/data/app#token",
+    `op://${"a".repeat(1000)}`,
+  ]) {
+    const read = parse(layerText({ ref: accepted }));
+    expect(read.parseError).toBeUndefined();
+    expect(read.config.values.global?.API_TOKEN).toEqual({ ref: accepted });
+  }
+  for (const refused of [
+    { ref: REFERENCE, secure: "v1:a:b:c" },
+    { ref: REFERENCE, note: "extra" },
+    { ref: "" },
+    { ref: "op:" },
+    { ref: "op: spaced" },
+    { ref: "no-provider" },
+    { ref: "Op://v/i/f" },
+    { ref: "1p://v/i/f" },
+    { ref: "op://v/i/f\nSECOND" },
+    { ref: "op://v/i/\u0000f" },
+    { ref: `op://${"a".repeat(1024)}` },
+    { ref: 7 },
+    { ref: null },
+    { ref: ["op://v/i/f"] },
+    { reference: REFERENCE },
+  ]) {
+    const read = parse(layerText(refused));
+    expect(read.parseError).toBeDefined();
+    // A refused layer hands out nothing from the file.
+    expect(read.config.values.global?.API_TOKEN).toBeUndefined();
+  }
+});
+
+test("a refused reference is reported without echoing its text", () => {
+  const read = parse(layerText({ ref: `op://${VAULT_WORD}/item\nfield` }));
+  expect(read.parseError).toBeDefined();
+  expect(read.parseError).not.toContain(VAULT_WORD);
+});
+
+test("metadata lists a reference as sensitive and external without reading a key", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+    api: { DB_PASS: { ref: OTHER_REFERENCE } },
+  });
+  const metadata = await resolveProjectEnvMetadata(target(project));
+  expect(metadata?.effectiveMetadata.api?.API_TOKEN).toEqual({
+    scope: "global",
+    secret: true,
+    external: { provider: "op" },
+  });
+  expect(metadata?.effectiveMetadata.api?.DB_PASS).toEqual({
+    scope: "api",
+    secret: true,
+    external: { provider: "op" },
+  });
+  expect(metadata?.effectiveMetadata.web?.PLAIN).toEqual({
+    scope: "global",
+    secret: false,
+  });
+  expect(JSON.stringify(metadata?.effectiveMetadata)).not.toContain(VAULT_WORD);
+
+  // The plaintext view never treats a reference as a plaintext value.
+  const withPlaintext = await resolveProjectEnvMetadataWithPlaintext({
+    ...target(project),
+    scope: "api",
+  });
+  expect(withPlaintext?.plaintextValues).toEqual({ PLAIN: "plain" });
+  expect(await keyExists(project)).toBe(false);
+});
+
+test("a command that would hand out values refuses once, naming every reference", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+    web: { WEB_TOKEN: { ref: "vault2:kv/data/web#token" } },
+  });
+  const error = await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(error.message).toContain("API_TOKEN (op)");
+  expect(error.message).toContain("WEB_TOKEN (vault2)");
+  expect(error.message).toContain("hack env set --local");
+
+  await refusal(() =>
+    resolveProjectEnvValue({ ...target(project), key: "API_TOKEN" })
+  );
+  await refusal(() =>
+    resolveProjectEnvValue({
+      ...target(project),
+      scope: "web",
+      key: "WEB_TOKEN",
+    })
+  );
+  // A key that is not a reference still reads.
+  expect(
+    await resolveProjectEnvValue({ ...target(project), key: "PLAIN" })
+  ).toEqual({ value: "plain" });
+
+  await refusal(() => materializeProjectEnv(target(project)));
+  expect(await Bun.file(resolve(project.projectDir, ".env")).exists()).toBe(
+    false
+  );
+  expect(await keyExists(project)).toBe(false);
+});
+
+test("the unresolved view keeps ordinary values and leaves references out", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+    api: { PORT: 8080 },
+  });
+  const view = await resolveProjectEnvConfig({
+    ...target(project),
+    external: "omit",
+  });
+  expect(view?.globalEnv).toEqual({ PLAIN: "plain" });
+  expect(view?.serviceEnv.api).toEqual({ PLAIN: "plain", PORT: "8080" });
+  expect(view?.effectiveMetadata.api?.API_TOKEN?.external).toEqual({
+    provider: "op",
+  });
+  expect(JSON.stringify(view?.globalEnv)).not.toContain("op:");
+});
+
+test("a machine-local value for the same name replaces the reference", async () => {
+  const project = await createProject({
+    global: { API_TOKEN: { ref: REFERENCE } },
+  });
+  await refusal(() => resolveProjectEnvConfig(target(project)));
+  await setProjectEnvValue({
+    ...target(project),
+    local: true,
+    scope: "global",
+    key: "API_TOKEN",
+    value: "local-value",
+    secret: false,
+  });
+  const config = await resolveProjectEnvConfig(target(project));
+  expect(config?.globalEnv.API_TOKEN).toBe("local-value");
+  expect(config?.effectiveMetadata.api?.API_TOKEN).toEqual({
+    scope: "global",
+    secret: false,
+  });
+  // The shared layer still holds the reference.
+  expect((await storedValues(basePath(project))).global?.API_TOKEN).toEqual({
+    ref: REFERENCE,
+  });
+});
+
+test("a reference in a narrower scope refuses even when the global value is ordinary", async () => {
+  const project = await createProject({
+    global: { API_TOKEN: "global-value" },
+    api: { API_TOKEN: { ref: REFERENCE } },
+  });
+  const error = await refusal(() => resolveProjectEnvConfig(target(project)));
+  expect(error.message).toContain("API_TOKEN (op)");
+});
+
+test("writers keep a reference as stored while changing the entries next to it", async () => {
+  for (const version of [1, 2] as const) {
+    const project = await createProject(
+      {
+        global: { API_TOKEN: { ref: REFERENCE }, PLAIN: "plain" },
+        api: { DB_PASS: { ref: OTHER_REFERENCE } },
+      },
+      version
+    );
+    await setProjectEnvValue({
+      ...target(project),
+      scope: "global",
+      key: "ADDED",
+      value: "added",
+      secret: false,
+    });
+    await unsetProjectEnvValue({
+      ...target(project),
+      scope: "global",
+      key: "PLAIN",
+    });
+    const values = await storedValues(basePath(project));
+    expect(values.global).toEqual({
+      API_TOKEN: { ref: REFERENCE },
+      ADDED: "added",
+    });
+    expect(values.api).toEqual({ DB_PASS: { ref: OTHER_REFERENCE } });
+    // Plain writes next to a reference need no key and create none.
+    expect(await keyExists(project)).toBe(false);
+
+    // Removing a reference is an ordinary unset.
+    await unsetProjectEnvValue({
+      ...target(project),
+      scope: "api",
+      key: "DB_PASS",
+    });
+    expect(
+      (await storedValues(basePath(project))).api?.DB_PASS
+    ).toBeUndefined();
+  }
+});
+
+test("protect encrypts plaintext beside a reference and leaves the reference alone", async () => {
+  const project = await createProject({
+    global: { API_TOKEN: { ref: REFERENCE }, TO_PROTECT: "plain-secret" },
+  });
+  const changed = await protectProjectEnvEntries({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    targets: [{ key: "TO_PROTECT" }],
+  });
+  expect(changed.map((entry) => entry.key)).toEqual(["TO_PROTECT"]);
+  const values = await storedValues(basePath(project));
+  expect(values.global?.API_TOKEN).toEqual({ ref: REFERENCE });
+  expect(values.global?.TO_PROTECT).toHaveProperty("secure");
+
+  // Naming the reference itself changes nothing: it holds no plaintext.
+  const before = await readFile(basePath(project), "utf8");
+  const again = await protectProjectEnvEntries({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    targets: [{ key: "API_TOKEN" }],
+  }).then(
+    (entries) => entries.map((entry) => entry.key),
+    () => "refused"
+  );
+  expect(again === "refused" || again.length === 0).toBe(true);
+  expect(await readFile(basePath(project), "utf8")).toBe(before);
+});
+
+test("hydrating the local layer stores the local value and keeps the shared reference", async () => {
+  const project = await createProject({
+    api: { DB_PASS: { ref: REFERENCE } },
+  });
+  await hydrateProjectEnvLocalLayer({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    scope: "api",
+    entries: new Map([["DB_PASS", "hydrated-local"]]),
+    secret: false,
+  });
+  expect((await storedValues(basePath(project))).api?.DB_PASS).toEqual({
+    ref: REFERENCE,
+  });
+  expect((await storedValues(localPath(project))).api?.DB_PASS).toBe(
+    "hydrated-local"
+  );
+  const config = await resolveProjectEnvConfig(target(project));
+  expect(config?.serviceEnv.api?.DB_PASS).toBe("hydrated-local");
+});
+
+test("project metadata and the materialization inspection look without resolving", async () => {
+  const project = await createProject({ global: { PLAIN: "plain" } });
+  await materializeProjectEnv(target(project));
+  const dotenv = resolve(project.projectDir, ".env");
+  const materialized = await readFile(dotenv, "utf8");
+
+  // A reference is added after the compatibility file was written.
+  await writeLayer(project, {
+    global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+  });
+
+  const meta = await resolveEnvMeta({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    composeFile: resolve(project.projectDir, "docker-compose.yml"),
+    projectName: "env-ref",
+  });
+  expect(meta.contractParseError).toBeNull();
+  expect(meta.vars.find((entry) => entry.key === "API_TOKEN")).toMatchObject({
+    source: "keychain",
+  });
+  expect(JSON.stringify(meta)).not.toContain(VAULT_WORD);
+
+  const inspected = await inspectProjectEnvMaterialization(target(project));
+  expect(inspected.status).toBe("warn");
+  expect(inspected.message).toContain("changed since materialization");
+  expect(inspected.message).not.toContain(VAULT_WORD);
+
+  // The file itself is still exactly what materialize writes without the
+  // reference, so it holds nothing of the user's own.
+  expect(
+    await classifyMaterializedDotenv({
+      projectRoot: project.projectRoot,
+      projectDir: project.projectDir,
+      serviceNames: SERVICES,
+    })
+  ).toBe("current");
+  expect(await readFile(dotenv, "utf8")).toBe(materialized);
+  expect(await keyExists(project)).toBe(false);
+});
+
+test(
+  "list and explain show a reference without resolving it or starting a provider",
+  async () => {
+    const project = await createProject({
+      global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+    });
+
+    const listed = await runHack(project, ["env", "list", "--json"]);
+    expect(listed.exitCode).toBe(0);
+    expect(listed.stdout).not.toContain(VAULT_WORD);
+    const payload = JSON.parse(listed.stdout) as {
+      vars?: {
+        key: string;
+        external?: { provider: string };
+        storage?: { trust_model: string };
+      }[];
+    };
+    const row = payload.vars?.find((entry) => entry.key === "API_TOKEN");
+    expect(row?.external).toEqual({ provider: "op" });
+    expect(row?.storage?.trust_model).toBe("external_secret_reference");
+    expect(row).not.toHaveProperty("value");
+    expect(
+      payload.vars?.find((entry) => entry.key === "PLAIN")
+    ).not.toHaveProperty("external");
+
+    const shown = await runHackInTerminal(project, [
+      "env",
+      "list",
+      "--show-values",
+      "--json",
+    ]);
+    expect(shown).not.toContain(VAULT_WORD);
+    const shownPayload = JSON.parse(shown) as {
+      vars?: { key: string; value?: string }[];
+    };
+    expect(
+      shownPayload.vars?.find((entry) => entry.key === "PLAIN")?.value
+    ).toBe("plain");
+    const shownRow = shownPayload.vars?.find(
+      (entry) => entry.key === "API_TOKEN"
+    );
+    expect(shownRow).toBeDefined();
+    expect(shownRow).not.toHaveProperty("value");
+
+    const human = await runHackInTerminal(project, [
+      "env",
+      "list",
+      "--show-values",
+    ]);
+    expect(human).toContain("<external:op>");
+    expect(human).toContain("plain");
+    expect(human).not.toContain(VAULT_WORD);
+
+    const explained = await runHack(project, [
+      "env",
+      "explain",
+      "API_TOKEN",
+      "--json",
+    ]);
+    expect(explained.exitCode).toBe(0);
+    expect(JSON.parse(explained.stdout)).toMatchObject({
+      key: "API_TOKEN",
+      available: true,
+      secret: true,
+      kind: "external",
+      external: { provider: "op", ref: REFERENCE },
+    });
+    const plain = await runHack(project, ["env", "explain", "PLAIN", "--json"]);
+    const plainPayload = JSON.parse(plain.stdout) as Record<string, unknown>;
+    expect(plainPayload.kind).toBe("plain");
+    expect(plainPayload).not.toHaveProperty("external");
+
+    expect(await providerStarted(project)).toBe(false);
+    expect(await keyExists(project)).toBe(false);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "get and exec refuse a reference by name, start nothing and run no command",
+  async () => {
+    const project = await createProject({
+      global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
+    });
+    const ran = resolve(project.root, "command-ran");
+
+    const got = await runHack(project, ["env", "get", "API_TOKEN"]);
+    expect(got.exitCode).toBe(1);
+    expect(got.stdout).toBe("");
+    expect(got.stderr).toContain("E_ENV_SOURCE_UNAVAILABLE");
+    expect(got.stderr).toContain("API_TOKEN (op)");
+    expect(got.stderr).not.toContain(VAULT_WORD);
+    const plain = await runHack(project, ["env", "get", "PLAIN"]);
+    expect(plain).toMatchObject({ exitCode: 0, stdout: "plain" });
+
+    const executed = await runHack(project, [
+      "env",
+      "exec",
+      "--",
+      "sh",
+      "-c",
+      `echo ran > "${ran}"`,
+    ]);
+    expect(executed.exitCode).not.toBe(0);
+    expect(`${executed.stdout}${executed.stderr}`).toContain("API_TOKEN (op)");
+    expect(`${executed.stdout}${executed.stderr}`).not.toContain(VAULT_WORD);
+    expect(await Bun.file(ran).exists()).toBe(false);
+
+    expect(await providerStarted(project)).toBe(false);
+    expect(await keyExists(project)).toBe(false);
+  },
+  CLI_TEST_TIMEOUT_MS
+);

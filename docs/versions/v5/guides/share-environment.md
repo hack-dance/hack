@@ -147,3 +147,21 @@ through the provider CLI and sends it directly into a supported hidden/standard-
 input path; do not put it in shell arguments, chat, logs or cached files. Exact
 write commands and provider support differ by version, so no generic sync command
 is implied here. Verify masked metadata, then the app's actual service access.
+
+An env layer can hold a reference to a secret in an outside store instead of
+the secret. In the layer file the value is written as
+`{ ref: <provider>:<reference> }`, for example
+`{ ref: op://example-vault/example-item/token }`. A reference needs no project
+key, and Hack reports it as a secret.
+
+This version records and lists references but does not resolve them yet:
+
+- A command that loads the project's env values (`up`, `restart`, `run`,
+  `exec`, `down`, `logs`, `hack env get`, `hack env exec`,
+  `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
+  starts or changes anything. The message names the variable and its provider,
+  not the reference.
+- To run now, set the value on your machine with `hack env set --local KEY`.
+  The local value wins and the shared reference stays in the file.
+- `hack env list`, `hack env explain KEY` and `hack doctor` never resolve a
+  reference. Only `hack env explain KEY` prints the reference itself.

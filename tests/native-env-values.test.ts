@@ -526,7 +526,7 @@ for (const kind of ["truncated-tag", "noncanonical-base64"] as const) {
     const p = await project();
     await fs.writeFile(join(p, PROJECT_ENV_KEY_FILENAME), KEY);
     const authentic = await encrypted();
-    if (!(isRecord(authentic) && typeof authentic.secure === "string")) {
+    if (!(isRecord(authentic) && "secure" in authentic)) {
       throw new Error("Synthetic ciphertext absent");
     }
     const [prefix, iv, tag = "", ciphertext] = authentic.secure.split(":");
@@ -603,7 +603,7 @@ test("a truncated tag refuses before decipher on the native path", async () => {
   const p = await project();
   await fs.writeFile(join(p, PROJECT_ENV_KEY_FILENAME), KEY);
   const authentic = sealed({ plaintext: SENTINEL, ivBytes: 12 });
-  if (!(isRecord(authentic) && typeof authentic.secure === "string")) {
+  if (!(isRecord(authentic) && "secure" in authentic)) {
     throw new Error("Synthetic ciphertext absent");
   }
   const [prefix, iv, tag = "", ciphertext] = authentic.secure.split(":");
@@ -1312,4 +1312,31 @@ test("v2 secrets open through native acquisition from shared, local and inherite
   await refuses(() => values(checkout));
   await v2Layer(shared);
   expect((await values(checkout)).globalEnv.SHARED).toBe(SENTINEL);
+});
+
+test("an external secret reference stops native delivery by name and is planned as sensitive", async () => {
+  const p = await project();
+  const reference = "op://synthetic-vault/synthetic-item/field";
+  await layer(p, "hack.env.default.yaml", {
+    global: { PLAIN: "plain" },
+    web: { API_TOKEN: { ref: reference } },
+  });
+
+  const metadata = await resolveProjectEnvMetadataForNativeSelection(
+    selection(p)
+  );
+  expect(JSON.stringify(metadata)).not.toContain(reference);
+
+  const error = await values(p).then(
+    () => null,
+    (caught: unknown) => caught
+  );
+  expect(error).toMatchObject({ code: "E_ENV_SOURCE_UNAVAILABLE" });
+  const text = String((error as Error).message);
+  expect(text).toContain("API_TOKEN (op)");
+  expect(text).not.toContain("synthetic-vault");
+
+  // A machine-local value for the same name wins, and delivery works again.
+  await layer(p, "hack.env.local.yaml", { web: { API_TOKEN: "local-value" } });
+  expect((await values(p)).workloadEnv.web?.API_TOKEN).toBe("local-value");
 });

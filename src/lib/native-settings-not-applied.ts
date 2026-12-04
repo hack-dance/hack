@@ -1,4 +1,5 @@
 import { isRecord } from "./guards.ts";
+import { nativeAuthoredStartTimeoutLines } from "./native-authored-start-timeout.ts";
 import { readNativeConfigInput } from "./native-config-compiler.ts";
 import { parseImportDocument } from "./native-config-import-parser.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
@@ -14,29 +15,41 @@ import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
  * shared parser drops explicit defaults such as `oauth: { enabled: false }`,
  * and an authored value is reported even when it matches a default.
  */
+export type NativeSettingsBackend = "compose" | "native";
+
 const NOT_APPLIED: readonly {
   readonly key: string;
   readonly set: (document: Record<string, unknown>) => boolean;
+  /** Backends that do not apply it; the native engine applies the start timeout. */
+  readonly backends: readonly NativeSettingsBackend[];
 }[] = [
-  { key: "internal", set: (document) => Object.hasOwn(document, "internal") },
-  { key: "logs", set: (document) => Object.hasOwn(document, "logs") },
+  {
+    key: "internal",
+    set: (document) => Object.hasOwn(document, "internal"),
+    backends: ["compose", "native"],
+  },
+  {
+    key: "logs",
+    set: (document) => Object.hasOwn(document, "logs"),
+    backends: ["compose", "native"],
+  },
   {
     key: "native.startTimeoutSeconds",
     set: (document) =>
       isRecord(document.native) &&
       Object.hasOwn(document.native, "startTimeoutSeconds"),
+    backends: ["compose"],
   },
 ];
 
-export type NativeSettingsBackend = "compose" | "native";
-
-/** The settings a native-format document sets that are not applied yet. */
+/** The settings a native-format document sets that the backend does not apply yet. */
 export function nativeSettingsNotApplied(
-  document: Record<string, unknown>
+  document: Record<string, unknown>,
+  backend: NativeSettingsBackend
 ): readonly string[] {
-  return NOT_APPLIED.filter((entry) => entry.set(document)).map(
-    (entry) => entry.key
-  );
+  return NOT_APPLIED.filter(
+    (entry) => entry.backends.includes(backend) && entry.set(document)
+  ).map((entry) => entry.key);
 }
 
 /** One line per setting, naming the backend that does not apply it. */
@@ -46,7 +59,7 @@ export function nativeSettingsNotAppliedLines(opts: {
 }): readonly string[] {
   const engine =
     opts.backend === "compose" ? "the Compose backend" : "the native engine";
-  return nativeSettingsNotApplied(opts.document).map(
+  return nativeSettingsNotApplied(opts.document, opts.backend).map(
     (key) =>
       `${key} is set, not applied by ${engine} for a native-format project yet.`
   );
@@ -61,10 +74,35 @@ export async function warnNativeSettingsNotApplied(opts: {
   readonly projectRoot: string;
   readonly backend: NativeSettingsBackend;
   readonly warn: (line: string) => void;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }): Promise<void> {
-  const document = await inspectProjectInputsAtRoot({
-    projectRoot: opts.projectRoot,
-  })
+  const document = await readNativeFormatDocument(opts.projectRoot);
+  if (!document) {
+    return;
+  }
+  const lines = [
+    ...nativeSettingsNotAppliedLines({ document, backend: opts.backend }),
+    ...(opts.backend === "native"
+      ? nativeAuthoredStartTimeoutLines({
+          document,
+          env: opts.env ?? process.env,
+        })
+      : []),
+  ];
+  for (const line of lines) {
+    opts.warn(line);
+  }
+}
+
+/**
+ * The authored document of the native-format project at `projectRoot`, or
+ * null for a legacy project or one that cannot be read (the command's own
+ * read reports that).
+ */
+export async function readNativeFormatDocument(
+  projectRoot: string
+): Promise<Record<string, unknown> | null> {
+  const document = await inspectProjectInputsAtRoot({ projectRoot })
     .then(async (selected) =>
       selected?.kind === "native"
         ? parseImportDocument({
@@ -76,13 +114,5 @@ export async function warnNativeSettingsNotApplied(opts: {
         : null
     )
     .catch(() => null);
-  if (!isRecord(document)) {
-    return;
-  }
-  for (const line of nativeSettingsNotAppliedLines({
-    document,
-    backend: opts.backend,
-  })) {
-    opts.warn(line);
-  }
+  return isRecord(document) ? document : null;
 }

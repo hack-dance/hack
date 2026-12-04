@@ -30,6 +30,15 @@ to 4096 arguments and 64 KiB. Persistent worktree storage mounts are a separate
 receipt-v4 path described below. Build/acquisition policy, source/file mounts, routing,
 endpoints, standalone host effects, HTTP/TCP readiness and automatic restart explicitly refuse.
 
+`project::native::review_route` lowers the one route shape the native graph will
+publish first into the Compose-format `RoutingPlan` (hostnames and port): exactly one
+`routes.http` entry on the project hostname, to a plain-HTTP port of a selected
+service, on an HTTPS origin with the default port. More than one route, another
+hostname, any alias (including the one derived from `oauth`), `open`, a branch
+instance and an HTTPS upstream refuse with `native_graph_subset`. It is intent only:
+`compile` and `review` still refuse every project that sets `routes` until a native
+graph owner publishes the route, so `hack up` does not start a host that never answers.
+
 `project::native::review` validates the same subset without acquiring private values.
 Its hash-only identity includes the authored semantic hash, local-resolution hash,
 selected profiles and a separate versioned environment-policy hash. That policy hash

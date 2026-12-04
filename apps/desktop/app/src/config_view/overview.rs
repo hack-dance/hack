@@ -169,6 +169,7 @@ impl HackApp {
                     .text_color(ui.p.text_primary)
                     .child("Overview"),
             )
+            .children(self.convert_panel(ui, cx))
             .child(section_head(
                 "When you run hack up",
                 "Steps run on this computer, left to right. A failing step stops the run.",

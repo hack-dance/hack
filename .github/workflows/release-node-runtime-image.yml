@@ -1,5 +1,9 @@
-name: Publish Runtime Images
+name: Publish Legacy Node Runtime Image (Manual)
 
+# On v5 (`next`), release.yml and prerelease.yml publish the v5 `runtime` and
+# `slim` images via publish-runtime-images.yml. Keep this workflow manual-only
+# so pushing a v5 stable tag does not race release.yml to overwrite `:latest`
+# with the legacy `node-runtime` image.
 on:
   workflow_dispatch:
     inputs:
@@ -9,10 +13,7 @@ on:
       include_latest:
         description: "Also publish :latest"
         required: false
-        default: "true"
-  push:
-    tags:
-      - "v*"
+        default: "false"
 
 jobs:
   publish:

@@ -3087,3 +3087,263 @@ setTimeout(() => process.exit(0), 5000).unref();
     }
   }
 );
+
+bunTest(
+  "hack-runtime-service routes runtime.up_warm and image.ensure_warm with session-preserving fallback",
+  async () => {
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-warm-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const seen: { op: string; args: unknown }[] = [];
+    let connections = 0;
+    let forceFullUp = false;
+    let forceFullImageEnsure = false;
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    const server = createServer((socket) => {
+      connections += 1;
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+            args?: unknown;
+          };
+          buf = buf.subarray(4 + len);
+          seen.push({ op: req.op, args: req.args });
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "runtime.up_warm", versions: [1] },
+                    { name: "image.ensure_warm", versions: [1] },
+                    { name: "runtime.status", versions: [1] },
+                  ],
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "runtime.up_warm" && forceFullUp) {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "E_NEEDS_FULL_UP",
+                  message: "Runtime requires full startup.",
+                  admitted: false,
+                },
+              })
+            );
+            continue;
+          }
+          if (req.op === "image.ensure_warm" && forceFullImageEnsure) {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "E_NEEDS_FULL_IMAGE_ENSURE",
+                  message: "Image requires full ensure.",
+                  admitted: false,
+                },
+              })
+            );
+            continue;
+          }
+          socket.write(
+            encodeFrame({
+              id: req.id,
+              ok: true,
+              result: {
+                ok: true,
+                value: { op: req.op, args: req.args },
+              },
+            })
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+
+    const cliFallback = join(home, "fake-cli.sh");
+    await writeFile(cliFallback, `#!/bin/sh\necho '{"via":"cli"}'\n`, {
+      mode: 0o700,
+    });
+    await chmod(cliFallback, 0o700);
+
+    const runtime = { binary: cliFallback, home };
+    const noopLeaseWait = () => {};
+    const noopImageWait = () => {};
+    try {
+      // 1. Warm runtime up with onLeaseWait routes to runtime.up_warm.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "up",
+            "--profile",
+            "development",
+            "--project-share",
+            home,
+            "--unfiltered-source",
+            "--minimum-bridge-sockets",
+            "2",
+            "--internet",
+            "--json",
+          ],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({
+        op: "runtime.up_warm",
+        args: {
+          profile: "development",
+          project_share: home,
+          unfiltered_source: true,
+          minimum_bridges: 2,
+          internet: true,
+          report_lease_wait: true,
+        },
+      });
+
+      // 2. E_NEEDS_FULL_UP falls back to CLI while keeping the pooled session open.
+      forceFullUp = true;
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "up", "--profile", "development", "--json"],
+        })
+      ).toEqual({ via: "cli" });
+      forceFullUp = false;
+
+      // 3. Batch ensure-images with onImageWait routes to image.ensure_warm.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-images",
+            "--json",
+            "--image-tag-mode",
+            "normal",
+          ],
+          privateInput: new TextEncoder().encode(
+            JSON.stringify([["alpine:3.20", "native"]])
+          ),
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({
+        op: "image.ensure_warm",
+        args: {
+          jobs: [["alpine:3.20", "native"]],
+          policy_flags: ["--image-tag-mode", "normal"],
+        },
+      });
+
+      // 4. Single ensure-image with emulation and onImageWait routes to image.ensure_warm.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-image",
+            "--reference",
+            "alpine:3.20",
+            "--emulation",
+            "prefer-native",
+            "--json",
+          ],
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({
+        op: "image.ensure_warm",
+        args: {
+          jobs: [["alpine:3.20", "prefer-native"]],
+          policy_flags: [],
+          single: true,
+        },
+      });
+
+      // 5. E_NEEDS_FULL_IMAGE_ENSURE falls back to CLI while keeping the pooled session open.
+      forceFullImageEnsure = true;
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "ensure-images", "--json"],
+          privateInput: new TextEncoder().encode(
+            JSON.stringify([["alpine:3.20", "native"]])
+          ),
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({ via: "cli" });
+      forceFullImageEnsure = false;
+
+      // 6. --image-tag-mode refresh bypasses image.ensure_warm and runs CLI directly.
+      const seenBeforeRefresh = seen.length;
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "runtime",
+            "ensure-images",
+            "--json",
+            "--image-tag-mode",
+            "refresh",
+          ],
+          privateInput: new TextEncoder().encode(
+            JSON.stringify([["alpine:3.20", "native"]])
+          ),
+          onImageWait: noopImageWait,
+        })
+      ).toEqual({ via: "cli" });
+      expect(seen.length).toBe(seenBeforeRefresh);
+
+      // 7. Subsequent status call reuses the exact same single pooled connection.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ op: "runtime.status", args: {} });
+      expect(connections).toBe(1);
+      expect(seen.filter((entry) => entry.op === "hello")).toHaveLength(1);
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);

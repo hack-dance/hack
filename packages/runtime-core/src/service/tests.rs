@@ -1672,3 +1672,188 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
         assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
     });
 }
+
+#[test]
+fn warm_up_and_image_ensure_warm_ops_advertise_validate_and_fallback_cleanly() {
+    within(move || {
+        let home = Root::new();
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        assert!(op_names.contains(&"runtime.up_warm"));
+        assert!(op_names.contains(&"image.ensure_warm"));
+
+        // Uninitialized pool -> E_NEEDS_FULL_UP, keeping session alive.
+        let cold_up = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "cold-up",
+                "op": "runtime.up_warm",
+                "args": {
+                    "profile": "development",
+                    "internet": true,
+                    "report_lease_wait": true
+                }
+            }),
+        );
+        assert_eq!(code(&cold_up), "E_NEEDS_FULL_UP", "{cold_up}");
+
+        // Empty batch succeeds immediately on image.ensure_warm.
+        let empty_images = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "empty-img",
+                "op": "image.ensure_warm",
+                "args": { "jobs": [], "policy_flags": [] }
+            }),
+        );
+        assert_eq!(empty_images["ok"], true, "{empty_images}");
+        assert_eq!(empty_images["result"]["ok"], true, "{empty_images}");
+        assert_eq!(empty_images["result"]["value"], json!([]));
+
+        // Unloaded image (batch & single) and refresh mode -> E_NEEDS_FULL_IMAGE_ENSURE,
+        // without creating run/image-builds on an uninitialized state root.
+        let batch_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "batch-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": []
+                }
+            }),
+        );
+        assert_eq!(
+            code(&batch_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{batch_miss}"
+        );
+        assert!(!state_root.join("run/image-builds").exists());
+
+        let single_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "single-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": [],
+                    "single": true
+                }
+            }),
+        );
+        assert_eq!(
+            code(&single_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{single_miss}"
+        );
+
+        let refresh_miss = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "refresh-miss",
+                "op": "image.ensure_warm",
+                "args": {
+                    "jobs": [["alpine:3.20", "native"]],
+                    "policy_flags": ["--image-tag-mode", "refresh"]
+                }
+            }),
+        );
+        assert_eq!(
+            code(&refresh_miss),
+            "E_NEEDS_FULL_IMAGE_ENSURE",
+            "{refresh_miss}"
+        );
+
+        // Strict argument validation -> E_BAD_REQUEST.
+        let too_many: Vec<Value> = (0..65)
+            .map(|i| json!([format!("alpine:{i}"), "native"]))
+            .collect();
+        for (op, args) in [
+            ("runtime.up_warm", json!({ "profile": "invalid" })),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "bridges": 1, "minimum_bridges": 1 }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "internet": true, "allow_hosts": ["example.com"] }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "project_share": "/tmp/p" }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "project_share": "relative", "unfiltered_source": true }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "prepared_base": "off" }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "retained_run": "a".repeat(32) }),
+            ),
+            (
+                "runtime.up_warm",
+                json!({ "profile": "development", "unknown": 1 }),
+            ),
+            ("image.ensure_warm", json!({ "jobs": [], "single": true })),
+            (
+                "image.ensure_warm",
+                json!({ "jobs": [["alpine:3.20", "native"], ["nginx:1.27", "native"]], "single": true }),
+            ),
+            ("image.ensure_warm", json!({ "jobs": too_many })),
+            ("image.ensure_warm", json!({ "jobs": [["", "native"]] })),
+            ("image.ensure_warm", json!({ "jobs": [], "unknown": true })),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bad", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        // Session stays open after all fallback and bad-request replies.
+        let status = ask(
+            &mut stream,
+            json!({ "v": 1, "id": "st", "op": "service.status" }),
+        );
+        assert_eq!(status["ok"], true, "{status}");
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}

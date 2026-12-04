@@ -92,7 +92,9 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.up_warm",
     "runtime.admit_images",
+    "image.ensure_warm",
     "graph.status",
     "graph.observe",
     "graph.owner_status",
@@ -115,7 +117,9 @@ const OPS: &[&str] = &[
     "service.status",
     "service.retire",
     "runtime.status",
+    "runtime.up_warm",
     "runtime.admit_images",
+    "image.ensure_warm",
     "graph.status",
     "graph.observe",
     "graph.owner_status",
@@ -1403,7 +1407,9 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
             let candidate = require_candidate(shared)?;
             encode_result(crate::provider::status(candidate))
         }
+        "runtime.up_warm" => runtime_up_warm_rpc(shared, &request.args),
         "runtime.admit_images" => admit_images_rpc(&request.args),
+        "image.ensure_warm" => image_ensure_warm_rpc(shared, &request.args),
         "graph.status" => {
             let run_id = parse_run_id(&request.args)?;
             let candidate = require_candidate(shared)?;
@@ -1817,6 +1823,267 @@ fn admit_images_rpc(args: &Value) -> Result<Value, Refusal> {
         &parsed.references,
         &policy,
     ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeUpWarmArgs {
+    profile: String,
+    #[serde(default)]
+    bridges: Option<u8>,
+    #[serde(default)]
+    minimum_bridges: Option<u8>,
+    #[serde(default)]
+    dependencies: Option<u8>,
+    #[serde(default)]
+    minimum_dependencies: Option<u8>,
+    #[serde(default)]
+    internet: bool,
+    #[serde(default)]
+    allow_hosts: Vec<String>,
+    #[serde(default)]
+    project_share: Option<String>,
+    #[serde(default)]
+    unfiltered_source: bool,
+    #[serde(default)]
+    retained_run: Option<String>,
+    #[serde(default)]
+    retained_selection: Option<String>,
+    #[serde(default)]
+    prepared_base: Option<String>,
+    #[serde(default)]
+    prepared_base_store: Option<String>,
+    #[serde(default)]
+    amd64_emulation: bool,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn runtime_up_warm_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    use crate::provider::{
+        BridgeIntent, DependencySocketIntent, NetworkIntent, Profile, ProjectShareIntent,
+        SocketRequests, WarmUpOutcome, prepared_start,
+    };
+    let parsed: RuntimeUpWarmArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.up_warm requires profile and bounded startup options.",
+        )
+    })?;
+    let profile = match parsed.profile.as_str() {
+        "research" => Profile::Research,
+        "development" => Profile::Development,
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "runtime.up_warm profile must be research or development.",
+            ));
+        }
+    };
+    if (parsed.bridges.is_some() && parsed.minimum_bridges.is_some())
+        || (parsed.dependencies.is_some() && parsed.minimum_dependencies.is_some())
+        || (parsed.internet && !parsed.allow_hosts.is_empty())
+        || parsed.allow_hosts.len() > 64
+        || parsed.unfiltered_source != parsed.project_share.is_some()
+        || (parsed.project_share.is_some() && profile != Profile::Development)
+        || (parsed.prepared_base_store.is_some() && parsed.prepared_base.is_none())
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.up_warm arguments violate startup option constraints.",
+        ));
+    }
+    if let Some(mode) = parsed.prepared_base.as_deref()
+        && prepared_start::Mode::parse(mode).is_none()
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.up_warm prepared_base must be prefer or require.",
+        ));
+    }
+    if let Some(store) = parsed.prepared_base_store.as_deref() {
+        validate_path_arg(store, true)?;
+    }
+    let retained = match (
+        parsed.retained_run.as_deref(),
+        parsed.retained_selection.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(run), Some(selection))
+            if is_sha256_hex(selection)
+                && parsed.project_share.is_some()
+                && profile == Profile::Development =>
+        {
+            Some((validate_run_id_str(run)?, selection))
+        }
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "runtime.up_warm retained startup requires run, selection, development profile, and project_share.",
+            ));
+        }
+    };
+    let project_share_path = match parsed.project_share.as_deref() {
+        Some(path) => Some(validate_path_arg(path, true)?),
+        None => None,
+    };
+    let candidate = require_candidate(shared)?;
+    if parsed.prepared_base.is_some()
+        && parsed.prepared_base_store.is_none()
+        && candidate.channel != "installed-candidate"
+    {
+        return encode_result::<()>(Err(CandidateError::new(
+            "invalid_arguments",
+            "A development checkout needs an explicit absolute prepared-base store.",
+        )));
+    }
+    let bridges = match parsed.bridges.map(BridgeIntent::new).transpose() {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let minimum_bridges = match parsed.minimum_bridges.map(BridgeIntent::new).transpose() {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let dependencies = match parsed
+        .dependencies
+        .map(DependencySocketIntent::new)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let minimum_dependencies = match parsed
+        .minimum_dependencies
+        .map(DependencySocketIntent::new)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let network = if parsed.internet {
+        Some(NetworkIntent::Internet)
+    } else if parsed.allow_hosts.is_empty() {
+        None
+    } else {
+        match NetworkIntent::approved_hosts(parsed.allow_hosts) {
+            Ok(intent) => Some(intent),
+            Err(error) => return encode_result::<()>(Err(error)),
+        }
+    };
+    let share = match project_share_path
+        .map(|project| ProjectShareIntent::approve(project, true))
+        .transpose()
+    {
+        Ok(share) => share,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let sockets = SocketRequests {
+        bridges,
+        minimum_bridges,
+        dependencies,
+        minimum_dependencies,
+    };
+    let run = || {
+        crate::provider::up_warm(
+            candidate,
+            profile,
+            sockets,
+            network,
+            share,
+            prepared_start::Start {
+                retained,
+                prepared: None,
+                amd64_emulation: parsed.amd64_emulation,
+            },
+        )
+    };
+    let result = if parsed.report_lease_wait {
+        crate::provider::state::with_lease_wait_fallback(LEASE_WAIT_FALLBACK_AFTER, run)
+    } else {
+        run()
+    };
+    match result {
+        Ok(WarmUpOutcome::Running(status)) => encode_result(Ok(*status)),
+        Ok(WarmUpOutcome::NeedsFullUp) => Err((
+            "E_NEEDS_FULL_UP",
+            "Runtime requires full startup or recovery.",
+        )),
+        Err(error) if error.code == crate::provider::state::SERVICE_LEASE_WAIT_FALLBACK_CODE => {
+            Err((
+                "E_LEASE_WAIT_FALLBACK",
+                "Provider lease contention requires direct client wait reporting.",
+            ))
+        }
+        Err(error) => encode_result::<()>(Err(error)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImageEnsureWarmArgs {
+    jobs: Vec<(String, crate::provider::image_platform::PlatformPolicy)>,
+    #[serde(default)]
+    policy_flags: Vec<String>,
+    #[serde(default)]
+    single: bool,
+}
+
+fn image_ensure_warm_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    use crate::provider::image_ensure::{self, WarmEnsureOutcome};
+    let parsed: ImageEnsureWarmArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "image.ensure_warm requires jobs array with optional policy_flags and single boolean.",
+        )
+    })?;
+    if parsed.jobs.len() > 64 || parsed.policy_flags.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm batch exceeds its input bound.",
+        ));
+    }
+    if parsed.single && parsed.jobs.len() != 1 {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm single mode requires exactly one job.",
+        ));
+    }
+    if parsed
+        .jobs
+        .iter()
+        .any(|(reference, _)| reference.is_empty() || reference.len() > 1024)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "image.ensure_warm image reference is empty or out of bounds.",
+        ));
+    }
+    let flags: Vec<&str> = parsed.policy_flags.iter().map(String::as_str).collect();
+    let policy = match crate::provider::image_policy::ImagePolicy::from_flags(&flags) {
+        Ok(policy) => policy,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let candidate = require_candidate(shared)?;
+    if parsed.single {
+        let (reference, platform) = &parsed.jobs[0];
+        match image_ensure::ensure_warm(candidate, reference, &policy, *platform) {
+            Ok(WarmEnsureOutcome::Verified(image)) => encode_result(Ok(image)),
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) => {
+                Err(("E_NEEDS_FULL_IMAGE_ENSURE", "Image requires full ensure."))
+            }
+            Err(error) => encode_result::<()>(Err(error)),
+        }
+    } else {
+        match image_ensure::ensure_batch_warm(candidate, &parsed.jobs, &policy) {
+            Ok(WarmEnsureOutcome::Verified(entries)) => encode_result(Ok(entries)),
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) => Err((
+                "E_NEEDS_FULL_IMAGE_ENSURE",
+                "Image batch requires full ensure.",
+            )),
+            Err(error) => encode_result::<()>(Err(error)),
+        }
+    }
 }
 
 fn require_candidate(shared: &Shared) -> Result<&crate::Candidate, Refusal> {

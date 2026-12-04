@@ -1684,6 +1684,112 @@ pub fn up_with_prepared_base(
     )
 }
 
+/// Outcome of the warm-only `runtime.up_warm` service fast path.
+pub enum WarmUpOutcome {
+    Running(Box<RuntimeStatus>),
+    NeedsFullUp,
+}
+
+/// Verify and report an already-running pool in-process without ever booting,
+/// repairing, restoring aliases, or running host admission. Any state that needs
+/// cold boot, recovery, alias restoration, or full CLI refusal returns
+/// [`WarmUpOutcome::NeedsFullUp`] so the caller transparently falls back to the
+/// direct CLI path.
+pub fn up_warm(
+    candidate: &Candidate,
+    profile: super::Profile,
+    sockets: super::SocketRequests,
+    network: Option<super::NetworkIntent>,
+    project_share: Option<super::ProjectShareIntent>,
+    start: super::prepared_start::Start<'_>,
+) -> Result<WarmUpOutcome, CandidateError> {
+    let (bridge_request, dependency_request) = sockets.resolve()?;
+    super::dependency_socket::check_capacity(
+        bridge_request.initial(),
+        dependency_request.initial(),
+    )?;
+    if let Some(share) = &project_share {
+        share.validate()?;
+    }
+    if let Some(intent) = &network {
+        intent.validate()?;
+    }
+    reject_aliased_state(&root(candidate))?;
+    if super::network_update::require_complete(candidate).is_err()
+        || super::share_update::require_complete(candidate).is_err()
+    {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let owner_path = root(candidate).join("owner.json");
+    if !owner_path.try_exists().map_err(io)? {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let Ok(owner) = Owner::load(candidate) else {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    };
+    if owner.phase != "running"
+        || owner.profile != profile
+        || !owner.created
+        || owner.process.is_none()
+        || owner.storage.is_none()
+        || owner.overlay.is_none()
+    {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    if owner.application_bridge.is_some() && !cfg!(feature = "native-stream-relay") {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    if start.amd64_emulation && require_host_translation().is_err() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let request = running_start::StartRequest {
+        bridges: bridge_request,
+        network: network.as_ref(),
+        dependencies: dependency_request,
+        project_share: project_share.as_ref(),
+        amd64_emulation: start.amd64_emulation,
+        own_run: start.retained.map(|(run, _)| run),
+    };
+    if request.check(&owner, true).is_err() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let running = match running_start::select(candidate, profile) {
+        Ok(Some(running)) => running,
+        Ok(None) | Err(_) => return Ok(WarmUpOutcome::NeedsFullUp),
+    };
+    #[cfg(target_os = "macos")]
+    let retained_guard = match start.retained {
+        Some((run, selection)) => {
+            match super::graph::retained_startup::Guard::acquire(candidate, run, selection) {
+                Ok(guard) => Some(guard),
+                Err(error) if error.code == state::SERVICE_LEASE_WAIT_FALLBACK_CODE => {
+                    return Err(error);
+                }
+                Err(_) => return Ok(WarmUpOutcome::NeedsFullUp),
+            }
+        }
+        None => None,
+    };
+    #[cfg(not(target_os = "macos"))]
+    if start.retained.is_some() {
+        return Ok(WarmUpOutcome::NeedsFullUp);
+    }
+    let resumed = crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
+        running_start::resume(candidate, running, &request, |_lease| {
+            #[cfg(target_os = "macos")]
+            if let Some(guard) = &retained_guard {
+                guard.verify(candidate, _lease)?;
+            }
+            Ok(())
+        })
+    });
+    match resumed {
+        Ok(status) => Ok(WarmUpOutcome::Running(Box::new(status))),
+        Err(error) if error.code == state::SERVICE_LEASE_WAIT_FALLBACK_CODE => Err(error),
+        Err(_) => Ok(WarmUpOutcome::NeedsFullUp),
+    }
+}
+
 fn start_pool(
     candidate: &Candidate,
     profile: super::Profile,

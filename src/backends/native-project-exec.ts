@@ -21,8 +21,11 @@ import {
   type NativeProjectPsResult,
   nativeProjectPs,
 } from "./native-project-observe.ts";
-import type { NativeProjectRunScope } from "./native-project-run.ts";
-import { loadNativeProjectRun } from "./native-project-run.ts";
+import {
+  loadNativeProjectRun,
+  type NativeProjectRun,
+  type NativeProjectRunScope,
+} from "./native-project-run.ts";
 import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -64,6 +67,7 @@ function decode(value: unknown): Buffer {
 const GENERATION = /^[a-f0-9]{64}$/;
 async function freshDelivery(opts: {
   readonly scope: NativeProjectRunScope;
+  readonly mapping: NativeProjectRun;
   readonly service: string;
   readonly run: string;
   readonly container: string;
@@ -71,12 +75,8 @@ async function freshDelivery(opts: {
   readonly composeFile: string;
 }) {
   const extra: string[] = [];
-  const mapping = await loadNativeProjectRun(opts.scope);
-  if (
-    !mapping ||
-    mapping.run !== opts.run ||
-    !GENERATION.test(opts.generation)
-  ) {
+  const { mapping } = opts;
+  if (mapping.run !== opts.run || !GENERATION.test(opts.generation)) {
     throw refused();
   }
   const values = await prepareNativeExecEnvironment({
@@ -226,12 +226,14 @@ async function nativeProjectExecAttempt(opts: {
     );
   }
   const service = before.items.find((item) => item.service === opts.service);
+  const mappingUnchanged =
+    before.run === refreshed.mapping.run &&
+    JSON.stringify(await loadNativeProjectRun(opts.scope)) ===
+      JSON.stringify(refreshed.mapping);
   if (
     before.status === "observed" &&
     before.phase === "ready-observed" &&
-    before.run === refreshed.mapping.run &&
-    JSON.stringify(await loadNativeProjectRun(opts.scope)) ===
-      JSON.stringify(refreshed.mapping) &&
+    mappingUnchanged &&
     !service
   ) {
     throw new ClosedCliError(
@@ -239,9 +241,7 @@ async function nativeProjectExecAttempt(opts: {
     );
   }
   if (
-    before.run !== refreshed.mapping.run ||
-    JSON.stringify(await loadNativeProjectRun(opts.scope)) !==
-      JSON.stringify(refreshed.mapping) ||
+    !mappingUnchanged ||
     before.status !== "observed" ||
     before.phase !== "ready-observed" ||
     service?.state !== "running" ||
@@ -253,6 +253,7 @@ async function nativeProjectExecAttempt(opts: {
   const { payload, extra, generation } = opts.composeFile
     ? await freshDelivery({
         scope: opts.scope,
+        mapping: refreshed.mapping,
         service: opts.service,
         run: before.run,
         container: service.container,

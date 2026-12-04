@@ -21,10 +21,13 @@ Section 10 is a second pass, after the owner allowed `hack.foo` and
 environment. Sections 1 to 9 describe the default environment and are left as
 first written, except where marked "Corrected".
 
-State after all three passes: this repository's project starts in neither
+State after all four passes: this repository's project starts in neither
 environment as committed. In the default one the image cannot build. In the
 one with allowed hosts the image builds, and then the container's own
-`bun install` fails TLS verification.
+`bun install` fails TLS verification. Section 12 is a fourth pass: with the
+CA bundle mounted into the service and the repository's root `package.json`
+mounted too (two uncommitted edits to `.hack/docker-compose.yml`), the docs
+site served HTTP 200 on every page tried.
 
 ## 1. Sandbox facts
 
@@ -464,3 +467,71 @@ Additional suggestions from this pass:
 30. When a service exits right after `up`, `hack ps` or `hack logs` could show
     the first error line of the container log.
 
+
+## 12. Fourth pass: CA bundle mounted into the `docs` service
+
+Asked for by the owner: retry `hack up` with the CA bundle mounted in the
+container. Run in the first session's VM, which by now resolves
+`deb.debian.org` on the host and inside containers (it could not right after
+the move in section 10). Tree: detached `origin/next` at `73643b9b`, CLI
+`hack-next` 5.0.0-next.34. The edits below were made to the working copy of
+`.hack/docker-compose.yml` only, never committed, and reverted with
+`git checkout` afterwards.
+
+Edit A, the CA bundle (3 lines, `docs` service):
+
+```yaml
+    volumes:
+      - ${SSL_CERT_FILE}:/ca.crt:ro
+    environment:
+      NODE_EXTRA_CA_CERTS: /ca.crt
+      SSL_CERT_FILE: /ca.crt
+```
+
+| # | Command | Result | s |
+|---|---------|--------|---|
+| 72 | start `dockerd`; `docker run --rm busybox:1.36 nslookup deb.debian.org` | resolves | 2 |
+| 73 | edit A; `hack-next config validate` | `Compose project configuration is valid.` | 8 |
+| 74 | `hack-next global install --no-interactive` | rc 0 | 7 |
+| 75 | `hack-next up --detach --no-interactive --json` | rc 1, `E_COMPOSE_FAILED`, `composePhase: images`: Docker Hub `429 Too Many Requests` on the `node:24.22.1-bookworm-slim` manifest. Third time in this trial. | 3 |
+| 76 | `docker pull node:24.22.1-bookworm-slim` | same 429 | 1 |
+| 77 | Workaround, labelled: `docker pull mirror.gcr.io/library/node:24.22.1-bookworm-slim`, then `docker tag` it as `node:24.22.1-bookworm-slim` | pulled and tagged | 4 |
+| 78 | `hack-next up --detach --no-interactive --json` | rc 0, `ok: true`, `started: ["docs"]`, image built from the committed Dockerfile (apt step passed) | 25 |
+| 79 | container log | `298 packages installed [4.55s]`, `Ready in 302ms`. No TLS error. Edit A fixes the `bun install` failure from section 11. | - |
+| 80 | curl `/`, `/docs/v5/install`, `/docs/v5/guides/cloud-claude-code`, `/llms.txt` through Hack's proxy | 500, 500, 500, 200. First answer 6 s after `up` returned. `ps` says `running`. | 6 |
+| 81 | container log (diagnosis after the failure; read `site/app/page.tsx` lines 45-46 and the Compose mounts) | `./app/page.tsx:45:1 Module not found: Can't resolve '../../package.json'` and the same for `../../scripts/docs/versions.json`. In the container `/app/package.json` does not exist: the Compose file mounts `docs`, `scripts/docs` and parts of `site`, not the repository's root `package.json`. `/app/scripts/docs/versions.json` does exist. | - |
+| 82 | Edit B, labelled experiment: add `- ../package.json:/app/package.json:ro` (first try also mounted `../bun.lock`; removed again, not needed); `hack-next up --detach --no-interactive --json` | rc 0 | 8 |
+| 83 | curl the same four paths | 200, 200, 200, 200. `/docs/v5/install` has `<title>Install \| Hack</title>`. First 200 on `/` 10-14 s after `up` returned. Both module errors are gone with the one extra mount. | 14 |
+| 84 | `hack-next usage`; `docker stats --no-stream` | `docs` 1.4 GiB of its 6 GiB limit, 81 PIDs, 0.2% CPU idle (34.9% while compiling); proxy 21 MiB, DNS 10 MiB | 3 |
+| 85 | `hack-next down --prune-caches --yes --no-interactive`; `hack-next global down`; `git checkout -- .hack/docker-compose.yml`; back on the trial branch; mirror tag removed; `dockerd` stopped | rc 0, tree clean, no containers left | 9 |
+
+What this shows:
+
+- This repository's docs site runs in a Claude Code cloud session with two
+  changes to `.hack/docker-compose.yml`: the CA bundle (edit A, needed only
+  where the sandbox re-signs HTTPS) and the root `package.json` mount (edit B).
+- Edit B is not a sandbox matter. As committed on `next` at `73643b9b`, the
+  Hack-managed docs container answers 500 on the home page and on docs pages
+  because `site/app/page.tsx` imports a file the Compose file does not mount.
+  This confirms step 43 on the committed image. Not checked: whether it also
+  fails on a Mac, and which commit introduced the import.
+- Docker Hub's anonymous rate limit is a recurring blocker from these
+  sandboxes (steps 75-76). The public Docker Hub mirror `mirror.gcr.io` was
+  reachable and had the same tag.
+- No font or other blocked-host error appeared in the log.
+
+Additional suggestions from this pass:
+
+31. `.hack/docker-compose.yml`, `docs` service: mount `../package.json` at
+    `/app/package.json` read-only (or stop importing the root `package.json`
+    from `site/app/page.tsx`). Add a check that curls `/` in the Hack-managed
+    docs container, so a missing mount fails a test instead of a first visit.
+32. Suggestion 28, concrete form: when the host has a CA bundle variable set
+    (`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`) and the project opts in, Hack adds
+    the mount and the variables in its generated Compose override, the same
+    place it already puts env and local-directory overrides. Then no project
+    file needs editing per sandbox. Edit A is the tested shape.
+33. `cloud-claude-code.md` and `cloud-linux-docker.md`: on `429 Too Many
+    Requests` from Docker Hub, name a mirror
+    (`mirror.gcr.io/library/<image>:<tag>`) or `docker login`, since a retry
+    does not help inside the rate-limit window.

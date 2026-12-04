@@ -143,7 +143,9 @@ Archive verification (top-level installer, `scripts/installer/stable-download.ts
 the archive is checked before it is unpacked, against `HACK_INSTALL_SHA256`, else the
 digest rendered into the installer, else `hack-<version>-SHA256SUMS` from the official
 release. The release workflow renders the installers and that checksum file once, in
-its publish job, from all four final archives. A local `bun run build:release` pins
+its publish job, from all four final archives, and then checks the folder it is about
+to publish (`scripts/installer/check-stable-release-assets.ts`). A `stable-dry-run` runs
+the same download, render and check steps on the dry-run archives and publishes nothing. A local `bun run build:release` pins
 only the archive it built. The `SHA256SUMS` inside the archive lists the payload files
 and cannot vouch for the archive itself.
 

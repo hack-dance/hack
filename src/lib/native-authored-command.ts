@@ -82,6 +82,11 @@ import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import {
+  authoredNativeStartTimeoutSeconds,
+  nativeStartTimeoutEnvWins,
+  resolveNativeAuthoredStartupTimeoutMs,
+} from "./native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
@@ -97,6 +102,7 @@ import {
   createNativeEnvFingerprintSession,
   type NativeEnvFingerprintSession,
 } from "./native-env-fingerprint-state.ts";
+import { readNativeFormatDocument } from "./native-settings-not-applied.ts";
 import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
@@ -1181,16 +1187,39 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   }
 }
 
+/**
+ * The lifecycle budget. Start and restart honour the project's
+ * `native.startTimeoutSeconds` as their whole-start deadline when
+ * `HACK_COMPOSE_STARTUP_TIMEOUT_MS` is not set (HACK-2854); stop and recovery
+ * keep the host budget, and status its fixed read bound.
+ */
+async function authoredStartupTimeoutMs(
+  input: RunnerInput,
+  mode: Exclude<Mode, "exec" | "run" | "logs">
+): Promise<number> {
+  if (mode === "status") {
+    return 15_000;
+  }
+  if (mode !== "start" && mode !== "restart") {
+    return resolveComposeStartupTimeoutMs({ env: input.env });
+  }
+  return resolveNativeAuthoredStartupTimeoutMs({
+    env: input.env,
+    projectSeconds: nativeStartTimeoutEnvWins(input.env)
+      ? undefined
+      : authoredNativeStartTimeoutSeconds(
+          await readNativeFormatDocument(input.projectRoot)
+        ),
+  });
+}
+
 /** Two-stage cancellation and the bounded startup budget shared by the lifecycle modes. */
 async function runAuthoredLifecycle(
   input: RunnerInput,
   mode: Exclude<Mode, "exec" | "run" | "logs">,
   action: (lifecycle: LifecycleInput) => Promise<number>
 ): Promise<number> {
-  const startupTimeoutMs =
-    mode === "status"
-      ? 15_000
-      : resolveComposeStartupTimeoutMs({ env: input.env });
+  const startupTimeoutMs = await authoredStartupTimeoutMs(input, mode);
   if (startupTimeoutMs > 300_000) {
     throw new CliUsageError(
       "Native authored startup supports at most 300000 milliseconds (HACK_COMPOSE_STARTUP_TIMEOUT_MS)."

@@ -782,6 +782,9 @@ pub(super) fn retain_restore_failure(
     if fresh && !admitted {
         return Ok(());
     }
+    if super::has_pending_journal(root)? {
+        return Ok(());
+    }
     receipt.set_phase("failed-retained");
     state::write(&root.join("state.json"), receipt)
 }

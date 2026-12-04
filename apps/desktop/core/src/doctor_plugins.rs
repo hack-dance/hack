@@ -594,6 +594,110 @@ pub(crate) fn prepare_with(
     Ok(result)
 }
 
+/// Docker plugin discovery for a command that runs `docker compose` with
+/// the selected client config (Convert's preview and its terminal command),
+/// checked by the same owner and ancestry rules Doctor uses, with the result
+/// built in `private` (an owner-only directory the caller keeps for as long
+/// as the command runs). `Ok(Some(overlay))`: run with `DOCKER_CONFIG` set to
+/// that overlay, which holds the verified copies of plugins found under a
+/// directory another account could change (Docker Desktop or OrbStack under
+/// `/Applications`); the originals must not run. `Ok(None)`: the selected
+/// config is safe as it is.
+///
+/// # Errors
+/// Why discovery isn't safe: a plugin refused, a directory another account
+/// can change, or a selector Hack doesn't read.
+pub(crate) fn checked_overlay(
+    discovery: &Discovery,
+    private: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let prepared = prepare(discovery, private)?;
+    if let Some(why) = prepared.refused.into_values().next() {
+        return Err(why);
+    }
+    Ok(prepared.config)
+}
+
+/// An owner-only scratch directory for [`checked_overlay`], made inside a
+/// parent only this user can write: the temp dir when it is owner-only
+/// (macOS's per-user `$TMPDIR`), else `~/.cache/hack-desktop` (made 0700).
+/// A shared parent such as Linux's `/tmp` would let another account
+/// recreate a removed overlay path that a command still points at.
+///
+/// # Errors
+/// The directory couldn't be made, or no owner-only parent exists.
+pub(crate) fn private_dir(purpose: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = owner_only_parent()?;
+    let dir = parent.join(format!(
+        "hack-{purpose}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Could not check Docker's plugins: {e}"))?;
+    Ok(dir)
+}
+
+/// A directory only this user can change, checked on its canonical path:
+/// it is owned by this user with no group or other write bit and no ACL
+/// grant (Doctor's ACL check), and every directory above it is owned by
+/// this user or root and either not writable by others or sticky, with no
+/// ACL grant either (the terminal hand-off's `safe_temp_root` rule). A
+/// sticky shared directory such as `/tmp` is never the parent itself:
+/// there, another account could recreate a removed overlay path.
+fn owner_only(path: &Path) -> bool {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let own = std::fs::metadata(&real)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0);
+    own && real.ancestors().all(|dir| {
+        std::fs::metadata(dir).is_ok_and(|meta| {
+            let writable_by_others = meta.mode() & 0o022 != 0;
+            let sticky = meta.mode() & 0o1000 != 0;
+            ((meta.uid() == uid && !writable_by_others)
+                || (meta.uid() == 0 && (!writable_by_others || sticky)))
+                && crate::doctor_acl::controlled(dir)
+        })
+    })
+}
+
+fn owner_only_parent() -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let temp = std::env::temp_dir();
+    if owner_only(&temp) {
+        return std::fs::canonicalize(&temp)
+            .map_err(|e| format!("Could not check Docker's plugins: {e}"));
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .ok_or("Could not check Docker's plugins: no private folder to work in")?;
+    let cache = home.join(".cache");
+    let parent = cache.join("hack-desktop");
+    if !cache.exists() {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&cache);
+    }
+    if !parent.exists() {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&parent);
+    }
+    if owner_only(&parent) {
+        std::fs::canonicalize(&parent).map_err(|e| format!("Could not check Docker's plugins: {e}"))
+    } else {
+        Err(format!(
+            "Could not check Docker's plugins: {} isn't a folder only you can write",
+            parent.display()
+        ))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
     let tools = crate::source::scan_probe_path(std::ffi::OsStr::new(""), 1, 1, |_, _, _| None)?;
@@ -604,6 +708,29 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Convert's plugin overlays live under a parent only this user can
+    /// write, never a shared one such as Linux's /tmp, so a removed
+    /// overlay path can't be recreated by another account.
+    #[test]
+    fn private_dirs_sit_under_an_owner_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = private_dir("owner-only-test").unwrap();
+        assert!(owner_only(dir.parent().unwrap()));
+        assert!(owner_only(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared = std::env::temp_dir().join(format!("hack-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!owner_only(&shared));
+        // Owner-only itself, but under a directory others can change: an
+        // ancestor could be swapped, so it isn't private either.
+        let inner = shared.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!owner_only(&inner));
+        let _ = std::fs::remove_dir_all(&shared);
+    }
 
     /// Docker Desktop and OrbStack plugin links live in owner-only
     /// directories (`~/.docker/cli-plugins`, `~/.orbstack/bin`) or under

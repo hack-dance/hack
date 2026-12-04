@@ -315,7 +315,7 @@ export function renderFormula({
     '  desc "Environment orchestration for software projects"',
     `  homepage "https://github.com/${repo}"`,
     `  version "${version}"`,
-    '  license "MIT"',
+    '  license "FSL-1.1-MIT"',
     "",
     "  on_macos do",
     "    if Hardware::CPU.arm?",

@@ -10,10 +10,12 @@ import {
   HACK_MCP_PLUGIN_NAME,
   HACK_MCP_SERVER,
   HACK_PLUGIN_NAME,
+  PLUGIN_LICENSE_FILE,
   portableMcpManifest,
   portablePluginManifest,
   renderMcpPluginManifests,
   renderMcpServers,
+  renderPluginLicense,
   renderPluginReferences,
   renderPluginSkill,
 } from "../scripts/generate-agent-plugins.ts";
@@ -256,6 +258,10 @@ test("release generation applies the requested version to both packages", async 
       (await Bun.file(join(tempDir, "plugins", name, "plugin.json")).json())
         .version
     ).toBe("9.8.7");
+    // Each package is installed on its own, so each one gets the licence file.
+    expect(
+      await Bun.file(join(tempDir, "plugins", name, PLUGIN_LICENSE_FILE)).text()
+    ).toBe(renderPluginLicense());
   }
   expect(await Bun.file(join(pluginRoot, ".mcp.json")).exists()).toBe(false);
   expect(await Bun.file(join(pluginRoot, "mcp.json")).exists()).toBe(false);

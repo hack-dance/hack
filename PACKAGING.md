@@ -109,6 +109,7 @@ hack-<version>-release/
       gum_0.17.0_Darwin_arm64.tar.gz
       gum_0.17.0_Darwin_x86_64.tar.gz
   README.md
+  LICENSE
   SHA256SUMS
 ```
 

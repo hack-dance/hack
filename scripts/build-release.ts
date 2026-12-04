@@ -207,6 +207,13 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     path: resolve(repoRoot, "README.md"),
     destDir: releaseDir,
   });
+  // The licence covers each version "as indicated by our inclusion of these
+  // Terms and Conditions with the Software", so every archive carries the
+  // file. A checkout without it must not produce a release.
+  await copyFile({
+    from: resolve(repoRoot, "LICENSE"),
+    to: resolve(releaseDir, "LICENSE"),
+  });
 
   const installScriptPath = resolve(releaseDir, "install.sh");
   await Bun.write(

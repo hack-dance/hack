@@ -76,3 +76,9 @@ source and regenerate. The generator refuses a client manifest that declares
 `mcpServers`; MCP belongs in `hack-mcp`. Do not edit generated skills, portable
 manifests or rules directly. Validate actual component loading in a fresh client
 session before describing an installation as working.
+
+## License
+
+This package (the manifests, skills and their references) is MIT licensed; see
+[LICENSE](LICENSE). The `hack` executable the skills drive is licensed
+separately; see the repository's [LICENSE](../../LICENSE).

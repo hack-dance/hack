@@ -823,6 +823,15 @@ pub trait Source: Send + Sync {
         "Fixture: no action executed".into()
     }
 
+    /// The fresh ownership preflight before hackd's login service is
+    /// installed from the terminal drawer ([crate::setup_io::install_preflight]).
+    ///
+    /// # Errors
+    /// Why the install must not run.
+    fn install_preflight(&self, _checked: &crate::setup::Report) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Start a log stream for the Logs tab (`args` from `LogsModel::cli_args`).
     /// `branch` streams that branch instance (`--branch <branch>` is added
     /// after the subcommand). Dropping the feed stops the stream.
@@ -1090,32 +1099,108 @@ pub(crate) fn trusted_tool_path(path: &Path, uid: u32, directory: bool) -> Optio
     trusted_tool_path_with(path, uid, directory, |_, _| false)
 }
 
+/// The macOS `admin` group. Homebrew makes its directories (such as
+/// `/opt/homebrew/bin`) writable by it; its members can already change any
+/// file with sudo, so its write access is not a privilege boundary.
+const MACOS_ADMIN_GID: u32 = 80;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests stand in their own group for `admin` (they cannot chgrp to 80).
+    pub(crate) static TEST_ADMIN_GID: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn admin_gid() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(gid) = TEST_ADMIN_GID.with(std::cell::Cell::get) {
+        return Some(gid);
+    }
+    cfg!(target_os = "macos").then_some(MACOS_ADMIN_GID)
+}
+
+/// A directory only its owner and the admin group can write: group write is
+/// fine for that one group, never for any other, and never for everyone.
+pub(crate) fn admin_group_dir(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.mode() & 0o002 == 0 && admin_gid() == Some(meta.gid())
+}
+
 pub(crate) fn trusted_tool_path_with(
     path: &Path,
     uid: u32,
     directory: bool,
     writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
 ) -> Option<PathBuf> {
+    check_tool_path_with(path, uid, directory, writable_dir).ok()
+}
+
+/// Why a tool path is refused: the first directory or file that fails, and
+/// the permission that failed, for the refusal shown to the user.
+pub(crate) fn tool_path_refusal(path: &Path, uid: u32, directory: bool) -> String {
+    check_tool_path_with(path, uid, directory, |_, _| false)
+        .err()
+        .unwrap_or_else(|| format!("{} is not owner-controlled", path.display()))
+}
+
+fn check_tool_path_with(
+    path: &Path,
+    uid: u32,
+    directory: bool,
+    writable_dir: impl Fn(&Path, &std::fs::Metadata) -> bool + Copy,
+) -> Result<PathBuf, String> {
     use std::os::unix::fs::MetadataExt;
-    if !crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir) {
-        return None;
-    }
-    let real = std::fs::canonicalize(path).ok()?;
+    // Both checks must pass; the resolved path's is run first because it
+    // can name the exact directory and permission that failed.
+    let guarded =
+        crate::doctor_plugins::guarded_names_with(path, uid, &mut 64, false, writable_dir);
+    let real = std::fs::canonicalize(path)
+        .map_err(|e| format!("{} could not be resolved: {e}", path.display()))?;
     for (index, component) in real.ancestors().enumerate() {
-        let meta = std::fs::metadata(component).ok()?;
+        let shown = component.display();
+        let meta =
+            std::fs::metadata(component).map_err(|e| format!("{shown} could not be read: {e}"))?;
         let sticky_root = index > 0 && meta.uid() == 0 && meta.mode() & 0o1000 != 0;
-        if !crate::doctor_acl::controlled(component)
-            || (index > 0 || directory) && !meta.is_dir()
-            || (index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0))
-            || (meta.uid() != uid && meta.uid() != 0)
-            || (meta.mode() & 0o022 != 0
-                && !sticky_root
-                && !(index > 0 && writable_dir(component, &meta)))
+        let mode = meta.mode() & 0o7777;
+        if !crate::doctor_acl::controlled(component) {
+            return Err(format!(
+                "{shown} has an access list that lets others change it"
+            ));
+        }
+        if (index > 0 || directory) && !meta.is_dir() {
+            return Err(format!("{shown} is not a directory"));
+        }
+        if index == 0 && !directory && (!meta.is_file() || meta.mode() & 0o111 == 0) {
+            return Err(format!("{shown} is not an executable file"));
+        }
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(format!(
+                "{shown} is owned by user {}, not by you or root",
+                meta.uid()
+            ));
+        }
+        if meta.mode() & 0o022 != 0
+            && !sticky_root
+            && !(index > 0 && writable_dir(component, &meta))
+            && !admin_group_dir(&meta)
         {
-            return None;
+            return Err(if meta.mode() & 0o002 != 0 {
+                format!("{shown} is writable by everyone (mode {mode:o})")
+            } else {
+                format!(
+                    "{shown} is writable by group {} (mode {mode:o})",
+                    meta.gid()
+                )
+            });
         }
     }
-    Some(real)
+    if !guarded {
+        return Err(format!(
+            "{} or a link on the way to it is not owner-controlled",
+            path.display()
+        ));
+    }
+    Ok(real)
 }
 
 /// A script's `#!` interpreter runs with the script's authority, so it must
@@ -1129,52 +1214,118 @@ pub(crate) fn trusted_tool_path_with(
 /// PATH, so `#!/usr/bin/env <name>` resolves to a checked tool. Callers whose
 /// children use an ordinary PATH must pass false, which refuses the env form.
 pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path: bool) -> bool {
+    check_interpreter(real, uid, depth, wrapper_path).is_ok()
+}
+
+/// The shells whose own short options a `#!` line may pass (by real path).
+const OPTION_SHELLS: [&str; 6] = [
+    "/bin/bash",
+    "/bin/sh",
+    "/bin/dash",
+    "/usr/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/dash",
+];
+
+/// `-p`, `-u`, `-e` and their combinations (`-pu`, as in Homebrew's
+/// `#!/bin/bash -pu`). They only change error and environment handling:
+/// `-p` keeps bash from reading `BASH_ENV` and startup files, `-u` and `-e`
+/// stop on unset variables and errors. No accepted option takes an argument
+/// or reads code from elsewhere.
+fn shell_safe_options(token: &[u8]) -> bool {
+    token.len() > 1
+        && token[0] == b'-'
+        && token[1..].iter().all(|b| matches!(b, b'p' | b'u' | b'e'))
+}
+
+/// Why a script's `#!` line is refused, for the user; `Ok` when its
+/// interpreter and arguments are accepted ([trusted_interpreter]).
+pub(crate) fn check_interpreter(
+    real: &Path,
+    uid: u32,
+    depth: u8,
+    wrapper_path: bool,
+) -> Result<(), String> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
-    let mut file = match std::fs::File::open(real) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
+    let unreadable = || "its first line could not be read".to_owned();
+    let mut file = std::fs::File::open(real).map_err(|_| unreadable())?;
     let mut head = [0_u8; 512];
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
+    let read = file.read(&mut head).map_err(|_| unreadable())?;
     let Some(line) = head[..read].strip_prefix(b"#!") else {
-        return true;
+        return Ok(());
     };
     let Some(end) = line.iter().position(|b| *b == b'\n') else {
-        return false;
+        return Err("its #! line is too long to check".into());
     };
+    let shown = format!("#!{}", String::from_utf8_lossy(&line[..end]).trim());
     let tokens: Vec<&[u8]> = line[..end]
         .split(|b| *b == b' ' || *b == b'\t')
         .filter(|token| !token.is_empty())
         .collect();
     let Some((interpreter, args)) = tokens.split_first() else {
-        return false;
+        return Err("its #! line is empty".into());
     };
     let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter));
-    if depth == 0 || !interpreter.is_absolute() {
-        return false;
+    if depth == 0 {
+        return Err(format!(
+            "its #! line ({shown}) nests interpreters too deeply"
+        ));
     }
-    let Some(real_interpreter) = trusted_tool_path(interpreter, uid, false) else {
-        return false;
-    };
-    // Only two forms are accepted; anything else (options, file or path
+    if !interpreter.is_absolute() {
+        return Err(format!(
+            "its #! line ({shown}) names a relative interpreter"
+        ));
+    }
+    let real_interpreter =
+        check_tool_path_with(interpreter, uid, false, |_, _| false).map_err(|why| {
+            format!("the interpreter on its #! line ({shown}) is not owner-controlled: {why}")
+        })?;
+    // Three forms are accepted; anything else (other options, file or path
     // arguments, variables, assignments) fails closed as Unknown:
     // - `#!<trusted interpreter>` with no arguments;
+    // - `#!<bash, sh or dash> -<p|u|e…>`: one token of the shell's own
+    //   short options from [shell_safe_options] (Homebrew's `brew` is
+    //   `#!/bin/bash -pu`; older releases `-p`). `-c`, `-o`, `-O`, `-s`,
+    //   `-i`, `-l`, long options and `+` forms are refused;
     // - exactly `#!/usr/bin/env <name>` (env identified by real path), whose
     //   name resolves only through Doctor's private wrapper PATH.
+    let nested = |interpreter: &Path| {
+        check_interpreter(interpreter, uid, depth - 1, wrapper_path)
+            .map_err(|why| format!("its interpreter {}: {why}", interpreter.display()))
+    };
+    let refused = || {
+        Err(format!(
+            "its #! line ({shown}) passes an argument to the interpreter that Doctor does not accept"
+        ))
+    };
     match args {
-        [] => trusted_interpreter(&real_interpreter, uid, depth - 1, wrapper_path),
-        [name] => {
-            wrapper_path
-                && real_interpreter == Path::new("/usr/bin/env")
-                && !name.starts_with(b"-")
+        [] => nested(&real_interpreter),
+        [flags]
+            if shell_safe_options(flags)
+                && OPTION_SHELLS
+                    .iter()
+                    .any(|shell| real_interpreter == Path::new(shell)) =>
+        {
+            nested(&real_interpreter)
+        }
+        [name] if real_interpreter == Path::new("/usr/bin/env") => {
+            if !wrapper_path {
+                return Err(format!(
+                    "its #! line ({shown}) looks up a name through env, which Doctor allows only through its private PATH"
+                ));
+            }
+            if !name.starts_with(b"-")
                 && name
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            {
+                Ok(())
+            } else {
+                refused()
+            }
         }
-        _ => false,
+        _ => refused(),
     }
 }
 
@@ -1298,7 +1449,10 @@ pub(crate) fn scan_probe_path(
                     tools.refused(
                         tool,
                         &p.join(tool),
-                        "its PATH directory is not owner-controlled",
+                        &format!(
+                            "its PATH directory is not owner-controlled: {}",
+                            tool_path_refusal(&p, uid, true)
+                        ),
                     );
                 }
             }
@@ -1326,6 +1480,15 @@ pub(crate) fn scan_probe_path(
             if names.contains(&name) {
                 continue;
             }
+            // On a case-insensitive disk (the macOS default) a `Docker` wrapper
+            // would also answer `docker` without the pinning below; so could a
+            // non-ASCII lookalike the disk folds to it. Doctor's tools all
+            // have ASCII names, so non-ASCII names are not offered at all.
+            if !name.to_str().is_some_and(str::is_ascii)
+                || (name != "docker" && name.eq_ignore_ascii_case("docker"))
+            {
+                continue;
+            }
             if name == "docker"
                 && let Some(result) = pin_docker(&p.join(&name), uid, &tools.dir)
             {
@@ -1344,12 +1507,25 @@ pub(crate) fn scan_probe_path(
                     .iter()
                     .find(|tool| name == std::ffi::OsStr::new(**tool))
                 {
-                    tools.refused(
-                        tool,
-                        &p.join(&name),
-                        "its executable, link target or interpreter is not owner-controlled",
-                    );
+                    let why = match trusted_tool_path(&entry.path(), uid, false) {
+                        None => format!(
+                            "its executable or link target is not owner-controlled: {}",
+                            tool_path_refusal(&entry.path(), uid, false)
+                        ),
+                        Some(real) => check_interpreter(&real, uid, 4, true)
+                            .err()
+                            .unwrap_or_else(|| "its #! line could not be checked".to_owned()),
+                    };
+                    tools.refused(tool, &p.join(&name), &why);
                 }
+                continue;
+            }
+            // The scratch directory is on a case-insensitive disk on macOS. A
+            // name that differs only by case from an earlier one (`obsidian`
+            // from Homebrew, `Obsidian` from an app bundle) is already there;
+            // the earlier PATH entry wins, as a lookup on that disk would. The
+            // directory is private and new, so only this scan wrote it.
+            if std::fs::symlink_metadata(tools.dir.join(&name)).is_ok() {
                 continue;
             }
             write_wrapper(&tools.dir, &name, &entry.path())?;
@@ -1367,7 +1543,9 @@ pub(crate) fn scan_probe_path(
                     .is_some_and(|real| trusted_interpreter(&real, uid, 4, true))
             })
     {
-        write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        if std::fs::symlink_metadata(tools.dir.join("dirname")).is_err() {
+            write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        }
         names.insert("dirname".into());
     }
     if tools.coverage.is_some() {
@@ -2679,6 +2857,10 @@ impl Source for LiveSource {
         checked: &crate::setup::Report,
     ) -> String {
         crate::setup_io::run_safe(action, checked)
+    }
+
+    fn install_preflight(&self, checked: &crate::setup::Report) -> Result<(), String> {
+        crate::setup_io::install_preflight(checked)
     }
 
     fn cli_choice(&self) -> Option<crate::cli_choice::Choice> {
@@ -4871,6 +5053,172 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Two PATH directories can hold names that differ only by case. On a
+    /// case-insensitive disk (the macOS default) the second wrapper cannot be
+    /// created; the scan keeps the first and goes on instead of failing the
+    /// whole read. On a case-sensitive disk both wrappers are made.
+    #[test]
+    fn names_that_differ_only_by_case_do_not_fail_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-case-collision", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "obsidian"), (&second, "Obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = trusted_probe_path(&path).expect("a case collision must not fail the scan");
+        let kept = std::fs::read_to_string(tools.dir.join("obsidian")).unwrap();
+        assert!(
+            kept.contains(&first.join("obsidian").display().to_string()),
+            "the earlier PATH entry wins: {kept}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A file already in the scratch directory (here written by the docker
+    /// pin hook, as a case-insensitive disk would see `Obsidian` after
+    /// `obsidian`) is kept; the scan goes on instead of failing on EEXIST,
+    /// for PATH tools and for the `dirname` fallback.
+    #[test]
+    fn an_existing_wrapper_is_kept_and_the_scan_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-existing-wrapper", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "docker"), (&second, "obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            for name in ["docker", "obsidian", "dirname"] {
+                std::fs::write(dest.join(name), "kept").unwrap();
+            }
+            Some(Ok(()))
+        })
+        .expect("an existing wrapper must not fail the scan");
+        for name in ["obsidian", "dirname"] {
+            assert_eq!(
+                std::fs::read_to_string(tools.dir.join(name)).unwrap(),
+                "kept"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `Docker` (or a non-ASCII lookalike) earlier on PATH never becomes a
+    /// wrapper: on a case-insensitive disk it would answer for the pinned
+    /// `docker`.
+    #[test]
+    fn a_case_variant_of_docker_never_stands_in_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-docker-case", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [
+            (&first, "Docker"),
+            (&first, "doc\u{212A}er"),
+            (&second, "docker"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            std::fs::write(dest.join("docker"), "pinned").unwrap();
+            Some(Ok(()))
+        })
+        .unwrap();
+        let names: Vec<_> = std::fs::read_dir(&tools.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "Docker" || n == "doc\u{212A}er"),
+            "{names:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tools.dir.join("docker")).unwrap(),
+            "pinned"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Homebrew's `brew` starts `#!/bin/bash -pu` (older: `-p`). A shell's
+    /// own `-p`, `-u` and `-e` are accepted; options that take an argument,
+    /// read code or change startup, and anything past one token, are not,
+    /// and the refusal names the `#!` line.
+    #[test]
+    fn a_shell_may_take_its_safe_short_options_on_the_hashbang_line() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let dir = std::env::temp_dir().join(format!("hack-hashbang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| trusted_tool_path(Path::new(s), uid, false).is_some())
+            .expect("a trusted system shell");
+        let script = |line: &str| {
+            let path = dir.join("tool");
+            std::fs::write(&path, format!("#!{line}\necho ok\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check_interpreter(&path, uid, 4, true)
+        };
+        for ok in ["-p", "-pu", "-e", "-eu"] {
+            assert_eq!(script(&format!("{shell} {ok}")), Ok(()), "{shell} {ok}");
+        }
+        assert_eq!(script(shell), Ok(()));
+        // The same safe flag for an interpreter outside the shell list (an
+        // owned copy of the shell under another real path) is refused: for
+        // perl, ruby or node, `-e`/`-p` would run arguments as code.
+        let copy = dir.join("other-interpreter");
+        std::fs::copy(std::fs::canonicalize(shell).unwrap(), &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = format!("{} -p", copy.display());
+        assert_eq!(
+            script(&line),
+            Err(format!(
+                "its #! line (#!{line}) passes an argument to the interpreter that Doctor does not accept"
+            ))
+        );
+        for refused in [
+            "-c true",
+            "-o posix",
+            "-O extglob",
+            "-s",
+            "-i",
+            "-l",
+            "--login",
+            "+e",
+            "-p -u",
+            "-pc",
+            "-",
+            "/tmp/other",
+        ] {
+            let why = script(&format!("{shell} {refused}")).expect_err(refused);
+            assert_eq!(
+                why,
+                format!(
+                    "its #! line (#!{shell} {refused}) passes an argument to the interpreter that Doctor does not accept"
+                ),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn private_path_always_offers_dirname_for_candidate_launchers() {
         use std::os::unix::fs::PermissionsExt;
@@ -4929,7 +5277,11 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             ("/usr/bin/env -P bin sh", false),
             ("/usr/bin/env -- sh", false),
             (renamed_env.as_str(), false),
-            ("/bin/sh -eu", false),
+            // The shell's own -p/-u/-e are accepted (Homebrew's brew is
+            // `#!/bin/bash -pu`); options that take an argument are not.
+            ("/bin/sh -eu", true),
+            ("/bin/sh -c true", false),
+            ("/bin/sh -o posix", false),
             // A plain argument can be a script file the shell would run.
             ("/bin/sh payload", false),
             ("/usr/bin/env sh extra", false),
@@ -5282,6 +5634,72 @@ echo '{"checks":[{"id":"docker","status":"ok","detail":"healthy"}]}'
             crate::doctor::DoctorState::from_runs(&runs),
             crate::doctor::DoctorState::Error(_)
         ));
+    }
+
+    /// Homebrew's directories are `user:admin` mode 775. Group write is fine
+    /// for the admin group only: never for another group, never for everyone,
+    /// and never in a directory another user owns. A refusal names the
+    /// directory and the permission that failed.
+    #[test]
+    fn admin_group_write_is_trusted_and_other_write_is_not() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("hack-admin-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = dir.join("brew");
+        std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mode =
+            |m: u32| std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(m)).unwrap();
+        let group = std::fs::metadata(&dir).unwrap().gid();
+        let admin = |gid: Option<u32>| TEST_ADMIN_GID.with(|cell| cell.set(gid));
+
+        // user:admin 775, like /opt/homebrew/bin.
+        mode(0o775);
+        admin(Some(group));
+        assert!(trusted_tool_path(&dir, uid, true).is_some());
+        assert!(
+            trusted_tool_path(&tool, uid, false).is_some(),
+            "and the tools in it"
+        );
+        assert!(crate::doctor_plugins::guarded_names(
+            &tool, uid, &mut 64, false
+        ));
+
+        // Write for any other group.
+        admin(Some(group.wrapping_add(1)));
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(
+            why.contains(&dir.display().to_string())
+                && why.contains(&format!("writable by group {group} (mode 775)")),
+            "{why}"
+        );
+
+        // World-writable, even for the admin group.
+        admin(Some(group));
+        mode(0o777);
+        assert!(trusted_tool_path(&dir, uid, true).is_none());
+        let why = tool_path_refusal(&dir, uid, true);
+        assert!(why.contains("writable by everyone (mode 777)"), "{why}");
+
+        // Owned by another user (root-owned directories are always allowed,
+        // so this case needs a non-root test user).
+        mode(0o775);
+        if uid != 0 {
+            let other = uid.wrapping_add(1);
+            assert!(trusted_tool_path(&dir, other, true).is_none());
+            assert!(
+                tool_path_refusal(&dir, other, true).contains(&format!("is owned by user {uid}"))
+            );
+        }
+
+        admin(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

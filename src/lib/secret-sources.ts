@@ -137,19 +137,68 @@ const CLEANUP_WAIT_MS =
  * discarded; when the program has exited it closes its own copy of stdout,
  * so the pipe closes once nothing else holds it; writes the exit status to
  * stderr, which only the supervisor can write to; then waits on its own
- * stdin, which Hack holds open. The `trap` keeps a polite signal to the
- * group from ending the supervisor; a handler, unlike an ignored signal, is
- * not passed on to the program.
+ * stdin, which Hack holds open.
+ *
+ * Signals: while the program runs, the first `trap` is a handler, which
+ * keeps a polite signal to the group from ending the supervisor and, unlike
+ * an ignored signal, is not passed on to the program. Once the program has
+ * exited the signals are ignored outright, so one that arrives during the
+ * final wait cannot interrupt it and let the supervisor leave early. Only
+ * Hack's kill, or Hack closing the pipe, ends it.
+ *
+ * Environment: see {@link secretSourceProgramEnvironment}, which removes
+ * what could change how a shell runs this text.
  */
 const SUPERVISOR_PROGRAM = "/bin/sh";
 const SUPERVISOR_SCRIPT = [
   "trap : TERM INT HUP",
   '"$@" </dev/null 2>/dev/null',
   "code=$?",
+  'trap "" TERM INT HUP',
   "exec 1>&-",
   'echo "$code" >&2',
   "read -r _",
 ].join("\n");
+
+/** Variables that change how a shell starts or runs a script. */
+const SHELL_CONTROL_VARIABLES: ReadonlySet<string> = new Set([
+  "SHELLOPTS",
+  "BASHOPTS",
+  "BASH_ENV",
+  "ENV",
+  "BASH_XTRACEFD",
+  "PS4",
+  "IFS",
+  "CDPATH",
+  "POSIXLY_CORRECT",
+]);
+
+/**
+ * The environment of the supervisor and so of the provider program: the
+ * caller's own, minus Hack's key material, minus anything that could change
+ * how the supervisor's shell runs its fixed script. That is shell option and
+ * startup variables, and exported shell functions in each form a shell has
+ * used for them (`BASH_FUNC_name%%`, `__BASH_FUNC<name>()`, and any value
+ * that starts with `() {`). An exported function named `echo` or `read`
+ * would otherwise replace the builtin the script relies on. None of these is
+ * something a provider program needs.
+ */
+export function secretSourceProgramEnvironment(
+  env: Readonly<Record<string, string | undefined>> = process.env
+): Record<string, string> {
+  const out = childEnvironment(env);
+  for (const [name, value] of Object.entries(out)) {
+    if (
+      SHELL_CONTROL_VARIABLES.has(name) ||
+      name.startsWith("BASH_FUNC_") ||
+      name.startsWith("__BASH_FUNC<") ||
+      value.startsWith("() {")
+    ) {
+      delete out[name];
+    }
+  }
+  return out;
+}
 const SUPERVISOR_STATUS_LIMIT_BYTES = 4096;
 /** The last complete line, when it is a number and nothing else. */
 const SUPERVISOR_STATUS_LINE = /(?:^|\n)(\d{1,3})\n$/;
@@ -354,7 +403,7 @@ export async function runSecretSourceProgram(opts: {
         // The supervisor's own channel; the program's stderr is discarded.
         stderr: "pipe",
         detached: true,
-        env: childEnvironment(opts.env ?? process.env),
+        env: secretSourceProgramEnvironment(opts.env ?? process.env),
       }
     );
   } catch {

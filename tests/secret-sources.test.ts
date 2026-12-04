@@ -25,6 +25,7 @@ import {
   runSecretSourceProgram,
   SECRET_SOURCE_OUTPUT_LIMIT_BYTES,
   type SecretSourceProvider,
+  secretSourceProgramEnvironment,
   secretSourceProviderFor,
   validateOpReference,
 } from "../src/lib/secret-sources.ts";
@@ -748,6 +749,73 @@ test("when a session reports a timeout, the program it started is already gone",
   });
   // No wait after `resolve` returned: cleanup was part of the call.
   expect(alive(await pidFrom(pidFile))).toBe(false);
+});
+
+test("cancelling after the program exited still ends what it left in the group", async () => {
+  const pidFile = join(root, "resistant-descendant.pid");
+  // The descendant ignores the polite signal and keeps the output pipe, so
+  // the call is in its short wait for output when the cancel arrives. That
+  // polite signal must not let the supervisor leave before the kill.
+  await fakeOp(
+    [
+      `sh -c 'trap "" TERM; echo $$ > "${pidFile}"; sleep 30' &`,
+      `while [ ! -s "${pidFile}" ]; do :; done`,
+      `printf '%s' '${VALUE}'`,
+    ].join("\n")
+  );
+  const controller = new AbortController();
+  const pending = onePasswordSecretSource.resolve(REFERENCE, {
+    ...context(),
+    signal: controller.signal,
+  });
+  // The program exits right after the descendant has written its pid.
+  while (!(await Bun.file(pidFile).exists())) {
+    await Bun.sleep(5);
+  }
+  await Bun.sleep(60);
+  controller.abort();
+  expect(await pending).toEqual({ ok: false, code: "failed" });
+  expect(alive(await pidFrom(pidFile))).toBe(false);
+});
+
+test("nothing inherited can change how the supervisor runs", async () => {
+  const cleaned = secretSourceProgramEnvironment({
+    PATH: "/usr/bin:/bin",
+    KEPT: "value",
+    "BASH_FUNC_echo%%": "() { builtin echo 0; }",
+    "__BASH_FUNC<read>()": "() { :; }",
+    old_style_function: "() { :; }",
+    SHELLOPTS: "xtrace",
+    BASHOPTS: "extdebug",
+    BASH_ENV: "/nonexistent",
+    ENV: "/nonexistent",
+    PS4: "+",
+    IFS: "x",
+    HACK_ENV_SECRET_KEY: "synthetic-key-must-not-pass",
+  });
+  expect(cleaned).toEqual({ PATH: "/usr/bin:/bin", KEPT: "value" });
+
+  // Where /bin/sh is bash, an inherited function named `echo` would replace
+  // the builtin that reports the exit status, and a failure would read as a
+  // success. Where it is another shell this still checks the plain result.
+  await fakeOp(`printf '%s' '${VALUE}'; exit 3`);
+  expect(
+    await onePasswordSecretSource.resolve(
+      REFERENCE,
+      context({
+        "BASH_FUNC_echo%%": "() { builtin echo 0; }",
+        "BASH_FUNC_read%%": "() { :; }",
+        SHELLOPTS: "xtrace",
+      })
+    )
+  ).toEqual({ ok: false, code: "failed" });
+  await fakeOp(`printf '%s' '${VALUE}'`);
+  expect(
+    await onePasswordSecretSource.resolve(
+      REFERENCE,
+      context({ SHELLOPTS: "xtrace:errexit" })
+    )
+  ).toEqual({ ok: true, value: VALUE });
 });
 
 test("a program that cannot be started is a failure with no text", async () => {

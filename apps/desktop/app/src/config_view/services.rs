@@ -255,12 +255,22 @@ impl HackApp {
                 ui,
             ))
             .child(div().flex_1())
-            .child(
-                text_link("config-add-from-catalog", "Add from catalog", ui).on_click(
-                    cx.listener(|app, _, _, cx| {
-                        app.set_tab(crate::project_header::TAB_CATALOG, cx)
-                    }),
-                ),
+            // A read-only file (a converted project's, say) gets nothing
+            // added to it.
+            .when(
+                !self
+                    .config
+                    .buffer()
+                    .is_some_and(|buffer| buffer.read_only()),
+                |header| {
+                    header.child(
+                        text_link("config-add-from-catalog", "Add from catalog", ui).on_click(
+                            cx.listener(|app, _, _, cx| {
+                                app.set_tab(crate::project_header::TAB_CATALOG, cx)
+                            }),
+                        ),
+                    )
+                },
             );
         if kind == DocKind::Legacy {
             return self.legacy_services(header, ui, cx);

@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 31] = [
+const FRAMES: [&str; 32] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -119,6 +119,7 @@ const FRAMES: [&str; 31] = [
     "config-convert-blocked",
     "config-convert-ready",
     "config-convert-done",
+    "config-converted-read-only",
     "global-config",
     "global-config-invalid",
     "global-config-add-option",
@@ -202,6 +203,20 @@ fn setup(
         if state == "-add-option" {
             app.toggle_add_option(window, cx);
         }
+        return;
+    }
+    if frame == "config-converted-read-only" {
+        // After Convert: the CLI pins hack.project.json, so it is shown
+        // read-only with Undo as the way back (HACK-2905).
+        let file = Path::new(ROOT).join(".hack/hack.project.json");
+        let mut converted = Buffer::from_text(&file, Format::Json, NATIVE);
+        converted.set_read_only(true);
+        app.config.file = file.clone();
+        app.config.buffers.insert(file, converted);
+        app.config.load = Load::Ready;
+        app.config.converted = true;
+        app.config.refresh_issues();
+        app.config.section = Section::Services;
         return;
     }
     if let Some(state) = frame.strip_prefix("config-convert-") {

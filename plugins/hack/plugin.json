@@ -16,7 +16,7 @@
       "requires_local_executor": true,
       "onboardingSkill": "./skills/hack-install/SKILL.md",
       "publication": {
-        "release_notes": "Initial skills-only Hack plugin for local desktop execution: eight skills covering CLI operations, branch instances, managed env overlays, read-first diagnosis, onboarding, installation, remote setup, and offline feedback drafts."
+        "release_notes": "Initial skills-only Hack plugin for local desktop execution: ten skills covering CLI operations, branch instances, managed env overlays, read-first diagnosis, project config validation, native engine preview setup, onboarding, installation, remote setup, and offline feedback drafts."
       },
       "interface": {
         "displayName": "Hack",

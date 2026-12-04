@@ -73,7 +73,7 @@ test("OpenAI submission ZIP is deterministic, versioned from package.json, and c
   const paths = [...entries.keys()].sort();
   expect(paths).toEqual([...first.entries]);
 
-  // Must contain core portable files, SVG logos, and all eight skills with openai.yaml.
+  // Must contain core portable files, SVG logos, and all ten skills with openai.yaml.
   for (const required of [
     "plugin.json",
     "README.md",
@@ -87,6 +87,10 @@ test("OpenAI submission ZIP is deterministic, versioned from package.json, and c
     "skills/hack-env/agents/openai.yaml",
     "skills/hack-diagnose/SKILL.md",
     "skills/hack-diagnose/agents/openai.yaml",
+    "skills/hack-config/SKILL.md",
+    "skills/hack-config/agents/openai.yaml",
+    "skills/hack-native/SKILL.md",
+    "skills/hack-native/agents/openai.yaml",
     "skills/hack-feedback/SKILL.md",
     "skills/hack-feedback/agents/openai.yaml",
     "skills/hack-init/SKILL.md",

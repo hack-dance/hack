@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Config"
+  short_description: "Validate and manage Hack project configs"
+  default_prompt: "Use $hack-config to identify this project's config format, validate it, and inspect its settings without exposing secrets."
+
+policy:
+  allow_implicit_invocation: true

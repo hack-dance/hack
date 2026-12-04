@@ -1177,7 +1177,7 @@ test("plugin manifests carry OpenAI desktop-only metadata, skill openai.yaml, PN
     .map((entry) => entry.name as PluginSkillName)
     .sort();
   const expectedYamls = renderPluginSkillOpenAiYamls(skillNames);
-  expect(expectedYamls.size).toBe(8);
+  expect(expectedYamls.size).toBe(10);
   for (const [relative, content] of expectedYamls) {
     expect(await Bun.file(join(hackRoot, relative)).text()).toBe(content);
   }

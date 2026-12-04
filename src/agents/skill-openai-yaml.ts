@@ -38,6 +38,20 @@ const SKILL_OPENAI_METADATA: Readonly<
       "Use $hack-diagnose to inspect why this Hack project or service is unhealthy before changing anything.",
     allowImplicitInvocation: true,
   },
+  "hack-config": {
+    displayName: "Hack Config",
+    shortDescription: "Validate and manage Hack project configs",
+    defaultPrompt:
+      "Use $hack-config to identify this project's config format, validate it, and inspect its settings without exposing secrets.",
+    allowImplicitInvocation: true,
+  },
+  "hack-native": {
+    displayName: "Hack Native",
+    shortDescription: "Set up and recover Hack's native engine",
+    defaultPrompt:
+      "Use $hack-native to check native engine readiness and run read-only preflight before changing this project's engine.",
+    allowImplicitInvocation: true,
+  },
   "hack-feedback": {
     displayName: "Hack Feedback",
     shortDescription: "Draft privacy-reviewed Hack bug reports",

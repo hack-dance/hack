@@ -36,7 +36,11 @@ async function project(files: Record<string, string>) {
   return join(dir, "docker-compose.yml");
 }
 
-const omitted = (name: string) => ({ [name]: OMITTED_ENCRYPTED_PLACEHOLDER });
+/** The keyless env for one omitted name, as Hack builds it. */
+const keyless = (name: string) => ({
+  env: { [name]: OMITTED_ENCRYPTED_PLACEHOLDER },
+  omitted: [name],
+});
 
 test.skipIf(!hasCompose)(
   "an escaped project name that uses the value is caught",
@@ -48,7 +52,7 @@ test.skipIf(!hasCompose)(
     expect(
       await composeModelUsesOmittedValues({
         composeFile,
-        env: omitted("STACK_ID"),
+        ...keyless("STACK_ID"),
       })
     ).toBe("uses");
   }
@@ -64,7 +68,7 @@ test.skipIf(!hasCompose)(
     expect(
       await composeModelUsesOmittedValues({
         composeFile,
-        env: omitted("STACK_ID"),
+        ...keyless("STACK_ID"),
       })
     ).not.toBe("clean");
   }
@@ -82,7 +86,7 @@ test.skipIf(!hasCompose)(
     expect(
       await composeModelUsesOmittedValues({
         composeFile,
-        env: omitted("APP_PORT"),
+        ...keyless("APP_PORT"),
       })
     ).not.toBe("clean");
   }
@@ -98,8 +102,38 @@ test.skipIf(!hasCompose)(
     expect(
       await composeModelUsesOmittedValues({
         composeFile,
-        env: omitted("API_TOKEN"),
+        ...keyless("API_TOKEN"),
       })
     ).toBe("clean");
+  }
+);
+
+test.skipIf(!hasCompose)(
+  "a conditional form that consumes the value is caught",
+  async () => {
+    // `${NAME:+x}` never prints the value but depends on whether it is empty.
+    const composeFile = await project({
+      "docker-compose.yml":
+        'name: "app-${STACK_ID:+production}"\nservices:\n  web:\n    image: alpine:3.22\n',
+    });
+    expect(
+      await composeModelUsesOmittedValues({
+        composeFile,
+        ...keyless("STACK_ID"),
+      })
+    ).toBe("uses");
+  }
+);
+
+test.skipIf(!hasCompose)(
+  "a use in a service of an inactive profile is caught",
+  async () => {
+    const composeFile = await project({
+      "docker-compose.yml":
+        "services:\n  web:\n    image: alpine:3.22\n  debug:\n    image: alpine:3.22\n    profiles: [debug]\n    networks: [dbg]\nnetworks:\n  dbg:\n    name: net-${NET_ID}\n",
+    });
+    expect(
+      await composeModelUsesOmittedValues({ composeFile, ...keyless("NET_ID") })
+    ).toBe("uses");
   }
 );

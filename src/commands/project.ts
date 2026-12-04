@@ -2303,6 +2303,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
         composeModelUsesOmittedValues({
           composeFile: opts.project.composeFile,
           env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
         }),
     });
   }
@@ -2491,6 +2492,7 @@ export async function resolveProjectExecutionEnv(opts: {
         composeModelUsesOmittedValues({
           composeFile: opts.project.composeFile,
           env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
         }),
     });
   }

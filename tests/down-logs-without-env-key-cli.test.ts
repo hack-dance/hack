@@ -22,15 +22,18 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 const CLI = resolve(import.meta.dir, "..", "index.ts");
 const SECRET = "synthetic-service-secret-not-real";
 
-// `compose config` stands in for Compose rendering the model: it prints
-// capture/config.out (default: a clean model) and exits with capture/config.exit.
+// `compose config` stands in for Compose rendering the model. With
+// capture/config.uses naming a variable, the model's name includes that
+// variable's value (so it depends on it); otherwise it prints capture/config.out
+// (default: a clean model). It exits with capture/config.exit.
 const STUB = [
   "#!/bin/sh",
   'cap="${0%/*}/../capture"',
   'printf "%s\\n" "$*" >> "$cap/docker-args.log"',
   'case " $* " in',
   '  *" config "*)',
-  '    if [ -f "$cap/config.out" ]; then cat "$cap/config.out"; else printf "%s\\n" "{\\"name\\":\\"nokey\\",\\"services\\":{}}"; fi',
+  '    if [ -f "$cap/config.uses" ]; then printf "{\\"name\\":\\"app-%s\\"}\\n" "$(printenv "$(cat "$cap/config.uses")")";',
+  '    elif [ -f "$cap/config.out" ]; then cat "$cap/config.out"; else printf "%s\\n" "{\\"name\\":\\"nokey\\",\\"services\\":{}}"; fi',
   '    exit "$(cat "$cap/config.exit" 2>/dev/null || echo 0)" ;;',
   '  *" logs "*) printf "%s\\n" "web-1  | stub log line"; exit 0 ;;',
   "esac",
@@ -199,12 +202,9 @@ test("without the key, a global secret the Compose model never uses does not blo
   expect((await composeCalls("down")).length).toBeGreaterThan(0);
 }, 60_000);
 
-test("without the key, a Compose model that renders with an omitted value is refused", async () => {
+test("without the key, a Compose model that depends on an omitted value is refused", async () => {
   await storeSecretThenDropKey("STACK_ID", "global");
-  await writeFile(
-    join(root, "capture", "config.out"),
-    '{"name":"app-hack-encrypted-value-not-decrypted","services":{}}\n'
-  );
+  await writeFile(join(root, "capture", "config.uses"), "STACK_ID");
   const down = await hack(["down"]);
   expect(down.code).not.toBe(0);
   expect(down.all).toContain("Compose model uses an encrypted value");

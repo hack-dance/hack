@@ -621,16 +621,22 @@ impl HackApp {
             if let Some(blocker) = &row.blocker {
                 let document = blocker.document;
                 let line = blocker.line;
-                status = status.child(
+                let place = format!("{} line {line}", document.file());
+                // The main checkout's local config belongs to another
+                // checkout: named, not linked to a file here.
+                status = status.child(if document == Document::PrimaryLocal {
+                    muted(place, ui).into_any_element()
+                } else {
                     text_link(
                         SharedString::from(format!("config-convert-line-{index}")),
-                        format!("{} line {line}", document.file()),
+                        place,
                         ui,
                     )
                     .on_click(cx.listener(move |app, _, _, cx| {
                         app.open_convert_line(document, line, cx);
-                    })),
-                );
+                    }))
+                    .into_any_element()
+                });
             }
             table = table.child(
                 div()
@@ -665,9 +671,9 @@ impl HackApp {
     /// reopens it after a fix.
     fn open_convert_line(&mut self, document: Document, line: usize, cx: &mut Context<Self>) {
         self.config.convert = Flow::Closed;
+        let root = self.config.selection.root.clone();
         match document {
             Document::Compose => {
-                let root = self.config.selection.root.clone();
                 let rel = project_dir(&root)
                     .join(COMPOSE_FILE)
                     .strip_prefix(&root)
@@ -676,7 +682,16 @@ impl HackApp {
                 self.open_hack_file(&root, &rel, cx);
                 self.config.pending_line = Some(line);
             }
-            _ => self.open_config_source_at(Some(line), cx),
+            // This checkout's hack.local.json, shown read-only at the line.
+            Document::CheckoutLocal => {
+                if let Some(rel) = document.local_path() {
+                    self.open_hack_file(&root, rel, cx);
+                    self.config.pending_line = Some(line);
+                }
+            }
+            Document::Config => self.open_config_source_at(Some(line), cx),
+            // Not linked (another checkout's file).
+            Document::PrimaryLocal => {}
         }
         cx.notify();
     }

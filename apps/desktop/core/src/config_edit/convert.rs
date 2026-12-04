@@ -32,13 +32,23 @@ impl Document {
         })
     }
 
+    /// The checkout-relative file Config can open for it: none for the
+    /// main checkout's local config, which belongs to another checkout.
+    /// `docker-compose.yml` is placed by the app (its project folder).
+    pub fn local_path(self) -> Option<&'static str> {
+        match self {
+            Self::CheckoutLocal => Some(".hack/hack.local.json"),
+            _ => None,
+        }
+    }
+
     /// The file it names, as the user knows it.
     pub fn file(self) -> &'static str {
         match self {
             Self::Config => "hack.config.json",
             Self::Compose => "docker-compose.yml",
-            Self::PrimaryLocal => "local config",
-            Self::CheckoutLocal => "this checkout's local config",
+            Self::PrimaryLocal => "hack.local.json (main checkout)",
+            Self::CheckoutLocal => "hack.local.json",
         }
     }
 }
@@ -564,6 +574,22 @@ mod tests {
         assert!(mapped.mapping.as_ref().unwrap().complete && !mapped.ready());
         // The import reader refuses the adoption's shape (no version).
         assert!(parse(fixture!("adopt-dry-stop-ready.json")).is_err());
+    }
+
+    #[test]
+    fn local_config_refusals_name_their_own_file() {
+        // The adoption reports `hack.local.json` refusals as these documents:
+        // this checkout's opens here; the main checkout's is only named.
+        assert_eq!(
+            Document::CheckoutLocal.local_path(),
+            Some(".hack/hack.local.json")
+        );
+        assert_eq!(Document::PrimaryLocal.local_path(), None);
+        assert_eq!(
+            Document::PrimaryLocal.file(),
+            "hack.local.json (main checkout)"
+        );
+        assert_eq!(Document::Config.local_path(), None);
     }
 
     #[test]

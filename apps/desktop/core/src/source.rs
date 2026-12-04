@@ -1481,8 +1481,12 @@ pub(crate) fn scan_probe_path(
                 continue;
             }
             // On a case-insensitive disk (the macOS default) a `Docker` wrapper
-            // would also answer `docker` without the pinning below.
-            if name != "docker" && name.eq_ignore_ascii_case("docker") {
+            // would also answer `docker` without the pinning below; so could a
+            // non-ASCII lookalike the disk folds to it. Doctor's tools all
+            // have ASCII names, so non-ASCII names are not offered at all.
+            if !name.to_str().is_some_and(str::is_ascii)
+                || (name != "docker" && name.eq_ignore_ascii_case("docker"))
+            {
                 continue;
             }
             if name == "docker"
@@ -5076,6 +5080,81 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A file already in the scratch directory (here written by the docker
+    /// pin hook, as a case-insensitive disk would see `Obsidian` after
+    /// `obsidian`) is kept; the scan goes on instead of failing on EEXIST,
+    /// for PATH tools and for the `dirname` fallback.
+    #[test]
+    fn an_existing_wrapper_is_kept_and_the_scan_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-existing-wrapper", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "docker"), (&second, "obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            for name in ["docker", "obsidian", "dirname"] {
+                std::fs::write(dest.join(name), "kept").unwrap();
+            }
+            Some(Ok(()))
+        })
+        .expect("an existing wrapper must not fail the scan");
+        for name in ["obsidian", "dirname"] {
+            assert_eq!(
+                std::fs::read_to_string(tools.dir.join(name)).unwrap(),
+                "kept"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `Docker` (or a non-ASCII lookalike) earlier on PATH never becomes a
+    /// wrapper: on a case-insensitive disk it would answer for the pinned
+    /// `docker`.
+    #[test]
+    fn a_case_variant_of_docker_never_stands_in_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-docker-case", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [
+            (&first, "Docker"),
+            (&first, "doc\u{212A}er"),
+            (&second, "docker"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = scan_probe_path(&path, 64, 8192, |_, _, dest| {
+            std::fs::write(dest.join("docker"), "pinned").unwrap();
+            Some(Ok(()))
+        })
+        .unwrap();
+        let names: Vec<_> = std::fs::read_dir(&tools.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n == "Docker" || n == "doc\u{212A}er"),
+            "{names:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tools.dir.join("docker")).unwrap(),
+            "pinned"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Homebrew's `brew` starts `#!/bin/bash -pu` (older: `-p`). A shell's
     /// own `-p`, `-u` and `-e` are accepted; options that take an argument,
     /// read code or change startup, and anything past one token, are not,
@@ -5102,6 +5181,19 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             assert_eq!(script(&format!("{shell} {ok}")), Ok(()), "{shell} {ok}");
         }
         assert_eq!(script(shell), Ok(()));
+        // The same safe flag for an interpreter outside the shell list (an
+        // owned copy of the shell under another real path) is refused: for
+        // perl, ruby or node, `-e`/`-p` would run arguments as code.
+        let copy = dir.join("other-interpreter");
+        std::fs::copy(std::fs::canonicalize(shell).unwrap(), &copy).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let line = format!("{} -p", copy.display());
+        assert_eq!(
+            script(&line),
+            Err(format!(
+                "its #! line (#!{line}) passes an argument to the interpreter that Doctor does not accept"
+            ))
+        );
         for refused in [
             "-c true",
             "-o posix",

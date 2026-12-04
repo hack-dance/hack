@@ -910,8 +910,10 @@ export async function invokeNativeRuntime(opts: {
   // The two user settings a runtime request carries in its environment, both
   // for `runtime up` only; an invalid value throws here, before the
   // subprocess exists.
-  Object.assign(env, nativeHotReloadEnvironment(opts.args));
-  Object.assign(env, nativeAdmissionReuseEnvironment(opts.args));
+  const hotReloadEnv = nativeHotReloadEnvironment(opts.args);
+  const admissionReuseEnv = nativeAdmissionReuseEnvironment(opts.args);
+  Object.assign(env, hotReloadEnv);
+  Object.assign(env, admissionReuseEnv);
   if (opts.onImageWait) {
     env.HACK_INTERNAL_REPORT_IMAGE_WAIT = imageBatch ? "batch" : "1";
   }
@@ -921,9 +923,11 @@ export async function invokeNativeRuntime(opts: {
   if (opts.args[0] === "runtime" && opts.args[1] === "down") {
     closeNativeServicePool(opts.runtime.home);
   }
+  const hasRuntimeUpEnv =
+    Object.keys(hotReloadEnv).length > 0 ||
+    Object.keys(admissionReuseEnv).length > 0;
   const serviceEligible =
     bound === undefined &&
-    !opts.onImageWait &&
     !opts.serviceExecResponse &&
     opts.processGroup !== "own" &&
     stepStoreRuntimeArgs().length === 0 &&
@@ -934,6 +938,8 @@ export async function invokeNativeRuntime(opts: {
         args: opts.args,
         privateInput: opts.privateInput,
         reportLeaseWait: opts.onLeaseWait !== undefined,
+        hasImageWait: opts.onImageWait !== undefined,
+        hasRuntimeUpEnv,
       })
     : undefined;
   let verifiedSocket = serviceRequest
@@ -1780,7 +1786,9 @@ const NATIVE_SERVICE_POOL_IDLE_MS = 2000;
 
 type NativeServiceOp =
   | "runtime.status"
+  | "runtime.up_warm"
   | "runtime.admit_images"
+  | "image.ensure_warm"
   | "runtime.setup_inspect"
   | "runtime.check_project_share"
   | "runtime.managed_hostname_authority"
@@ -2085,12 +2093,447 @@ function selectAdmitImagesServiceRequest(opts: {
   return undefined;
 }
 
-function selectRuntimeServiceRequest(opts: {
+const NATIVE_SERVICE_IMAGE_REF_LIMIT = 1024;
+const NATIVE_PLATFORM_POLICIES = new Set(["native", "prefer-native", "amd64"]);
+const DIGITS_ONLY_RE = /^\d+$/;
+
+function parsePositiveU8Flag(value: string | undefined): number | undefined {
+  if (value === undefined || !DIGITS_ONLY_RE.test(value)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 255) {
+    return undefined;
+  }
+  return parsed;
+}
+
+interface RuntimeUpWarmState {
+  profile: "research" | "development" | undefined;
+  bridges: number | undefined;
+  minimumBridges: number | undefined;
+  dependencies: number | undefined;
+  minimumDependencies: number | undefined;
+  internet: boolean;
+  readonly allowHosts: string[];
+  projectShare: string | undefined;
+  unfilteredSource: boolean;
+  retainedRun: string | undefined;
+  retainedSelection: string | undefined;
+  preparedBase: "prefer" | "require" | undefined;
+  preparedBaseStore: string | undefined;
+  amd64Emulation: boolean;
+  json: boolean;
+}
+
+function applyRuntimeUpWarmFlag(
+  state: RuntimeUpWarmState,
+  flag: string,
+  args: readonly string[],
+  index: number
+): number | undefined {
+  const next = args[index + 1];
+  switch (flag) {
+    case "--json":
+      if (state.json) {
+        return undefined;
+      }
+      state.json = true;
+      return index + 1;
+    case "--internet":
+      if (state.internet) {
+        return undefined;
+      }
+      state.internet = true;
+      return index + 1;
+    case "--unfiltered-source":
+      if (state.unfilteredSource) {
+        return undefined;
+      }
+      state.unfilteredSource = true;
+      return index + 1;
+    case "--amd64-emulation":
+      if (state.amd64Emulation) {
+        return undefined;
+      }
+      state.amd64Emulation = true;
+      return index + 1;
+    case "--profile":
+      if (
+        state.profile !== undefined ||
+        (next !== "research" && next !== "development")
+      ) {
+        return undefined;
+      }
+      state.profile = next;
+      return index + 2;
+    case "--bridge-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.bridges !== undefined ||
+        state.minimumBridges !== undefined
+      ) {
+        return undefined;
+      }
+      state.bridges = count;
+      return index + 2;
+    }
+    case "--minimum-bridge-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.minimumBridges !== undefined ||
+        state.bridges !== undefined
+      ) {
+        return undefined;
+      }
+      state.minimumBridges = count;
+      return index + 2;
+    }
+    case "--dependency-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.dependencies !== undefined ||
+        state.minimumDependencies !== undefined
+      ) {
+        return undefined;
+      }
+      state.dependencies = count;
+      return index + 2;
+    }
+    case "--minimum-dependency-sockets": {
+      const count = parsePositiveU8Flag(next);
+      if (
+        count === undefined ||
+        state.minimumDependencies !== undefined ||
+        state.dependencies !== undefined
+      ) {
+        return undefined;
+      }
+      state.minimumDependencies = count;
+      return index + 2;
+    }
+    case "--allow-host":
+      if (
+        typeof next !== "string" ||
+        next.length === 0 ||
+        !pushBounded(state.allowHosts, next)
+      ) {
+        return undefined;
+      }
+      return index + 2;
+    case "--project-share":
+      if (
+        state.projectShare !== undefined ||
+        typeof next !== "string" ||
+        !isAbsolute(next)
+      ) {
+        return undefined;
+      }
+      state.projectShare = next;
+      return index + 2;
+    case "--expect-retained-run":
+      if (
+        state.retainedRun !== undefined ||
+        typeof next !== "string" ||
+        !NATIVE_RUN.test(next)
+      ) {
+        return undefined;
+      }
+      state.retainedRun = next;
+      return index + 2;
+    case "--expect-retained-selection":
+      if (
+        state.retainedSelection !== undefined ||
+        typeof next !== "string" ||
+        !NATIVE_HASH.test(next)
+      ) {
+        return undefined;
+      }
+      state.retainedSelection = next;
+      return index + 2;
+    case "--prepared-base":
+      if (
+        state.preparedBase !== undefined ||
+        (next !== "prefer" && next !== "require")
+      ) {
+        return undefined;
+      }
+      state.preparedBase = next;
+      return index + 2;
+    case "--prepared-base-store":
+      if (
+        state.preparedBaseStore !== undefined ||
+        typeof next !== "string" ||
+        !isAbsolute(next)
+      ) {
+        return undefined;
+      }
+      state.preparedBaseStore = next;
+      return index + 2;
+    default:
+      return undefined;
+  }
+}
+
+function selectRuntimeUpWarmServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const state: RuntimeUpWarmState = {
+    profile: undefined,
+    bridges: undefined,
+    minimumBridges: undefined,
+    dependencies: undefined,
+    minimumDependencies: undefined,
+    internet: false,
+    allowHosts: [],
+    projectShare: undefined,
+    unfilteredSource: false,
+    retainedRun: undefined,
+    retainedSelection: undefined,
+    preparedBase: undefined,
+    preparedBaseStore: undefined,
+    amd64Emulation: false,
+    json: false,
+  };
+  for (let index = 2; index < args.length; ) {
+    const flag = args[index];
+    if (flag === undefined) {
+      return undefined;
+    }
+    const nextIndex = applyRuntimeUpWarmFlag(state, flag, args, index);
+    if (nextIndex === undefined) {
+      return undefined;
+    }
+    index = nextIndex;
+  }
+  if (!(state.json && state.profile)) {
+    return undefined;
+  }
+  const hasRetained =
+    state.retainedRun !== undefined || state.retainedSelection !== undefined;
+  if (
+    (state.internet && state.allowHosts.length > 0) ||
+    (state.preparedBaseStore !== undefined &&
+      state.preparedBase === undefined) ||
+    state.unfilteredSource !== (state.projectShare !== undefined) ||
+    (state.projectShare !== undefined && state.profile !== "development") ||
+    (hasRetained &&
+      !(
+        state.retainedRun !== undefined &&
+        state.retainedSelection !== undefined &&
+        state.projectShare !== undefined &&
+        state.profile === "development"
+      ))
+  ) {
+    return undefined;
+  }
+  return {
+    op: "runtime.up_warm",
+    args: {
+      profile: state.profile,
+      ...(state.bridges !== undefined ? { bridges: state.bridges } : {}),
+      ...(state.minimumBridges !== undefined
+        ? { minimum_bridges: state.minimumBridges }
+        : {}),
+      ...(state.dependencies !== undefined
+        ? { dependencies: state.dependencies }
+        : {}),
+      ...(state.minimumDependencies !== undefined
+        ? { minimum_dependencies: state.minimumDependencies }
+        : {}),
+      ...(state.internet ? { internet: true } : {}),
+      ...(state.allowHosts.length > 0 ? { allow_hosts: state.allowHosts } : {}),
+      ...(state.projectShare !== undefined
+        ? { project_share: state.projectShare, unfiltered_source: true }
+        : {}),
+      ...(state.retainedRun !== undefined &&
+      state.retainedSelection !== undefined
+        ? {
+            retained_run: state.retainedRun,
+            retained_selection: state.retainedSelection,
+          }
+        : {}),
+      ...(state.preparedBase !== undefined
+        ? { prepared_base: state.preparedBase }
+        : {}),
+      ...(state.preparedBaseStore !== undefined
+        ? { prepared_base_store: state.preparedBaseStore }
+        : {}),
+      ...(state.amd64Emulation ? { amd64_emulation: true } : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function parseEnsureBatchInput(
+  input: Uint8Array
+): readonly (readonly [string, string])[] | undefined {
+  if (input.byteLength > 65_536) {
+    return undefined;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(input));
+  } catch {
+    return undefined;
+  }
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT
+  ) {
+    return undefined;
+  }
+  const jobs: [string, string][] = [];
+  for (const entry of parsed) {
+    if (
+      !Array.isArray(entry) ||
+      entry.length !== 2 ||
+      typeof entry[0] !== "string" ||
+      typeof entry[1] !== "string" ||
+      entry[0].length === 0 ||
+      entry[0].length > NATIVE_SERVICE_IMAGE_REF_LIMIT ||
+      !NATIVE_PLATFORM_POLICIES.has(entry[1])
+    ) {
+      return undefined;
+    }
+    jobs.push([entry[0], entry[1]]);
+  }
+  return jobs;
+}
+
+function hasRefreshImagePolicyFlag(policyFlags: readonly string[]): boolean {
+  for (let index = 0; index + 1 < policyFlags.length; index += 1) {
+    if (
+      policyFlags[index] === "--image-tag-mode" &&
+      policyFlags[index + 1] === "refresh"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function selectImageEnsureWarmServiceRequest(opts: {
   readonly args: readonly string[];
   readonly privateInput?: Uint8Array;
 }): NativeServiceRpcRequest | undefined {
   const { args, privateInput } = opts;
+  if (
+    privateInput &&
+    args.length >= 3 &&
+    args[1] === "ensure-images" &&
+    args[2] === "--json"
+  ) {
+    const policyFlags = args.slice(3);
+    if (
+      policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+      hasRefreshImagePolicyFlag(policyFlags)
+    ) {
+      return undefined;
+    }
+    const jobs = parseEnsureBatchInput(privateInput);
+    if (!jobs) {
+      return undefined;
+    }
+    return {
+      op: "image.ensure_warm",
+      args: {
+        jobs,
+        policy_flags: policyFlags,
+      },
+      unwrapSingle: false,
+    };
+  }
+  if (
+    !privateInput &&
+    args[1] === "ensure-image" &&
+    args[2] === "--reference"
+  ) {
+    const ref = args[3];
+    if (
+      typeof ref !== "string" ||
+      ref.length === 0 ||
+      ref.length > NATIVE_SERVICE_IMAGE_REF_LIMIT
+    ) {
+      return undefined;
+    }
+    if (args.length >= 5 && args[4] === "--json") {
+      const policyFlags = args.slice(5);
+      if (
+        policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+        hasRefreshImagePolicyFlag(policyFlags)
+      ) {
+        return undefined;
+      }
+      return {
+        op: "image.ensure_warm",
+        args: {
+          jobs: [[ref, "native"]],
+          policy_flags: policyFlags,
+          single: true,
+        },
+        unwrapSingle: false,
+      };
+    }
+    if (
+      args.length >= 7 &&
+      args[4] === "--emulation" &&
+      typeof args[5] === "string" &&
+      NATIVE_PLATFORM_POLICIES.has(args[5]) &&
+      args[6] === "--json"
+    ) {
+      const policyFlags = args.slice(7);
+      if (
+        policyFlags.length > NATIVE_SERVICE_ADMIT_BATCH_LIMIT ||
+        hasRefreshImagePolicyFlag(policyFlags)
+      ) {
+        return undefined;
+      }
+      return {
+        op: "image.ensure_warm",
+        args: {
+          jobs: [[ref, args[5]]],
+          policy_flags: policyFlags,
+          single: true,
+        },
+        unwrapSingle: false,
+      };
+    }
+  }
+  return undefined;
+}
+
+function selectRuntimeServiceRequest(opts: {
+  readonly args: readonly string[];
+  readonly privateInput?: Uint8Array;
+  readonly reportLeaseWait: boolean;
+  readonly hasImageWait: boolean;
+  readonly hasRuntimeUpEnv: boolean;
+}): NativeServiceRpcRequest | undefined {
+  const { args, privateInput, reportLeaseWait, hasImageWait, hasRuntimeUpEnv } =
+    opts;
   if (args[0] !== "runtime") {
+    return undefined;
+  }
+  if (args[1] === "ensure-image" || args[1] === "ensure-images") {
+    return reportLeaseWait
+      ? undefined
+      : selectImageEnsureWarmServiceRequest({ args, privateInput });
+  }
+  if (hasImageWait) {
+    return undefined;
+  }
+  if (args[1] === "up") {
+    return privateInput || hasRuntimeUpEnv
+      ? undefined
+      : selectRuntimeUpWarmServiceRequest(args, reportLeaseWait);
+  }
+  if (reportLeaseWait) {
     return undefined;
   }
   if (args[1] === "admit-image" || args[1] === "admit-images") {
@@ -2345,12 +2788,22 @@ function selectNativeServiceRequest(opts: {
   readonly args: readonly string[];
   readonly privateInput?: Uint8Array;
   readonly reportLeaseWait?: boolean;
+  readonly hasImageWait?: boolean;
+  readonly hasRuntimeUpEnv?: boolean;
 }): NativeServiceRpcRequest | undefined {
   const reportLeaseWait = opts.reportLeaseWait === true;
+  const hasImageWait = opts.hasImageWait === true;
+  const hasRuntimeUpEnv = opts.hasRuntimeUpEnv === true;
   if (opts.args[0] === "runtime") {
-    return reportLeaseWait ? undefined : selectRuntimeServiceRequest(opts);
+    return selectRuntimeServiceRequest({
+      args: opts.args,
+      privateInput: opts.privateInput,
+      reportLeaseWait,
+      hasImageWait,
+      hasRuntimeUpEnv,
+    });
   }
-  if (opts.privateInput) {
+  if (opts.privateInput || hasImageWait) {
     return undefined;
   }
   if (opts.args[0] === "graph") {
@@ -3184,8 +3637,10 @@ function interpretServiceReply(
       reply.id === expectedId &&
       reply.ok === false &&
       isRecord(reply.error) &&
-      reply.error.code === "E_LEASE_WAIT_FALLBACK";
-    // Protocol refusal (draining, session limit, unknown op, lease-wait fallback, etc.) falls back to CLI.
+      (reply.error.code === "E_LEASE_WAIT_FALLBACK" ||
+        reply.error.code === "E_NEEDS_FULL_UP" ||
+        reply.error.code === "E_NEEDS_FULL_IMAGE_ENSURE");
+    // Protocol refusal (draining, session limit, unknown op, warm fallback, etc.) falls back to CLI.
     return { kind: "protocol_fallback", keepSession };
   }
   if (!isRecord(reply.result) || typeof reply.result.ok !== "boolean") {

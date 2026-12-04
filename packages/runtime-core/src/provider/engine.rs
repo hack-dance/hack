@@ -8,8 +8,10 @@ use crate::{Candidate, CandidateError};
 use reqwest::{Method, blocking::Client};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(in crate::provider) mod changes;
@@ -45,30 +47,165 @@ pub(in crate::provider) use stop::StopFailure;
 pub(in crate::provider) use stop::with_test_stop_socket;
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
+const ENGINE_CACHE_CAPACITY: usize = 8;
+/// Disable HTTP keep-alive socket reuse across cached requests: `Client` uses
+/// `retry::never()` so a half-closed UDS connection dropped by `dockerd` or
+/// the VM relay would fail the next request instead of reconnecting. Caching
+/// `Client` still reuses its Tokio runtime and skips `GET /version` via
+/// cached `EngineInfo`, while dialing a fresh local AF_UNIX socket costs ~30 µs.
+const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct EngineCacheKey {
+    socket: PathBuf,
+    boot_id: String,
+    incarnation: String,
+}
+
+struct CachedEngine {
+    client: Client,
+    info: Option<EngineInfo>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct EngineCache {
+    entries: HashMap<EngineCacheKey, CachedEngine>,
+    clock: u64,
+}
+
+impl EngineCache {
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get_or_insert_client(
+        &mut self,
+        key: &EngineCacheKey,
+        build: impl FnOnce() -> Result<Client, CandidateError>,
+    ) -> Result<Client, CandidateError> {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = tick;
+            return Ok(entry.client.clone());
+        }
+        let client = build()?;
+        if self.entries.len() >= ENGINE_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key.clone(),
+            CachedEngine {
+                client: client.clone(),
+                info: None,
+                last_used: tick,
+            },
+        );
+        Ok(client)
+    }
+
+    fn get_info(&mut self, key: &EngineCacheKey) -> Option<EngineInfo> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = tick;
+        entry.info.clone()
+    }
+
+    fn set_info(&mut self, key: &EngineCacheKey, info: &EngineInfo) {
+        let tick = self.next_tick();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_used = tick;
+            entry.info = Some(info.clone());
+        }
+    }
+
+    fn evict(&mut self, key: &EngineCacheKey) {
+        self.entries.remove(key);
+    }
+}
+
+fn engine_cache() -> &'static Mutex<EngineCache> {
+    static CACHE: OnceLock<Mutex<EngineCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(EngineCache::default()))
+}
+
+fn cached_engine_info(key: Option<&EngineCacheKey>) -> Option<EngineInfo> {
+    let key = key?;
+    engine_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_info(key)
+}
+
+fn store_engine_info(key: Option<&EngineCacheKey>, info: &EngineInfo) {
+    if let Some(key) = key {
+        engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_info(key, info);
+    }
+}
+
+fn evict_engine_cache(key: Option<&EngineCacheKey>) {
+    if let Some(key) = key {
+        engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict(key);
+    }
+}
+
+fn build_uds_client(socket: &Path, timeout: Duration) -> Result<Client, CandidateError> {
+    Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .unix_socket(socket.to_owned())
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(3))
+        .pool_max_idle_per_host(ENGINE_POOL_MAX_IDLE_PER_HOST)
+        .build()
+        .map_err(|_| failure("Cannot initialize the private engine transport."))
+}
 
 struct Transport {
     client: Client,
     timeout: Duration,
     admission_deadline: Option<Instant>,
     observation_deadline: Option<Instant>,
+    cache_key: Option<EngineCacheKey>,
 }
 
 impl Transport {
     fn new(socket: &Path, timeout: Duration) -> Result<Self, CandidateError> {
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .unix_socket(socket.to_owned())
-            .timeout(timeout)
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .map_err(|_| failure("Cannot initialize the private engine transport."))?;
+        let client = build_uds_client(socket, timeout)?;
         Ok(Self {
             client,
             timeout,
             admission_deadline: None,
             observation_deadline: None,
+            cache_key: None,
+        })
+    }
+
+    fn cached(key: EngineCacheKey, timeout: Duration) -> Result<Self, CandidateError> {
+        let client = engine_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_client(&key, || build_uds_client(&key.socket, timeout))?;
+        Ok(Self {
+            client,
+            timeout,
+            admission_deadline: None,
+            observation_deadline: None,
+            cache_key: Some(key),
         })
     }
 
@@ -138,8 +275,22 @@ impl Transport {
                 (a, b) => a.or(b),
             },
         )?);
-        let response = request.send().map_err(|_| failure("Engine request failed or timed out; its effect may be uncertain. No request was replayed."))?;
-        response_bytes(response)
+        let response = match request.send() {
+            Ok(response) => response,
+            Err(_) => {
+                evict_engine_cache(self.cache_key.as_ref());
+                return Err(failure(
+                    "Engine request failed or timed out; its effect may be uncertain. No request was replayed.",
+                ));
+            }
+        };
+        let bytes = response_bytes(response);
+        if let Err(error) = &bytes
+            && error.code == "engine_protocol"
+        {
+            evict_engine_cache(self.cache_key.as_ref());
+        }
+        bytes
     }
 }
 
@@ -279,7 +430,7 @@ pub(in crate::provider) fn acquisition_cancelled() -> CandidateError {
     )
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct EngineInfo {
     pub version: String,
     pub api_version: String,
@@ -382,7 +533,7 @@ impl<'a> Engine<'a> {
         }
         self.guest.verify()?;
         self.guest.before_effect()?;
-        let response = self
+        let response = match self
             .transport
             .client
             .post("http://hack-local/v1.53/images/load?quiet=true")
@@ -390,10 +541,24 @@ impl<'a> Engine<'a> {
             .timeout(timeout)
             .body(archive)
             .send()
-            .map_err(|_| {
-                failure("Image load reply was lost or timed out; no request was replayed.")
-            })?;
-        let bytes = response_bytes(response)?;
+        {
+            Ok(response) => response,
+            Err(_) => {
+                evict_engine_cache(self.transport.cache_key.as_ref());
+                return Err(failure(
+                    "Image load reply was lost or timed out; no request was replayed.",
+                ));
+            }
+        };
+        let bytes = match response_bytes(response) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                if error.code == "engine_protocol" {
+                    evict_engine_cache(self.transport.cache_key.as_ref());
+                }
+                return Err(error);
+            }
+        };
         for line in bytes.split(|b| *b == b'\n').filter(|b| !b.is_empty()) {
             let value: Value = serde_json::from_slice(line)
                 .map_err(|_| failure("Malformed image-load response."))?;
@@ -723,7 +888,23 @@ impl<'a> Engine<'a> {
         cleanup_only: bool,
         deadline: Option<Instant>,
     ) -> Result<Self, CandidateError> {
-        let mut transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(40))?;
+        let socket = guest.engine_socket()?;
+        #[cfg(all(test, target_os = "macos"))]
+        let use_cache = !fixture::active(guest.candidate());
+        #[cfg(not(all(test, target_os = "macos")))]
+        let use_cache = true;
+        let mut transport = if use_cache {
+            Transport::cached(
+                EngineCacheKey {
+                    socket,
+                    boot_id: guest.boot_id().to_owned(),
+                    incarnation: guest.incarnation().to_owned(),
+                },
+                Duration::from_secs(40),
+            )?
+        } else {
+            Transport::new(&socket, Duration::from_secs(40))?
+        };
         transport.observation_deadline = deadline;
         let engine = Self {
             guest,
@@ -766,7 +947,16 @@ impl<'a> Engine<'a> {
     }
 
     fn info(&self) -> Result<EngineInfo, CandidateError> {
-        decode_info(self.request(Method::GET, "/version", None)?)
+        self.guest.verify()?;
+        if let Some(deadline) = self.transport.observation_deadline {
+            super::managed_environment::remaining_until(deadline)?;
+        }
+        if let Some(info) = cached_engine_info(self.transport.cache_key.as_ref()) {
+            return Ok(info);
+        }
+        let info = decode_info(self.request(Method::GET, "/version", None)?)?;
+        store_engine_info(self.transport.cache_key.as_ref(), &info);
+        Ok(info)
     }
 }
 
@@ -777,7 +967,15 @@ pub(super) fn require_container_absent(
     name: &str,
 ) -> Result<(), CandidateError> {
     guest.verify()?;
-    let transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(10))?;
+    let socket = guest.engine_socket()?;
+    let transport = Transport::cached(
+        EngineCacheKey {
+            socket,
+            boot_id: guest.boot_id().to_owned(),
+            incarnation: guest.incarnation().to_owned(),
+        },
+        Duration::from_secs(10),
+    )?;
     let result = transport.request(Method::GET, &format!("/v1.53/containers/{name}/json"), None);
     guest.verify()?;
     match result {
@@ -800,7 +998,18 @@ impl<'a> Observer<'a> {
     }
     pub(super) fn connect(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         let guest = ObservedGuest::connect(candidate)?;
-        let transport = Transport::new(&guest.engine_socket()?, Duration::from_secs(10))?;
+        let socket = guest.engine_socket()?;
+        let transport = match guest.boot_id() {
+            Ok(boot_id) => Transport::cached(
+                EngineCacheKey {
+                    socket,
+                    boot_id: boot_id.to_owned(),
+                    incarnation: guest.incarnation().to_owned(),
+                },
+                Duration::from_secs(10),
+            )?,
+            Err(_) => Transport::new(&socket, Duration::from_secs(10))?,
+        };
         Ok(Self { guest, transport })
     }
 
@@ -877,9 +1086,14 @@ impl<'a> Observer<'a> {
 
     pub(super) fn info(&self) -> Result<EngineInfo, CandidateError> {
         self.guest.verify()?;
+        if let Some(info) = cached_engine_info(self.transport.cache_key.as_ref()) {
+            return Ok(info);
+        }
         let value = self.transport.request(Method::GET, "/version", None)?;
         self.guest.verify()?;
-        decode_info(value)
+        let info = decode_info(value)?;
+        store_engine_info(self.transport.cache_key.as_ref(), &info);
+        Ok(info)
     }
 }
 
@@ -1519,6 +1733,166 @@ mod tests {
         );
         assert!(exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n").is_err());
         assert!(exchange(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"x\":").is_err());
+    }
+
+    #[test]
+    fn engine_cache_hits_on_same_identity_and_evicts_on_boot_incarnation_or_transport_error() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let path = std::env::temp_dir().join(format!(
+            "hc-cache-{}-{}.sock",
+            std::process::id(),
+            crate::node::now()
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let version_hits = Arc::new(AtomicUsize::new(0));
+        let drop_next = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let hits_clone = Arc::clone(&version_hits);
+        let drop_clone = Arc::clone(&drop_next);
+        let stop_clone = Arc::clone(&stop);
+        let version_body = serde_json::json!({
+            "Version": artifact::ENGINE_VERSION,
+            "ApiVersion": "1.53",
+            "Os": "linux",
+            "Arch": "arm64",
+        })
+        .to_string();
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut workers = Vec::new();
+            while !stop_clone.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let hits = Arc::clone(&hits_clone);
+                        let drop_flag = Arc::clone(&drop_clone);
+                        let stop_flag = Arc::clone(&stop_clone);
+                        let body = version_body.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = socket.set_nonblocking(false);
+                            let _ = socket.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut buf = [0_u8; 4096];
+                            while !stop_flag.load(Ordering::Relaxed) {
+                                match socket.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if drop_flag.swap(false, Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        let req = std::str::from_utf8(&buf[..n]).unwrap_or("");
+                                        if req.starts_with("GET /version ") {
+                                            hits.fetch_add(1, Ordering::SeqCst);
+                                            let resp = format!(
+                                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                                body.len(),
+                                                body
+                                            );
+                                            if socket.write_all(resp.as_bytes()).is_err() {
+                                                break;
+                                            }
+                                        } else if req.starts_with("GET /ping ") {
+                                            let resp =
+                                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+                                            if socket.write_all(resp).is_err() {
+                                                break;
+                                            }
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    Err(err)
+                                        if err.kind() == std::io::ErrorKind::WouldBlock
+                                            || err.kind() == std::io::ErrorKind::TimedOut => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let fetch_info = |key: &EngineCacheKey| -> Result<EngineInfo, CandidateError> {
+            let transport = Transport::cached(key.clone(), Duration::from_millis(500))?;
+            if let Some(info) = cached_engine_info(transport.cache_key.as_ref()) {
+                return Ok(info);
+            }
+            let info = decode_info(transport.request(Method::GET, "/version", None)?)?;
+            store_engine_info(transport.cache_key.as_ref(), &info);
+            Ok(info)
+        };
+
+        let key1 = EngineCacheKey {
+            socket: path.clone(),
+            boot_id: "boot-a".into(),
+            incarnation: "inc-1".into(),
+        };
+        let info1 = fetch_info(&key1).unwrap();
+        assert_eq!(info1.version, artifact::ENGINE_VERSION);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 1);
+
+        // Second connect with identical key skips GET /version.
+        let info2 = fetch_info(&key1).unwrap();
+        assert_eq!(info2, info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 1);
+
+        // Changing boot_id misses cache and re-fetches /version.
+        let key_boot = EngineCacheKey {
+            socket: path.clone(),
+            boot_id: "boot-b".into(),
+            incarnation: "inc-1".into(),
+        };
+        assert_eq!(fetch_info(&key_boot).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 2);
+
+        // Changing incarnation misses cache and re-fetches /version.
+        let key_inc = EngineCacheKey {
+            socket: path.clone(),
+            boot_id: "boot-a".into(),
+            incarnation: "inc-2".into(),
+        };
+        assert_eq!(fetch_info(&key_inc).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 3);
+
+        // Transport error immediately evicts the cached entry so the next connect re-fetches /version.
+        drop_next.store(true, Ordering::SeqCst);
+        let transport = Transport::cached(key1.clone(), Duration::from_millis(500)).unwrap();
+        assert!(transport.request(Method::GET, "/ping", None).is_err());
+        assert!(cached_engine_info(Some(&key1)).is_none());
+        assert_eq!(fetch_info(&key1).unwrap(), info1);
+        assert_eq!(version_hits.load(Ordering::SeqCst), 4);
+
+        // Bounded capacity: inserting more than ENGINE_CACHE_CAPACITY keys never exceeds the cap.
+        for i in 0..(ENGINE_CACHE_CAPACITY + 4) {
+            let k = EngineCacheKey {
+                socket: path.clone(),
+                boot_id: format!("boot-cap-{i}"),
+                incarnation: "inc-cap".into(),
+            };
+            let _ = Transport::cached(k, Duration::from_millis(500)).unwrap();
+        }
+        assert!(
+            engine_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len()
+                <= ENGINE_CACHE_CAPACITY
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }
 

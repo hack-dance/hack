@@ -761,6 +761,174 @@ pub fn ensure_batch(
     Ok(finished.into_inner().unwrap())
 }
 
+/// Outcome of the warm-only `image.ensure_warm` service fast path.
+pub enum WarmEnsureOutcome<T> {
+    Verified(T),
+    NeedsFullEnsure,
+}
+
+/// Verify a batch of already-loaded images in-process via the cached engine observer
+/// without touching registries, archive downloads, or image imports. Returns
+/// [`WarmEnsureOutcome::NeedsFullEnsure`] if any image is uncached, missing in the
+/// guest engine, expired, or requires refresh/archive work.
+pub fn ensure_batch_warm(
+    candidate: &Candidate,
+    jobs: &[(String, PlatformPolicy)],
+    policy: &ImagePolicy,
+) -> Result<WarmEnsureOutcome<Vec<ImageBatchEntry>>, CandidateError> {
+    if policy.tag_mode == ImageTagMode::Refresh {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    if jobs.is_empty() {
+        return Ok(WarmEnsureOutcome::Verified(Vec::new()));
+    }
+    if !candidate
+        .state_root
+        .join("run/smolvm/owner.json")
+        .try_exists()
+        .unwrap_or(false)
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    let Ok(Some(_fence)) = super::image_build::try_image_fence(candidate) else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let Ok(observer) = connect_observer(candidate) else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let mut results = Vec::with_capacity(jobs.len());
+    for (index, (reference, platform)) in jobs.iter().enumerate() {
+        let started = std::time::Instant::now();
+        match ensure_one_warm(candidate, reference, policy, *platform, &observer) {
+            Ok(WarmEnsureOutcome::Verified(image)) => {
+                results.push((index, Ok(image), started.elapsed().as_millis() as u64));
+            }
+            Ok(WarmEnsureOutcome::NeedsFullEnsure) | Err(_) => {
+                return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+            }
+        }
+    }
+    Ok(WarmEnsureOutcome::Verified(results))
+}
+
+/// Single-image variant of [`ensure_batch_warm`] for `runtime ensure-image`.
+pub fn ensure_warm(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    platform: PlatformPolicy,
+) -> Result<WarmEnsureOutcome<EnsuredImage>, CandidateError> {
+    match ensure_batch_warm(candidate, &[(reference.to_owned(), platform)], policy)? {
+        WarmEnsureOutcome::NeedsFullEnsure => Ok(WarmEnsureOutcome::NeedsFullEnsure),
+        WarmEnsureOutcome::Verified(mut entries) => {
+            if let Some((_, Ok(image), _)) = entries.pop() {
+                Ok(WarmEnsureOutcome::Verified(image))
+            } else {
+                Ok(WarmEnsureOutcome::NeedsFullEnsure)
+            }
+        }
+    }
+}
+
+fn ensure_one_warm(
+    candidate: &Candidate,
+    reference: &str,
+    policy: &ImagePolicy,
+    requested_platform: PlatformPolicy,
+    observer: &engine::Observer<'_>,
+) -> Result<WarmEnsureOutcome<EnsuredImage>, CandidateError> {
+    let content_id = reference.strip_prefix("sha256:").is_some_and(hex);
+    if reference.contains('@') {
+        registry_image::pinned(reference, policy)?;
+    } else if !content_id {
+        registry_image::tagged(reference, policy)?;
+    }
+    if content_id {
+        let Ok(actual) = observer.image(reference) else {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+        };
+        let Some(selected) = requested_platform.candidates().iter().find(|selected| {
+            actual["Id"] == reference
+                && actual["Os"] == "linux"
+                && actual["Architecture"] == selected.architecture()
+                && (!selected.emulated() || observer.guest().amd64_emulation())
+        }) else {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+        };
+        if policy.build_deadline.is_none() {
+            image_tag_store::protect_service_image(candidate, reference)?;
+        }
+        return Ok(WarmEnsureOutcome::Verified(EnsuredImage {
+            pinned_reference: reference.to_owned(),
+            image_id: reference.to_owned(),
+            archive_sha256: None,
+            archive_reused: false,
+            tag_resolution: None,
+            phase: "content-id-verified",
+            platform: *selected,
+        }));
+    }
+    let tag = if reference.contains('@') {
+        None
+    } else {
+        match image_tag_store::resolve_warm(candidate, reference, policy, requested_platform)? {
+            Some(tag) => Some(tag),
+            None => return Ok(WarmEnsureOutcome::NeedsFullEnsure),
+        }
+    };
+    let pinned = match &tag {
+        Some(tag) => tag.pinned_reference.clone(),
+        None => registry_image::pinned(reference, policy)?.canonical(),
+    };
+    let proof_policy = tag
+        .as_ref()
+        .map_or(requested_platform, |tag| tag.proof_policy);
+    let Some(proof) = recorded_proof(candidate, &pinned, proof_policy)? else {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    };
+    let (selected, config) = proof.verified_config(&pinned, requested_platform)?;
+    if let Some(tag) = &tag
+        && (selected != tag.platform || config != tag.image_id)
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    if !image_load::observe_image(observer, &config, selected)? {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
+    }
+    let receipt_path = candidate
+        .state_root
+        .join("artifacts/images")
+        .join(entry_key(&pinned, selected))
+        .join("receipt.json");
+    let archive_sha256 = read_receipt(&receipt_path)
+        .ok()
+        .filter(|receipt| {
+            receipt.validate(candidate, &pinned).is_ok()
+                && receipt.platform == selected
+                && receipt.image_id == config
+        })
+        .map(|receipt| receipt.archive_sha256);
+    if policy.build_deadline.is_none() && reference.contains('@') {
+        image_tag_store::protect_service_image(candidate, &config)?;
+    }
+    Ok(WarmEnsureOutcome::Verified(EnsuredImage {
+        pinned_reference: pinned,
+        image_id: config,
+        archive_sha256,
+        archive_reused: false,
+        tag_resolution: tag.map(|tag| EnsuredTag {
+            reference: tag.record.reference,
+            registry: tag.record.registry,
+            source_digest: tag.source_digest,
+            resolved_at_unix_seconds: tag.resolved_at_unix_seconds,
+            source: tag.source,
+            fallback_reason: tag.fallback_reason,
+        }),
+        phase: "content-id-verified",
+        platform: selected,
+    }))
+}
+
 pub use super::image_tag_store::{present as present_tags, status as tag_status};
 
 /// Resolve and verify an archive for `hack pull` without requiring a running guest.

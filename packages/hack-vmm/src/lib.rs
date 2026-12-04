@@ -1,24 +1,34 @@
 //! Hack-owned VMM crate for Hack v5.1.
 //!
-//! This crate isolates four host-side VMM responsibilities behind typed Rust
+//! This crate isolates host-side VMM responsibilities behind typed Rust
 //! boundaries with deterministic unit-test coverage and zero hypervisor spawns
 //! during host tests:
 //!
 //! - [`krun`]: safe dynamic loader (`dlopen`/`dlsym`/`dlclose`) and mockable
 //!   trait wrapper for the `libkrun` C ABI.
 //! - [`config`]: typed elastic small-start VM configuration, strict boundary
-//!   validation, and RAII-guarded context launcher.
+//!   validation, boot-readiness evaluation, and RAII-guarded context launcher.
+//! - [`control_client`]: bounded, timeout-guarded `libkrun` control-socket
+//!   client (`ControlTransport`, [`control_client::UnixControlClient`],
+//!   [`control_client::MockControlClient`]) supporting newline-delimited JSON
+//!   and HTTP-over-Unix control requests.
+//! - [`initramfs`]: zero-dependency pure-Rust SVR4 `070701` `newc` CPIO
+//!   initramfs builder, atomic publisher, and verifier (with optional
+//!   deterministic gzip compression).
 //! - [`memory_controller`]: deterministic live memory return and elastic vCPU
 //!   controller consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry plus
 //!   host memory pressure.
 //! - [`power`]: deterministic idle freeze/thaw and post-thaw `CAP_POWER` clock
 //!   synchronization state machine.
 //! - [`supervisor`]: end-to-end [`supervisor::VmmSupervisor`] orchestrating the
-//!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions.
+//!   Hack v5.1 owned-VMM control plane over `hack-vm-protocol` v2 sessions and
+//!   optional live VMM control sockets.
 
 use std::{fmt, path::PathBuf};
 
 pub mod config;
+pub mod control_client;
+pub mod initramfs;
 pub mod krun;
 pub mod memory_controller;
 pub mod power;
@@ -28,7 +38,7 @@ pub mod supervisor;
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Structured, inspectable error type for VMM loading, validation, FFI calls,
-/// and guest-agent supervision.
+/// control-socket transport, initramfs packaging, and guest-agent supervision.
 #[derive(Debug)]
 pub enum VmmError {
     /// A configuration or API argument failed boundary validation.
@@ -66,6 +76,20 @@ pub enum VmmError {
         symbol: &'static str,
         /// Negative return value from `libkrun`.
         code: i32,
+    },
+    /// A `libkrun` control-socket operation failed or was rejected by the VMM.
+    ControlSocket {
+        /// Control operation name (e.g. `"resize_memory_mib"`, `"pause"`).
+        operation: &'static str,
+        /// Human-readable reason for failure.
+        reason: String,
+    },
+    /// Initramfs CPIO archive construction or verification failed.
+    Initramfs {
+        /// High-level initramfs operation context.
+        context: &'static str,
+        /// Human-readable reason for failure.
+        reason: String,
     },
     /// The negotiated `hack-vm-protocol` session lacks one or more required v2
     /// capabilities.
@@ -114,6 +138,22 @@ impl VmmError {
         }
     }
 
+    /// Construct a [`VmmError::ControlSocket`] error.
+    pub fn control_socket(operation: &'static str, reason: impl Into<String>) -> Self {
+        Self::ControlSocket {
+            operation,
+            reason: reason.into(),
+        }
+    }
+
+    /// Construct a [`VmmError::Initramfs`] error.
+    pub fn initramfs(context: &'static str, reason: impl Into<String>) -> Self {
+        Self::Initramfs {
+            context,
+            reason: reason.into(),
+        }
+    }
+
     /// Construct a [`VmmError::Supervisor`] error.
     pub fn supervisor(context: &'static str, reason: impl Into<String>) -> Self {
         Self::Supervisor {
@@ -150,6 +190,12 @@ impl fmt::Display for VmmError {
             }
             Self::KrunCall { symbol, code } => {
                 write!(f, "libkrun call '{symbol}' failed with code {code}")
+            }
+            Self::ControlSocket { operation, reason } => {
+                write!(f, "VMM control socket '{operation}' failed: {reason}")
+            }
+            Self::Initramfs { context, reason } => {
+                write!(f, "initramfs error while {context}: {reason}")
             }
             Self::MissingCapability {
                 required,

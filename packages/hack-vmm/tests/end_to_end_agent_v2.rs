@@ -996,3 +996,240 @@ fn warm_restart_before_quiet_grace_preserves_hot_page_cache_over_live_agent() {
     assert!(t3.reclaim_executed.is_none());
     assert!(harness.system.sysctl_writes().is_empty());
 }
+
+#[test]
+fn supervisor_dispatches_live_control_socket_on_scale_up_reclaim_freeze_and_thaw() {
+    use hack_vmm::control_client::{ControlCallRecord, MockControlClient};
+
+    let harness = TestAgentHarness::start("owner-token-control");
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    let vm_cfg = VmConfig::builder()
+        .initial_vcpus(2)
+        .max_vcpus(4)
+        .initial_memory_mib(2048)
+        .max_memory_mib(6144)
+        .build()
+        .unwrap();
+    let power_cfg = PowerControllerConfig {
+        idle_freeze_delay_ms: 10_000,
+        quiesce_timeout_ms: 2_000,
+    };
+    let mut supervisor = VmmSupervisor::from_vm_config(&vm_cfg, power_cfg);
+    let control = MockControlClient::new(2048, 2);
+
+    // 1. Force guest low available memory while a workload is active -> scale up RAM + vCPUs.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 128 * 1024; // 128 MiB < 256 MiB low-available watermark
+    }
+    harness.system.flush_meminfo();
+
+    let scale_up = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            1,
+            1_000,
+        )
+        .expect("scale-up tick");
+    assert_eq!(scale_up.active_memory_mib, 2560);
+    assert_eq!(scale_up.online_vcpus, 4);
+    assert_eq!(
+        scale_up
+            .control_memory_reply
+            .as_ref()
+            .and_then(|r| r.memory_mib),
+        Some(2560)
+    );
+    assert_eq!(
+        scale_up.control_vcpu_reply.as_ref().and_then(|r| r.vcpus),
+        Some(4)
+    );
+    assert_eq!(control.current_memory_mib(), 2560);
+    assert_eq!(control.current_vcpus(), 4);
+
+    // 2. Restore plenty of available memory + idle past quiet grace -> reclaim + shrink RAM + vCPUs.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 1_536 * 1024;
+        mem.cached_kib = 512 * 1024;
+    }
+    harness.system.flush_meminfo();
+
+    let _grace_start = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            0,
+            2_000,
+        )
+        .expect("grace start tick");
+    let reclaim = supervisor
+        .tick_memory_with_control(
+            &mut session,
+            Some(&control),
+            HostMemoryPressure::Normal,
+            0,
+            17_000,
+        )
+        .expect("post-grace reclaim tick");
+    assert!(reclaim.reclaim_executed.is_some());
+    assert!(reclaim.active_memory_mib < 2560);
+    assert_eq!(reclaim.online_vcpus, 2);
+    assert_eq!(
+        control.current_memory_mib(),
+        u64::from(reclaim.active_memory_mib)
+    );
+    assert_eq!(control.current_vcpus(), 2);
+
+    // 3. Idle freeze dispatches control-socket pause().
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 20_000)
+            .unwrap(),
+        PowerState::Running
+    );
+    assert!(!control.is_paused());
+    assert_eq!(
+        supervisor
+            .tick_power_with_control(&mut session, Some(&control), 0, 30_000)
+            .unwrap(),
+        PowerState::Frozen
+    );
+    assert!(control.is_paused());
+    assert!(supervisor.is_vcpus_frozen());
+
+    // 4. Wake on activity dispatches control-socket resume() + CAP_POWER SyncClock.
+    let wake_ns = 1_765_000_001_000_000_000u64;
+    let synced = supervisor
+        .wake_on_activity_with_control(&mut session, Some(&control), wake_ns, 35_000)
+        .unwrap();
+    assert_eq!(synced, wake_ns);
+    assert!(!control.is_paused());
+    assert_eq!(supervisor.power_state(), PowerState::Running);
+
+    // 5. Snapshot flushes guest buffers and calls control.snapshot(dir).
+    let snap_dir = harness.root.join("snap-live");
+    let snap_reply = supervisor
+        .snapshot_vm(&mut session, Some(&control), &snap_dir)
+        .expect("snapshot_vm");
+    assert!(snap_reply.ok);
+    assert_eq!(control.snapshots(), vec![snap_dir.clone()]);
+
+    let calls = control.calls();
+    assert!(calls.contains(&ControlCallRecord::ResizeMemoryMib { target_mib: 2560 }));
+    assert!(calls.contains(&ControlCallRecord::ResizeVcpus { target_vcpus: 4 }));
+    assert!(calls.contains(&ControlCallRecord::ResizeVcpus { target_vcpus: 2 }));
+    assert!(calls.contains(&ControlCallRecord::Pause));
+    assert!(calls.contains(&ControlCallRecord::Resume));
+    assert!(calls.contains(&ControlCallRecord::Snapshot { dir: snap_dir }));
+}
+
+#[test]
+fn supervisor_dispatches_over_real_unix_control_socket_listener() {
+    use hack_vmm::control_client::{ControlCommand, ControlReply, ControlSocketClient};
+    use std::io::{BufRead, BufReader, Write};
+
+    let harness = TestAgentHarness::start("owner-token-real-ctl");
+    let mut session =
+        Session::ready(&harness.client, Duration::from_secs(5)).expect("v2 handshake");
+
+    let ctl_path = harness.root.join("live-ctl.sock");
+    let listener = UnixListener::bind(&ctl_path).expect("bind live control socket");
+    let observed = Arc::new(Mutex::new(Vec::<ControlCommand>::new()));
+    let srv_observed = Arc::clone(&observed);
+
+    // Expect 4 live control commands: ResizeMemory, ResizeVcpus, Pause, Resume.
+    let ctl_server = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept().expect("accept control connection");
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read control json");
+            let cmd: ControlCommand = serde_json::from_str(&line).expect("parse control json");
+            srv_observed.lock().unwrap().push(cmd.clone());
+
+            let reply = match cmd {
+                ControlCommand::ResizeMemory { target_mib } => {
+                    ControlReply::ok("resized").with_memory_mib(u64::from(target_mib))
+                }
+                ControlCommand::ResizeVcpus { target_vcpus } => {
+                    ControlReply::ok("resized").with_vcpus(target_vcpus)
+                }
+                ControlCommand::Pause => ControlReply::ok("paused"),
+                ControlCommand::Resume => ControlReply::ok("resumed"),
+                _ => ControlReply::ok("ok"),
+            };
+            let mut bytes = serde_json::to_vec(&reply).unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).expect("write control reply");
+        }
+    });
+
+    let client = Arc::new(
+        ControlSocketClient::new(&ctl_path)
+            .expect("valid control socket path")
+            .with_timeout(Duration::from_secs(2))
+            .unwrap(),
+    );
+
+    let vm_cfg = VmConfig::builder()
+        .initial_vcpus(2)
+        .max_vcpus(4)
+        .initial_memory_mib(2048)
+        .max_memory_mib(6144)
+        .build()
+        .unwrap();
+    let power_cfg = PowerControllerConfig {
+        idle_freeze_delay_ms: 5_000,
+        quiesce_timeout_ms: 1_000,
+    };
+    let mut supervisor =
+        VmmSupervisor::from_vm_config(&vm_cfg, power_cfg).with_control_transport(client);
+    assert!(supervisor.has_control_transport());
+
+    // Trigger scale-up (ResizeMemory + ResizeVcpus) via attached control transport.
+    {
+        let mut mem = harness.system.mem.lock().unwrap();
+        mem.available_kib = 64 * 1024;
+    }
+    harness.system.flush_meminfo();
+    let up = supervisor
+        .tick_memory(&mut session, HostMemoryPressure::Normal, 1, 1_000)
+        .expect("live unix scale-up");
+    assert_eq!(up.active_memory_mib, 2560);
+    assert_eq!(up.online_vcpus, 4);
+
+    // Trigger idle freeze (Pause) and activity wake (Resume).
+    supervisor
+        .tick_power(&mut session, 0, 10_000)
+        .expect("idle start");
+    assert_eq!(
+        supervisor
+            .tick_power(&mut session, 0, 15_000)
+            .expect("idle freeze"),
+        PowerState::Frozen
+    );
+    let wake_ns = 1_765_000_002_000_000_000u64;
+    assert_eq!(
+        supervisor
+            .wake_on_activity(&mut session, wake_ns, 16_000)
+            .expect("wake"),
+        wake_ns
+    );
+
+    ctl_server.join().expect("control server finished");
+    assert_eq!(
+        *observed.lock().unwrap(),
+        vec![
+            ControlCommand::ResizeMemory { target_mib: 2560 },
+            ControlCommand::ResizeVcpus { target_vcpus: 4 },
+            ControlCommand::Pause,
+            ControlCommand::Resume,
+        ]
+    );
+}

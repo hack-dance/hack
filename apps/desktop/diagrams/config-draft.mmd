@@ -1,0 +1,37 @@
+---
+title: ConfigDraft · one open file
+---
+stateDiagram-v2
+  direction TB
+  [*] --> Clean : open
+  Clean --> Dirty : Edit
+  Clean --> Clean : Check [no edits]
+  Dirty --> Clean : Save [disk is Base]
+  Dirty --> Clean : Revert
+  Dirty --> ChangedOutside : Check [disk changed]
+  Dirty --> ChangedOutside : Save [disk changed]
+  ChangedOutside --> Clean : Reload
+  ChangedOutside --> Dirty : KeepMine
+  ChangedOutside --> Dirty : Merge [edits replay]
+  Clean --> Deleted : Check [file gone]
+  Dirty --> Deleted : Check [file gone]
+  Deleted --> Dirty : Recreate
+  note right of Dirty
+    INV NoBlindOverwrite
+    Save replaces only Base
+    or the version Keep mine chose
+  end note
+  note right of ChangedOutside
+    INV EditsKept
+    edits leave only by Reload,
+    Revert or a save
+  end note
+  note left of Clean
+    INV NoopWritesNothing
+  end note
+  classDef live stroke-width:1.6px
+  classDef wait stroke-dasharray:2 2
+  classDef fail stroke-width:2px
+  class Dirty live
+  class ChangedOutside wait
+  class Deleted fail

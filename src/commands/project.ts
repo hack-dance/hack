@@ -366,6 +366,7 @@ import {
   waitingDependents,
 } from "../lib/compose-oneshot-progress.ts";
 import {
+  composeProjectNameVariables,
   isComposeProjectName,
   resolveComposeProjectName,
   resolveDesktopComposeProjectName,
@@ -2291,12 +2292,15 @@ export async function resolveModernComposeEnvOverrides(opts: {
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames: opts.allServiceNames,
-    encrypted: omission === undefined ? "decrypt" : "omit",
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
   });
   if (modern && omission !== undefined) {
     assertOmittedEncryptedNamesAreSafe({
       command: omission,
       omitted: modern.omittedEncrypted,
+      composeNameVariables: await composeProjectNameVariables(
+        opts.project.composeFile
+      ),
     });
   }
   // After a successful read, so a refusal stays one line.
@@ -2474,12 +2478,15 @@ export async function resolveProjectExecutionEnv(opts: {
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames,
-    encrypted: omission === undefined ? "decrypt" : "omit",
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
   });
   if (modern && omission !== undefined) {
     assertOmittedEncryptedNamesAreSafe({
       command: omission,
       omitted: modern.omittedEncrypted,
+      composeNameVariables: await composeProjectNameVariables(
+        opts.project.composeFile
+      ),
     });
   }
   // After a successful read, so a refusal stays one line.

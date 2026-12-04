@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isDockerTransportName } from "./docker-helper-environment.ts";
 import { ProjectEnvKeyMissingError } from "./project-env-config.ts";
 
 /**
@@ -27,39 +28,39 @@ export function encryptedEnvOmissionCommand():
 }
 
 /**
- * Names whose value selects which Docker engine or Compose project a command
- * acts on. If one of them is encrypted, omitting it could make `down` or
- * `logs` act on the wrong engine or project, so the key stays required.
+ * Whether leaving `name` undecrypted could change which engine or Compose
+ * project a command acts on: any Docker transport variable (the shared list
+ * in docker-helper-environment.ts), any `COMPOSE_*` control (project name,
+ * profiles, files, env files, ...), or a variable the Compose file's `name:`
+ * interpolates.
  */
-const TARGET_SELECTING_NAMES: ReadonlySet<string> = new Set([
-  "DOCKER_HOST",
-  "DOCKER_CONTEXT",
-  "DOCKER_CONFIG",
-  "DOCKER_TLS",
-  "DOCKER_TLS_VERIFY",
-  "DOCKER_CERT_PATH",
-  "DOCKER_API_VERSION",
-  "DOCKER_CUSTOM_HEADERS",
-  "SSH_AUTH_SOCK",
-  "COMPOSE_PROJECT_NAME",
-  "COMPOSE_PROFILES",
-  "COMPOSE_FILE",
-]);
+function selectsTarget(opts: {
+  readonly name: string;
+  readonly composeNameVariables: ReadonlySet<string>;
+}): boolean {
+  return (
+    isDockerTransportName(opts.name) ||
+    opts.name.startsWith("COMPOSE_") ||
+    opts.composeNameVariables.has(opts.name)
+  );
+}
 
 /**
- * Refuse, as when no key is found, if an omitted encrypted name selects the
- * engine or the Compose project. The refusal names the variable, never a value.
+ * Refuse, as when no key is found, if an omitted encrypted name could select
+ * the engine or the Compose project. The refusal names variables, never values.
  */
 export function assertOmittedEncryptedNamesAreSafe(opts: {
   readonly command: EncryptedEnvOmissionCommand;
   readonly omitted: readonly string[];
+  readonly composeNameVariables: readonly string[];
 }): void {
+  const composeNameVariables = new Set(opts.composeNameVariables);
   const selecting = opts.omitted.filter((name) =>
-    TARGET_SELECTING_NAMES.has(name)
+    selectsTarget({ name, composeNameVariables })
   );
   if (selecting.length > 0) {
     throw new ProjectEnvKeyMissingError(
-      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and ${selecting.length === 1 ? "selects" : "select"} the Docker engine or Compose project. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
+      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
     );
   }
 }

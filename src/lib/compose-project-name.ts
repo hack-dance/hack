@@ -221,6 +221,29 @@ export function branchComposeProjectName(opts: {
   return `${opts.base}--${opts.branch}`;
 }
 
+/**
+ * The variables a Compose file's top-level `name:` interpolates (`${NAME}`,
+ * `${NAME:-x}`, `$NAME`). Their values choose the Compose project.
+ */
+export async function composeProjectNameVariables(
+  composeFile: string
+): Promise<readonly string[]> {
+  const name = await readComposeProjectName(composeFile);
+  if (!name) {
+    return [];
+  }
+  const names = new Set<string>();
+  for (const match of name.matchAll(
+    /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)|([A-Za-z_][A-Za-z0-9_]*))/g
+  )) {
+    const found = match[1] ?? match[2];
+    if (found) {
+      names.add(found);
+    }
+  }
+  return [...names];
+}
+
 async function readComposeProjectName(
   composeFile: string
 ): Promise<string | null> {

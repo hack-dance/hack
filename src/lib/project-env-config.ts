@@ -515,8 +515,9 @@ export type ProjectEnvResolvedConfig = ProjectEnvResolvedMetadata & {
     Record<string, Readonly<Record<string, string>>>
   >;
   /**
-   * With `encrypted: "omit"`: the names of encrypted entries that were left
-   * undecrypted (resolved as empty strings), sorted. Empty otherwise.
+   * With `encrypted: "omit-without-key"` and no key: the names left
+   * undecrypted in the global and host-global env, which select the engine
+   * and Compose project, sorted. Empty otherwise.
    */
   readonly omittedEncrypted: readonly string[];
 };
@@ -1995,12 +1996,13 @@ type ProjectEnvResolveOptions = {
   readonly serviceNames: readonly string[];
   /**
    * `"decrypt"` (default) opens every encrypted entry and needs the project
-   * env key when any exists. `"omit"` (HACK-2939) never looks up a key or
-   * decrypts: encrypted entries resolve to empty strings and their names are
-   * returned in `omittedEncrypted`, so commands that need no secret values
-   * (`down`, `logs`) work without the key.
+   * env key when any exists. `"omit-without-key"` (HACK-2939) behaves the
+   * same when a key is found; when none is, encrypted entries are not
+   * decrypted, resolve to {@link OMITTED_ENCRYPTED_PLACEHOLDER}, and the names
+   * omitted from the global and host-global env come back in
+   * `omittedEncrypted`. For commands that pass no value to a new process.
    */
-  readonly encrypted?: "decrypt" | "omit";
+  readonly encrypted?: "decrypt" | "omit-without-key";
 };
 
 type ProjectEnvLayers = NonNullable<
@@ -3469,26 +3471,29 @@ export async function resolveProjectEnvConfig(
     return null;
   }
   const { envLayers, merged } = layers;
-  const omit = opts.encrypted === "omit";
-  const keyText = omit
-    ? null
-    : await resolveProjectEnvKey({
-        projectRoot: opts.projectRoot,
-        required: hasSecretEntries({ config: merged }),
-      });
+  const hasSecrets = hasSecretEntries({ config: merged });
+  const keyText = await resolveProjectEnvKey({
+    projectRoot: opts.projectRoot,
+    required: hasSecrets && opts.encrypted !== "omit-without-key",
+  });
+  const omit = hasSecrets && keyText === null;
   const projection = projectEnvProjection({
     layers,
     serviceNames: opts.serviceNames,
   });
   const omitted = new Set<string>();
-  const resolveScopes = (scopeNames: readonly string[]) =>
+  const resolveScopes = (
+    scopeNames: readonly string[],
+    selectsTarget = false
+  ) =>
     resolveLayeredProjectEnvValuesForScopes({
       layers: envLayers,
       scopeNames,
       keyText,
-      omitted: omit ? omitted : undefined,
+      omit,
+      omitted: selectsTarget ? omitted : undefined,
     });
-  const globalEnv = resolveScopes(["global"]);
+  const globalEnv = resolveScopes(["global"], true);
   const hostEnv = resolveScopes(projection.hostScopeNames);
   const serviceEnv: Record<string, Record<string, string>> = {};
   const hostTargetEnv: Record<string, Record<string, string>> = {};
@@ -3500,7 +3505,7 @@ export async function resolveProjectEnvConfig(
     serviceEnv[serviceName] = resolveScopes(composeScopeNames);
     hostTargetEnv[serviceName] = resolveScopes(hostScopeNames);
   }
-  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames);
+  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames, true);
   return {
     ...projection.metadata,
     merged,
@@ -3551,20 +3556,30 @@ function mergeProjectEnvConfigLayers(opts: {
  * overlay global value. Each winning entry is opened with the context of the
  * layer and scope it came from.
  */
+/**
+ * What an encrypted value resolves to when it is left undecrypted. Not empty,
+ * so a Compose file's `${NAME:?}` still parses while `down` or `logs` work
+ * without the key; it is never a value any container receives.
+ */
+export const OMITTED_ENCRYPTED_PLACEHOLDER =
+  "hack-encrypted-value-not-decrypted";
+
 function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
-  /** When set, encrypted entries resolve to "" and their names land here. */
+  /** Leave encrypted entries undecrypted, as the placeholder. */
+  readonly omit?: boolean;
+  /** Where to record the names left undecrypted, if anywhere. */
   readonly omitted?: Set<string>;
 }): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(
     resolveEffectiveStoredEntries(opts)
   )) {
-    if (opts.omitted && isProjectEnvSecretValue(entry.value)) {
-      opts.omitted.add(key);
-      out[key] = "";
+    if (opts.omit && isProjectEnvSecretValue(entry.value)) {
+      opts.omitted?.add(key);
+      out[key] = OMITTED_ENCRYPTED_PLACEHOLDER;
       continue;
     }
     out[key] = decryptProjectEnvStoredValue({

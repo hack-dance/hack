@@ -95,13 +95,18 @@ async function hack(
   return { code, all: stdout + stderr };
 }
 
-/** Store a secret with a fresh key, then remove the key from the checkout. */
-async function storeSecretThenDropKey(name: string, scope: string) {
+/** Store a secret, creating the project key on first use. */
+async function storeSecret(name: string, scope: string, value = SECRET) {
   const stored = await hack(
     ["env", "set", name, "--secret", "--value-stdin", "--service", scope],
-    { stdin: SECRET }
+    { stdin: value }
   );
   expect(stored.code).toBe(0);
+}
+
+/** Store a secret with a fresh key, then remove the key from the checkout. */
+async function storeSecretThenDropKey(name: string, scope: string) {
+  await storeSecret(name, scope);
   await rm(join(project, ".hack.secret.key"));
 }
 
@@ -152,4 +157,43 @@ test("down still needs the key when the project has down hooks", async () => {
   const down = await hack(["down"]);
   expect(down.code).not.toBe(0);
   expect(down.all).toContain("E_ENV_KEY_MISSING");
+}, 60_000);
+
+test("with the key present, an encrypted DOCKER_HOST is decrypted as before", async () => {
+  // A stub engine accepts any DOCKER_HOST; what matters is that the key is
+  // used instead of refusing (review finding on #1428).
+  await storeSecret("DOCKER_HOST", "global", "unix:///synthetic/docker.sock");
+  const logs = await hack(["logs", "--no-follow", "web"]);
+  expect(logs.code).toBe(0);
+  expect(logs.all).not.toContain("E_ENV_KEY_MISSING");
+}, 60_000);
+
+test("without the key, a variable the Compose name interpolates is refused", async () => {
+  await writeFile(
+    join(project, ".hack", "docker-compose.yml"),
+    "name: app-${STACK_ID:-fallback}\nservices:\n  web:\n    image: alpine:3.22\n"
+  );
+  await storeSecretThenDropKey("STACK_ID", "global");
+  const down = await hack(["down"]);
+  expect(down.code).not.toBe(0);
+  expect(down.all).toContain("STACK_ID is encrypted");
+  expect(await composeCalls("down")).toEqual([]);
+}, 60_000);
+
+test.each([
+  "CONTAINER_HOST",
+  "COMPOSE_ENV_FILES",
+])("without the key, an encrypted %s is refused", async (name) => {
+  await storeSecretThenDropKey(name, "global");
+  const logs = await hack(["logs", "--no-follow", "web"]);
+  expect(logs.code).not.toBe(0);
+  expect(logs.all).toContain(`${name} is encrypted`);
+}, 60_000);
+
+test("a service-only encrypted DOCKER_HOST does not block down or logs", async () => {
+  await storeSecretThenDropKey("DOCKER_HOST", "web");
+  const logs = await hack(["logs", "--no-follow", "web"]);
+  expect(logs.code).toBe(0);
+  const down = await hack(["down"]);
+  expect(down.code).toBe(0);
 }, 60_000);

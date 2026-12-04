@@ -575,6 +575,38 @@ export function extractBacktickCodeTokens(text: string): string[] {
   return tokens;
 }
 
+function serializeMdastProse(node: MdastNode): string {
+  if (node.type === "code" || node.type === "html") {
+    return "";
+  }
+  if (node.type === "inlineCode") {
+    return `\`${node.value ?? ""}\``;
+  }
+  if (typeof node.value === "string") {
+    return node.value;
+  }
+  return (node.children ?? []).map(serializeMdastProse).join("");
+}
+
+/** Extract prose blocks (excluding code and HTML blocks) with inline code preserved and table rows separated. */
+export function extractMarkdownProseBlocks(content: string): string[] {
+  const blocks: string[] = [];
+  visitMdast(fromMarkdown(content), (node) => {
+    if (node.type !== "paragraph" && node.type !== "heading") {
+      return;
+    }
+    const raw = serializeMdastProse(node);
+    const parts = raw.includes("\n|") ? raw.split("\n") : [raw];
+    for (const part of parts) {
+      const normalized = part.replace(/\s+/g, " ").trim();
+      if (normalized) {
+        blocks.push(normalized);
+      }
+    }
+  });
+  return blocks;
+}
+
 /** Build the raw Markdown document served at `<page-url>.md`. */
 export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
   const rewritten = trimBlankLines(rewriteMarkdownExportLinks(input.text));
@@ -655,7 +687,7 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   "guides/cloud-boat": "Use Hack inside boat.dev workspaces.",
   "guides/cloud-daytona": "Use Hack inside Daytona workspaces.",
   "guides/cloud-codex":
-    "Status and limitations for OpenAI Codex cloud (`hack up` unsupported without Docker; unverified slim env-only workflow).",
+    "Status and limitations for OpenAI Codex cloud (Compose runtime unsupported without Docker; unverified slim env-only workflow).",
   "guides/codex-managed-environments":
     "Run Hack in managed coding-agent containers and slim execution mode.",
 

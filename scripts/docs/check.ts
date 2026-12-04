@@ -10,6 +10,7 @@ import {
   extractLeadingMarkdownH1,
   extractMarkdownHeadingSlugs,
   extractMarkdownLinkTargets,
+  extractMarkdownProseBlocks,
   getCuratedLlmsDescription,
   normalizeMarkdownTitle,
   renderMarkdownDocument,
@@ -1217,319 +1218,38 @@ const descriptionClaimRules: readonly {
   },
 ];
 
-const descriptionPrerequisiteRequirement =
-  /(?<!\b(?:no|not|never|without|doesn't|does not|don't|do not)\s+)\b(?:requires?|needs?)\s+([^.!?;,]+)/i;
-const descriptionPrerequisiteProbe =
-  /\b(?:test|check|verify|confirm|ensure)\s+(?:(?:whether|if|that)\s+)?([^.!?;,]+)/i;
-const probeComplementPattern = /\b(?:whether|if|that)\b/i;
-const pagePrerequisiteClausePattern =
-  /(?<!\b(?:no|not|never|doesn't|does not|don't|do not)\s+)\b(?:needs?|requires?)\s+([^.!?;,]+)/gi;
-const clausePrerequisiteNegationPattern =
-  /\b(?:no|none|zero|not|never|without|remov(?:e|ed|ing)|disabl(?:e|ed|ing)|uninstall(?:ed|ing)?|absent|missing|un(?:available|supported|reachable|installed|usable)|stopped|broken|optional(?:ly)?|unless|except|instead of|lack(?:s|ing)?|skip(?:s|ping)?|only\s+(?:in|on|when|if|during|after|for))\b/i;
-const wordTokenPattern = /[a-z0-9][a-z0-9._-]*/g;
-const sentenceSplitPattern = /(?<=[.!?])\s+/;
-const clauseSplitPattern =
-  /(?:[.!?;\n]+|,\s+(?:though|although|while|whereas|but)\b)/i;
-const disjunctionSplitPattern = /\bor\b/i;
-const pagePrerequisiteTailPattern =
-  /\b(?:that|which|who|where|when|while|before|after|until|unless|for|to|in|on|with)\b.*$/i;
-const pagePrerequisiteRelativeClausePattern =
-  /\b(?:a|an|the)\s+[a-z0-9_-]+\s+(?:can|must|should|will|may)\b.*$/i;
-const clausePrerequisiteTailPattern =
-  /\b(?:that|which|who|where|when|while|before|after|until|unless)\b.*$/i;
-const prerequisiteStopWords = new Set([
-  "a",
-  "an",
-  "and",
-  "any",
-  "are",
-  "as",
-  "at",
-  "available",
-  "be",
-  "before",
-  "by",
-  "can",
-  "check",
-  "confirm",
-  "ensure",
-  "for",
-  "from",
-  "has",
-  "have",
-  "if",
-  "in",
-  "is",
-  "it",
-  "its",
-  "just",
-  "local",
-  "may",
-  "must",
-  "of",
-  "on",
-  "one",
-  "only",
-  "or",
-  "reachable",
-  "run",
-  "running",
-  "should",
-  "some",
-  "supported",
-  "test",
-  "that",
-  "the",
-  "these",
-  "this",
-  "those",
-  "to",
-  "try",
-  "trying",
-  "use",
-  "using",
-  "valid",
-  "verify",
-  "whether",
-  "which",
-  "will",
-  "with",
-  "working",
-]);
-
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function splitDescriptionClauses(description: string): string[] {
-  return description
-    .split(clauseSplitPattern)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0);
-}
-
-function extractPrerequisiteWords(phrase: string): string[] {
-  return (phrase.toLowerCase().match(wordTokenPattern) ?? []).filter(
-    (word) => word.length > 1 && !prerequisiteStopWords.has(word)
-  );
-}
-
-function extractPageWordSet(normalizedPage: string): Set<string> {
-  return new Set(normalizedPage.toLowerCase().match(wordTokenPattern) ?? []);
-}
-
 function isTokenMarkedUnsupportedInPage(
-  normalizedPage: string,
+  proseBlocks: readonly string[],
   token: string
 ): boolean {
   const escaped = escapeRegExp(`\`${token}\``);
-  return (
-    new RegExp(`\\bunsupported\\b[^.!?]*${escaped}`, "i").test(
-      normalizedPage
-    ) ||
-    new RegExp(`${escaped}[^.!?]*\\bunsupported\\b`, "i").test(normalizedPage)
-  );
-}
-
-function hasImperativeTokenPromotion(clause: string, token: string): boolean {
-  const escapedMarker = escapeRegExp(`\`${token}\``);
-  return new RegExp(
-    `(?<!\\b(?:do not|don't|cannot|can't|never|won't|not|to|before|when|while)\\s+)\\b(?:run|use|start|launch|execute)\\s+${escapedMarker}`,
+  const preTokenUnsupported = new RegExp(
+    `\\bunsupported\\s+(?:(?:for|with|command|flag|field|option)\\s+)?${escaped}`,
     "i"
-  ).test(clause);
-}
-
-const doubleNegatedUnsupportedPattern =
-  /\b(?:no\s+longer|not|never|isn't|aren't|doesn't|does\s+not|don't|do\s+not|won't|cannot|can't)\s+(?:(?!(?:and|or|but|so|because|since|when|if|while|where|until|unless|the|a|an|this|that|these|those|with|for|on|in|at|from|into|onto|about|over|under|through|during|before|after)\b)(?:[a-z'-]+|`[^`]+`)\s+){0,5}(?:unsupported|not\s+(?:yet\s+|currently\s+|still\s+)?supported|unavailable|not\s+(?:yet\s+|currently\s+|still\s+)?expected\s+to\s+work|retired|removed|deprecated|refus(?:e|es|ed|ing)|avoid(?:s|ed|ing)?|unable|cannot|can't|won't)\b/i;
-
-const optionalClauseAdverbs =
-  "(?:\\s+(?:still|yet|even|now|here|there|(?!only\\b)[a-z]+ly))*";
-
-function isTokenDirectlyUnsupportedInClause(
-  clause: string,
-  token: string
-): boolean {
-  if (doubleNegatedUnsupportedPattern.test(clause)) {
-    return false;
-  }
-  const escapedMarker = escapeRegExp(`\`${token}\``);
-  const unsupportedState = `(?:unsupported|not${optionalClauseAdverbs}\\s+supported|unavailable|not${optionalClauseAdverbs}\\s+expected\\s+to\\s+work|retired|removed|deprecated|refused)`;
-  return (
-    new RegExp(
-      `${escapedMarker}(?:${optionalClauseAdverbs}\\s+(?:is|are|remains?|stays?))?${optionalClauseAdverbs}(?:\\s+(?:treated\\s+as|marked\\s+as|considered))?${optionalClauseAdverbs}\\s+${unsupportedState}`,
-      "i"
-    ).test(clause) ||
-    new RegExp(
-      `${escapedMarker}${optionalClauseAdverbs}\\s+(?:(?:cannot|can't|won't|does\\s+not|doesn't)${optionalClauseAdverbs}\\s+(?:run|work|start|launch|execute|succeed)\\b|refuses?(?:${optionalClauseAdverbs}\\s+to${optionalClauseAdverbs}\\s+(?:run|work|start|launch|execute)\\b|(?=[,.;:!?)]|$)))`,
-      "i"
-    ).test(clause) ||
-    new RegExp(
-      `\\b${unsupportedState}\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
-      "i"
-    ).test(clause) ||
-    new RegExp(
-      `\\b(?:unsupported|retired|removed|deprecated)\\s+(?:command\\s+|flag\\s+|field\\s+|option\\s+)?${escapedMarker}`,
-      "i"
-    ).test(clause) ||
-    new RegExp(
-      `\\b(?:cannot|can't|won't|does\\s+not|doesn't|do\\s+not|don't|never|refuses?\\s+to|unable\\s+to)${optionalClauseAdverbs}\\s+(?:support|run|use|execute|start|launch|work\\s+with)\\s+${escapedMarker}`,
-      "i"
-    ).test(clause) ||
-    new RegExp(`\\bavoid(?:s|ing)?\\s+${escapedMarker}`, "i").test(clause)
+  );
+  const postTokenUnsupported = new RegExp(
+    `${escaped}\\s+(?:is|are)\\s+(?:currently\\s+|still\\s+|experimental\\s+and\\s+)?unsupported\\b`,
+    "i"
+  );
+  return proseBlocks.some(
+    (block) =>
+      preTokenUnsupported.test(block) || postTokenUnsupported.test(block)
   );
 }
 
-function extractPagePrerequisiteTerms(
-  normalizedPage: string,
-  token: string
-): Set<string> {
-  const terms = new Set<string>();
-  const sentences = normalizedPage.split(sentenceSplitPattern);
-  for (let i = 0; i < sentences.length; i += 1) {
-    const sentence = sentences[i] ?? "";
-    if (!isTokenMarkedUnsupportedInPage(sentence, token)) {
-      continue;
-    }
-    const candidates = i > 0 ? [sentences[i - 1] ?? "", sentence] : [sentence];
-    for (const candidate of candidates) {
-      for (const match of candidate.matchAll(pagePrerequisiteClausePattern)) {
-        const rawObject = (match[1] ?? "")
-          .replace(pagePrerequisiteTailPattern, "")
-          .replace(pagePrerequisiteRelativeClausePattern, "")
-          .trim();
-        for (const word of extractPrerequisiteWords(rawObject)) {
-          terms.add(word);
-        }
-      }
-    }
-  }
-  return terms;
-}
-
-function trimPrerequisitePhrase(rawPhrase: string, token: string): string {
-  const escapedMarker = escapeRegExp(`\`${token}\``);
-  return rawPhrase
-    .replace(
-      new RegExp(
-        `\\b(?:for|to\\s+(?:run|use|try)|before\\s+(?:trying|running|using))\\s+${escapedMarker}.*$`,
-        "i"
-      ),
-      ""
-    )
-    .replace(new RegExp(escapedMarker, "g"), "")
-    .replace(clausePrerequisiteTailPattern, "")
-    .trim();
-}
-
-function isPrerequisitePhraseGrounded(input: {
-  readonly rawPhrase: string;
-  readonly token: string;
-  readonly pagePrereqTerms: ReadonlySet<string>;
-  readonly pageWords: ReadonlySet<string>;
-}): boolean {
-  const trimmed = trimPrerequisitePhrase(input.rawPhrase, input.token);
-  if (!trimmed) {
-    return false;
-  }
-  const branches = trimmed
-    .split(disjunctionSplitPattern)
-    .map((branch) => branch.trim())
-    .filter((branch) => branch.length > 0);
-  if (branches.length === 0) {
-    return false;
-  }
-  return branches.every((branch) => {
-    const words = extractPrerequisiteWords(branch);
-    return (
-      words.length > 0 &&
-      words.some((word) => input.pagePrereqTerms.has(word)) &&
-      words.every((word) => input.pageWords.has(word))
-    );
-  });
-}
-
-function isClauseQualifiedForToken(input: {
-  readonly clause: string;
-  readonly token: string;
-  readonly pagePrereqTerms: ReadonlySet<string>;
-  readonly pageWords: ReadonlySet<string>;
-}): boolean {
-  if (hasImperativeTokenPromotion(input.clause, input.token)) {
-    return false;
-  }
-  if (isTokenDirectlyUnsupportedInClause(input.clause, input.token)) {
-    return true;
-  }
-  if (
-    input.pagePrereqTerms.size === 0 ||
-    clausePrerequisiteNegationPattern.test(input.clause)
-  ) {
-    return false;
-  }
-  const requirementMatch = descriptionPrerequisiteRequirement.exec(
-    input.clause
-  );
-  if (
-    requirementMatch?.[1] &&
-    isPrerequisitePhraseGrounded({
-      rawPhrase: requirementMatch[1],
-      token: input.token,
-      pagePrereqTerms: input.pagePrereqTerms,
-      pageWords: input.pageWords,
-    })
-  ) {
-    return true;
-  }
-  const probeMatch = descriptionPrerequisiteProbe.exec(input.clause);
-  const tokenIndex = input.clause.indexOf(`\`${input.token}\``);
-  if (
-    probeMatch?.[1] &&
-    tokenIndex !== -1 &&
-    probeMatch.index < tokenIndex &&
-    (probeComplementPattern.test(probeMatch[0]) ||
-      new RegExp(
-        `\\bbefore\\s+(?:trying|running|using)\\s+${escapeRegExp(`\`${input.token}\``)}`,
-        "i"
-      ).test(input.clause)) &&
-    isPrerequisitePhraseGrounded({
-      rawPhrase: probeMatch[1],
-      token: input.token,
-      pagePrereqTerms: input.pagePrereqTerms,
-      pageWords: input.pageWords,
-    })
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function isTokenQualifiedInDescription(input: {
-  readonly description: string;
-  readonly token: string;
-  readonly normalizedPage: string;
-}): boolean {
-  const marker = `\`${input.token}\``;
-  const clauses = splitDescriptionClauses(input.description).filter((clause) =>
-    clause.includes(marker)
-  );
-  if (clauses.length === 0) {
-    return false;
-  }
-  const pagePrereqTerms = extractPagePrerequisiteTerms(
-    input.normalizedPage,
-    input.token
-  );
-  const pageWords = extractPageWordSet(input.normalizedPage);
-  return clauses.every((clause) =>
-    isClauseQualifiedForToken({
-      clause,
-      token: input.token,
-      pagePrereqTerms,
-      pageWords,
-    })
-  );
-}
-
+/**
+ * Mechanical fidelity check for `llms.txt` index descriptions:
+ * 1. v5 descriptions must not name retired v4 automation commands.
+ * 2. Every backticked code token named in a description must appear in the page.
+ * 3. Descriptions must not cite a backticked token that page prose explicitly
+ *    marks as `unsupported` (describe limitations in prose rather than indexing
+ *    an unsupported command in backticks or relying on prose-polarity heuristics).
+ * 4. High-signal feature/platform claims (`descriptionClaimRules`) must appear in the page.
+ */
 function assertLlmsDescriptionMatchesPage(input: {
   readonly version: DocsVersion;
   readonly slug: string;
@@ -1542,22 +1262,18 @@ function assertLlmsDescriptionMatchesPage(input: {
       `llms.txt description for v5/${input.slug} names retired v4 command`
     );
   }
-  for (const token of extractBacktickCodeTokens(input.description)) {
+  const tokens = extractBacktickCodeTokens(input.description);
+  const proseBlocks =
+    tokens.length > 0 ? extractMarkdownProseBlocks(input.pageText) : [];
+  for (const token of tokens) {
     if (!normalizedPage.includes(token)) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} names \`${token}\`, which does not appear in the page`
       );
     }
-    if (
-      isTokenMarkedUnsupportedInPage(normalizedPage, token) &&
-      !isTokenQualifiedInDescription({
-        description: input.description,
-        token,
-        normalizedPage,
-      })
-    ) {
+    if (isTokenMarkedUnsupportedInPage(proseBlocks, token)) {
       throw new Error(
-        `llms.txt description for ${input.version}/${input.slug} promotes \`${token}\`, which the page marks as unsupported`
+        `llms.txt description for ${input.version}/${input.slug} cites \`${token}\`, which the page marks as unsupported; describe the limitation in prose without naming \`${token}\` in backticks`
       );
     }
   }
@@ -1814,8 +1530,10 @@ for (const [route, invalidMarkdown, expectedError] of [
 }
 
 // Positive controls: plural "backends" satisfies "runtime backends",
-// supported optional v5 command `hack mcp install` on Integrations is accepted,
-// and prerequisite/probe framing around `hack up` on Codex cloud is accepted.
+// supported commands remain accepted even when another token on the page is marked unsupported
+// (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hackdance/hack:slim` on Env),
+// unsupported wording inside code/HTML comments does not taint a supported token,
+// and Codex cloud limitations described in prose without naming `hack up` pass.
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "core",
@@ -1830,37 +1548,38 @@ assertLlmsDescriptionMatchesPage({
 });
 assertLlmsDescriptionMatchesPage({
   version: "v5",
-  slug: "guides/cloud-codex",
-  description:
-    "Test whether Docker is reachable before trying `hack up` in OpenAI Codex cloud.",
-  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+  slug: "cli",
+  description: "Inspect commands with `hack help`.",
+  pageText: markdownContents.get("/docs/v5/cli.md") ?? "",
 });
 assertLlmsDescriptionMatchesPage({
   version: "v5",
-  slug: "guides/cloud-codex",
-  description: "OpenAI Codex cloud requires Docker for `hack up`.",
-  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
-});
-assertLlmsDescriptionMatchesPage({
-  version: "v5",
-  slug: "guides/cloud-codex",
-  description:
-    "Verify that a Docker daemon is reachable before running `hack up` in OpenAI Codex cloud.",
-  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+  slug: "env",
+  description: "Use `hackdance/hack:slim` in managed containers.",
+  pageText: markdownContents.get("/docs/v5/env.md") ?? "",
 });
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "guides/cloud-codex",
   description:
-    "In OpenAI Codex cloud, `hack up` cannot currently run without Docker.",
+    "Status and limitations for OpenAI Codex cloud (Compose runtime unsupported without Docker; unverified slim env-only workflow).",
   pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
 });
 assertLlmsDescriptionMatchesPage({
   version: "v5",
-  slug: "guides/cloud-codex",
-  description:
-    "OpenAI Codex cloud has not been tested with the unsupported command `hack up`.",
-  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+  slug: "example",
+  description: "Run `hack ok` safely.",
+  pageText: [
+    "# Example",
+    "",
+    "Run `hack ok`.",
+    "",
+    "<!-- unsupported `hack ok` -->",
+    "",
+    "```md",
+    "This example mentions unsupported `hack ok` in code.",
+    "```",
+  ].join("\n"),
 });
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
@@ -1915,159 +1634,29 @@ for (const badDesc of [
     slug: "guides/cloud-codex",
     description: "Run `hack up` in OpenAI Codex cloud without Docker.",
     route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+    expectedError: /cites `hack up`, which the page marks as unsupported/,
   },
   {
     version: "v5" as const,
     slug: "guides/cloud-codex",
     description:
-      "Run `hack up` in OpenAI Codex cloud without Docker. Legacy environments are unsupported.",
+      "OpenAI Codex cloud no longer says that `hack up` is unsupported.",
     route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+    expectedError: /cites `hack up`, which the page marks as unsupported/,
   },
   {
     version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "Run `hack up` in OpenAI Codex cloud only after removing Docker.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+    slug: "cli",
+    description: "Invoke `dispatch run` from the Hack CLI.",
+    route: "/docs/v5/cli.md",
+    expectedError: /cites `dispatch run`, which the page marks as unsupported/,
   },
   {
     version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "OpenAI Codex cloud does not require Docker for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "OpenAI Codex cloud requires only Bun for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud requires only internet access for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud requires Docker or internet access for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud requires Docker to be disabled for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud requires Docker for `hack up` with no reachable daemon.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "Run `hack up` in OpenAI Codex cloud when Docker is unavailable.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud requires Docker only in legacy environments for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "Test whether Bun is installed before trying `hack up` in OpenAI Codex cloud.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "Test whether Docker is reachable, then run `hack up` in OpenAI Codex cloud.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "In OpenAI Codex cloud, `hack up` does not require Docker.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "In OpenAI Codex cloud, `hack up` doesn't need Docker.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "OpenAI Codex cloud is no longer unsupported for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud is no longer considered unsupported for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description:
-      "OpenAI Codex cloud is no longer listed as unsupported for `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "OpenAI Codex cloud no longer refuses to run `hack up`.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "OpenAI Codex cloud does not consider `hack up` unsupported.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
-  },
-  {
-    version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "Remove Docker before trying `hack up` in OpenAI Codex cloud.",
-    route: "/docs/v5/guides/cloud-codex.md",
-    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+    slug: "reference/authored-schema-fields",
+    description: "Configure `remotes` in native-authored schemas.",
+    route: "/docs/v5/reference/authored-schema-fields.md",
+    expectedError: /cites `remotes`, which the page marks as unsupported/,
   },
 ]) {
   const pageText = markdownContents.get(badDesc.route);

@@ -350,6 +350,33 @@ fn cached_file(root: &Path, cached: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     }
 }
 
+/// Why saving `open` would miss the config the CLI reads now, if it would:
+/// the project now conflicts, or another file comes first in discovery. A
+/// deleted file with nothing ahead of it may still be recreated.
+fn save_blocked_by_discovery(root: &Path, open: &Path) -> Option<String> {
+    if let Some(conflict) = native_conflict(root) {
+        return Some(format!("{conflict} Nothing was saved."));
+    }
+    let active = candidates(root)
+        .into_iter()
+        .map(|(file, _)| file)
+        .find(|file| file.is_file())?;
+    (active != open).then(|| {
+        let name = |path: &Path| {
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        };
+        format!(
+            "{} now comes first, so Hack reads it instead of {}. Nothing was saved; your edits are kept. Reopen Config to edit {}.",
+            name(&active),
+            name(open),
+            name(&active)
+        )
+    })
+}
+
 /// Open the first config file that exists. With none, the Missing result
 /// names `hack.config.json` in the project folder.
 /// The CLI's input-family rule (`inspectProjectInputsAtRoot`): a native
@@ -855,6 +882,16 @@ impl HackApp {
             self.config.issues = validate::check(buffer.draft());
         }
         if !self.live || !self.config.can_save() {
+            cx.notify();
+            return;
+        }
+        // Discovery may have moved on since the file was opened (another
+        // config appeared, or the project now conflicts); a save would then
+        // change a file the CLI doesn't read. The draft is kept.
+        if let Some(open) = self.config.buffer().map(|buffer| buffer.path().to_owned())
+            && let Some(why) = save_blocked_by_discovery(&self.config.selection.root, &open)
+        {
+            self.config.error = Some(why);
             cx.notify();
             return;
         }
@@ -2653,6 +2690,31 @@ mod tests {
         // Nothing on disk: the draft stays reachable to show it was deleted.
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(cached_file(&root, cached), Some(toml));
+    }
+
+    #[test]
+    fn save_stops_when_another_config_now_comes_first() {
+        let root = std::env::temp_dir().join(format!(
+            "hack-config-precedence-{}-{}",
+            std::process::id(),
+            next_read()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        let toml = root.join(".hack/hack.toml");
+        std::fs::write(&toml, "name = \"shop\"\n").unwrap();
+        assert_eq!(save_blocked_by_discovery(&root, &toml), None);
+        // A hack.config.json written meanwhile is what the CLI reads now.
+        std::fs::write(root.join(".hack/hack.config.json"), "{}\n").unwrap();
+        let why = save_blocked_by_discovery(&root, &toml).unwrap();
+        assert!(
+            why.starts_with(".hack/hack.config.json now comes first"),
+            "{why}"
+        );
+        // A deleted file with nothing ahead of it can be recreated.
+        std::fs::remove_file(root.join(".hack/hack.config.json")).unwrap();
+        std::fs::remove_file(&toml).unwrap();
+        assert_eq!(save_blocked_by_discovery(&root, &toml), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -392,36 +392,58 @@ fn drain_owner_pipe(fd: libc::c_int) -> bool {
     open
 }
 
-/// Event-driven watcher for the owner lifetime FIFO (`input`).
-///
-/// On macOS (Darwin), neither `poll()` nor `kqueue` (`EVFILT_READ`) notifies on
-/// a named FIFO when the last writer closes (HACK-2720), whereas a blocking
-/// `read()` on the FIFO returns `0` (EOF) immediately. A dedicated watcher
-/// thread blocks in `read()` on a private `F_DUPFD_CLOEXEC` duplicate of
-/// `input` (discarding any stray payload) and signals an anonymous pipe on EOF.
-/// `poll()` on that anonymous pipe wakes immediately on `POLLIN`/`POLLHUP`,
-/// allowing `serve_clients` to sleep with `timeout = -1` and zero idle wakeups.
-///
-/// On Linux, `poll()` directly reports `POLLHUP` on both anonymous pipes and
-/// named FIFOs, so `input` is polled directly with `timeout = -1`.
-struct OwnerWatch {
-    #[cfg(target_os = "macos")]
-    wake_read: std::io::PipeReader,
-    #[cfg(target_os = "macos")]
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(target_os = "macos")]
-    thread: Option<std::thread::JoinHandle<()>>,
-    #[cfg(not(target_os = "macos"))]
-    input: libc::c_int,
+#[cfg(any(target_os = "macos", test))]
+const OWNER_WATCH_ALIVE: u8 = 0;
+#[cfg(any(target_os = "macos", test))]
+const OWNER_WATCH_EOF: u8 = 1;
+
+#[cfg(any(target_os = "macos", test))]
+type FifoReadFn = Box<dyn FnMut(libc::c_int, &mut [u8]) -> std::io::Result<usize> + Send>;
+
+#[cfg(any(target_os = "macos", test))]
+fn raw_fifo_read(fd: libc::c_int, buf: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: `fd` is owned by the watcher thread and `buf` is valid writable storage.
+    let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    if read < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(read as usize)
+    }
 }
 
-impl OwnerWatch {
+/// Blocking-read watcher for Darwin named FIFOs.
+///
+/// On macOS, neither `poll()` nor `kqueue` (`EVFILT_READ`) notifies on a named
+/// FIFO when the last writer closes (HACK-2720), whereas a blocking `read()`
+/// returns `0` (EOF) immediately. A dedicated watcher thread blocks in `read()`
+/// on a private `F_DUPFD_CLOEXEC` duplicate of `input` (discarding stray
+/// payload), retries unexpected read errors instead of treating them as owner
+/// death, and sets an explicit [`OWNER_WATCH_EOF`] outcome before signalling
+/// the anonymous wake pipe on genuine zero-byte EOF.
+#[cfg(any(target_os = "macos", test))]
+struct FifoWatch {
+    input: libc::c_int,
+    wake_read: std::io::PipeReader,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    outcome: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// Set only if the wake pipe ever closes without recording genuine EOF;
+    /// falls back to bounded direct reads so a live owner is never falsely stopped.
+    fallback: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl FifoWatch {
     #[cfg(target_os = "macos")]
     fn new(input: libc::c_int) -> Result<Self, CandidateError> {
+        Self::new_with_reader(input, Box::new(raw_fifo_read))
+    }
+
+    fn new_with_reader(input: libc::c_int, mut read_fn: FifoReadFn) -> Result<Self, CandidateError> {
         use std::os::fd::{FromRawFd, OwnedFd};
         use std::sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU8, Ordering},
         };
         // Duplicate the FIFO descriptor so the watcher owns its own fd slot
         // (preventing any use-after-close race if a test closes `input` after
@@ -436,87 +458,159 @@ impl OwnerWatch {
         let dup_fd = unsafe { OwnedFd::from_raw_fd(dup_raw) };
         let (wake_read, mut wake_write) = std::io::pipe().map_err(state::io)?;
         let stop = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::new(AtomicU8::new(OWNER_WATCH_ALIVE));
         let stop_flag = Arc::clone(&stop);
+        let outcome_flag = Arc::clone(&outcome);
         let thread = std::thread::Builder::new()
             .name("hack-owner-fifo-watch".into())
             .spawn(move || {
                 let mut buf = [0u8; 256];
                 while !stop_flag.load(Ordering::Relaxed) {
-                    // SAFETY: `dup_fd` is owned by this thread and `buf` is valid writable storage.
-                    let read = unsafe {
-                        libc::read(dup_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
-                    };
-                    if read == 0 {
-                        let _ = wake_write.write_all(b"x");
-                        break;
-                    }
-                    if read > 0 {
-                        continue;
-                    }
-                    match std::io::Error::last_os_error().raw_os_error() {
-                        Some(libc::EINTR) => continue,
-                        Some(libc::EAGAIN) => {
-                            // Defensive fallback if a caller passed an O_NONBLOCK FIFO.
-                            std::thread::sleep(Duration::from_millis(50));
+                    match read_fn(dup_fd.as_raw_fd(), &mut buf) {
+                        Ok(0) => {
+                            outcome_flag.store(OWNER_WATCH_EOF, Ordering::Release);
+                            let _ = wake_write.write_all(b"x");
+                            break;
                         }
-                        _ => break,
+                        Ok(_) => continue,
+                        Err(err) => match err.raw_os_error() {
+                            Some(libc::EINTR) => continue,
+                            _ => {
+                                // Retry unknown read errors and EAGAIN rather than
+                                // signalling EOF: only a zero-byte read proves the
+                                // owner closed its write end (HACK-2720).
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
+                        },
                     }
                 }
-                // Dropping `wake_write` closes the write end of the wakeup pipe
-                // (generating POLLHUP) and dropping `dup_fd` closes our duplicate.
                 drop(wake_write);
                 drop(dup_fd);
             })
             .map_err(state::io)?;
         Ok(Self {
+            input,
             wake_read,
             stop,
+            outcome,
             thread: Some(thread),
+            fallback: false,
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
-    fn new(input: libc::c_int) -> Result<Self, CandidateError> {
-        Ok(Self { input })
+    fn poll_fd(&self) -> libc::c_int {
+        if self.fallback {
+            -1
+        } else {
+            self.wake_read.as_raw_fd()
+        }
     }
 
-    fn poll_fd(&self) -> libc::c_int {
+    fn poll_timeout_cap_ms(&self) -> Option<i32> {
+        self.fallback.then_some(1000)
+    }
+
+    fn handle_event(&mut self, revents: libc::c_short) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.outcome.load(Ordering::Acquire) == OWNER_WATCH_EOF {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            return false;
+        }
+        if revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            if self.outcome.load(Ordering::Acquire) == OWNER_WATCH_EOF {
+                return false;
+            }
+            // The wake pipe hung up without recording genuine EOF. Never stop a
+            // live owner's authority/Caddy on an unexpected watcher exit; fall
+            // back to bounded direct pipe checks instead.
+            self.fallback = true;
+            return managed::owner_pipe_open(self.input).is_ok();
+        }
+        true
+    }
+
+    fn fallback_owner_open(&self) -> bool {
+        !self.fallback || managed::owner_pipe_open(self.input).is_ok()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for FifoWatch {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Event-driven watcher for the owner lifetime FIFO (`input`).
+///
+/// Uses [`FifoWatch`] on macOS (zero idle wakeups with explicit EOF outcome)
+/// and direct `poll()` + [`drain_owner_pipe`] on Linux.
+enum OwnerWatch {
+    #[cfg(any(target_os = "macos", test))]
+    Fifo(FifoWatch),
+    #[cfg(not(target_os = "macos"))]
+    Direct(libc::c_int),
+}
+
+impl OwnerWatch {
+    fn new(input: libc::c_int) -> Result<Self, CandidateError> {
         #[cfg(target_os = "macos")]
         {
-            self.wake_read.as_raw_fd()
+            Ok(Self::Fifo(FifoWatch::new(input)?))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            self.input
+            Ok(Self::Direct(input))
+        }
+    }
+
+    fn poll_fd(&self) -> libc::c_int {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Fifo(watch) => watch.poll_fd(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Direct(input) => *input,
+        }
+    }
+
+    fn poll_timeout_cap_ms(&self) -> Option<i32> {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Fifo(watch) => watch.poll_timeout_cap_ms(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Direct(_) => None,
         }
     }
 
     /// Handle a poll event on `poll_fd()`. Returns `true` if the owner is still
-    /// present, `false` if EOF was reached.
+    /// present, `false` only when genuine EOF was observed.
     fn handle_event(&mut self, revents: libc::c_short) -> bool {
-        if revents & libc::POLLNVAL != 0 {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // The wakeup pipe is only written/closed once the watcher observes EOF.
-            let _ = revents;
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Fifo(watch) => watch.handle_event(revents),
+            #[cfg(not(target_os = "macos"))]
+            Self::Direct(input) => {
+                if revents & libc::POLLNVAL != 0 {
+                    return false;
+                }
+                drain_owner_pipe(*input)
             }
-            false
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            drain_owner_pipe(self.input)
         }
     }
-}
 
-#[cfg(target_os = "macos")]
-impl Drop for OwnerWatch {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    fn fallback_owner_open(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            Self::Fifo(watch) => watch.fallback_owner_open(),
+            #[cfg(not(target_os = "macos"))]
+            Self::Direct(_) => true,
+        }
     }
 }
 
@@ -546,19 +640,38 @@ fn serve_clients_inner(
     candidate: &Candidate,
     listener: &UnixListener,
     fingerprint: &str,
-    mut budget: Option<certificates::Budget>,
+    budget: Option<certificates::Budget>,
     input: libc::c_int,
+    #[cfg(test)] poll_wakeups: Option<&std::sync::atomic::AtomicU64>,
+) -> Result<ServeEnd, CandidateError> {
+    // Catch an owner pipe that already reached EOF before watching.
+    if managed::owner_pipe_open(input).is_err() {
+        return Ok(ServeEnd::OwnerGone);
+    }
+    let owner_watch = OwnerWatch::new(input)?;
+    serve_clients_with_watch(
+        candidate,
+        listener,
+        fingerprint,
+        budget,
+        owner_watch,
+        #[cfg(test)]
+        poll_wakeups,
+    )
+}
+
+fn serve_clients_with_watch(
+    candidate: &Candidate,
+    listener: &UnixListener,
+    fingerprint: &str,
+    mut budget: Option<certificates::Budget>,
+    mut owner_watch: OwnerWatch,
     #[cfg(test)] poll_wakeups: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<ServeEnd, CandidateError> {
     let mut lookup_cache = publication::PublicationLookupCache::new();
     let mut clients: Vec<Client> = Vec::new();
     println!("ready");
     std::io::stdout().flush().map_err(state::io)?;
-    // Catch an owner pipe that already reached EOF before watching.
-    if managed::owner_pipe_open(input).is_err() {
-        return Ok(ServeEnd::OwnerGone);
-    }
-    let mut owner_watch = OwnerWatch::new(input)?;
     loop {
         let now = Instant::now();
         clients.retain(|c| c.deadline > now);
@@ -583,7 +696,7 @@ fn serve_clients_inner(
             },
             revents: 0,
         }));
-        let timeout = clients
+        let client_timeout = clients
             .iter()
             .map(|c| {
                 c.deadline
@@ -591,8 +704,13 @@ fn serve_clients_inner(
                     .as_millis()
                     .clamp(1, 1000) as i32
             })
-            .min()
-            .unwrap_or(-1);
+            .min();
+        let timeout = match (client_timeout, owner_watch.poll_timeout_cap_ms()) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => -1,
+        };
         let result = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if result < 0 {
             let e = std::io::Error::last_os_error();
@@ -606,8 +724,11 @@ fn serve_clients_inner(
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // Input is only an owner-lifetime pipe; payload is never a command and
-        // is discarded. End of file is the owner's exit.
+        // is discarded. Only genuine zero-byte EOF is the owner's exit.
         if fds[0].revents != 0 && !owner_watch.handle_event(fds[0].revents) {
+            return Ok(ServeEnd::OwnerGone);
+        }
+        if !owner_watch.fallback_owner_open() {
             return Ok(ServeEnd::OwnerGone);
         }
         for index in (0..clients.len()).rev() {
@@ -864,6 +985,130 @@ mod tests {
         // Closing reader and writer after cooperative stop must not race or panic.
         drop(reader);
         drop(writer);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn injected_fifo_read_error_does_not_cause_false_owner_gone() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root = crate::private_test_root(&std::env::temp_dir(), "hack-auth-read-err");
+        let candidate = Candidate::discover(&root).unwrap();
+        let sock_path = root.join("auth.sock");
+        let fifo_path = root.join("owner.fifo");
+        let (reader, writer) = open_named_fifo_pair(&fifo_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let injected_errors = Arc::new(AtomicUsize::new(0));
+        let errors_for_reader = Arc::clone(&injected_errors);
+        let watch = OwnerWatch::Fifo(
+            FifoWatch::new_with_reader(
+                reader.as_raw_fd(),
+                Box::new(move |fd, buf| {
+                    let count = errors_for_reader.fetch_add(1, Ordering::SeqCst);
+                    if count < 3 {
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    raw_fifo_read(fd, buf)
+                }),
+            )
+            .unwrap(),
+        );
+
+        let fingerprint = "c".repeat(64);
+        let handle = std::thread::spawn(move || {
+            serve_clients_with_watch(&candidate, &listener, &fingerprint, None, watch, None)
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while injected_errors.load(Ordering::SeqCst) < 3 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "watcher did not retry injected FIFO read errors"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Allow extra time after the third error so a buggy watcher that exits
+        // on EIO would already have woken poll() and terminated the server.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !handle.is_finished(),
+            "unexpected FIFO read errors caused false OwnerGone while writer was open"
+        );
+
+        // The authority must still be actively serving requests.
+        let mut stream = UnixStream::connect(&sock_path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .write_all(b"GET /lookup?hostname=still-alive.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(
+            reply.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected live authority reply after transient FIFO read errors, got: {reply}"
+        );
+
+        // Once the real writer closes, genuine EOF still ends serving promptly.
+        let eof_start = Instant::now();
+        drop(writer);
+        let ended = handle.join().unwrap().unwrap();
+        assert_eq!(ended, ServeEnd::OwnerGone);
+        assert!(
+            eof_start.elapsed() < Duration::from_millis(500),
+            "genuine EOF after transient read errors took too long: {:?}",
+            eof_start.elapsed()
+        );
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fifo_watch_hangup_without_eof_outcome_does_not_report_owner_gone() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU8},
+        };
+
+        let root = crate::private_test_root(&std::env::temp_dir(), "hack-auth-spurious-hup");
+        let fifo_path = root.join("owner.fifo");
+        let (reader, writer) = open_named_fifo_pair(&fifo_path);
+        let (wake_read, wake_write) = std::io::pipe().unwrap();
+        // Close wake_write without setting OWNER_WATCH_EOF (simulating a watcher
+        // thread that exited abnormally without observing a zero-byte read).
+        drop(wake_write);
+
+        let mut watch = FifoWatch {
+            input: reader.as_raw_fd(),
+            wake_read,
+            stop: Arc::new(AtomicBool::new(false)),
+            outcome: Arc::new(AtomicU8::new(OWNER_WATCH_ALIVE)),
+            thread: None,
+            fallback: false,
+        };
+
+        assert!(
+            watch.handle_event(libc::POLLHUP),
+            "POLLHUP without explicit OWNER_WATCH_EOF must not report OwnerGone while writer is open"
+        );
+        assert!(watch.fallback);
+        assert_eq!(watch.poll_fd(), -1);
+        assert_eq!(watch.poll_timeout_cap_ms(), Some(1000));
+        assert!(watch.fallback_owner_open());
+
+        // Closing the real FIFO writer is still detected via the fallback check.
+        drop(writer);
+        assert!(!watch.fallback_owner_open());
+
+        drop(reader);
         let _ = fs::remove_dir_all(&root);
     }
 }

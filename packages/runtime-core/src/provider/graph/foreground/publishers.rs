@@ -728,30 +728,133 @@ impl Publishers {
     /// The foreground owner alone follows engine restart generations. Fully
     /// retire and reap one old reservation before reserving its replacement;
     /// neighboring publishers remain enrolled and watched throughout.
+    /// Returns `true` when any restart, probe recovery, HTTPS/port rebind,
+    /// publisher exit, or lease deferral occurred so the caller resets its
+    /// adaptive poll interval to 1 s.
     pub(super) fn supervise_restarts(
         &mut self,
         candidate: &Candidate,
         run: &str,
         signals: &signals::Events,
-    ) -> Result<(), CandidateError> {
+    ) -> Result<bool, CandidateError> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let check = || check_deadline(signals, deadline);
-        self.reap_exited(candidate)?;
-        let excluded = self
+        self.supervise_restarts_with(
+            run,
+            |publishers| publishers.reap_exited(candidate).map(|_| ()),
+            |probe_generations, excluded| {
+                graph::bridges::supervise_probes(
+                    candidate,
+                    run,
+                    probe_generations,
+                    None,
+                    excluded,
+                    &check,
+                )
+            },
+            || graph::bridges::changed_publications(candidate, run),
+            |publishers, index, selected| {
+                check_deadline(signals, deadline)?;
+                if !graph::bridges::retire_rebind(candidate, &selected, &check)? {
+                    return Ok(());
+                }
+                publishers.reap_one_after_cleanup(index, signals, deadline)?;
+                let assignment = match graph::bridges::reserve_rebind(candidate, &selected, &check)
+                {
+                    Err(error) if error.code == "published_port_in_use" => {
+                        eprintln!("Published port busy; publication remains retired.");
+                        return Ok(());
+                    }
+                    outcome => outcome?,
+                };
+                check_deadline(signals, deadline)?;
+                graph::start_bridge(candidate, run, selected.slot, &assignment.reservation)?;
+                check_deadline(signals, deadline)?;
+                let executable = std::env::current_exe().map_err(|_| refused())?;
+                let frontend = publishers.frontend_for(candidate, run, &assignment)?;
+                let reservation = assignment.reservation.clone();
+                let child = crate::provider::process::spawn_child(&mut command(
+                    &executable,
+                    &candidate.checkout,
+                    run,
+                    selected.slot,
+                    &assignment.reservation,
+                    match frontend.0 {
+                        Some(port) => Frontend::Port(port),
+                        None => Frontend::Hostnames(&frontend.1),
+                    },
+                ))
+                .map_err(|_| refused())?;
+                let replacement = publishers.children.len();
+                publishers.children.push(Owned {
+                    child,
+                    run: run.into(),
+                    reservation: assignment.reservation,
+                    service: assignment.service,
+                    port: frontend.0,
+                    target: assignment.loopback_port.map(|binding| binding.target),
+                    hostnames: frontend.1,
+                    exited: None,
+                    exit_proof: None,
+                    exit_pending: false,
+                });
+                signals.watch_child(&publishers.children[replacement].child)?;
+                if let Err(error) = publishers.await_published(
+                    candidate,
+                    signals,
+                    deadline,
+                    replacement,
+                    PublisherReadiness::Replacement,
+                ) {
+                    // The listener can be taken after reservation. Never reuse this
+                    // launch intent: fully retire it and retain unrelated children.
+                    publishers.reap_exited(candidate)?;
+                    let busy = publishers.replacement_port_busy(replacement)?;
+                    if !busy {
+                        return Err(error);
+                    }
+                    graph::release_bridge(candidate, run, selected.slot, &reservation)?;
+                    publishers.reap_one_after_cleanup(
+                        replacement,
+                        signals,
+                        Instant::now() + Duration::from_secs(5),
+                    )?;
+                    eprintln!("Published port busy; publication remains retired.");
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(super) fn supervise_restarts_with(
+        &mut self,
+        run: &str,
+        mut reap_exited: impl FnMut(&mut Self) -> Result<(), CandidateError>,
+        mut supervise_probes: impl FnMut(
+            &mut BTreeMap<String, String>,
+            &BTreeSet<String>,
+        ) -> Result<bool, CandidateError>,
+        mut changed_publications: impl FnMut() -> Result<(Vec<graph::bridges::Rebind>, bool), CandidateError>,
+        mut apply_rebind: impl FnMut(
+            &mut Self,
+            usize,
+            graph::bridges::Rebind,
+        ) -> Result<(), CandidateError>,
+    ) -> Result<bool, CandidateError> {
+        let down_before = self.children.iter().filter(|child| child.down()).count();
+        reap_exited(self)?;
+        let mut activity = self.has_pending_reap()
+            || self.children.iter().filter(|child| child.down()).count() != down_before;
+        let excluded: BTreeSet<String> = self
             .children
             .iter()
             .filter(|child| child.down())
             .map(|child| child.service.clone())
             .collect();
-        graph::bridges::supervise_probes(
-            candidate,
-            run,
-            &mut self.probe_generations,
-            None,
-            &excluded,
-            &check,
-        )?;
-        for selected in graph::bridges::changed_publications(candidate, run)? {
+        activity |= supervise_probes(&mut self.probe_generations, &excluded)?;
+        let (changed, deferred) = changed_publications()?;
+        activity |= deferred;
+        for selected in changed {
             let index = self
                 .children
                 .iter()
@@ -766,74 +869,49 @@ impl Publishers {
             {
                 continue;
             }
-            check_deadline(signals, deadline)?;
-            if !graph::bridges::retire_rebind(candidate, &selected, &check)? {
-                continue;
-            }
-            self.reap_one_after_cleanup(index, signals, deadline)?;
-            let assignment = match graph::bridges::reserve_rebind(candidate, &selected, &check) {
-                Err(error) if error.code == "published_port_in_use" => {
-                    eprintln!("Published port busy; publication remains retired.");
-                    continue;
-                }
-                outcome => outcome?,
-            };
-            check_deadline(signals, deadline)?;
-            graph::start_bridge(candidate, run, selected.slot, &assignment.reservation)?;
-            check_deadline(signals, deadline)?;
-            let executable = std::env::current_exe().map_err(|_| refused())?;
-            let frontend = self.frontend_for(candidate, run, &assignment)?;
-            let reservation = assignment.reservation.clone();
-            let child = crate::provider::process::spawn_child(&mut command(
-                &executable,
-                &candidate.checkout,
-                run,
-                selected.slot,
-                &assignment.reservation,
-                match frontend.0 {
-                    Some(port) => Frontend::Port(port),
-                    None => Frontend::Hostnames(&frontend.1),
-                },
-            ))
-            .map_err(|_| refused())?;
-            let replacement = self.children.len();
-            self.children.push(Owned {
-                child,
-                run: run.into(),
-                reservation: assignment.reservation,
-                service: assignment.service,
-                port: frontend.0,
-                target: assignment.loopback_port.map(|binding| binding.target),
-                hostnames: frontend.1,
-                exited: None,
-                exit_proof: None,
-                exit_pending: false,
-            });
-            signals.watch_child(&self.children[replacement].child)?;
-            if let Err(error) = self.await_published(
-                candidate,
-                signals,
-                deadline,
-                replacement,
-                PublisherReadiness::Replacement,
-            ) {
-                // The listener can be taken after reservation. Never reuse this
-                // launch intent: fully retire it and retain unrelated children.
-                self.reap_exited(candidate)?;
-                let busy = self.replacement_port_busy(replacement)?;
-                if !busy {
-                    return Err(error);
-                }
-                graph::release_bridge(candidate, run, selected.slot, &reservation)?;
-                self.reap_one_after_cleanup(
-                    replacement,
-                    signals,
-                    Instant::now() + Duration::from_secs(5),
-                )?;
-                eprintln!("Published port busy; publication remains retired.");
-            }
+            activity = true;
+            apply_rebind(self, index, selected)?;
         }
-        Ok(())
+        activity |= self.has_pending_reap();
+        Ok(activity)
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_https_child_for_test(
+        &mut self,
+        run: &str,
+        reservation: &str,
+        service: &str,
+        hostnames: Vec<String>,
+    ) {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy publisher child");
+        self.children.push(Owned {
+            child,
+            run: run.to_owned(),
+            reservation: reservation.to_owned(),
+            service: service.to_owned(),
+            hostnames,
+            port: None,
+            target: None,
+            exited: None,
+            exit_proof: None,
+            exit_pending: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn cleanup_test_children(&mut self) {
+        for owned in &mut self.children {
+            let _ = owned.child.kill();
+            let _ = owned.child.wait();
+        }
+        self.children.clear();
     }
 
     fn frontend_for(

@@ -1137,6 +1137,13 @@ pub(crate) fn checked_cli_runner(runner: &CliRunner) -> Result<(CliRunner, Strin
 
 /// `hack daemon status --json` as JSON, without starting the daemon. Exit
 /// status 1 still carries the report when hackd is not running.
+/// Docker plugin discovery for `runner`, checked as Doctor checks it
+/// (`doctor_plugins::check_discovery`), with a plain refusal.
+fn docker_discovery_checked(runner: &CliRunner) -> Result<(), String> {
+    crate::doctor_plugins::check_discovery(&crate::doctor_plugins::Discovery::from_runner(runner))
+        .map_err(|why| format!("Hack won't run Docker Compose for this: {why}"))
+}
+
 pub(crate) fn read_daemon_status(
     runner: &CliRunner,
     timeout: Duration,
@@ -3021,6 +3028,14 @@ impl Source for LiveSource {
     /// it. A failed lookup returns `None` rather than guess a file.
     fn config_convert_preview(&self, root: &Path) -> crate::config_edit::convert::Preview {
         use crate::config_edit::convert::{self, Preview};
+        // Both previews reach `docker compose`, which loads plugins from the
+        // selected client config: only when that discovery is owner-only.
+        if let Err(why) = docker_discovery_checked(&self.runner_for(false)) {
+            return Preview {
+                mapping: Err(why),
+                conversion: None,
+            };
+        }
         let ask = |args: &[&str],
                    read: fn(&str) -> Result<convert::Report, String>|
          -> Result<convert::Report, String> {
@@ -3057,6 +3072,7 @@ impl Source for LiveSource {
     ) -> Result<crate::terminal::CommandSpec, String> {
         let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
         let runner = self.runner_for(false);
+        docker_discovery_checked(&runner)?;
         let program = runner
             .resolve_program()
             .map_err(|_| "The Hack CLI is unavailable.")?;
@@ -4805,6 +4821,38 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Convert runs `docker compose` with the selected client config: a
+    /// plugin directory another account can write is refused before any
+    /// preview or command runs.
+    #[test]
+    fn conversion_refuses_docker_plugins_others_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("convert-plugin-dir", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let client = root.join("client");
+        let plugins = client.join("cli-plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        let plugin = plugins.join("docker-compose");
+        std::fs::write(&plugin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let discovery = crate::doctor_plugins::Discovery {
+            config_dir: Some(client.clone()),
+            unsupported_extra_selector: false,
+            docker_host: None,
+            context: None,
+            system_dirs: vec![],
+        };
+        assert!(
+            crate::doctor_plugins::check_discovery(&discovery).is_ok(),
+            "positive control"
+        );
+        std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(crate::doctor_plugins::check_discovery(&discovery).is_err());
+        let runner = fixture_runner(&hack).with_env("DOCKER_CONFIG", client.to_str().unwrap());
+        assert!(docker_discovery_checked(&runner).is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -497,11 +497,16 @@ impl HackApp {
             )
             .child(mono(step.command.shown(), ui).flex_1().min_w_0().truncate())
             .child(
-                mono(step.cwd.clone().unwrap_or_else(|| ".".into()), ui)
-                    .w(CWD_W)
-                    .flex_shrink_0()
-                    .truncate()
-                    .text_color(ui.p.text_muted),
+                mono(
+                    step.cwd
+                        .as_deref()
+                        .map_or_else(|| ".".into(), lifecycle::shown),
+                    ui,
+                )
+                .w(CWD_W)
+                .flex_shrink_0()
+                .truncate()
+                .text_color(ui.p.text_muted),
             )
             .child(
                 div()

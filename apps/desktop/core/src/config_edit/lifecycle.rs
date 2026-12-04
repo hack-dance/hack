@@ -174,17 +174,7 @@ impl Command {
     /// (bidirectional overrides and isolates, zero-width marks) appear as
     /// escapes, so nothing can hide or reorder what actually runs.
     pub fn shown(&self) -> String {
-        self.line()
-            .chars()
-            .flat_map(|ch| {
-                let escaped: Vec<char> = if hidden(ch) {
-                    ch.escape_default().collect()
-                } else {
-                    vec![ch]
-                };
-                escaped
-            })
-            .collect()
+        shown(&self.line())
     }
 
     /// The command holds a character a single-line field can't show
@@ -403,12 +393,33 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
     }
     // A multi-line command (or one with other control characters) can't be
     // shown or edited faithfully in one line: it is edited in Source.
+    // The working folder too: it decides where the command runs.
     for step in &mut steps {
+        let folder_hidden = step
+            .cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.chars().any(hidden));
         if step.read_only.is_none() && step.command.has_control() {
             step.read_only = Some("Runs a multi-line command. Edit it in Source.");
+        } else if step.read_only.is_none() && folder_hidden {
+            step.read_only = Some("Its working folder has hidden characters. Edit it in Source.");
         }
     }
     steps
+}
+
+/// `text` for display, with [`hidden`] characters as escapes.
+pub fn shown(text: &str) -> String {
+    text.chars()
+        .flat_map(|ch| {
+            let escaped: Vec<char> = if hidden(ch) {
+                ch.escape_default().collect()
+            } else {
+                vec![ch]
+            };
+            escaped
+        })
+        .collect()
 }
 
 /// A character that changes or hides how a command reads: controls, every
@@ -1489,6 +1500,15 @@ mod tests {
             assert!(Command::Shell(format!("a{ch}b")).has_control(), "{ch:?}");
         }
         assert!(!Command::Shell("café ü → ok".into()).has_control());
+        // A working folder with one is caught and shown escaped too.
+        let folder = read(
+            &root(
+                "{\"lifecycle\": {\"up\": {\"before\": [{\"command\": \"npm install\", \"cwd\": \"pkg\u{202E}gpj\"}]}}}",
+            ),
+            DocKind::Legacy,
+        );
+        assert!(folder[0].read_only.is_some());
+        assert_eq!(shown(folder[0].cwd.as_deref().unwrap()), "pkg\\u{202e}gpj");
     }
 
     #[test]

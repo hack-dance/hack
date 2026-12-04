@@ -100,6 +100,10 @@ struct SourceInput {
     /// owner may admit and publish it. Ordinary sources only.
     #[serde(default)]
     publish_route: bool,
+    /// The machine's routing domain the frontend acquired, so this review
+    /// resolves the same hostnames as the frontend's own. Ordinary sources only.
+    #[serde(default)]
+    global_domain: Option<String>,
 }
 /// Tagged public native-source selection, with no Compose or private-value fields.
 pub struct Source {
@@ -130,7 +134,11 @@ impl Source {
         } else {
             input.version == 2
         }) || (execution.is_none() && raw.get("hook_permit").is_some())
-            || (execution.is_some() && input.publish_route)
+            || (execution.is_some() && (input.publish_route || input.global_domain.is_some()))
+            || input
+                .global_domain
+                .as_ref()
+                .is_some_and(|domain| domain.is_empty() || domain.len() > 253)
             || !matches!(input.kind, SourceKind::NativeGraphSource)
             || !super::hex(&input.run, 32)
         {
@@ -171,6 +179,7 @@ impl Source {
                 metadata: self.input.env_metadata,
                 deadline,
                 publish_route: self.input.publish_route,
+                global_domain: self.input.global_domain.as_deref(),
             },
             self.hooks,
         )?;
@@ -352,6 +361,9 @@ pub struct Options<'a> {
     /// Admit the project's one supported route; the caller's owner publishes it
     /// before reporting ready. Never with frontend hooks.
     pub publish_route: bool,
+    /// The global routing domain for the compiler request; the compiler
+    /// validates it. `None` leaves the project's own domain or the default.
+    pub global_domain: Option<&'a str>,
 }
 
 /// Opaque, ephemeral authored selection. No Debug/Serialize or raw request getter.
@@ -582,7 +594,7 @@ fn select_frontend(
             primary_local: None,
             checkout_local,
             explicit_overlay: options.explicit_overlay,
-            global_domain: None,
+            global_domain: options.global_domain.map(str::to_owned),
             explicit_domain: None,
             branch: options.branch.map(str::to_owned),
             env_metadata: options.metadata,

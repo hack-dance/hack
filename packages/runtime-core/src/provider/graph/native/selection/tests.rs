@@ -50,6 +50,7 @@ impl Fixture {
             metadata: metadata(json!({"web":{}})),
             deadline: Instant::now() + Duration::from_secs(60),
             publish_route: false,
+            global_domain: None,
         }
     }
 }
@@ -623,4 +624,61 @@ fn switching_native_file_after_selection_refuses_before_private_preparation() {
     let selected = select(&fixture.candidate, fixture.options()).unwrap();
     fs::rename(&config, fixture.marker()).unwrap();
     selection_refused(selected.prepare(&fixture.candidate, &native::ManagedValues::new()));
+}
+
+#[test]
+fn a_publishing_source_selects_the_route_under_the_frontends_global_domain() {
+    // HACK-2908: the frontend passes the machine's routing domain, so the
+    // runtime's review resolves the same hostname the frontend opens.
+    let fixture = Fixture::new();
+    let mut project = basic();
+    project["routes"] = json!({"http":{"web":{"service":"web","port":80,"hostname":"project"}}});
+    fixture.write_project(project);
+    let options = |publish_route: bool, global_domain: Option<&'static str>| Options {
+        branch: None,
+        publish_route,
+        global_domain,
+        ..fixture.options()
+    };
+    // Without the flag a routed project still refuses selection.
+    assert!(select(&fixture.candidate, options(false, None)).is_err());
+    let hostname = |global_domain| {
+        let selected = select(&fixture.candidate, options(true, global_domain)).unwrap();
+        let review = selected.review().review_id().to_owned();
+        let prepared = selected
+            .prepare(&fixture.candidate, &native::ManagedValues::new())
+            .unwrap();
+        let route = prepared.input().inputs().route.clone().unwrap();
+        (review, route.routing.hostnames)
+    };
+    let (default_review, default_hosts) = hostname(None);
+    let (global_review, global_hosts) = hostname(Some("dev.test"));
+    assert_eq!(default_hosts, vec!["fixture.hack.local".to_owned()]);
+    assert_eq!(global_hosts, vec!["fixture.dev.test".to_owned()]);
+    // The domain is part of the reviewed resolution, so the two reviews differ.
+    assert_ne!(default_review, global_review);
+
+    // The source envelope carries both fields for ordinary sources only.
+    let path = fixture.root.join("source.json");
+    let source = |extra: Value| {
+        let mut value = json!({"version":2,"kind":"native-graph-source","project":fixture.project,"run":"b".repeat(32),"profiles":[],"overlay":"inherit","env_metadata":{"metadata_version":1,"overlay":null,"overlay_exists":false,"workloads":{"web":{}},"inactive_scopes":[]}});
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        fs::write(&path, value.to_string()).unwrap();
+        Source::read(&path)
+    };
+    let selected = source(json!({"publish_route":true,"global_domain":"dev.test"}))
+        .unwrap()
+        .select(&fixture.candidate, fixture.options().deadline)
+        .unwrap();
+    assert_eq!(selected.review().review_id(), global_review);
+    for refused in [
+        json!({"global_domain":""}),
+        json!({"global_domain":"d".repeat(254)}),
+        json!({"global_domain":7}),
+    ] {
+        assert!(source(refused).is_err());
+    }
 }

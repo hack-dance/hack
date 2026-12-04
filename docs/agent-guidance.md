@@ -47,8 +47,9 @@ belong to their client adapters; shared behavior belongs to the canonical source
 2. When canonical instruction sections change, update their SHA-256 content fingerprint
    in `src/agents/integration-revision.ts`: the first 12 hex characters of the SHA-256 of
    `JSON.stringify(INSTRUCTION_SECTIONS)`. No test recomputes it today, so a stale value
-   passes CI; check it by hand. `hack doctor` uses it only to recognize the `Content revision`
-   marker in files that older releases wrote. CLI version alone is not a content revision.
+   passes CI; check it by hand. `hack upgrade check` compares it with the `Content revision`
+   marker in files that older releases wrote; ordinary `hack doctor` does not audit integration
+   freshness. CLI version alone is not a content revision.
    Also append the new `hack-cli` skill and Cursor rule fingerprints to
    `KNOWN_RENDER_FINGERPRINTS` in `src/agents/integration-ownership.ts`;
    `tests/integration-ownership.test.ts` names the value to add.

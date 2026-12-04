@@ -25,6 +25,7 @@ import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
   nativeAuthoredCommandFailure,
+  nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
@@ -1950,5 +1951,22 @@ test("HACK-2823: a stop refused over an interrupted recovery names down --recove
     } else {
       process.env.HACK_CANDIDATE_ENTRYPOINT = previous;
     }
+  }
+});
+
+test("HACK-2909: only a start that started and reserved nothing is a detached pre-VM refusal", () => {
+  const started = (outcome: NativeAuthoredProjectStartError["outcome"]) =>
+    nativeAuthoredStartStartedNothing(
+      new NativeAuthoredProjectStartError({
+        outcome,
+        canceled: false,
+        stage: "native-plan",
+        nativeCode: "native_graph_subset",
+      })
+    );
+  expect(started("not-started")).toBe(true);
+  // Unknown or retained outcomes keep "startup was not confirmed".
+  for (const outcome of ["retained", "removed", "unreserved"] as const) {
+    expect(started(outcome)).toBe(false);
   }
 });

@@ -331,6 +331,19 @@ const CANCELED_STARTUP_NOTES: Readonly<
     "Native project start was canceled; no runtime state was reserved and its startup intent was retired.",
 };
 
+/**
+ * HACK-2909: whether a failed start is a pre-VM refusal, with nothing started
+ * and nothing reserved. Only then does a detached owner send its launcher the
+ * closed error `startupFailure` throws, so `up -d` prints the foreground's
+ * code and sentence. Any other outcome may have reached the runtime: its
+ * launcher keeps "startup was not confirmed" and the operator inspects it.
+ */
+export function nativeAuthoredStartStartedNothing(
+  error: NativeAuthoredProjectStartError
+): boolean {
+  return error.outcome === "not-started";
+}
+
 function startupFailure(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
     const canceledNote = error.canceled
@@ -339,6 +352,11 @@ function startupFailure(error: unknown): number {
     if (canceledNote) {
       logger.info({ message: canceledNote });
       return 130;
+    }
+    if (!nativeAuthoredStartStartedNothing(error)) {
+      // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
+      // only leaves it, so restart keeps its own unconfirmed-start report.
+      nativeDetachedUpPrestart(false);
     }
     if (nativeCodesReportRuntimeNotRunning(error)) {
       throw stoppedRuntimeStartup(error);
@@ -1462,6 +1480,12 @@ export async function tryNativeAuthoredCommand(
     return null;
   }
   const options = captureCommandOptions(opts.options);
+  if (options.operation === "up") {
+    // HACK-2909: from here until the start reports an outcome other than
+    // `not-started`, a detached owner's closed refusal is what the foreground
+    // prints (see `startupFailure`). Restart keeps its own reports.
+    nativeDetachedUpPrestart(true);
+  }
   const mode = commandMode(options);
   if (mode === "start" || mode === "restart") {
     // Refuse a partial HTTPS selection before any input or runtime work.

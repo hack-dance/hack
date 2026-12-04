@@ -100,8 +100,9 @@ if [ -f package-lock.json ]; then
   "$hack" host exec --env base -- npm ci --ignore-scripts --no-audit --no-fund
 fi
 
-# Health check: the project env resolves (values stay hidden).
-"$hack" env list --no-interactive >/dev/null && echo "hack: $("$hack" --version) ready in $tools"
+# Health check: the project's values decrypt with this environment's key
+# (nothing is printed; a missing or wrong key fails here, not in a task).
+"$hack" env exec --env base -- true && echo "hack: $("$hack" --version) ready in $tools"
 ```
 
 In the run, a registry token stored in Hack's env (global scope, encrypted)

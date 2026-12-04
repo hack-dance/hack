@@ -96,6 +96,7 @@ for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
 host=$("$hack" open --json 2>/dev/null | sed -n 's|^ *"url": "https://\([^/"]*\).*|\1|p')
 for i in $(seq 1 30); do
   code=$(curl --silent --insecure --noproxy '*' --resolve "$host:443:127.0.0.1" \
+    --connect-timeout 5 --max-time 10 \
     --output /dev/null --write-out '%{http_code}' "https://$host/" || true)
   case "$code" in 000|502|503|504) sleep 1 ;; *) break ;; esac
 done
@@ -142,12 +143,21 @@ curl --noproxy '*' --resolve myapp.hack.local:443:127.0.0.1 -k https://myapp.hac
 hack-next logs web --no-follow --tail 50
 ```
 
-`hack-next exec`, `logs` and `down` read the project key too. Locally,
-`devcontainer exec` has no `--secrets-file`, so a command started that way has
-no key and those stop with `E_ENV_KEY_MISSING`. Pass the key through
-stdin rather than `--remote-env`, which puts it in the process list, or use an
-editor terminal, which gets the container's environment. In Codespaces the
-secret is in every terminal.
+`hack-next exec`, `logs` and `down` read the project key too. Locally, the
+Dev Container CLI gives `--secrets-file` values only to the lifecycle commands
+(`onCreateCommand`, `postStartCommand`), not to later shells or editor
+terminals, and `devcontainer exec` has no `--secrets-file`. Without the key
+those commands stop with `E_ENV_KEY_MISSING`. Pass it on stdin, so it never
+appears in a command line. This form ran, with the key read from the same
+secrets file:
+
+```sh
+jq -r .HACK_ENV_SECRET_KEY <secrets-file> |
+  npx @devcontainers/cli@0.91.0 exec --workspace-folder . sh -c \
+    'read -r HACK_ENV_SECRET_KEY && export HACK_ENV_SECRET_KEY && hack-next logs web --no-follow --tail 50'
+```
+
+In Codespaces the secret is in every terminal.
 
 ## Cloud credentials
 

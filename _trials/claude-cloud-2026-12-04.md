@@ -16,6 +16,10 @@ committed: its image build runs `apt-get` against `deb.debian.org`, which the
 default network policy blocks. `https://hack.foo` is blocked too, so the docs
 had to be read from the repository.
 
+Section 10 is a second pass, after the owner allowed `hack.foo` and
+`deb.debian.org` in a new environment. Sections 1 to 9 describe the default
+environment and are left as first written, except where marked "Corrected".
+
 ## 1. Sandbox facts
 
 | Item | Value |
@@ -122,8 +126,10 @@ Ambiguities and failures:
   that installs v4. None of them says so, and none links to the prerelease
   installer. Whether the v5 pages' later commands work on 4.3.1 was not tested.
 - No page under `docs/versions/v5/` (outside `originals/`) contains
-  `hack-next-install`. An agent that reads only the published v5 pages cannot
-  find the v5 installer.
+  `hack-next-install`. **Corrected in the second pass:** the published site
+  does have the page, at `/docs/v5/native/install` ("Install the prerelease").
+  It is listed in `llms.txt`; the home page and `/docs/v5/install` do not link
+  to it. See section 10.
 - The prerelease installs `hack-next`, not `hack`, and does not touch PATH.
   Every command in the cloud guides is written as `hack ...`.
 - The guide says `less hack-next-install.sh`; an agent has no pager.
@@ -177,8 +183,9 @@ hand after `init`.
 2. **The site answers 500 after the build works** (about 3.5 minutes, mostly
    waiting). Looks like a project issue, not a sandbox one.
 3. **Finding the v5 installer** (7 files, about 1 minute here because the files
-   were local). The v5 pages give the v4 command. With only the published site,
-   and that site blocked, this would not have ended.
+   were local). The v5 pages give the v4 command. With the site blocked, the
+   only route was listing `docs/guides/` in the repository. (Corrected: on the
+   site the route is `llms.txt`, 4 pages; see section 10.)
 4. **`hack.foo` is blocked** (3 failed attempts, about 10 seconds, then a change
    of plan).
 5. **`hack` does not exist after a prerelease install** (seconds, but it applies
@@ -226,12 +233,13 @@ tried.
 
 ## 8. Not done, and why
 
-- **Reading `hack.foo`**: blocked by the network policy. The repository docs on
-  `next` were used instead. The site's `llms.txt` was seen only from the local
-  docs container in step 43.
+- **Reading `hack.foo`**: blocked by the network policy in the default
+  environment. The repository docs on `next` were used instead. Done in the
+  second pass (section 10).
 - **Running this repository's docs site as committed**: blocked at
-  `deb.debian.org`. No network-policy change was requested, because the trial
-  measures the default environment.
+  `deb.debian.org`. No network-policy change was requested in the first pass,
+  because the trial measures the default environment. Still not done after the
+  second pass (section 10).
 - **The stable installer** (`releases/latest`, v4.3.1): not run; the task was a
   v5 prerelease.
 - **Rootless Docker**: `dockerd-rootless.sh` is not installed.
@@ -251,7 +259,8 @@ Docs:
 
 1. On `docs/versions/v5/install.md` and the three cloud pages, say which
    version `releases/latest` installs today, and link the prerelease installer
-   from them. Wording: "Until 5.0 is released, this command installs Hack 4. To
+   (`/docs/v5/native/install` on the site) from them and from the home page's
+   install block. Wording: "Until 5.0 is released, this command installs Hack 4. To
    run v5 now on Linux, use the prerelease installer:" followed by the command
    from `docs/guides/candidate-install.md`.
 2. In `cloud-claude-code.md`, replace "Not known yet" with: "`dockerd` is not
@@ -320,3 +329,71 @@ Project (this repository's `.hack/`):
     `hack up` on an unmodified image.
 22. `hack env add` reported `.hack/hack.env.default.yaml` as "shared repo env",
     and this repository's `.gitignore` ignores that file.
+
+## 10. Second pass: after the owner allowed two hosts
+
+The owner asked for the network policy to be changed. A new personal
+environment was created for this repository with the same limited network plus
+`hack.foo` and `deb.debian.org`, and the running session was moved onto it
+(network only; the VM was not replaced).
+
+| # | Step | Result | s |
+| --- | --- | --- | --- |
+| 48 | `curl https://hack.foo/`, `/llms.txt`, `/docs/v5/install` | 200 for all three, within seconds of the change | 0.8 |
+| 49 | `curl https://deb.debian.org/debian/dists/bookworm/InRelease` from the host | 200 (through the session proxy) | 0.3 |
+| 50 | `getent hosts hack.foo deb.debian.org` | no answer: plain DNS in the VM still does not resolve either name | 0 |
+| 51 | `docker run --rm busybox nslookup deb.debian.org` | `NXDOMAIN` | 1 |
+| 52 | Restart `dockerd`, `hack-next global up --no-interactive` | "Global infra is up" | 15.6 |
+| 53 | `hack-next up --detach --no-interactive --json` in `<repo>`, unmodified | exit 1, `E_COMPOSE_FAILED`. stderr: `unexpected status from HEAD request to https://registry-1.docker.io/v2/library/node/manifests/24.22.1-bookworm-slim: 429 Too Many Requests` | 3.0 |
+| 54 | Same, one retry | same `429` | 1.9 |
+| 55 | Clean up: `hack-next global down --no-interactive`, stop `dockerd` | done | 1 |
+
+What this shows:
+
+- Allowing a host changes what the session **proxy** lets through. It did not
+  change name lookups inside the running VM. Containers do not use the proxy,
+  so `docker build` still cannot reach `deb.debian.org` in this session. The
+  environment's own note says tools that bypass the proxy keep the earlier
+  rules until the machine is replaced. A new session on the new environment was
+  not tried.
+- The repository's project therefore still did not start. This time it stopped
+  earlier, at Docker Hub's anonymous rate limit (two `429` answers in a row for
+  an image that had pulled about 30 minutes earlier).
+
+Finding the install command from `https://hack.foo`, now that it opens:
+
+1. Home page: `brew install hack-dance/tap/hack`, `hack global install`, and
+   "Without Homebrew: docs/v5/install". The header shows `v4.3.1` and
+   "native preview v5.0.0-next.34".
+2. `/docs/v5/install`: the `releases/latest` command (v4.3.1). No link to the
+   prerelease installer.
+3. `/llms.txt`: lists "Install the prerelease" and "Prerelease channels".
+4. `/docs/v5/native/install`: the pinned `hack-next-install.sh` command, the
+   same one used in step 8.
+
+Four pages, and the step from 2 to 3 is a guess: nothing on the home page or
+the install page points to page 4. Page 4 sits under "Native backend (beta)"
+and opens with "The native backend is a beta for Apple Silicon macOS", so a
+Linux reader has to read past that to learn it also installs the Compose-only
+Linux build. `/docs/v5/guides/cloud-claude-code` on the site is the same text
+as in the repository ("Not run yet", `releases/latest`).
+
+Raw markdown: `/llms.txt` (6 KB) and `/llms-full.txt` (1.6 MB, contains the
+prerelease page) return 200. Per-page markdown does not exist:
+`/docs/v5/install.md` and `.mdx` return 404.
+
+Additional suggestions from this pass:
+
+23. `cloud-claude-code.md`: "Adding a host to the environment's allowed hosts
+    takes effect for the session's HTTPS proxy at once, but containers and
+    `docker build` resolve names directly and only see the new host in a new
+    session. Add the hosts your images need before starting the session."
+24. Link "Install the prerelease" from the home page's install block and from
+    `/docs/v5/install`, and say in its first paragraph that it is also the v5
+    install for Linux.
+25. Serve each docs page as markdown (for example `/docs/v5/install.md`), or
+    say on `llms.txt` that `llms-full.txt` is the only raw form.
+26. In the cloud recipe, pre-pull the project's base images in the
+    environment's setup script, so a session does not depend on Docker Hub's
+    anonymous limit at start.
+

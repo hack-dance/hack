@@ -10,6 +10,7 @@ import {
 } from "../src/templates.ts";
 import { buildConfigCompiler } from "./build-config-compiler.ts";
 import { buildLifecycleSupervisor } from "./build-lifecycle-supervisor.ts";
+import { writeStableDownloadInstallers } from "./installer/stable-download.ts";
 import { CLI_COMPILE_DEFINE_ARGS } from "./lib/cli-compile-define.ts";
 
 const NATIVE_RELEASE_EXECUTABLES = [
@@ -234,26 +235,21 @@ async function main({ args }: { readonly args: BuildArgs }): Promise<number> {
     target,
   });
 
-  const downloadScriptName = `hack-${version}-install.sh`;
-  const downloadScriptPath = resolve(releaseRoot, downloadScriptName);
+  await writeStableDownloadInstallers({
+    dir: releaseRoot,
+    version,
+    requireAll: false,
+  });
+  const downloadScriptPath = resolve(releaseRoot, `hack-${version}-install.sh`);
   const downloadScriptAltPath = resolve(releaseRoot, "hack-install.sh");
-  const downloadScript = renderDownloadInstallScript();
-  await Bun.write(downloadScriptPath, downloadScript);
-  await Bun.write(downloadScriptAltPath, downloadScript);
-  await chmodExecutable({ path: downloadScriptPath });
-  await chmodExecutable({ path: downloadScriptAltPath });
-
-  const slimDownloadScriptName = `hack-${version}-codex-install.sh`;
-  const slimDownloadScriptPath = resolve(releaseRoot, slimDownloadScriptName);
+  const slimDownloadScriptPath = resolve(
+    releaseRoot,
+    `hack-${version}-codex-install.sh`
+  );
   const slimDownloadScriptAltPath = resolve(
     releaseRoot,
     "hack-codex-install.sh"
   );
-  const slimDownloadScript = renderDownloadCodexSlimInstallScript();
-  await Bun.write(slimDownloadScriptPath, slimDownloadScript);
-  await Bun.write(slimDownloadScriptAltPath, slimDownloadScript);
-  await chmodExecutable({ path: slimDownloadScriptPath });
-  await chmodExecutable({ path: slimDownloadScriptAltPath });
 
   process.stdout.write(
     `${[
@@ -686,134 +682,6 @@ export function renderCodexSlimInstallScript(
   ].join("\n");
 }
 
-export function renderDownloadInstallScript(): string {
-  return [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    "",
-    'REPO_OWNER="hack-dance"',
-    'REPO_NAME="hack"',
-    'REPO="$REPO_OWNER/$REPO_NAME"',
-    'API_URL="https://api.github.com/repos/$REPO/releases/latest"',
-    'BASE_URL="${HACK_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download}"',
-    "",
-    'if [ -n "${HACK_INSTALL_TAG:-}" ]; then',
-    '  TAG="$HACK_INSTALL_TAG"',
-    'elif [ -n "${HACK_INSTALL_VERSION:-}" ]; then',
-    '  TAG="v$HACK_INSTALL_VERSION"',
-    "else",
-    '  TAG=$(curl -fsSL "$API_URL" | sed -n \'s/.*"tag_name": "\\([^"]*\\)".*/\\1/p\' | head -n1)',
-    "fi",
-    "",
-    'if [ -z "$TAG" ]; then',
-    '  echo "Failed to resolve release tag."',
-    "  exit 1",
-    "fi",
-    "",
-    'VERSION="${TAG#v}"',
-    "OS=\"$(uname -s | tr '[:upper:]' '[:lower:]')\"",
-    'ARCH="$(uname -m)"',
-    'if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then',
-    '  ARCH="x86_64"',
-    'elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then',
-    '  ARCH="arm64"',
-    "else",
-    '  echo "Unsupported architecture: $ARCH"',
-    "  exit 1",
-    "fi",
-    "",
-    'if [ "$OS" != "darwin" ] && [ "$OS" != "linux" ]; then',
-    '  echo "Unsupported OS: $OS"',
-    "  exit 1",
-    "fi",
-    "",
-    'TARBALL="hack-$VERSION-$OS-$ARCH.tar.gz"',
-    'URL="$BASE_URL/$TAG/$TARBALL"',
-    "",
-    "tmpdir=$(mktemp -d)",
-    'cleanup() { rm -rf "$tmpdir"; }',
-    "trap cleanup EXIT",
-    "",
-    'echo "Downloading $URL"',
-    'curl -fsSL "$URL" -o "$tmpdir/$TARBALL"',
-    "# Install as the current user; archive builder IDs need not exist or be assignable here.",
-    'tar --no-same-owner -xzf "$tmpdir/$TARBALL" -C "$tmpdir"',
-    "",
-    'INSTALL_DIR="$tmpdir/hack-$VERSION-release"',
-    'if [ ! -d "$INSTALL_DIR" ]; then',
-    '  echo "Missing release directory: $INSTALL_DIR"',
-    "  exit 1",
-    "fi",
-    "",
-    'bash "$INSTALL_DIR/install.sh"',
-    "",
-  ].join("\n");
-}
-
-export function renderDownloadCodexSlimInstallScript(): string {
-  return [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    "",
-    'REPO_OWNER="hack-dance"',
-    'REPO_NAME="hack"',
-    'REPO="$REPO_OWNER/$REPO_NAME"',
-    'API_URL="https://api.github.com/repos/$REPO/releases/latest"',
-    'BASE_URL="${HACK_RELEASE_BASE_URL:-https://github.com/$REPO/releases/download}"',
-    "",
-    'if [ -n "${HACK_INSTALL_TAG:-}" ]; then',
-    '  TAG="$HACK_INSTALL_TAG"',
-    'elif [ -n "${HACK_INSTALL_VERSION:-}" ]; then',
-    '  TAG="v$HACK_INSTALL_VERSION"',
-    "else",
-    '  TAG=$(curl -fsSL "$API_URL" | sed -n \'s/.*"tag_name": "\\([^"]*\\)".*/\\1/p\' | head -n1)',
-    "fi",
-    "",
-    'if [ -z "$TAG" ]; then',
-    '  echo "Failed to resolve release tag."',
-    "  exit 1",
-    "fi",
-    "",
-    'VERSION="${TAG#v}"',
-    "OS=\"$(uname -s | tr '[:upper:]' '[:lower:]')\"",
-    'ARCH="$(uname -m)"',
-    'if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "amd64" ]; then',
-    '  ARCH="x86_64"',
-    'elif [ "$ARCH" = "arm64" ] || [ "$ARCH" = "aarch64" ]; then',
-    '  ARCH="arm64"',
-    "else",
-    '  echo "Unsupported architecture: $ARCH"',
-    "  exit 1",
-    "fi",
-    "",
-    'if [ "$OS" != "darwin" ] && [ "$OS" != "linux" ]; then',
-    '  echo "Unsupported OS: $OS"',
-    "  exit 1",
-    "fi",
-    "",
-    'TARBALL="hack-$VERSION-$OS-$ARCH.tar.gz"',
-    'URL="$BASE_URL/$TAG/$TARBALL"',
-    "",
-    "tmpdir=$(mktemp -d)",
-    'cleanup() { rm -rf "$tmpdir"; }',
-    "trap cleanup EXIT",
-    "",
-    'echo "Downloading $URL"',
-    'curl -fsSL "$URL" -o "$tmpdir/$TARBALL"',
-    "# Install as the current user; archive builder IDs need not exist or be assignable here.",
-    'tar --no-same-owner -xzf "$tmpdir/$TARBALL" -C "$tmpdir"',
-    "",
-    'INSTALL_DIR="$tmpdir/hack-$VERSION-release"',
-    'if [ ! -d "$INSTALL_DIR" ]; then',
-    '  echo "Missing release directory: $INSTALL_DIR"',
-    "  exit 1",
-    "fi",
-    "",
-    'bash "$INSTALL_DIR/install-codex-slim.sh"',
-    "",
-  ].join("\n");
-}
-
 interface ReleaseTarget {
   readonly platform: string;
   readonly arch: string;
@@ -858,6 +726,12 @@ export async function finalizeStableNativeArchive(
     releaseRoot: resolve(releaseRoot),
     version,
     target,
+  });
+  // Signing changed the archive bytes; the installers pin the final digest.
+  await writeStableDownloadInstallers({
+    dir: resolve(releaseRoot),
+    version,
+    requireAll: false,
   });
 }
 

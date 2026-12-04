@@ -49,6 +49,10 @@ pub struct Check {
     pub id: String,
     pub status: Status,
     pub detail: String,
+    /// Doctor has no check for this piece (a project's own domain). It is
+    /// shown as not checked and neither counts toward nor blocks the step.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_checked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,13 +135,18 @@ impl Report {
             .is_some_and(|checked| *checked == routing_targets(projects))
     }
 
+    /// The selected CLI, its version and, when the CLI reports it, the
+    /// engine it uses. An unreported engine is left out, not named.
     pub fn selection_label(&self) -> Option<String> {
-        Some(format!(
-            "{} · Hack {} · backend: {}",
+        let mut label = format!(
+            "{} · Hack {}",
             self.cli_program.as_deref()?,
             self.cli_version.as_deref().unwrap_or("version unknown"),
-            self.backend.as_deref().unwrap_or("unreported")
-        ))
+        );
+        if let Some(engine) = self.backend.as_deref().filter(|b| !b.trim().is_empty()) {
+            label.push_str(&format!(" · {engine}"));
+        }
+        Some(label)
     }
 
     pub fn needed(&self) -> bool {
@@ -721,6 +730,7 @@ pub(crate) fn derive_for_backend(
                 id: check.id.clone(),
                 status,
                 detail,
+                not_checked: false,
             });
         }
         cards.push(docker);
@@ -750,6 +760,7 @@ pub(crate) fn derive_for_backend(
                 id: "compose-projects".into(),
                 status: Status::Unknown,
                 detail: detail.into(),
+                not_checked: false,
             });
             if runtime.status == Status::Passed {
                 runtime.status = Status::Unknown;
@@ -858,8 +869,9 @@ fn routing(
     platform: Platform,
 ) -> (Status, String, Vec<Check>) {
     // Project host suffixes Doctor reported nothing for: it checks only the
-    // default domain's resolver today (DESIGN.md R23), so their routing
-    // cannot be confirmed and global install would not change that.
+    // default domains' resolvers today, so their routing cannot be confirmed
+    // and global install would not change that. They are shown as not
+    // checked and leave the step's count and state alone.
     let mut unobserved: std::collections::BTreeMap<String, String> = Default::default();
     let mut ids: Vec<String> = match platform {
         Platform::Linux => vec!["linux dns route".into()],
@@ -915,18 +927,29 @@ fn routing(
             let domain = id
                 .strip_prefix("resolver:")
                 .or_else(|| id.strip_prefix("dnsmasq.conf:"));
+            let mut not_checked = false;
             if status == Status::Unknown
                 && let Some(host) = domain.and_then(|d| unobserved.get(d))
             {
+                not_checked = true;
                 detail = format!(
-                    "Doctor does not check this project domain yet (DESIGN.md R23). Routing for {host} is unconfirmed. Global install cannot confirm this domain."
+                    "Not checked: Doctor does not check project domains yet, so routing for {host} is not confirmed. This does not block setup."
                 );
             }
-            Check { id, status, detail }
+            Check {
+                id,
+                status,
+                detail,
+                not_checked,
+            }
         })
         .collect();
-    let total = checks.len();
-    let passed = checks.iter().filter(|c| c.status == Status::Passed).count();
+    let counted: Vec<&Check> = checks.iter().filter(|c| !c.not_checked).collect();
+    let total = counted.len();
+    let passed = counted
+        .iter()
+        .filter(|c| c.status == Status::Passed)
+        .count();
     if passed == total {
         return (
             Status::Passed,
@@ -934,7 +957,11 @@ fn routing(
             checks,
         );
     }
-    if checks.iter().any(|c| c.status == Status::Unknown) {
+    // A piece known to be missing needs its fix even while another piece
+    // could not be checked: the step offers the install command.
+    if counted.iter().any(|c| c.status == Status::Unknown)
+        && !counted.iter().any(|c| c.status == Status::NeedsAttention)
+    {
         return (
             Status::Unknown,
             format!("Confirmed {passed} of {total} DNS pieces"),
@@ -1247,7 +1274,7 @@ mod routing_tests {
     }
 
     #[test]
-    fn a_project_suffix_doctor_does_not_check_is_unknown_and_says_why() {
+    fn a_project_suffix_doctor_does_not_check_is_not_checked_and_does_not_count() {
         let ok = |id: &str| DoctorCheck {
             native_pool: None,
             id: id.into(),
@@ -1273,15 +1300,68 @@ mod routing_tests {
             ..ProjectsPayload::default()
         };
         let (status, detail, checks) = routing(&runs, Some(&projects), Platform::Mac);
-        assert_eq!(status, Status::Unknown, "never green without evidence");
-        assert_eq!(detail, "Confirmed 8 of 10 DNS pieces");
-        assert!(
-            checks
-                .iter()
-                .any(|c| c.detail.contains("R23") && c.detail.contains("shop.example.test"))
-        );
-        // Without that project every check Doctor ran passes.
+        // The project's own domain is shown, as not checked, and neither
+        // lowers the count nor blocks the step.
+        assert_eq!(status, Status::Passed);
+        assert_eq!(detail, "All 8 DNS pieces are set up");
+        let project: Vec<_> = checks.iter().filter(|c| c.not_checked).collect();
+        assert_eq!(project.len(), 2, "its resolver and dnsmasq pieces");
+        assert!(project.iter().all(|c| c.detail.starts_with("Not checked")
+            && c.detail.contains("shop.example.test")
+            && !c.detail.contains(".md")));
         assert_eq!(routing(&runs, None, Platform::Mac).0, Status::Passed);
+    }
+
+    #[test]
+    fn a_missing_piece_offers_its_fix_even_beside_an_unchecked_one() {
+        let doctor = |id: &str, status: &str| DoctorCheck {
+            native_pool: None,
+            id: id.into(),
+            status: status.into(),
+            detail: String::new(),
+            fix: None,
+        };
+        let mut checks = vec![
+            doctor("dnsmasq:53", "ok"),
+            doctor("coredns forwarding", "ok"),
+        ];
+        for d in ["hack", "hack.local", "hack.gy"] {
+            // The resolver file for hack.local is missing; brew could not run
+            // for one dnsmasq piece.
+            let resolver = if d == "hack.local" { "error" } else { "ok" };
+            checks.push(doctor(&format!("resolver:{d}"), resolver));
+            let dnsmasq = if d == "hack.gy" { "unknown" } else { "ok" };
+            checks.push(doctor(&format!("dnsmasq.conf:{d}"), dnsmasq));
+        }
+        let runs = [DoctorRun::machine(Ok(DoctorReport {
+            checks,
+            summary: vec![],
+        }))];
+        let (status, detail, _) = routing(&runs, None, Platform::Mac);
+        assert_eq!(
+            status,
+            Status::NeedsAttention,
+            "so the step offers its command"
+        );
+        assert_eq!(detail, "6 of 8 DNS pieces are set up");
+    }
+
+    #[test]
+    fn the_selection_line_names_the_engine_only_when_reported() {
+        let mut report = Report {
+            cli_program: Some("/usr/local/bin/hack".into()),
+            cli_version: Some("5.0.0".into()),
+            ..Report::default()
+        };
+        assert_eq!(
+            report.selection_label().as_deref(),
+            Some("/usr/local/bin/hack · Hack 5.0.0")
+        );
+        report.backend = Some("compose".into());
+        assert_eq!(
+            report.selection_label().as_deref(),
+            Some("/usr/local/bin/hack · Hack 5.0.0 · compose")
+        );
     }
 }
 

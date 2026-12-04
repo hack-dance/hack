@@ -97,6 +97,8 @@ try {
     "mv",
     "rm",
     "sed",
+    // The download installer verifies the archive digest before unpacking.
+    process.platform === "darwin" ? "shasum" : "sha256sum",
     "tar",
     "tr",
     "uname",

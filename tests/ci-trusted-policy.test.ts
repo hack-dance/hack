@@ -225,6 +225,8 @@ for (const path of [
   "src/lib/cli-result.ts",
   "packages/config-compiler/Cargo.toml",
   "packages/config-compiler/rust-toolchain.toml",
+  "docker/runtime/Dockerfile",
+  "devcontainer/src/hack/install.sh",
 ]) {
   test(`protected input ${path} retains full Linux/Docker/build tiers and defers macOS`, async () => {
     const outputs = await scope({ path });

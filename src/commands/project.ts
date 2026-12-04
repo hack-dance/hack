@@ -558,6 +558,7 @@ import {
   sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
+  assertProjectEnvDeliverable,
   describeUnmigratedLegacyDotenv,
   discoverComposeServiceNames,
   ensureHackDirGitignore,
@@ -8853,6 +8854,12 @@ async function runUpCommand({
   const envName = resolveRequestedEnvName({
     envOption: args.options.env,
   });
+  // Before anything is recorded, rewritten or started.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
+  });
   const branchIdentity = await resolveEffectiveBranchIdentityForCommand({
     project,
     branchOption: args.options.branch,
@@ -13779,6 +13786,12 @@ async function runLocalRestart({
     envName: effectiveEnvName,
   } = compose;
   const { projectName, lifecycleComposeProject } = lifecycle;
+  // Before any override file is rewritten or any service is touched.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: effectiveEnvName,
+  });
   if (
     resolveLifecycleRunner({ runner: cfg.lifecycle?.runner }) === "supervisor"
   ) {
@@ -15237,6 +15250,12 @@ async function handleRun({
     lifecycle,
     envName,
   } = compose;
+  // Before any generated Compose file is written.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
+  });
   // One-offs without a saved base launch retain Compose's default selection.
   const composeProjectName =
     branch || compose.selected?.hasSavedLaunch ? selectedName : null;
@@ -15559,6 +15578,12 @@ async function handleExec({
     lifecycle,
     envName,
   } = compose;
+  // Before any generated Compose file is written.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
+  });
   // The container already exists: DNS, host entries, trust and runtime
   // labels were applied when it was created, and Compose only needs the
   // service in its file list to find it. Pass the generated files `up` left

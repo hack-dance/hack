@@ -38,8 +38,8 @@ Use `hack_cli` and `project_root` below as local shell variables containing thos
 - The slim installer accepts `HACK_INSTALL_TAG`, `HACK_INSTALL_BIN`, and `HACK_INSTALL_ASSETS`.
 - Portable/slim mode (`HACK_EXECUTION_MODE=codex`) supports env resolution and `host exec`; it skips machine-wide routing, TLS, observability services, and Docker event watching. It does not install Docker, a VM provider, or project dependencies. The native engine runs on Apple Silicon macOS only. A Linux or cloud target runs Compose: stable Hack, or the Compose-only `hack-next` candidate that releases with Linux assets publish for glibc x86_64 and arm64.
 - For an existing Compose workflow, verify `docker info` and `docker compose version` on the authorized target before starting services. A Docker client alone is insufficient. Use Hack to manage project services. If the engine is missing, report the requirement or perform an explicitly authorized host setup; do not switch to unsupported Hack node/gateway/dispatch commands or assume nested virtualization is available.
-- Where no container engine can run (slim mode, or a sandbox without a Docker daemon), `hack up` stops with `E_DOCKER_UNAVAILABLE` and nothing starts. These still work: `hack env explain`, `hack env list`, `hack env exec` and `hack host exec`, so resolve values and run the project's host commands with managed env. Report that services cannot run there; do not look for another way to start containers.
-- On a machine with Docker, set the shared proxy up once before the first start: `hack config set --global proxy.bind_address 127.0.0.1`, then `hack global install --no-interactive`. The first command keeps the proxy on loopback; without it the proxy listens on every interface.
+- A slim install provides no container engine. Without a reachable engine, Compose services cannot start and `hack up` reports `E_DOCKER_UNAVAILABLE`, but do not use `hack up` as the probe: the project's `up.before` hooks run before that check. Probe with `docker info`. These still work without an engine: `hack env explain`, `hack env list`, `hack env exec` and `hack host exec`. Report that services cannot run there; do not look for another way to start containers.
+- On a machine with Docker, set the shared proxy up once before the first start: `hack config set --global proxy.bind_address 127.0.0.1`, then `hack global install --no-interactive`. The first command keeps the proxy on loopback; without it the proxy listens on every interface. The full installer offers to run `hack global install` itself, and accepts when run non-interactively, which starts the proxy on every interface first; decline that step where you can, and otherwise run these two commands straight after it.
 - Install the repository's pinned toolchain and use its locked dependency command, such as `bun install --frozen-lockfile` for a Bun project. A lockfile failure requires diagnosis; do not retry with an unlocked install. Use an existing host development script when it is the project's supported portable path.
 
 ## Supply the env key without exposing it
@@ -78,7 +78,7 @@ Check an actual application endpoint or repository health command with a bounded
 
 ## Start skill template
 
-A cloud environment that takes a start skill or start instructions (for example the current Codex Cloud form) can use this shape. Replace each `<placeholder>` from the repository; keep tools in a folder that the published filesystem retains, beside the checkout, and re-export PATH in each shell instead of editing a shell profile. Check every command against the installed `hack --version` before saving it.
+A cloud environment that takes a start skill or start instructions (for example the current Codex Cloud form) can use this shape. Replace each `<placeholder>` from the repository; keep tools in a folder that the published filesystem retains, beside the checkout, and re-export PATH in each shell instead of editing a shell profile. Set `hack_cli` to the selected launcher (a candidate installs `hack-next`, not `hack`) and check every command against its `--version` before saving it.
 
 ````markdown
 # Work in this repository
@@ -91,7 +91,8 @@ Work from the existing checkout. Each cloud task is already isolated; make a git
 cd <checkout>
 export PATH="<tools-dir>/bin:$PATH"
 export HACK_NO_INTERACTIVE=1
-hack --version
+hack_cli="<absolute path of the selected hack or hack-next launcher>"
+"$hack_cli" --version
 ```
 
 ## Secrets
@@ -101,7 +102,7 @@ The environment injects the Hack env key as an environment variable. Use Hack to
 ## Tests that need no services
 
 ```sh
-hack host exec --env base -- <test command>
+"$hack_cli" host exec --env base -- <test command>
 ```
 
 ## Full stack, only after these checks pass
@@ -113,13 +114,13 @@ docker info
 If it fails, report what is missing and continue with the tests above. If it passes:
 
 ```sh
-hack up -d --no-interactive
-hack ps
-hack exec <service> -- <one-line health check>   # retry for up to 60 seconds
-hack logs <service> --compose --no-follow        # on failure
+"$hack_cli" up -d --no-interactive
+"$hack_cli" ps
+"$hack_cli" exec <service> -- <one-line health check>   # retry for up to 60 seconds
+"$hack_cli" logs <service> --compose --no-follow        # on failure
 ```
 
-Run `hack down` only if this task started the stack.
+Run `"$hack_cli" down` only if this task started the stack.
 ````
 
 ## Reach the app without local DNS

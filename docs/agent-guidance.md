@@ -44,8 +44,13 @@ belong to their client adapters; shared behavior belongs to the canonical source
    skills. Preserve scope, native approval, secret-handling, ownership, and publishing
    gates while removing redundant confirmation and optional-warning completion gates.
 2. When canonical instruction sections change, update their SHA-256 content fingerprint
-   in `src/agents/integration-revision.ts`; its test verifies the first 12 hex characters
-   of the serialized non-freshness sections. CLI version alone is not a content revision.
+   in `src/agents/integration-revision.ts`: the first 12 hex characters of the SHA-256 of
+   `JSON.stringify(INSTRUCTION_SECTIONS)`. No test recomputes it today, so a stale value
+   passes CI; check it by hand. `hack doctor` uses it only to recognize the `Content revision`
+   marker in files that older releases wrote. CLI version alone is not a content revision.
+   Also append the new `hack-cli` skill and Cursor rule fingerprints to
+   `KNOWN_RENDER_FINGERPRINTS` in `src/agents/integration-ownership.ts`;
+   `tests/integration-ownership.test.ts` names the value to add.
 3. Render only repository targets: the checked-in Codex skills, Cursor rule, Claude
    onboarding skill, and `examples/basic` snippets. Use their renderer/install functions
    with explicit project roots. Run `bun run generate:agent-plugins` for the bundle.

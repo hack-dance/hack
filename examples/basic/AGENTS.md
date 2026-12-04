@@ -80,7 +80,7 @@ Advanced networking (extra_hosts + local proxies/tunnels):
 Standard workflow:
 - If `.hack/` is missing: `hack init`
 - Start services: `hack up --detach` (or `hack up -d`)
-- On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs `--detach`. `hack exec` and `hack run` wait for ready on their own.
+- On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs detached mode (`--detach`, or `--json`, which implies it). `hack exec` and `hack run` wait for ready on their own.
 - Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.
 - Open app URL: `hack open --json`
 - Restart: `hack restart`
@@ -91,13 +91,13 @@ Running things (decision guide):
 - Command inside an already-running service container: `hack exec <service> -- <cmd...>`.
 - Host script that needs managed env: `hack host exec --env <overlay> --scope <service> -- <cmd...>`. Inspect variable names and non-secret config; never expose secret values in prompts, command arguments, logs, or source control.
 - Interactive host shell with injected env: `hack host shell --env <overlay> --scope <service>`.
-- Long command without holding the shell: `hack run --detach <service> -- <cmd...>` or `hack exec --detach <service> -- <cmd...>` prints a command id at once. Read it with `hack commands read <id> --follow`, check its state with `hack commands show <id>`, and stop it with `hack commands cancel <id>`. `--capture metadata` stores events and the outcome without output.
+- Long command without holding the shell, in a Compose-format project that was not adopted: `hack run --detach <service> -- <cmd...>` or `hack exec --detach <service> -- <cmd...>` prints a command id at once. Native-format and adopted projects refuse `--detach`; run those commands in the foreground. Read it with `hack commands read <id> --follow`, check its state with `hack commands show <id>`, and stop it with `hack commands cancel <id>`. `--capture metadata` stores events and the outcome without output.
 - Look inside a running Compose service: `hack files ls <service> <container-path>` and `hack files cat <service> <container-path>`.
 - Browser/host URL: use `hack open <service> --json` (OAuth aliases are preferred when enabled). Container-to-container traffic should use Compose DNS.
 
 Logs:
 - Before reading logs, assess whether application output may contain sensitive values. Logs are not redacted; JSON is formatting, not redaction. Do not automatically ingest sensitive output into agent context.
-- Fast tail: `hack logs --pretty` (reads the running engine's own logs by default; Loki is opt-in)
+- Fast tail: `hack logs <service>` reads the running engine's own logs. `--pretty`, `--compose` and the Loki flags are Compose-only; the native engine refuses them. Loki history is opt-in.
 - Per-service tail: `hack logs <service>`
 - Machine snapshot: `hack logs --json --no-follow`
 - Loki history/query: `hack logs --loki --since 2h --pretty` or `hack logs --loki --query '{project="<name>"}'`
@@ -120,7 +120,7 @@ Lifecycle + startup:
 - Use `hack env explain <KEY> --env <overlay> --service <service> --target <host|compose>` for redacted source, precedence, availability, and delivery diagnostics.
 - Dependency installer services are detected generically by command or `hack.dependencies.bootstrap=true`; registry env references are preflighted before container mutation. Optional `hack.dependencies.cache-volume`, `hack.dependencies.lockfiles`, and `hack.dependencies.runtime-files` labels enable lockfile/runtime-keyed volumes shared across compatible worktrees.
 - `hack up --always` marks the project for machine-local autostart and starts it; review with `hack autostart list` and undo with `hack autostart remove`.
-- Native engine only: `hack down --recover` reconciles an interrupted stop and keeps data. `hack down --remove-data` deletes the project's owned data volumes after a confirmed stop; it asks first, needs `--yes` in scripted runs, and is for explicit requests only.
+- Native engine only: `hack down --recover` reconciles an interrupted stop and keeps data. `hack down --remove-data` deletes a Compose-format project's owned data volumes after a confirmed stop; it asks first, needs `--yes` in scripted runs, is refused for a native-format project, and is for explicit requests only.
 - Compose only: `hack data export` backs up a stopped project's named volumes to verified tar files and `hack data import <backupDir>` restores them; import never overwrites a volume that holds data.
 - `hack down --prune-caches` can remove only confirmed Compose-owned named volumes mounted exclusively at `.next` destinations or explicitly labeled `hack.cache.disposable=true`; it is confirmation-gated, requires `--yes` for JSON/scripted runs, and never performs broad volume pruning.
 

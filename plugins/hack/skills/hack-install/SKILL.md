@@ -73,9 +73,11 @@ only what it says; application data needs its own backup first.
 7. Undo with `hack upgrade rollback --rollback-manifest <manifest>` or
    `hack env migrate --rollback-manifest <manifest>`.
 
-A global secret store whose key is gone for good can be moved aside, not
-deleted, with `hack secrets retire-store`. Run it only when the user asks; it
-is refused without a terminal unless `--yes` is passed.
+A secret store whose key is gone for good can be moved aside, not deleted, with
+`hack secrets retire-store`. Run it only when the user asks. Inside a project
+it selects that project's store; run it outside any project for the global one.
+Follow its refusal text: it needs `--allow-unchecked` once the user has confirmed
+no other shell sets a key for that store, and `--yes` as well without a terminal.
 
 ## hack-next prerelease alongside stable
 

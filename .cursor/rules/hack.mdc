@@ -51,7 +51,7 @@ Prefer `hack` when shell access is available. Use MCP only when shell access is 
 
 - If `.hack/` is missing: `hack init`
 - Start services: `hack up --detach` (or `hack up -d`)
-- On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs `--detach`. `hack exec` and `hack run` wait for ready on their own.
+- On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs detached mode (`--detach`, or `--json`, which implies it). `hack exec` and `hack run` wait for ready on their own.
 - Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.
 - Open app URL: `hack open --json`
 - Restart: `hack restart`
@@ -63,7 +63,7 @@ Prefer `hack` when shell access is available. Use MCP only when shell access is 
 - Command inside an already-running service container: `hack exec <service> -- <cmd...>`.
 - Host script that needs managed env: `hack host exec --env <overlay> --scope <service> -- <cmd...>`. Inspect variable names and non-secret config; never expose secret values in prompts, command arguments, logs, or source control.
 - Interactive host shell with injected env: `hack host shell --env <overlay> --scope <service>`.
-- Long command without holding the shell: `hack run --detach <service> -- <cmd...>` or `hack exec --detach <service> -- <cmd...>` prints a command id at once. Read it with `hack commands read <id> --follow`, check its state with `hack commands show <id>`, and stop it with `hack commands cancel <id>`. `--capture metadata` stores events and the outcome without output.
+- Long command without holding the shell, in a Compose-format project that was not adopted: `hack run --detach <service> -- <cmd...>` or `hack exec --detach <service> -- <cmd...>` prints a command id at once. Native-format and adopted projects refuse `--detach`; run those commands in the foreground. Read it with `hack commands read <id> --follow`, check its state with `hack commands show <id>`, and stop it with `hack commands cancel <id>`. `--capture metadata` stores events and the outcome without output.
 - Look inside a running Compose service: `hack files ls <service> <container-path>` and `hack files cat <service> <container-path>`.
 - Browser/host URL: use `hack open <service> --json` (OAuth aliases are preferred when enabled). Container-to-container traffic should use Compose DNS.
 

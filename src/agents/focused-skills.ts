@@ -128,7 +128,7 @@ export const FOCUSED_SKILLS: readonly FocusedSkillSpec[] = [
     heading: "Hack project config",
     routing: {
       summary:
-        "Read, check and change a Hack project's config files in either format (Compose format, or the native format with `schema_version`) with `hack config`.",
+        "Check and read a Hack project's config files in either format (Compose format, or the native format with `schema_version`) and change settings with `hack config`.",
       triggers: [
         "validate a project config",
         "tell which config format a project uses",

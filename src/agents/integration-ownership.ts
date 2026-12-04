@@ -129,7 +129,7 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "6fcbcfe5f110d2cbf93ffa59", // Compose remote selection guidance
     "4777dd43a2a2f18738440fab", // next: native up returns at started; --wait keeps ready
     "6bb415ff977dfbcc8b3c37b0", // next: native up returns at started, merged with next ac4e3fca1
-    "61c60dbc57a805571515329c", // HACK-2914: two engines, two project formats, v5 commands
+    "d6808d631741a42e53b5f4d4", // HACK-2914: two engines, two project formats, v5 commands
   ]),
   "hack-init-skill": new Set([
     "cd15fb6d8ed8e25071d05e75", // v3.1.0..v4.0.3
@@ -181,7 +181,7 @@ const KNOWN_RENDER_FINGERPRINTS: Readonly<
     "3e1bf59cba2968877f6411b8", // Compose remote selection guidance
     "18576b6709ec2c4dc6478daa", // next: native up returns at started; --wait keeps ready
     "8c9c67ab161e04a8e14c984c", // next: native up returns at started, merged with next ac4e3fca1
-    "70ef0b43b1fa8959ec68dc02", // HACK-2914: two engines, two project formats, v5 commands
+    "5876995e1dea99b9e370ccdd", // HACK-2914: two engines, two project formats, v5 commands
   ]),
 };
 

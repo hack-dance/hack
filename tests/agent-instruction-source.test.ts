@@ -369,7 +369,7 @@ test("guidance describes both engines and both project formats without stale nam
     expect(rendered).toContain(
       "https://schemas.hack.local/hack.config.schema.json"
     );
-    expect(rendered).toContain("needs `--detach`");
+    expect(rendered).toContain("needs detached mode (`--detach`");
     expect(rendered).toContain("Hack Desktop");
     expect(rendered).toContain("`hack commands read <id> --follow`");
     expect(rendered).not.toContain("default is compose");

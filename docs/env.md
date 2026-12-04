@@ -1405,8 +1405,9 @@ That makes this model usable in CI and portable container images without committ
 
 Published container paths:
 
-- slim managed-container base: `hackdance/hack:slim` — the supported CI / managed-container story
-- `hackdance/hack:latest` is the image for the unsupported remote surface; do not use it
+- v5 runtime base (Hack + Docker CLI + Compose v2, plain image with no daemon or gateway entrypoint): `ghcr.io/hack-dance/hack:next` / `hackdance/hack:next` during v5 prereleases (moves to `:latest` when v5.0.0 ships; until then `:latest` still points to the legacy v4 remote image — do not use v4 `:latest` for v5)
+- v5 slim managed-container base (env and host commands without Docker): `ghcr.io/hack-dance/hack:next-slim` / `hackdance/hack:next-slim` during v5 prereleases (`:slim` on stable)
+- Dev Container Feature (for existing dev container base images): `ghcr.io/hack-dance/hack/features/hack:1`
 
 Inject `HACK_ENV_SECRET_KEY` from the runtime or secret manager instead of copying
 `.hack.secret.key` into the image.

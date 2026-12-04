@@ -25,6 +25,10 @@ on:
         required: true
       APPLE_TEAM_ID:
         required: true
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
 
 permissions:
   contents: read
@@ -334,3 +338,30 @@ jobs:
         env:
           HACK_PRERELEASE_DESKTOP_ASSETS: ${{ runner.temp }}/desktop
         run: bun scripts/prerelease-plan.ts publish
+
+  publish-images:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-runtime-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      channel: prerelease
+      version: ${{ needs.plan.outputs.version }}
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  publish-devcontainer-feature:
+    if: ${{ inputs.publish }}
+    needs: [plan, publish]
+    uses: ./.github/workflows/publish-devcontainer-feature.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ needs.plan.outputs.source_revision }}
+      push: true

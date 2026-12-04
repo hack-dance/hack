@@ -139,8 +139,11 @@ import {
 } from "./project-env-key-override.ts";
 import { assertProjectEnvLayerPath } from "./project-env-layer-path.ts";
 import {
+  assertEnvLayerProjectDirectory,
+  assertEnvLayerProjectInputFamily,
   assertLegacyProjectDirectory,
   assertLegacyProjectInputFamily,
+  inspectProjectInputsAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -833,10 +836,10 @@ export async function ensureHackDirGitignore(opts: {
   /** Test seam; see {@link HackDirGitignoreWriteAccess}. */
   readonly checkWriteAccess?: HackDirGitignoreWriteAccess;
 }): Promise<HackDirGitignoreEnsureResult> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   // Owner-only write, whatever the umask: Hack never creates a group-writable .hack.
   await ensureDirForWrite(opts.projectDir, 0o755);
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   const options = hackDirGitignoreFileOptions({ projectDir: opts.projectDir });
   const current = await readReplaceablePrivateFile(options);
   const next = mergeHackDirGitignore({ existing: current?.text ?? null });
@@ -1838,6 +1841,21 @@ export async function resolveProjectEnvSelection(opts: {
 }
 
 /** Read the same ordered layers for injection and requested-key disclosure. */
+/**
+ * No layer exists and the caller may fall back to the legacy format. A
+ * native-format project has no legacy env: with no layer yet its env is
+ * empty, as its start resolves it (HACK-2904).
+ */
+async function noProjectEnvLayers(
+  reads: readonly ({ readonly exists?: boolean } | null)[],
+  projectRoot: string
+): Promise<boolean> {
+  return (
+    !reads.some((read) => read?.exists) &&
+    (await inspectProjectInputsAtRoot({ projectRoot })).kind !== "native"
+  );
+}
+
 async function readProjectEnvLayers(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
@@ -1943,7 +1961,7 @@ async function readProjectEnvLayers(opts: {
     localDefaultRead,
     localOverlayRead,
   ];
-  if (!reads.some((read) => read?.exists)) {
+  if (await noProjectEnvLayers(reads, opts.projectRoot)) {
     return null;
   }
   for (const read of reads) {
@@ -2349,8 +2367,8 @@ export async function createProjectEnvOverlay(opts: {
   ) {
     throw new ClosedCliError(PROJECT_ENV_OVERLAY_NAME_INVALID_MESSAGE);
   }
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const path = resolveProjectEnvConfigPath({
     projectDir: opts.projectDir,
     envName: opts.name,
@@ -4034,8 +4052,8 @@ type ProtectionOptions = {
 
 /** Inspect this checkout's layers only; inherited primary layers are not mutation targets. */
 async function protectionLayers(opts: ProtectionOptions) {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const legacyLocal = await isLegacyTrackedLocalOverlay(opts);
   const layers: {
     filePath: string;
@@ -4376,8 +4394,8 @@ export async function mutateProjectEnvLayer(
   readonly filePath: string;
   readonly createdKey: boolean;
 }> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   for (const change of opts.changes) {
     if (!PROJECT_ENV_KEY_PATTERN.test(change.key)) {
       throw new ClosedCliError(ENV_KEY_INVALID_MESSAGE);
@@ -4732,8 +4750,8 @@ export async function hydrateProjectEnvLocalLayer(opts: {
   readonly entries: ReadonlyMap<string, string>;
   readonly secret: boolean;
 }): Promise<ProjectEnvHydrationResult> {
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   for (const key of opts.entries.keys()) {
     if (!PROJECT_ENV_KEY_PATTERN.test(key)) {
       throw new ClosedCliError(ENV_KEY_INVALID_MESSAGE);
@@ -5570,7 +5588,7 @@ async function acquireProjectEnvHydrationLock(opts: {
   // A symlinked or non-directory `.internal` (including a dangling link) is
   // refused as E_PATH_CONFLICT; the lock is never created through it.
   await ensureRealDirectoryForWrite(dirname(opts.lockPath), 0o700);
-  await assertLegacyProjectDirectory({ projectDir: opts.projectDir });
+  await assertEnvLayerProjectDirectory({ projectDir: opts.projectDir });
   try {
     await createPrivateFileExclusive({
       path: opts.lockPath,
@@ -5688,7 +5706,7 @@ async function writeProjectEnvConfigFile(opts: {
       message: "The updated env layer exceeds the config file size limit.",
     });
   }
-  await assertLegacyProjectDirectory({ projectDir: dirname(opts.path) });
+  await assertEnvLayerProjectDirectory({ projectDir: dirname(opts.path) });
   if (opts.machineLocal === true) {
     await assertMachineLocalLayerWriteDestination({
       projectRoot: opts.projectRoot,
@@ -6906,7 +6924,7 @@ export async function ensureProjectEnvSecretKey(opts: {
       "Refusing to create or adopt a project env key file while --key-file or --key-env is given. Run without the override to create one."
     );
   }
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const sharedLocation = await resolveProjectEnvSharedKeyLocation({
     projectRoot: opts.projectRoot,
   });
@@ -6996,7 +7014,7 @@ async function ensureProjectEnvSecretKeyUnlocked(opts: {
   readonly projectRoot: string;
   readonly newKeyFormat?: "v2" | "legacy";
 }): Promise<EnsureProjectEnvSecretKeyResult> {
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const keyPath = resolveProjectEnvKeyPath({ projectRoot: opts.projectRoot });
   const sharedLocation = await resolveProjectEnvSharedKeyLocation({
     projectRoot: opts.projectRoot,
@@ -7143,7 +7161,7 @@ async function writeProjectEnvKeyWithFallback(opts: {
 
   // The ignore entry comes first: if it cannot be written, no key file exists
   // for a retry to pick up unignored.
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   await ensureProjectEnvKeyIgnored({
     projectRoot: opts.projectRoot,
     keyPath: opts.localKeyPath,
@@ -7237,9 +7255,9 @@ async function writeProjectEnvKeyFile(opts: {
   readonly path: string;
   readonly keyText: string;
 }): Promise<string> {
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   await ensureDirForWrite(dirname(opts.path), 0o755);
-  await assertLegacyProjectInputFamily({ projectRoot: opts.projectRoot });
+  await assertEnvLayerProjectInputFamily({ projectRoot: opts.projectRoot });
   const published = await publishPrivateFileExclusive({
     path: opts.path,
     text: `${opts.keyText}\n`,

@@ -39,11 +39,19 @@ If any check fails, report what is missing and carry on with tier 1. Do not
 start an interactive sign-in. If they pass:
 
 ```sh
-hack-next global up --no-interactive
+hack-next config set --global proxy.bind_address 127.0.0.1
+hack-next global install --no-interactive
 hack-next up --detach --no-interactive --json
 hack-next ps
-for i in $(seq 1 60); do hack-next exec <service> -- <one-line health check> && break; sleep 1; done
+ready=no
+for i in $(seq 1 60); do
+  if timeout 10 hack-next exec <service> -- <one-line health check>; then ready=yes; break; fi
+  sleep 1
+done
+echo "ready: $ready"
 ```
 
-On failure read `hack-next logs <service> --compose --no-follow --tail 200`.
+`global install` creates and starts Hack's proxy on loopback; the Install
+script does not, because Docker may not exist there. If `ready` is `no`, read
+`hack-next logs <service> --compose --no-follow --tail 200` and report it.
 Run `hack-next down` only if this task started the stack.

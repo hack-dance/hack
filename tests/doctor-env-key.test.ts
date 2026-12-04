@@ -163,6 +163,23 @@ describe("env key doctor diagnostic", () => {
     ).toBe("legacy");
   });
 
+  test("an empty key file does not hide a malformed key in HACK_ENV_SECRET_KEY", async () => {
+    const root = await tempProject();
+    await writeKey({ path: join(root, KEY_FILE), text: "\n", mode: 0o600 });
+    const text = `hack-env-key-v2:${generatedKey().slice(0, 20)}`;
+    const inspection = await inspect(root, {
+      env: { HACK_ENV_SECRET_KEY: text },
+    });
+    expect(inspection.status).toBe("error");
+    expect(codes(inspection)).toContain("env-key-malformed-v2");
+    expect(inspection.keyFormat).toBeNull();
+    expectValueFree({
+      output: serialized(inspection),
+      root,
+      secrets: [text, text.slice(-20)],
+    });
+  });
+
   test("a malformed v2 key is an error and reports no format", async () => {
     const root = await tempProject();
     const text = `hack-env-key-v2:${generatedKey().slice(0, 20)}`;

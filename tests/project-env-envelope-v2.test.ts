@@ -38,6 +38,8 @@ import {
   type ProjectEnvValueContext,
   projectEnvKeyFormat,
 } from "../src/lib/project-env-envelope.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
+import { createSecretWorktreeFixture } from "./helpers/secret-fixture.ts";
 
 const LIMIT = 1024 * 1024;
 const INVALID = "Invalid secure env value.";
@@ -1024,4 +1026,139 @@ test("no key is created while a layer already holds ciphertext", async () => {
   await expect(
     ensureProjectEnvSecretKey({ projectRoot: project.projectRoot })
   ).rejects.toThrow("already has encrypted env values");
+});
+
+test("no key is created when a layer cannot be read as a layer, whatever its file name's case", async () => {
+  const damagedProject = await createProject();
+  // A damaged layer: it may hold ciphertext under a key this checkout lacks.
+  await writeFile(
+    resolve(damagedProject.projectDir, "hack.env.staging.yaml"),
+    "version: 1\nvalues: [not, a, layer\n"
+  );
+  let message = "";
+  try {
+    await setSecret(damagedProject, { key: "API_TOKEN", value: FIRST_VALUE });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  expect(message).toContain("Refusing to create a project env key");
+  expect(message).toContain("hack.env.staging.yaml");
+  expect(await Bun.file(damagedProject.keyFile).exists()).toBe(false);
+  expect(await Bun.file(basePath(damagedProject)).exists()).toBe(false);
+
+  // A layer whose name differs only in case still counts.
+  const project = await createProject();
+  const legacyKey = randomBytes(32).toString("base64url");
+  await writeFile(
+    resolve(project.projectDir, "HACK.ENV.OTHER.YAML"),
+    YAML.stringify(
+      {
+        version: 1,
+        environment: "other",
+        secretsprovider: "project_key",
+        values: { global: { OLD: { secure: sealV1(legacyKey, OTHER) } } },
+      },
+      null,
+      2
+    )
+  );
+  await expect(
+    setSecret(project, { key: "API_TOKEN", value: FIRST_VALUE })
+  ).rejects.toThrow("already has encrypted env values");
+  expect(await Bun.file(project.keyFile).exists()).toBe(false);
+});
+
+test("`--env local` in git, on an untracked hack.env.local.yaml, seals for the local base role readers select", async () => {
+  // In git the untracked file stays the machine-local base layer whatever its
+  // text says. A write that names it as the overlay `local` must still
+  // produce a value that opens there.
+  const project = await createProject();
+  const init = await runFixtureGit({
+    cwd: project.projectRoot,
+    args: ["init", "--quiet", "-b", "main"],
+  });
+  expect(init.exitCode).toBe(0);
+  await setSecret(project, { key: "PLAIN", value: "visible", secret: false });
+  await setSecret(project, {
+    key: "LOCAL_BASE",
+    value: FIRST_VALUE,
+    local: true,
+  });
+  const localPath = resolveProjectEnvLocalConfigPath({
+    projectDir: project.projectDir,
+    envName: null,
+  });
+  const written = await setSecret(project, {
+    key: "NAMED_OVERLAY",
+    value: OTHER,
+    envName: "local",
+  });
+  expect(written.filePath).toBe(localPath);
+  const config = await resolved(project);
+  expect(config.globalEnv.LOCAL_BASE).toBe(FIRST_VALUE);
+  expect(config.globalEnv.NAMED_OVERLAY).toBe(OTHER);
+});
+
+test("`--env local` outside git makes the file the overlay, and its secret opens as the overlay", async () => {
+  // Outside git the write stamps `environment: local`, which is what makes
+  // hack.env.local.yaml the shared overlay of that name.
+  const project = await createProject();
+  await setSecret(project, { key: "PLAIN", value: "visible", secret: false });
+  await setSecret(project, {
+    key: "NAMED_OVERLAY",
+    value: OTHER,
+    envName: "local",
+  });
+  expect((await resolved(project, "local")).globalEnv.NAMED_OVERLAY).toBe(
+    OTHER
+  );
+  expect((await resolved(project)).globalEnv.NAMED_OVERLAY).toBeUndefined();
+});
+
+test("a linked worktree does not create a key while another checkout holds ciphertext", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "hack-env-v2-worktree-"));
+  roots.add(parent);
+  const fixture = await createSecretWorktreeFixture({
+    parent,
+    home: join(parent, "home"),
+    name: "census",
+  });
+  // The primary's machine-local layer holds an old secret whose key is gone.
+  // The linked worktree would inherit that layer, and a key created there is
+  // shared with the primary.
+  const legacyKey = randomBytes(32).toString("base64url");
+  await writeFile(
+    join(fixture.primaryRoot, ".hack", "hack.env.local.yaml"),
+    YAML.stringify(
+      {
+        version: 1,
+        environment: "default",
+        secretsprovider: "project_key",
+        values: { global: { OLD: { secure: sealV1(legacyKey, OTHER) } } },
+      },
+      null,
+      2
+    )
+  );
+  const linked: Project = {
+    projectRoot: fixture.linkedRoot,
+    projectDir: join(fixture.linkedRoot, ".hack"),
+    keyFile: join(fixture.linkedRoot, PROJECT_ENV_KEY_FILENAME),
+  };
+  let caught: unknown;
+  try {
+    await setSecret(linked, { key: "API_TOKEN", value: FIRST_VALUE });
+  } catch (error) {
+    caught = error;
+  }
+  expect((caught as { code?: string } | undefined)?.code).toBe(
+    "E_ENV_KEY_MISSING"
+  );
+  for (const keyPath of [
+    linked.keyFile,
+    join(fixture.primaryRoot, PROJECT_ENV_KEY_FILENAME),
+    join(fixture.primaryRoot, ".git", PROJECT_ENV_KEY_FILENAME),
+  ]) {
+    expect(await Bun.file(keyPath).exists()).toBe(false);
+  }
 });

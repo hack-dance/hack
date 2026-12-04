@@ -72,6 +72,7 @@ import {
 } from "./fs.ts";
 import { ensureHackGitInfoExclude } from "./git-info-exclude.ts";
 import {
+  listGitWorktrees,
   resolveGitPrimaryWorktreeRoot,
   resolveGitRepositoryIdentity,
   resolveGitWorktreeDir,
@@ -347,37 +348,114 @@ function projectEnvLayerForSecretWrite(
 }
 
 /**
- * Whether any env layer file in this checkout holds an encrypted value. It
- * reads the files as they are and opens nothing; a layer that cannot be read
- * or parsed counts as holding none.
+ * Whether any env layer a new key would serve already holds an encrypted
+ * value. A key lives in a location every checkout of the repository can
+ * read, so this looks at the project in every checkout: the primary, each
+ * linked worktree, and so the local layers a worktree inherits. It opens
+ * nothing.
+ *
+ * It fails closed: a layer file that exists but cannot be read or parsed is a
+ * refusal, because it may hold ciphertext under the key that is missing.
+ * Outside git, or when git cannot list worktrees, a new key is written beside
+ * this checkout only, so only this checkout is inspected.
  */
 async function projectHoldsEnvCiphertext(opts: {
   readonly projectRoot: string;
 }): Promise<boolean> {
-  for (const directory of [HACK_PROJECT_DIR_PRIMARY, HACK_PROJECT_DIR_LEGACY]) {
-    const projectDir = resolve(opts.projectRoot, directory);
-    const names = await readdir(projectDir).catch(() => []);
-    for (const name of names) {
-      if (
-        !(
-          name.startsWith(PROJECT_ENV_CONFIG_FILENAME_PREFIX) &&
-          name.endsWith(PROJECT_ENV_CONFIG_FILENAME_SUFFIX)
-        )
-      ) {
-        continue;
-      }
-      const path = resolve(projectDir, name);
-      const text = await Bun.file(path)
-        .text()
-        .catch(() => null);
-      const read = parseProjectEnvConfigText({
-        path,
-        environment: "default",
-        text,
-      });
-      if (!read.parseError && hasSecretEntries({ config: read.config })) {
+  for (const projectRoot of await projectRootsSharingEnvKey(opts)) {
+    for (const directory of [
+      HACK_PROJECT_DIR_PRIMARY,
+      HACK_PROJECT_DIR_LEGACY,
+    ]) {
+      if (await directoryHoldsEnvCiphertext(resolve(projectRoot, directory))) {
         return true;
       }
+    }
+  }
+  return false;
+}
+
+/** This project's root in each checkout of its repository; itself when not in git. */
+async function projectRootsSharingEnvKey(opts: {
+  readonly projectRoot: string;
+}): Promise<readonly string[]> {
+  const worktrees = await listGitWorktrees({ repoRoot: opts.projectRoot });
+  if (worktrees === null) {
+    return [opts.projectRoot];
+  }
+  const canonical = async (path: string) =>
+    await realpath(path).catch(() => path);
+  const projectRoot = await canonical(opts.projectRoot);
+  let ownRoot: string | null = null;
+  const roots: string[] = [];
+  for (const worktree of worktrees) {
+    const root = await canonical(worktree.path);
+    roots.push(root);
+    if (
+      (projectRoot === root || projectRoot.startsWith(`${root}${sep}`)) &&
+      (ownRoot === null || root.length > ownRoot.length)
+    ) {
+      ownRoot = root;
+    }
+  }
+  if (ownRoot === null) {
+    return [opts.projectRoot];
+  }
+  // A project can sit below the repository root; it does in every checkout.
+  const within = relative(ownRoot, projectRoot);
+  return [...new Set(roots.map((root) => resolve(root, within)))];
+}
+
+function envCiphertextCensusRefusal(path: string): ClosedCliError {
+  return new ClosedCliError(
+    `Refusing to create a project env key: ${path} could not be read or parsed, so Hack cannot tell whether it holds values encrypted under a key this checkout does not have. Fix or remove it, or restore the project's ${PROJECT_ENV_KEY_FILENAME}, and retry; nothing was written.`
+  );
+}
+
+async function directoryHoldsEnvCiphertext(
+  projectDir: string
+): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await readdir(projectDir);
+  } catch (error: unknown) {
+    if (
+      isRecord(error) &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    ) {
+      return false;
+    }
+    throw envCiphertextCensusRefusal(projectDir);
+  }
+  for (const name of names) {
+    // Compared without case: a case-insensitive file system reaches
+    // `HACK.ENV.DEFAULT.YAML` through the name Hack reads.
+    const lower = name.toLowerCase();
+    if (
+      !(
+        lower.startsWith(PROJECT_ENV_CONFIG_FILENAME_PREFIX) &&
+        lower.endsWith(PROJECT_ENV_CONFIG_FILENAME_SUFFIX)
+      )
+    ) {
+      continue;
+    }
+    const path = resolve(projectDir, name);
+    let text: string;
+    try {
+      text = await Bun.file(path).text();
+    } catch {
+      throw envCiphertextCensusRefusal(path);
+    }
+    const read = parseProjectEnvConfigText({
+      path,
+      environment: "default",
+      text,
+    });
+    if (read.parseError !== undefined) {
+      throw envCiphertextCensusRefusal(path);
+    }
+    if (hasSecretEntries({ config: read.config })) {
+      return true;
     }
   }
   return false;
@@ -4065,11 +4143,31 @@ async function mutateLockedProjectEnvLayer(
   ) {
     throw new AtomicWriteConflictError();
   }
+  // The label is the role readers select this file with once it is written.
+  // `--env local` names `hack.env.local.yaml`. In git that file is the shared
+  // overlay only when it is tracked; untracked, it stays the machine-local
+  // base layer whatever its text says. Outside git this write stamps
+  // `environment: local`, which makes it the overlay.
+  const namesSharedLocalOverlay =
+    opts.local !== true &&
+    opts.envName === PROJECT_ENV_LOCAL_SEGMENT &&
+    filePath ===
+      resolveProjectEnvLocalConfigPath({
+        projectDir: opts.projectDir,
+        envName: null,
+      });
+  const selectedAsLocal =
+    opts.local === true ||
+    (namesSharedLocalOverlay &&
+      (await isGitTrackedProjectEnvPath({
+        projectRoot: opts.projectRoot,
+        path: filePath,
+      })) === false);
   const { read, text } = await readProjectEnvLayerForMutation({
     projectRoot: opts.projectRoot,
     path: filePath,
     environment: opts.envName ?? "default",
-    local: opts.local === true,
+    local: selectedAsLocal,
     noFollow: opts.expected !== undefined,
     maxBytes: opts.maxBytes,
   });

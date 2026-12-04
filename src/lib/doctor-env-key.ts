@@ -665,22 +665,25 @@ export async function inspectProjectEnvKey(
     ...(await inspectPublicArtifactCopies({ projectRoot: opts.projectRoot }))
   );
 
-  // The variable is the last key source, used when no file supplied a key.
+  // The variable is the last key source. Discovery reaches it when no file
+  // supplied a key, which includes a key file that exists but is empty.
   if (keyFormat === undefined) {
     const envKey = opts.env[ENV_KEY_ENV_NAME]?.trim() ?? "";
     if (envKey.length > 0) {
-      keyFormat = envKeyFormat(envKey);
-    }
-  }
-  if (!anyPresent) {
-    const envKey = opts.env[ENV_KEY_ENV_NAME]?.trim() ?? "";
-    if (envKey.length > 0) {
       anyPresent = true;
+      keyFormat = envKeyFormat(envKey);
       const strength = classifyEnvKeyText(envKey);
-      if (strength) {
+      if (strength === "env-key-malformed-v2") {
         findings.push({
           code: strength,
-          status: strength === "env-key-malformed-v2" ? "error" : "warn",
+          status: "error",
+          subject: `$${ENV_KEY_ENV_NAME}`,
+          remedy: `set ${ENV_KEY_ENV_NAME} to the project's complete key; the value starts with the v2 prefix but is not a complete v2 key.`,
+        });
+      } else if (strength) {
+        findings.push({
+          code: strength,
+          status: "warn",
           subject: `$${ENV_KEY_ENV_NAME}`,
           remedy: `keep the current value somewhere private until every secret is re-added, set ${ENV_KEY_ENV_NAME} to a 256-bit key such as the output of 'openssl rand -base64 32', then ${READD_SECRET}.`,
         });

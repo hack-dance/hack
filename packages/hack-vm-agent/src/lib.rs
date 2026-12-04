@@ -1,6 +1,7 @@
 //! Guest agent library implementing v1 job supervision and the full v2 control plane
-//! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`).
+//! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`, `CAP_CONTAINER`).
 pub mod bootstrap;
+pub mod container;
 pub mod daemon;
 pub mod fs_notify;
 pub mod jobs;
@@ -10,6 +11,7 @@ pub mod sockets;
 pub mod system;
 
 use bootstrap::{BootstrapOps, OsBootstrap};
+use container::{ContainerOps, ContainerRunInput, OsContainerRuntime};
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
 use hack_vm_protocol::{
@@ -65,6 +67,7 @@ pub struct Agent {
     shutdown: AtomicBool,
     system: Arc<dyn SystemOps>,
     bootstrap: Arc<dyn BootstrapOps>,
+    containers: Arc<dyn ContainerOps>,
     daemons: DaemonManager,
     sockets: SocketManager,
     fs_notify: Arc<dyn FsNotifyOps>,
@@ -75,7 +78,7 @@ impl Agent {
     /// Construct an agent with explicit guest identity and injectable [`SystemOps`].
     ///
     /// Other v2 capability boundaries default to their production OS implementations and can
-    /// be overridden with [`Self::with_bootstrap`], [`Self::with_daemons`],
+    /// be overridden with [`Self::with_bootstrap`], [`Self::with_containers`], [`Self::with_daemons`],
     /// [`Self::with_sockets`], and [`Self::with_fs_notify`].
     pub fn new(
         boot: String,
@@ -93,6 +96,7 @@ impl Agent {
             shutdown: AtomicBool::new(false),
             system,
             bootstrap: Arc::new(OsBootstrap),
+            containers: Arc::new(OsContainerRuntime),
             daemons: DaemonManager::new(Arc::new(OsDaemonOps)),
             sockets: SocketManager::new(Arc::new(OsSocketOps)),
             fs_notify: Arc::new(OsFsNotify::new(proc_root)),
@@ -103,6 +107,12 @@ impl Agent {
     /// Override the [`BootstrapOps`] boundary (for tests or custom guest layouts).
     pub fn with_bootstrap(mut self, bootstrap: Arc<dyn BootstrapOps>) -> Self {
         self.bootstrap = bootstrap;
+        self
+    }
+
+    /// Override the [`ContainerOps`] boundary (for tests or non-Linux hosts).
+    pub fn with_containers(mut self, containers: Arc<dyn ContainerOps>) -> Self {
+        self.containers = containers;
         self
     }
 
@@ -207,6 +217,12 @@ impl Agent {
                     *compact,
                 );
             }
+            MemoryTrim {
+                drop_caches,
+                compact_memory,
+            } => {
+                return memory::trim_memory(self.system.as_ref(), *drop_caches, *compact_memory);
+            }
             Shutdown { sync_first } => {
                 return power::prepare_shutdown(self.system.as_ref(), *sync_first);
             }
@@ -286,6 +302,34 @@ impl Agent {
                     &self.mounts,
                     mount_tag,
                     paths,
+                );
+            }
+            ContainerRun { .. } => {
+                let Request::ContainerRun {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_bytes,
+                    timeout_ms,
+                    max_output_bytes,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_run(
+                    self.containers.as_ref(),
+                    ContainerRunInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_bytes,
+                        timeout_ms,
+                        max_output_bytes,
+                    },
                 );
             }
             Hello { .. } => return Response::Invalid {},
@@ -900,13 +944,13 @@ pub fn read_bounded_guest_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Best-effort early mount of `/proc`, `/sys`, `/dev`, `/run`, and `/tmp` when
+/// Best-effort early mount of `/proc`, `/sys`, `/sys/fs/cgroup`, `/dev`, `/run`, and `/tmp` when
 /// running as PID 1 (`/init`) inside a minimal Linux microVM rootfs.
 #[cfg(target_os = "linux")]
 pub fn mount_pid1_filesystems() {
     use std::ffi::CStr;
 
-    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 5] = [
+    let specs: [(&CStr, &CStr, &CStr, libc::c_ulong); 6] = [
         (
             c"proc",
             c"/proc",
@@ -917,6 +961,12 @@ pub fn mount_pid1_filesystems() {
             c"sysfs",
             c"/sys",
             c"sysfs",
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+        ),
+        (
+            c"cgroup2",
+            c"/sys/fs/cgroup",
+            c"cgroup2",
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         ),
         (c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID),

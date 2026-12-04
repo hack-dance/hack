@@ -512,9 +512,16 @@ fn v2_capabilities_version_negotiation_and_bounds() {
 
 #[test]
 fn v2_control_plane_roundtrip_and_required_capabilities() {
+    assert_eq!(CAP_CONTAINER, 1 << 6);
     assert_eq!(
         ALL_CAPABILITIES,
-        CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY
+        CAP_BOOTSTRAP
+            | CAP_DAEMON
+            | CAP_SOCKETS
+            | CAP_MEMORY
+            | CAP_POWER
+            | CAP_FS_NOTIFY
+            | CAP_CONTAINER
     );
 
     let requests = [
@@ -1055,5 +1062,209 @@ fn mount_disk_wire_roundtrip_and_refusals() {
             Err(Error::Invalid)
         );
     }
+}
+
+#[test]
+fn container_run_and_memory_trim_wire_roundtrip_and_refusals() {
+    let run_some = Request::ContainerRun {
+        id: "ctr-alpine_01".into(),
+        erofs_devices: vec!["/dev/vda".into(), "/dev/vdb".into()],
+        argv: vec!["/bin/sh".into(), "-c".into(), "echo hello".into()],
+        env: vec!["PATH=/bin:/usr/bin".into(), "FOO=bar=baz".into()],
+        workdir: "/app".into(),
+        memory_max_bytes: Some(128 * 1024 * 1024),
+        timeout_ms: 15_000,
+        max_output_bytes: 32_768,
+    };
+    assert_eq!(run_some.required_capability(), CAP_CONTAINER);
+    assert_eq!(format!("{run_some:?}"), "ContainerRun");
+    let wire_some = encoded(&run_some);
+    assert_eq!(wire_some[4], 1);
+    assert_eq!(wire_some[5], 25);
+    check(run_some);
+
+    let run_none = Request::ContainerRun {
+        id: "ctr_minimal".into(),
+        erofs_devices: vec!["/dev/vdz".into()],
+        argv: vec!["/bin/true".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 1,
+        max_output_bytes: 0,
+    };
+    check(run_none);
+
+    let run_result = Response::ContainerRunResult {
+        id: "ctr-alpine_01".into(),
+        exit_code: 0,
+        stdout: "hello\n".into(),
+        stderr: "".into(),
+        erofs_mount_us: 410,
+        overlay_mount_us: 230,
+        exec_us: 1_850,
+        total_us: 2_900,
+    };
+    assert_eq!(format!("{run_result:?}"), "ContainerRunResult");
+    let wire_res = encoded(&run_result);
+    assert_eq!(wire_res[4], 2);
+    assert_eq!(wire_res[5], 24);
+    check(run_result);
+
+    // Negative / signaled exit code is also representable within -128..=255.
+    check(Response::ContainerRunResult {
+        id: "ctr-sig".into(),
+        exit_code: -9,
+        stdout: String::new(),
+        stderr: "killed\n".into(),
+        erofs_mount_us: 100,
+        overlay_mount_us: 100,
+        exec_us: 5000,
+        total_us: 5300,
+    });
+
+    let trim_req = Request::MemoryTrim {
+        drop_caches: true,
+        compact_memory: false,
+    };
+    assert_eq!(trim_req.required_capability(), CAP_MEMORY);
+    assert_eq!(format!("{trim_req:?}"), "MemoryTrim");
+    let wire_trim = encoded(&trim_req);
+    assert_eq!(wire_trim[4], 1);
+    assert_eq!(wire_trim[5], 26);
+    check(trim_req);
+
+    let trim_res = Response::MemoryTrimResult {
+        before_available_kb: 1_500_000,
+        after_available_kb: 1_750_000,
+        before_cached_kb: 300_000,
+        after_cached_kb: 50_000,
+        elapsed_us: 1_234,
+    };
+    assert_eq!(format!("{trim_res:?}"), "MemoryTrimResult");
+    let wire_trim_res = encoded(&trim_res);
+    assert_eq!(wire_trim_res[4], 2);
+    assert_eq!(wire_trim_res[5], 25);
+    check(trim_res);
+
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    let valid = || Request::ContainerRun {
+        id: "ok-1".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/true".into()],
+        env: vec!["A=1".into()],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 5_000,
+        max_output_bytes: 16_384,
+    };
+
+    // Invalid IDs.
+    for bad_id in ["", "../escape", "a/b", "has space", "bad.dot", "nul\0id"] {
+        let mut req = valid();
+        if let Request::ContainerRun { id, .. } = &mut req {
+            *id = bad_id.into();
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+    let mut long_id = valid();
+    if let Request::ContainerRun { id, .. } = &mut long_id {
+        *id = "a".repeat(65);
+    }
+    refuses_req(&long_id, Error::Size);
+
+    // Invalid EROFS device lists.
+    let mut empty_devs = valid();
+    if let Request::ContainerRun { erofs_devices, .. } = &mut empty_devs {
+        *erofs_devices = vec![];
+    }
+    refuses_req(&empty_devs, Error::Invalid);
+
+    for bad_dev in [
+        "",
+        "/dev/vd",
+        "/dev/vd1",
+        "/dev/vda1",
+        "/dev/vdA",
+        "/dev/sda",
+        "/etc/passwd",
+        "/dev/vda\0",
+    ] {
+        let mut req = valid();
+        if let Request::ContainerRun { erofs_devices, .. } = &mut req {
+            *erofs_devices = vec![bad_dev.into()];
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    // Invalid argv, env, workdir, timeout_ms, max_output_bytes.
+    let mut empty_argv = valid();
+    if let Request::ContainerRun { argv, .. } = &mut empty_argv {
+        *argv = vec![];
+    }
+    refuses_req(&empty_argv, Error::Invalid);
+
+    for bad_env in ["NO_EQUALS", "=emptykey", "A\0=1"] {
+        let mut req = valid();
+        if let Request::ContainerRun { env, .. } = &mut req {
+            *env = vec![bad_env.into()];
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    for bad_wd in ["relative", "/a/../b", "/bad\nline"] {
+        let mut req = valid();
+        if let Request::ContainerRun { workdir, .. } = &mut req {
+            *workdir = bad_wd.into();
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    for bad_timeout in [0u32, 600_001] {
+        let mut req = valid();
+        if let Request::ContainerRun { timeout_ms, .. } = &mut req {
+            *timeout_ms = bad_timeout;
+        }
+        refuses_req(&req, Error::Invalid);
+    }
+
+    let mut huge_out = valid();
+    if let Request::ContainerRun {
+        max_output_bytes, ..
+    } = &mut huge_out
+    {
+        *max_output_bytes = (MAX_FRAME as u32) + 1;
+    }
+    refuses_req(&huge_out, Error::Invalid);
+
+    // Corrupt OptU64 tag byte on the wire (2 instead of 0/1) and verify decode rejects cleanly.
+    let mut raw = encoded(&Request::ContainerRun {
+        id: "ok".into(),
+        erofs_devices: vec!["/dev/vda".into()],
+        argv: vec!["/bin/sh".into()],
+        env: vec![],
+        workdir: "/".into(),
+        memory_max_bytes: None,
+        timeout_ms: 1_000,
+        max_output_bytes: 1_024,
+    });
+    // Last 9 bytes are: OptU64(1 byte = 0) + timeout_ms(4 bytes) + max_output_bytes(4 bytes).
+    let opt_idx = raw.len() - 9;
+    assert_eq!(raw[opt_idx], 0);
+    raw[opt_idx] = 2;
+    assert_eq!(read_frame::<Request>(&raw[..]), Err(Error::Invalid));
+
+    // Corrupt MemoryTrim flag byte on the wire.
+    let mut bad_trim = encoded(&Request::MemoryTrim {
+        drop_caches: true,
+        compact_memory: true,
+    });
+    bad_trim[11] = 2;
+    assert_eq!(read_frame::<Request>(&bad_trim[..]), Err(Error::Invalid));
 }
 

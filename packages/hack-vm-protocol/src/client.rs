@@ -165,6 +165,63 @@ pub struct SocketReady {
     pub mode: u32,
 }
 
+/// Parameters for executing an isolated container directly inside the guest (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRunSpec {
+    /// Bounded container execution identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    pub erofs_devices: Vec<String>,
+    /// Container program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Container environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` limit in bytes.
+    pub memory_max_bytes: Option<u64>,
+    /// Execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+    /// Maximum captured bytes per stdout/stderr stream.
+    pub max_output_bytes: u32,
+}
+
+/// Outcome returned by `Session::container_run` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerRunResult {
+    /// Container execution identifier echoed from the request.
+    pub id: String,
+    /// Observed exit code (`0..=255` or negative signal/error status).
+    pub exit_code: i32,
+    /// Bounded captured UTF-8 standard output.
+    pub stdout: String,
+    /// Bounded captured UTF-8 standard error.
+    pub stderr: String,
+    /// Microseconds spent mounting EROFS block layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent setting up tmpfs and OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Microseconds spent running the isolated container process.
+    pub exec_us: u64,
+    /// Total microseconds spent inside the guest agent including cleanup.
+    pub total_us: u64,
+}
+
+/// Outcome returned by `Session::memory_trim` (`CAP_MEMORY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryTrimResult {
+    /// Guest `MemAvailable` in KiB before trimming.
+    pub before_available_kb: u64,
+    /// Guest `MemAvailable` in KiB after trimming.
+    pub after_available_kb: u64,
+    /// Guest `Cached` memory in KiB before trimming.
+    pub before_cached_kb: u64,
+    /// Guest `Cached` memory in KiB after trimming.
+    pub after_cached_kb: u64,
+    /// Elapsed microseconds spent trimming guest memory.
+    pub elapsed_us: u64,
+}
+
 /// Host-side command transport. Each call uses a new channel on the session.
 pub trait GuestClient {
     /// Submit one command and collect its final response.
@@ -546,6 +603,75 @@ impl<'a> Session<'a> {
             _ => Err(Error::Invalid),
         }
     }
+    /// Update the per-command exchange timeout for subsequent RPCs on this session.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout;
+    }
+
+    /// Execute an isolated container directly inside the guest on EROFS + OverlayFS (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_run(&mut self, spec: ContainerRunSpec) -> Result<ContainerRunResult, Error> {
+        let req = Request::ContainerRun {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_bytes: spec.memory_max_bytes,
+            timeout_ms: spec.timeout_ms,
+            max_output_bytes: spec.max_output_bytes,
+        };
+        match self.execute(&req)? {
+            Response::ContainerRunResult {
+                id,
+                exit_code,
+                stdout,
+                stderr,
+                erofs_mount_us,
+                overlay_mount_us,
+                exec_us,
+                total_us,
+            } => Ok(ContainerRunResult {
+                id,
+                exit_code,
+                stdout,
+                stderr,
+                erofs_mount_us,
+                overlay_mount_us,
+                exec_us,
+                total_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Trim guest page cache and/or compact memory, returning before/after KiB counters and elapsed microseconds (`CAP_MEMORY`).
+    /// Returns `Error::Invalid` before sending if `CAP_MEMORY` was not negotiated.
+    pub fn memory_trim(
+        &mut self,
+        drop_caches: bool,
+        compact_memory: bool,
+    ) -> Result<MemoryTrimResult, Error> {
+        match self.execute(&Request::MemoryTrim {
+            drop_caches,
+            compact_memory,
+        })? {
+            Response::MemoryTrimResult {
+                before_available_kb,
+                after_available_kb,
+                before_cached_kb,
+                after_cached_kb,
+                elapsed_us,
+            } => Ok(MemoryTrimResult {
+                before_available_kb,
+                after_available_kb,
+                before_cached_kb,
+                after_cached_kb,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 impl GuestClient for Session<'_> {
     fn execute(&mut self, req: &Request) -> Result<Response, Error> {
@@ -564,6 +690,7 @@ impl GuestClient for Session<'_> {
             | Request::List {}
             | Request::MemoryStats {}
             | Request::MemoryReclaim { .. }
+            | Request::MemoryTrim { .. }
             | Request::Shutdown { .. }
             | Request::SyncClock { .. }
             | Request::ConfigureMount { .. }
@@ -577,7 +704,8 @@ impl GuestClient for Session<'_> {
             | Request::ExposeUnixSocket { .. }
             | Request::MountUnixSocket { .. }
             | Request::RemoveSocket { .. }
-            | Request::InvalidatePaths { .. } => None,
+            | Request::InvalidatePaths { .. }
+            | Request::ContainerRun { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

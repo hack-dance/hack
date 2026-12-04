@@ -1,8 +1,9 @@
 //! End-to-end UnixStream socketpair integration tests for the full v2 control plane
-//! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`).
+//! (`CAP_BOOTSTRAP`, `CAP_DAEMON`, `CAP_SOCKETS`, `CAP_MEMORY`, `CAP_POWER`, `CAP_FS_NOTIFY`, `CAP_CONTAINER`).
 use hack_vm_agent::{
     AGENT_CAPABILITIES, Agent,
     bootstrap::{BootstrapOps, atomic_write_file, format_rosetta_registration},
+    container::{ContainerOps, ContainerRunInput, ContainerRunOutcome},
     daemon::{DaemonOps, DaemonProcess, OsDaemonProcess},
     fs_notify::OsFsNotify,
     serve_connection, serve_listener,
@@ -10,9 +11,9 @@ use hack_vm_agent::{
     system::SystemOps,
 };
 use hack_vm_protocol::{
-    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
-    DaemonKind, DaemonLifecycle, Error, Request, Response,
-    client::{DaemonState, GuestClient, Session, SocketReady},
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY,
+    CAP_POWER, CAP_SOCKETS, DaemonKind, DaemonLifecycle, Error, Request, Response,
+    client::{ContainerRunSpec, DaemonState, GuestClient, Session, SocketReady},
     read_frame, write_frame,
 };
 use std::{
@@ -534,6 +535,16 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 mount_tag: "ws".into(),
                 paths: vec!["a".into()],
             },
+            Request::ContainerRun {
+                id: "denied-ctr".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_bytes: None,
+                timeout_ms: 1_000,
+                max_output_bytes: 1_024,
+            },
         ];
         for (idx, req) in forbidden.iter().enumerate() {
             let chan = (idx as u32) + 1;
@@ -554,7 +565,13 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
 
     // Confirm no stray capability bit constants were mis-matched.
     assert_eq!(
-        CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY,
+        CAP_BOOTSTRAP
+            | CAP_DAEMON
+            | CAP_SOCKETS
+            | CAP_MEMORY
+            | CAP_POWER
+            | CAP_FS_NOTIFY
+            | CAP_CONTAINER,
         ALL_CAPABILITIES
     );
 
@@ -591,4 +608,83 @@ fn local_invalid_socket_mode_and_traversal_rejected_before_reaching_agent() {
     session.shutdown(false).unwrap();
     drop(client_stream);
     server_thread.join().unwrap();
+}
+
+#[test]
+fn container_run_and_memory_trim_end_to_end() {
+    struct MockContainerRuntime {
+        runs: Mutex<Vec<ContainerRunInput>>,
+    }
+    impl ContainerOps for MockContainerRuntime {
+        fn run_container(&self, input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            self.runs.lock().unwrap().push(input.clone());
+            Ok(ContainerRunOutcome {
+                exit_code: 0,
+                stdout: format!("ran {} in {}\n", input.argv.join(" "), input.workdir)
+                    .into_bytes(),
+                stderr: Vec::new(),
+                erofs_mount_us: 450,
+                overlay_mount_us: 210,
+                exec_us: 900,
+                total_us: 1_700,
+            })
+        }
+    }
+
+    let env = TestEnv::new("container-trim");
+    fs::create_dir_all(env.proc_root.join("sys/vm")).unwrap();
+    fs::write(env.proc_root.join("sys/vm/drop_caches"), "").unwrap();
+    fs::write(env.proc_root.join("sys/vm/compact_memory"), "").unwrap();
+    let runtime = Arc::new(MockContainerRuntime {
+        runs: Mutex::new(Vec::new()),
+    });
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_containers(runtime.clone()),
+    );
+
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::ready(&client_stream, Duration::from_secs(2)).unwrap();
+    assert!(session.has_capability(CAP_CONTAINER));
+    assert!(session.has_capability(CAP_MEMORY));
+
+    let res = session
+        .container_run(ContainerRunSpec {
+            id: "ctr-0".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/echo".into(), "hello".into()],
+            env: vec!["FOO=bar".into()],
+            workdir: "/app".into(),
+            memory_max_bytes: Some(128 * 1024 * 1024),
+            timeout_ms: 5_000,
+            max_output_bytes: 16_384,
+        })
+        .unwrap();
+    assert_eq!(res.id, "ctr-0");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.stdout, "ran /bin/echo hello in /app\n");
+    assert_eq!(res.erofs_mount_us, 450);
+    assert_eq!(res.overlay_mount_us, 210);
+    assert_eq!(res.exec_us, 900);
+    assert_eq!(res.total_us, 1_700);
+
+    let trim = session.memory_trim(true, true).unwrap();
+    assert_eq!(trim.before_available_kb, trim.after_available_kb);
+    assert_eq!(
+        fs::read_to_string(env.proc_root.join("sys/vm/drop_caches")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(
+        fs::read_to_string(env.proc_root.join("sys/vm/compact_memory")).unwrap(),
+        "1\n"
+    );
+
+    session.shutdown(false).unwrap();
+    drop(client_stream);
+    server_thread.join().unwrap();
+    assert_eq!(runtime.runs.lock().unwrap().len(), 1);
 }

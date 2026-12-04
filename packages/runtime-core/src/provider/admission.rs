@@ -219,22 +219,47 @@ struct HostProbeObservation {
     thermal_normal: bool,
 }
 
-/// Observe host VM counters, memory pressure, and thermal status concurrently
-/// through Apple's bounded platform subprocesses.
-///
-/// Running all three probes in `std::thread::scope` via [`run`] keeps total
-/// wall-clock latency to the slowest single probe (~15 ms steady state, strictly
-/// capped at `timeout`) while guaranteeing every overdue child is killed and
-/// reaped and every scoped worker joins before returning.
-fn observe_host_probes_with(
-    mut commands: HostProbeCommands,
-    timeout: Duration,
-    include_cache_headroom: bool,
-) -> Result<HostProbeObservation, CandidateError> {
-    let (vm_text, pressure_text, thermal_text) = std::thread::scope(|scope| {
-        let vm_handle = scope.spawn(|| run(&mut commands.vm_stat, timeout));
-        let pressure_handle = scope.spawn(|| run(&mut commands.pressure, timeout));
-        let thermal_handle = scope.spawn(|| run(&mut commands.thermal, timeout));
+type ProbeTask<'a> = Box<dyn FnOnce() -> Result<String, CandidateError> + Send + 'a>;
+
+fn run_three_probes_with<F1, F2, F3, S>(
+    vm: F1,
+    pressure: F2,
+    thermal: F3,
+    mut spawn_worker: S,
+) -> Result<(String, String, String), CandidateError>
+where
+    F1: FnOnce() -> Result<String, CandidateError> + Send,
+    F2: FnOnce() -> Result<String, CandidateError> + Send,
+    F3: FnOnce() -> Result<String, CandidateError>,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        &'static str,
+        ProbeTask<'env>,
+    ) -> std::io::Result<
+        std::thread::ScopedJoinHandle<'scope, Result<String, CandidateError>>,
+    >,
+{
+    std::thread::scope(|scope| {
+        let vm_handle = spawn_worker(scope, "hack-admission-vm", Box::new(vm)).map_err(|_| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot start host VM probe worker.",
+            )
+        })?;
+        let pressure_handle =
+            match spawn_worker(scope, "hack-admission-pressure", Box::new(pressure)) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    // Always settle the already-running worker before returning so no
+                    // scoped work outlives the error boundary.
+                    let _ = vm_handle.join();
+                    return Err(CandidateError::new(
+                        "admission_unavailable",
+                        "Cannot start host memory-pressure probe worker.",
+                    ));
+                }
+            };
+        let thermal_res = thermal();
         let vm_res = vm_handle.join().unwrap_or_else(|_| {
             Err(CandidateError::new(
                 "admission_unavailable",
@@ -247,17 +272,34 @@ fn observe_host_probes_with(
                 "Host memory-pressure probe worker terminated unexpectedly.",
             ))
         });
-        let thermal_res = thermal_handle.join().unwrap_or_else(|_| {
-            Err(CandidateError::new(
-                "admission_unavailable",
-                "Host thermal probe worker terminated unexpectedly.",
-            ))
-        });
-        (vm_res, pressure_res, thermal_res)
-    });
-    let vm = VmSnapshot::parse_vm_stat(&vm_text?, include_cache_headroom)?;
-    let memory_pressure = MemoryPressure::parse(&pressure_text?);
-    let thermal_ok = thermal_normal(&thermal_text?);
+        Ok((vm_res?, pressure_res?, thermal_res?))
+    })
+}
+
+/// Observe host VM counters, memory pressure, and thermal status concurrently
+/// through Apple's bounded platform subprocesses.
+///
+/// Each probe runs via [`run`] with a per-probe `timeout` budget starting once
+/// its child is spawned; total caller latency also includes spawn overhead and
+/// kill/reap settlement on timeout. Running `vm_stat` and `sysctl` on fallible
+/// scoped workers alongside `pmset` on the caller thread overlaps the three
+/// subprocesses (~15 ms steady state on Apple Silicon) while guaranteeing every
+/// overdue child is killed and reaped and every started worker joins before
+/// returning.
+fn observe_host_probes_with(
+    mut commands: HostProbeCommands,
+    timeout: Duration,
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    let (vm_text, pressure_text, thermal_text) = run_three_probes_with(
+        || run(&mut commands.vm_stat, timeout),
+        || run(&mut commands.pressure, timeout),
+        || run(&mut commands.thermal, timeout),
+        |scope, name, task| std::thread::Builder::new().name(name.into()).spawn_scoped(scope, task),
+    )?;
+    let vm = VmSnapshot::parse_vm_stat(&vm_text, include_cache_headroom)?;
+    let memory_pressure = MemoryPressure::parse(&pressure_text);
+    let thermal_ok = thermal_normal(&thermal_text);
     Ok(HostProbeObservation {
         vm,
         memory_pressure,
@@ -1245,7 +1287,7 @@ mod tests {
             let mut hanging = clean_command(Path::new("/bin/sh"));
             hanging.args([
                 "-c",
-                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30",
+                "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30",
                 "sh",
                 pid_file.to_str().unwrap(),
             ]);
@@ -1263,32 +1305,90 @@ mod tests {
                 }
             };
             let started = std::time::Instant::now();
-            let err = operating_sample_with(commands, Duration::from_millis(250)).unwrap_err();
+            let err = operating_sample_with(commands, Duration::from_millis(500)).unwrap_err();
             assert_eq!(
                 err.code, "provider_timeout_uncertain",
                 "{label} timeout must report provider_timeout_uncertain"
             );
             assert!(
-                started.elapsed() < Duration::from_secs(2),
+                started.elapsed() < Duration::from_secs(3),
                 "{label} timeout exceeded bounded wall clock: {:?}",
                 started.elapsed()
             );
-            if let Ok(text) = std::fs::read_to_string(&pid_file)
-                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
-            {
-                // SAFETY: signal 0 only probes whether the PID still exists.
-                let alive = unsafe { libc::kill(pid, 0) };
-                assert_eq!(
-                    alive, -1,
-                    "{label} probe child {pid} must be killed and reaped before returning"
-                );
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::ESRCH),
-                    "{label} probe child {pid} must not remain live or zombie"
-                );
-            }
+            let pid_text = std::fs::read_to_string(&pid_file)
+                .unwrap_or_else(|e| panic!("{label} probe did not record its pid marker: {e}"));
+            let pid = pid_text.trim().parse::<libc::pid_t>().unwrap_or_else(|e| {
+                panic!("{label} probe recorded invalid pid marker {pid_text:?}: {e}")
+            });
+            // SAFETY: signal 0 only probes whether the PID still exists.
+            let alive = unsafe { libc::kill(pid, 0) };
+            assert_eq!(
+                alive, -1,
+                "{label} probe child {pid} must be killed and reaped before returning"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "{label} probe child {pid} must not remain live or zombie"
+            );
         }
+    }
+
+    #[test]
+    fn failed_worker_creation_returns_error_and_settles_started_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Failure spawning the first worker returns admission_unavailable without panicking.
+        let thermal_ran = AtomicBool::new(false);
+        let err = run_three_probes_with(
+            || Ok("vm".to_string()),
+            || Ok("pressure".to_string()),
+            || {
+                thermal_ran.store(true, Ordering::SeqCst);
+                Ok("thermal".to_string())
+            },
+            |_scope, _name, _task| {
+                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "admission_unavailable");
+        assert!(!thermal_ran.load(Ordering::SeqCst));
+
+        // Failure spawning the second worker settles the already-running first worker
+        // before returning admission_unavailable, and does not run the third probe.
+        let vm_settled = AtomicBool::new(false);
+        let thermal_ran_second = AtomicBool::new(false);
+        let mut spawn_calls = 0usize;
+        let err = run_three_probes_with(
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                vm_settled.store(true, Ordering::SeqCst);
+                Ok("vm".to_string())
+            },
+            || Ok("pressure".to_string()),
+            || {
+                thermal_ran_second.store(true, Ordering::SeqCst);
+                Ok("thermal".to_string())
+            },
+            |scope, name, task| {
+                spawn_calls += 1;
+                if spawn_calls == 1 {
+                    std::thread::Builder::new()
+                        .name(name.into())
+                        .spawn_scoped(scope, task)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "admission_unavailable");
+        assert!(
+            vm_settled.load(Ordering::SeqCst),
+            "first worker must settle before returning on second worker spawn failure"
+        );
+        assert!(!thermal_ran_second.load(Ordering::SeqCst));
     }
 
     #[cfg(target_os = "macos")]

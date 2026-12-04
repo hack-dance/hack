@@ -343,32 +343,58 @@ fn clean_stopped_owner_pending_write_during_observation_refuses_with_missing_hom
 fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
     let base = crate::private_test_root(&std::env::temp_dir(), "hack-pub-live-alias");
     let candidate = Candidate::discover(&base).unwrap();
-    let unique = format!(
-        "{:08x}{:04x}",
-        std::process::id(),
-        (system_now_nanos().unwrap_or(1) as u16) ^ 0x5a5a
-    );
-    let owner_token = format!("{unique}{}", "b".repeat(20));
     let smolvm_dir = candidate.state_root.join("run/smolvm");
     let home_dir = smolvm_dir.join("home");
     state::private_directory(&smolvm_dir).unwrap();
     state::private_directory(&home_dir).unwrap();
-    let short_home = PathBuf::from(format!("/private/tmp/hkl-{unique}"));
-    let _ = fs::remove_file(&short_home);
-    symlink(&home_dir, &short_home).unwrap();
+
+    // Create the temporary alias exclusively so we never touch an existing
+    // entry, retrying with a fresh random suffix on collision.
+    let mut created: Option<(String, PathBuf, (u64, u64))> = None;
+    for _ in 0..8 {
+        let mut bytes = [0_u8; 6];
+        File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        let unique: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let candidate_path = PathBuf::from(format!("/private/tmp/hkl-{unique}"));
+        match symlink(&home_dir, &candidate_path) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&candidate_path).unwrap();
+                created = Some((unique, candidate_path, (meta.dev(), meta.ino())));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("failed to create test alias: {err}"),
+        }
+    }
+    let (unique, short_home, alias_id) =
+        created.expect("failed to allocate unique test short_home alias");
+    let owner_token = format!("{unique}{}", "b".repeat(20));
+
     struct Cleanup {
         base: PathBuf,
         short_home: PathBuf,
+        alias_id: (u64, u64),
     }
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = fs::remove_file(&self.short_home);
+            // Only remove short_home if it is still the exact symlink created
+            // by this fixture (never an unrelated replacement).
+            if let Ok(meta) = fs::symlink_metadata(&self.short_home)
+                && meta.file_type().is_symlink()
+                && (meta.dev(), meta.ino()) == self.alias_id
+            {
+                let _ = fs::remove_file(&self.short_home);
+            }
             let _ = fs::remove_dir_all(&self.base);
         }
     }
     let _cleanup = Cleanup {
         base,
         short_home: short_home.clone(),
+        alias_id,
     };
     let owner_json = serde_json::json!({
         "version": 1,

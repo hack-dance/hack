@@ -911,7 +911,11 @@ test("instances refuses unregistered or ambiguous selections before spawning", a
 // Discovery and documentation contract
 // ---------------------------------------------------------------------------
 
-const READ_ONLY = { readOnlyHint: true, openWorldHint: false };
+const READ_ONLY = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+};
 const DESTRUCTIVE = {
   readOnlyHint: false,
   destructiveHint: true,

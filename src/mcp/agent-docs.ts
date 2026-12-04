@@ -248,7 +248,7 @@ export function renderAgentDocsSnippet(): string {
     DOC_MARKER_START,
     "## hack CLI (local dev + MCP)",
     "",
-    "Use `hack` as the single interface for local-first runtime orchestration (compose, DNS/TLS, logs, env, and persistent project workspaces).",
+    "Use `hack` as the single interface for local-first runtime orchestration (services on the Compose or native engine, DNS/TLS, logs, env, and persistent project workspaces).",
     "",
     renderInstructionSections({ surface: "docs", headingStyle: "plain" }),
     DOC_MARKER_END,

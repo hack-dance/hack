@@ -229,7 +229,7 @@ open, test and read logs from without touching anyone else's.
   prompts. See [machine-readable output](docs/reference/machine-readable-output.md).
 - Hack does not write `AGENTS.md` or `CLAUDE.md` sections, Cursor rules or global
   skill copies on its own. Everything below is optional.
-- The `hack` plugin gives Codex, Claude Code and Cursor eight Hack skills through
+- The `hack` plugin gives Codex, Claude Code and Cursor ten Hack skills through
   the client's own plugin manager. The separate `hack-mcp` plugin is for clients
   without shell access.
 - `hack init --with claude|codex` and `hack agent onboard` hand project setup to an

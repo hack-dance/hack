@@ -304,7 +304,11 @@ fn bridge_endpoint<'s>(snapshot: &'s Snapshot, a: &Assignment) -> Option<&'s Gue
 /// stopped, restarting, detached or unhealthy has no endpoint, so every
 /// assignment on it reads as stale.
 pub(super) struct Targets {
-    receipt: Receipt,
+    /// The Compose-format receipt; absent for a native-format run, whose
+    /// resources are in `native`.
+    receipt: Option<Receipt>,
+    /// Resources of a native-format run (see [`native::routes::route_targets`]).
+    native: BTreeMap<String, Resource>,
     /// Route endpoints, keyed by service, at the service's probe port.
     endpoints: BTreeMap<String, GuestEndpoint>,
     /// Loopback endpoints, keyed by [`port_endpoint_key`].
@@ -322,6 +326,15 @@ impl Targets {
                 .port_endpoints
                 .get(&port_endpoint_key(&a.service, port.target)),
         }
+    }
+    /// The run's container resource for a service, whichever journal owns it.
+    fn resource(&self, service: &str) -> Option<&Resource> {
+        let key = format!("container:{service}");
+        self.receipt
+            .as_ref()
+            .map_or(&self.native, |receipt| &receipt.resources)
+            .get(&key)
+            .filter(|resource| resource.kind == Kind::Container && resource.key == service)
     }
     fn current(&self, a: &Assignment, boot: &str) -> bool {
         self.endpoint(a)
@@ -346,15 +359,31 @@ fn inspect_targets_scoped(
     services: &std::collections::BTreeSet<&str>,
     ready_service: Option<(&str, &str)>,
 ) -> Result<Targets, CandidateError> {
+    // A native-format run keeps its own journal. Its fence admits only the
+    // routed service of a ready run; it has no per-service startup admission.
+    if let Some(native) = native::routes::route_targets(candidate, engine, run, services)? {
+        if ready_service.is_some() {
+            return Err(invalid());
+        }
+        return Ok(Targets {
+            receipt: None,
+            native: native.resources,
+            endpoints: native.endpoints,
+            port_endpoints: BTreeMap::new(),
+            pids: native.pids,
+            pending_ports: false,
+        });
+    }
     let (receipt, root) = load_at(directory(candidate, run)?, run, engine.incarnation())?;
     let mut targets = Targets {
-        receipt,
+        receipt: Some(receipt),
+        native: BTreeMap::new(),
         endpoints: BTreeMap::new(),
         port_endpoints: BTreeMap::new(),
         pids: BTreeMap::new(),
         pending_ports: false,
     };
-    let receipt = &targets.receipt;
+    let receipt = targets.receipt.as_ref().expect("compose receipt");
     // The startup lease holder may inspect exactly the generation reported
     // ready by its scheduler. Standalone publishers still require a ready graph.
     let admitted = match ready_service {
@@ -817,7 +846,9 @@ pub(super) fn admit_ready_service(
         ));
     }
     let key = format!("container:{service}");
-    targets.receipt.resources.retain(|name, _| name == &key);
+    let receipt = targets.receipt.as_mut().ok_or_else(invalid)?;
+    receipt.resources.retain(|name, _| name == &key);
+    let receipt = targets.receipt.as_ref().ok_or_else(invalid)?;
     let requested = BTreeMap::from_iter(route.map(|slot| (service.to_owned(), slot)));
     let capacity = engine.guest().bridge_intent().ok_or_else(invalid)?.slots;
     let reserved = reserve_all(
@@ -826,7 +857,7 @@ pub(super) fn admit_ready_service(
         &requested,
         capacity,
         &Observed {
-            receipt: &targets.receipt,
+            receipt,
             endpoints: &targets.endpoints,
             port_endpoints: &targets.port_endpoints,
             observations: &BTreeMap::new(),
@@ -1530,12 +1561,7 @@ pub(super) fn publication_upstream(
     {
         return Err(invalid());
     }
-    let resource = targets
-        .receipt
-        .resources
-        .get(&format!("container:{}", a.service))
-        .filter(|resource| resource.kind == Kind::Container && resource.key == a.service)
-        .ok_or_else(invalid)?;
+    let resource = targets.resource(&a.service).ok_or_else(invalid)?;
     validate_publication_upstream(engine, resource, slot, a, port, hostnames)
 }
 

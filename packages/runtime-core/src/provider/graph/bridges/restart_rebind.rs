@@ -134,7 +134,12 @@ fn current(
     let endpoint = targets.endpoint(&selected.previous).ok_or_else(refused)?;
     restart_policy::verify_admitted(
         resource,
-        &inspect_resource(engine, &targets.receipt, resource)?.ok_or_else(refused)?,
+        &inspect_resource(
+            engine,
+            targets.receipt.as_ref().ok_or_else(refused)?,
+            resource,
+        )?
+        .ok_or_else(refused)?,
     )?;
     if !eligible(
         &selected.previous,

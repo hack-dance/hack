@@ -73,6 +73,7 @@ impl Fixture {
                 explicit_overlay: None,
                 metadata,
                 deadline: Instant::now() + RUN_BUDGET,
+                publish_route: false,
             },
         )
         .unwrap()

@@ -99,6 +99,22 @@ test("the check fails on an unexpected file, a stale checksum file and a stale p
   }
 });
 
+test("the check fails when a refused install leaves its scratch behind", async () => {
+  const dir = await publishFolder();
+  try {
+    const installer = join(dir, "hack-install.sh");
+    const text = await Bun.file(installer).text();
+    expect(text).toContain("trap cleanup EXIT\n");
+    // Same pins, same refusal, but the downloaded archive is no longer removed.
+    await writeFile(installer, text.replace("trap cleanup EXIT\n", ""));
+    await expect(checkStableReleaseAssets({ dir, version })).rejects.toThrow(
+      "a refused install left files behind"
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("stable-dry-run renders and checks the publish folder like create-release, with no write permission", async () => {
   const workflow = Bun.YAML.parse(
     await Bun.file(".github/workflows/release.yml").text()

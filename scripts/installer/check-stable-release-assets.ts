@@ -97,8 +97,12 @@ async function checkTamperRefusal(opts: {
       code === 1 && stderr.includes(`Checksum mismatch for ${name}`),
       `the installer did not refuse a changed ${name} (exit ${code})`
     );
+    // TMPDIR is this root, so the installer's own scratch would show up here.
+    const left = (await readdir(root)).sort();
     requireThat(
-      (await stat(installed).catch(() => null)) === null &&
+      left.length === 2 &&
+        left[0] === "home" &&
+        left[1] === "mirror" &&
         (await readdir(home)).length === 0,
       "a refused install left files behind"
     );

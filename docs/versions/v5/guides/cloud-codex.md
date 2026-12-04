@@ -19,6 +19,10 @@ curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-code
 export PATH="$HOME/.hack/bin:$PATH"
 ```
 
+If an environment accepts a custom base image, use
+`ghcr.io/hack-dance/hack:next-slim` (or `hackdance/hack:next-slim`, moving to
+`:slim` at v5.0.0) instead of running the installer on every setup.
+
 See [Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
 
 ## To test it

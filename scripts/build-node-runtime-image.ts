@@ -2,7 +2,7 @@
 
 import { resolve } from "node:path";
 
-type RuntimeImageVariant = "node-runtime" | "slim";
+type RuntimeImageVariant = "runtime" | "node-runtime" | "slim";
 
 type RuntimeImageVariantConfig = {
   readonly defaultTag: string;
@@ -14,6 +14,7 @@ type RuntimeImageVariantConfig = {
 type BuildNodeRuntimeImageArgs = {
   readonly tags: readonly string[];
   readonly platform: string | null;
+  readonly version: string | null;
   readonly push: boolean;
   readonly load: boolean;
   readonly noCache: boolean;
@@ -27,6 +28,7 @@ type ParseResult =
 type MutableParseState = {
   readonly tags: string[];
   platform: string | null;
+  version: string | null;
   push: boolean;
   load: boolean;
   noCache: boolean;
@@ -37,9 +39,16 @@ type TokenParseResult =
   | { readonly ok: true; readonly nextIndex: number }
   | { readonly ok: false; readonly result: ParseResult };
 
-const parsed = parseArgs({ argv: Bun.argv.slice(2) });
+const IMAGE_VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/;
 
-const RUNTIME_IMAGE_VARIANTS = {
+export const RUNTIME_IMAGE_VARIANTS = {
+  runtime: {
+    defaultTag: "hack-runtime:dev",
+    description:
+      "Hack CLI with Docker CLI and Compose v2 plugin for CI and Dockerfile environments",
+    displayName: "runtime",
+    dockerfile: "docker/runtime/Dockerfile",
+  },
   "node-runtime": {
     defaultTag: "hack-node-runtime:dev",
     description:
@@ -56,15 +65,17 @@ const RUNTIME_IMAGE_VARIANTS = {
   },
 } as const satisfies Record<RuntimeImageVariant, RuntimeImageVariantConfig>;
 
-if (!parsed.ok) {
-  process.stderr.write(`${parsed.message}\n`);
-  process.exit(parsed.exitCode);
+if (import.meta.main) {
+  const parsed = parseArgs({ argv: Bun.argv.slice(2) });
+  if (!parsed.ok) {
+    process.stderr.write(`${parsed.message}\n`);
+    process.exit(parsed.exitCode);
+  }
+  process.exitCode = await main({ args: parsed.args });
 }
 
-process.exitCode = await main({ args: parsed.args });
-
 /**
- * Build and optionally publish the dedicated node-runtime container image.
+ * Build and optionally publish a Hack runtime container image.
  */
 async function main({
   args,
@@ -73,8 +84,8 @@ async function main({
 }): Promise<number> {
   const repoRoot = resolve(import.meta.dir, "..");
   const variant = RUNTIME_IMAGE_VARIANTS[args.variant];
-  const packageVersion = await readPackageVersion({ repoRoot });
-  if (!packageVersion) {
+  const imageVersion = args.version ?? (await readPackageVersion({ repoRoot }));
+  if (!imageVersion) {
     process.stderr.write(
       "Unable to resolve package version from package.json.\n"
     );
@@ -95,7 +106,7 @@ async function main({
     dockerfile,
     ...args.tags.flatMap((tag) => ["--tag", tag]),
     "--build-arg",
-    `HACK_VERSION=${packageVersion}`,
+    `HACK_VERSION=${imageVersion}`,
     "--build-arg",
     `BUILD_DATE=${buildDate}`,
     "--build-arg",
@@ -120,6 +131,7 @@ async function main({
   process.stdout.write(
     `${[
       `Building ${variant.displayName} runtime image:`,
+      `  version: ${imageVersion}`,
       `  tags: ${args.tags.join(", ")}`,
       `  platform: ${args.platform ?? "docker default"}`,
       `  output: ${args.push ? "push" : args.load ? "load" : "none"}`,
@@ -134,7 +146,7 @@ async function main({
 /**
  * Parse command-line arguments for container image build/publish.
  */
-function parseArgs({
+export function parseArgs({
   argv,
 }: {
   readonly argv: readonly string[];
@@ -142,10 +154,11 @@ function parseArgs({
   const state: MutableParseState = {
     tags: [],
     platform: null,
+    version: null,
     push: false,
     load: false,
     noCache: false,
-    variant: "node-runtime",
+    variant: "runtime",
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -232,6 +245,34 @@ function parseToken({
     };
   }
 
+  const version = readOptionValue({
+    argv,
+    index,
+    token,
+    option: "--version",
+  });
+  if (version.kind === "value") {
+    const normalized = version.value.replace(/^v/, "");
+    if (!IMAGE_VERSION_PATTERN.test(normalized)) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          message: `Invalid --version value: ${version.value}. Expected semver (e.g. 5.0.0 or 5.0.0-next.35).`,
+          exitCode: 1,
+        },
+      };
+    }
+    state.version = normalized;
+    return { ok: true, nextIndex: version.nextIndex };
+  }
+  if (version.kind === "error") {
+    return {
+      ok: false,
+      result: { ok: false, message: version.message, exitCode: 1 },
+    };
+  }
+
   const variant = readOptionValue({
     argv,
     index,
@@ -275,7 +316,7 @@ function readOptionValue({
   readonly argv: readonly string[];
   readonly index: number;
   readonly token: string;
-  readonly option: "--platform" | "--tag" | "--variant";
+  readonly option: "--platform" | "--tag" | "--variant" | "--version";
 }):
   | { readonly kind: "none" }
   | {
@@ -334,6 +375,7 @@ function finalizeParsedArgs({
     args: {
       tags: effectiveTags,
       platform: state.platform,
+      version: state.version,
       push: state.push,
       load: effectiveLoad,
       noCache: state.noCache,
@@ -349,13 +391,13 @@ function parseVariant({
 }):
   | { readonly ok: true; readonly variant: RuntimeImageVariant }
   | { readonly ok: false; readonly message: string } {
-  if (value === "node-runtime" || value === "slim") {
+  if (value === "runtime" || value === "node-runtime" || value === "slim") {
     return { ok: true, variant: value };
   }
 
   return {
     ok: false,
-    message: `Invalid --variant value: ${value}. Expected one of: node-runtime, slim.`,
+    message: `Invalid --variant value: ${value}. Expected one of: runtime, node-runtime, slim.`,
   };
 }
 
@@ -437,7 +479,8 @@ function renderHelp(): string {
     "  bun run scripts/build-node-runtime-image.ts [options]",
     "",
     "Options:",
-    "  --variant <name>      Runtime variant: node-runtime or slim (default: node-runtime)",
+    "  --variant <name>      Runtime variant: runtime, slim, or node-runtime (default: runtime)",
+    "  --version <semver>    Stamp HACK_VERSION into image labels and CLI binary (default: package.json)",
     "  --tag <tag>           Image tag (repeatable, default depends on --variant)",
     "  --platform <value>    Docker platform(s), e.g. linux/amd64,linux/arm64",
     "  --push                Push image to registry",

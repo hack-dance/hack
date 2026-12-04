@@ -1869,6 +1869,9 @@ test.each([
   false,
   true,
 ])("legacy env mutation owners refuse native input without changing bytes (legacy conflict: %s)", async (legacy) => {
+  // HACK-2904: env layer owners (set, unset, project key, .hack gitignore)
+  // admit a native-format project, whose env lives in the same layers; the
+  // legacy-only owners below still refuse it, and a conflict refuses all.
   const repo = await createRepo();
   const nativePath = join(repo.projectDir, "hack.project.json");
   const envPath = join(repo.projectDir, ".env");
@@ -1902,7 +1905,7 @@ test.each([
     scope: "global",
     key: "PUBLIC_FIXTURE",
   };
-  const operations = [
+  const legacyOnly = [
     () =>
       migrateLegacyProjectEnv({
         ...repo,
@@ -1915,6 +1918,14 @@ test.each([
         composeFile: repo.composeFile,
         projectDir: repo.projectDir,
       }),
+    () => materializeProjectEnv({ ...repo, serviceNames: ["api"] }),
+    () =>
+      removeLegacyProjectEnvArtifacts({
+        projectRoot: repo.projectRoot,
+        paths: [envPath, contractPath],
+      }),
+  ];
+  const layerOwners = [
     () =>
       setProjectEnvValue({
         ...mutation,
@@ -1923,15 +1934,10 @@ test.each([
         local: true,
       }),
     () => unsetProjectEnvValue(mutation),
-    () => materializeProjectEnv({ ...repo, serviceNames: ["api"] }),
     () => ensureProjectEnvSecretKey({ projectRoot: repo.projectRoot }),
     () => ensureHackDirGitignore({ projectDir: repo.projectDir }),
-    () =>
-      removeLegacyProjectEnvArtifacts({
-        projectRoot: repo.projectRoot,
-        paths: [envPath, contractPath],
-      }),
   ];
+  const operations = [...legacyOnly, ...(legacy ? layerOwners : [])];
   for (const operation of operations) {
     await expect(operation()).rejects.toThrow(
       legacy ? "E_NATIVE_PROJECT_CONFLICT" : "E_NATIVE_PROJECT_UNSUPPORTED"
@@ -1948,6 +1954,16 @@ test.each([
     join(repo.projectDir, PROJECT_ENV_STATE_FILENAME),
   ]) {
     expect(await Bun.file(path).exists()).toBe(false);
+  }
+  if (!legacy) {
+    // A native-format project's env layers are writable; the legacy files
+    // the native engine never reads stay as they were.
+    for (const operation of layerOwners) {
+      await operation();
+    }
+    for (const file of before) {
+      expect(await readFile(file.path)).toEqual(file.bytes);
+    }
   }
 });
 

@@ -73,6 +73,12 @@ export type NativeAuthoredProjectRestartOptions = {
   readonly httpsPort?: ServeOptions["httpsPort"];
   /** Budget of each half; the stop half does not lend time to the start half. */
   readonly startupTimeoutMs: number;
+  /**
+   * The stop half's budget when it differs: the host budget, not a project's
+   * start deadline (HACK-2854). Defaults to `startupTimeoutMs`.
+   */
+  readonly stopTimeoutMs?: number;
+  readonly expectedStartTimeoutSeconds?: ServeOptions["expectedStartTimeoutSeconds"];
   readonly signal?: AbortSignal;
   readonly forceSignal?: AbortSignal;
   /** Observation between the proven stop and the fresh start; grants no authority. */
@@ -111,6 +117,10 @@ function validSelection(opts: NativeAuthoredProjectRestartOptions): boolean {
     Number.isSafeInteger(opts.startupTimeoutMs) &&
     opts.startupTimeoutMs >= 1 &&
     opts.startupTimeoutMs <= MAX_STARTUP_TIMEOUT_MS &&
+    (opts.stopTimeoutMs === undefined ||
+      (Number.isSafeInteger(opts.stopTimeoutMs) &&
+        opts.stopTimeoutMs >= 1 &&
+        opts.stopTimeoutMs <= MAX_STARTUP_TIMEOUT_MS)) &&
     opts.signal?.aborted !== true &&
     opts.forceSignal?.aborted !== true
   );
@@ -144,7 +154,7 @@ export async function restartNativeAuthoredProject(
     try {
       await deps.stop({
         scope: opts.scope,
-        timeoutMs: opts.startupTimeoutMs,
+        timeoutMs: opts.stopTimeoutMs ?? opts.startupTimeoutMs,
         signal: opts.signal,
         onStopping: async ({ remainingMs }) => {
           retireNotice = await publishLogRestart(
@@ -176,6 +186,9 @@ export async function restartNativeAuthoredProject(
         overlay: opts.overlay,
         httpsPort: opts.httpsPort,
         startupTimeoutMs: opts.startupTimeoutMs,
+        ...(opts.expectedStartTimeoutSeconds === undefined
+          ? {}
+          : { expectedStartTimeoutSeconds: opts.expectedStartTimeoutSeconds }),
         signal: opts.signal,
         forceSignal: opts.forceSignal,
         onReady: (selection, identity) => {

@@ -55,12 +55,15 @@ tmux. See [shared host lifecycle](../reference/shared-host-lifecycle.md).
 
 ### Try native on Apple Silicon macOS
 
-Native is an opt-in preview that ships only through the separate `hack-next`
-channel. On macOS arm64 that channel selects native by default; set
-`HACK_RUNTIME_BACKEND=compose` there for Compose. Native runs supported services
-inside a Linux VM without Docker Desktop. The stable `hack` archives and the
-Homebrew formula use Compose. See
-[Try native on Apple Silicon](../versions/v5/native/start.md).
+Native is an opt-in preview included in the standard Apple Silicon macOS install
+and also available through the separate `hack-next` channel. Compose stays the
+default on every platform; enable native with `hack config set runtime.engine native`
+(or `--global`), or per command with `HACK_RUNTIME_BACKEND=native`. On macOS
+arm64, `hack-next` selects native by default unless you set
+`HACK_RUNTIME_BACKEND=compose`. Native runs supported services inside a Linux VM
+without Docker Desktop. See
+[Turn on the native engine (preview)](../versions/v5/install.md#turn-on-the-native-engine-preview)
+and [Try native on Apple Silicon](../versions/v5/native/start.md).
 
 ### Start services and wait for readiness
 

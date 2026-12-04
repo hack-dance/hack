@@ -379,7 +379,7 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                             .map(|(_, name)| name.as_str()),
                         Some("api")
                     );
-                    assert!(window.try_find(("service-command", 4_usize)).is_some());
+                    assert!(window.try_find(("service-command", 6_usize)).is_some());
                 })
                 .expect("open the service row menu");
                 let path = dir.join(format!("service-row-menu-{suffix}.png"));
@@ -389,7 +389,7 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     .expect("write service menu png");
                 println!("{}", path.display());
                 cx.update_window(handle, |_, window, cx| {
-                    window.click(("service-command", 3_usize), cx);
+                    window.click(("service-command", 5_usize), cx);
                     let selection = _app
                         .read(cx)
                         .model
@@ -406,7 +406,7 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     );
                     window.hover("service-web", cx);
                     window.within("service-web").click("service-more", cx);
-                    window.click(("service-command", 3_usize), cx);
+                    window.click(("service-command", 5_usize), cx);
                     let app = _app.read(cx);
                     let detail = app.model.detail().expect("copy detail");
                     assert_eq!(app.files_service(&detail).map(String::as_str), Some("web"));
@@ -423,8 +423,15 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     window.click("copy-storefront-1", cx);
                     window.hover("service-api", cx);
                     window.within("service-api").click("service-more", cx);
-                    window.click(("service-command", 1_usize), cx);
+                    window.click(("service-command", 3_usize), cx);
                     assert_eq!(_app.read(cx).logs.model.service.as_deref(), Some("api"));
+                    // Edit service (c17): Config › Services and routes with
+                    // the row expanded and its Image focused.
+                    window.hover("service-api", cx);
+                    window.within("service-api").click("service-more", cx);
+                    window.click(("service-command", 0_usize), cx);
+                    assert_eq!(_app.read(cx).tab, crate::config_view::TAB);
+                    assert!(_app.read(cx).config.edits_service("api"));
                     _app.update(cx, |app, cx| {
                         let mut snapshot = app.model.snapshot().expect("fixture snapshot").clone();
                         let project = snapshot
@@ -449,7 +456,7 @@ pub fn run(dir: &Path, fixture: Option<Fixture>) {
                     });
                     window.hover("service-web", cx);
                     window.within("service-web").click("service-more", cx);
-                    window.click(("service-command", 3_usize), cx);
+                    window.click(("service-command", 5_usize), cx);
                     _app.update(cx, |app, cx| {
                         let mut snapshot = app.model.snapshot().expect("fixture snapshot").clone();
                         let project = snapshot

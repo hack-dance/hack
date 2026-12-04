@@ -1,0 +1,230 @@
+{
+  "complete": false,
+  "adoption": "not_performed",
+  "fields": [
+    {
+      "document": "compose",
+      "pointer": "/name",
+      "line": 1,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services",
+      "line": 2,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command",
+      "line": 5,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/0",
+      "line": 5,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/1",
+      "line": 5,
+      "column": 24,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/2",
+      "line": 5,
+      "column": 30,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/3",
+      "line": 5,
+      "column": 36,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/4",
+      "line": 5,
+      "column": 42,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/5",
+      "line": 5,
+      "column": 50,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/command/6",
+      "line": 5,
+      "column": 56,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/image",
+      "line": 4,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/image"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/volumes",
+      "line": 6,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/mounts"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/web/volumes/0",
+      "line": 7,
+      "column": 9,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/web/mounts"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker",
+      "line": 8,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command",
+      "line": 10,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command/0",
+      "line": 10,
+      "column": 15,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/command/1",
+      "line": 10,
+      "column": 24,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/command"
+    },
+    {
+      "document": "compose",
+      "pointer": "/services/worker/image",
+      "line": 9,
+      "column": 5,
+      "status": "exact",
+      "code": "exact",
+      "target": "/services/worker/image"
+    },
+    {
+      "document": "compose",
+      "pointer": "/volumes",
+      "line": 11,
+      "column": 1,
+      "status": "exact",
+      "code": "exact",
+      "target": "/storage"
+    },
+    {
+      "document": "compose",
+      "pointer": "/volumes/site",
+      "line": 12,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/storage"
+    },
+    {
+      "document": "config",
+      "pointer": "/name",
+      "line": 2,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/name"
+    },
+    {
+      "document": "config",
+      "pointer": "/worktree",
+      "line": 3,
+      "column": 3,
+      "status": "exact",
+      "code": "exact",
+      "target": "/worktree"
+    },
+    {
+      "document": "config",
+      "pointer": "/worktree/auto_branch",
+      "line": 3,
+      "column": 17,
+      "status": "exact",
+      "code": "exact",
+      "target": "/worktree/auto_branch"
+    },
+    {
+      "document": "config",
+      "pointer": "",
+      "line": 1,
+      "column": 1,
+      "status": "refused",
+      "code": "original_containers_must_be_stopped"
+    }
+  ]
+}

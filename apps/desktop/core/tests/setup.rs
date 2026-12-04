@@ -646,3 +646,40 @@ fn a_daemon_newer_than_the_cli_asks_for_a_cli_update_never_a_restart() {
         .expect("daemon card");
     assert_eq!(card.status, Status::Passed, "{card:?}");
 }
+
+/// Convert's `hack config adopt` runs later in the drawer: like the other
+/// bound commands, a PATH directory another user can write is dropped, so it
+/// can't choose the `docker` the converter runs. The backend is Compose.
+#[test]
+fn the_conversion_context_keeps_only_controlled_path_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "convert-path-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let shared = root.join("shared");
+    let own = root.join("own");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let context = hack_desktop_core::execution::ExecutionContext::from_values(&[
+        ("HOME".into(), "/private/home".into()),
+        (
+            "PATH".into(),
+            format!("{}:{}", shared.display(), own.display()),
+        ),
+        ("HACK_RUNTIME_BACKEND".into(), "native".into()),
+    ])
+    .unwrap()
+    .for_conversion()
+    .unwrap();
+    assert_eq!(context.value("PATH"), Some(own.to_str().unwrap()));
+    assert_eq!(context.value("HACK_RUNTIME_BACKEND"), Some("compose"));
+    let _ = std::fs::remove_dir_all(root);
+}

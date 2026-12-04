@@ -1830,9 +1830,12 @@ export async function startNativeDetachedUp(opts: {
       // The owner reports a typed failure before its CLI writes the last
       // stderr lines. A descendant holding fd 2 must not hold up the launcher.
       await settleWithin(stderr.settled, 1000);
-      const path = await saveNativeOwnerStderr(scope, stderr.tail()).catch(
-        () => undefined
-      );
+      // HACK-2909: an owner that wrote nothing leaves no file to point at.
+      const tail = stderr.tail();
+      const path =
+        tail.length > 0
+          ? await saveNativeOwnerStderr(scope, tail).catch(() => undefined)
+          : undefined;
       if (path) {
         failure.message += `\nOwner stderr: ${path}`;
       }

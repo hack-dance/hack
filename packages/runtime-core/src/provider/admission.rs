@@ -159,6 +159,168 @@ pub fn parse_cache_headroom(text: &str) -> Result<u64, CandidateError> {
         })
 }
 
+const ADMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn parse_swapouts(text: &str) -> Result<u64, CandidateError> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Swapouts:"))
+        .and_then(|s| s.trim().trim_end_matches('.').parse().ok())
+        .ok_or_else(|| CandidateError::new("admission_unavailable", "Cannot observe swapouts."))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VmSnapshot {
+    free_memory_bytes: u64,
+    free_plus_file_cache_estimate_bytes: Option<u64>,
+    swapouts: u64,
+}
+
+impl VmSnapshot {
+    fn parse_vm_stat(text: &str, include_cache_headroom: bool) -> Result<Self, CandidateError> {
+        let free_memory_bytes = parse_free_memory(text)?;
+        let free_plus_file_cache_estimate_bytes = if include_cache_headroom {
+            Some(parse_cache_headroom(text)?)
+        } else {
+            None
+        };
+        let swapouts = parse_swapouts(text)?;
+        Ok(Self {
+            free_memory_bytes,
+            free_plus_file_cache_estimate_bytes,
+            swapouts,
+        })
+    }
+}
+
+struct HostProbeCommands {
+    vm_stat: std::process::Command,
+    pressure: std::process::Command,
+    thermal: std::process::Command,
+}
+
+impl HostProbeCommands {
+    fn apple_platform() -> Self {
+        let vm_stat = clean_command(Path::new("/usr/bin/vm_stat"));
+        let mut pressure = clean_command(Path::new("/usr/sbin/sysctl"));
+        pressure.args(["-n", "kern.memorystatus_vm_pressure_level"]);
+        let mut thermal = clean_command(Path::new("/usr/bin/pmset"));
+        thermal.args(["-g", "therm"]);
+        Self {
+            vm_stat,
+            pressure,
+            thermal,
+        }
+    }
+}
+
+struct HostProbeObservation {
+    vm: VmSnapshot,
+    memory_pressure: MemoryPressure,
+    thermal_normal: bool,
+}
+
+type ProbeTask<'a> = Box<dyn FnOnce() -> Result<String, CandidateError> + Send + 'a>;
+
+fn run_three_probes_with<F1, F2, F3, S>(
+    vm: F1,
+    pressure: F2,
+    thermal: F3,
+    mut spawn_worker: S,
+) -> Result<(String, String, String), CandidateError>
+where
+    F1: FnOnce() -> Result<String, CandidateError> + Send,
+    F2: FnOnce() -> Result<String, CandidateError> + Send,
+    F3: FnOnce() -> Result<String, CandidateError>,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        &'static str,
+        ProbeTask<'env>,
+    ) -> std::io::Result<
+        std::thread::ScopedJoinHandle<'scope, Result<String, CandidateError>>,
+    >,
+{
+    std::thread::scope(|scope| {
+        let vm_handle = spawn_worker(scope, "hack-admission-vm", Box::new(vm)).map_err(|_| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot start host VM probe worker.",
+            )
+        })?;
+        let pressure_handle =
+            match spawn_worker(scope, "hack-admission-pressure", Box::new(pressure)) {
+                Ok(handle) => handle,
+                Err(_) => {
+                    // Always settle the already-running worker before returning so no
+                    // scoped work outlives the error boundary.
+                    let _ = vm_handle.join();
+                    return Err(CandidateError::new(
+                        "admission_unavailable",
+                        "Cannot start host memory-pressure probe worker.",
+                    ));
+                }
+            };
+        let thermal_res = thermal();
+        let vm_res = vm_handle.join().unwrap_or_else(|_| {
+            Err(CandidateError::new(
+                "admission_unavailable",
+                "Host VM probe worker terminated unexpectedly.",
+            ))
+        });
+        let pressure_res = pressure_handle.join().unwrap_or_else(|_| {
+            Err(CandidateError::new(
+                "admission_unavailable",
+                "Host memory-pressure probe worker terminated unexpectedly.",
+            ))
+        });
+        Ok((vm_res?, pressure_res?, thermal_res?))
+    })
+}
+
+/// Observe host VM counters, memory pressure, and thermal status concurrently
+/// through Apple's bounded platform subprocesses.
+///
+/// Each probe runs via [`run`] with a per-probe `timeout` budget starting once
+/// its child is spawned; total caller latency also includes spawn overhead and
+/// kill/reap settlement on timeout. Running `vm_stat` and `sysctl` on fallible
+/// scoped workers alongside `pmset` on the caller thread overlaps the three
+/// subprocesses (~15 ms steady state on Apple Silicon) while guaranteeing every
+/// overdue child is killed and reaped and every started worker joins before
+/// returning.
+fn observe_host_probes_with(
+    mut commands: HostProbeCommands,
+    timeout: Duration,
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    let (vm_text, pressure_text, thermal_text) = run_three_probes_with(
+        || run(&mut commands.vm_stat, timeout),
+        || run(&mut commands.pressure, timeout),
+        || run(&mut commands.thermal, timeout),
+        |scope, name, task| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, task)
+        },
+    )?;
+    let vm = VmSnapshot::parse_vm_stat(&vm_text, include_cache_headroom)?;
+    let memory_pressure = MemoryPressure::parse(&pressure_text);
+    let thermal_ok = thermal_normal(&thermal_text);
+    Ok(HostProbeObservation {
+        vm,
+        memory_pressure,
+        thermal_normal: thermal_ok,
+    })
+}
+
+fn observe_host_probes(
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    observe_host_probes_with(
+        HostProbeCommands::apple_platform(),
+        ADMISSION_PROBE_TIMEOUT,
+        include_cache_headroom,
+    )
+}
+
 #[derive(Debug, Serialize)]
 pub struct OperatingSample {
     pub free_memory_bytes: u64,
@@ -169,32 +331,31 @@ pub struct OperatingSample {
     pub swapouts: u64,
 }
 
-pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    let text = run(
-        &mut clean_command(Path::new("/usr/bin/vm_stat")),
-        Duration::from_secs(3),
-    )?;
-    let pressure = run(
-        clean_command(Path::new("/usr/sbin/sysctl"))
-            .args(["-n", "kern.memorystatus_vm_pressure_level"]),
-        Duration::from_secs(3),
-    )?;
-    let thermal = run(
-        clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
-        Duration::from_secs(3),
-    )?;
-    let swapouts = text
-        .lines()
-        .find_map(|line| line.strip_prefix("Swapouts:"))
-        .and_then(|s| s.trim().trim_end_matches('.').parse().ok())
-        .ok_or_else(|| CandidateError::new("admission_unavailable", "Cannot observe swapouts."))?;
+fn operating_sample_with(
+    commands: HostProbeCommands,
+    timeout: Duration,
+) -> Result<OperatingSample, CandidateError> {
+    let observed = observe_host_probes_with(commands, timeout, true)?;
+    let free_plus_file_cache_estimate_bytes = observed
+        .vm
+        .free_plus_file_cache_estimate_bytes
+        .ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
     Ok(OperatingSample {
-        free_memory_bytes: parse_free_memory(&text)?,
-        free_plus_file_cache_estimate_bytes: parse_cache_headroom(&text)?,
-        memory_pressure: MemoryPressure::parse(&pressure),
-        thermal_normal: thermal_normal(&thermal),
-        swapouts,
+        free_memory_bytes: observed.vm.free_memory_bytes,
+        free_plus_file_cache_estimate_bytes,
+        memory_pressure: observed.memory_pressure,
+        thermal_normal: observed.thermal_normal,
+        swapouts: observed.vm.swapouts,
     })
+}
+
+pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
+    operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
 }
 
 pub fn validate_operating(
@@ -356,25 +517,23 @@ fn probe_with_disk_budget(
             .push("WU02 provider requires Apple Silicon macOS.".into());
         return Ok(result);
     }
-    let memory = run(
-        &mut clean_command(Path::new("/usr/bin/vm_stat")),
-        Duration::from_secs(3),
-    )?;
-    result.free_memory_bytes = Some(parse_free_memory(&memory)?);
-    let pressure = run(
-        clean_command(Path::new("/usr/sbin/sysctl"))
-            .args(["-n", "kern.memorystatus_vm_pressure_level"]),
-        Duration::from_secs(3),
-    )?;
-    result.memory_pressure = MemoryPressure::parse(&pressure);
+    let observed = observe_host_probes(profile == Profile::Development)?;
+    let vm = observed.vm;
+    result.free_memory_bytes = Some(vm.free_memory_bytes);
+    result.memory_pressure = observed.memory_pressure;
     result.memory_pressure_normal =
         result.memory_pressure.memory_pressure_state == MemoryPressureState::Normal;
     let budget_memory = if profile == Profile::Development {
-        let estimate = parse_cache_headroom(&memory)?;
+        let estimate = vm.free_plus_file_cache_estimate_bytes.ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
         result.free_plus_file_cache_estimate_bytes = Some(estimate);
         estimate
     } else {
-        result.free_memory_bytes.unwrap_or(0)
+        vm.free_memory_bytes
     };
     if budget_memory < result.minimum_free_memory_bytes {
         result
@@ -389,16 +548,7 @@ fn probe_with_disk_budget(
             .reasons
             .push("macOS memory pressure is not admitted for this profile.".into());
     }
-    result.swapouts = memory
-        .lines()
-        .find_map(|line| line.strip_prefix("Swapouts:"))
-        .and_then(|s| s.trim().trim_end_matches('.').parse().ok());
-    if result.swapouts.is_none() {
-        return Err(CandidateError::new(
-            "admission_unavailable",
-            "Cannot observe swapouts.",
-        ));
-    }
+    result.swapouts = Some(vm.swapouts);
     let mut loads = [0_f64; 3];
     // SAFETY: getloadavg can fill the three live f64 slots provided.
     if unsafe { libc::getloadavg(loads.as_mut_ptr(), 3) } != 3 || !loads[0].is_finite() {
@@ -434,11 +584,7 @@ fn probe_with_disk_budget(
     if let Some(reason) = disk_shortfall(profile, owned, available) {
         result.reasons.push(reason.into());
     }
-    let thermal = run(
-        clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
-        Duration::from_secs(3),
-    )?;
-    result.thermal_normal = thermal_normal(&thermal);
+    result.thermal_normal = observed.thermal_normal;
     if !result.thermal_normal {
         result
             .reasons
@@ -956,5 +1102,324 @@ mod tests {
         ] {
             assert!(parse_free_memory(text).is_err());
         }
+    }
+
+    fn format_apple_vm_stat(
+        page_size: u64,
+        raw_free_pages: u64,
+        speculative_pages: u64,
+        file_backed_pages: u64,
+        swapouts: u64,
+    ) -> String {
+        // Apple's `vm_stat` prints `free_count - speculative_count` as "Pages free:".
+        let printed_free = raw_free_pages.saturating_sub(speculative_pages);
+        format!(
+            "Mach Virtual Memory Statistics: (page size of {page_size} bytes)\n\
+             Pages free: {printed_free}.\n\
+             Pages speculative: {speculative_pages}.\n\
+             File-backed pages: {file_backed_pages}.\n\
+             Swapouts: {swapouts}.\n"
+        )
+    }
+
+    fn admission_from_vm_stat(profile: Profile, text: &str) -> Admission {
+        let vm = VmSnapshot::parse_vm_stat(text, profile == Profile::Development).unwrap();
+        let budget_memory = if profile == Profile::Development {
+            vm.free_plus_file_cache_estimate_bytes.unwrap()
+        } else {
+            vm.free_memory_bytes
+        };
+        let mut reasons = Vec::new();
+        if budget_memory < profile.minimum_free_memory_bytes() {
+            reasons.push("memory below floor".into());
+        }
+        Admission {
+            profile,
+            host_supported: true,
+            free_memory_bytes: Some(vm.free_memory_bytes),
+            minimum_free_memory_bytes: profile.minimum_free_memory_bytes(),
+            free_plus_file_cache_estimate_bytes: vm.free_plus_file_cache_estimate_bytes,
+            memory_budget_basis: if profile == Profile::Research {
+                "raw-free-pages"
+            } else {
+                "free-plus-file-cache-estimate"
+            },
+            memory_pressure: MemoryPressure::from_level(Some(1)),
+            memory_pressure_normal: true,
+            disk_free_bytes: Some(200 * 1024 * 1024 * 1024),
+            minimum_disk_free_bytes: disk_budget(profile, OwnedPool::Fresh).0,
+            disk_budget_basis: disk_budget(profile, OwnedPool::Fresh).1,
+            one_minute_load: Some(1.0),
+            load_ceiling: load_ceiling(profile),
+            thermal_normal: true,
+            swapouts: Some(vm.swapouts),
+            admitted: reasons.is_empty(),
+            reasons,
+            retained_reserve_refusal: None,
+        }
+    }
+
+    #[test]
+    fn vm_stat_snapshot_matches_text_parsers_and_preserves_speculative_floors() {
+        const PAGE: u64 = 16_384;
+        const GIB_PAGES: u64 = (1024 * 1024 * 1024) / PAGE;
+
+        // 15.5 GiB printed free + 1 GiB speculative => raw Mach free_count is 16.5 GiB.
+        // Research MUST still refuse because printed "Pages free" is 15.5 GiB < 16 GiB.
+        let research_below =
+            format_apple_vm_stat(PAGE, (16 * GIB_PAGES) + (GIB_PAGES / 2), GIB_PAGES, 0, 7);
+        let research_snap = VmSnapshot::parse_vm_stat(&research_below, false).unwrap();
+        assert_eq!(
+            research_snap.free_memory_bytes,
+            parse_free_memory(&research_below).unwrap()
+        );
+        assert_eq!(research_snap.free_plus_file_cache_estimate_bytes, None);
+        assert_eq!(research_snap.swapouts, 7);
+        let research_sample = admission_from_vm_stat(Profile::Research, &research_below);
+        assert!(!research_sample.admitted);
+        assert!(check(Profile::Research, &research_sample, None).is_err());
+
+        // 16 GiB printed free + 1 GiB speculative (raw 17 GiB) clears the 16 GiB floor.
+        let research_at = format_apple_vm_stat(PAGE, 17 * GIB_PAGES, GIB_PAGES, 0, 7);
+        let research_ok = admission_from_vm_stat(Profile::Research, &research_at);
+        assert!(research_ok.admitted);
+        assert_eq!(check(Profile::Research, &research_ok, None).unwrap(), 7);
+
+        // Development subtracts speculative pages from printed free before adding file-backed:
+        // 9.5 GiB printed free + 1 GiB speculative (raw 10.5 GiB) + 1 GiB file-backed
+        // => (9.5 - 1.0) + 1.0 = 9.5 GiB < 10 GiB => refused.
+        let dev_below = format_apple_vm_stat(
+            PAGE,
+            (10 * GIB_PAGES) + (GIB_PAGES / 2),
+            GIB_PAGES,
+            GIB_PAGES,
+            11,
+        );
+        let dev_snap = VmSnapshot::parse_vm_stat(&dev_below, true).unwrap();
+        assert_eq!(
+            dev_snap.free_memory_bytes,
+            parse_free_memory(&dev_below).unwrap()
+        );
+        assert_eq!(
+            dev_snap.free_plus_file_cache_estimate_bytes,
+            Some(parse_cache_headroom(&dev_below).unwrap())
+        );
+        let dev_sample = admission_from_vm_stat(Profile::Development, &dev_below);
+        assert!(!dev_sample.admitted);
+        assert!(check(Profile::Development, &dev_sample, None).is_err());
+
+        // Adding 0.5 GiB file-backed reaches the exact 10 GiB Development floor.
+        let dev_at = format_apple_vm_stat(
+            PAGE,
+            (10 * GIB_PAGES) + (GIB_PAGES / 2),
+            GIB_PAGES,
+            GIB_PAGES + (GIB_PAGES / 2),
+            11,
+        );
+        let dev_ok = admission_from_vm_stat(Profile::Development, &dev_at);
+        assert!(dev_ok.admitted);
+        assert_eq!(check(Profile::Development, &dev_ok, None).unwrap(), 11);
+
+        // Malformed, missing swapouts, zero page size, or overflow fail closed.
+        for bad in [
+            "",
+            "(page size of 0 bytes)\nPages free: 12.\nPages speculative: 0.\nFile-backed pages: 0.\nSwapouts: 0.\n",
+            "(page size of 16384 bytes)\nPages free: 12.\nPages speculative: 0.\nFile-backed pages: 0.\n",
+            "(page size of 16384 bytes)\nPages free: 18446744073709551615.\nPages speculative: 0.\nFile-backed pages: 0.\nSwapouts: 0.\n",
+        ] {
+            assert_eq!(
+                VmSnapshot::parse_vm_stat(bad, true).unwrap_err().code,
+                "admission_unavailable"
+            );
+        }
+    }
+
+    fn sh_command(script: &str) -> std::process::Command {
+        let mut cmd = clean_command(Path::new("/bin/sh"));
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    fn operating_sample_bounds_and_reaps_hanging_pressure_and_thermal_probes() {
+        assert!(thermal_normal(
+            "No thermal warning level has been recorded\nNo performance warning level has been recorded\n"
+        ));
+        assert!(!thermal_normal("CPU_Speed_Limit = 80\n"));
+
+        let valid_vm_stat = format_apple_vm_stat(16_384, 1_000, 100, 500, 3);
+        let vm_cmd = || sh_command(&format!("printf '%s' '{valid_vm_stat}'"));
+        let pressure_ok = || sh_command("printf '1\\n'");
+        let thermal_ok = || {
+            sh_command(
+                "printf 'No thermal warning level has been recorded\\nNo performance warning level has been recorded\\n'",
+            )
+        };
+
+        // Production operating_sample_with path succeeds when all three probes return promptly.
+        let sample = operating_sample_with(
+            HostProbeCommands {
+                vm_stat: vm_cmd(),
+                pressure: pressure_ok(),
+                thermal: thermal_ok(),
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(sample.free_memory_bytes, 900 * 16_384);
+        assert_eq!(sample.free_plus_file_cache_estimate_bytes, 1_300 * 16_384);
+        assert_eq!(sample.memory_pressure.memory_pressure_level, Some(1));
+        assert!(sample.thermal_normal);
+        assert_eq!(sample.swapouts, 3);
+
+        // Both pressure and thermal timeouts must bound caller latency AND kill + reap
+        // the overdue subprocess before returning to the caller.
+        let dir = crate::private_test_root(&std::env::temp_dir(), "hack-admission-timeout");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        for (label, hang_pressure) in [("pressure", true), ("thermal", false)] {
+            let pid_file = dir.join(format!("{label}.pid"));
+            let mut hanging = clean_command(Path::new("/bin/sh"));
+            hanging.args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec sleep 30",
+                "sh",
+                pid_file.to_str().unwrap(),
+            ]);
+            let commands = if hang_pressure {
+                HostProbeCommands {
+                    vm_stat: vm_cmd(),
+                    pressure: hanging,
+                    thermal: thermal_ok(),
+                }
+            } else {
+                HostProbeCommands {
+                    vm_stat: vm_cmd(),
+                    pressure: pressure_ok(),
+                    thermal: hanging,
+                }
+            };
+            let started = std::time::Instant::now();
+            let err = operating_sample_with(commands, Duration::from_millis(500)).unwrap_err();
+            assert_eq!(
+                err.code, "provider_timeout_uncertain",
+                "{label} timeout must report provider_timeout_uncertain"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{label} timeout exceeded bounded wall clock: {:?}",
+                started.elapsed()
+            );
+            let pid_text = std::fs::read_to_string(&pid_file)
+                .unwrap_or_else(|e| panic!("{label} probe did not record its pid marker: {e}"));
+            let pid = pid_text.trim().parse::<libc::pid_t>().unwrap_or_else(|e| {
+                panic!("{label} probe recorded invalid pid marker {pid_text:?}: {e}")
+            });
+            // SAFETY: signal 0 only probes whether the PID still exists.
+            let alive = unsafe { libc::kill(pid, 0) };
+            assert_eq!(
+                alive, -1,
+                "{label} probe child {pid} must be killed and reaped before returning"
+            );
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "{label} probe child {pid} must not remain live or zombie"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_worker_creation_returns_error_and_settles_started_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Failure spawning the first worker returns admission_unavailable without panicking.
+        let thermal_ran = AtomicBool::new(false);
+        let err = run_three_probes_with(
+            || Ok("vm".to_string()),
+            || Ok("pressure".to_string()),
+            || {
+                thermal_ran.store(true, Ordering::SeqCst);
+                Ok("thermal".to_string())
+            },
+            |_scope, _name, _task| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "admission_unavailable");
+        assert!(!thermal_ran.load(Ordering::SeqCst));
+
+        // Failure spawning the second worker settles the already-running first worker
+        // before returning admission_unavailable, and does not run the third probe.
+        let vm_settled = AtomicBool::new(false);
+        let thermal_ran_second = AtomicBool::new(false);
+        let mut spawn_calls = 0usize;
+        let err = run_three_probes_with(
+            || {
+                std::thread::sleep(Duration::from_millis(40));
+                vm_settled.store(true, Ordering::SeqCst);
+                Ok("vm".to_string())
+            },
+            || Ok("pressure".to_string()),
+            || {
+                thermal_ran_second.store(true, Ordering::SeqCst);
+                Ok("thermal".to_string())
+            },
+            |scope, name, task| {
+                spawn_calls += 1;
+                if spawn_calls == 1 {
+                    std::thread::Builder::new()
+                        .name(name.into())
+                        .spawn_scoped(scope, task)
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "admission_unavailable");
+        assert!(
+            vm_settled.load(Ordering::SeqCst),
+            "first worker must settle before returning on second worker spawn failure"
+        );
+        assert!(!thermal_ran_second.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_observation_matches_platform_tools_and_probe() {
+        let observed = observe_host_probes(true).unwrap();
+        assert!(observed.vm.free_plus_file_cache_estimate_bytes.unwrap() > 0);
+        let pmset = run(
+            clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
+            ADMISSION_PROBE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(observed.thermal_normal, thermal_normal(&pmset));
+        let sysctl = run(
+            clean_command(Path::new("/usr/sbin/sysctl"))
+                .args(["-n", "kern.memorystatus_vm_pressure_level"]),
+            ADMISSION_PROBE_TIMEOUT,
+        )
+        .unwrap();
+        assert!(observed.memory_pressure.memory_pressure_level.is_some());
+        assert_eq!(
+            observed.memory_pressure.memory_pressure_state,
+            MemoryPressure::parse(&sysctl).memory_pressure_state
+        );
+        let op = operating_sample().unwrap();
+        assert!(op.free_plus_file_cache_estimate_bytes > 0);
+        assert!(op.memory_pressure.memory_pressure_level.is_some());
+        assert_eq!(op.thermal_normal, thermal_normal(&pmset));
+        let admission = probe_for(&std::env::temp_dir(), Profile::Development).unwrap();
+        assert!(admission.free_memory_bytes.is_some());
+        assert!(admission.free_plus_file_cache_estimate_bytes.is_some());
+        assert!(admission.swapouts.is_some());
+        assert!(admission.disk_free_bytes.is_some());
     }
 }

@@ -259,7 +259,7 @@ export function renderCodexSkill(): string {
   return renderHackCliSkill({
     descriptionLines: [
       "description: >",
-      "  Use the hack CLI for local runtime orchestration (compose, DNS/TLS, logs, env, persistent project workspaces) and agent setup.",
+      "  Use the hack CLI for local runtime orchestration (services on the Compose or native engine, DNS/TLS, logs, env, persistent project workspaces) and agent setup.",
       "  Trigger when asked to run/start/stop services, inspect logs, manage lifecycle/workspace workflows, or update",
       "  agent integrations. Prefer CLI over MCP when shell access is available.",
     ],

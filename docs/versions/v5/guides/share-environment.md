@@ -16,6 +16,14 @@ Inspect masked values and provenance rather than printing credentials. Scope
 values to the intended service/overlay. A linked worktree can inherit the primary
 checkout's key; a separate host needs its own approved runtime delivery mechanism.
 
+The same commands work in a native-format project (a `.hack/hack.config.json`
+with `schema_version`, or `.hack/hack.project.json`): the same layers under
+`.hack/`, scopes and keys. `--service` names come from the native file's
+`services` and `jobs`. The first `hack env set` there writes
+`.hack/hack.env.default.yaml`, never the legacy `.hack/.env`, which the native
+engine does not read. `hack env migrate` and `hack env materialize` are for
+Compose-format projects only.
+
 New to the words? An **overlay** is a named environment such as `qa`. A
 **scope** says who receives a value. See
 [Overlay and scope](run-commands.md#overlay-and-scope).
@@ -103,7 +111,9 @@ an env file in the checkout already holds encrypted values.
 ### Key format and who can read the secrets
 
 The first `--secret` value in a project creates its key, `.hack.secret.key`.
-`hack doctor` reports the key's format.
+`hack doctor --json` reports the key's format in the detail of its `env key`
+check. Plain `hack doctor` lists only checks that need attention, so it does
+not show the format of a healthy key.
 
 - **A project started with this version** gets a key that begins with
   `hack-env-key-v2:`. Its secrets are stored as `v2:...`, and an env file that
@@ -147,3 +157,23 @@ through the provider CLI and sends it directly into a supported hidden/standard-
 input path; do not put it in shell arguments, chat, logs or cached files. Exact
 write commands and provider support differ by version, so no generic sync command
 is implied here. Verify masked metadata, then the app's actual service access.
+
+An env layer can hold a reference to a secret in an outside store instead of
+the secret. In the layer file the value is written as
+`{ ref: <provider>:<reference> }`, for example
+`{ ref: op://example-vault/example-item/token }`. A reference needs no project
+key, and Hack reports it as a secret.
+
+This version records and lists references but does not resolve them yet:
+
+- A command that loads the project's env values (`up`, `restart`, `run`,
+  `exec`, `down`, `logs`, `hack env get`, `hack env exec`,
+  `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
+  reads the project key or hands any value to a process. On the Compose
+  engine, `up`, `restart`, `run` and `exec` also check before they write
+  generated Compose files or start anything. The message names the variable
+  and its provider, not the reference.
+- To run now, set the value on your machine with `hack env set --local KEY`.
+  The local value wins and the shared reference stays in the file.
+- `hack env list`, `hack env explain KEY` and `hack doctor` never resolve a
+  reference. Only `hack env explain KEY` prints the reference itself.

@@ -114,7 +114,8 @@ they find one; without it they leave encrypted values undecrypted and still stop
 the project or print its logs. They still need it when an encrypted global value
 could select the Docker engine or the Compose project: a Docker connection
 variable such as `DOCKER_HOST` or `CONTAINER_HOST`, any `COMPOSE_*` variable, or a
-variable the Compose file's `name:` uses. `down` also needs it when the project
+variable the project's Compose file or its `.env` uses (or any, when
+`COMPOSE_ENV_FILES` or `COMPOSE_FILE` points Compose at other files). `down` also needs it when the project
 has `down` lifecycle hooks, which run with the project's env.
 
 ### Key format and who can read the secrets

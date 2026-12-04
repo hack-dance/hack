@@ -1291,9 +1291,9 @@ with the original key. Copy `.hack.secret.key` from a machine that has it, or se
 the key and finds none, its error says this instead of suggesting a new key.
 `hack down` and `hack logs` use the key when they find one, and otherwise leave
 encrypted values undecrypted, unless an encrypted global value could select the
-Docker engine or Compose project (Docker connection variables, `COMPOSE_*`, or a
-variable the Compose `name:` uses) or, for `down`, the project has `down`
-lifecycle hooks.
+Docker engine or Compose project, or the project's Compose file or `.env` uses it
+(Docker connection variables, `COMPOSE_*`, interpolated variables) or, for
+`down`, the project has `down` lifecycle hooks.
 `hack env add --secret` and `hack env set --secret` refuse, before writing anything,
 when `HACK_ENV_SECRET_KEY` is set but no `.hack.secret.key` exists (a new key file
 would be used instead of that key), and when a secret already in the layer does not

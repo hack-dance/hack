@@ -28,20 +28,22 @@ export function encryptedEnvOmissionCommand():
 }
 
 /**
- * Whether leaving `name` undecrypted could change which engine or Compose
- * project a command acts on: any Docker transport variable (the shared list
- * in docker-helper-environment.ts), any `COMPOSE_*` control (project name,
- * profiles, files, env files, ...), or a variable the Compose file's `name:`
- * interpolates.
+ * Whether a stand-in for `name` could change what a command acts on or make
+ * Compose reject its file: any Docker transport variable (the shared list in
+ * docker-helper-environment.ts), any `COMPOSE_*` control (project name,
+ * profiles, files, env files, ...), or any variable the project's Compose file
+ * or its `.env` interpolates (its `name:`, a dotenv `COMPOSE_PROJECT_NAME`,
+ * typed fields such as ports). Only Hack's own generated override, whose
+ * values are plain strings, ever receives the stand-in.
  */
-function selectsTarget(opts: {
+function needsRealValue(opts: {
   readonly name: string;
-  readonly composeNameVariables: ReadonlySet<string>;
+  readonly interpolatedVariables: ReadonlySet<string>;
 }): boolean {
   return (
     isDockerTransportName(opts.name) ||
     opts.name.startsWith("COMPOSE_") ||
-    opts.composeNameVariables.has(opts.name)
+    opts.interpolatedVariables.has(opts.name)
   );
 }
 
@@ -52,15 +54,23 @@ function selectsTarget(opts: {
 export function assertOmittedEncryptedNamesAreSafe(opts: {
   readonly command: EncryptedEnvOmissionCommand;
   readonly omitted: readonly string[];
-  readonly composeNameVariables: readonly string[];
+  readonly interpolatedVariables: readonly string[];
+  /** COMPOSE_ENV_FILES or COMPOSE_FILE points Compose at other files. */
+  readonly composeInputsRedirected?: boolean;
 }): void {
-  const composeNameVariables = new Set(opts.composeNameVariables);
+  const interpolatedVariables = new Set(opts.interpolatedVariables);
   const selecting = opts.omitted.filter((name) =>
-    selectsTarget({ name, composeNameVariables })
+    needsRealValue({ name, interpolatedVariables })
   );
   if (selecting.length > 0) {
     throw new ProjectEnvKeyMissingError(
-      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
+      `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project, or the Compose file uses ${selecting.length === 1 ? "it" : "them"}. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
+    );
+  }
+  // Checked after the named variables, whose message is more specific.
+  if (opts.composeInputsRedirected && opts.omitted.length > 0) {
+    throw new ProjectEnvKeyMissingError(
+      `hack ${opts.command} needs the project env key here: COMPOSE_ENV_FILES or COMPOSE_FILE makes Compose read other files, which may use the encrypted ${opts.omitted.join(", ")}. Set HACK_ENV_SECRET_KEY to the project's key, or copy .hack.secret.key into this checkout.`
     );
   }
 }

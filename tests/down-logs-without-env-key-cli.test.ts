@@ -197,3 +197,47 @@ test("a service-only encrypted DOCKER_HOST does not block down or logs", async (
   const down = await hack(["down"]);
   expect(down.code).toBe(0);
 }, 60_000);
+
+test("without the key, a variable a dotenv project name uses is refused", async () => {
+  // No top-level name: the project name comes from the dotenv beside the
+  // Compose file (review finding on #1428).
+  await writeFile(
+    join(project, ".hack", ".env"),
+    "COMPOSE_PROJECT_NAME=app-${STACK_ID:-fallback}\n"
+  );
+  await storeSecretThenDropKey("STACK_ID", "global");
+  const down = await hack(["down"]);
+  expect(down.code).not.toBe(0);
+  expect(down.all).toContain("STACK_ID is encrypted");
+  expect(await composeCalls("down")).toEqual([]);
+}, 60_000);
+
+test("without the key, a variable the Compose file uses in a typed field is refused", async () => {
+  await writeFile(
+    join(project, ".hack", "docker-compose.yml"),
+    'services:\n  web:\n    image: alpine:3.22\n    ports: ["${APP_PORT}:80"]\n'
+  );
+  await storeSecretThenDropKey("APP_PORT", "global");
+  const down = await hack(["down"]);
+  expect(down.code).not.toBe(0);
+  expect(down.all).toContain("APP_PORT is encrypted");
+  expect(await composeCalls("down")).toEqual([]);
+}, 60_000);
+
+test("without the key, a global secret the Compose file never uses does not block", async () => {
+  await storeSecretThenDropKey("API_TOKEN", "global");
+  const down = await hack(["down"]);
+  expect(down.code).toBe(0);
+  expect((await composeCalls("down")).length).toBeGreaterThan(0);
+}, 60_000);
+
+test("without the key, COMPOSE_ENV_FILES pointing elsewhere makes any omitted global value refuse", async () => {
+  await writeFile(
+    join(project, ".hack", "hack.env.default.yaml"),
+    "version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  global:\n    COMPOSE_ENV_FILES: other.env\n"
+  );
+  await storeSecretThenDropKey("API_TOKEN", "global");
+  const down = await hack(["down"]);
+  expect(down.code).not.toBe(0);
+  expect(down.all).toContain("COMPOSE_ENV_FILES or COMPOSE_FILE");
+}, 60_000);

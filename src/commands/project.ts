@@ -366,7 +366,7 @@ import {
   waitingDependents,
 } from "../lib/compose-oneshot-progress.ts";
 import {
-  composeProjectNameVariables,
+  composeInterpolatedVariables,
   isComposeProjectName,
   resolveComposeProjectName,
   resolveDesktopComposeProjectName,
@@ -2298,9 +2298,10 @@ export async function resolveModernComposeEnvOverrides(opts: {
     assertOmittedEncryptedNamesAreSafe({
       command: omission,
       omitted: modern.omittedEncrypted,
-      composeNameVariables: await composeProjectNameVariables(
+      interpolatedVariables: await composeInterpolatedVariables(
         opts.project.composeFile
       ),
+      composeInputsRedirected: composeInputsRedirected(modern.globalEnv),
     });
   }
   // After a successful read, so a refusal stays one line.
@@ -2433,6 +2434,18 @@ export async function resolveLifecycleEnvForProject(opts: {
 }
 
 /**
+ * Whether Compose would read files other than the project's own Compose file
+ * and `.env`, which the keyless scan does not see (HACK-2939).
+ */
+function composeInputsRedirected(
+  env: Readonly<Record<string, string>>
+): boolean {
+  return ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+    (name) => Boolean(env[name]?.trim()) || Boolean(process.env[name]?.trim())
+  );
+}
+
+/**
  * Whether this read may leave encrypted values undecrypted (HACK-2939):
  * inside `down` or `logs`, which pass no value to a new process. `down` still
  * decrypts when the project has `down` lifecycle hooks, since those commands
@@ -2484,9 +2497,10 @@ export async function resolveProjectExecutionEnv(opts: {
     assertOmittedEncryptedNamesAreSafe({
       command: omission,
       omitted: modern.omittedEncrypted,
-      composeNameVariables: await composeProjectNameVariables(
+      interpolatedVariables: await composeInterpolatedVariables(
         opts.project.composeFile
       ),
+      composeInputsRedirected: composeInputsRedirected(modern.globalEnv),
     });
   }
   // After a successful read, so a refusal stays one line.

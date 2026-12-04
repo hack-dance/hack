@@ -14,9 +14,34 @@
  *   the caller's own environment minus Hack's key material. It never receives
  *   a value Hack resolved for the project.
  * - On a timeout or a cancellation the whole group is signalled, then killed,
- *   and its exit is waited for within a bounded time.
+ *   and its exit is waited for within a bounded time. A call never waits
+ *   past its deadline for output.
  * - Values live in memory only, for the life of one session, which is one
  *   command.
+ *
+ * What the caller owns:
+ *
+ * - Process signals. Nothing here listens for SIGINT or SIGTERM. The command
+ *   owns them and passes an `AbortSignal`; aborting it ends the program and
+ *   fails the session. A command that resolves without one would leave the
+ *   program running if the user interrupts it, because the program is in its
+ *   own process group and the terminal's interrupt does not reach it.
+ * - Keeping project values out of the `env` it passes.
+ *
+ * Limits of what is contained, stated rather than implied:
+ *
+ * - Only processes that stay in the program's process group are ended. A
+ *   descendant that starts its own session or group is not found and not
+ *   signalled. If it keeps the output pipe open, the call fails rather than
+ *   wait for it.
+ * - The group is signalled by number. While the program itself has not been
+ *   seen to exit, that number is ours. After it has exited, the group is
+ *   signalled only if it is still seen to have live members, which keeps the
+ *   number from being reused. The gap between that look and the signal is
+ *   not closed; no portable way to close it exists here.
+ * - The program found by the lookup is the path that is run. A user who can
+ *   replace files under their own account between the lookup and the start
+ *   is outside what this checks.
  *
  * Nothing in this module reads an env layer, a project key or a Compose file,
  * and nothing here decides which command may resolve. Callers own both.
@@ -41,8 +66,11 @@ export type SecretSourceResolved =
   | { readonly ok: false; readonly code: SecretSourceFailure };
 
 export type SecretSourceResolveContext = {
-  /** Time allowed for this one reference. */
-  readonly timeoutMs: number;
+  /**
+   * When this one reference must be done, on the `performance.now()` clock.
+   * It covers everything the provider does, the program lookup included.
+   */
+  readonly deadline: number;
   /** Aborted when the command is cancelled or the session gives up. */
   readonly signal?: AbortSignal;
   /**
@@ -81,6 +109,12 @@ export const SECRET_SOURCE_SESSION_LIMITS = {
 const TERMINATE_GRACE_MS = 500;
 /** After the kill, how long its exit is waited for. */
 const SETTLEMENT_TIMEOUT_MS = 2000;
+/**
+ * After the program has exited, how long its output may still arrive. The
+ * pipe normally closes with the program; it stays open only when something
+ * else inherited it.
+ */
+const DRAIN_GRACE_MS = 250;
 /** A directory that is never the project. */
 const NEUTRAL_WORKING_DIRECTORY = "/";
 
@@ -204,7 +238,9 @@ export async function findOpProgram(opts: {
   const env = opts.env ?? process.env;
   const candidates: string[] = [];
   const explicit = env[OP_PATH_VARIABLE];
-  if (explicit !== undefined && explicit !== "") {
+  if (explicit !== undefined) {
+    // Set but empty or relative is a mistake to report, not a reason to
+    // fall back to PATH.
     if (!isAbsolute(explicit)) {
       return { found: false, reason: "refused" };
     }
@@ -245,13 +281,18 @@ export type SecretSourceProgramResult =
 export async function runSecretSourceProgram(opts: {
   readonly program: string;
   readonly args: readonly string[];
-  readonly timeoutMs: number;
+  /** On the `performance.now()` clock. Nothing starts at or after it. */
+  readonly deadline: number;
   readonly signal?: AbortSignal;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly maxOutputBytes?: number;
 }): Promise<SecretSourceProgramResult> {
   if (opts.signal?.aborted) {
     return { ok: false, code: "failed" };
+  }
+  const timeLeft = opts.deadline - performance.now();
+  if (timeLeft <= 0) {
+    return { ok: false, code: "timeout" };
   }
   const limit = opts.maxOutputBytes ?? SECRET_SOURCE_OUTPUT_LIMIT_BYTES;
   let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
@@ -270,6 +311,8 @@ export async function runSecretSourceProgram(opts: {
   const group = child.pid;
   let stopped: "timeout" | "cancelled" | "too_large" | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
+  // Until the program itself is seen to exit, the group number is ours.
+  let programExited = false;
   const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
     try {
       process.kill(-group, signal);
@@ -282,34 +325,44 @@ export async function runSecretSourceProgram(opts: {
       return;
     }
     stopped = reason;
+    if (programExited) {
+      return;
+    }
     signalGroup("SIGTERM");
-    killTimer = setTimeout(() => signalGroup("SIGKILL"), TERMINATE_GRACE_MS);
+    killTimer = setTimeout(() => {
+      if (!programExited) {
+        signalGroup("SIGKILL");
+      }
+    }, TERMINATE_GRACE_MS);
   };
   const onAbort = (): void => stop("cancelled");
-  const interrupt = (): void => stop("cancelled");
   opts.signal?.addEventListener("abort", onAbort, { once: true });
-  process.on("SIGINT", interrupt);
-  process.on("SIGTERM", interrupt);
-  const deadline = setTimeout(() => stop("timeout"), opts.timeoutMs);
+  const deadlineTimer = setTimeout(() => stop("timeout"), timeLeft);
+  // The read has its own way to be stopped, so a pipe something else keeps
+  // open can never hold the call.
+  const drain = new AbortController();
+  const reading = readBoundedStream(child.stdout, limit, drain.signal, () => {
+    throw new OutputTooLarge();
+  }).catch((error: unknown) => {
+    if (error instanceof OutputTooLarge) {
+      stop("too_large");
+    }
+    return null;
+  });
   try {
-    const [output] = await Promise.all([
-      readBoundedStream(child.stdout, limit, undefined, () => {
-        throw new OutputTooLarge();
-      }).catch((error: unknown) => {
-        if (error instanceof OutputTooLarge) {
-          stop("too_large");
-        }
-        return null;
-      }),
-      child.exited,
+    await child.exited;
+    programExited = true;
+    clearTimeout(killTimer);
+    const pipeHeld = Symbol("pipe held");
+    const read = await Promise.race([
+      reading,
+      Bun.sleep(DRAIN_GRACE_MS).then(() => pipeHeld),
     ]);
-    // A grandchild can outlive the program and keep running with the user's
-    // provider session, so the group is always ended and waited for.
-    signalGroup("SIGKILL");
-    const settled = await waitForOwnedProcessGroupSettlement({
-      processGroupId: group,
-      timeoutMs: SETTLEMENT_TIMEOUT_MS,
-    });
+    if (read === pipeHeld) {
+      drain.abort();
+      await reading;
+    }
+    const settled = await endRemainingGroupMembers(group);
     if (stopped === "timeout") {
       return { ok: false, code: "timeout" };
     }
@@ -318,21 +371,47 @@ export async function runSecretSourceProgram(opts: {
     }
     if (
       stopped === "cancelled" ||
+      read === pipeHeld ||
+      read === null ||
       !settled ||
-      output === null ||
       child.exitCode !== 0 ||
       child.signalCode
     ) {
       return { ok: false, code: "failed" };
     }
-    return { ok: true, output };
+    return { ok: true, output: read };
   } finally {
-    clearTimeout(deadline);
+    clearTimeout(deadlineTimer);
     clearTimeout(killTimer);
     opts.signal?.removeEventListener("abort", onAbort);
-    process.removeListener("SIGINT", interrupt);
-    process.removeListener("SIGTERM", interrupt);
+    drain.abort();
   }
+}
+
+/**
+ * After the program has exited: end whatever it left running in its group,
+ * and say whether the group is gone. The group is signalled only when it is
+ * seen to still have live members, because a number with live members cannot
+ * have been given to another group. See the limits at the top of this file.
+ */
+async function endRemainingGroupMembers(group: number): Promise<boolean> {
+  if (
+    await waitForOwnedProcessGroupSettlement({
+      processGroupId: group,
+      timeoutMs: 1,
+    })
+  ) {
+    return true;
+  }
+  try {
+    process.kill(-group, "SIGKILL");
+  } catch {
+    // Gone between the look and the signal.
+  }
+  return await waitForOwnedProcessGroupSettlement({
+    processGroupId: group,
+    timeoutMs: SETTLEMENT_TIMEOUT_MS,
+  });
 }
 
 /**
@@ -384,7 +463,7 @@ export const onePasswordSecretSource: SecretSourceProvider = {
     const result = await runSecretSourceProgram({
       program: program.path,
       args: ["read", "--no-newline", "--", reference],
-      timeoutMs: context.timeoutMs,
+      deadline: context.deadline,
       signal: context.signal,
       env: context.env,
     });
@@ -460,6 +539,21 @@ export function createSecretSourceSession(opts: {
     return { ok: false, failure };
   };
 
+  /** The refusal for a session that has failed, ended or been cancelled. */
+  const alreadyOver = (first: string): SecretSourceSessionResult | null => {
+    if (ended === "ended") {
+      return { ok: false, failure: { reference: first, code: "failed" } };
+    }
+    if (ended !== undefined) {
+      return { ok: false, failure: ended };
+    }
+    if (opts.signal?.aborted) {
+      // Cancelled: nothing is handed out, values already held included.
+      return fail({ reference: first, code: "failed" });
+    }
+    return null;
+  };
+
   /** Checks made on the whole request before any provider runs. */
   const admit = (
     fresh: readonly string[]
@@ -472,14 +566,26 @@ export function createSecretSourceSession(opts: {
       if (provider === null) {
         return { reference, code: "unknown_provider" };
       }
-      if (provider.validate(reference) !== null) {
+      let reason: string | null;
+      try {
+        reason = provider.validate(reference);
+      } catch {
+        // A provider's exception text is never kept.
+        reason = "refused";
+      }
+      if (reason !== null) {
         return { reference, code: "failed" };
       }
     }
     return null;
   };
 
-  /** One reference, within what is left of the session's total time. */
+  /**
+   * One reference, under a deadline this session enforces itself: the
+   * smaller of the per-reference time and what is left of the total. At the
+   * deadline the provider is told to stop and is no longer waited for, and a
+   * result that arrives late is not accepted.
+   */
   const resolveOne = async (
     reference: string
   ): Promise<SecretSourceResolved> => {
@@ -492,32 +598,55 @@ export function createSecretSourceSession(opts: {
     if (provider === null || opts.signal?.aborted) {
       return { ok: false, code: "failed" };
     }
+    const allowed = Math.min(limits.perReferenceMs, remaining);
+    const deadline = performance.now() + allowed;
+    // Aborted by the command's own signal or at the deadline, so a provider
+    // that is still looking for its program can start nothing afterwards.
+    const giveUp = new AbortController();
+    const onCancel = (): void => giveUp.abort();
+    opts.signal?.addEventListener("abort", onCancel, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<SecretSourceResolved>((settle) => {
+      timer = setTimeout(() => {
+        giveUp.abort();
+        settle({ ok: false, code: "timeout" });
+      }, allowed);
+    });
     try {
-      return await provider.resolve(reference, {
-        timeoutMs: Math.min(limits.perReferenceMs, remaining),
-        signal: opts.signal,
-        forbiddenRoots: opts.forbiddenRoots,
-        env: opts.env,
-      });
-    } catch {
-      // A provider's exception text is never kept.
-      return { ok: false, code: "failed" };
+      const resolved = await Promise.race([
+        provider
+          .resolve(reference, {
+            deadline,
+            signal: giveUp.signal,
+            forbiddenRoots: opts.forbiddenRoots,
+            env: opts.env,
+          })
+          // A provider's exception text is never kept.
+          .catch((): SecretSourceResolved => ({ ok: false, code: "failed" })),
+        expired,
+      ]);
+      if (opts.signal?.aborted) {
+        return { ok: false, code: "failed" };
+      }
+      if (resolved.ok && performance.now() > deadline) {
+        return { ok: false, code: "timeout" };
+      }
+      return resolved;
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onCancel);
+      giveUp.abort();
     }
   };
 
   const resolveInOrder = async (
     references: readonly string[]
   ): Promise<SecretSourceSessionResult> => {
-    if (ended !== undefined) {
-      return {
-        ok: false,
-        failure:
-          ended === "ended"
-            ? { reference: references[0] ?? "", code: "failed" }
-            : ended,
-      };
-    }
     const distinct = [...new Set(references)];
+    const over = alreadyOver(distinct[0] ?? "");
+    if (over !== null) {
+      return over;
+    }
     const fresh = distinct.filter((reference) => !values.has(reference));
     const refused = admit(fresh);
     if (refused !== null) {
@@ -533,6 +662,9 @@ export function createSecretSourceSession(opts: {
         return { ok: false, failure: { reference, code: "failed" } };
       }
       values.set(reference, resolved.value);
+    }
+    if (opts.signal?.aborted) {
+      return fail({ reference: distinct[0] ?? "", code: "failed" });
     }
     return {
       ok: true,

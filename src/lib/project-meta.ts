@@ -371,6 +371,8 @@ async function resolveModernEnvMeta(opts: {
       projectDir: opts.projectDir,
       envName: undefined,
       serviceNames,
+      // Metadata only looks: an external reference is listed, not resolved.
+      external: "omit",
     });
   } catch (error: unknown) {
     return invalidModernEnvMeta({ projectDir: opts.projectDir, error });
@@ -401,8 +403,10 @@ function buildModernEnvMetaVars(opts: {
       vars.push({
         key,
         required: false,
+        // An encrypted value and an external reference are both secret
+        // sources here; neither is plain text in the env file.
         source:
-          isRecord(value) && typeof value.secure === "string"
+          isRecord(value) && ("secure" in value || "ref" in value)
             ? "keychain"
             : "plain_env",
         services: scope === "global" ? null : [scope],

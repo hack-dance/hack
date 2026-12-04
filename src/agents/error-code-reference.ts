@@ -237,6 +237,11 @@ const ERROR_CODE_GUIDES: Readonly<Record<HackErrorCode, ErrorCodeGuide>> = {
       "The selected env overlay cannot supply keys the command requires; the detail lists names only.",
     readFirst: "`hack env explain <key> --service <service>`",
   },
+  E_ENV_SOURCE_UNAVAILABLE: {
+    meaning:
+      "An env value the command needs is a reference to an outside secret store, and Hack could not supply it; the message lists names and providers only.",
+    readFirst: "`hack env explain <key> --service <service>`",
+  },
   E_ENV_TOO_LARGE: {
     meaning:
       "The Compose environment exceeds the platform limit for a new process (ARG_MAX, or MAX_ARG_STRLEN for one variable), so Compose was not started; the detail has byte counts only.",

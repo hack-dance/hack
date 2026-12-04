@@ -234,6 +234,27 @@ test("each context field alone changes the ciphertext's home: any other place fa
   expect(opens(sealed, generateProjectEnvV2KeyText(), context())).toBeNull();
 });
 
+test("values round-trip exactly, including a leading byte-order mark and an empty string", () => {
+  const keyText = generateProjectEnvV2KeyText();
+  for (const plaintext of [
+    "",
+    "﻿token",
+    "﻿",
+    "line one\nline two\n",
+    "  padded  ",
+    "naïve ☃ 🔑",
+  ]) {
+    const sealed = encryptProjectEnvValueV2({
+      plaintext,
+      keyText,
+      context: context(),
+    });
+    const opened = opens(sealed, keyText, context());
+    expect(opened).toBe(plaintext);
+    expect(opened?.length).toBe(plaintext.length);
+  }
+});
+
 test("every encryption draws a fresh salt, so equal inputs give different ciphertext", () => {
   const keyText = generateProjectEnvV2KeyText();
   const salts = new Set<string>();

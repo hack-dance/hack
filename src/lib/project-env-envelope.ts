@@ -258,7 +258,10 @@ export function decryptProjectEnvValueV2(opts: {
     decipher.setAAD(info);
     decipher.setAuthTag(tag);
     const plaintext = Buffer.concat([decipher.update(body), decipher.final()]);
-    return new TextDecoder("utf-8", { fatal: true }).decode(plaintext);
+    // `ignoreBOM` keeps a leading U+FEFF: the value comes back byte for byte.
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      plaintext
+    );
   } catch {
     throw invalidValue();
   }

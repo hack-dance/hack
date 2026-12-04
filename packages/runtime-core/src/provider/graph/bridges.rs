@@ -1782,6 +1782,15 @@ pub fn release_bridge(
     save(candidate, &store)?;
     Ok(json!({"run":run,"slot":slot,"released":reservation,"relay_started":false}))
 }
+/// Releases every assignment under the Compose-format receipt's run id.
+///
+/// A native-format run can hold a slot under an id only if it was reserved
+/// while no Compose journal existed for that id (`native::journal::reserve`),
+/// and from then on a Compose-format graph with that id cannot be created
+/// (`native_journal_exists` at the journal's creation). Before HACK-2908 no
+/// native-format run could hold a slot at all. So no slot of a native-format
+/// run can share its id with a Compose-format receipt, and this release
+/// needs no further ownership check.
 pub(super) fn release_run(
     candidate: &Candidate,
     engine: &Engine<'_>,

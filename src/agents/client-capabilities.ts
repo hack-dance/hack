@@ -21,10 +21,10 @@
  */
 
 /** Increment when cells are reclassified or the cell shape changes. */
-export const AGENT_CLIENT_CAPABILITY_MATRIX_VERSION = 4;
+export const AGENT_CLIENT_CAPABILITY_MATRIX_VERSION = 5;
 
 /** Latest observation date (UTC); older cells retain their own provenance. */
-export const AGENT_CLIENT_CAPABILITY_OBSERVED_ON = "2026-11-13";
+export const AGENT_CLIENT_CAPABILITY_OBSERVED_ON = "2026-12-04";
 
 export const AGENT_CLIENTS = [
   "codex",
@@ -170,12 +170,15 @@ const EXPLICIT_INTEGRATIONS_SOURCE_SHA =
   "5c066d6cca0d26212b1b46681111c4a393b0cd0b";
 /** Base of the change that moved plugin MCP into the `hack-mcp` package. */
 const MCP_PACKAGE_SOURCE_SHA = "3e261d517ed78fbf55c786682ee95291021cba63";
-const MCP_PACKAGE_NOTE =
-  "The opt-in `hack-mcp` manifest points `mcpServers` at `.mcp.json` (`hack mcp serve`); the default `hack` plugin declares no MCP. No plugin session started the server.";
+/** Source commit observed in isolated plugin-load sessions on 2026-12-04. */
+const PLUGIN_LOAD_OBSERVED_SHA = "a64e58021612be4175018f4323575d60f1758565";
 const HOST = "macos-arm64-contributor";
 const CODEX_VERSION = "codex-cli 0.162.1";
+const CODEX_OBSERVED_VERSION = "codex-cli 0.174.0";
 const CLAUDE_VERSION = "Claude Code 2.1.296";
+const CLAUDE_OBSERVED_VERSION = "Claude Code 2.1.333";
 const CURSOR_VERSION = "Cursor 3.24.12";
+const CURSOR_OBSERVED_VERSION = "cursor-agent 2026.11.22-e9042b2";
 const BUNDLE_FIXTURE = "tests/mcp-bundle-client.test.ts";
 /** Authenticated client sessions against a source build (HACK-2083). */
 const SESSION_HOST = "linux-x64-contributor";
@@ -183,9 +186,8 @@ const SESSION_SOURCE_SHA = "ab29d491302b533b75aa2b6e1c75f43bb50270c0";
 const SESSION_REF = "docs/reference/mcp-tools.md";
 const SESSION_GATE =
   "Replay this as a repository fixture (tests/mcp-bundle-client.test.ts end to end, with the entry written by `hack mcp install` in an isolated client home); an authenticated session is evidence but not a repeatable test.";
-
-const PLUGIN_LOAD_GATE =
-  "Install the plugin into an isolated client home, start a fresh session and observe the component load; a marketplace listing or manifest parse does not count.";
+const PLUGIN_SESSION_GATE =
+  "Replay this as a repeatable repository test fixture in an isolated client home; an authenticated session is evidence but not an automated test.";
 
 export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
   // Codex
@@ -193,25 +195,25 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "codex",
     capability: "packaging",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.codex-plugin/plugin.json",
-    observedClientVersion: CODEX_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CODEX_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest is generated and parsed by tests/agent-plugin-generation.test.ts; no client installed it.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "In an isolated Codex profile, `codex plugin marketplace add hack-dance/hack --ref next` (and local checkout) plus `codex plugin add hack@hack-dance` installed and enabled the package into the local plugin cache with zero errors, then uninstalled cleanly.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "codex",
     capability: "skillDiscovery",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.codex-plugin/plugin.json",
-    observedClientVersion: CODEX_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CODEX_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest declares `skills: ./skills/`; skill content matches the canonical renderers.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "A fresh `codex exec` session in an empty temp directory discovered all eight `hack:hack-*` skills (hack-branches, hack-cli, hack-diagnose, hack-env, hack-feedback, hack-init, hack-install, hack-remote) with zero Hack errors.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "codex",
@@ -229,13 +231,13 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "codex",
     capability: "pluginMcp",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack-mcp/.mcp.json",
-    observedClientVersion: CODEX_VERSION,
-    sourceSha: MCP_PACKAGE_SOURCE_SHA,
+    observedClientVersion: CODEX_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: MCP_PACKAGE_NOTE,
-    openGate: PLUGIN_LOAD_GATE,
+    note: "In an isolated Codex profile, `codex plugin add hack-mcp@hack-dance` installed and enabled the opt-in package; a fresh `codex exec` session started `hack mcp serve` from the plugin bundle (verified with an isolated server-name probe as a deferred MCP namespace with zero startup errors). Public OpenAI portal submission remains blocked on local stdio MCP unless the organization is allowlisted.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "codex",
@@ -279,25 +281,25 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "claude",
     capability: "packaging",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.claude-plugin/plugin.json",
-    observedClientVersion: CLAUDE_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CLAUDE_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest is generated and parsed by tests/agent-plugin-generation.test.ts; no client installed it.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "`claude plugin validate --strict` passed on the repo marketplace, `plugins/hack`, and `plugins/hack-mcp` (reporting directory advisory warnings for missing PNG/JPEG icon, README one-step install line, and `network.hosts` on `hack-mcp`). Both two-step (`marketplace add` + `install hack@hack-dance`) and one-step (`claude plugin install hack --marketplace hack-dance/hack#next`) installed cleanly into an isolated profile, loaded in `claude -p --output-format stream-json`, and uninstalled cleanly. Neither plugin ships a top-level `bin/` directory.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "claude",
     capability: "skillDiscovery",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.claude-plugin/plugin.json",
-    observedClientVersion: CLAUDE_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CLAUDE_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest declares `skills: ./skills/`; skill content matches the canonical renderers.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "A fresh `claude -p --output-format stream-json --verbose` session in an empty temp directory reported all eight `hack:hack-*` skills in its `system/init` event with zero errors.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "claude",
@@ -315,13 +317,13 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "claude",
     capability: "pluginMcp",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack-mcp/.mcp.json",
-    observedClientVersion: CLAUDE_VERSION,
-    sourceSha: MCP_PACKAGE_SOURCE_SHA,
+    observedClientVersion: CLAUDE_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: MCP_PACKAGE_NOTE,
-    openGate: PLUGIN_LOAD_GATE,
+    note: "After `claude plugin install hack-mcp --marketplace hack-dance/hack#next` (and two-step `install hack-mcp@hack-dance`), a fresh `claude -p --output-format stream-json --verbose` session reported `plugin:hack-mcp:hack` with `status: connected`, all 22 `mcp__plugin_hack-mcp_hack__*` tools, and the `hack-init` prompt with zero errors.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "claude",
@@ -364,25 +366,25 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "cursor",
     capability: "packaging",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.cursor-plugin/plugin.json",
-    observedClientVersion: CURSOR_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CURSOR_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest is generated and parsed by tests/agent-plugin-generation.test.ts. docs/integrations.md records an earlier manual symlink-rejection observation (Cursor 3.18.25), not a fixture.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "`cursor-agent plugin marketplace add https://github.com/hack-dance/hack --git-ref next` indexed both `hack` and `hack-mcp` (2 plugins) and removed cleanly; `--plugin-dir plugins/hack` and `--plugin-dir plugins/hack-mcp` both loaded in a fresh trusted session. docs/integrations.md records an earlier manual symlink-rejection observation (Cursor 3.18.25).",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "cursor",
     capability: "skillDiscovery",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack/.cursor-plugin/plugin.json",
-    observedClientVersion: CURSOR_VERSION,
-    sourceSha: SOURCE_SHA,
+    observedClientVersion: CURSOR_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: "Manifest declares `skills: ./skills/`; skill content matches the canonical renderers.",
-    openGate: PLUGIN_LOAD_GATE,
+    note: "In a fresh `cursor-agent -p --trust --plugin-dir plugins/hack` session, all eight skills from `plugins/hack` loaded (observed as an exact +8 skill count delta over the no-plugin baseline on an account with pre-existing overflow skills; a 1-skill control gave +1).",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "cursor",
@@ -400,13 +402,13 @@ export const AGENT_CLIENT_CAPABILITY_MATRIX: readonly ClientCapabilityCell[] = [
     client: "cursor",
     capability: "pluginMcp",
     status: "untested",
-    evidenceClass: "schema",
+    evidenceClass: "authenticated-session",
     evidenceRef: "plugins/hack-mcp/.mcp.json",
-    observedClientVersion: CURSOR_VERSION,
-    sourceSha: MCP_PACKAGE_SOURCE_SHA,
+    observedClientVersion: CURSOR_OBSERVED_VERSION,
+    sourceSha: PLUGIN_LOAD_OBSERVED_SHA,
     hostLabel: HOST,
-    note: MCP_PACKAGE_NOTE,
-    openGate: PLUGIN_LOAD_GATE,
+    note: "A fresh `cursor-agent -p --trust --plugin-dir plugins/hack-mcp --approve-mcps` session started `hack mcp serve` and exposed all 22 `hack.*` tools under the `plugin-hack-mcp-hack` namespace with zero errors.",
+    openGate: PLUGIN_SESSION_GATE,
   },
   {
     client: "cursor",

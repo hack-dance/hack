@@ -299,7 +299,12 @@ Optional `routes` declares project origins, aliases and named HTTP routes:
 explicit `--domain`, checkout local, inherited verified primary local, project,
 global `default_domain`, then `hack.local`, in that order. A global domain is
 read as one scalar from a bounded regular config file; private global fields are
-not sent to the compiler. Invalid or redirected policy files refuse.
+not sent to the compiler. The directory part of the configured path is resolved
+once, so a home or Hack directory reached through a symbolic link is read. The
+policy file itself must be a regular file, not a symbolic link. A file or
+directory that changes while it is read refuses instead of being followed. Each
+refusal (`E_CONFIG_INPUT`) names its cause and the configured path, never file
+contents. A missing global file is not a refusal: the next source applies.
 
 Generated origins are `https://[branch.]NAME.SUFFIX`. Branch names are derived
 from a verified linked Git worktree and normalized with the existing branch

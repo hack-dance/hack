@@ -119,7 +119,17 @@ for (const mutation of [
       code: mutation === "cancel" ? "E_COMPILER_CANCELLED" : "E_CONFIG_INPUT",
     });
     expect(String(error)).not.toContain("private-policy-sentinel");
-    expect(String(error)).not.toContain(root);
+    if (mutation !== "cancel") {
+      // HACK-2932: the refusal names its cause and the configured path. A
+      // file or directory swapped during the read is still refused.
+      expect(String(error)).toContain(
+        `Cannot read the global Hack configuration at ${path} for native routing: ${
+          mutation === "denied"
+            ? "the file or a directory on its path could not be inspected"
+            : "the file or a directory on its path changed while it was read"
+        }`
+      );
+    }
     expect(closed).toBe(mutation === "denied" ? 0 : 1);
   });
 }

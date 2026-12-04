@@ -1,0 +1,1 @@
+■  E_CONFIG_INVALID: Legacy adoption generation state is invalid, unsafe or changed; values omitted.

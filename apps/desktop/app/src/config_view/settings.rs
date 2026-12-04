@@ -1,5 +1,6 @@
 //! Config › Settings: the options the project sets, each with its control,
 //! and Add option for the rest. Every change is a patch on the shared draft.
+//! Machine › Global config uses the same form with the global catalog.
 
 use std::collections::HashMap;
 
@@ -119,7 +120,7 @@ impl HackApp {
                 &state,
                 window,
                 move |app, state, event: &InputEvent, window, cx| {
-                    let Some(field) = settings::field(key) else {
+                    let Some(field) = settings::field_in(app.config.scope(), key) else {
                         return;
                     };
                     match event {
@@ -223,10 +224,16 @@ impl HackApp {
         let Some((root, kind)) = self.settings_tree() else {
             return div().into_any_element();
         };
-        let rows = settings::rows(&root, kind);
-        if rows
-            .iter()
-            .any(|row| matches!(row, Row::Field { field, .. } if field.key == "sessions.mux"))
+        let global = self.config.global;
+        let rows = if global {
+            settings::global_rows(&root)
+        } else {
+            settings::rows(&root, kind)
+        };
+        if !global
+            && rows
+                .iter()
+                .any(|row| matches!(row, Row::Field { field, .. } if field.key == "sessions.mux"))
         {
             self.read_global_mux(cx);
         }
@@ -242,12 +249,14 @@ impl HackApp {
             .items_center()
             .gap(space::S4)
             .pb(space::S4)
-            .child(
-                div()
-                    .type_step(text::HEADLINE)
-                    .text_color(ui.p.text_primary)
-                    .child("Settings"),
-            )
+            .when(!global, |row| {
+                row.child(
+                    div()
+                        .type_step(text::HEADLINE)
+                        .text_color(ui.p.text_primary)
+                        .child("Settings"),
+                )
+            })
             .child(muted(
                 "Only options you set are listed. Defaults apply to the rest.",
                 ui,
@@ -281,7 +290,7 @@ impl HackApp {
         if rows.is_empty() {
             body = body.child(muted("This file sets no options yet.", ui));
         }
-        for group in Group::ALL {
+        for &group in Group::of(self.config.scope()) {
             let in_group: Vec<&Row> = rows
                 .iter()
                 .filter(|row| matches!(row, Row::Field { field, .. } if field.group == group))
@@ -318,12 +327,18 @@ impl HackApp {
             })
             .collect();
         if !unknown.is_empty() {
-            let mut list = div().flex().flex_col().child(
+            let mut list =
                 div()
-                    .pb(space::S4)
-                    .hairline_b(ui.p.border)
-                    .child(strong("Other", ui)),
-            );
+                    .flex()
+                    .flex_col()
+                    .child(div().pb(space::S4).hairline_b(ui.p.border).child(strong(
+                        if global {
+                            "Extensions and other keys"
+                        } else {
+                            "Other"
+                        },
+                        ui,
+                    )));
             for key in unknown {
                 let line = super::key_line(&self.config, key);
                 list =
@@ -402,7 +417,13 @@ impl HackApp {
                     .items_center()
                     .gap(space::S4)
                     .child(strong(field.label, ui))
-                    .when(is_new, |d| d.child(muted("new", ui))),
+                    .when(is_new, |d| d.child(muted("new", ui)))
+                    // Only the global file can set it: a project can't
+                    // override it.
+                    .when(
+                        self.config.global && settings::field(field.key).is_none(),
+                        |d| d.child(tag("machine-only", ui)),
+                    ),
             )
             .child(muted(field.help, ui))
             .child(
@@ -420,6 +441,7 @@ impl HackApp {
             .child(control)
             .children(error.map(|message| wrapped_error(message, ui)));
         if field.key == "sessions.mux"
+            && !self.config.global
             && let super::settings::GlobalMux::Read(Some(global)) = &self.config.global_mux
         {
             right = right.child(self.global_override(global, read_only, ui, cx));
@@ -642,7 +664,8 @@ impl HackApp {
     ) -> Option<AnyElement> {
         let popover = self.config.add_option.as_ref()?;
         let query = popover.search.read(cx).value().to_string();
-        let addable = settings::addable(root);
+        let scope = self.config.scope();
+        let addable = settings::addable_in(scope, root);
         let found = settings::search(&addable, &query);
         let mut list = div().flex().flex_col();
         if found.is_empty() {
@@ -656,7 +679,7 @@ impl HackApp {
                     .child(muted(
                         format!(
                             "{} options the form can add, by key and name.",
-                            settings::FIELDS.len()
+                            settings::fields(scope).len()
                         ),
                         ui,
                     ))
@@ -669,7 +692,7 @@ impl HackApp {
                             })),
                     );
         }
-        for group in Group::ALL {
+        for &group in Group::of(scope) {
             let in_group: Vec<Field> = found
                 .iter()
                 .copied()
@@ -698,9 +721,14 @@ impl HackApp {
                         .gap(space::S4)
                         .cursor_pointer()
                         .hover(|d| d.bg(ui.p.surface_1))
-                        .child(div().flex_1().min_w_0().child(strong(field.label, ui)))
+                        // The label keeps its width; a long key truncates.
+                        .child(div().flex_shrink_0().child(strong(field.label, ui)))
                         .child(
                             mono(field.keys(), ui)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_right()
                                 .type_step(text::SMALL)
                                 .text_color(ui.p.text_muted),
                         )
@@ -748,6 +776,17 @@ impl HackApp {
 }
 
 /// An error under a 320 px control, wrapping instead of running past it.
+/// A small outlined tag beside a label.
+fn tag(label: &'static str, ui: &Ui) -> gpui_kit::Div {
+    div()
+        .px(space::S2)
+        .rounded(px(4.))
+        .hairline(ui.p.border_strong)
+        .type_step(text::SMALL)
+        .text_color(ui.p.text_secondary)
+        .child(label)
+}
+
 fn wrapped_error(message: String, ui: &Ui) -> gpui_kit::Div {
     div()
         .flex()

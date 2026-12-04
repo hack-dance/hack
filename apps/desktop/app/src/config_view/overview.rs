@@ -51,7 +51,7 @@ impl HackApp {
                 .filter(|step: &&Step| step.stage == stage)
                 .map(|step| {
                     if step.name.is_empty() {
-                        step.command.line()
+                        step.command.shown()
                     } else {
                         step.name.clone()
                     }

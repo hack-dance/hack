@@ -495,7 +495,7 @@ impl HackApp {
                             .child(name),
                     ),
             )
-            .child(mono(step.command.line(), ui).flex_1().min_w_0().truncate())
+            .child(mono(step.command.shown(), ui).flex_1().min_w_0().truncate())
             .child(
                 mono(step.cwd.clone().unwrap_or_else(|| ".".into()), ui)
                     .w(CWD_W)

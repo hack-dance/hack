@@ -1,4 +1,4 @@
-//! Shared host content-addressed OCI + 16 KiB-aligned EROFS layer store.
+//! Shared host content-addressed OCI + 4 KiB / 16 KiB-aligned EROFS layer store.
 //!
 //! Directory layout under `$HACK_STATE_ROOT/shared/erofs/` (or any custom root):
 //!
@@ -6,20 +6,26 @@
 //! <root>/
 //! ├── blobs/
 //! │   └── sha256/
-//! │       └── <diff_id_hex>.erofs   # immutable 16 KiB-aligned EROFS image (mode 0o444)
-//! ├── tmp/                          # staging area for in-flight single-pass builds
-//! └── index.json                    # crash-safe atomic JSON manifest + refcounts
+//! │       ├── <diff_id_hex>.4k.erofs   # immutable 4 KiB-aligned EROFS image (mode 0o444)
+//! │       └── <diff_id_hex>.16k.erofs  # immutable 16 KiB-aligned EROFS image (mode 0o444)
+//! ├── tmp/                             # staging area for in-flight single-pass builds
+//! └── index.json                       # crash-safe atomic JSON manifest + refcounts (v2)
 //! ```
+//!
+//! A single host store can simultaneously hold and deduplicate 4 KiB (`blkszbits = 12`)
+//! and 16 KiB (`blkszbits = 14`) EROFS images for the same OCI layer `diff_id`, keyed by
+//! `(diff_id, block_size)` (`"<diff_id>@4k"` and `"<diff_id>@16k"`), serving both 4 KiB
+//! guest kernels and 16 KiB Apple Silicon guest kernels without collisions.
 //!
 //! ## Single-pass streaming ingestion
 //! [`ErofsLayerStore::ingest_layer_stream`] reads the compressed OCI layer stream **once**,
 //! hashing compressed bytes on the fly, decompressing (gzip / zstd / plain tar), hashing the
 //! uncompressed tar stream (`diff_id`) on the fly, and streaming file payloads directly into
-//! 16 KiB-aligned EROFS blocks on disk—zero temporary tar files and zero double decompression.
+//! block-aligned EROFS blocks on disk—zero temporary tar files and zero double decompression.
 //!
 //! ## Commit & recovery points
 //! - Blob publication: write to `tmp/<unique>.erofs.tmp` → `sync_all` → chmod `0o444` →
-//!   atomic `rename` into `blobs/sha256/<diff_id_hex>.erofs` → `fsync` parent dir.
+//!   atomic `rename` into `blobs/sha256/<diff_id_hex>.<4k|16k>.erofs` → `fsync` parent dir.
 //! - Index publication: write to `.index.json.tmp.<pid>.<seq>` → `sync_all` → atomic `rename`
 //!   over `index.json` → `fsync` parent dir.
 //! - GC commit point: unreferenced records are removed from `index.json` and persisted
@@ -27,18 +33,20 @@
 //!   an earlier crash are swept during [`ErofsLayerStore::gc_unreferenced`].
 
 use crate::erofs::{
-    ErofsBuildOptions, ErofsStreamWriter, ErofsSummary, verify_erofs_header, verify_erofs_image,
+    ErofsBlockSize, ErofsBuildOptions, ErofsStreamWriter, ErofsSummary,
+    verify_erofs_header_with_block_size, verify_erofs_image,
 };
 use crate::error::StoreError;
 use crate::index::{
-    LayerIndex, LayerRecord, blob_path_for_hex, format_sha256_digest, is_valid_sha256_hex,
-    sync_dir, validate_owner_ref, validate_sha256_digest,
+    LayerIndex, LayerRecord, blob_path_for_hex_and_block_size, format_sha256_digest,
+    layer_index_key, parse_blob_filename, sync_dir, validate_owner_ref, validate_sha256_digest,
 };
 use flate2::read::MultiGzDecoder;
 use ruzstd::decoding::{
     StreamingDecoder,
     errors::{FrameDecoderError, ReadFrameHeaderError},
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -75,9 +83,9 @@ pub enum LayerCompression {
 pub struct IngestLayerRequest {
     /// Optional expected uncompressed tar `diff_id` (`"sha256:..."`).
     ///
-    /// When supplied and already present with a valid on-disk EROFS blob, ingestion
-    /// short-circuits before reading the stream, increments refcount, and returns
-    /// `deduplicated = true`.
+    /// When supplied and already present for `build_options.block_size` with a valid
+    /// on-disk EROFS blob, ingestion short-circuits before reading the stream, increments
+    /// refcount, and returns `deduplicated = true`.
     pub expected_diff_id: Option<String>,
     /// Optional expected compressed stream digest (`"sha256:..."`), verified during
     /// single-pass streaming if the layer is not already cached.
@@ -86,12 +94,13 @@ pub struct IngestLayerRequest {
     pub compression: LayerCompression,
     /// Owner reference ID (e.g. image digest or VM lease ID) pinning this layer against GC.
     pub owner_ref: String,
-    /// EROFS image builder options and safety bounds.
+    /// EROFS image builder options (including `block_size`) and safety bounds.
     pub build_options: ErofsBuildOptions,
 }
 
 impl IngestLayerRequest {
-    /// Create a default auto-detected ingestion request pinned to `owner_ref`.
+    /// Create a default auto-detected ingestion request pinned to `owner_ref`
+    /// using the default [`ErofsBlockSize::Kib16`].
     pub fn new(owner_ref: impl Into<String>) -> Self {
         Self {
             expected_diff_id: None,
@@ -101,24 +110,37 @@ impl IngestLayerRequest {
             build_options: ErofsBuildOptions::default(),
         }
     }
+
+    /// Create an auto-detected ingestion request pinned to `owner_ref` targeting `block_size`.
+    pub fn with_block_size(owner_ref: impl Into<String>, block_size: ErofsBlockSize) -> Self {
+        Self {
+            build_options: ErofsBuildOptions {
+                block_size,
+                ..ErofsBuildOptions::default()
+            },
+            ..Self::new(owner_ref)
+        }
+    }
 }
 
 /// Result returned by [`ErofsLayerStore::ingest_layer_stream`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IngestLayerResult {
-    /// Indexed layer metadata (including updated `refs`).
+    /// Indexed layer metadata (including `block_size` and updated `refs`).
     pub record: LayerRecord,
-    /// Path to the immutable 16 KiB-aligned `.erofs` blob on disk.
+    /// Path to the immutable block-aligned `.erofs` blob on disk.
     pub blob_path: PathBuf,
     /// `true` if an existing verified EROFS blob was reused without rebuilding.
     pub deduplicated: bool,
 }
 
 /// Summary of resources reclaimed by [`ErofsLayerStore::gc_unreferenced`].
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct GcReport {
     /// `diff_id`s of indexed layers whose refcount was zero and were removed.
     pub removed_layers: Vec<String>,
+    /// Canonical `(diff_id, block_size)` index keys (`"<diff_id>@<4k|16k>"`) removed.
+    pub removed_layer_keys: Vec<String>,
     /// Total bytes reclaimed across removed blobs and orphan files.
     pub reclaimed_bytes: u64,
     /// Count of unindexed orphan `.erofs` blobs swept from `blobs/sha256/`.
@@ -127,7 +149,39 @@ pub struct GcReport {
     pub removed_orphan_temps: usize,
 }
 
-/// Shared host content-addressed OCI + 16 KiB-aligned EROFS layer store.
+/// Read-only inspection entry for a single indexed EROFS layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InspectedLayer {
+    /// Canonical v2 index key (`"<diff_id>@<4k|16k>"`).
+    pub key: String,
+    /// Layer metadata record.
+    pub record: LayerRecord,
+    /// Resolved on-disk blob path.
+    pub blob_path: PathBuf,
+    /// `true` if the immutable `.erofs` blob file exists on disk.
+    pub blob_exists: bool,
+}
+
+/// Read-only snapshot of store state returned by [`ErofsLayerStore::inspect_root`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoreInspection {
+    /// Store root directory.
+    pub store_root: PathBuf,
+    /// Validated index schema version.
+    pub schema_version: u32,
+    /// Total indexed layers across all block sizes.
+    pub layer_count: usize,
+    /// Count of indexed 4 KiB layers.
+    pub layers_4k: usize,
+    /// Count of indexed 16 KiB layers.
+    pub layers_16k: usize,
+    /// Sum of `erofs_bytes` across all indexed layers.
+    pub total_erofs_bytes: u64,
+    /// Ordered list of indexed layers.
+    pub layers: Vec<InspectedLayer>,
+}
+
+/// Shared host content-addressed OCI + 4 KiB / 16 KiB-aligned EROFS layer store.
 ///
 /// In-process mutations are serialized via an internal mutex; on-disk updates use
 /// atomic temp-file + `sync_all` + rename publication for crash safety.
@@ -166,6 +220,60 @@ impl ErofsLayerStore {
         Self::open(root)
     }
 
+    /// Read-only inspection of a store root without creating directories or mutating state.
+    pub fn inspect_root(root: &Path) -> Result<StoreInspection, StoreError> {
+        let meta = fs::metadata(root).map_err(|e| {
+            StoreError::io(
+                "failed to stat EROFS store root",
+                Some(root.to_path_buf()),
+                e,
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(StoreError::io(
+                "EROFS store root is not a directory",
+                Some(root.to_path_buf()),
+                io::Error::new(io::ErrorKind::InvalidInput, "not a directory"),
+            ));
+        }
+        let index = LayerIndex::load(&root.join("index.json"))?;
+        let mut layers = Vec::with_capacity(index.layers.len());
+        let mut layers_4k = 0usize;
+        let mut layers_16k = 0usize;
+        let mut total_erofs_bytes = 0u64;
+
+        for (key, record) in index.layers {
+            match record.block_size {
+                ErofsBlockSize::Kib4 => layers_4k += 1,
+                ErofsBlockSize::Kib16 => layers_16k += 1,
+            }
+            total_erofs_bytes = total_erofs_bytes.saturating_add(record.erofs_bytes);
+            let blob_path = record.blob_path(root)?;
+            let blob_exists = blob_path.is_file();
+            layers.push(InspectedLayer {
+                key,
+                record,
+                blob_path,
+                blob_exists,
+            });
+        }
+
+        Ok(StoreInspection {
+            store_root: root.to_path_buf(),
+            schema_version: index.version,
+            layer_count: layers.len(),
+            layers_4k,
+            layers_16k,
+            total_erofs_bytes,
+            layers,
+        })
+    }
+
+    /// Read-only inspection of this store.
+    pub fn inspect(&self) -> Result<StoreInspection, StoreError> {
+        Self::inspect_root(&self.root)
+    }
+
     /// Root directory of this layer store.
     pub fn root(&self) -> &Path {
         &self.root
@@ -176,46 +284,105 @@ impl ErofsLayerStore {
         self.root.join("index.json")
     }
 
-    /// Compute the canonical blob path for a validated `diff_id` (`"sha256:..."`).
+    /// Compute the canonical blob path for a validated `diff_id` (`"sha256:..."`)
+    /// using the default [`ErofsBlockSize::Kib16`].
     pub fn blob_path(&self, diff_id: &str) -> Result<PathBuf, StoreError> {
-        let hex = validate_sha256_digest(diff_id)?;
-        Ok(blob_path_for_hex(&self.root, hex))
+        self.blob_path_for(diff_id, ErofsBlockSize::Kib16)
     }
 
-    /// Read-only lookup of a layer record and its on-disk blob path.
+    /// Compute the canonical blob path for a validated `(diff_id, block_size)` pair.
+    pub fn blob_path_for(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+    ) -> Result<PathBuf, StoreError> {
+        let hex = validate_sha256_digest(diff_id)?;
+        Ok(blob_path_for_hex_and_block_size(
+            &self.root, hex, block_size,
+        ))
+    }
+
+    /// Read-only lookup of a 16 KiB layer record and its on-disk blob path.
     pub fn get_layer(&self, diff_id: &str) -> Result<Option<(LayerRecord, PathBuf)>, StoreError> {
-        let hex = validate_sha256_digest(diff_id)?;
-        let index = LayerIndex::load(&self.index_path())?;
-        Ok(index
-            .layers
-            .get(diff_id)
-            .cloned()
-            .map(|rec| (rec, blob_path_for_hex(&self.root, hex))))
+        self.get_layer_with_block_size(diff_id, ErofsBlockSize::Kib16)
     }
 
-    /// Read-only snapshot of all indexed layers in deterministic `diff_id` order.
+    /// Read-only lookup of a layer record for `(diff_id, block_size)` and its on-disk blob path.
+    pub fn get_layer_with_block_size(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+    ) -> Result<Option<(LayerRecord, PathBuf)>, StoreError> {
+        validate_sha256_digest(diff_id)?;
+        let index = LayerIndex::load(&self.index_path())?;
+        let key = layer_index_key(diff_id, block_size);
+        match index.layers.get(&key) {
+            Some(rec) => {
+                let path = rec.blob_path(&self.root)?;
+                Ok(Some((rec.clone(), path)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Read-only snapshot of all indexed layers across all block sizes in deterministic key order.
     pub fn list_layers(&self) -> Result<Vec<LayerRecord>, StoreError> {
         let index = LayerIndex::load(&self.index_path())?;
         Ok(index.layers.into_values().collect())
     }
 
-    /// Run full EROFS structural verification on a stored layer blob.
+    /// Read-only snapshot of all indexed layers matching `block_size` in deterministic key order.
+    pub fn list_layers_for_block_size(
+        &self,
+        block_size: ErofsBlockSize,
+    ) -> Result<Vec<LayerRecord>, StoreError> {
+        let index = LayerIndex::load(&self.index_path())?;
+        Ok(index
+            .layers
+            .into_values()
+            .filter(|rec| rec.block_size == block_size)
+            .collect())
+    }
+
+    /// Run full EROFS structural verification on a stored 16 KiB layer blob.
     pub fn verify_layer(&self, diff_id: &str) -> Result<ErofsSummary, StoreError> {
-        let Some((_, path)) = self.get_layer(diff_id)? else {
+        self.verify_layer_with_block_size(diff_id, ErofsBlockSize::Kib16)
+    }
+
+    /// Run full EROFS structural verification on a stored `(diff_id, block_size)` layer blob.
+    pub fn verify_layer_with_block_size(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+    ) -> Result<ErofsSummary, StoreError> {
+        let Some((_, path)) = self.get_layer_with_block_size(diff_id, block_size)? else {
             return Err(StoreError::LayerNotFound {
                 diff_id: diff_id.to_owned(),
             });
         };
-        verify_erofs_image(&path)
+        let summary = verify_erofs_image(&path)?;
+        if summary.block_size != block_size.bytes_u32() {
+            return Err(StoreError::invalid_erofs(
+                Some(path),
+                format!(
+                    "stored layer block size {} does not match expected {} ({})",
+                    summary.block_size,
+                    block_size.human_label(),
+                    block_size.bytes()
+                ),
+            ));
+        }
+        Ok(summary)
     }
 
-    /// Ingest an OCI layer stream in a single streaming pass, deduplicating by `diff_id`.
+    /// Ingest an OCI layer stream in a single streaming pass, deduplicating by
+    /// `(diff_id, request.build_options.block_size)`.
     ///
-    /// - If `request.expected_diff_id` already exists in the store and its `.erofs` blob
-    ///   passes [`verify_erofs_header`], increments the reference count immediately and
-    ///   returns `deduplicated: true` without reading `reader`.
+    /// - If `(request.expected_diff_id, block_size)` already exists in the store and its
+    ///   `.erofs` blob passes [`verify_erofs_header_with_block_size`], increments the
+    ///   reference count immediately and returns `deduplicated: true` without reading `reader`.
     /// - Otherwise, streams `reader` once: hashing compressed bytes, decompressing, hashing
-    ///   uncompressed tar bytes (`diff_id`), and writing 16 KiB-aligned EROFS blocks directly
+    ///   uncompressed tar bytes (`diff_id`), and writing block-aligned EROFS blocks directly
     ///   to a staging file before atomically publishing the immutable `0o444` blob and
     ///   updating `index.json`.
     pub fn ingest_layer_stream<R: Read>(
@@ -231,19 +398,23 @@ impl ErofsLayerStore {
             validate_sha256_digest(expected_comp)?;
         }
 
+        let block_size = request.build_options.block_size;
+
         // Fast-path deduplication before touching the network/stream reader.
         if let Some(expected_diff_id) = &request.expected_diff_id
-            && let Some(hit) = self.try_dedup_hit(expected_diff_id, &request.owner_ref)?
+            && let Some(hit) =
+                self.try_dedup_hit(expected_diff_id, block_size, &request.owner_ref)?
         {
             return Ok(hit);
         }
 
         // Stage build into a unique temporary file under `<root>/tmp/`.
         let seq = INGEST_SEQ.fetch_add(1, Ordering::Relaxed);
-        let staging_path = self
-            .root
-            .join("tmp")
-            .join(format!("ingest-{}-{seq}.erofs.tmp", std::process::id()));
+        let staging_path = self.root.join("tmp").join(format!(
+            "ingest-{}-{seq}.{}.erofs.tmp",
+            std::process::id(),
+            block_size.label()
+        ));
         let mut temp_guard = TempFileGuard::new(staging_path.clone());
 
         let staging_file = File::options()
@@ -319,7 +490,7 @@ impl ErofsLayerStore {
         }
 
         // Second dedup check (handles `expected_diff_id == None` and concurrent races).
-        if let Some(hit) = self.try_dedup_hit(&diff_id, &request.owner_ref)? {
+        if let Some(hit) = self.try_dedup_hit(&diff_id, block_size, &request.owner_ref)? {
             return Ok(hit);
         }
 
@@ -338,8 +509,8 @@ impl ErofsLayerStore {
         })?;
         drop(finalized_file);
 
-        // Sanity-check finalized header before publishing.
-        let header = verify_erofs_header(&staging_path)?;
+        // Sanity-check finalized header and block size before publishing.
+        let header = verify_erofs_header_with_block_size(&staging_path, block_size)?;
         if header.image_bytes != report.image_bytes {
             return Err(StoreError::invalid_erofs(
                 Some(staging_path),
@@ -351,8 +522,10 @@ impl ErofsLayerStore {
         set_readonly_mode(&staging_path)?;
 
         let diff_id_hex = validate_sha256_digest(&diff_id)?;
-        let target_blob_path = blob_path_for_hex(&self.root, diff_id_hex);
+        let target_blob_path =
+            blob_path_for_hex_and_block_size(&self.root, diff_id_hex, block_size);
         let blobs_dir = self.root.join("blobs").join("sha256");
+        let key = layer_index_key(&diff_id, block_size);
 
         let _guard = self
             .mutation_lock
@@ -361,20 +534,21 @@ impl ErofsLayerStore {
         let mut index = LayerIndex::load(&self.index_path())?;
 
         // Final recheck under lock in case another writer published while we were building.
-        if let Some(existing) = index.layers.get_mut(&diff_id)
-            && verify_erofs_header(&target_blob_path).is_ok()
-        {
-            existing.refs.insert(request.owner_ref.clone());
-            let record = existing.clone();
-            index.save_atomic(&self.index_path())?;
-            return Ok(IngestLayerResult {
-                record,
-                blob_path: target_blob_path,
-                deduplicated: true,
-            });
+        if let Some(existing) = index.layers.get_mut(&key) {
+            let existing_blob_path = existing.blob_path(&self.root)?;
+            if verify_erofs_header_with_block_size(&existing_blob_path, block_size).is_ok() {
+                existing.refs.insert(request.owner_ref.clone());
+                let record = existing.clone();
+                index.save_atomic(&self.index_path())?;
+                return Ok(IngestLayerResult {
+                    record,
+                    blob_path: existing_blob_path,
+                    deduplicated: true,
+                });
+            }
         }
 
-        // Atomic blob publication into blobs/sha256/<diff_id>.erofs.
+        // Atomic blob publication into blobs/sha256/<diff_id>.<4k|16k>.erofs.
         fs::rename(&staging_path, &target_blob_path).map_err(|e| {
             StoreError::io(
                 "failed to atomically publish EROFS blob",
@@ -388,7 +562,8 @@ impl ErofsLayerStore {
         let mut refs = BTreeSet::new();
         refs.insert(request.owner_ref.clone());
         let record = LayerRecord {
-            diff_id: diff_id.clone(),
+            diff_id,
+            block_size,
             compressed_digest,
             erofs_sha256,
             erofs_bytes: report.image_bytes,
@@ -396,8 +571,9 @@ impl ErofsLayerStore {
             entry_count: report.inos,
             refs,
             created_unix_s: unix_now_s(),
+            blob_file: None,
         };
-        index.layers.insert(diff_id, record.clone());
+        index.layers.insert(key, record.clone());
         index.save_atomic(&self.index_path())?;
 
         Ok(IngestLayerResult {
@@ -407,24 +583,36 @@ impl ErofsLayerStore {
         })
     }
 
-    /// Add an owner reference to an existing indexed layer, verifying its blob header first.
+    /// Add an owner reference to an existing indexed 16 KiB layer, verifying its blob header first.
     pub fn add_ref(&self, diff_id: &str, owner_ref: &str) -> Result<LayerRecord, StoreError> {
-        let hex = validate_sha256_digest(diff_id)?;
+        self.add_ref_with_block_size(diff_id, ErofsBlockSize::Kib16, owner_ref)
+    }
+
+    /// Add an owner reference to an existing indexed `(diff_id, block_size)` layer,
+    /// verifying its blob header and block size first.
+    pub fn add_ref_with_block_size(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+        owner_ref: &str,
+    ) -> Result<LayerRecord, StoreError> {
+        validate_sha256_digest(diff_id)?;
         validate_owner_ref(owner_ref)?;
+        let key = layer_index_key(diff_id, block_size);
 
         let _guard = self
             .mutation_lock
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let mut index = LayerIndex::load(&self.index_path())?;
-        let Some(record) = index.layers.get_mut(diff_id) else {
+        let Some(record) = index.layers.get_mut(&key) else {
             return Err(StoreError::LayerNotFound {
                 diff_id: diff_id.to_owned(),
             });
         };
 
-        let blob_path = blob_path_for_hex(&self.root, hex);
-        verify_erofs_header(&blob_path)?;
+        let blob_path = record.blob_path(&self.root)?;
+        verify_erofs_header_with_block_size(&blob_path, block_size)?;
 
         record.refs.insert(owner_ref.to_owned());
         let updated = record.clone();
@@ -432,7 +620,7 @@ impl ErofsLayerStore {
         Ok(updated)
     }
 
-    /// Release an owner reference from a stored layer.
+    /// Release an owner reference from a stored 16 KiB layer.
     ///
     /// Returns the updated [`LayerRecord`] (or `Ok(None)` if the layer does not exist).
     /// Blobs whose refcount reaches zero are reclaimed on the next [`Self::gc_unreferenced`].
@@ -441,15 +629,26 @@ impl ErofsLayerStore {
         diff_id: &str,
         owner_ref: &str,
     ) -> Result<Option<LayerRecord>, StoreError> {
+        self.release_ref_with_block_size(diff_id, ErofsBlockSize::Kib16, owner_ref)
+    }
+
+    /// Release an owner reference from a stored `(diff_id, block_size)` layer.
+    pub fn release_ref_with_block_size(
+        &self,
+        diff_id: &str,
+        block_size: ErofsBlockSize,
+        owner_ref: &str,
+    ) -> Result<Option<LayerRecord>, StoreError> {
         validate_sha256_digest(diff_id)?;
         validate_owner_ref(owner_ref)?;
+        let key = layer_index_key(diff_id, block_size);
 
         let _guard = self
             .mutation_lock
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let mut index = LayerIndex::load(&self.index_path())?;
-        let Some(record) = index.layers.get_mut(diff_id) else {
+        let Some(record) = index.layers.get_mut(&key) else {
             return Ok(None);
         };
         record.refs.remove(owner_ref);
@@ -458,7 +657,8 @@ impl ErofsLayerStore {
         Ok(Some(updated))
     }
 
-    /// Release `owner_ref` from every layer in the store. Returns the number of layers updated.
+    /// Release `owner_ref` from every layer in the store (all block sizes).
+    /// Returns the number of layer records updated.
     pub fn release_owner_refs(&self, owner_ref: &str) -> Result<usize, StoreError> {
         validate_owner_ref(owner_ref)?;
 
@@ -497,32 +697,38 @@ impl ErofsLayerStore {
         let mut index = LayerIndex::load(&self.index_path())?;
         let mut report = GcReport::default();
 
-        let to_remove: Vec<String> = index
+        let to_remove: Vec<(String, LayerRecord)> = index
             .layers
             .iter()
             .filter(|(_, rec)| rec.refs.is_empty())
-            .map(|(k, _)| k.clone())
+            .map(|(k, rec)| (k.clone(), rec.clone()))
             .collect();
 
         if !to_remove.is_empty() {
-            for diff_id in &to_remove {
-                index.layers.remove(diff_id);
+            for (key, _) in &to_remove {
+                index.layers.remove(key);
             }
             // Commit index update BEFORE unlinking blobs.
             index.save_atomic(&self.index_path())?;
 
-            for diff_id in to_remove {
-                if let Ok(hex) = validate_sha256_digest(&diff_id) {
-                    let path = blob_path_for_hex(&self.root, hex);
+            for (key, rec) in to_remove {
+                if let Ok(path) = rec.blob_path(&self.root) {
                     report.reclaimed_bytes = report
                         .reclaimed_bytes
                         .saturating_add(remove_file_counting_bytes(&path)?);
                 }
-                report.removed_layers.push(diff_id);
+                report.removed_layers.push(rec.diff_id);
+                report.removed_layer_keys.push(key);
             }
         }
 
-        // Sweep unindexed orphan `.erofs` files from `blobs/sha256/`.
+        // Collect all filenames still actively referenced by remaining index records.
+        let mut active_filenames: BTreeSet<String> = BTreeSet::new();
+        for rec in index.layers.values() {
+            active_filenames.insert(rec.blob_filename()?);
+        }
+
+        // Sweep unindexed orphan `.erofs` files (4k, 16k, and legacy v1) from `blobs/sha256/`.
         let blobs_dir = self.root.join("blobs").join("sha256");
         if blobs_dir.exists() {
             let entries = fs::read_dir(&blobs_dir).map_err(|e| {
@@ -544,14 +750,10 @@ impl ErofsLayerStore {
                 let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                let Some(stem) = file_name.strip_suffix(".erofs") else {
-                    continue;
-                };
-                if !is_valid_sha256_hex(stem) {
+                if parse_blob_filename(file_name).is_none() {
                     continue;
                 }
-                let diff_id = format!("sha256:{stem}");
-                if !index.layers.contains_key(&diff_id) {
+                if !active_filenames.contains(file_name) {
                     let bytes = remove_file_counting_bytes(&path)?;
                     report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
                     report.removed_orphan_blobs += 1;
@@ -592,22 +794,24 @@ impl ErofsLayerStore {
     fn try_dedup_hit(
         &self,
         diff_id: &str,
+        block_size: ErofsBlockSize,
         owner_ref: &str,
     ) -> Result<Option<IngestLayerResult>, StoreError> {
-        let hex = validate_sha256_digest(diff_id)?;
-        let blob_path = blob_path_for_hex(&self.root, hex);
+        validate_sha256_digest(diff_id)?;
+        let key = layer_index_key(diff_id, block_size);
 
         let _guard = self
             .mutation_lock
             .lock()
             .map_err(|_| StoreError::LockPoisoned)?;
         let mut index = LayerIndex::load(&self.index_path())?;
-        let Some(existing) = index.layers.get_mut(diff_id) else {
+        let Some(existing) = index.layers.get_mut(&key) else {
             return Ok(None);
         };
 
-        // Recheck on-disk blob integrity before trusting the cache hit.
-        if verify_erofs_header(&blob_path).is_err() {
+        let blob_path = existing.blob_path(&self.root)?;
+        // Recheck on-disk blob integrity and block size before trusting the cache hit.
+        if verify_erofs_header_with_block_size(&blob_path, block_size).is_err() {
             return Ok(None);
         }
 

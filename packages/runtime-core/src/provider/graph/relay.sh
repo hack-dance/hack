@@ -17,10 +17,12 @@ start_ticks() { sed 's/.*) //' "/proc/$1/stat" | awk '{print $20}'; }
 cached_binary() {
  private_dir "$bin_dir" &&
  test ! -L "$cached" && test -f "$cached" && test -x "$cached" &&
- test "$(stat -c %u:%g:%a:%h "$cached")" = 0:0:500:1
+ test "$(stat -c %u:%g:%a:%h "$cached")" = 0:0:500:1 &&
+ test "$(sha256sum "$cached" | cut -d' ' -f1)" = "$digest"
 }
 stage_cached_binary() {
- if cached_binary; then
+ if test -e "$cached" || test -L "$cached"; then
+  cached_binary || return 1
   cat >/dev/null
   return 0
  fi
@@ -100,8 +102,7 @@ if test "$action" = start; then
  cat "$cached" > "$root/relay.pending"
  chmod 500 "$root/relay.pending"
  mv "$root/relay.pending" "$root/relay"
- test ! -L "$root/relay"; test -f "$root/relay"
- test "$(stat -c %u:%g:%a:%h "$root/relay")" = 0:0:500:1
+ check_binary
  if test "$serial" -ne 0; then fence_write launching; fi
  # This shell records its own PID before exec: no detached child can start after recorded exit.
  /bin/sh -c '

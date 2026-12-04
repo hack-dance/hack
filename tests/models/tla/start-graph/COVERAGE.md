@@ -54,10 +54,10 @@ they check, so a weakened guard cannot also weaken its own judgment.
 | Model action | Planned source boundary | Status |
 | --- | --- | --- |
 | `Plan`, `Reusable` | the reuse decision from one labelled list and the receipt | not implemented |
-| `Flush` | one grouped receipt save per wave | not implemented |
-| `Create`, `Inspect` | wave creates; a lost reply is inspected by name before anything else | not implemented |
+| `Flush` | grouped wave receipt commits in `provider/graph/mod.rs` (`Session::start_wave`: Wave Commit 1 records `create-intent` for fresh siblings; Wave Commit 2 commits confirmed fresh IDs, `start-intent` and probe `exec-intent`; partial-create records confirmed IDs and preserves the first durability error without masking) | implemented (`parallel_wave_review_tests::start_wave_partial_create_preserves_first_durability_error`, `start_wave_two_sibling_crash_recovery_both_sides_of_id_commit`) |
+| `Create`, `Inspect` | bounded-concurrency wave creates (`MAX_WAVE_CONCURRENCY`) and post-create config/label inspection (`Session::start_wave`); pre-ID-commit crash recovers by exact name/labels/image and post-ID-commit crash recovers by recorded ID | implemented (`start_wave_two_sibling_crash_recovery_both_sides_of_id_commit`) |
 | `RemoveOld`, `Unpublish` | replacement removes the old generation after its slots are released | not implemented |
-| `Start`, `Ready` | `project::execution` evaluator; readiness from the list or probe sample | today's serial evaluator only |
+| `Start`, `Ready` | `project::execution` evaluator (serial and parallel wave dispatch); wave services are revalidated against the pass map and every unique wave dependency gets a fresh dispatch edge observation before `record_start_wave_intent` and `start_wave` | implemented (`execution::parallel_wave_gate_tests`) |
 | `Snap`, `Publish` | the publication batch fence | publication batch, outside this model |
 | `Crash`, `Reboot` | owner death; a new guest incarnation (`load_at` refuses another incarnation) | today's cleanup paths |
 | `Return` | the foreground owner's `graph_foreground_started` line, printed after the receipt is saved in `started-observed` (`execution::Event::AllStarted`, `graph::Session::record`), only with `graph serve --report-started` | implemented in the runtime; the CLI does not pass the flag yet and still returns at `Done` |
@@ -75,8 +75,13 @@ fresh), not by a check at `Return`.
 evaluator keeps each observation: an edge whose dependency was already seen this
 pass not meeting its condition waits for the next pass without asking the engine
 again, while an edge that would allow a start observes the dependency afresh right
-before it (`execution::run_with_clock`). The model has no passes; a reused
-"not yet" only defers a start by one pass, which it does not distinguish.
+before it (`execution::run_with_clock`). For parallel waves, before committing a
+collected wave (`record_start_wave_intent` / `start_wave`), the scheduler both
+revalidates every queued sibling against the pass map (so a later sibling observing a
+shared dependency restart evicts earlier queued siblings) and performs a fresh
+dispatch-boundary observation of every unique wave dependency (`observe_wave_started`).
+The model has no passes; a reused "not yet" only defers a start by one pass, which it
+does not distinguish.
 
 ## Not covered
 

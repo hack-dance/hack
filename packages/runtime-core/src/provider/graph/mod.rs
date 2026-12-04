@@ -1878,7 +1878,10 @@ impl Driver for Session<'_, '_> {
             Ok(())
         })
     }
-    fn start_wave(&mut self, services: &[&str]) -> Vec<execution::WaveStartOutcome> {
+    fn start_wave(
+        &mut self,
+        services: &[&str],
+    ) -> Result<Vec<execution::WaveStartOutcome>, CandidateError> {
         use execution::WaveStartOutcome;
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Mode {
@@ -1890,17 +1893,17 @@ impl Driver for Session<'_, '_> {
             len: usize,
             failed_index: usize,
             err: CandidateError,
-        ) -> Vec<WaveStartOutcome> {
+        ) -> Result<Vec<WaveStartOutcome>, CandidateError> {
             let mut out: Vec<WaveStartOutcome> = (0..len)
                 .map(|_| WaveStartOutcome::AbortedBeforeStart)
                 .collect();
             if let Some(slot) = out.get_mut(failed_index) {
                 *slot = WaveStartOutcome::Failed(err);
             }
-            out
+            Ok(out)
         }
         if services.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if let Err(err) = self.check_cancelled() {
             return abort_single(services.len(), 0, err);
@@ -2117,13 +2120,13 @@ impl Driver for Session<'_, '_> {
             }
         };
         if phase1a.iter().any(Result::is_err) {
-            return phase1a
+            return Ok(phase1a
                 .into_iter()
                 .map(|outcome| match outcome {
                     Ok(()) => WaveStartOutcome::AbortedBeforeStart,
                     Err(err) => WaveStartOutcome::Failed(err),
                 })
-                .collect();
+                .collect());
         }
         // Phase 1b: reset probe storage for any restarting/resumed probed siblings.
         let reset_probed: Vec<usize> = services
@@ -2147,9 +2150,7 @@ impl Driver for Session<'_, '_> {
                 probe.started_ms = 0;
                 probe.phase = "allocation-intent".into();
             }
-            if let Err(err) = self.save() {
-                return abort_single(services.len(), reset_probed[0], err);
-            }
+            self.save()?;
             let reset_results: Vec<Result<(), CandidateError>> = {
                 let engine = &self.engine;
                 let receipt = &self.receipt;
@@ -2195,7 +2196,7 @@ impl Driver for Session<'_, '_> {
                         out[idx] = WaveStartOutcome::Failed(err);
                     }
                 }
-                return out;
+                return Ok(out);
             }
         }
         // Phase 1c: stage managed environments & attach relay mounts (serial on main thread),
@@ -2215,13 +2216,11 @@ impl Driver for Session<'_, '_> {
                 if let Some(pending) = self.environments.remove(service) {
                     if !self.receipt.environment_attached {
                         self.receipt.environment_attached = true;
-                        if let Err(err) = crate::timings::measure_candidate(
+                        crate::timings::measure_candidate(
                             crate::timings::Step::StartWaveRecord,
                             None,
                             |_| self.save(),
-                        ) {
-                            return abort_single(services.len(), idx, err);
-                        }
+                        )?;
                     }
                     let (uid, gid) = match launcher::identity(&self.configs[service]) {
                         Ok(id) => id,
@@ -2380,7 +2379,9 @@ impl Driver for Session<'_, '_> {
             let any_failed = create_results.iter().any(|(_, res)| res.is_err());
             if any_failed {
                 // Record confirmed IDs for any siblings that created before aborting the wave
-                // so cleanup always observes exact immutable container identities.
+                // so cleanup always observes exact immutable container identities. Preserve any
+                // receipt or one-off journal durability error rather than letting a later save
+                // mask it with a pending-file collision.
                 let mut any_recorded = false;
                 let mut out: Vec<WaveStartOutcome> = (0..services.len())
                     .map(|_| WaveStartOutcome::AbortedBeforeStart)
@@ -2398,19 +2399,19 @@ impl Driver for Session<'_, '_> {
                     }
                 }
                 if any_recorded {
-                    let _ = self.save();
+                    self.save()?;
                     for &idx in &fresh_indices {
                         let key = format!("container:{}", services[idx]);
                         if self.receipt.resources[&key].phase == "created" {
-                            let _ = one_off::record_effect(
+                            one_off::record_effect(
                                 &self.root,
                                 &key,
                                 &self.receipt.resources[&key],
-                            );
+                            )?;
                         }
                     }
                 }
-                return out;
+                return Ok(out);
             }
             for (&idx, (id, _)) in fresh_indices.iter().zip(create_results) {
                 created_ids[idx] = id;
@@ -2430,11 +2431,7 @@ impl Driver for Session<'_, '_> {
                 resource.id = Some(id);
                 if key.starts_with("container:job-") {
                     resource.phase = "created".into();
-                    if let Err(err) =
-                        one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])
-                    {
-                        return abort_single(services.len(), idx, err);
-                    }
+                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
                 }
                 self.receipt
                     .resources
@@ -2447,17 +2444,13 @@ impl Driver for Session<'_, '_> {
                     probe.phase = "exec-intent".into();
                 }
             }
-            if let Err(err) = self.save() {
-                return abort_single(services.len(), 0, err);
-            }
+            self.save()?;
             for &idx in &fresh_indices {
                 let key = format!("container:{}", services[idx]);
-                if let Err(err) =
-                    one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])
-                {
-                    return abort_single(services.len(), idx, err);
-                }
+                one_off::record_effect(&self.root, &key, &self.receipt.resources[&key])?;
             }
+            #[cfg(test)]
+            self.fault_pause("wave-after-id-commit")?;
         }
         // Main-thread pre-start checks (lease path, startup verify once per wave, cancellation,
         // and `startup.before_start` for fresh containers).
@@ -2550,13 +2543,13 @@ impl Driver for Session<'_, '_> {
             }
         }
         if start_results.iter().any(Result::is_err) {
-            return start_results
+            return Ok(start_results
                 .into_iter()
                 .map(|outcome| match outcome {
                     Ok(()) => WaveStartOutcome::Started,
                     Err(err) => WaveStartOutcome::Failed(err),
                 })
-                .collect();
+                .collect());
         }
         // Phase 2b + Wave Commit 3 + Phase 3: create and launch HTTP probe execs concurrently
         // for any probed siblings, coalesced into ONE `starting` commit for the entire wave.
@@ -2579,7 +2572,7 @@ impl Driver for Session<'_, '_> {
                         "graph_probe_replay",
                         "Probe start cannot be replayed.",
                     ));
-                    return out;
+                    return Ok(out);
                 }
                 let mut args = vec!["/run/hack-http-probe".to_owned()];
                 match probe.launch_arguments() {
@@ -2589,7 +2582,7 @@ impl Driver for Session<'_, '_> {
                             .map(|_| WaveStartOutcome::Started)
                             .collect();
                         out[idx] = WaveStartOutcome::Failed(err);
-                        return out;
+                        return Ok(out);
                     }
                 }
                 let body = json!({
@@ -2656,7 +2649,7 @@ impl Driver for Session<'_, '_> {
                         out[idx] = WaveStartOutcome::Failed(err);
                     }
                 }
-                return out;
+                return Ok(out);
             }
             let exec_ids: Vec<(usize, String)> = exec_requests
                 .iter()
@@ -2670,7 +2663,7 @@ impl Driver for Session<'_, '_> {
                         .map(|_| WaveStartOutcome::Started)
                         .collect();
                     out[exec_ids[0].0] = WaveStartOutcome::Failed(err);
-                    return out;
+                    return Ok(out);
                 }
             };
             for (idx, exec_id) in &exec_ids {
@@ -2679,13 +2672,7 @@ impl Driver for Session<'_, '_> {
                 probe.started_ms = started_ms;
                 probe.phase = "starting".into();
             }
-            if let Err(err) = self.save() {
-                let mut out: Vec<WaveStartOutcome> = (0..services.len())
-                    .map(|_| WaveStartOutcome::Started)
-                    .collect();
-                out[exec_ids[0].0] = WaveStartOutcome::Failed(err);
-                return out;
-            }
+            self.save()?;
             let exec_started: Vec<Result<(), CandidateError>> = {
                 let engine = &self.engine;
                 #[cfg(test)]
@@ -2736,7 +2723,7 @@ impl Driver for Session<'_, '_> {
                         out[*idx] = WaveStartOutcome::Failed(err);
                     }
                 }
-                return out;
+                return Ok(out);
             }
         }
         #[cfg(test)]
@@ -2746,12 +2733,12 @@ impl Driver for Session<'_, '_> {
                     .map(|_| WaveStartOutcome::Started)
                     .collect();
                 out[fresh_indices[0]] = WaveStartOutcome::Failed(err);
-                return out;
+                return Ok(out);
             }
         }
-        (0..services.len())
+        Ok((0..services.len())
             .map(|_| WaveStartOutcome::Started)
-            .collect()
+            .collect())
     }
     fn record_start_wave_outcomes(
         &mut self,
@@ -3965,9 +3952,16 @@ fn cleanup_owned(
     root: &std::path::Path,
     remove_data: bool,
 ) -> Result<Receipt, CandidateError> {
-    cleanup_owned_fenced(candidate, engine, receipt, root, remove_data, false, || {
-        Ok(())
-    })
+    cleanup_owned_impl(
+        candidate,
+        engine,
+        receipt,
+        root,
+        remove_data,
+        false,
+        true,
+        || Ok(()),
+    )
 }
 
 /// Remove one journaled resource after stop, then independently observe absence.
@@ -4010,19 +4004,20 @@ fn remove_owned_resource(
     Ok(())
 }
 
-/// Remove a batch of same-kind journaled resources concurrently (bounded to
-/// [`execution::MAX_WAVE_CONCURRENCY`]) and independently observe absence.
+/// Remove a batch of same-kind immutable-ID journaled resources (`Container` or
+/// `Network`) concurrently (bounded to [`execution::MAX_WAVE_CONCURRENCY`]) and
+/// independently observe absence.
 ///
-/// Re-checks `fence` before inspecting each chunk and again before issuing
-/// `DELETE` requests so `fence` does not need to be `Sync`, while preserving
-/// exact ownership verification and deterministic error ordering.
+/// Mutable-name resources (`Kind::Volume`) are never batched here: each volume
+/// executes sequentially through [`remove_owned_resource`] so inspection,
+/// `DELETE`, and post-delete absence stay at the per-effect boundary.
 fn remove_owned_resources_parallel(
     engine: &Engine<'_>,
     receipt: &Receipt,
     resources: &[&Resource],
     fence: &impl Fn() -> Result<(), CandidateError>,
 ) -> Result<(), CandidateError> {
-    if resources.len() <= 1 {
+    if resources.len() <= 1 || resources.iter().any(|r| r.kind == Kind::Volume) {
         for &resource in resources {
             remove_owned_resource(engine, receipt, resource, fence)?;
         }
@@ -4038,11 +4033,7 @@ fn remove_owned_resources_parallel(
                         let Some(value) = inspect_resource(engine, receipt, resource)? else {
                             return Ok(None);
                         };
-                        let target = if resource.kind == Kind::Volume {
-                            resource.name.clone()
-                        } else {
-                            value["Id"].as_str().expect("verified id").to_owned()
-                        };
+                        let target = value["Id"].as_str().expect("verified id").to_owned();
                         Ok(Some(target))
                     })
                 })
@@ -4148,16 +4139,39 @@ fn remove_owned_resources_parallel(
     Ok(())
 }
 
-/// An explicit recovery can recheck its independent host proof immediately
-/// before each destructive graph effect. Ordinary callers use the same engine
-/// lease and state machine without an additional recovery witness.
+/// An explicit recovery rechecks its independent host proof immediately before
+/// each destructive graph effect (always per-effect, never chunk-batched).
+#[cfg(any(target_os = "macos", test))]
 fn cleanup_owned_fenced(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    receipt: Receipt,
+    root: &std::path::Path,
+    remove_data: bool,
+    early_intent: bool,
+    fence: impl Fn() -> Result<(), CandidateError>,
+) -> Result<Receipt, CandidateError> {
+    cleanup_owned_impl(
+        candidate,
+        engine,
+        receipt,
+        root,
+        remove_data,
+        early_intent,
+        false,
+        fence,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cleanup_owned_impl(
     candidate: &Candidate,
     engine: &Engine<'_>,
     mut receipt: Receipt,
     root: &std::path::Path,
     remove_data: bool,
     early_intent: bool,
+    parallel_immutable_removal: bool,
     fence: impl Fn() -> Result<(), CandidateError>,
 ) -> Result<Receipt, CandidateError> {
     if root.join("state.pending").exists() || root.join("state.pending").is_symlink() {
@@ -4229,12 +4243,14 @@ fn cleanup_owned_fenced(
         if !cache_keys.is_empty() {
             // A graph can release its reference, never destroy a shared cache.
             // Cache-wide collection needs independent references and retention policy.
-            for chunk in cache_keys.chunks(execution::MAX_WAVE_CONCURRENCY) {
-                let inspected: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
-                    let resource = &receipt.resources[&chunk[0]];
-                    vec![inspect_resource(engine, &receipt, resource).map(|_| ())]
-                } else {
-                    std::thread::scope(|scope| {
+            if !parallel_immutable_removal || cache_keys.len() <= 1 {
+                for key in &cache_keys {
+                    fence()?;
+                    inspect_resource(engine, &receipt, &receipt.resources[key])?;
+                }
+            } else {
+                for chunk in cache_keys.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                    let inspected: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
                         let handles: Vec<_> = chunk
                             .iter()
                             .map(|key| {
@@ -4256,10 +4272,10 @@ fn cleanup_owned_fenced(
                                 })
                             })
                             .collect()
-                    })
-                };
-                for outcome in inspected {
-                    outcome?;
+                    });
+                    for outcome in inspected {
+                        outcome?;
+                    }
                 }
             }
             for key in &cache_keys {
@@ -4272,7 +4288,13 @@ fn cleanup_owned_fenced(
                 .iter()
                 .map(|key| &receipt.resources[key])
                 .collect();
-            remove_owned_resources_parallel(engine, &receipt, &resources, &fence)?;
+            if parallel_immutable_removal && kind != Kind::Volume {
+                remove_owned_resources_parallel(engine, &receipt, &resources, &fence)?;
+            } else {
+                for &resource in &resources {
+                    remove_owned_resource(engine, &receipt, resource, &fence)?;
+                }
+            }
             for key in &removable_keys {
                 receipt.resources.get_mut(key).expect("resource").phase = "absent".into();
             }
@@ -5129,5 +5151,1006 @@ mod rosetta_mount_tests {
         let mut near = json!({"HostConfig":{"Mounts":[{"Type":"volume","Source":"x","Target":"/mnt/rosetta-data"}]}});
         mount_rosetta_runtime(&mut near).unwrap();
         assert!(mount_rosetta_runtime(&mut json!({"HostConfig":{}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod parallel_wave_review_tests {
+    use super::*;
+    use crate::provider::engine::fixture::with_concurrent_provider;
+    use crate::provider::graph::restart_policy::RestartPolicy;
+    use crate::provider::http_probe::HttpProbe;
+    use crate::provider::{Profile, artifact};
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct ShortHomeCleanup {
+        link: PathBuf,
+        target: PathBuf,
+    }
+    impl Drop for ShortHomeCleanup {
+        fn drop(&mut self) {
+            if fs::read_link(&self.link).is_ok_and(|t| t == self.target) {
+                let _ = fs::remove_file(&self.link);
+            }
+        }
+    }
+
+    struct ModeRestore(PathBuf, u32);
+    impl Drop for ModeRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    struct PortableFixture {
+        _home: tests::Fixture,
+        _alias: ShortHomeCleanup,
+        candidate: Candidate,
+        owner: state::Owner,
+        run: String,
+        root: PathBuf,
+    }
+
+    impl PortableFixture {
+        fn new() -> Self {
+            let home = tests::Fixture::new();
+            let candidate = Candidate::discover(&home.0).unwrap();
+            let mut owner = state::Owner::create_with_project_share(
+                &candidate,
+                Profile::Research,
+                None,
+                Default::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            let alias = ShortHomeCleanup {
+                link: owner.short_home.clone(),
+                target: candidate.state_root.join("run/smolvm/home"),
+            };
+            owner.phase = "running".into();
+            owner.guest_boot_id = Some("a1234567-1234-4123-8123-a12345678901".into());
+            owner.save(&candidate).unwrap();
+            drop(state::Lock::acquire(&candidate.state_root.join("run/smolvm")).unwrap());
+            let run = probes::token().unwrap();
+            let root = directory(&candidate, &run).unwrap();
+            state::private_directory(&root).unwrap();
+            Self {
+                _home: home,
+                _alias: alias,
+                candidate,
+                owner,
+                run,
+                root,
+            }
+        }
+    }
+
+    fn version_json() -> Value {
+        json!({
+            "Version": artifact::ENGINE_VERSION,
+            "Os": "linux",
+            "Arch": "arm64",
+            "ApiVersion": "1.53"
+        })
+    }
+
+    fn base_receipt(f: &PortableFixture, phase: &str) -> Receipt {
+        serde_json::from_value(json!({
+            "version": 1,
+            "run": f.run,
+            "owner": f.owner.token,
+            "namespace": "review-ns",
+            "plan_id": "b".repeat(64),
+            "phase": phase,
+            "readiness": {},
+            "resources": {}
+        }))
+        .unwrap()
+    }
+
+    fn container_resource(
+        run: &str,
+        service: &str,
+        id: Option<&str>,
+        phase: &str,
+        restart_policy: Option<RestartPolicy>,
+    ) -> Resource {
+        Resource {
+            routing: None,
+            loopback_ports: Vec::new(),
+            networks: None,
+            outbound: false,
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            restart_policy,
+            kind: Kind::Container,
+            key: service.into(),
+            name: format!("hkg-{}-{service}", &run[..8]),
+            id: id.map(str::to_owned),
+            cleanup_observed_create: false,
+            image: Some(format!("sha256:{}", "c".repeat(64))),
+            phase: phase.into(),
+            amd64_emulation: None,
+        }
+    }
+
+    fn volume_resource(run: &str, key: &str, phase: &str) -> Resource {
+        Resource {
+            routing: None,
+            loopback_ports: Vec::new(),
+            networks: None,
+            outbound: false,
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            restart_policy: None,
+            kind: Kind::Volume,
+            key: key.into(),
+            name: format!("hkg-{}-{key}", &run[..8]),
+            id: None,
+            cleanup_observed_create: false,
+            image: None,
+            phase: phase.into(),
+            amd64_emulation: None,
+        }
+    }
+
+    fn inspected_container(
+        receipt: &Receipt,
+        resource: &Resource,
+        id: &str,
+        status: &str,
+        running: bool,
+        paused: bool,
+        restart_name: &str,
+    ) -> Value {
+        let labels = expected_labels(receipt, resource);
+        json!({
+            "Id": id,
+            "Name": format!("/{}", resource.name),
+            "Image": resource.image,
+            "Config": {
+                "Image": resource.image,
+                "Labels": labels,
+                "Env": [],
+                "StopTimeout": 10,
+                "StopSignal": "SIGTERM"
+            },
+            "HostConfig": {
+                "RestartPolicy": { "Name": restart_name, "MaximumRetryCount": 0 }
+            },
+            "State": {
+                "Status": status,
+                "Running": running,
+                "Paused": paused,
+                "Restarting": false,
+                "Dead": false,
+                "OOMKilled": false,
+                "Pid": if running { 42 } else { 0 },
+                "ExitCode": 0
+            }
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 3: Probes — no unchecked process cache, retained old-digest check
+    // across reboot + upgrade, and persistent v1 path rollback compatibility.
+    // -------------------------------------------------------------------------
+
+    #[cfg(feature = "native-http-probe")]
+    #[test]
+    fn probe_publish_checks_guest_presence_and_restages_after_same_boot_deletion() {
+        let f = PortableFixture::new();
+        let present = Arc::new(AtomicBool::new(false));
+        let check_calls = Arc::new(AtomicUsize::new(0));
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let present_e = Arc::clone(&present);
+        let check_e = Arc::clone(&check_calls);
+        let publish_e = Arc::clone(&publish_calls);
+
+        with_concurrent_provider(
+            &f.candidate,
+            |method, path, _| match (&method, path) {
+                (&Method::GET, "/version") => Ok(version_json()),
+                _ => panic!("unexpected engine request {method} {path}"),
+            },
+            move |script, _args, input| {
+                if script.contains("printf 'present\\n'") && input.is_none() {
+                    check_e.fetch_add(1, Ordering::SeqCst);
+                    return Ok(if present_e.load(Ordering::SeqCst) {
+                        "present\n".into()
+                    } else {
+                        "missing\n".into()
+                    });
+                }
+                if script.contains("launcher-ready-v1") && input.is_some() {
+                    publish_e.fetch_add(1, Ordering::SeqCst);
+                    present_e.store(true, Ordering::SeqCst);
+                    return Ok("launcher-ready-v1\n".into());
+                }
+                panic!("unexpected guest execute");
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                // 1. Cold start: CHECK_PUBLISHED -> missing -> PUBLISH stages on /storage.
+                let first = probes::publish(&engine).unwrap();
+                assert!(first.starts_with("/storage/hack-native-http-probe/"));
+                assert_eq!(check_calls.load(Ordering::SeqCst), 1);
+                assert_eq!(publish_calls.load(Ordering::SeqCst), 1);
+
+                // 2. Warm same-boot start: CHECK_PUBLISHED -> present -> no payload upload.
+                let second = probes::publish(&engine).unwrap();
+                assert_eq!(second, first);
+                assert_eq!(check_calls.load(Ordering::SeqCst), 2);
+                assert_eq!(publish_calls.load(Ordering::SeqCst), 1);
+
+                // 3. Same-boot deletion: CHECK_PUBLISHED -> missing -> re-stages cleanly!
+                present.store(false, Ordering::SeqCst);
+                let third = probes::publish(&engine).unwrap();
+                assert_eq!(third, first);
+                assert_eq!(check_calls.load(Ordering::SeqCst), 3);
+                assert_eq!(publish_calls.load(Ordering::SeqCst), 2);
+            },
+        );
+    }
+
+    #[test]
+    fn probe_ensure_published_handles_retained_old_digest_across_reboot_and_upgrade() {
+        let f = PortableFixture::new();
+        let old_hash = "1".repeat(64);
+        let old_path = format!("/storage/hack-native-http-probe/{old_hash}");
+        let mut receipt = base_receipt(&f, "ready-observed");
+        receipt.resources.insert(
+            "container:web".into(),
+            container_resource(&f.run, "web", Some(&"2".repeat(64)), "running", None),
+        );
+        receipt.probes.insert(
+            "web".into(),
+            probes::Probe {
+                config: HttpProbe {
+                    port: 8080,
+                    path: "/health".into(),
+                    interval_ms: 1000,
+                    timeout_ms: 1000,
+                    retries: 3,
+                    start_period_ms: 0,
+                    start_interval_ms: None,
+                    policy: None,
+                },
+                allocation: "a".repeat(32),
+                generation: "b".repeat(32),
+                binary: old_path.clone(),
+                uid: 1000,
+                gid: 1000,
+                exec_id: Some("e".repeat(64)),
+                started_ms: 1000,
+                phase: "running".into(),
+                start_interval_argv: true,
+            },
+        );
+        // Unchanged v1 receipt format accepts /storage/hack-native-http-probe/<sha256>
+        // and rejects tmpfs /run/hack-local/bin/... paths for rollback compatibility.
+        probes::validate(&receipt).unwrap();
+        let mut tmpfs_receipt = receipt.clone();
+        tmpfs_receipt.probes.get_mut("web").unwrap().binary =
+            format!("/run/hack-local/bin/http-probe-{old_hash}");
+        assert_eq!(
+            probes::validate(&tmpfs_receipt).unwrap_err().code,
+            "graph_probe_receipt"
+        );
+
+        let state_path = f.root.join("state.json");
+        state::write(&state_path, &receipt).unwrap();
+        let original_bytes = fs::read(&state_path).unwrap();
+
+        // Mode: 0 = present on /storage, 1 = missing, 2 = tampered (error).
+        let mode = Arc::new(AtomicUsize::new(0));
+        let checked_hashes = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mode_e = Arc::clone(&mode);
+        let hashes_e = Arc::clone(&checked_hashes);
+
+        with_concurrent_provider(
+            &f.candidate,
+            |method, path, _| match (&method, path) {
+                (&Method::GET, "/version") => Ok(version_json()),
+                _ => panic!("unexpected engine request {method} {path}"),
+            },
+            move |script, args, input| {
+                assert!(script.contains("printf 'present\\n'"));
+                assert!(input.is_none());
+                hashes_e.lock().unwrap().push(args[0].to_owned());
+                match mode_e.load(Ordering::SeqCst) {
+                    0 => Ok("present\n".into()),
+                    1 => Ok("missing\n".into()),
+                    _ => Err(CandidateError::new(
+                        "guest_command_failed",
+                        "sha256 mismatch on retained helper",
+                    )),
+                }
+            },
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                // 1. Retained old-digest container after reboot + upgrade: helper persists on
+                //    /storage and passes integrity check -> ensure_published succeeds.
+                probes::ensure_published(&engine, &receipt.probes).unwrap();
+                assert_eq!(*checked_hashes.lock().unwrap(), vec![old_hash.clone()]);
+
+                // 2. Retained old-digest binary missing on guest storage -> refuses cleanly
+                //    with graph_probe_binary_missing BEFORE any restart receipt write.
+                mode.store(1, Ordering::SeqCst);
+                let missing = probes::ensure_published(&engine, &receipt.probes).unwrap_err();
+                assert_eq!(missing.code, "graph_probe_binary_missing");
+                assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+
+                // 3. Tampered binary on guest storage -> refuses before any restart write.
+                mode.store(2, Ordering::SeqCst);
+                let tampered = probes::ensure_published(&engine, &receipt.probes).unwrap_err();
+                assert_eq!(tampered.code, "guest_command_failed");
+                assert_eq!(fs::read(&state_path).unwrap(), original_bytes);
+            },
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 5: Shutdown all-disarmed barrier + fresh preflight reinspection,
+    // per-effect mutable volume removal, and per-effect fenced recovery.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn shutdown_stop_selected_reinspects_after_all_disarmed_barrier_and_refuses_paused_sibling() {
+        let f = PortableFixture::new();
+        let id_a = "a".repeat(64);
+        let id_b = "b".repeat(64);
+        let mut receipt = base_receipt(&f, "ready-observed");
+        let res_a = container_resource(
+            &f.run,
+            "a",
+            Some(&id_a),
+            "running",
+            Some(RestartPolicy::Always),
+        );
+        let res_b = container_resource(
+            &f.run,
+            "b",
+            Some(&id_b),
+            "running",
+            Some(RestartPolicy::Always),
+        );
+        receipt
+            .resources
+            .insert("container:a".into(), res_a.clone());
+        receipt
+            .resources
+            .insert("container:b".into(), res_b.clone());
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+
+        #[derive(Default)]
+        struct State {
+            disarmed_a: bool,
+            disarmed_b: bool,
+            post_disarm_inspects_a: usize,
+            post_disarm_inspects_b: usize,
+            stop_calls: Vec<String>,
+        }
+        let state = Arc::new(Mutex::new(State::default()));
+        let state_e = Arc::clone(&state);
+        let receipt_e = receipt.clone();
+        let id_a_e = id_a.clone();
+        let id_b_e = id_b.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                let mut st = state_e.lock().unwrap();
+                if method == Method::POST && path == format!("/v1.53/containers/{id_a_e}/update") {
+                    st.disarmed_a = true;
+                    return Ok(json!({}));
+                }
+                if method == Method::POST && path == format!("/v1.53/containers/{id_b_e}/update") {
+                    st.disarmed_b = true;
+                    return Ok(json!({}));
+                }
+                if method == Method::GET && path == format!("/v1.53/containers/{id_a_e}/json") {
+                    let restart = if st.disarmed_a { "no" } else { "always" };
+                    if st.disarmed_a {
+                        st.post_disarm_inspects_a += 1;
+                    }
+                    return Ok(inspected_container(
+                        &receipt_e, &res_a, &id_a_e, "running", true, false, restart,
+                    ));
+                }
+                if method == Method::GET && path == format!("/v1.53/containers/{id_b_e}/json") {
+                    let restart = if st.disarmed_b { "no" } else { "always" };
+                    // First inspect after disarm confirms verify_disarmed; the second inspect
+                    // is the separate preflight after the all-disarmed barrier, where sibling B
+                    // has been paused externally and MUST abort before ANY stop request!
+                    let paused = if st.disarmed_b {
+                        st.post_disarm_inspects_b += 1;
+                        st.post_disarm_inspects_b >= 2
+                    } else {
+                        false
+                    };
+                    return Ok(inspected_container(
+                        &receipt_e, &res_b, &id_b_e, "running", true, paused, restart,
+                    ));
+                }
+                if method == Method::POST && path.contains("/stop") {
+                    st.stop_calls.push(path.to_owned());
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected engine request {method} {path}");
+            },
+            |_, _, _| Ok(String::new()),
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                let err = shutdown::stop_selected(&engine, &receipt, true).unwrap_err();
+                assert_eq!(err.code, "graph_shutdown_uncertain");
+                let st = state.lock().unwrap();
+                assert!(
+                    st.disarmed_a && st.disarmed_b,
+                    "both siblings must disarm first"
+                );
+                assert!(
+                    st.post_disarm_inspects_a >= 2 && st.post_disarm_inspects_b >= 2,
+                    "separate preflight inspect must run after the all-disarmed barrier"
+                );
+                assert!(
+                    st.stop_calls.is_empty(),
+                    "no stop request may dispatch when post-disarm preflight sees a paused sibling: {:?}",
+                    st.stop_calls
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn mutable_volume_removal_and_fenced_recovery_stay_per_effect() {
+        let f = PortableFixture::new();
+        let mut receipt = base_receipt(&f, "ready-observed");
+        let v1 = volume_resource(&f.run, "data1", "created");
+        let v2 = volume_resource(&f.run, "data2", "created");
+        receipt.resources.insert("volume:data1".into(), v1.clone());
+        receipt.resources.insert("volume:data2".into(), v2.clone());
+
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+        let replace_v2_foreign = Arc::new(AtomicBool::new(false));
+
+        let log_e = Arc::clone(&log);
+        let del_e = Arc::clone(&deleted);
+        let foreign_e = Arc::clone(&replace_v2_foreign);
+        let receipt_e = receipt.clone();
+        let v1_name = v1.name.clone();
+        let v2_name = v2.name.clone();
+        let v1_labels = expected_labels(&receipt_e, &v1);
+        let v2_labels = expected_labels(&receipt_e, &v2);
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                log_e.lock().unwrap().push(format!("{method} {path}"));
+                let mut del = del_e.lock().unwrap();
+                for (name, labels, is_v2) in
+                    [(&v1_name, &v1_labels, false), (&v2_name, &v2_labels, true)]
+                {
+                    let expected_path = format!("/v1.53/volumes/{name}");
+                    if path == expected_path {
+                        return match method {
+                            Method::GET => {
+                                if del.contains(name) {
+                                    Err(CandidateError::new("engine_not_found", "absent"))
+                                } else {
+                                    let observed_labels =
+                                        if is_v2 && foreign_e.load(Ordering::SeqCst) {
+                                            json!({"hack.local.run": "foreign-run"})
+                                        } else {
+                                            labels.clone()
+                                        };
+                                    Ok(json!({
+                                        "Name": name,
+                                        "Driver": "local",
+                                        "Labels": observed_labels
+                                    }))
+                                }
+                            }
+                            Method::DELETE => {
+                                del.insert(name.clone());
+                                Ok(Value::Null)
+                            }
+                            _ => panic!("unexpected {method} {path}"),
+                        };
+                    }
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |_, _, _| Ok(String::new()),
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                let vols = vec![
+                    &receipt.resources["volume:data1"],
+                    &receipt.resources["volume:data2"],
+                ];
+
+                // Part A1: Two mutable-name volumes execute strictly sequentially per effect
+                // (inspect v1 -> delete v1 -> confirm v1 absent + forget_removed BEFORE inspecting v2).
+                remove_owned_resources_parallel(&engine, &receipt, &vols, &|| Ok(())).unwrap();
+                assert_eq!(
+                    *log.lock().unwrap(),
+                    vec![
+                        format!("GET /v1.53/volumes/{}", v1.name),
+                        format!("DELETE /v1.53/volumes/{}", v1.name),
+                        format!("GET /v1.53/volumes/{}", v1.name),
+                        format!("GET /v1.53/volumes/{}", v1.name),
+                        format!("GET /v1.53/volumes/{}", v2.name),
+                        format!("DELETE /v1.53/volumes/{}", v2.name),
+                        format!("GET /v1.53/volumes/{}", v2.name),
+                        format!("GET /v1.53/volumes/{}", v2.name),
+                    ]
+                );
+
+                // Part A2: A same-name foreign replacement of v2 refuses BEFORE DELETE v2.
+                log.lock().unwrap().clear();
+                deleted.lock().unwrap().clear();
+                replace_v2_foreign.store(true, Ordering::SeqCst);
+                let err = remove_owned_resources_parallel(&engine, &receipt, &vols, &|| Ok(()))
+                    .unwrap_err();
+                assert_eq!(err.code, "graph_foreign_resource");
+                assert!(
+                    !log.lock()
+                        .unwrap()
+                        .contains(&format!("DELETE /v1.53/volumes/{}", v2.name)),
+                    "replaced volume must never be deleted"
+                );
+            },
+        );
+
+        // Part B: cleanup_owned_fenced keeps independent recovery fences per-effect for
+        // containers (never chunk-batching DELETE across a fence failure).
+        let f2 = PortableFixture::new();
+        let id1 = "1".repeat(64);
+        let id2 = "2".repeat(64);
+        let mut r2 = base_receipt(&f2, "ready-observed");
+        let c1 = container_resource(&f2.run, "c1", Some(&id1), "stopped", None);
+        let c2 = container_resource(&f2.run, "c2", Some(&id2), "stopped", None);
+        r2.resources.insert("container:c1".into(), c1.clone());
+        r2.resources.insert("container:c2".into(), c2.clone());
+        state::write(&f2.root.join("state.json"), &r2).unwrap();
+
+        let deleted_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let deleted_ids_e = Arc::clone(&deleted_ids);
+        let c1_gone = Arc::new(AtomicBool::new(false));
+        let c1_gone_e = Arc::clone(&c1_gone);
+        let r2_e = r2.clone();
+        let id1_e = id1.clone();
+        let id2_e = id2.clone();
+
+        with_concurrent_provider(
+            &f2.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET && path == format!("/v1.53/containers/{id1_e}/json") {
+                    return if c1_gone_e.load(Ordering::SeqCst) {
+                        Err(CandidateError::new("engine_not_found", "absent"))
+                    } else {
+                        Ok(inspected_container(
+                            &r2_e, &c1, &id1_e, "exited", false, false, "no",
+                        ))
+                    };
+                }
+                if method == Method::GET && path == format!("/v1.53/containers/{id2_e}/json") {
+                    return Ok(inspected_container(
+                        &r2_e, &c2, &id2_e, "exited", false, false, "no",
+                    ));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id1_e}?v=true") {
+                    c1_gone_e.store(true, Ordering::SeqCst);
+                    deleted_ids_e.lock().unwrap().push(id1_e.clone());
+                    return Ok(Value::Null);
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id2_e}?v=true") {
+                    deleted_ids_e.lock().unwrap().push(id2_e.clone());
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |_, _, _| Ok(String::new()),
+            || {
+                let engine = Engine::connect_cleanup(&f2.candidate).unwrap();
+                let c1_gone_fence = Arc::clone(&c1_gone);
+                let err = cleanup_owned_fenced(
+                    &f2.candidate,
+                    &engine,
+                    r2,
+                    &f2.root,
+                    false,
+                    false,
+                    move || {
+                        if c1_gone_fence.load(Ordering::SeqCst) {
+                            Err(CandidateError::new(
+                                "recovery_fence_lost",
+                                "Host witness changed after c1 removal.",
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(err.code, "recovery_fence_lost");
+                assert_eq!(
+                    *deleted_ids.lock().unwrap(),
+                    vec![id1],
+                    "c2 must not be deleted after recovery fence fails following c1"
+                );
+            },
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Finding 6: Partial-create durability error preservation and two-sibling
+    // wave crash recovery on both sides of Wave Commit 2 (pre- and post-ID).
+    // -------------------------------------------------------------------------
+
+    fn make_wave_session<'a>(
+        f: &PortableFixture,
+        engine: Engine<'a>,
+        services: &[&str],
+    ) -> Session<'a, 'static> {
+        let mut receipt = base_receipt(f, "preparing");
+        let mut configs = BTreeMap::new();
+        let mut expected_environment = BTreeMap::new();
+        for &svc in services {
+            let res = container_resource(&f.run, svc, None, "reserved", None);
+            let labels = expected_labels(&receipt, &res);
+            configs.insert(
+                svc.to_owned(),
+                json!({
+                    "Image": res.image,
+                    "Env": [],
+                    "Labels": labels,
+                    "StopTimeout": 10,
+                    "StopSignal": "SIGTERM",
+                    "HostConfig": {
+                        "RestartPolicy": { "Name": "no", "MaximumRetryCount": 0 }
+                    }
+                }),
+            );
+            expected_environment.insert(
+                svc.to_owned(),
+                image_environment::compose(&Value::Null, &json!([])).unwrap(),
+            );
+            receipt.resources.insert(format!("container:{svc}"), res);
+        }
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+        Session {
+            startup: None,
+            engine,
+            root: f.root.clone(),
+            receipt,
+            configs,
+            default_health_cadence: BTreeMap::new(),
+            expected_environment,
+            restarting: false,
+            fresh_cache_completion: false,
+            cache_initializers: BTreeMap::new(),
+            environments: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            launcher: None,
+            probe_findings: BTreeMap::new(),
+            below_goal: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn start_wave_partial_create_preserves_first_durability_error() {
+        let f = PortableFixture::new();
+        let _restore_mode = ModeRestore(f.root.clone(), 0o700);
+        let id_a = "a".repeat(64);
+        let created_a: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+        let created_a_e = Arc::clone(&created_a);
+        let id_a_e = id_a.clone();
+        let root_e = f.root.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, body| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::POST && path.starts_with("/v1.53/containers/create?name=") {
+                    let name = path.split_once('=').unwrap().1;
+                    if name.ends_with("-a") {
+                        let config = body.unwrap().clone();
+                        let inspected = json!({
+                            "Id": id_a_e,
+                            "Name": format!("/{name}"),
+                            "Image": config["Image"],
+                            "Config": config,
+                            "HostConfig": config["HostConfig"],
+                            "State": {"Status": "created", "Running": false, "Paused": false, "Restarting": false, "Dead": false, "OOMKilled": false, "Pid": 0, "ExitCode": 0}
+                        });
+                        *created_a_e.lock().unwrap() = Some(inspected);
+                        return Ok(json!({"Id": id_a_e}));
+                    }
+                    // Sibling B refuses create; make receipt dir read-only so the partial-create
+                    // durability commit in Session::start_wave fails with PermissionDenied.
+                    fs::set_permissions(&root_e, fs::Permissions::from_mode(0o500)).unwrap();
+                    return Err(CandidateError::new(
+                        "engine_create_refused",
+                        "Sibling B create refused by fixture.",
+                    ));
+                }
+                if method == Method::GET && path == format!("/v1.53/containers/{id_a_e}/json") {
+                    return Ok(created_a_e.lock().unwrap().clone().unwrap());
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    return Err(CandidateError::new("engine_not_found", "absent"));
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |_, _, _| Ok(String::new()),
+            || {
+                let engine = Engine::connect(&f.candidate).unwrap();
+                let mut session = make_wave_session(&f, engine, &["a", "b"]);
+                session.record_start_wave_intent(&["a", "b"]).unwrap();
+                let err = session
+                    .start_wave(&["a", "b"])
+                    .expect_err("partial-create durability error must be preserved as Err");
+                // Restore write permissions before assertions/cleanup.
+                fs::set_permissions(&f.root, fs::Permissions::from_mode(0o700)).unwrap();
+                assert_ne!(
+                    err.code, "graph_journal_uncertain",
+                    "first durability error must not be masked by a pending-file collision"
+                );
+                assert_eq!(err.code, "provider_state", "unexpected error: {err:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn start_wave_two_sibling_crash_recovery_both_sides_of_id_commit() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CrashSide {
+            BeforeIdCommit,
+            AfterIdCommit,
+        }
+
+        for side in [CrashSide::BeforeIdCommit, CrashSide::AfterIdCommit] {
+            let f = PortableFixture::new();
+            let id_a = "a".repeat(64);
+            let id_b = "b".repeat(64);
+            let other_id = "f".repeat(64);
+            let other_name = "hkg-otherproj-web".to_owned();
+
+            // Shared fake engine holding created containers plus an unrelated sibling project.
+            let containers: Arc<Mutex<HashMap<String, Value>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            containers.lock().unwrap().insert(
+                other_id.clone(),
+                json!({
+                    "Id": other_id,
+                    "Name": format!("/{other_name}"),
+                    "Image": format!("sha256:{}", "9".repeat(64)),
+                    "Config": {
+                        "Image": format!("sha256:{}", "9".repeat(64)),
+                        "Labels": {"hack.local.run": "unrelated-project-run"},
+                        "Env": [],
+                        "StopTimeout": 10,
+                        "StopSignal": "SIGTERM"
+                    },
+                    "HostConfig": {"RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}},
+                    "State": {"Status": "running", "Running": true, "Paused": false, "Restarting": false, "Dead": false, "OOMKilled": false, "Pid": 99, "ExitCode": 0}
+                }),
+            );
+            let stopped_ids = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+
+            let containers_e = Arc::clone(&containers);
+            let stopped_e = Arc::clone(&stopped_ids);
+            let id_a_e = id_a.clone();
+            let id_b_e = id_b.clone();
+            let other_id_e = other_id.clone();
+
+            with_concurrent_provider(
+                &f.candidate,
+                move |method, path, body| {
+                    if method == Method::GET && path == "/version" {
+                        return Ok(version_json());
+                    }
+                    let mut map = containers_e.lock().unwrap();
+                    if method == Method::POST && path.starts_with("/v1.53/containers/create?name=")
+                    {
+                        let name = path.split_once('=').unwrap().1;
+                        let id = if name.ends_with("-a") {
+                            id_a_e.clone()
+                        } else {
+                            id_b_e.clone()
+                        };
+                        let config = body.unwrap().clone();
+                        map.insert(
+                            id.clone(),
+                            json!({
+                                "Id": id,
+                                "Name": format!("/{name}"),
+                                "Image": config["Image"],
+                                "Config": config,
+                                "HostConfig": config["HostConfig"],
+                                "State": {"Status": "created", "Running": false, "Paused": false, "Restarting": false, "Dead": false, "OOMKilled": false, "Pid": 0, "ExitCode": 0}
+                            }),
+                        );
+                        if side == CrashSide::BeforeIdCommit {
+                            // Container was created on the engine, but reply/crash happened
+                            // BEFORE Wave Commit 2 wrote the container ID to state.json.
+                            return Err(CandidateError::new(
+                                "engine_transport",
+                                "Simulated crash before Wave Commit 2 ID durability.",
+                            ));
+                        }
+                        return Ok(json!({"Id": id}));
+                    }
+                    if method == Method::GET
+                        && path.starts_with("/v1.53/containers/")
+                        && path.ends_with("/json")
+                    {
+                        let target = path
+                            .strip_prefix("/v1.53/containers/")
+                            .unwrap()
+                            .strip_suffix("/json")
+                            .unwrap();
+                        if let Some(v) = map.get(target) {
+                            return Ok(v.clone());
+                        }
+                        if let Some(v) = map
+                            .values()
+                            .find(|v| v["Name"].as_str() == Some(&format!("/{target}")))
+                        {
+                            return Ok(v.clone());
+                        }
+                        return Err(CandidateError::new("engine_not_found", "absent"));
+                    }
+                    if method == Method::POST
+                        && path.starts_with("/v1.53/containers/")
+                        && path.ends_with("/start")
+                    {
+                        let target = path
+                            .strip_prefix("/v1.53/containers/")
+                            .unwrap()
+                            .strip_suffix("/start")
+                            .unwrap();
+                        if target == id_a_e {
+                            let c = map.get_mut(target).unwrap();
+                            c["State"]["Status"] = json!("running");
+                            c["State"]["Running"] = json!(true);
+                            c["State"]["Pid"] = json!(42);
+                            return Ok(Value::Null);
+                        }
+                        // Sibling B crashes mid-start AFTER Wave Commit 2 committed both IDs.
+                        return Err(CandidateError::new(
+                            "engine_transport",
+                            "Simulated crash after Wave Commit 2 ID durability.",
+                        ));
+                    }
+                    if method == Method::POST && path.contains("/stop") {
+                        let target = path
+                            .strip_prefix("/v1.53/containers/")
+                            .unwrap()
+                            .split("/stop")
+                            .next()
+                            .unwrap();
+                        assert_ne!(
+                            target, other_id_e,
+                            "unrelated sibling project must never be stopped"
+                        );
+                        let c = map.get_mut(target).unwrap();
+                        c["State"]["Status"] = json!("exited");
+                        c["State"]["Running"] = json!(false);
+                        c["State"]["Pid"] = json!(0);
+                        stopped_e.lock().unwrap().insert(target.to_owned());
+                        return Ok(Value::Null);
+                    }
+                    if method == Method::DELETE && path.starts_with("/v1.53/containers/") {
+                        let target = path
+                            .strip_prefix("/v1.53/containers/")
+                            .unwrap()
+                            .split('?')
+                            .next()
+                            .unwrap();
+                        assert_ne!(
+                            target, other_id_e,
+                            "unrelated sibling project must never be removed"
+                        );
+                        map.remove(target);
+                        return Ok(Value::Null);
+                    }
+                    panic!("unexpected {method} {path}");
+                },
+                |script, _, _| {
+                    if script.contains(STORAGE_BARRIER_DONE.trim()) {
+                        Ok(STORAGE_BARRIER_DONE.to_owned())
+                    } else {
+                        Ok(String::new())
+                    }
+                },
+                || {
+                    let engine = Engine::connect(&f.candidate).unwrap();
+                    let mut session = make_wave_session(&f, engine, &["a", "b"]);
+                    session.record_start_wave_intent(&["a", "b"]).unwrap();
+                    let outcomes = session.start_wave(&["a", "b"]).unwrap();
+                    assert_eq!(outcomes.len(), 2);
+
+                    // Verify on-disk receipt state BEFORE cleanup (no premature ready / AllStarted).
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap())
+                            .unwrap();
+                    assert!(
+                        persisted.phase != "started-observed"
+                            && persisted.phase != "ready-observed",
+                        "no aggregate started acknowledgement before synced receipt: {}",
+                        persisted.phase
+                    );
+                    match side {
+                        CrashSide::BeforeIdCommit => {
+                            assert_eq!(persisted.resources["container:a"].id, None);
+                            assert_eq!(persisted.resources["container:b"].id, None);
+                            assert_eq!(persisted.resources["container:a"].phase, "create-intent");
+                            assert_eq!(persisted.resources["container:b"].phase, "create-intent");
+                        }
+                        CrashSide::AfterIdCommit => {
+                            assert_eq!(
+                                persisted.resources["container:a"].id.as_deref(),
+                                Some(id_a.as_str())
+                            );
+                            assert_eq!(
+                                persisted.resources["container:b"].id.as_deref(),
+                                Some(id_b.as_str())
+                            );
+                            assert_eq!(persisted.resources["container:a"].phase, "start-intent");
+                            assert_eq!(persisted.resources["container:b"].phase, "start-intent");
+                        }
+                    }
+
+                    // Drop Session (process death), then recover with cleanup_owned.
+                    drop(session);
+                    let cleanup_engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                    let cleaned =
+                        cleanup_owned(&f.candidate, &cleanup_engine, persisted, &f.root, false)
+                            .unwrap();
+                    assert_eq!(cleaned.phase, "stopped-data-retained");
+
+                    // Both siblings are stopped/absent; unrelated sibling project is untouched.
+                    let remaining = containers.lock().unwrap();
+                    assert!(!remaining.contains_key(&id_a), "sibling a must be absent");
+                    assert!(!remaining.contains_key(&id_b), "sibling b must be absent");
+                    assert!(
+                        remaining.contains_key(&other_id)
+                            && remaining[&other_id]["State"]["Running"] == true,
+                        "unrelated sibling project must remain running and untouched"
+                    );
+                    if side == CrashSide::AfterIdCommit {
+                        assert!(
+                            stopped_ids.lock().unwrap().contains(&id_a),
+                            "running sibling a must be stopped before removal"
+                        );
+                    }
+                },
+            );
+        }
     }
 }

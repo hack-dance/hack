@@ -1247,7 +1247,7 @@ fn field(
 }
 
 /// Two equal segments; `on_pick` gets the picked index.
-fn segmented(
+pub(super) fn segmented(
     id: &'static str,
     labels: [&'static str; 2],
     selected: usize,

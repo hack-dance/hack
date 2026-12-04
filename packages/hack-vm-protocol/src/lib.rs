@@ -163,6 +163,21 @@ pub enum DaemonLifecycle {
     Quiescing,
 }
 
+/// Summary of a persistent managed container returned by `Response::ContainerPsResult` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerSummary {
+    /// Strict container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Container PID 1 observed in the guest root PID namespace.
+    pub pid: u32,
+    /// Lifecycle state: `"running"`, `"frozen"`, or `"exited"`.
+    pub state: String,
+    /// Observed exit code (`0` while running/frozen, or exit code once exited).
+    pub exit_code: i32,
+    /// Current cgroup v2 `memory.current` usage in bytes (`0` if unavailable).
+    pub memory_current_bytes: u64,
+}
+
 /// Wire implementations are sealed; field limits apply before allocation.
 pub trait Message: private::Sealed + Sized {
     #[doc(hidden)]
@@ -424,7 +439,34 @@ macro_rules! field_doc {
         "Guest Cached memory in KiB after trimming."
     };
     (elapsed_us) => {
-        "Elapsed microseconds spent performing the memory trim."
+        "Elapsed microseconds spent performing the operation."
+    };
+    (memory_max_mib) => {
+        "Optional cgroup v2 memory.max limit in MiB (0 means unlimited)."
+    };
+    (start_us) => {
+        "Total elapsed microseconds spent starting the persistent container."
+    };
+    (containers) => {
+        "Bounded list of persistent managed container summaries (max 64)."
+    };
+    (frozen) => {
+        "True when the container cgroup is frozen after the operation."
+    };
+    (grace_ms) => {
+        "Graceful SIGTERM wait budget in milliseconds before SIGKILL (0..=60000)."
+    };
+    (stop_us) => {
+        "Elapsed microseconds spent stopping and cleaning up the container."
+    };
+    (guest_port) => {
+        "Guest loopback TCP port (1..=65535)."
+    };
+    (active) => {
+        "True when the vsock-to-loopback TCP forwarder is actively listening."
+    };
+    (stopped) => {
+        "True when an active vsock-to-loopback TCP forwarder was stopped."
     };
 }
 macro_rules! messages {
@@ -505,7 +547,23 @@ messages!(Request,1;
     /// Execute an isolated OCI container directly inside the guest on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
     25=>ContainerRun{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_bytes:OptU64,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
     /// Trim guest page cache and compact memory, reporting before/after memory stats and elapsed microseconds (v2, requires `CAP_MEMORY`).
-    26=>MemoryTrim{drop_caches:Flag,compact_memory:Flag}
+    26=>MemoryTrim{drop_caches:Flag,compact_memory:Flag},
+    /// Start a persistent isolated container on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
+    27=>ContainerStart{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_mib:U32},
+    /// Execute a command inside a running persistent container via `setns` (v2, requires `CAP_CONTAINER`).
+    28=>ContainerExec{id:ContainerId,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
+    /// List persistent managed containers and their live status/memory usage (v2, requires `CAP_CONTAINER`).
+    29=>ContainerPs{},
+    /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (v2, requires `CAP_CONTAINER`).
+    30=>ContainerFreeze{id:ContainerId},
+    /// Thaw a frozen persistent container via cgroup v2 `cgroup.freeze` (v2, requires `CAP_CONTAINER`).
+    31=>ContainerThaw{id:ContainerId},
+    /// Gracefully stop and clean up a persistent container (v2, requires `CAP_CONTAINER`).
+    32=>ContainerStop{id:ContainerId,grace_ms:ContainerGraceMs},
+    /// Forward host connections on `AF_VSOCK` `vsock_port` to guest `127.0.0.1:guest_port` (v2, requires `CAP_SOCKETS`).
+    33=>TcpForwardStart{vsock_port:ForwardVsockPort,guest_port:TcpPort},
+    /// Stop an active `AF_VSOCK`-to-loopback TCP forwarder (v2, requires `CAP_SOCKETS`).
+    34=>TcpForwardStop{vsock_port:ForwardVsockPort}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -557,7 +615,23 @@ messages!(Response,2;
     /// Direct container execution outcome with granular stage timings (v2, `CAP_CONTAINER`).
     24=>ContainerRunResult{id:ContainerId,exit_code:ContainerExitCode,stdout:ContainerOutput,stderr:ContainerOutput,erofs_mount_us:U64,overlay_mount_us:U64,exec_us:U64,total_us:U64},
     /// Guest memory trim outcome with before/after memory stats and elapsed time (v2, `CAP_MEMORY`).
-    25=>MemoryTrimResult{before_available_kb:U64,after_available_kb:U64,before_cached_kb:U64,after_cached_kb:U64,elapsed_us:U64}
+    25=>MemoryTrimResult{before_available_kb:U64,after_available_kb:U64,before_cached_kb:U64,after_cached_kb:U64,elapsed_us:U64},
+    /// Persistent container started and running in its isolated namespaces (v2, `CAP_CONTAINER`).
+    26=>ContainerStarted{id:ContainerId,pid:U32,erofs_mount_us:U64,overlay_mount_us:U64,start_us:U64},
+    /// Result of executing a command inside a running persistent container via `setns` (v2, `CAP_CONTAINER`).
+    27=>ContainerExecResult{exit_code:ContainerExitCode,stdout:ContainerOutputBytes,stderr:ContainerOutputBytes,exec_us:U64},
+    /// Current inventory of persistent managed containers (v2, `CAP_CONTAINER`).
+    28=>ContainerPsResult{containers:ContainerSummaryList},
+    /// Persistent container cgroup v2 freeze outcome (v2, `CAP_CONTAINER`).
+    29=>ContainerFreezeResult{id:ContainerId,frozen:Flag,elapsed_us:U64},
+    /// Persistent container cgroup v2 thaw outcome (v2, `CAP_CONTAINER`).
+    30=>ContainerThawResult{id:ContainerId,frozen:Flag,elapsed_us:U64},
+    /// Persistent container stop and cleanup outcome (v2, `CAP_CONTAINER`).
+    31=>ContainerStopped{id:ContainerId,exit_code:ContainerExitCode,stop_us:U64},
+    /// Active `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
+    32=>TcpForwardStarted{vsock_port:ForwardVsockPort,guest_port:TcpPort,active:Flag},
+    /// Stopped `AF_VSOCK`-to-loopback TCP forwarder status (v2, `CAP_SOCKETS`).
+    33=>TcpForwardStopped{vsock_port:ForwardVsockPort,stopped:Flag}
 );
 
 impl Request {
@@ -586,9 +660,17 @@ impl Request {
             }
             Self::ExposeUnixSocket { .. }
             | Self::MountUnixSocket { .. }
-            | Self::RemoveSocket { .. } => CAP_SOCKETS,
+            | Self::RemoveSocket { .. }
+            | Self::TcpForwardStart { .. }
+            | Self::TcpForwardStop { .. } => CAP_SOCKETS,
             Self::InvalidatePaths { .. } => CAP_FS_NOTIFY,
-            Self::ContainerRun { .. } => CAP_CONTAINER,
+            Self::ContainerRun { .. }
+            | Self::ContainerStart { .. }
+            | Self::ContainerExec { .. }
+            | Self::ContainerPs {}
+            | Self::ContainerFreeze { .. }
+            | Self::ContainerThaw { .. }
+            | Self::ContainerStop { .. } => CAP_CONTAINER,
         }
     }
 }

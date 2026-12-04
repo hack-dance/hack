@@ -733,3 +733,238 @@ fn v2_control_plane_typed_client_rpcs_and_capability_gating() {
         server.join().unwrap();
     }
 }
+
+#[test]
+fn persistent_container_and_tcp_forward_session_methods() {
+    use hack_vm_protocol::{
+        CAP_CONTAINER, ContainerSummary,
+        client::{
+            ContainerExecResult, ContainerExecSpec, ContainerFreezeResult, ContainerStartSpec,
+            ContainerStarted, ContainerStopped, ContainerThawResult, TcpForwardStarted,
+            TcpForwardStopped,
+        },
+    };
+
+    let (host, mut guest) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        welcome_with_caps(&mut guest, 2, CAP_CONTAINER | CAP_SOCKETS);
+
+        let f1 = read_frame::<Request>(&mut guest).unwrap();
+        assert!(matches!(f1.message, Request::ContainerStart { .. }));
+        write_frame(
+            &mut guest,
+            f1.channel,
+            true,
+            &Response::ContainerStarted {
+                id: "web".into(),
+                pid: 100,
+                erofs_mount_us: 200,
+                overlay_mount_us: 150,
+                start_us: 900,
+            },
+        )
+        .unwrap();
+
+        let f2 = read_frame::<Request>(&mut guest).unwrap();
+        assert!(matches!(f2.message, Request::ContainerExec { .. }));
+        write_frame(
+            &mut guest,
+            f2.channel,
+            true,
+            &Response::ContainerExecResult {
+                exit_code: 0,
+                stdout: b"exec-setns-ok\n".to_vec(),
+                stderr: Vec::new(),
+                exec_us: 400,
+            },
+        )
+        .unwrap();
+
+        let f3 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(f3.message, Request::ContainerPs {});
+        write_frame(
+            &mut guest,
+            f3.channel,
+            true,
+            &Response::ContainerPsResult {
+                containers: vec![ContainerSummary {
+                    id: "web".into(),
+                    pid: 100,
+                    state: "running".into(),
+                    exit_code: 0,
+                    memory_current_bytes: 8_388_608,
+                }],
+            },
+        )
+        .unwrap();
+
+        let f4 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(f4.message, Request::ContainerFreeze { id: "web".into() });
+        write_frame(
+            &mut guest,
+            f4.channel,
+            true,
+            &Response::ContainerFreezeResult {
+                id: "web".into(),
+                frozen: true,
+                elapsed_us: 250,
+            },
+        )
+        .unwrap();
+
+        let f5 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(f5.message, Request::ContainerThaw { id: "web".into() });
+        write_frame(
+            &mut guest,
+            f5.channel,
+            true,
+            &Response::ContainerThawResult {
+                id: "web".into(),
+                frozen: false,
+                elapsed_us: 180,
+            },
+        )
+        .unwrap();
+
+        let f6 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            f6.message,
+            Request::TcpForwardStart {
+                vsock_port: 8080,
+                guest_port: 8080,
+            }
+        );
+        write_frame(
+            &mut guest,
+            f6.channel,
+            true,
+            &Response::TcpForwardStarted {
+                vsock_port: 8080,
+                guest_port: 8080,
+                active: true,
+            },
+        )
+        .unwrap();
+
+        let f7 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(f7.message, Request::TcpForwardStop { vsock_port: 8080 });
+        write_frame(
+            &mut guest,
+            f7.channel,
+            true,
+            &Response::TcpForwardStopped {
+                vsock_port: 8080,
+                stopped: true,
+            },
+        )
+        .unwrap();
+
+        let f8 = read_frame::<Request>(&mut guest).unwrap();
+        assert_eq!(
+            f8.message,
+            Request::ContainerStop {
+                id: "web".into(),
+                grace_ms: 1000,
+            }
+        );
+        write_frame(
+            &mut guest,
+            f8.channel,
+            true,
+            &Response::ContainerStopped {
+                id: "web".into(),
+                exit_code: 0,
+                stop_us: 750,
+            },
+        )
+        .unwrap();
+    });
+
+    let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        session.container_start(ContainerStartSpec {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 256,
+        }),
+        Ok(ContainerStarted {
+            id: "web".into(),
+            pid: 100,
+            erofs_mount_us: 200,
+            overlay_mount_us: 150,
+            start_us: 900,
+        })
+    );
+    assert_eq!(
+        session.container_exec(ContainerExecSpec {
+            id: "web".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo exec-setns-ok".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 5_000,
+            max_output_bytes: 16_384,
+        }),
+        Ok(ContainerExecResult {
+            exit_code: 0,
+            stdout: b"exec-setns-ok\n".to_vec(),
+            stderr: Vec::new(),
+            exec_us: 400,
+        })
+    );
+    assert_eq!(
+        session.container_ps(),
+        Ok(vec![ContainerSummary {
+            id: "web".into(),
+            pid: 100,
+            state: "running".into(),
+            exit_code: 0,
+            memory_current_bytes: 8_388_608,
+        }])
+    );
+    assert_eq!(
+        session.container_freeze("web"),
+        Ok(ContainerFreezeResult {
+            id: "web".into(),
+            frozen: true,
+            elapsed_us: 250,
+        })
+    );
+    assert_eq!(
+        session.container_thaw("web"),
+        Ok(ContainerThawResult {
+            id: "web".into(),
+            frozen: false,
+            elapsed_us: 180,
+        })
+    );
+    assert_eq!(
+        session.tcp_forward_start(8080, 8080),
+        Ok(TcpForwardStarted {
+            vsock_port: 8080,
+            guest_port: 8080,
+            active: true,
+        })
+    );
+    assert_eq!(
+        session.tcp_forward_stop(8080),
+        Ok(TcpForwardStopped {
+            vsock_port: 8080,
+            stopped: true,
+        })
+    );
+    assert_eq!(
+        session.container_stop("web", 1000),
+        Ok(ContainerStopped {
+            id: "web".into(),
+            exit_code: 0,
+            stop_us: 750,
+        })
+    );
+    // Verify local refusal of port 5000 before sending.
+    assert_eq!(session.tcp_forward_start(5000, 80), Err(Error::Invalid));
+    assert_eq!(session.tcp_forward_stop(5000), Err(Error::Invalid));
+    server.join().unwrap();
+}

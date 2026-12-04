@@ -1268,3 +1268,298 @@ fn container_run_and_memory_trim_wire_roundtrip_and_refusals() {
     assert_eq!(read_frame::<Request>(&bad_trim[..]), Err(Error::Invalid));
 }
 
+#[test]
+fn persistent_containers_and_tcp_forward_wire_roundtrip_and_refusals() {
+    let requests = [
+        (
+            Request::ContainerStart {
+                id: "web-01".into(),
+                erofs_devices: vec!["/dev/vda".into(), "/dev/vdb".into()],
+                argv: vec!["/bin/sh".into(), "-c".into(), "exec httpd".into()],
+                env: vec!["PORT=8080".into()],
+                workdir: "/".into(),
+                memory_max_mib: 256,
+            },
+            CAP_CONTAINER,
+            27u8,
+            "ContainerStart",
+        ),
+        (
+            Request::ContainerExec {
+                id: "web-01".into(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo ok".into()],
+                env: vec!["FOO=bar".into()],
+                workdir: "/tmp".into(),
+                timeout_ms: 5_000,
+                max_output_bytes: 16_384,
+            },
+            CAP_CONTAINER,
+            28u8,
+            "ContainerExec",
+        ),
+        (Request::ContainerPs {}, CAP_CONTAINER, 29u8, "ContainerPs"),
+        (
+            Request::ContainerFreeze {
+                id: "web-01".into(),
+            },
+            CAP_CONTAINER,
+            30u8,
+            "ContainerFreeze",
+        ),
+        (
+            Request::ContainerThaw {
+                id: "web-01".into(),
+            },
+            CAP_CONTAINER,
+            31u8,
+            "ContainerThaw",
+        ),
+        (
+            Request::ContainerStop {
+                id: "web-01".into(),
+                grace_ms: 5_000,
+            },
+            CAP_CONTAINER,
+            32u8,
+            "ContainerStop",
+        ),
+        (
+            Request::TcpForwardStart {
+                vsock_port: 8080,
+                guest_port: 8080,
+            },
+            CAP_SOCKETS,
+            33u8,
+            "TcpForwardStart",
+        ),
+        (
+            Request::TcpForwardStop { vsock_port: 8080 },
+            CAP_SOCKETS,
+            34u8,
+            "TcpForwardStop",
+        ),
+    ];
+
+    for (req, expected_cap, expected_opcode, expected_debug) in requests {
+        assert_eq!(req.required_capability(), expected_cap);
+        assert_eq!(format!("{req:?}"), expected_debug);
+        let wire = encoded(&req);
+        assert_eq!(wire[4], 1);
+        assert_eq!(wire[5], expected_opcode);
+        check(req);
+    }
+
+    let responses = [
+        (
+            Response::ContainerStarted {
+                id: "web-01".into(),
+                pid: 42,
+                erofs_mount_us: 320,
+                overlay_mount_us: 190,
+                start_us: 1_200,
+            },
+            26u8,
+            "ContainerStarted",
+        ),
+        (
+            Response::ContainerExecResult {
+                exit_code: 0,
+                stdout: b"exec-setns-ok\n\x00\xff".to_vec(),
+                stderr: b"".to_vec(),
+                exec_us: 850,
+            },
+            27u8,
+            "ContainerExecResult",
+        ),
+        (
+            Response::ContainerPsResult {
+                containers: vec![
+                    ContainerSummary {
+                        id: "web-01".into(),
+                        pid: 42,
+                        state: "running".into(),
+                        exit_code: 0,
+                        memory_current_bytes: 12_582_912,
+                    },
+                    ContainerSummary {
+                        id: "worker-01".into(),
+                        pid: 43,
+                        state: "frozen".into(),
+                        exit_code: 0,
+                        memory_current_bytes: 4_194_304,
+                    },
+                    ContainerSummary {
+                        id: "job-01".into(),
+                        pid: 44,
+                        state: "exited".into(),
+                        exit_code: 137,
+                        memory_current_bytes: 0,
+                    },
+                ],
+            },
+            28u8,
+            "ContainerPsResult",
+        ),
+        (
+            Response::ContainerFreezeResult {
+                id: "web-01".into(),
+                frozen: true,
+                elapsed_us: 450,
+            },
+            29u8,
+            "ContainerFreezeResult",
+        ),
+        (
+            Response::ContainerThawResult {
+                id: "web-01".into(),
+                frozen: false,
+                elapsed_us: 210,
+            },
+            30u8,
+            "ContainerThawResult",
+        ),
+        (
+            Response::ContainerStopped {
+                id: "web-01".into(),
+                exit_code: 0,
+                stop_us: 1_100,
+            },
+            31u8,
+            "ContainerStopped",
+        ),
+        (
+            Response::TcpForwardStarted {
+                vsock_port: 8080,
+                guest_port: 8080,
+                active: true,
+            },
+            32u8,
+            "TcpForwardStarted",
+        ),
+        (
+            Response::TcpForwardStopped {
+                vsock_port: 8080,
+                stopped: true,
+            },
+            33u8,
+            "TcpForwardStopped",
+        ),
+    ];
+
+    for (resp, expected_opcode, expected_debug) in responses {
+        assert_eq!(format!("{resp:?}"), expected_debug);
+        let wire = encoded(&resp);
+        assert_eq!(wire[4], 2);
+        assert_eq!(wire[5], expected_opcode);
+        check(resp);
+    }
+
+    fn refuses_req(req: &Request, expected: Error) {
+        let mut out = Vec::new();
+        assert_eq!(write_frame(&mut out, 1, true, req), Err(expected));
+        assert!(out.is_empty());
+    }
+
+    // ContainerStop grace_ms must be 0..=60_000 on encode and decode.
+    check(Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 0,
+    });
+    check(Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 60_000,
+    });
+    refuses_req(
+        &Request::ContainerStop {
+            id: "web".into(),
+            grace_ms: 60_001,
+        },
+        Error::Invalid,
+    );
+    let mut stop_wire = encoded(&Request::ContainerStop {
+        id: "web".into(),
+        grace_ms: 1000,
+    });
+    let len = stop_wire.len();
+    stop_wire[len - 4..].copy_from_slice(&60_001u32.to_be_bytes());
+    assert_eq!(read_frame::<Request>(&stop_wire[..]), Err(Error::Invalid));
+
+    // TcpForwardStart / TcpForwardStop must refuse ports < 1024, > 65535, port 5000, and guest_port == 0.
+    for bad_vsock in [0u32, 1, 1023, 5000, 65536, u32::MAX] {
+        refuses_req(
+            &Request::TcpForwardStart {
+                vsock_port: bad_vsock,
+                guest_port: 80,
+            },
+            Error::Invalid,
+        );
+        refuses_req(
+            &Request::TcpForwardStop {
+                vsock_port: bad_vsock,
+            },
+            Error::Invalid,
+        );
+        let mut fwd_wire = encoded(&Request::TcpForwardStart {
+            vsock_port: 8080,
+            guest_port: 80,
+        });
+        // vsock_port is right after 4-byte length + 7-byte header = offset 11..15.
+        fwd_wire[11..15].copy_from_slice(&bad_vsock.to_be_bytes());
+        assert_eq!(read_frame::<Request>(&fwd_wire[..]), Err(Error::Invalid));
+    }
+    refuses_req(
+        &Request::TcpForwardStart {
+            vsock_port: 8080,
+            guest_port: 0,
+        },
+        Error::Invalid,
+    );
+    check(Request::TcpForwardStart {
+        vsock_port: 1024,
+        guest_port: 1,
+    });
+    check(Request::TcpForwardStart {
+        vsock_port: 65535,
+        guest_port: 65535,
+    });
+
+    // ContainerPsResult refuses invalid state strings and > 64 entries.
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerPsResult {
+                containers: vec![ContainerSummary {
+                    id: "bad".into(),
+                    pid: 1,
+                    state: "paused".into(),
+                    exit_code: 0,
+                    memory_current_bytes: 0,
+                }],
+            }
+        ),
+        Err(Error::Invalid)
+    );
+    let too_many: Vec<ContainerSummary> = (0..65)
+        .map(|i| ContainerSummary {
+            id: format!("c-{i}"),
+            pid: i + 1,
+            state: "running".into(),
+            exit_code: 0,
+            memory_current_bytes: 0,
+        })
+        .collect();
+    assert_eq!(
+        write_frame(
+            Vec::new(),
+            1,
+            true,
+            &Response::ContainerPsResult {
+                containers: too_many,
+            }
+        ),
+        Err(Error::Size)
+    );
+}
+

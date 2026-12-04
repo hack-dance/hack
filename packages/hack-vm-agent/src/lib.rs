@@ -6,12 +6,15 @@ pub mod daemon;
 pub mod fs_notify;
 pub mod jobs;
 pub mod memory;
+pub mod port_forward;
 pub mod power;
 pub mod sockets;
 pub mod system;
 
 use bootstrap::{BootstrapOps, OsBootstrap};
-use container::{ContainerOps, ContainerRunInput, OsContainerRuntime};
+use container::{
+    ContainerExecInput, ContainerOps, ContainerRunInput, ContainerStartInput, OsContainerRuntime,
+};
 use daemon::{DaemonManager, DaemonOps, OsDaemonOps};
 use fs_notify::{FsNotifyOps, OsFsNotify};
 use hack_vm_protocol::{
@@ -19,6 +22,7 @@ use hack_vm_protocol::{
     write_frame,
 };
 use jobs::Job;
+use port_forward::{OsPortForwardOps, PortForwardManager, PortForwardOps};
 use sockets::{OsSocketOps, SocketManager, SocketOps};
 use std::{
     collections::HashMap,
@@ -70,6 +74,7 @@ pub struct Agent {
     containers: Arc<dyn ContainerOps>,
     daemons: DaemonManager,
     sockets: SocketManager,
+    port_forwards: PortForwardManager,
     fs_notify: Arc<dyn FsNotifyOps>,
     mounts: Mutex<HashMap<String, PathBuf>>,
 }
@@ -79,7 +84,7 @@ impl Agent {
     ///
     /// Other v2 capability boundaries default to their production OS implementations and can
     /// be overridden with [`Self::with_bootstrap`], [`Self::with_containers`], [`Self::with_daemons`],
-    /// [`Self::with_sockets`], and [`Self::with_fs_notify`].
+    /// [`Self::with_sockets`], [`Self::with_port_forwards`], and [`Self::with_fs_notify`].
     pub fn new(
         boot: String,
         incarnation: String,
@@ -96,9 +101,10 @@ impl Agent {
             shutdown: AtomicBool::new(false),
             system,
             bootstrap: Arc::new(OsBootstrap),
-            containers: Arc::new(OsContainerRuntime),
+            containers: Arc::new(OsContainerRuntime::default()),
             daemons: DaemonManager::new(Arc::new(OsDaemonOps)),
             sockets: SocketManager::new(Arc::new(OsSocketOps)),
+            port_forwards: PortForwardManager::new(Arc::new(OsPortForwardOps)),
             fs_notify: Arc::new(OsFsNotify::new(proc_root)),
             mounts: Mutex::default(),
         }
@@ -125,6 +131,12 @@ impl Agent {
     /// Override the [`SocketOps`] boundary (for tests or non-Linux hosts).
     pub fn with_sockets(mut self, sockets: Arc<dyn SocketOps>) -> Self {
         self.sockets = SocketManager::new(sockets);
+        self
+    }
+
+    /// Override the [`PortForwardOps`] boundary (for tests or non-Linux hosts).
+    pub fn with_port_forwards(mut self, port_forwards: Arc<dyn PortForwardOps>) -> Self {
+        self.port_forwards = PortForwardManager::new(port_forwards);
         self
     }
 
@@ -155,8 +167,9 @@ impl Agent {
         self.shutdown.load(Ordering::Acquire)
     }
 
-    /// Mark the agent as shutting down, wake the job supervisor, tear down active socket
-    /// bridges and managed daemons, and invoke `SystemOps::on_shutdown`.
+    /// Mark the agent as shutting down, wake the job supervisor, tear down active port
+    /// forwarders, persistent containers, socket bridges, and managed daemons, and invoke
+    /// `SystemOps::on_shutdown`.
     pub fn trigger_shutdown(&self) {
         let already = {
             let _guard = self.jobs.lock().unwrap();
@@ -164,6 +177,8 @@ impl Agent {
         };
         self.work.notify_all();
         if !already {
+            self.port_forwards.stop_all();
+            self.containers.stop_all_containers();
             self.sockets.stop_all();
             self.daemons.stop_all();
             self.system.on_shutdown();
@@ -332,6 +347,78 @@ impl Agent {
                     },
                 );
             }
+            ContainerStart { .. } => {
+                let Request::ContainerStart {
+                    id,
+                    erofs_devices,
+                    argv,
+                    env,
+                    workdir,
+                    memory_max_mib,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_start(
+                    self.containers.as_ref(),
+                    ContainerStartInput {
+                        id,
+                        erofs_devices,
+                        argv,
+                        env,
+                        workdir,
+                        memory_max_mib,
+                    },
+                );
+            }
+            ContainerExec { .. } => {
+                let Request::ContainerExec {
+                    id,
+                    argv,
+                    env,
+                    workdir,
+                    timeout_ms,
+                    max_output_bytes,
+                } = req
+                else {
+                    unreachable!()
+                };
+                return container::handle_container_exec(
+                    self.containers.as_ref(),
+                    ContainerExecInput {
+                        id,
+                        argv,
+                        env,
+                        workdir,
+                        timeout_ms,
+                        max_output_bytes,
+                    },
+                );
+            }
+            ContainerPs {} => return container::handle_container_ps(self.containers.as_ref()),
+            ContainerFreeze { .. } => {
+                let Request::ContainerFreeze { id } = req else {
+                    unreachable!()
+                };
+                return container::handle_container_freeze(self.containers.as_ref(), id);
+            }
+            ContainerThaw { .. } => {
+                let Request::ContainerThaw { id } = req else {
+                    unreachable!()
+                };
+                return container::handle_container_thaw(self.containers.as_ref(), id);
+            }
+            ContainerStop { .. } => {
+                let Request::ContainerStop { id, grace_ms } = req else {
+                    unreachable!()
+                };
+                return container::handle_container_stop(self.containers.as_ref(), id, grace_ms);
+            }
+            TcpForwardStart {
+                vsock_port,
+                guest_port,
+            } => return self.port_forwards.start(*vsock_port, *guest_port),
+            TcpForwardStop { vsock_port } => return self.port_forwards.stop(*vsock_port),
             Hello { .. } => return Response::Invalid {},
             Start { handle, .. }
             | Inspect { handle }
@@ -944,8 +1031,40 @@ pub fn read_bounded_guest_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Best-effort early mount of `/proc`, `/sys`, `/sys/fs/cgroup`, `/dev`, `/run`, and `/tmp` when
-/// running as PID 1 (`/init`) inside a minimal Linux microVM rootfs.
+/// Best-effort bring-up of the Linux loopback interface (`lo`) with `IFF_UP | IFF_RUNNING`.
+///
+/// Setting `IFF_UP` on `lo` causes the Linux kernel (`inetdev_event`) to automatically
+/// configure `127.0.0.1/8`, enabling containers sharing the guest network namespace and
+/// `AF_VSOCK`-to-loopback TCP forwarders to communicate over `127.0.0.1`.
+#[cfg(target_os = "linux")]
+fn bring_up_loopback() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    // SAFETY: `socket(2)` creates a fresh AF_INET datagram socket for ioctl configuration.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return;
+    }
+    // SAFETY: `raw` is a valid newly created fd owned exclusively by `sock`.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::ifreq` is a C POD struct valid when zero-initialized.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    ifr.ifr_name[0] = b'l' as libc::c_char;
+    ifr.ifr_name[1] = b'o' as libc::c_char;
+
+    // SAFETY: `sock` is a valid AF_INET socket and `ifr` is a valid `libc::ifreq` buffer.
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &mut ifr) } == 0 {
+        // SAFETY: `ifr_ifru.ifru_flags` is active after `SIOCGIFFLAGS` succeeds.
+        unsafe {
+            ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as libc::c_short;
+            let _ = libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &ifr);
+        }
+    }
+}
+
+/// Best-effort early mount of `/proc`, `/sys`, `/sys/fs/cgroup`, `/dev`, `/run`, and `/tmp`,
+/// plus bringing up the loopback interface `lo`, when running as PID 1 (`/init`) inside a
+/// minimal Linux microVM rootfs.
 #[cfg(target_os = "linux")]
 pub fn mount_pid1_filesystems() {
     use std::ffi::CStr;
@@ -993,6 +1112,7 @@ pub fn mount_pid1_filesystems() {
     }
     let _ = fs::create_dir_all("/mnt");
     let _ = fs::create_dir_all("/etc");
+    bring_up_loopback();
 }
 
 /// No-op on non-Linux hosts.

@@ -252,6 +252,15 @@ impl Preview {
     }
 }
 
+/// Convert's or Undo's command for the terminal drawer, and a private
+/// directory it uses (the checked Docker plugin overlay its `DOCKER_CONFIG`
+/// points at), which the caller removes once the command has finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handoff {
+    pub spec: crate::terminal::CommandSpec,
+    pub cleanup: Option<std::path::PathBuf>,
+}
+
 /// Where `hack config adopt` records a conversion, relative to the
 /// checkout.
 pub const RECEIPT: &str = ".hack/.internal/legacy-compose-adoption-v1/receipt.json";

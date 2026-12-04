@@ -594,19 +594,38 @@ pub(crate) fn prepare_with(
     Ok(result)
 }
 
-/// Docker plugin discovery is safe to hand to a command that runs
-/// `docker compose` with the selected client config (Convert's preview and
-/// its terminal command): every plugin directory and plugin passes the same
-/// owner and ancestry rules Doctor uses. The check builds its overlay in a
-/// throwaway owner-only directory and removes it.
+/// Docker plugin discovery for a command that runs `docker compose` with
+/// the selected client config (Convert's preview and its terminal command),
+/// checked by the same owner and ancestry rules Doctor uses, with the result
+/// built in `private` (an owner-only directory the caller keeps for as long
+/// as the command runs). `Ok(Some(overlay))`: run with `DOCKER_CONFIG` set to
+/// that overlay, which holds the verified copies of plugins found under a
+/// directory another account could change (Docker Desktop or OrbStack under
+/// `/Applications`); the originals must not run. `Ok(None)`: the selected
+/// config is safe as it is.
 ///
 /// # Errors
-/// Why discovery isn't safe: a directory or plugin another account can
-/// change, or a selector Hack doesn't read.
-pub(crate) fn check_discovery(discovery: &Discovery) -> Result<(), String> {
+/// Why discovery isn't safe: a plugin refused, a directory another account
+/// can change, or a selector Hack doesn't read.
+pub(crate) fn checked_overlay(
+    discovery: &Discovery,
+    private: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let prepared = prepare(discovery, private)?;
+    if let Some(why) = prepared.refused.into_values().next() {
+        return Err(why);
+    }
+    Ok(prepared.config)
+}
+
+/// An owner-only scratch directory for [`checked_overlay`].
+///
+/// # Errors
+/// The directory couldn't be made.
+pub(crate) fn private_dir(purpose: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
-    let private = std::env::temp_dir().join(format!(
-        "hack-plugin-check-{}-{}",
+    let dir = std::env::temp_dir().join(format!(
+        "hack-{purpose}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -614,11 +633,9 @@ pub(crate) fn check_discovery(discovery: &Discovery) -> Result<(), String> {
     ));
     std::fs::DirBuilder::new()
         .mode(0o700)
-        .create(&private)
+        .create(&dir)
         .map_err(|e| format!("Could not check Docker's plugins: {e}"))?;
-    let prepared = prepare(discovery, &private);
-    let _ = std::fs::remove_dir_all(&private);
-    prepared?.refused.into_values().next().map_or(Ok(()), Err)
+    Ok(dir)
 }
 
 #[cfg(test)]

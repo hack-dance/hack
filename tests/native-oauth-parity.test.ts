@@ -329,7 +329,27 @@ test("the TS cross-check agrees with the compiler on the same-host, trim and bra
   if (!(sameHost.ok && sameHost.declared_workloads)) {
     throw new Error("fixture did not resolve");
   }
-  expect(sameHost.routing_resolution?.derived_oauth_alias).toBeUndefined();
+  // One host serves both: the alias is reported as the project origin and
+  // adds no second alias; it is still the OAuth origin.
+  expect(sameHost.routing_resolution?.derived_oauth_alias).toBe(
+    "https://acme-web.hack.gy"
+  );
+  expect(sameHost.routing_resolution?.aliases).toEqual({});
+  const shared = parseNativeRoutingResolution(sameHost.routing_resolution);
+  if (!shared) {
+    throw new Error("expected a resolution");
+  }
+  expect(
+    resolveNativeComposeOpenOrigin({ resolution: shared, prefer: "alias" })
+  ).toBe("https://acme-web.hack.gy");
+  const runtime = nativeAuthoredRuntimeMetadata({
+    projectName: "acme-web",
+    oauth: sameHost.plan.oauth,
+    declaredWorkloads: sameHost.declared_workloads,
+    routing: shared,
+    selection: { branch: null, httpsPort: null },
+  });
+  expect(runtime.web?.HACK_ALIAS_HOST).toBe("acme-web.hack.gy");
   expect(
     nativeRoutingSelectionMatches({
       plan: sameHost.plan as Record<string, unknown>,

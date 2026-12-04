@@ -325,7 +325,9 @@ As in v4, an enabled `oauth` derives the alias `oauth`: a `<p>.hack` or
 whatever the routing domain; or the host of a `routes.origin` without a port) maps to
 `https://<p>.hack.<tld>` (`tld` trimmed as JavaScript trims and Unicode-lowercased;
 `gy` by default or when it is not one label; no alias when the branch-qualified
-result is not a valid host, or when it equals the project origin). It is
+result is not a valid host). When the alias equals the project origin (a routing
+domain of `hack.gy`), one host serves both: it is still reported as
+`derived_oauth_alias` and used as the OAuth origin, but adds no second alias or route. It is
 branch-qualified like other hosts, with the same `.<branch>` suffix rule as routes
 under `dev_host` (a pinned `routes.origin` keeps its alias pinned), becomes
 `oauth_alias`, and is reported as `derived_oauth_alias`. Other hosts get no alias. A

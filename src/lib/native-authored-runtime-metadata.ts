@@ -4,6 +4,7 @@ import type { NativeDeclaredWorkloads } from "./native-env-plan-protocol.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
 import {
   aliasHostIsValid,
+  nativeOauthOrigin,
   oauthAliasHost,
   oauthTld,
 } from "./native-routing-plan-protocol.ts";
@@ -105,9 +106,7 @@ function serviceHosts(
  * these values below managed and authored env, so explicit values win there.
  */
 function routedOauthAliasHost(routing: NativeRoutingResolution): string | null {
-  return routing.oauth_alias === null
-    ? null
-    : originHost(routing.aliases[routing.oauth_alias]);
+  return originHost(nativeOauthOrigin(routing));
 }
 
 /** Without routing, v4 still derives the OAuth alias host from the dev host. */

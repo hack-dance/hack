@@ -663,6 +663,21 @@ function routingOriginsMatch(opts: {
   return true;
 }
 
+/**
+ * The OAuth origin a resolution selects: its `oauth_alias`, or a derived
+ * OAuth origin that is the project origin itself (one host serving both).
+ */
+export function nativeOauthOrigin(
+  resolution: NativeRoutingResolution
+): string | undefined {
+  if (resolution.oauth_alias !== null) {
+    return resolution.aliases[resolution.oauth_alias];
+  }
+  return resolution.derived_oauth_alias === resolution.project_origin
+    ? resolution.derived_oauth_alias
+    : undefined;
+}
+
 /** The alias name a derived OAuth alias takes, as in v4. */
 const DERIVED_OAUTH_ALIAS = "oauth";
 const DEFAULT_OAUTH_TLD = "gy";
@@ -676,7 +691,10 @@ function derivedOauthName(
   resolution: NativeRoutingResolution,
   plan?: Readonly<Record<string, unknown>>
 ): string | null {
-  if (resolution.derived_oauth_alias !== undefined) {
+  if (
+    resolution.derived_oauth_alias !== undefined &&
+    resolution.derived_oauth_alias !== resolution.project_origin
+  ) {
     return DERIVED_OAUTH_ALIAS;
   }
   const routes = plan?.routes;
@@ -698,7 +716,9 @@ function expectedAliases(opts: {
     isRecord(opts.routes) && isRecord(opts.routes.aliases)
       ? opts.routes.aliases
       : {};
-  return opts.resolution.derived_oauth_alias === undefined
+  // A derived origin equal to the project origin adds no second alias.
+  return opts.resolution.derived_oauth_alias === undefined ||
+    opts.resolution.derived_oauth_alias === opts.resolution.project_origin
     ? declared
     : {
         ...declared,
@@ -763,11 +783,9 @@ function derivedOauthAlias(opts: {
     !pinned && resolution.branch !== undefined ? `${resolution.branch}.` : "";
   const host = `${branch}${alias}`;
   const value = `https://${host}`;
-  // As the compiler: the final host must be valid, and an alias equal to the
-  // project origin is the same host, so nothing is derived.
-  return aliasHostIsValid(host) && value !== resolution.project_origin
-    ? value
-    : undefined;
+  // As the compiler: the final host must be valid. An alias equal to the
+  // project origin is still reported; it adds no second alias.
+  return aliasHostIsValid(host) ? value : undefined;
 }
 
 function oauthBaseHost(opts: {
@@ -853,10 +871,7 @@ function openSelectionMatches(
   ) {
     return false;
   }
-  const aliasOrigin =
-    resolution.oauth_alias === null
-      ? undefined
-      : resolution.aliases[resolution.oauth_alias];
+  const aliasOrigin = nativeOauthOrigin(resolution);
   const expectedOpen =
     resolution.open_preference === "dev"
       ? resolution.project_origin

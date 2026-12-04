@@ -106,11 +106,17 @@ export function resolveNativeComposeOpenOrigin(opts: {
   }
   const origin = route?.origin ?? opts.resolution.project_origin;
   const aliases = route?.aliases ?? opts.resolution.aliases;
-  const alias =
+  // A derived OAuth origin that is the project origin itself makes the
+  // route's own origin its OAuth origin (one host serving both).
+  const shared =
+    opts.resolution.oauth_alias === null &&
+    opts.resolution.derived_oauth_alias === opts.resolution.project_origin;
+  const declared =
     opts.resolution.oauth_alias &&
     Object.hasOwn(aliases, opts.resolution.oauth_alias)
       ? aliases[opts.resolution.oauth_alias]
       : undefined;
+  const alias = declared ?? (shared ? origin : undefined);
   const automaticRouteOrigin =
     alias && opts.resolution.open_preference !== "dev" ? alias : origin;
   const selected = preferredOrigin({

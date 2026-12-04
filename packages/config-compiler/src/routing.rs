@@ -735,10 +735,15 @@ pub(crate) fn resolve(
         branch: ctx.request.branch.as_deref(),
     });
     // An alias equal to the project origin (for example a routing domain of
-    // hack.gy) is the same host: nothing to derive.
-    let derived_oauth = derived_oauth.filter(|derived| derived.origin != project_origin);
+    // hack.gy) is the same host: it is reported and used as the OAuth host,
+    // but it adds no second alias or route claim.
     let derived_oauth_alias = derived_oauth.as_ref().map(|derived| derived.origin.clone());
-    if let Some(value) = &derived_oauth_alias {
+    let shared_oauth_origin = derived_oauth_alias
+        .as_ref()
+        .filter(|origin| **origin == project_origin)
+        .cloned();
+    let derived_oauth = derived_oauth.filter(|derived| derived.origin != project_origin);
+    if let Some(value) = derived_oauth.as_ref().map(|derived| &derived.origin) {
         if !bases.insert(value.clone()) {
             return Err(at(
                 &ctx.compiled.positions,
@@ -761,9 +766,12 @@ pub(crate) fn resolve(
                     .routes
                     .as_ref()
                     .is_some_and(|r| r.aliases.contains_key(DERIVED_OAUTH_ALIAS));
-            (derived_oauth_alias.is_some() || declared).then(|| DERIVED_OAUTH_ALIAS.to_owned())
+            (derived_oauth.is_some() || declared).then(|| DERIVED_OAUTH_ALIAS.to_owned())
         });
-    let selected_alias = oauth_alias.as_ref().and_then(|name| aliases.get(name));
+    let selected_alias = oauth_alias
+        .as_ref()
+        .and_then(|name| aliases.get(name))
+        .or(shared_oauth_origin.as_ref());
     let open_origin = match preference {
         OpenPreference::Alias => selected_alias.ok_or(preference_location)?.clone(),
         OpenPreference::Auto => selected_alias.unwrap_or(&project_origin).clone(),

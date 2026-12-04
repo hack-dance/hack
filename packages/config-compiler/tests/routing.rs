@@ -651,18 +651,24 @@ fn oauth_round_two_edges_same_host_js_trim_and_branch_length() {
     let mut p = project();
     p["oauth"] = json!({"enabled": true});
     p["routes"] = json!({"http":{"web":route("web","project")}});
-    // An alias equal to the project origin is the same host: no collision.
+    // An alias equal to the project origin is the same host: no collision,
+    // no second alias, but it is still the OAuth origin (open prefer alias).
     let mut r = request(&p);
     r["explicit_domain"] = json!("hack.gy");
     let out = result(&r);
+    let resolution = &out["routing_resolution"];
+    assert_eq!(resolution["project_origin"], "https://example.hack.gy");
+    assert_eq!(resolution["derived_oauth_alias"], "https://example.hack.gy");
+    assert_eq!(resolution["aliases"], json!({}));
+    assert_eq!(resolution["oauth_alias"], Value::Null);
+    let mut alias_pref = p.clone();
+    alias_pref["open"] = json!({"prefer": "alias"});
+    let mut ar = request(&alias_pref);
+    ar["explicit_domain"] = json!("hack.gy");
+    let out = result(&ar);
     assert_eq!(
-        out["routing_resolution"]["project_origin"],
-        "https://example.hack.gy"
-    );
-    assert!(
-        out["routing_resolution"]
-            .get("derived_oauth_alias")
-            .is_none()
+        out["routing_resolution"]["open_origin"], "https://example.hack.gy",
+        "{out}"
     );
     // ECMAScript trim: U+FEFF is trimmed, U+0085 is not (so it falls back).
     for (tld, alias) in [

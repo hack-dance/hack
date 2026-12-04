@@ -2,7 +2,11 @@
 //! `hack.config.json`, services and routes in `docker-compose.yml`).
 //!
 //! Preview first, nothing written: `hack config import --dry-run` maps the
-//! files and `hack config adopt --dry-run` checks the exact conversion.
+//! files and `hack config adopt --dry-run --stop` checks the exact
+//! conversion, which alone decides whether Convert may run (see
+//! `config_edit::convert::Preview`). Converting moves `docker-compose.yml`
+//! and `hack.config.json` into Hack's keeping (`.hack/.internal`) and writes
+//! `.hack/hack.project.json`.
 //! Convert runs `hack config adopt --stop` in the terminal drawer, where the
 //! user sees each step; Undo runs `hack config adopt --rollback`. The app
 //! never writes either file itself, and never offers a partial conversion:
@@ -60,15 +64,15 @@ const TODAY_AND_AFTER: [(&str, &str, &str); 4] = [
     (
         "Files you edit",
         "hack.config.json and docker-compose.yml",
-        "hack.config.json",
+        "hack.project.json",
     ),
     (
         "Services and routes",
         "docker-compose.yml",
-        "hack.config.json",
+        "hack.project.json",
     ),
-    ("Lifecycle", "hack.config.json", "hack.config.json"),
-    ("New services", "docker-compose.yml", "hack.config.json"),
+    ("Settings", "hack.config.json", "hack.project.json"),
+    ("New services", "docker-compose.yml", "hack.project.json"),
 ];
 
 impl HackApp {
@@ -152,7 +156,7 @@ impl HackApp {
                     if ok {
                         Ok(())
                     } else if undo {
-                        Err("Undo didn't finish. Nothing else was changed.".into())
+                        Err("Undo didn't run. Nothing else was changed.".into())
                     } else {
                         Err("Convert didn't finish. The CLI keeps the originals.".into())
                     },
@@ -173,7 +177,7 @@ impl HackApp {
                     (true, true) => Flow::Closed,
                     (false, _) => {
                         pane.error = Some(if undo {
-                            "Undo didn't finish. The terminal shows which step failed.".into()
+                            "Undo didn't run. It needs the project stopped, and hack.project.json unchanged since converting; after an edit or a Save there, Hack can't put the originals back itself (they stay in .hack/.internal/legacy-compose-adoption-v1).".into()
                         } else {
                             "Convert didn't finish. The terminal shows which step failed; nothing was switched unless it says so.".into()
                         });
@@ -356,15 +360,15 @@ impl HackApp {
                 body = body
                     .child(head(&format!("Converted {}", short_time(*at)), ui))
                     .child(muted(
-                        "hack.config.json now holds services and routes too. Edit them in Config or Source.",
+                        "The project's config is now .hack/hack.project.json: services, storage and settings in one file. Edit it in Config or Source.",
                         ui,
                     ))
                     .child(muted(
-                        "Hack keeps the original files, so Undo can put them back.",
+                        "docker-compose.yml and hack.config.json are kept by Hack, unchanged, so Undo can put them back.",
                         ui,
                     ))
                     .child(muted(
-                        format!("{instance} was stopped to convert. Start it again from the header."),
+                        format!("{instance} was stopped to convert, with its containers and data kept. Start it again from the header."),
                         ui,
                     ))
                     .child(
@@ -388,7 +392,7 @@ impl HackApp {
                             ),
                     )
                     .child(muted(
-                        "Undo puts the original files back. Edits made to hack.config.json since converting aren't kept, so copy any you want first.",
+                        "Undo needs the project stopped, and works only while hack.project.json is unchanged since converting: after an edit or a Save there, Hack can't put the originals back itself.",
                         ui,
                     ));
             }
@@ -396,10 +400,15 @@ impl HackApp {
                 body = body
                     .child(head("Convert to Hack config", ui))
                     .child(muted("Preview: nothing has been written.", ui));
-                body = match &preview.mapping {
-                    Err(message) => body.child(error_line(message.clone(), ui)),
-                    Ok(report) => body.child(self.mapping_table(&convert::rows(report), ui, cx)),
+                body = match preview.table() {
+                    Some(report) => body.child(self.mapping_table(&convert::rows(report), ui, cx)),
+                    None => body,
                 };
+                if let Err(message) = &preview.mapping
+                    && !preview.ready()
+                {
+                    body = body.child(error_line(message.clone(), ui));
+                }
                 let blockers = blocker_lines(preview);
                 if !blockers.is_empty() {
                     let mut panel = div()
@@ -431,9 +440,7 @@ impl HackApp {
                         .child(
                             muted(
                                 if ready {
-                                    format!(
-                                        "Hack stops {instance}, switches the files and keeps the originals. You start it again after."
-                                    )
+                                    stop_line(&instance, preview.summary())
                                 } else {
                                     "Nothing was changed.".to_owned()
                                 },
@@ -444,35 +451,55 @@ impl HackApp {
                         )
                         .when(!ready, |row| {
                             row.child(
-                                action_button("config-convert-check", Glyph::Restart, "Check again", true, ui)
-                                    .w(PAIRED_W)
-                                    .justify_center()
-                                    .on_click(cx.listener(|app, _, _, cx| app.preview_convert(cx))),
+                                action_button(
+                                    "config-convert-check",
+                                    Glyph::Restart,
+                                    "Check again",
+                                    true,
+                                    ui,
+                                )
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| app.preview_convert(cx))),
                             )
                         })
                         .child(
-                            action_button("config-convert-cancel", Glyph::Close, "Cancel", true, ui)
-                                .w(PAIRED_W)
-                                .justify_center()
-                                .on_click(cx.listener(|app, _, _, cx| app.close_convert(cx))),
+                            action_button(
+                                "config-convert-cancel",
+                                Glyph::Close,
+                                "Cancel",
+                                true,
+                                ui,
+                            )
+                            .w(PAIRED_W)
+                            .justify_center()
+                            .on_click(cx.listener(|app, _, _, cx| app.close_convert(cx))),
                         )
                         // Convert runs in the terminal drawer, which every
                         // macOS build has; screenshots show that build.
-                        .child(if ready && (cfg!(hack_terminal) || cfg!(feature = "screenshots")) {
-                            primary_button("config-convert-run", Glyph::Check, "Convert", ui)
+                        .child(
+                            if ready && (cfg!(hack_terminal) || cfg!(feature = "screenshots")) {
+                                primary_button("config-convert-run", Glyph::Check, "Convert", ui)
+                                    .w(PAIRED_W)
+                                    .justify_center()
+                                    .on_click(cx.listener(|_app, _, _window, _cx| {
+                                        #[cfg(hack_terminal)]
+                                        _app.run_convert(false, _window, _cx);
+                                    }))
+                                    .into_any_element()
+                            } else {
+                                action_button(
+                                    "config-convert-run",
+                                    Glyph::Check,
+                                    "Convert",
+                                    false,
+                                    ui,
+                                )
                                 .w(PAIRED_W)
                                 .justify_center()
-                                .on_click(cx.listener(|_app, _, _window, _cx| {
-                                    #[cfg(hack_terminal)]
-                                    _app.run_convert(false, _window, _cx);
-                                }))
                                 .into_any_element()
-                        } else {
-                            action_button("config-convert-run", Glyph::Check, "Convert", false, ui)
-                                .w(PAIRED_W)
-                                .justify_center()
-                                .into_any_element()
-                        }),
+                            },
+                        ),
                 );
             }
         }
@@ -480,7 +507,7 @@ impl HackApp {
             .into_any_element()
     }
 
-    /// "What maps where": Today, where it goes in hack.config.json, and
+    /// "What maps where": Today, where it goes in hack.project.json, and
     /// whether it converts, with a link to the line of anything refused.
     fn mapping_table(&self, rows: &[Row], ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
         let mut table = div().flex().flex_col().child(
@@ -490,7 +517,7 @@ impl HackApp {
                 .pb(space::S2)
                 .hairline_b(ui.p.border)
                 .child(muted("Today", ui).flex_1().min_w_0())
-                .child(muted("Becomes in hack.config.json", ui).flex_1().min_w_0())
+                .child(muted("Becomes in hack.project.json", ui).flex_1().min_w_0())
                 .child(muted("Status", ui).w(px(220.))),
         );
         if rows.is_empty() {
@@ -572,19 +599,33 @@ impl HackApp {
     }
 }
 
+/// What Convert does, with the conversion check's counts: "Hack stops 2
+/// containers of feature-search, keeps 1 volume and its data, …".
+fn stop_line(instance: &str, summary: Option<convert::Summary>) -> String {
+    let plural = |n: u64, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    match summary {
+        Some(summary) => format!(
+            "Hack {}keeps {} and its data, moves docker-compose.yml and hack.config.json into its keeping and writes hack.project.json. You start {instance} again after.",
+            if summary.stops && summary.containers > 0 {
+                format!(
+                    "stops {} of {instance}, ",
+                    plural(summary.containers, "container")
+                )
+            } else {
+                String::new()
+            },
+            plural(summary.volumes, "volume"),
+        ),
+        None => format!(
+            "Hack stops {instance}, moves docker-compose.yml and hack.config.json into its keeping and writes hack.project.json. You start it again after."
+        ),
+    }
+}
+
 /// Each distinct cause once, with where it is: "docker-compose.yml line 7:
 /// Hack config has no place for this yet…".
 fn blocker_lines(preview: &Preview) -> Vec<String> {
-    let mut fields: Vec<convert::Field> = match &preview.mapping {
-        Ok(report) => report
-            .fields
-            .iter()
-            .filter(|field| field.status == Status::Refused)
-            .cloned()
-            .collect(),
-        Err(_) => Vec::new(),
-    };
-    fields.extend(preview.conversion_blockers());
+    let fields = preview.blockers();
     let mut seen: Vec<&str> = Vec::new();
     let mut lines = Vec::new();
     for field in &fields {
@@ -592,12 +633,17 @@ fn blocker_lines(preview: &Preview) -> Vec<String> {
             continue;
         }
         seen.push(&field.code);
-        lines.push(format!(
-            "{} line {}: {}",
-            field.document.file(),
-            field.line,
+        // A refusal of the whole project has no place in a file.
+        lines.push(if field.pointer.is_empty() {
             convert::blocker_message(&field.code)
-        ));
+        } else {
+            format!(
+                "{} line {}: {}",
+                field.document.file(),
+                field.line,
+                convert::blocker_message(&field.code)
+            )
+        });
     }
     lines
 }
@@ -605,7 +651,46 @@ fn blocker_lines(preview: &Preview) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hack_desktop_core::config_edit::convert::parse;
+    use hack_desktop_core::config_edit::convert::{parse, parse_adoption};
+
+    /// Real CLI output (`core/tests/fixtures/convert/README.md`).
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../../core/tests/fixtures/convert/", $name))
+        };
+    }
+
+    #[test]
+    fn real_previews_read_as_the_user_should_see_them() {
+        // A project with a route and no adoptable instance: the routes and
+        // networks are named with their lines, and the whole-project
+        // refusal says what conversion needs, with no line.
+        let blocked = Preview {
+            mapping: parse(fixture!("import-route-refused.json")),
+            conversion: Some(parse_adoption(fixture!("adopt-dry-no-instance.json"))),
+        };
+        let lines = blocker_lines(&blocked);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("docker-compose.yml line 6:"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Hack can't convert this project"))
+        );
+        // The adoptable shape, running: Convert is on and says what it does.
+        let ready = Preview {
+            mapping: parse(fixture!("import-volumes-refused.json")),
+            conversion: Some(parse_adoption(fixture!("adopt-dry-stop-ready.json"))),
+        };
+        assert!(ready.ready() && blocker_lines(&ready).is_empty());
+        assert_eq!(
+            stop_line("main", ready.summary()),
+            "Hack stops 2 containers of main, keeps 1 volume and its data, moves docker-compose.yml and hack.config.json into its keeping and writes hack.project.json. You start main again after."
+        );
+    }
 
     #[test]
     fn each_cause_is_listed_once_with_where_it_is() {

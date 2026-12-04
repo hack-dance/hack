@@ -3036,14 +3036,14 @@ impl Source for LiveSource {
             read(&stdout).map_err(|_| convert::cli_error(&stdout))
         };
         let mapping = ask(&["config", "import", "--dry-run"], convert::parse);
-        // The same adoption Convert runs: with --stop, so running original
-        // containers are planned to stop rather than refused.
-        let conversion = matches!(&mapping, Ok(report) if report.complete).then(|| {
-            ask(
-                &["config", "adopt", "--dry-run", "--stop"],
-                convert::parse_adoption,
-            )
-        });
+        // The same adoption Convert runs, with --stop so running original
+        // containers are planned to stop rather than refused. Always asked:
+        // the import preview refuses named volumes, which adoption needs,
+        // so it can't gate this (`config_edit::convert::Preview`).
+        let conversion = Some(ask(
+            &["config", "adopt", "--dry-run", "--stop"],
+            convert::parse_adoption,
+        ));
         Preview {
             mapping,
             conversion,

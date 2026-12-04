@@ -71,6 +71,19 @@ pub struct Report {
     /// Every field converts: the CLI would convert the project.
     pub complete: bool,
     pub fields: Vec<Field>,
+    /// What the adoption would act on (`adopt --dry-run` only, once it
+    /// could look at the instance).
+    pub summary: Option<Summary>,
+}
+
+/// `adopt --dry-run`'s counts: `{ "containers": 2, "volumes": 1, "stop":
+/// "requested" }` beside the fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Summary {
+    pub containers: u64,
+    pub volumes: u64,
+    /// The adoption stops the original containers first (`--stop`).
+    pub stops: bool,
 }
 
 /// Read the CLI's JSON report. Unknown documents or statuses are refused
@@ -147,38 +160,94 @@ fn report_fields(value: &Value) -> Result<Report, String> {
     }
     // A report that says complete while refusing a field is not complete.
     let complete = complete && fields.iter().all(|field| field.status != Status::Refused);
-    Ok(Report { complete, fields })
+    let summary = match (
+        value.get("containers").and_then(Value::as_u64),
+        value.get("volumes").and_then(Value::as_u64),
+    ) {
+        (Some(containers), Some(volumes)) => Some(Summary {
+            containers,
+            volumes,
+            stops: value.get("stop").and_then(Value::as_str) == Some("requested"),
+        }),
+        _ => None,
+    };
+    Ok(Report {
+        complete,
+        fields,
+        summary,
+    })
 }
 
 /// A conversion preview: how the files map, and whether the CLI would
 /// convert this project now.
+///
+/// The two CLI previews don't agree (seen in real runs, see
+/// `tests/fixtures/convert`): import refuses named volumes, which adoption
+/// requires, and adoption refuses `dev_host`, which import maps. Only the
+/// adoption preview checks the exact operation Convert runs, so it alone
+/// decides whether Convert may run, and its fields are the table whenever it
+/// could look at the project. Import's fields explain a project adoption
+/// couldn't look at (no adoptable instance).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preview {
     /// `hack config import --dry-run`: every field and how it maps.
     pub mapping: Result<Report, String>,
-    /// `hack config adopt --dry-run`, asked only once the mapping is
-    /// complete: the exact conversion, with the instance and its data.
+    /// `hack config adopt --dry-run --stop`: the exact conversion, with the
+    /// instance and its data. Always asked.
     pub conversion: Option<Result<Report, String>>,
 }
 
 impl Preview {
-    /// Convert may run: both the mapping and the conversion check pass.
+    /// Convert may run: the exact conversion's preview is complete.
     pub fn ready(&self) -> bool {
-        matches!(&self.mapping, Ok(report) if report.complete)
-            && matches!(&self.conversion, Some(Ok(report)) if report.complete)
+        matches!(&self.conversion, Some(Ok(report)) if report.complete)
     }
 
-    /// Refused fields from the conversion check that the mapping didn't
-    /// already list (an instance or data problem, say).
-    pub fn conversion_blockers(&self) -> Vec<Field> {
-        match &self.conversion {
-            Some(Ok(report)) => report
+    /// The report "What maps where" shows: the adoption's, once it mapped
+    /// fields (not only a whole-project refusal); else the import's.
+    pub fn table(&self) -> Option<&Report> {
+        match (&self.conversion, &self.mapping) {
+            (Some(Ok(conversion)), _)
+                if conversion
+                    .fields
+                    .iter()
+                    .any(|field| !field.pointer.is_empty()) =>
+            {
+                Some(conversion)
+            }
+            (_, Ok(mapping)) => Some(mapping),
+            (Some(Ok(conversion)), Err(_)) => Some(conversion),
+            _ => None,
+        }
+    }
+
+    /// What's in the way: the table's refused fields, then any refusal of
+    /// the whole project by the conversion check (no instance, containers
+    /// that must stop).
+    pub fn blockers(&self) -> Vec<Field> {
+        let refused = |report: &Report| -> Vec<Field> {
+            report
                 .fields
                 .iter()
                 .filter(|field| field.status == Status::Refused)
                 .cloned()
-                .collect(),
-            _ => Vec::new(),
+                .collect()
+        };
+        let table = self.table();
+        let mut fields = table.map(refused).unwrap_or_default();
+        if let Some(Ok(conversion)) = &self.conversion
+            && table != Some(conversion)
+        {
+            fields.extend(refused(conversion));
+        }
+        fields
+    }
+
+    /// The adoption's counts, when it's ready.
+    pub fn summary(&self) -> Option<Summary> {
+        match &self.conversion {
+            Some(Ok(report)) if report.complete => report.summary,
+            _ => None,
         }
     }
 }
@@ -287,6 +356,18 @@ pub fn blocker_message(code: &str) -> String {
         "unsupported_yaml_reference" | "unsupported_yaml_directive" => {
             "YAML anchors, aliases and directives aren't converted. Write the values out.".into()
         }
+        "unsafe_changed_or_unavailable_binding" => {
+            "Hack can't convert this project as it is now. Conversion needs the project started once with hack up (Compose), a project folder only you can write, and no dev_host in hack.config.json. Fix what applies, then check again.".into()
+        }
+        "original_containers_must_be_stopped" => {
+            "The project is running. Converting stops it first.".into()
+        }
+        "explicit_identity_and_owned_storage_required" => {
+            "Conversion keeps each service's data in a named volume. Add one in docker-compose.yml, then check again.".into()
+        }
+        "explicit_retained_routing_required" | "one_shot_label_contract_unsupported" => {
+            "Routes and labels in docker-compose.yml aren't converted yet.".into()
+        }
         "generated_env_override_holds_values" => {
             "An older Hack wrote env values into a generated file. Run hack up once, then check again.".into()
         }
@@ -346,6 +427,103 @@ mod tests {
         assert_eq!(api.blocker.as_ref().map(|field| field.line), Some(7));
         assert!(blocker_message("unsupported_field").starts_with("Hack config has no place"));
         assert_eq!(blocker_message("odd_new_code"), "Odd new code.");
+    }
+
+    /// Real CLI output (`tests/fixtures/convert/README.md`).
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../tests/fixtures/convert/", $name))
+        };
+    }
+
+    fn preview(import: &str, adopt: &str) -> Preview {
+        Preview {
+            mapping: parse(import),
+            conversion: Some(parse_adoption(adopt)),
+        }
+    }
+
+    #[test]
+    fn real_previews_of_a_project_with_a_route_name_each_refusal() {
+        let report = parse(fixture!("import-route-refused.json")).unwrap();
+        assert!(!report.complete);
+        let rows = rows(&report);
+        let web = rows
+            .iter()
+            .find(|row| row.document == Document::Compose && row.label == "service web")
+            .unwrap();
+        assert_eq!(web.status, Status::Refused);
+        assert_eq!(web.blocker.as_ref().map(|field| field.line), Some(6));
+        // Without an adoptable instance the adoption refuses the whole
+        // project: the import's fields stay the table.
+        let preview = preview(
+            fixture!("import-route-refused.json"),
+            fixture!("adopt-dry-no-instance.json"),
+        );
+        assert!(!preview.ready());
+        assert_eq!(preview.table(), preview.mapping.as_ref().ok());
+        let codes: Vec<String> = preview
+            .blockers()
+            .into_iter()
+            .map(|field| field.code)
+            .collect();
+        assert!(codes.contains(&"unsupported_network_policy".to_owned()));
+        assert!(codes.contains(&"unsafe_changed_or_unavailable_binding".to_owned()));
+        assert!(blocker_message("unsafe_changed_or_unavailable_binding").contains("hack up"));
+    }
+
+    #[test]
+    fn the_adoption_preview_decides_even_when_import_refuses_volumes() {
+        // The one shape adoption takes (a named volume) is refused by the
+        // import preview: Convert must still turn on.
+        let preview = preview(
+            fixture!("import-volumes-refused.json"),
+            fixture!("adopt-dry-stop-ready.json"),
+        );
+        assert!(!preview.mapping.as_ref().unwrap().complete);
+        assert!(preview.ready());
+        assert_eq!(
+            preview.table(),
+            preview.conversion.as_ref().unwrap().as_ref().ok()
+        );
+        assert!(preview.blockers().is_empty());
+        assert_eq!(
+            preview.summary(),
+            Some(Summary {
+                containers: 2,
+                volumes: 1,
+                stops: true
+            })
+        );
+        assert!(
+            rows(preview.table().unwrap())
+                .iter()
+                .any(|row| row.label == "volume site" && row.target.as_deref() == Some("/storage"))
+        );
+    }
+
+    #[test]
+    fn a_running_project_needs_stop_and_a_complete_import_is_not_enough() {
+        let running = preview(
+            fixture!("import-volumes-refused.json"),
+            fixture!("adopt-dry-running-without-stop.json"),
+        );
+        assert!(!running.ready());
+        assert!(
+            running
+                .blockers()
+                .iter()
+                .any(|field| field.code == "original_containers_must_be_stopped")
+        );
+        // Import maps everything, but there's nothing adoptable (dev_host,
+        // no volume): still no Convert.
+        let mapped = preview(
+            fixture!("import-complete.json"),
+            fixture!("adopt-dry-no-instance.json"),
+        );
+        assert!(mapped.mapping.as_ref().unwrap().complete && !mapped.ready());
+        // The import reader refuses the adoption's shape (no version).
+        assert!(parse(fixture!("adopt-dry-stop-ready.json")).is_err());
     }
 
     #[test]

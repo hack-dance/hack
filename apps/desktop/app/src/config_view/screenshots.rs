@@ -164,20 +164,6 @@ const SETTINGS: &str = r#"{
 }
 "#;
 
-/// What the CLI's import preview says about LEGACY and its Compose file:
-/// two services map, and api's published port can't convert yet.
-const CONVERT_BLOCKED: &str = r#"{
-  "report_version": 1, "complete": false, "adoption": "not_performed",
-  "fields": [
-    { "document": "config", "pointer": "/name", "line": 2, "column": 3, "status": "exact", "code": "exact", "target": "/name" },
-    { "document": "config", "pointer": "/lifecycle", "line": 5, "column": 3, "status": "normalized", "code": "lifecycle_host_steps", "target": "/host" },
-    { "document": "compose", "pointer": "/services/api/image", "line": 3, "column": 5, "status": "exact", "code": "exact", "target": "/services/api/image" },
-    { "document": "compose", "pointer": "/services/api/ports/0", "line": 6, "column": 9, "status": "refused", "code": "unsupported_field" },
-    { "document": "compose", "pointer": "/services/web/image", "line": 8, "column": 5, "status": "exact", "code": "exact", "target": "/services/web/image" },
-    { "document": "compose", "pointer": "/services/web/depends_on", "line": 9, "column": 5, "status": "normalized", "code": "depends_on_started", "target": "/services/web/depends_on" }
-  ]
-}"#;
-
 /// A Compose file a legacy project still has, opened from Files.
 const COMPOSE: &str = "services:\n  api:\n    image: ghcr.io/storefront/api:dev\n    ports:\n      - \"3000\"\n  web:\n    image: ghcr.io/storefront/web:dev\n    depends_on:\n      - api\n";
 
@@ -219,27 +205,24 @@ fn setup(
         return;
     }
     if let Some(state) = frame.strip_prefix("config-convert-") {
-        use hack_desktop_core::config_edit::convert::{Preview, parse};
+        // Real CLI output, captured from scratch projects
+        // (`core/tests/fixtures/convert`).
+        use hack_desktop_core::config_edit::convert::{Preview, parse, parse_adoption};
+        macro_rules! fixture {
+            ($name:literal) => {
+                include_str!(concat!("../../../core/tests/fixtures/convert/", $name))
+            };
+        }
         install(app, buffer(LEGACY));
         app.config.section = Section::Overview;
-        let blocked = parse(CONVERT_BLOCKED).expect("fixture report");
-        let ready = parse(
-            &CONVERT_BLOCKED
-                .replace(r#""complete": false"#, r#""complete": true"#)
-                .replace(
-                    r#""status": "refused", "code": "unsupported_field""#,
-                    r#""status": "normalized", "code": "port_as_route", "target": "/routes/http/api""#,
-                ),
-        )
-        .expect("fixture report");
         app.config.convert = match state {
             "blocked" => super::convert::Flow::Preview(Preview {
-                mapping: Ok(blocked),
-                conversion: None,
+                mapping: parse(fixture!("import-route-refused.json")),
+                conversion: Some(parse_adoption(fixture!("adopt-dry-no-instance.json"))),
             }),
             "ready" => super::convert::Flow::Preview(Preview {
-                mapping: Ok(ready.clone()),
-                conversion: Some(Ok(ready)),
+                mapping: parse(fixture!("import-volumes-refused.json")),
+                conversion: Some(parse_adoption(fixture!("adopt-dry-stop-ready.json"))),
             }),
             "done" => super::convert::Flow::Done {
                 at: SystemTime::now(),

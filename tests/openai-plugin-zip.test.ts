@@ -9,6 +9,7 @@ import {
   parseZipEntries,
 } from "../scripts/build-openai-plugin-zip.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 const repoRoot = join(import.meta.dir, "..");
 
@@ -57,9 +58,10 @@ test("OpenAI submission ZIP is deterministic, versioned from package.json, and c
 
   // Verify the archive with the system unzip utility when present.
   if (Bun.which("unzip")) {
-    const verify = Bun.spawnSync(["unzip", "-t", firstOut], {
+    const verify = spawnSyncBounded(["unzip", "-t", firstOut], {
       stdout: "pipe",
       stderr: "pipe",
+      timeout: 10_000,
     });
     expect(
       verify.exitCode,

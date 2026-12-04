@@ -358,7 +358,9 @@ export async function runSecretSourceProgram(opts: {
       reading,
       Bun.sleep(DRAIN_GRACE_MS).then(() => pipeHeld),
     ]);
-    if (read === pipeHeld) {
+    // Output counts only when the pipe closed by itself.
+    const output = typeof read === "symbol" ? null : read;
+    if (typeof read === "symbol") {
       drain.abort();
       await reading;
     }
@@ -371,15 +373,14 @@ export async function runSecretSourceProgram(opts: {
     }
     if (
       stopped === "cancelled" ||
-      read === pipeHeld ||
-      read === null ||
+      output === null ||
       !settled ||
       child.exitCode !== 0 ||
       child.signalCode
     ) {
       return { ok: false, code: "failed" };
     }
-    return { ok: true, output: read };
+    return { ok: true, output };
   } finally {
     clearTimeout(deadlineTimer);
     clearTimeout(killTimer);

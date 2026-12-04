@@ -230,7 +230,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Stage qualified CLI downloads
-        if: ${{ inputs.channel != 'stable-dry-run' }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: |
@@ -238,12 +237,43 @@ jobs:
           mkdir "$RUNNER_TEMP/cli"
           cp dist/release/hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.channel != 'stable-dry-run' }}
         with:
           name: stable-cli-${{ matrix.os }}
           path: ${{ runner.temp }}/cli/
           if-no-files-found: error
           compression-level: 0
+          # 0 keeps the repository default for a real release.
+          retention-days: ${{ inputs.channel == 'stable-dry-run' && 7 || 0 }}
+
+  dry-run-release-assets:
+    # The same download, render and check steps as create-release, on the
+    # dry-run archives. Nothing is published and no write permission is held.
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'stable-dry-run' }}
+    needs: [plan-stable, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-stable.outputs.revision }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: stable-cli-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/cli
+      - name: Pin every archive digest in the installers and the checksum asset
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/stable-download.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
+      - name: Check the folder a release would publish
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/check-stable-release-assets.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
 
   create-release:
     if: ${{ github.event_name == 'push' || inputs.channel == 'stable' }}
@@ -276,6 +306,10 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun scripts/installer/stable-download.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
+      - name: Check the folder this release publishes
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/check-stable-release-assets.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan-stable.outputs.tag }}

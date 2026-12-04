@@ -15,6 +15,21 @@ Docker Compose v2. Stable releases publish Linux x86_64 and arm64 archives;
 command. The runs recorded below used a `hack` built from source before those
 archives were published, and have not been repeated with them.
 
+## Container images and Dev Container Feature
+
+v5 publishes multi-arch (`linux/amd64`, `linux/arm64`) OCI artifacts from
+releases:
+
+| Artifact | Prerelease tag (`next`) | Stable tag (v5.0.0+) | What is inside |
+| --- | --- | --- | --- |
+| Runtime image | `ghcr.io/hack-dance/hack:next` (and `hackdance/hack:next`) | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
+| Slim image | `ghcr.io/hack-dance/hack:next-slim` (and `hackdance/hack:next-slim`) | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
+| Dev Container Feature | `ghcr.io/hack-dance/hack/features/hack:1` (`"version": "next"`) | `"version": "latest"` or `"5.x"` | Checksum-verified `hack` install for glibc Linux (`x86_64`, `arm64`) dev containers. |
+
+Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote
+image. Use `:next` / `:next-slim` (or pin a specific `5.0.0-next.N` tag) for v5
+prereleases.
+
 ## Pick your environment
 
 Each page says at the top whether it was run, when, and with which build.
@@ -22,7 +37,7 @@ Each page says at the top whether it was run, when, and with which build.
 | Environment | Status | Page |
 | --- | --- | --- |
 | Any Linux machine with Docker | Verified 2026-11-19 (`next` at `6447491b33`) | [Any Linux machine with Docker](cloud-linux-docker.md) |
-| Dev containers (local) | Verified 2026-11-19 (`next` at `6447491b33`) | [Codespaces and dev containers](cloud-dev-containers.md) |
+| Dev containers (local) | Verified 2026-11-19 (`next` at `6447491b33`, source build); Feature tested locally 2026-12-04 | [Codespaces and dev containers](cloud-dev-containers.md) |
 | GitHub Codespaces | Not run yet | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Not run yet | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Not run yet | [Cursor cloud agents](cloud-cursor.md) |
@@ -117,7 +132,7 @@ When something is missing, it stops with one line that says what and what to do
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. An environment that cannot run a container engine cannot start the project with Hack. |
+| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. Where no container engine can run, `hack up` cannot start the project, but `hack env exec --service <service> -- <command>` still runs host commands with the project's env (see [Codex cloud](cloud-codex.md)). |
 | `E_PERMISSION` "Permission denied connecting to the Docker engine…" | Docker runs, but this user cannot open its socket. | Add the user to the `docker` group and start a new login session, or select a usable engine with `docker context use`. |
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |

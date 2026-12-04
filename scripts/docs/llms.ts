@@ -1,0 +1,928 @@
+export const SITE_ORIGIN = "https://hack.foo";
+
+const headingPattern = /^#\s+(.+)$/m;
+export const inlineLinkPattern =
+  /(!?\[(?:[^[\]\n]|\n(?![ \t]*\n)|\[[^[\]\n]*\])*\]\([ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|[^\s)]+)((?:[^)\n]|\n(?![ \t]*\n))*\))/g;
+export const definitionLinkPattern =
+  /^([ \t]{0,3}(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*\[[^\]\n]+\]:[ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|\S+)(.*)$/gm;
+const autolinkPattern = /(<)(https:\/\/hack\.foo\/[^>\s]+)(>)/g;
+
+const docTargetPattern =
+  /^(?:https:\/\/hack\.foo)?(\/docs\/(?:v4|v5)(?:\.md\/?|\/[^?#\s)>]*)?)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
+const llmsTargetPattern =
+  /^(?:https:\/\/hack\.foo)?(\/(?:v4|v5)\/llms(?:-full)?\.txt)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
+const fenceOpenPattern =
+  /^([ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
+const atxHeadingPattern = /^[ \t]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const setextUnderlinePattern = /^[ \t]{0,3}(?:=+|-+)[ \t]*$/;
+const nonSetextParagraphLinePattern =
+  /^[ \t]*(?:$|>|#{1,6}(?:[ \t]|$)|(?:[-*+]|\d+[.)])[ \t]|\[[^\]\n]+\]:[ \t]|(?:[-*_][ \t]*){3,}$)/;
+const customHeadingIdPattern = /\s*\[#([^\]]+)\]\s*$/;
+
+export interface LlmsPageEntry {
+  readonly slug: string;
+  readonly title: string;
+  readonly text: string;
+}
+
+export interface MarkdownDocumentSource {
+  readonly revision: string;
+  readonly label: string;
+  readonly file: string;
+  readonly explicit: boolean;
+}
+
+export interface MarkdownDocumentInput {
+  readonly title: string;
+  readonly file: string;
+  readonly text: string;
+  readonly source: MarkdownDocumentSource;
+}
+
+export interface MarkdownBlock {
+  readonly text: string;
+  readonly fenced: boolean;
+}
+
+interface ActiveFence {
+  readonly quoteDepth: number;
+  readonly listContentIndent: number;
+  readonly char: "`" | "~";
+  readonly length: number;
+}
+
+const listItemPrefixPattern = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)/;
+
+function columnWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    width += ch === "\t" ? 4 - (width % 4) : 1;
+  }
+  return width;
+}
+
+function leadingIndentWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    if (ch === " ") {
+      width += 1;
+    } else if (ch === "\t") {
+      width += 4 - (width % 4);
+    } else {
+      break;
+    }
+  }
+  return width;
+}
+
+function countQuoteDepth(prefix: string): number {
+  let count = 0;
+  for (const ch of prefix) {
+    if (ch === ">") {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function stripQuotePrefix(line: string, depth: number): string | null {
+  let cursor = 0;
+  for (let i = 0; i < depth; i += 1) {
+    while (line[cursor] === " " || line[cursor] === "\t") {
+      cursor += 1;
+    }
+    if (line[cursor] !== ">") {
+      return null;
+    }
+    cursor += 1;
+    if (line[cursor] === " " || line[cursor] === "\t") {
+      cursor += 1;
+    }
+  }
+  return line.slice(cursor);
+}
+
+function matchFenceOpen(
+  line: string,
+  activeListIndent: number
+): ActiveFence | null {
+  const match = fenceOpenPattern.exec(line);
+  if (!match) {
+    return null;
+  }
+  const prefix = match[1] ?? "";
+  const fence = match[2] ?? "";
+  const info = match[3] ?? "";
+  const char = fence[0] as "`" | "~";
+  if (char === "`" && info.includes("`")) {
+    return null;
+  }
+  const quoteDepth = countQuoteDepth(prefix);
+  const afterQuotePrefix = stripQuotePrefix(prefix, quoteDepth) ?? "";
+  let listContentIndent = 0;
+  if (listItemPrefixPattern.test(afterQuotePrefix)) {
+    listContentIndent = columnWidth(afterQuotePrefix);
+  } else if (
+    activeListIndent > 0 &&
+    leadingIndentWidth(afterQuotePrefix) >= activeListIndent
+  ) {
+    listContentIndent = activeListIndent;
+  }
+  return {
+    quoteDepth,
+    listContentIndent,
+    char,
+    length: fence.length,
+  };
+}
+
+function isFenceClose(line: string, fence: ActiveFence): boolean {
+  const remainder = stripQuotePrefix(line, fence.quoteDepth);
+  if (remainder === null) {
+    return false;
+  }
+  const trimmed = remainder.trim();
+  if (trimmed.length < fence.length) {
+    return false;
+  }
+  for (const ch of trimmed) {
+    if (ch !== fence.char) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Partition Markdown into alternating prose and fenced-code blocks, including blockquote and list containers. */
+export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
+  const blocks: MarkdownBlock[] = [];
+  let buffer: string[] = [];
+  let activeFence: ActiveFence | null = null;
+  let activeListIndent = 0;
+
+  const flush = (fenced: boolean) => {
+    if (buffer.length > 0) {
+      blocks.push({ text: buffer.join("\n"), fenced });
+      buffer = [];
+    }
+  };
+
+  for (const line of content.split("\n")) {
+    if (activeFence) {
+      const remainder = stripQuotePrefix(line, activeFence.quoteDepth);
+      const containerEnded =
+        (activeFence.quoteDepth > 0 && remainder === null) ||
+        (activeFence.listContentIndent > 0 &&
+          remainder !== null &&
+          remainder.trim().length > 0 &&
+          leadingIndentWidth(remainder) < activeFence.listContentIndent);
+      if (containerEnded) {
+        flush(true);
+        activeFence = null;
+        activeListIndent = 0;
+      } else {
+        buffer.push(line);
+        if (isFenceClose(line, activeFence)) {
+          flush(true);
+          activeFence = null;
+        }
+        continue;
+      }
+    }
+    const opened = matchFenceOpen(line, activeListIndent);
+    if (opened) {
+      flush(false);
+      activeFence = opened;
+      buffer.push(line);
+      continue;
+    }
+    const afterQuotes = line.replace(/^(?:[ \t]*>[ \t]?)+/, "");
+    const listMatch = listItemPrefixPattern.exec(afterQuotes);
+    if (listMatch?.[1]) {
+      activeListIndent = columnWidth(listMatch[1]);
+    } else if (
+      activeListIndent > 0 &&
+      afterQuotes.trim().length > 0 &&
+      leadingIndentWidth(afterQuotes) < activeListIndent
+    ) {
+      activeListIndent = 0;
+    }
+    buffer.push(line);
+  }
+  flush(activeFence !== null);
+  return blocks;
+}
+
+/** Public Markdown route for a versioned docs page (same URL as HTML plus `.md`). */
+export function documentMarkdownRoute(version: string, slug: string): string {
+  return `/docs/${version}${slug === "index" ? "" : `/${slug}`}.md`;
+}
+
+/** Absolute public Markdown URL for a versioned docs page. */
+export function documentMarkdownUrl(version: string, slug: string): string {
+  return `${SITE_ORIGIN}${documentMarkdownRoute(version, slug)}`;
+}
+
+/**
+ * Rewrite an internal docs or LLM-export link target into an absolute URL that
+ * an agent reading a raw `.md` document can fetch directly.
+ */
+export function rewriteMarkdownExportTarget(target: string): string {
+  const docMatch = docTargetPattern.exec(target);
+  if (docMatch) {
+    const rawPath = (docMatch[1] ?? "").replace(/\/+$/, "");
+    const query = docMatch[2] ?? "";
+    const fragment = docMatch[3] ?? "";
+    const path = rawPath.endsWith(".md") ? rawPath : `${rawPath}.md`;
+    return `${SITE_ORIGIN}${path}${query}${fragment}`;
+  }
+  const llmsMatch = llmsTargetPattern.exec(target);
+  if (llmsMatch) {
+    const path = llmsMatch[1] ?? "";
+    const query = llmsMatch[2] ?? "";
+    const fragment = llmsMatch[3] ?? "";
+    return `${SITE_ORIGIN}${path}${query}${fragment}`;
+  }
+  return target;
+}
+
+function rewriteTargetToken(rawTarget: string): string {
+  if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
+    const inner = rawTarget.slice(1, -1);
+    const rewritten = rewriteMarkdownExportTarget(inner);
+    return rewritten === inner ? rawTarget : `<${rewritten}>`;
+  }
+  return rewriteMarkdownExportTarget(rawTarget);
+}
+
+/**
+ * Split a non-fenced Markdown prose block into alternating prose and inline-code
+ * segments (including multiline code spans within a paragraph) so backtick code
+ * spans are preserved byte-for-byte.
+ */
+export function splitInlineCodeSpans(
+  text: string
+): { readonly text: string; readonly code: boolean }[] {
+  const segments: { text: string; code: boolean }[] = [];
+  let cursor = 0;
+  let proseStart = 0;
+  while (cursor < text.length) {
+    if (text[cursor] !== "`") {
+      cursor += 1;
+      continue;
+    }
+    let fenceLen = 0;
+    while (text[cursor + fenceLen] === "`") {
+      fenceLen += 1;
+    }
+    const fence = "`".repeat(fenceLen);
+    let close = text.indexOf(fence, cursor + fenceLen);
+    while (close !== -1) {
+      const beforeOk = text[close - 1] !== "`";
+      const afterOk = text[close + fenceLen] !== "`";
+      if (beforeOk && afterOk) {
+        break;
+      }
+      close = text.indexOf(fence, close + 1);
+    }
+    if (
+      close === -1 ||
+      /\n[ \t]*\n/.test(text.slice(cursor + fenceLen, close))
+    ) {
+      cursor += fenceLen;
+      continue;
+    }
+    if (cursor > proseStart) {
+      segments.push({ text: text.slice(proseStart, cursor), code: false });
+    }
+    const end = close + fenceLen;
+    segments.push({ text: text.slice(cursor, end), code: true });
+    cursor = end;
+    proseStart = end;
+  }
+  if (proseStart < text.length) {
+    segments.push({ text: text.slice(proseStart), code: false });
+  }
+  return segments;
+}
+
+const codeSpanPlaceholderPrefix = "\u0001HACKCODE";
+const codeSpanPlaceholderPattern = /\u0001HACKCODE(\d+)\u0002/g;
+
+export function maskInlineCodeSpans(text: string): {
+  readonly masked: string;
+  readonly codeSpans: readonly string[];
+} {
+  const codeSpans: string[] = [];
+  const masked = splitInlineCodeSpans(text)
+    .map((segment) => {
+      if (!segment.code) {
+        return segment.text;
+      }
+      const index = codeSpans.push(segment.text) - 1;
+      return `${codeSpanPlaceholderPrefix}${index}\u0002`;
+    })
+    .join("");
+  return { masked, codeSpans };
+}
+
+export function unmaskInlineCodeSpans(
+  text: string,
+  codeSpans: readonly string[]
+): string {
+  return text.replace(
+    codeSpanPlaceholderPattern,
+    (_, rawIndex: string) => codeSpans[Number(rawIndex)] ?? ""
+  );
+}
+
+function rewriteProseChunk(chunk: string, patterns: readonly RegExp[]): string {
+  let rewritten = chunk;
+  for (const pattern of patterns) {
+    rewritten = rewritten.replace(
+      pattern,
+      (full, prefix: string, rawTarget: string, suffix: string) => {
+        if (!rawTarget) {
+          return full;
+        }
+        const replacement = rewriteTargetToken(rawTarget);
+        if (replacement === rawTarget) {
+          return full;
+        }
+        return `${prefix}${replacement}${suffix}`;
+      }
+    );
+  }
+  return rewritten;
+}
+
+/** Rewrite internal docs links outside fenced and inline code to absolute `.md` URLs. */
+export function rewriteMarkdownExportLinks(content: string): string {
+  const patterns = [inlineLinkPattern, definitionLinkPattern, autolinkPattern];
+  return splitMarkdownBlocks(content)
+    .map((block) => {
+      if (block.fenced) {
+        return block.text;
+      }
+      const { masked, codeSpans } = maskInlineCodeSpans(block.text);
+      const rewritten = rewriteProseChunk(masked, patterns);
+      return unmaskInlineCodeSpans(rewritten, codeSpans);
+    })
+    .join("\n");
+}
+
+/** Extract all non-code Markdown link destinations, reference definitions, and hack.foo autolinks. */
+export function extractMarkdownLinkTargets(content: string): string[] {
+  const targets: string[] = [];
+  for (const block of splitMarkdownBlocks(content)) {
+    if (block.fenced) {
+      continue;
+    }
+    const { masked } = maskInlineCodeSpans(block.text);
+    for (const pattern of [
+      inlineLinkPattern,
+      definitionLinkPattern,
+      autolinkPattern,
+    ]) {
+      for (const match of masked.matchAll(pattern)) {
+        const raw = match[2] ?? "";
+        if (!raw) {
+          continue;
+        }
+        targets.push(
+          raw.startsWith("<") && raw.endsWith(">") ? raw.slice(1, -1) : raw
+        );
+      }
+    }
+  }
+  return targets;
+}
+
+const namedHtmlEntities: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: "\u00a0",
+  mdash: "—",
+  ndash: "–",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(
+    /&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi,
+    (full, dec?: string, hex?: string, named?: string) => {
+      if (dec) {
+        const code = Number.parseInt(dec, 10);
+        return code > 0 && code <= 0x10_ff_ff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      if (hex) {
+        const code = Number.parseInt(hex, 16);
+        return code > 0 && code <= 0x10_ff_ff
+          ? String.fromCodePoint(code)
+          : full;
+      }
+      if (named) {
+        return namedHtmlEntities[named.toLowerCase()] ?? full;
+      }
+      return full;
+    }
+  );
+}
+
+function unwrapCodeSpan(span: string): string {
+  let fenceLen = 0;
+  while (span[fenceLen] === "`") {
+    fenceLen += 1;
+  }
+  let inner = span.slice(fenceLen, span.length - fenceLen);
+  if (
+    inner.length >= 2 &&
+    inner.startsWith(" ") &&
+    inner.endsWith(" ") &&
+    /[^ ]/.test(inner)
+  ) {
+    inner = inner.slice(1, -1);
+  }
+  return inner;
+}
+
+function flattenHeadingText(raw: string): string {
+  const { masked, codeSpans } = maskInlineCodeSpans(raw);
+  const flattened = decodeHtmlEntities(masked)
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\*([^*]+)\*/g, "$1")
+    .replace(/(?<!\w)__([^_]+)__(?!\w)/g, "$1")
+    .replace(/(?<!\w)_([^_]+)_(?!\w)/g, "$1")
+    .replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, "$1");
+  return flattened
+    .replace(codeSpanPlaceholderPattern, (_, rawIndex: string) =>
+      unwrapCodeSpan(codeSpans[Number(rawIndex)] ?? "")
+    )
+    .trim();
+}
+
+function githubSlug(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_ -]/gu, "")
+    .replace(/ /g, "-");
+}
+
+/**
+ * Compute Fumadocs / github-slugger heading anchor slugs present in a Markdown
+ * document, covering ATX headings, Setext headings, custom `[#id]` overrides,
+ * HTML entities, underscore preservation, and duplicate collision suffixes.
+ */
+export function extractMarkdownHeadingSlugs(content: string): Set<string> {
+  const slugs = new Set<string>();
+  const occurrences = new Map<string, number>();
+
+  const recordHeading = (rawHeading: string) => {
+    const customMatch = customHeadingIdPattern.exec(rawHeading);
+    if (customMatch?.[1]) {
+      const id = customMatch[1].trim();
+      if (id) {
+        slugs.add(id);
+      }
+      return;
+    }
+    const base = githubSlug(flattenHeadingText(rawHeading));
+    if (!base) {
+      return;
+    }
+    let result = base;
+    while (occurrences.has(result)) {
+      const next = (occurrences.get(base) ?? 0) + 1;
+      occurrences.set(base, next);
+      result = `${base}-${next}`;
+    }
+    occurrences.set(result, 0);
+    slugs.add(result);
+  };
+
+  for (const block of splitMarkdownBlocks(content)) {
+    if (block.fenced) {
+      continue;
+    }
+    const lines = block.text.split("\n");
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? "";
+      const atx = atxHeadingPattern.exec(line);
+      if (atx?.[1]) {
+        recordHeading(atx[1]);
+        continue;
+      }
+      const nextLine = lines[i + 1];
+      if (
+        nextLine !== undefined &&
+        setextUnderlinePattern.test(nextLine) &&
+        !nonSetextParagraphLinePattern.test(line)
+      ) {
+        recordHeading(line);
+        i += 1;
+      }
+    }
+  }
+  return slugs;
+}
+
+/** Build the raw Markdown document served at `<page-url>.md`. */
+export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
+  const rewritten = rewriteMarkdownExportLinks(input.text).trim();
+  const body = headingPattern.test(rewritten)
+    ? rewritten
+    : `# ${input.title}\n\n${rewritten}`;
+  const sourceFile = input.source.explicit ? input.source.file : input.file;
+  const sourceUrl = `https://github.com/hack-dance/hack/blob/${input.source.revision}/${input.source.file}`;
+  return `${body}\n\n---\n\nSource: [${input.source.label} · ${sourceFile}](${sourceUrl}).\n`;
+}
+
+/** Curated one-line descriptions for `llms.txt` entries. */
+const slugDescriptions: Readonly<Record<string, string>> = {
+  // Start here
+  index: "Documentation overview and entry points for Hack.",
+  install: "Install the Hack CLI and set up local runtime prerequisites.",
+  "getting-started":
+    "Initialize and run your first local project with `hack up`.",
+  upgrade: "Upgrade an existing Hack v4 installation and project to v5.",
+  "release-notes":
+    "Summary of Hack v5 changes, native preview, env layers, and retired commands.",
+  core: "Core concepts: services, routing/TLS, `.hack/` config, and runtime backends.",
+  env: "Environment variables, overlays, host/service scopes, and encrypted secrets.",
+  lifecycle:
+    "Host-side startup hooks and long-running lifecycle processes around `hack up`.",
+  sessions: "Persistent project shells and tmux-backed workspaces.",
+  dev: "Run multiple projects and feature branches side by side without port collisions.",
+  "agent-handoff":
+    "Context, guardrails, and raw Markdown URLs for handing a Hack repo to an agent.",
+  integrations:
+    "Opt-in agent plugins, skills, and `hack mcp serve` integration setup.",
+  cli: "Supported CLI command surface and decision guide for running commands.",
+  architecture:
+    "System architecture, proxy network, daemon, and container runtime layers.",
+  troubleshooting:
+    "Diagnostic checklist starting with `hack doctor` for common failures.",
+
+  // Guides
+  "guides/init-project": "Configure a repository under `.hack/` for Hack.",
+  "guides/run-project":
+    "Start, inspect, follow logs, and stop a project and its services.",
+  "guides/run-commands":
+    "Choose between `hack exec`, `hack host exec`, and `hack env exec`.",
+  "guides/machine-output":
+    "Use `--json` output, exit codes, and non-interactive flags in scripts.",
+  "guides/parallel-work":
+    "Isolate parallel feature branches and git worktrees with `--branch`.",
+  "guides/share-environment":
+    "Share environment config and encrypted secret keys safely across machines.",
+  "guides/project-helpers":
+    "Configure host-side helper processes and reusable project tasks.",
+  "guides/development-runtime-safety":
+    "Preserve hot reload in worktrees without runaway file watchers.",
+  "guides/global-settings":
+    "Machine-wide Hack configuration and default runtime settings.",
+  "guides/dependency-cache-protocol":
+    "Dependency installer and cache protocol for project services.",
+  "guides/macos-browser-network":
+    "macOS local DNS, HTTPS routing, and browser connectivity.",
+  "guides/macos-certificate-trust": "Trust local HTTPS certificates on macOS.",
+  "guides/linux-setup":
+    "Set up Hack, Docker Compose, DNS, and routing on Linux hosts.",
+  "guides/linux-certificate-trust":
+    "Configure Linux host trust env, distribution trust store (sudo), and browser CA trust.",
+  "guides/agent-first-setup":
+    "Explicit opt-in setup for coding agents without automatic repo file edits.",
+  "guides/breaking-changes":
+    "Breaking changes and retired commands moving from v4 to v5.",
+  "guides/prereleases":
+    "Prerelease channels, version pinning, and opting into candidate builds.",
+  "guides/install-desktop": "Install the Hack Desktop preview application.",
+  "guides/desktop-app":
+    "Overview of the Hack Desktop preview app over the CLI.",
+  "guides/slow-mac":
+    "Diagnose and fix high CPU, fan noise, or slow project builds on macOS.",
+  "guides/proxy-network-repair":
+    "Repair the Docker-backed global proxy network when routing breaks.",
+
+  // Cloud environments
+  "guides/cloud-environments":
+    "Overview of running Hack in cloud sandboxes and remote coding environments.",
+  "guides/cloud-linux-docker":
+    "Headless Hack setup on any Linux machine with Docker Engine.",
+  "guides/cloud-dev-containers":
+    "Run Hack inside GitHub Codespaces and dev containers.",
+  "guides/cloud-claude-code":
+    "Use Hack inside Claude Code on the web sandboxes.",
+  "guides/cloud-cursor": "Use Hack inside Cursor cloud agent environments.",
+  "guides/cloud-boat": "Use Hack inside boat.dev workspaces.",
+  "guides/cloud-daytona": "Use Hack inside Daytona workspaces.",
+  "guides/cloud-codex": "Use Hack inside OpenAI Codex cloud sandboxes.",
+  "guides/codex-managed-environments":
+    "Run Hack in managed coding-agent containers and slim execution mode.",
+
+  // Recipes
+  "recipes/overview":
+    "Step-by-step copy-paste recipes for everyday workflows and external tools.",
+  "recipes/cli-sign-in":
+    "Authenticate an external CLI automatically during project startup.",
+  "recipes/tunnels": "Expose a local Hack service through a tunnel.",
+  "recipes/remote-database":
+    "Connect local services to a remote database safely.",
+  "recipes/migrations":
+    "Run database migrations in the right service or host context.",
+  "recipes/environments": "Switch between environment overlays cleanly.",
+  "recipes/deps-service":
+    "Install Node or Bun dependencies inside a dedicated deps service.",
+  "recipes/dependency-directories":
+    "Choose where `node_modules`, virtualenvs, caches, and build outputs live.",
+  "recipes/cleanup":
+    "Clean up branch instances, git worktrees, and Docker volumes.",
+  "recipes/config-examples":
+    "Complete copy-paste `.hack/` project configurations for common stacks.",
+  "recipes/common-pitfalls":
+    "Common Hack configuration mistakes and how to fix them.",
+
+  // Native
+  "native/start":
+    "Quick start for trying the native backend preview on Apple Silicon.",
+  "native/overview":
+    "Overview of the opt-in native backend (beta) and how it compares to Compose.",
+  "native/try-it":
+    "Walkthrough for running a project on the native backend preview.",
+  "native/preflight":
+    "Run `--native-preflight` to inspect Compose compatibility blockers.",
+  "native/setup":
+    "Prepare native runtime assets and prerequisites on Apple Silicon.",
+  "native/log-follow":
+    "Follow live native service logs and understand idle-stop behavior.",
+  "native/limits":
+    "Supported commands and known limits of the native backend preview.",
+  "native/install":
+    "Install a pinned v5 prerelease bundle with the native runtime.",
+  "native/existing-compose-project":
+    "Adapt an existing Compose project to run on the native backend.",
+  "native/reference": "Index map of native backend reference documents.",
+  "native/authored-commands":
+    "Command contract for native-authored project workflows.",
+  "native/config-import":
+    "How native config import translates Compose files and fields.",
+  "native/full-reference":
+    "Full technical reference for the native candidate runtime.",
+
+  // Reference
+  reference: "Index of Hack reference documentation and contracts.",
+  "reference/overview":
+    "Overview of reference schemas, command contracts, and JSON reports.",
+  "reference/cli":
+    "Complete generated CLI command, subcommand, and flag reference.",
+  "reference/configuration-fields":
+    "Schema fields for `.hack/hack.config.json` and environment configuration.",
+  "reference/command-contracts":
+    "JSON output envelopes, bare reports, exit codes, and streamed records.",
+  "reference/authored-schema-fields":
+    "Schema fields for native-authored project configuration.",
+  "reference/project-env-reports":
+    "JSON report shapes for project status and environment inspection.",
+  "reference/diagnostic-reports":
+    "JSON report shapes for `hack doctor` and diagnostic commands.",
+  "reference/mcp-tools": "Tool definitions exposed by `hack mcp serve`.",
+  "reference/mcp-fields":
+    "Exact MCP tool input schemas and structured result fields.",
+  "reference/mcp-logs": "Log streaming and inspection behavior through MCP.",
+};
+
+const startHereOrder = [
+  "index",
+  "install",
+  "getting-started",
+  "upgrade",
+  "release-notes",
+  "core",
+  "env",
+  "lifecycle",
+  "sessions",
+  "dev",
+  "agent-handoff",
+  "integrations",
+  "cli",
+  "architecture",
+  "troubleshooting",
+];
+
+const guidesOrder = [
+  "guides/init-project",
+  "guides/run-project",
+  "guides/run-commands",
+  "guides/machine-output",
+  "guides/parallel-work",
+  "guides/share-environment",
+  "guides/project-helpers",
+  "guides/development-runtime-safety",
+  "guides/global-settings",
+  "guides/dependency-cache-protocol",
+  "guides/macos-browser-network",
+  "guides/macos-certificate-trust",
+  "guides/linux-setup",
+  "guides/linux-certificate-trust",
+  "guides/agent-first-setup",
+  "guides/breaking-changes",
+  "guides/prereleases",
+  "guides/install-desktop",
+  "guides/desktop-app",
+  "guides/slow-mac",
+  "guides/proxy-network-repair",
+];
+
+const cloudEnvironmentsOrder = [
+  "guides/cloud-environments",
+  "guides/cloud-linux-docker",
+  "guides/cloud-dev-containers",
+  "guides/cloud-claude-code",
+  "guides/cloud-cursor",
+  "guides/cloud-boat",
+  "guides/cloud-daytona",
+  "guides/cloud-codex",
+  "guides/codex-managed-environments",
+];
+
+const recipesOrder = [
+  "recipes/overview",
+  "recipes/cli-sign-in",
+  "recipes/tunnels",
+  "recipes/remote-database",
+  "recipes/migrations",
+  "recipes/environments",
+  "recipes/deps-service",
+  "recipes/dependency-directories",
+  "recipes/cleanup",
+  "recipes/config-examples",
+  "recipes/common-pitfalls",
+];
+
+const nativeOrder = [
+  "native/start",
+  "native/overview",
+  "native/try-it",
+  "native/preflight",
+  "native/setup",
+  "native/log-follow",
+  "native/limits",
+  "native/install",
+  "native/existing-compose-project",
+  "native/reference",
+  "native/authored-commands",
+  "native/config-import",
+  "native/full-reference",
+];
+
+const referenceOrder = [
+  "reference",
+  "reference/overview",
+  "reference/cli",
+  "reference/configuration-fields",
+  "reference/command-contracts",
+  "reference/authored-schema-fields",
+  "reference/project-env-reports",
+  "reference/diagnostic-reports",
+  "reference/mcp-tools",
+  "reference/mcp-fields",
+  "reference/mcp-logs",
+];
+
+type LlmsGroupName =
+  | "Start here"
+  | "Guides"
+  | "Cloud environments"
+  | "Recipes"
+  | "Native"
+  | "Reference";
+
+const groupOrder: readonly {
+  readonly name: LlmsGroupName;
+  readonly preferredSlugs: readonly string[];
+}[] = [
+  { name: "Start here", preferredSlugs: startHereOrder },
+  { name: "Guides", preferredSlugs: guidesOrder },
+  { name: "Cloud environments", preferredSlugs: cloudEnvironmentsOrder },
+  { name: "Recipes", preferredSlugs: recipesOrder },
+  { name: "Native", preferredSlugs: nativeOrder },
+  { name: "Reference", preferredSlugs: referenceOrder },
+];
+
+function groupForSlug(slug: string): LlmsGroupName {
+  if (
+    slug.startsWith("guides/cloud-") ||
+    slug === "guides/codex-managed-environments"
+  ) {
+    return "Cloud environments";
+  }
+  if (slug.startsWith("guides/")) {
+    return "Guides";
+  }
+  if (slug.startsWith("recipes/")) {
+    return "Recipes";
+  }
+  if (slug.startsWith("native/")) {
+    return "Native";
+  }
+  if (slug === "reference" || slug.startsWith("reference/")) {
+    return "Reference";
+  }
+  return "Start here";
+}
+
+function fallbackDescription(page: LlmsPageEntry): string {
+  for (const rawLine of page.text.split("\n")) {
+    const line = rawLine.trim();
+    if (
+      !line ||
+      line.startsWith("#") ||
+      line.startsWith("<!--") ||
+      line.startsWith("```") ||
+      line.startsWith("~~~") ||
+      line.startsWith("|") ||
+      line.startsWith("-") ||
+      line.startsWith("*")
+    ) {
+      continue;
+    }
+    const plain = line
+      .replace(/^>\s*/, "")
+      .replace(/\[([^\]\n]+)\]\([^)\n]+\)/g, "$1")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .trim();
+    if (plain.length > 0) {
+      const sentence = plain.match(/^.+?[.!?](?:\s|$)/)?.[0]?.trim() ?? plain;
+      return sentence.length > 140
+        ? `${sentence.slice(0, 137).trimEnd()}...`
+        : sentence;
+    }
+  }
+  return `${page.title}.`;
+}
+
+export function describeLlmsPage(page: LlmsPageEntry): string {
+  return slugDescriptions[page.slug] ?? fallbackDescription(page);
+}
+
+/** Render a compact, grouped `llms.txt` index pointing at per-page `.md` URLs. */
+export function renderLlmsIndex(input: {
+  readonly version: "v4" | "v5";
+  readonly label: string;
+  readonly revision: string;
+  readonly pages: readonly LlmsPageEntry[];
+}): string {
+  const byGroup = new Map<LlmsGroupName, LlmsPageEntry[]>();
+  for (const { name } of groupOrder) {
+    byGroup.set(name, []);
+  }
+  for (const page of input.pages) {
+    byGroup.get(groupForSlug(page.slug))?.push(page);
+  }
+
+  const lines: string[] = [
+    `# Hack ${input.label}`,
+    "",
+    `> Local-first CLI for project services, routing/TLS, environments, lifecycle processes, and agent workflows. Fetch any individual page as plain Markdown at its \`.md\` URL below, or fetch the full corpus at ${SITE_ORIGIN}/${input.version}/llms-full.txt.`,
+    "",
+    `Source revision: ${input.revision}`,
+  ];
+
+  for (const { name, preferredSlugs } of groupOrder) {
+    const items = byGroup.get(name) ?? [];
+    if (items.length === 0) {
+      continue;
+    }
+    const ordered = [
+      ...preferredSlugs
+        .map((slug) => items.find((item) => item.slug === slug))
+        .filter((item): item is LlmsPageEntry => item !== undefined),
+      ...items.filter((item) => !preferredSlugs.includes(item.slug)),
+    ];
+    lines.push("", `## ${name}`, "");
+    for (const page of ordered) {
+      const url = documentMarkdownUrl(input.version, page.slug);
+      lines.push(`- [${page.title}](${url}): ${describeLlmsPage(page)}`);
+    }
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
+/** Extract all `https://hack.foo/...` URLs referenced in an `llms.txt` file. */
+export function extractHackFooUrls(text: string): string[] {
+  const urls: string[] = [];
+  for (const match of text.matchAll(/https:\/\/hack\.foo\/[^\s)>]+/g)) {
+    const raw = match[0]?.replace(/[.,;:]+$/, "");
+    if (raw) {
+      urls.push(raw);
+    }
+  }
+  return urls;
+}

@@ -1142,7 +1142,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
   const slimExit = failIfSlimMode({
     feature: "hack global install",
     alternative:
-      "Use `bash scripts/install-codex-slim.sh` for managed Codex or CI environments.",
+      "Slim mode runs no proxy, so there is nothing to install. Use `hack env exec --service <service> -- <command>` to run host commands with the project's env. See https://hack.foo/docs/v5/guides/cloud-codex",
   });
   if (slimExit !== null) {
     return slimExit;

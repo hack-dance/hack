@@ -1175,7 +1175,21 @@ export async function serveNativeAuthoredProject(
             );
           }
           stage = "inputs";
-          const acquire = (signal: AbortSignal) =>
+          // Every acquisition under the startup signal (the first, the hook
+          // runner's and the one after up.before) must carry the start
+          // deadline's value: the semantic hash omits `native` (HACK-2854).
+          // Teardown's hard-signal acquisition is not a start.
+          const acquire = async (signal: AbortSignal) => {
+            const acquired = await acquireInputs(signal);
+            if (signal === controller.signal) {
+              assertCompiledNativeStartTimeout({
+                expected: opts.expectedStartTimeoutSeconds,
+                compiled: acquired.startTimeoutSeconds,
+              });
+            }
+            return acquired;
+          };
+          const acquireInputs = (signal: AbortSignal) =>
             acquireNativeExecutionInputs({
               projectRoot: opts.scope.projectRoot,
               profiles: opts.profiles,
@@ -1192,10 +1206,6 @@ export async function serveNativeAuthoredProject(
                   : settlementCompilerTimeoutMs,
             });
           let inputs = await acquire(controller.signal);
-          assertCompiledNativeStartTimeout({
-            expected: opts.expectedStartTimeoutSeconds,
-            compiled: inputs.startTimeoutSeconds,
-          });
           if (nativeAuthoredStorageToolRequired(inputs.result.plan)) {
             stage = "storage-tool";
             storageTool = await resolveNativeAuthoredStorageTool(

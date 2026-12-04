@@ -112,8 +112,9 @@ export function assertCompiledNativeStartTimeout(opts: {
 export function nativeStartTimeoutEnvWins(
   env: Readonly<Record<string, string | undefined>>
 ): boolean {
-  const raw = env[COMPOSE_STARTUP_TIMEOUT_ENV];
-  return raw !== undefined && raw !== "";
+  // As the host budget reads it: any value, even an empty or invalid one, is
+  // the host's (an invalid one refuses with E_USAGE there).
+  return env[COMPOSE_STARTUP_TIMEOUT_ENV] !== undefined;
 }
 
 function overCap(seconds: number): string {

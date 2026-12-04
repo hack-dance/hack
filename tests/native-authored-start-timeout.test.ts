@@ -24,12 +24,13 @@ test("the project value is the start budget when the host variable is unset", ()
   expect(
     resolveNativeAuthoredStartupTimeoutMs({ env: {}, projectSeconds: 300 })
   ).toBe(300_000);
-  expect(
+  // An empty host variable is the host's, as everywhere else: E_USAGE.
+  expect(() =>
     resolveNativeAuthoredStartupTimeoutMs({
       env: { [ENV]: "" },
       projectSeconds: 60,
     })
-  ).toBe(60_000);
+  ).toThrow("Compose startup timeout must be an integer");
 });
 
 test("HACK_COMPOSE_STARTUP_TIMEOUT_MS wins, even over a value above the cap", () => {

@@ -83,6 +83,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import {
+  assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
   readNativeStartTimeoutSeconds,
   resolveNativeAuthoredStartupTimeoutMs,
@@ -94,6 +95,8 @@ import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
   nativeDetachedOwnerArgs,
+  nativeDetachedUpKeepsHookOutput,
+  nativeDetachedUpPrestart,
   nativeDetachedUpReady,
   startNativeDetachedUp,
 } from "./native-detached-up.ts";
@@ -1243,7 +1246,13 @@ async function runAuthoredLifecycle(
   mode: Exclude<Mode, "exec" | "run" | "logs">,
   action: (lifecycle: LifecycleInput) => Promise<number>
 ): Promise<number> {
+  // In a detached owner, a budget refusal (the 300 s cap) crosses to the
+  // launcher as the foreground would print it; the phase stays open on a
+  // refusal so the owner's failure handler can send it (HACK-2854).
+  const prestartWasOpen = nativeDetachedUpKeepsHookOutput();
+  nativeDetachedUpPrestart(true);
   const budgets = await authoredBudgets(input, mode);
+  nativeDetachedUpPrestart(prestartWasOpen);
   const startupTimeoutMs = budgets.startupTimeoutMs;
   if (startupTimeoutMs > 300_000) {
     throw new CliUsageError(
@@ -1477,6 +1486,8 @@ export async function tryNativeAuthoredCommand(
       authored: true,
     };
     if ((await loadNativeAuthoredProjectRun(scope))?.record.detached) {
+      // The detached owner's output is not shown: refuse the cap here.
+      await assertNativeAuthoredStartTimeoutWithinCap({ projectRoot, env });
       return await startNativeDetachedUp({
         action: "restart",
         cwd: options.cwd,

@@ -553,10 +553,14 @@ async function installerFixture() {
     cwd: root,
     env,
   });
-  const install = async (script: string, extra: Record<string, string>) => {
+  const install = async (
+    script: string,
+    extra: Record<string, string>,
+    args: readonly string[] = []
+  ) => {
     const installer = join(root, "download.sh");
     await Bun.write(installer, script);
-    const child = Bun.spawn(["bash", installer], {
+    const child = Bun.spawn(["bash", installer, ...args], {
       cwd: root,
       env: { ...env, ...extra },
       stdin: "ignore",
@@ -690,6 +694,74 @@ test("HACK_INSTALL_SHA256 overrides the pin and malformed digests are refused", 
     });
     expect(overridden.code).toBe(0);
     expect(overridden.installed).toBe(true);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a published installer installs its own release, not latest, without asking the API", async () => {
+  const f = await installerFixture();
+  try {
+    const pin = { version, digests: { [hostTarget]: await sha256(f.archive) } };
+    // No HACK_INSTALL_TAG: the fake curl refuses the latest-release API call.
+    const result = await f.install(renderDownloadCodexSlimInstallScript(pin), {
+      ...mirrorEnv,
+      HACK_INSTALL_TAG: "",
+    });
+    expect({ code: result.code, stderr: result.stderr }).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(result.installed).toBe(true);
+    expect(result.requests).toEqual([
+      `https://mirror.invalid/v${version}/${f.name}`,
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a version argument selects the release and wins over the environment", async () => {
+  const f = await installerFixture();
+  try {
+    const sums = stableChecksumAssetName(version);
+    await writeFile(
+      join(f.dirs.official, sums),
+      `${await sha256(f.archive)}  ${f.name}\n`
+    );
+    const result = await f.install(
+      renderDownloadCodexSlimInstallScript(),
+      { ...mirrorEnv, HACK_INSTALL_TAG: "v0.0.1" },
+      [version]
+    );
+    expect({ code: result.code, stderr: result.stderr }).toEqual({
+      code: 0,
+      stderr: "",
+    });
+    expect(result.installed).toBe(true);
+    expect(result.requests).toEqual([
+      `${officialBase}/v${version}/${sums}`,
+      `https://mirror.invalid/v${version}/${f.name}`,
+    ]);
+  } finally {
+    await rm(f.root, { recursive: true, force: true });
+  }
+});
+
+test("a malformed version argument is refused before any download", async () => {
+  const f = await installerFixture();
+  try {
+    for (const args of [["latest"], ["5.0.0/../x"], [version, "extra"]]) {
+      const result = await f.install(
+        renderDownloadCodexSlimInstallScript(),
+        mirrorEnv,
+        args
+      );
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Nothing was installed.");
+      expect(result.installed).toBe(false);
+      expect(result.requests).toEqual([]);
+    }
   } finally {
     await rm(f.root, { recursive: true, force: true });
   }

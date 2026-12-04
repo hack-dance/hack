@@ -514,6 +514,11 @@ export type ProjectEnvResolvedConfig = ProjectEnvResolvedMetadata & {
   readonly serviceEnv: Readonly<
     Record<string, Readonly<Record<string, string>>>
   >;
+  /**
+   * With `encrypted: "omit"`: the names of encrypted entries that were left
+   * undecrypted (resolved as empty strings), sorted. Empty otherwise.
+   */
+  readonly omittedEncrypted: readonly string[];
 };
 
 /** Select names and flags with the same scope refusal as value selection. */
@@ -1988,6 +1993,14 @@ type ProjectEnvResolveOptions = {
   readonly projectDir: string;
   readonly envName?: string | null;
   readonly serviceNames: readonly string[];
+  /**
+   * `"decrypt"` (default) opens every encrypted entry and needs the project
+   * env key when any exists. `"omit"` (HACK-2939) never looks up a key or
+   * decrypts: encrypted entries resolve to empty strings and their names are
+   * returned in `omittedEncrypted`, so commands that need no secret values
+   * (`down`, `logs`) work without the key.
+   */
+  readonly encrypted?: "decrypt" | "omit";
 };
 
 type ProjectEnvLayers = NonNullable<
@@ -3456,19 +3469,24 @@ export async function resolveProjectEnvConfig(
     return null;
   }
   const { envLayers, merged } = layers;
-  const keyText = await resolveProjectEnvKey({
-    projectRoot: opts.projectRoot,
-    required: hasSecretEntries({ config: merged }),
-  });
+  const omit = opts.encrypted === "omit";
+  const keyText = omit
+    ? null
+    : await resolveProjectEnvKey({
+        projectRoot: opts.projectRoot,
+        required: hasSecretEntries({ config: merged }),
+      });
   const projection = projectEnvProjection({
     layers,
     serviceNames: opts.serviceNames,
   });
+  const omitted = new Set<string>();
   const resolveScopes = (scopeNames: readonly string[]) =>
     resolveLayeredProjectEnvValuesForScopes({
       layers: envLayers,
       scopeNames,
       keyText,
+      omitted: omit ? omitted : undefined,
     });
   const globalEnv = resolveScopes(["global"]);
   const hostEnv = resolveScopes(projection.hostScopeNames);
@@ -3490,6 +3508,7 @@ export async function resolveProjectEnvConfig(
     hostEnv,
     hostTargetEnv,
     serviceEnv,
+    omittedEncrypted: [...omitted].sort(),
   };
 }
 
@@ -3536,11 +3555,18 @@ function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
+  /** When set, encrypted entries resolve to "" and their names land here. */
+  readonly omitted?: Set<string>;
 }): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(
     resolveEffectiveStoredEntries(opts)
   )) {
+    if (opts.omitted && isProjectEnvSecretValue(entry.value)) {
+      opts.omitted.add(key);
+      out[key] = "";
+      continue;
+    }
     out[key] = decryptProjectEnvStoredValue({
       storedValue: entry.value,
       keyText: opts.keyText,

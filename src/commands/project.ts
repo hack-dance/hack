@@ -428,6 +428,12 @@ import {
 } from "../lib/docker-launch-identity.ts";
 import { parseDurationMs } from "../lib/duration.ts";
 import {
+  assertOmittedEncryptedNamesAreSafe,
+  type EncryptedEnvOmissionCommand,
+  encryptedEnvOmissionCommand,
+  withEncryptedEnvOmitted,
+} from "../lib/env-encrypted-omission.ts";
+import {
   isSlimExecutionMode,
   renderSlimModeUnavailableMessage,
 } from "../lib/execution-mode.ts";
@@ -1200,7 +1206,12 @@ const downSpec = defineCommand({
 
 export const downCommand = withHandler(
   downSpec,
-  withBackgroundSweep(withActivity("down", handleDown))
+  withBackgroundSweep(
+    withActivity("down", (input: Parameters<typeof handleDown>[0]) =>
+      // Stopping needs no secret values (HACK-2939).
+      withEncryptedEnvOmitted("down", () => handleDown(input))
+    )
+  )
 );
 
 const restartSpec = defineCommand({
@@ -1262,7 +1273,12 @@ const logsSpec = defineCommand({
   subcommands: [],
 } as const);
 
-export const logsCommand = withHandler(logsSpec, handleLogs);
+export const logsCommand = withHandler(
+  logsSpec,
+  (input: Parameters<typeof handleLogs>[0]) =>
+    // Reading logs needs no secret values (HACK-2939).
+    withEncryptedEnvOmitted("logs", () => handleLogs(input))
+);
 
 const openSpec = defineCommand({
   name: "open",
@@ -2269,12 +2285,20 @@ export async function resolveModernComposeEnvOverrides(opts: {
   /** See composeEnvPlainValues; absent means every added value is redacted. */
   readonly plainValues?: readonly string[];
 } | null> {
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames: opts.allServiceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit",
   });
+  if (modern && omission !== undefined) {
+    assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+    });
+  }
   // After a successful read, so a refusal stays one line.
   await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
   if (!modern) {
@@ -2404,6 +2428,24 @@ export async function resolveLifecycleEnvForProject(opts: {
   return (await resolveProjectExecutionEnv(opts)).lifecycleEnv;
 }
 
+/**
+ * Whether this read may leave encrypted values undecrypted (HACK-2939):
+ * inside `down` or `logs`, which pass no value to a new process. `down` still
+ * decrypts when the project has `down` lifecycle hooks, since those commands
+ * run with the project's env.
+ */
+async function encryptedEnvOmissionFor(
+  project: Awaited<ReturnType<typeof requireProjectContext>>
+): Promise<EncryptedEnvOmissionCommand | undefined> {
+  const command = encryptedEnvOmissionCommand();
+  if (command !== "down") {
+    return command;
+  }
+  const cfg = await readProjectConfig(project);
+  const down = cfg.lifecycle?.down;
+  return down?.before?.length || down?.after?.length ? undefined : command;
+}
+
 export async function resolveProjectExecutionEnv(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectName: string;
@@ -2426,12 +2468,20 @@ export async function resolveProjectExecutionEnv(opts: {
       serviceNames,
     });
   }
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit",
   });
+  if (modern && omission !== undefined) {
+    assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+    });
+  }
   // After a successful read, so a refusal stays one line.
   if (!opts.readOnly) {
     await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });

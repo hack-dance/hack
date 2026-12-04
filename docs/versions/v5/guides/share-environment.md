@@ -108,6 +108,14 @@ If `key_state` is `missing`, copy the original key from a checkout that has it.
 A new key cannot decrypt existing values. Hack does not create a new key while
 an env file in the checkout already holds encrypted values.
 
+Commands that hand values to a process need the key: `up`, `restart`, `run`,
+`exec`, `env exec`, `host exec` and `env get`. `down` and `logs` do not: without
+the key they leave encrypted values undecrypted and still stop the project or
+print its logs. They do need it when an encrypted value selects the Docker
+engine or the Compose project (`DOCKER_HOST`, `DOCKER_CONTEXT`,
+`COMPOSE_PROJECT_NAME` and similar), and `down` needs it when the project has
+`down` lifecycle hooks, which run with the project's env.
+
 ### Key format and who can read the secrets
 
 The first `--secret` value in a project creates its key, `.hack.secret.key`.

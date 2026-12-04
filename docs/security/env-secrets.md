@@ -27,6 +27,71 @@ custody. A recipient-sharing design must first define identities, authenticated
 recipient keys, revocation limits and recovery. No recipient implementation,
 hybrid composition, interoperability or performance claim is made here.
 
+## Envelope v2 for project env values (2026-12, HACK-2878)
+
+This supersedes the no-format-change decision above for project env values only.
+The encrypted secret store keeps its v1 envelope.
+
+A project whose key is a v2 key (`hack-env-key-v2:` followed by the base64url of 32
+random bytes) writes `v2:<salt>:<tag>:<ciphertext>`:
+
+```
+context = encode("hack.env.value.v2", layer id, layer file label, scope, name)
+okm     = HKDF-SHA-512(ikm = project key, salt = 32 random bytes, info = context, L = 44)
+key     = okm[0..32)      nonce = okm[32..44)
+AES-256-GCM(key, nonce, plaintext, associated data = context)
+```
+
+- AES-256-GCM is kept. The project key is only HKDF input; each value has its own
+  one-use key and nonce, so no key carries a growing number of random nonces.
+- `encode` length-prefixes each field. The layer id is 16 random bytes stored as
+  `id` in the layer file. The label is the layer's role as Hack selected it: the
+  file name between `hack.env.` and `.yaml`, except that `hack.env.local.yaml`
+  is `default.local` as the machine-local base layer and `local` as the shared
+  overlay of that name. A file whose role changes stops opening.
+- The context is in both the derivation and the associated data. A value moved to
+  another variable, scope, layer file or project does not open.
+- A layer with v2 values is `version: 2`, which Hack v4 refuses to parse, so a v4
+  CLI cannot rewrite it and drop the `id`.
+- The generations do not mix: a v2 key opens only v2 values and a legacy key only
+  v1 values. Inside a project there is no v2-to-v1 downgrade to accept.
+  A format-2 layer holds v2 values only; a legacy key neither reads nor writes
+  secrets in one.
+- Hack creates a key only when it finds none and no env layer of the project in
+  this checkout holds ciphertext; a layer it cannot read or parse also stops it.
+  With ciphertext present and no key, it refuses instead of leaving the
+  project's secrets under two keys. This check covers the current checkout
+  only. A key written to the shared location in a repository also serves its
+  other checkouts and projects, which are not inspected yet; that comes with the
+  rotation command.
+- Only `node:crypto` is used. There is no new dependency, no public-key step and
+  no post-quantum label; none applies to symmetric encryption under a 256-bit key.
+
+What this does not do:
+
+- Existing projects keep their legacy key and v1 values, with every v1 limit in
+  the threat model, until a rotation command moves them. That command is not in
+  this change.
+- Replacing a whole layer file with an older copy of itself, `id` and all, is not
+  detected. Neither is copying a whole layer into another project that uses the
+  same key and the same file name.
+- An editor of the repository can still delete an entry or replace a secret with
+  a plain value.
+- The key prefix is a format, not proof of randomness. A legacy key typed by hand
+  is hashed once with SHA-256 as before; refusing typed keys for encryption ships
+  with the rotation command.
+
+## Decision record: recipients and key wrapping
+
+Hack has no recipient, key-wrapping or other public-key feature for env secrets
+today. If one is ever added, it must be hybrid post-quantum from its first
+version: a classical key agreement combined with a standardized post-quantum KEM
+(ML-KEM, [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), so that the
+result is safe if either holds. Encrypted env files are committed and kept
+forever, so a classical-only wrapping would expose every wrapped key to a later
+attacker who kept the repository. This does not change symmetric encryption, which
+already uses 256-bit keys.
+
 ## Threat boundaries and artifacts
 
 Assume public Git, forks, caches and downloaded artifacts can be retained forever.

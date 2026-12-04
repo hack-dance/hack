@@ -243,6 +243,34 @@ function versionHomes(platform: BundlePlatform): string[] {
 export const COMPOSE_ONLY_NATIVE_REFUSAL =
   "This is a Compose-only Linux candidate; the native backend is Apple Silicon macOS only. Unset HACK_RUNTIME_BACKEND (or set it to compose).";
 /** One owner for receipts, retained bytes and atomic selection. Hooks are fixture-only injection. */
+/**
+ * Printed when a channel root carries its own v2 marker (same path, schema and
+ * owner) but is not the directory that marker was written for: its device or
+ * inode changed. That happens when the root was installed during a container
+ * image build (each layer gives the directory a new identity), copied, or
+ * restored from a filesystem snapshot. The manager still refuses to adopt it;
+ * this only names the cause and the way forward instead of the generic
+ * foreign-marker text.
+ */
+export const MOVED_ROOT_MESSAGE =
+  "This channel root is not the directory it was installed into: its device or inode changed, as happens when it is installed during a container image build, copied, or restored from a filesystem snapshot. The manager does not adopt it. Install hack-next at run time instead (for example in the environment's setup or start script), or install into a fresh --root.";
+
+function refuseMovedRoot(opts: {
+  readonly marker: Record<string, unknown>;
+  readonly root: string;
+  readonly info: { readonly dev: number; readonly ino: number };
+}) {
+  const { marker, root, info } = opts;
+  if (
+    marker.schema === "hack.prerelease-install/v2" &&
+    marker.root === root &&
+    marker.uid === process.getuid?.() &&
+    (marker.device !== info.dev || marker.inode !== info.ino)
+  ) {
+    throw new Error(MOVED_ROOT_MESSAGE);
+  }
+}
+
 export class Channel {
   readonly root: string;
   readonly source: string;
@@ -324,6 +352,7 @@ export class Channel {
       "manager_sha256",
       "launcher_sha256",
     ]);
+    refuseMovedRoot({ marker, root: this.root, info });
     requireThat(
       marker.schema === "hack.prerelease-install/v2" &&
         marker.root === this.root &&
@@ -539,6 +568,7 @@ export class Channel {
       "manager_sha256",
       "launcher_sha256",
     ]);
+    refuseMovedRoot({ marker, root: receiptRoot, info });
     requireThat(
       marker.schema === "hack.prerelease-install/v2" &&
         marker.root === receiptRoot &&

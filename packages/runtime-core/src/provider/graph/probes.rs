@@ -821,27 +821,23 @@ pub(super) fn cleanup(engine: &Engine<'_>, receipt: &mut Receipt) -> Result<(), 
     };
     let mut retired = Vec::with_capacity(names.len());
     for chunk in names.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
-        let results: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
-            vec![cleanup_one(&chunk[0])]
-        } else {
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .map(|name| scope.spawn(|| cleanup_one(name)))
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            Err(error(
-                                "graph_probe_storage",
-                                "Probe cleanup worker terminated unexpectedly.",
-                            ))
-                        })
-                    })
-                    .collect()
-            })
-        };
+        let results: Vec<Result<(), CandidateError>> = super::run_scoped_batch(
+            "probe_cleanup",
+            chunk,
+            |err| {
+                Err(error(
+                    "graph_probe_storage",
+                    format!("Probe cleanup worker spawn failed: {err}"),
+                ))
+            },
+            || {
+                Err(error(
+                    "graph_probe_storage",
+                    "Probe cleanup worker terminated unexpectedly.",
+                ))
+            },
+            |name| cleanup_one(name),
+        );
         let mut first_error = None;
         for (name, result) in chunk.iter().zip(results) {
             match result {
@@ -1136,7 +1132,8 @@ if test "$action" = remove; then
  rmdir "$root"
 else
  test "$(stat -c %u:%g:%a "$root/state")" = 0:0:700
- test ! -L /storage/hack-native-http-probe && test -d /storage/hack-native-http-probe
+ test ! -L /storage/hack-native-http-probe
+ test -d /storage/hack-native-http-probe
  test "$(stat -c %u:%g:%a /storage/hack-native-http-probe)" = 0:0:755
  test ! -L "$binary"
  test -f "$binary"
@@ -1156,20 +1153,24 @@ printf 'probe-storage-ready
 '
 "#;
 const REARM_SAMPLES: &str = include_str!("probe-rearm-samples.sh");
-const CHECK_PUBLISHED: &str = r#"
+pub(super) const CHECK_PUBLISHED: &str = r#"
 set -eu
 root=/storage/hack-native-http-probe
 if test ! -e "$root" && test ! -L "$root"; then
  printf 'missing\n'
  exit 0
 fi
-test ! -L "$root" && test -d "$root" && test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+test ! -L "$root"
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
 file="$root/$1"
 if test ! -e "$file" && test ! -L "$file"; then
  printf 'missing\n'
  exit 0
 fi
-test ! -L "$file" && test -f "$file" && test -x "$file"
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
 test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
 test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
 printf 'present\n'
@@ -1241,13 +1242,15 @@ pub(super) fn publish(engine: &Engine<'_>) -> Result<String, CandidateError> {
 }
 #[cfg(feature = "native-http-probe")]
 const PUBLISH: &str = r#"
+set -eu
 (
 set -eu
 umask 077
 root=/storage/hack-native-http-probe
 test ! -L "$root"
 test -e "$root" || mkdir -m 755 "$root" 2>/dev/null || test -d "$root"
-test -d "$root" && test "$(stat -c %u:%g:%a "$root")" = 0:0:755
+test -d "$root"
+test "$(stat -c %u:%g:%a "$root")" = 0:0:755
 file="$root/$1"
 test ! -L "$file"
 if test ! -e "$file"; then
@@ -1264,7 +1267,9 @@ if test ! -e "$file"; then
 else
  cat >/dev/null
 fi
-test ! -L "$file" && test -f "$file" && test -x "$file"
+test ! -L "$file"
+test -f "$file"
+test -x "$file"
 test "$(stat -c %u:%g:%a:%h "$file")" = 0:0:555:1
 test "$(sha256sum "$file" | cut -d' ' -f1)" = "$1"
 ) >/dev/null 2>&1

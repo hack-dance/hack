@@ -476,6 +476,12 @@ pub trait Source: Send + Sync {
         Err("The Hack CLI is unavailable.".into())
     }
 
+    /// The global config file the selected CLI reads and writes, by the
+    /// CLI's own rule; `None` when the environment can't say.
+    fn global_config_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Check a native config draft with `hack config validate --file` before
     /// it is saved. The CLI only checks; it never writes the file.
     fn config_check_draft(
@@ -2984,6 +2990,26 @@ impl Source for LiveSource {
             self.runner_for(false)
                 .run_json_to_completion(&args, Some(&root))?,
         ))
+    }
+
+    /// The CLI's own home decides, not the app's: a launcher (such as
+    /// `hack-next` in native mode) can give the selected version a private
+    /// `HACK_HOME` and drop `HACK_GLOBAL_CONFIG_PATH`. `hack daemon status
+    /// --json` reports the socket in that home, so the home is read from
+    /// it. A failed lookup returns `None` rather than guess a file.
+    fn global_config_path(&self) -> Option<PathBuf> {
+        let runner = self.runner.fixed();
+        let context = crate::execution::ExecutionContext::capture(&runner).ok()?;
+        let report = checked_daemon_runner(&runner)
+            .and_then(|runner| read_daemon_status(&runner, Self::DAEMON_STATUS))
+            .ok()?;
+        let socket = match report.get("socket_path") {
+            Some(value) => Some(PathBuf::from(value.as_str()?)),
+            // An older CLI that doesn't name its socket uses the home it
+            // inherits.
+            None => None,
+        };
+        crate::execution::global_config_path_for(&context, socket.as_deref())
     }
 
     fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {

@@ -26,6 +26,12 @@ pub enum Group {
     Worktrees,
     Logs,
     Timing,
+    // Global config.
+    Defaults,
+    Network,
+    Logging,
+    Daemon,
+    Gateway,
 }
 
 impl Group {
@@ -38,6 +44,22 @@ impl Group {
         Self::Timing,
     ];
 
+    pub const GLOBAL: [Self; 5] = [
+        Self::Defaults,
+        Self::Network,
+        Self::Logging,
+        Self::Daemon,
+        Self::Gateway,
+    ];
+
+    /// The groups of a scope, in the order they're listed.
+    pub fn of(scope: Scope) -> &'static [Self] {
+        match scope {
+            Scope::Project => &Self::ALL,
+            Scope::Global => &Self::GLOBAL,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Project => "Project",
@@ -46,8 +68,21 @@ impl Group {
             Self::Worktrees => "Worktrees",
             Self::Logs => "Logs",
             Self::Timing => "Timing",
+            Self::Defaults => "Defaults",
+            Self::Network => "Network",
+            Self::Logging => "Logging",
+            Self::Daemon => "Daemon",
+            Self::Gateway => "Gateway",
         }
     }
+}
+
+/// Which file a catalog is for: a project's `hack.config.json`, or the
+/// global one every project on this machine falls back to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Project,
+    Global,
 }
 
 /// The control a field uses.
@@ -277,9 +312,127 @@ pub const FIELDS: &[Field] = &[
     },
 ];
 
+/// Every option Global config can show and add. Keys, checks and defaults
+/// mirror the CLI (`src/lib/default-domain.ts`, `proxy-bind.ts`,
+/// `global-logging.ts`, `src/control-plane/sdk/config.ts`).
+pub const GLOBAL_FIELDS: &[Field] = &[
+    Field {
+        key: "default_domain",
+        group: Group::Defaults,
+        label: "Default domain",
+        help: "The domain new projects' hosts end in.",
+        control: Control::Text,
+        // The CLI's default when the key is absent (`DEFAULT_NEW_PROJECT_TLD`).
+        default: "hack.local",
+        required_native: false,
+    },
+    Field {
+        key: "sessions.mux",
+        group: Group::Defaults,
+        label: "Session multiplexer",
+        help: "Where lifecycle processes run, unless a project sets its own.",
+        control: Control::Choice(MUX),
+        default: "auto",
+        required_native: false,
+    },
+    Field {
+        key: "proxy.bind_address",
+        group: Group::Network,
+        label: "Proxy address",
+        help: "The address Hack's proxy listens on for ports 80 and 443.",
+        control: Control::Text,
+        default: "0.0.0.0",
+        required_native: false,
+    },
+    Field {
+        key: "logging.enabled",
+        group: Group::Logging,
+        label: "Log stack",
+        help: "Runs the shared log stack (Loki) for every project.",
+        control: Control::Switch,
+        default: "false",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.daemon.autoStart",
+        group: Group::Daemon,
+        label: "Start the daemon",
+        help: "Commands start hackd when it isn't running.",
+        control: Control::Switch,
+        default: "true",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.daemon.autostartEngineWaitMs",
+        group: Group::Daemon,
+        label: "Engine wait",
+        help: "How long a starting daemon waits for the container engine.",
+        control: Control::Number {
+            min: 1,
+            max: 3_600_000,
+            unit: "ms",
+        },
+        default: "600000",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.gateway.enabled",
+        group: Group::Gateway,
+        label: "Gateway",
+        help: "Serves the control plane over HTTP for other machines.",
+        control: Control::Switch,
+        default: "false",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.gateway.bind",
+        group: Group::Gateway,
+        label: "Gateway address",
+        help: "The address the gateway listens on.",
+        control: Control::Text,
+        default: "127.0.0.1",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.gateway.port",
+        group: Group::Gateway,
+        label: "Gateway port",
+        help: "The port the gateway listens on.",
+        control: Control::Number {
+            min: 1,
+            max: 65_535,
+            unit: "",
+        },
+        default: "7788",
+        required_native: false,
+    },
+    Field {
+        key: "controlPlane.gateway.allowWrites",
+        group: Group::Gateway,
+        label: "Allow writes",
+        help: "Lets gateway clients change projects, not only read them.",
+        control: Control::Switch,
+        default: "false",
+        required_native: false,
+    },
+];
+
+/// The catalog of a scope.
+pub fn fields(scope: Scope) -> &'static [Field] {
+    match scope {
+        Scope::Project => FIELDS,
+        Scope::Global => GLOBAL_FIELDS,
+    }
+}
+
 /// The field for a dotted key.
 pub fn field(key: &str) -> Option<Field> {
-    FIELDS.iter().copied().find(|field| field.key == key)
+    field_in(Scope::Project, key)
+}
+
+/// The field for a dotted key in a scope's catalog.
+pub fn field_in(scope: Scope, key: &str) -> Option<Field> {
+    fields(scope).iter().copied().find(|field| field.key == key)
 }
 
 /// What a set field holds, as the form shows it.
@@ -318,11 +471,53 @@ pub fn rows(root: &Node, kind: DocKind) -> Vec<Row> {
 
 /// The catalog fields not set yet, for Add option.
 pub fn addable(root: &Node) -> Vec<Field> {
-    FIELDS
+    addable_in(Scope::Project, root)
+}
+
+/// A scope's catalog fields not set yet.
+pub fn addable_in(scope: Scope, root: &Node) -> Vec<Field> {
+    fields(scope)
         .iter()
         .copied()
         .filter(|field| read(root, *field).is_none())
         .collect()
+}
+
+/// Global config's rows: the set options, then keys the catalog doesn't
+/// cover (an extension's settings), by key.
+pub fn global_rows(root: &Node) -> Vec<Row> {
+    let mut rows: Vec<Row> = GLOBAL_FIELDS
+        .iter()
+        .copied()
+        .filter_map(|field| read(root, field).map(|shown| Row::Field { field, shown }))
+        .collect();
+    let mut unknown = Vec::new();
+    walk_unknown(root, "", GLOBAL_FIELDS, &mut unknown);
+    rows.extend(unknown.into_iter().map(|key| Row::Unknown { key }));
+    rows
+}
+
+/// Keys under `node` the catalog doesn't cover: an object is followed while
+/// some catalog key lies inside it, otherwise listed whole.
+fn walk_unknown(node: &Node, prefix: &str, catalog: &[Field], out: &mut Vec<String>) {
+    for member in node.members() {
+        let key = if prefix.is_empty() {
+            member.key.clone()
+        } else {
+            format!("{prefix}.{}", member.key)
+        };
+        if catalog.iter().any(|field| field.key == key) {
+            continue;
+        }
+        let inside = format!("{key}.");
+        if matches!(member.value.kind, Kind::Object(_))
+            && catalog.iter().any(|field| field.key.starts_with(&inside))
+        {
+            walk_unknown(&member.value, &key, catalog, out);
+        } else {
+            out.push(key);
+        }
+    }
 }
 
 /// Add option's search over label and key, case-insensitive.
@@ -460,6 +655,12 @@ pub fn remove(root: &Node, field: Field) -> Vec<Op> {
 /// Why `text` can't be the value of `field`, mirroring the compiler.
 pub fn problem(field: Field, text: &str) -> Option<&'static str> {
     match (field.key, field.control) {
+        ("default_domain", _) if !default_domain(&text.trim().to_ascii_lowercase()) => {
+            Some("Use a domain suffix, such as hack.local or hack.gy.")
+        }
+        ("proxy.bind_address", _) if !ip_literal(text) => {
+            Some("Use an IP address, such as 127.0.0.1, 0.0.0.0 or ::1.")
+        }
         ("dev_host", _) if !domain(&text.to_ascii_lowercase()) => {
             Some("Use letters, digits, dots and dashes, such as acme-web.example.test.")
         }
@@ -472,6 +673,10 @@ pub fn problem(field: Field, text: &str) -> Option<&'static str> {
             Ok(n) if (min..=max).contains(&n) => None,
             _ => Some(match field.key {
                 "native.startTimeoutSeconds" => "Use a whole number of seconds from 60 to 600.",
+                "controlPlane.daemon.autostartEngineWaitMs" => {
+                    "Use a whole number of milliseconds from 1 to 3600000."
+                }
+                "controlPlane.gateway.port" => "Use a port from 1 to 65535.",
                 _ => "Use a whole number in the allowed range.",
             }),
         },
@@ -501,6 +706,39 @@ fn domain(value: &str) -> bool {
         && !labels
             .last()
             .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The CLI's `default_domain` rule (`parseDefaultDomain`): labels of
+/// lowercase letters, digits and inner dashes; two or more of them, or
+/// exactly `hack`; not `localhost`; a last label that isn't all digits.
+fn default_domain(value: &str) -> bool {
+    let labels: Vec<&str> = value.split('.').collect();
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    };
+    value.len() <= 253
+        && (labels.len() >= 2 || value == "hack")
+        && labels.iter().all(|label| label_ok(label))
+        && value != "localhost"
+        && !labels
+            .last()
+            .is_some_and(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The CLI's `proxy.bind_address` rule: an IPv4 or IPv6 literal, brackets
+/// allowed around IPv6.
+fn ip_literal(value: &str) -> bool {
+    let trimmed = value.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<std::net::IpAddr>().is_ok()
 }
 
 /// The CLI's OAuth alias label (`parseOauthTld`).
@@ -721,6 +959,51 @@ mod tests {
         ] {
             assert_eq!(field(key).unwrap().default, default, "{key}");
         }
+    }
+
+    #[test]
+    fn global_config_has_its_own_catalog_and_checks() {
+        let tree = root(
+            r#"{"sessions": {"mux": "tmux"}, "controlPlane": {"daemon": {"autoStart": false},
+                "extensions": {"dance.hack.cloudflare": {"enabled": true}}}, "registry": {}}"#,
+        );
+        let keys: Vec<String> = global_rows(&tree)
+            .iter()
+            .map(|row| match row {
+                Row::Field { field, .. } => field.key.to_owned(),
+                Row::Unknown { key } => key.clone(),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "sessions.mux",
+                "controlPlane.daemon.autoStart",
+                "controlPlane.extensions",
+                "registry"
+            ]
+        );
+        assert_eq!(
+            addable_in(Scope::Global, &tree).len(),
+            GLOBAL_FIELDS.len() - 2
+        );
+        let domain = field_in(Scope::Global, "default_domain").unwrap();
+        assert!(problem(domain, "hack").is_none() && problem(domain, "hack.local").is_none());
+        for bad in ["localhost", "local", "a..b", "x.123"] {
+            assert!(problem(domain, bad).is_some(), "{bad}");
+        }
+        let bind = field_in(Scope::Global, "proxy.bind_address").unwrap();
+        assert!(problem(bind, "127.0.0.1").is_none() && problem(bind, "[::1]").is_none());
+        assert!(problem(bind, "localhost").is_some());
+        let wait = field_in(Scope::Global, "controlPlane.daemon.autostartEngineWaitMs").unwrap();
+        assert!(problem(wait, "0").is_some() && problem(wait, "600000").is_none());
+        assert_eq!(
+            add(wait),
+            [Op::Set {
+                path: JsonPath::parse("/controlPlane/daemon/autostartEngineWaitMs"),
+                value: json!(600000)
+            }]
+        );
     }
 
     #[test]

@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 23] = [
+const FRAMES: [&str; 27] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -115,6 +115,10 @@ const FRAMES: [&str; 23] = [
     "config-add-option-empty",
     "config-services",
     "config-services-legacy",
+    "global-config",
+    "global-config-invalid",
+    "global-config-add-option",
+    "global-config-missing",
 ];
 
 /// Services as a native file writes them; api waits on a `cache` the file
@@ -184,6 +188,18 @@ fn setup(
         ..Selection::default()
     };
     app.config.project = app.model.selected_key();
+    if let Some(state) = frame.strip_prefix("global-config") {
+        let name = if state == "-add-option" {
+            "global-config"
+        } else {
+            frame
+        };
+        app.show_configuration_fixture(name, window, cx);
+        if state == "-add-option" {
+            app.toggle_add_option(window, cx);
+        }
+        return;
+    }
     match frame {
         "config-source" | "config-form-syntax" => {
             let mut draft = buffer(NATIVE);

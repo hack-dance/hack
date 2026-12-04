@@ -1293,13 +1293,14 @@ describe("hosted test CI fan-in", () => {
     // No job-level condition: a push run must show it as a success, not a skip.
     expect(focus?.if).toBeUndefined();
     const steps = focus?.steps ?? [];
-    // CLI-only changes can add Doctor IDs even when no focused suite runs.
-    const always = steps.slice(0, 4);
+    // CLI-only changes can add Doctor IDs and plugin changes can land even when no focused suite runs.
+    const always = steps.slice(0, 5);
     expect(always.map((step) => step.name)).toEqual([
       "Report scope",
       "Checkout",
       "Setup Bun",
       "Check Desktop Doctor classifications",
+      "Validate Claude plugins",
     ]);
     for (const step of always) {
       expect(step.if).toBeUndefined();
@@ -1307,6 +1308,7 @@ describe("hosted test CI fan-in", () => {
     expect(always[3]?.run).toBe(
       "bun test --config /dev/null tests/doctor-desktop-check-ids.test.ts"
     );
+    expect(always[4]?.run).toBe("bun run validate:claude-plugins");
     for (const step of steps.slice(always.length)) {
       expect(step.if).toBe("${{ needs.changes.outputs.test_focus != '' }}");
     }

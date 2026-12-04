@@ -1114,6 +1114,8 @@ jobs:
           bun-version: "1.4.4"
       - name: Check Desktop Doctor classifications
         run: bun test --config /dev/null tests/doctor-desktop-check-ids.test.ts
+      - name: Validate Claude plugins
+        run: bun run validate:claude-plugins
       - name: Install dependencies
         if: ${{ needs.changes.outputs.test_focus != '' }}
         run: bun install --frozen-lockfile

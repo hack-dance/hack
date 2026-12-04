@@ -264,6 +264,19 @@ impl ConfigPane {
                 && matches!(buffer.phase(), Phase::Dirty)
                 && buffer.syntax_error().is_none()
         }) && !self.blocks_save()
+            && self.cli_settled()
+    }
+
+    /// A native draft is saved only after the CLI has answered for this very
+    /// text (any edit resets the answer), so a value the local checks can't
+    /// judge, such as an unsupported `schema_version`, never reaches disk
+    /// unchecked. A legacy file is checked after saving instead.
+    fn cli_settled(&self) -> bool {
+        let native = self
+            .buffer()
+            .is_some_and(|buffer| buffer.format() == Format::Json)
+            && self.kind() == DocKind::Native;
+        !native || matches!(self.cli, CliState::Checked { .. })
     }
 
     fn section_has_error(&self, section: Section) -> bool {
@@ -2633,6 +2646,20 @@ mod tests {
             .set_text("{\n  \"schema_version\": 1,\n  \"name\": \"acme-x\"\n}\n");
         pane.refresh_issues();
         assert!(matches!(pane.cli, CliState::Idle));
+        // A native draft waits for the CLI's answer about this text.
+        assert!(!pane.can_save());
+        pane.cli = CliState::Checking;
+        assert!(!pane.can_save());
+        pane.cli = CliState::Checked {
+            at: SystemTime::now(),
+            result: CliCheck::Valid,
+        };
+        assert!(pane.can_save());
+        // A CLI that can't run doesn't keep Save off forever.
+        pane.cli = CliState::Checked {
+            at: SystemTime::now(),
+            result: CliCheck::Unavailable("no CLI".into()),
+        };
         assert!(pane.can_save());
     }
 

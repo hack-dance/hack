@@ -58,6 +58,12 @@ for other frontend operations.
 - Authored native startup uses `HACK_COMPOSE_STARTUP_TIMEOUT_MS` with a
   90,000 ms default and a 300,000 ms maximum. Out-of-range values give
   `E_USAGE`. This is separate from the detached launcher ceiling.
+- For a native-format project, `native.startTimeoutSeconds` sets the whole-start
+  deadline of `up` and `restart` when `HACK_COMPOSE_STARTUP_TIMEOUT_MS` is not
+  set (the variable wins, and `config validate` says so). The native engine
+  allows at most 300 seconds there: a larger value gives `E_CONFIG_INVALID`
+  naming the cap, and `config validate` warns. Stop and recovery keep the
+  host budget. The Compose backend does not apply it and says so.
 
 ## Not supported yet
 

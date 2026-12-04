@@ -139,16 +139,12 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            upload_install: true
             skip_tests: true
           - os: ubuntu-24.04-arm
-            upload_install: false
             skip_tests: true
           - os: macos-15
-            upload_install: false
             skip_tests: true
           - os: macos-15-intel
-            upload_install: false
             skip_tests: true
     steps:
       - name: Checkout
@@ -237,15 +233,10 @@ jobs:
         if: ${{ inputs.channel != 'stable-dry-run' }}
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
-          INCLUDE_INSTALLERS: ${{ matrix.upload_install }}
         run: |
+          # The installers are rendered once, in create-release, from all four archives.
           mkdir "$RUNNER_TEMP/cli"
-          cd dist/release
-          cp hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
-          if [[ $INCLUDE_INSTALLERS == true ]]; then
-            cp "hack-$RELEASE_VERSION-install.sh" hack-install.sh \
-              "hack-$RELEASE_VERSION-codex-install.sh" hack-codex-install.sh "$RUNNER_TEMP/cli/"
-          fi
+          cp dist/release/hack-"$RELEASE_VERSION"-*.tar.gz "$RUNNER_TEMP/cli/"
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.channel != 'stable-dry-run' }}
         with:
@@ -281,6 +272,10 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
         run: bun scripts/desktop-release-assets.ts verify "$RUNNER_TEMP/desktop" "$RELEASE_VERSION"
+      - name: Pin every archive digest in the installers and the checksum asset
+        env:
+          RELEASE_VERSION: ${{ needs.plan-stable.outputs.version }}
+        run: bun scripts/installer/stable-download.ts "$RUNNER_TEMP/cli" "$RELEASE_VERSION"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.plan-stable.outputs.tag }}

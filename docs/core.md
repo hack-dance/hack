@@ -117,9 +117,11 @@ Use the [CLI overview](cli.md) to choose a command and the
 ## Backends
 
 The Compose backend is the default on every platform and runs the examples on this
-page. The native backend is an opt-in preview on Apple Silicon macOS, installed
-through the separate `hack-next` channel. Its launcher selects native
-(`HACK_RUNTIME_BACKEND=native`) unless you set `HACK_RUNTIME_BACKEND=compose`.
-Native runs prepared projects without Docker Desktop or OrbStack. See
-[the native backend overview](native/README.md). Coming from v4? See
+page. The native backend is an opt-in preview included in the standard Apple
+Silicon macOS install (and also available through the `hack-next` prerelease
+channel). Enable it per project or globally with `hack config set runtime.engine
+native`, or per command with `HACK_RUNTIME_BACKEND=native`. Native runs prepared
+projects without Docker Desktop or OrbStack. See
+[Turn on the native engine (preview)](versions/v5/install.md#turn-on-the-native-engine-preview)
+and [the native backend overview](native/README.md). Coming from v4? See
 [Upgrade to v5](versions/v5/upgrade.md).

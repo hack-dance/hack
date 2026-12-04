@@ -46,8 +46,15 @@ const HACK_SHARED_NETWORKS: readonly string[] = [
 /** Bound for each read; a healthy engine answers in well under a second. */
 export const ENGINE_PREFLIGHT_TIMEOUT_MS = 20_000;
 
-const NO_DOCKER_MESSAGE =
-  "This machine has no `docker` command, and Hack's Compose runtime needs Docker Engine with Docker Compose v2. Install them, or turn on the Docker option of the cloud or sandbox environment you are in, then check with `docker info` and `docker compose version` and retry. An environment that cannot run a container engine cannot start this project with Hack.";
+/**
+ * What still works without a container engine. Cloud sandboxes without
+ * Docker (Codex cloud, for example) can still resolve project env and run
+ * host commands with it, so the refusal names those commands and the page.
+ */
+export const ENV_ONLY_WITHOUT_DOCKER_HINT =
+  "Without a container engine, Hack still resolves the project's env and runs host commands with it: `hack env exec --service <service> -- <command>` and `hack env explain <key> --service <service>`. See https://hack.foo/docs/v5/guides/cloud-environments";
+
+const NO_DOCKER_MESSAGE = `This machine has no \`docker\` command, and Hack's Compose runtime needs Docker Engine with Docker Compose v2. Install them, or turn on the Docker option of the cloud or sandbox environment you are in, then check with \`docker info\` and \`docker compose version\` and retry. ${ENV_ONLY_WITHOUT_DOCKER_HINT}`;
 
 const NO_COMPOSE_MESSAGE =
   "Docker is running, but `docker compose version` failed: Hack needs the Docker Compose v2 plugin. Install it (on Ubuntu or Debian, the `docker-compose-v2` or `docker-compose-plugin` package), check with `docker compose version`, then retry.";

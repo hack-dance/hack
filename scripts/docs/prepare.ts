@@ -3,6 +3,16 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { curateCliReference } from "./curate-cli";
 import { embedDiagrams } from "./diagrams";
 import { pinInstallerExamples } from "./installer-pin";
+import {
+  definitionLinkPattern,
+  inlineLinkPattern,
+  type LlmsPageEntry,
+  maskInlineCodeSpans,
+  renderLlmsIndex,
+  renderMarkdownDocument,
+  splitMarkdownBlocks,
+  unmaskInlineCodeSpans,
+} from "./llms";
 import versions from "./versions.json";
 
 let activeRevision = versions.v5.revision;
@@ -11,15 +21,21 @@ let activeFiles: readonly string[] = versions.v5.publicFiles;
 export const repositoryRoot = resolve(import.meta.dir, "../..");
 const canonicalDocsRoot = resolve(repositoryRoot, "docs");
 const output = resolve(repositoryRoot, "site/content/docs");
+const markdownOutput = resolve(repositoryRoot, "site/public/docs");
 const heading = /^#\s+(.+)$/m;
-const links = /(!?\[[^\]\n]*\]\()([^\s)]+)([^)]*\))/g;
-const definitions = /^(\s{0,3}\[[^\]\n]+\]:\s*)(\S+)(.*)$/gm;
-/** The closing half of a link whose text wraps from the previous line. */
-const wrappedLinkTail = /^([^[\]\n]*\]\()([^\s)]+)([^)]*\))/g;
 const privatePath =
   /(?:^|\/)(?:_docs|\.hack-local|\.claude|\.codex|test-execution|node_modules|_internal|internal|evidence)(?:\/|$)/i;
 const external = /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i;
 const routes = new Map<string, string>();
+const knownDocRoutes = new Set<string>(
+  (["v4", "v5"] as const).flatMap((version) => {
+    const manifest = versions[version];
+    return [...manifest.entries, ...manifest.editorial].map(
+      (page) =>
+        `/docs/${version}${page.slug === "index" ? "" : `/${page.slug}`}`
+    );
+  })
+);
 
 /** Rename the old editorial label without corrupting source paths or identifiers. */
 export function publishedTerminology(text: string): string {
@@ -46,13 +62,31 @@ export function resolvePublicSource(file: string): string {
   return source;
 }
 
+function isKnownDocsPath(pathPart: string): boolean {
+  const withoutTrailingSlash =
+    pathPart.length > 1 ? pathPart.replace(/\/+$/, "") : pathPart;
+  if (knownDocRoutes.has(withoutTrailingSlash)) {
+    return true;
+  }
+  if (withoutTrailingSlash.endsWith(".md")) {
+    return knownDocRoutes.has(withoutTrailingSlash.slice(0, -3));
+  }
+  return false;
+}
+
 /** Local links may point to staged docs or existing tracked public repository files. */
 export function rewriteTarget(target: string, source: string): string {
-  if (/^\/(?:v4|v5)\/llms(?:-full)?\.txt$/.test(target)) {
+  const suffixIndex = target.search(/[?#]/);
+  const pathPart = suffixIndex < 0 ? target : target.slice(0, suffixIndex);
+  const suffix = suffixIndex < 0 ? "" : target.slice(suffixIndex);
+
+  if (/^\/(?:v4|v5)\/llms(?:-full)?\.txt$/.test(pathPart)) {
     return target;
   }
-  // A version's root page, e.g. the single "Using v4? See the v4 docs" pointer.
-  if (/^\/docs\/(?:v4|v5)$/.test(target)) {
+  if (isKnownDocsPath(pathPart)) {
+    if (privatePath.test(decodeURIComponent(target))) {
+      throw new Error(`Forbidden public link: ${target}`);
+    }
     return target;
   }
   if (external.test(target)) {
@@ -64,10 +98,7 @@ export function rewriteTarget(target: string, source: string): string {
     }
     return target;
   }
-  const hash = target.indexOf("#");
-  const file = hash < 0 ? target : target.slice(0, hash);
-  const fragment = hash < 0 ? "" : target.slice(hash);
-  const absolute = resolve(dirname(source), decodeURIComponent(file));
+  const absolute = resolve(dirname(source), decodeURIComponent(pathPart));
   const local = relative(repositoryRoot, absolute).split(sep).join("/");
   if (local.startsWith("../") || privatePath.test(local)) {
     throw new Error(
@@ -75,7 +106,7 @@ export function rewriteTarget(target: string, source: string): string {
     );
   }
   if (routes.has(absolute)) {
-    return `${routes.get(absolute)}${fragment}`;
+    return `${routes.get(absolute)}${suffix}`;
   }
   const isFile = activeFiles.includes(local);
   const isDirectory = activeFiles.some((path) => path.startsWith(`${local}/`));
@@ -83,63 +114,48 @@ export function rewriteTarget(target: string, source: string): string {
     throw new Error(`Missing public source at pinned revision: ${local}`);
   }
   const encoded = local.split("/").map(encodeURIComponent).join("/");
-  return `https://github.com/hack-dance/hack/${isFile ? "blob" : "tree"}/${activeRevision}/${encoded}${fragment}`;
+  return `https://github.com/hack-dance/hack/${isFile ? "blob" : "tree"}/${activeRevision}/${encoded}${suffix}`;
 }
 
-/** Rewrite every link target on one prose line. */
-async function rewriteLine(
-  line: string,
-  source: string,
-  patterns: readonly RegExp[]
-): Promise<string> {
-  let rewritten = line;
-  for (const pattern of patterns) {
-    for (const match of [...rewritten.matchAll(pattern)]) {
-      const target = match[2];
-      if (!target) {
-        continue;
+function rewriteProseLinks(chunk: string, source: string): string {
+  let rewritten = chunk;
+  for (const pattern of [inlineLinkPattern, definitionLinkPattern]) {
+    rewritten = rewritten.replace(
+      pattern,
+      (full, prefix: string, rawTarget: string, suffix: string) => {
+        if (!rawTarget) {
+          return full;
+        }
+        const isAngle = rawTarget.startsWith("<") && rawTarget.endsWith(">");
+        const inner = isAngle ? rawTarget.slice(1, -1) : rawTarget;
+        const replacement = rewriteTarget(inner, source);
+        // Repository blob pages are navigable sources, not browser image assets.
+        // Keep the source available without publishing a broken image embed.
+        const publishedPrefix =
+          prefix.startsWith("!") && external.test(replacement)
+            ? `View image: ${prefix.slice(1)}`
+            : prefix;
+        const formattedTarget = isAngle ? `<${replacement}>` : replacement;
+        return `${publishedPrefix}${formattedTarget}${suffix}`;
       }
-      const replacement = await rewriteTarget(target, source);
-      const prefix = match[1] ?? "";
-      // Repository blob pages are navigable sources, not browser image assets.
-      // Keep the source available without publishing a broken image embed.
-      const publishedPrefix =
-        prefix.startsWith("!") && external.test(replacement)
-          ? `View image: ${prefix.slice(1)}`
-          : prefix;
-      rewritten = rewritten.replace(
-        match[0],
-        `${publishedPrefix}${replacement}${match[3]}`
-      );
-    }
+    );
   }
   return rewritten;
 }
 
-async function rewriteLinks(content: string, source: string): Promise<string> {
+/** Rewrite prose links outside fenced and inline code to canonical site or pinned GitHub routes. */
+export function rewriteLinks(content: string, source: string): string {
   // Keep command/code examples byte-for-byte. Only prose links are navigational.
-  let fenced = false;
-  let openLinkText = false;
-  const result: string[] = [];
-  for (const line of content.split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) {
-      fenced = !fenced;
-    }
-    if (fenced) {
-      openLinkText = false;
-      result.push(line);
-      continue;
-    }
-    // Markdown allows link text to wrap; the target then starts a line.
-    const patterns = openLinkText
-      ? [wrappedLinkTail, links, definitions]
-      : [links, definitions];
-    // Stay open across a middle line of link text that has no bracket at all.
-    openLinkText =
-      /\[[^\]\n]*$/.test(line) || (openLinkText && !/[[\]]/.test(line));
-    result.push(await rewriteLine(line, source, patterns));
-  }
-  return result.join("\n");
+  return splitMarkdownBlocks(content)
+    .map((block) => {
+      if (block.fenced) {
+        return block.text;
+      }
+      const { masked, codeSpans } = maskInlineCodeSpans(block.text);
+      const rewritten = rewriteProseLinks(masked, source);
+      return unmaskInlineCodeSpans(rewritten, codeSpans);
+    })
+    .join("\n");
 }
 
 async function writeOrCheck(
@@ -237,6 +253,37 @@ async function writeDiagrams(
   }
   for (const [name, svg] of diagrams) {
     await writeOrCheck(resolve(diagramsOutput, name), svg, check);
+  }
+}
+
+/** Per-page raw Markdown files are generated output under site/public/docs. */
+async function writeMarkdownExports(
+  markdownExports: Map<string, string>,
+  check: boolean
+): Promise<void> {
+  if (check) {
+    let existing: string[];
+    try {
+      existing = [
+        ...new Bun.Glob("**/*").scanSync({
+          cwd: markdownOutput,
+          onlyFiles: true,
+        }),
+      ].sort();
+    } catch {
+      throw new Error("Raw Markdown docs missing; run bun run docs:prepare");
+    }
+    if (
+      JSON.stringify(existing) !==
+      JSON.stringify([...markdownExports.keys()].sort())
+    ) {
+      throw new Error("Raw Markdown docs differ; run bun run docs:prepare");
+    }
+  } else {
+    await rm(markdownOutput, { recursive: true, force: true });
+  }
+  for (const [name, text] of markdownExports) {
+    await writeOrCheck(resolve(markdownOutput, name), text, check);
   }
 }
 
@@ -384,6 +431,7 @@ async function stageVersion(
   version: "v4" | "v5",
   staged: Map<string, string>,
   exports: Map<string, string>,
+  markdownExports: Map<string, string>,
   diagrams: Map<string, string>
 ): Promise<void> {
   const manifest = versions[version];
@@ -409,12 +457,7 @@ async function stageVersion(
       documentRoute(version, slug)
     );
   }
-  const index = [
-    `# Hack ${manifest.label}`,
-    "",
-    `Source revision: ${manifest.revision}`,
-    "",
-  ];
+  const llmsPages: LlmsPageEntry[] = [];
   const corpus: string[] = [];
   const entries = manifest.entries.filter(
     (entry) => !manifest.editorial.some((page) => page.slug === entry.slug)
@@ -467,9 +510,16 @@ async function stageVersion(
       `${version}/${entry.slug}.md`,
       `---\ntitle: ${JSON.stringify(entry.title)}\n---\n\n${page}\n\n---\n\nSource: [${entry.source.label} · ${entry.source.explicit ? entry.source.file : entry.file}](https://github.com/hack-dance/hack/blob/${entry.source.revision}/${entry.source.file}).\n`
     );
-    index.push(
-      `- [${entry.title}](${url})${entry.source.explicit ? ` — ${entry.source.label}; source ${entry.source.revision}` : ""}`
+    markdownExports.set(
+      `${version}${entry.slug === "index" ? "" : `/${entry.slug}`}.md`,
+      renderMarkdownDocument({
+        title: entry.title,
+        file: entry.file,
+        text,
+        source: entry.source,
+      })
     );
+    llmsPages.push({ slug: entry.slug, title: entry.title, text });
     corpus.push(`<!-- ${provenance}; URL: ${url} -->\n${text}`);
   }
   // Pages only some versions publish appear in the sidebar only where they exist.
@@ -512,20 +562,30 @@ async function stageVersion(
     pages.map((entry) => entry.slug),
     staged
   );
-  exports.set(`${version}/llms.txt`, `${index.join("\n")}\n`);
+  exports.set(
+    `${version}/llms.txt`,
+    renderLlmsIndex({
+      version,
+      label: manifest.label,
+      revision: manifest.revision,
+      pages: llmsPages,
+    })
+  );
   exports.set(`${version}/llms-full.txt`, `${corpus.join("\n\n---\n\n")}\n`);
 }
 
 export async function prepare(check = false): Promise<void> {
   const staged = new Map<string, string>();
   const exports = new Map<string, string>();
+  const markdownExports = new Map<string, string>();
   const diagrams = new Map<string, string>();
   for (const version of ["v5", "v4"] as const) {
-    await stageVersion(version, staged, exports, diagrams);
+    await stageVersion(version, staged, exports, markdownExports, diagrams);
   }
   await writeDiagrams(diagrams, check);
   staged.set("meta.json", JSON.stringify({ pages: ["v5", "v4"] }));
   await writeDocuments(staged, check);
+  await writeMarkdownExports(markdownExports, check);
   for (const [name, text] of exports) {
     await writeOrCheck(
       resolve(repositoryRoot, "site/public", name),
@@ -541,7 +601,7 @@ export async function prepare(check = false): Promise<void> {
     );
   }
   console.log(
-    `${check ? "Checked" : "Staged"} versioned allowlisted public documents, navigation and LLM corpus.`
+    `${check ? "Checked" : "Staged"} versioned allowlisted public documents, raw Markdown twins, navigation and LLM corpus.`
   );
 }
 if (import.meta.main) {

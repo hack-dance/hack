@@ -22,6 +22,7 @@ import { extractArchive } from "../scripts/installer/bundle.ts";
 import {
   Channel,
   launcherBytes,
+  MOVED_ROOT_MESSAGE,
   rollbackUninstall,
 } from "../scripts/installer/channel.ts";
 import { download, secureUrl } from "../scripts/installer/download.ts";
@@ -132,6 +133,42 @@ async function installed(channelName?: string) {
   await f.channel.install("5.0.0-next.1", input.archive, input.checksum);
   return f;
 }
+
+fixtureTest(
+  "a root copied to the same path (image layer, snapshot) is refused with its cause",
+  async () => {
+    const f = await installed();
+    const root = f.channel.root;
+    // Same path, same files and modes, new directory identity: what a
+    // container image layer or a restored snapshot gives the channel.
+    renameSync(root, `${root}.orig`);
+    const copy = Bun.spawnSync(["cp", "-a", `${root}.orig`, root], {
+      timeout: 10_000,
+    });
+    expect(copy.exitCode).toBe(0);
+    expect(() => new Channel(root, f.source).validate()).toThrow(
+      MOVED_ROOT_MESSAGE
+    );
+    // The bootstrap's reinstall path gives the same reason, not the generic one.
+    expect(() => new Channel(root, f.source).initialize()).toThrow(
+      MOVED_ROOT_MESSAGE
+    );
+    expect(MOVED_ROOT_MESSAGE).toContain("fresh --root");
+    // A foreign marker (another path) keeps the generic refusal.
+    const other = await installed("other");
+    const marker = JSON.parse(
+      readFileSync(join(other.channel.root, ".channel.json"), "utf8")
+    ) as Record<string, unknown>;
+    writeFileSync(
+      join(other.channel.root, ".channel.json"),
+      jsonBytes({ ...marker, root: "/elsewhere" }),
+      { mode: 0o600 }
+    );
+    expect(() =>
+      new Channel(other.channel.root, other.source).validate()
+    ).toThrow("Foreign or malformed installation receipt");
+  }
+);
 
 fixtureTest(
   "managed launches refuse a custom home instead of hiding it from quiescence",

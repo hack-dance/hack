@@ -1777,6 +1777,8 @@ test("registered Release routes explicit prerelease to the same-commit reusable 
     APPLE_ID: "${{ secrets.APPLE_ID }}",
     APPLE_ID_PASSWORD: "${{ secrets.APPLE_ID_PASSWORD }}",
     APPLE_TEAM_ID: "${{ secrets.APPLE_TEAM_ID }}",
+    DOCKERHUB_USERNAME: "${{ secrets.DOCKERHUB_USERNAME }}",
+    DOCKERHUB_TOKEN: "${{ secrets.DOCKERHUB_TOKEN }}",
   });
   expect(release.jobs["create-release"]?.if).toContain(
     "inputs.channel == 'stable'"

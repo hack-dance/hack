@@ -22,18 +22,18 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 const CLI = resolve(import.meta.dir, "..", "index.ts");
 const SECRET = "synthetic-service-secret-not-real";
 
-// `compose config` stands in for Compose rendering the model. With
-// capture/config.uses naming a variable, the model's name includes that
-// variable's value (so it depends on it); otherwise it prints capture/config.out
-// (default: a clean model). It exits with capture/config.exit.
+// `compose config --variables` stands in for Compose listing the model's
+// variables: with capture/config.uses naming one, it lists that name;
+// otherwise it prints capture/config.out (default: none). It exits with
+// capture/config.exit.
 const STUB = [
   "#!/bin/sh",
   'cap="${0%/*}/../capture"',
   'printf "%s\\n" "$*" >> "$cap/docker-args.log"',
   'case " $* " in',
   '  *" config "*)',
-  '    if [ -f "$cap/config.uses" ]; then printf "{\\"name\\":\\"app-%s\\"}\\n" "$(printenv "$(cat "$cap/config.uses")")";',
-  '    elif [ -f "$cap/config.out" ]; then cat "$cap/config.out"; else printf "%s\\n" "{\\"name\\":\\"nokey\\",\\"services\\":{}}"; fi',
+  '    if [ -f "$cap/config.uses" ]; then n="$(cat "$cap/config.uses")"; printf "{\\"%s\\":{\\"Name\\":\\"%s\\"}}\\n" "$n" "$n";',
+  '    elif [ -f "$cap/config.out" ]; then cat "$cap/config.out"; else printf "%s\\n" "{}"; fi',
   '    exit "$(cat "$cap/config.exit" 2>/dev/null || echo 0)" ;;',
   '  *" logs "*) printf "%s\\n" "web-1  | stub log line"; exit 0 ;;',
   "esac",
@@ -202,20 +202,31 @@ test("without the key, a global secret the Compose model never uses does not blo
   expect((await composeCalls("down")).length).toBeGreaterThan(0);
 }, 60_000);
 
-test("without the key, a Compose model that depends on an omitted value is refused", async () => {
+test("without the key, a Compose model whose variables include an omitted value is refused", async () => {
   await storeSecretThenDropKey("STACK_ID", "global");
   await writeFile(join(root, "capture", "config.uses"), "STACK_ID");
   const down = await hack(["down"]);
   expect(down.code).not.toBe(0);
-  expect(down.all).toContain("Compose model uses an encrypted value");
+  expect(down.all).toContain("Compose files use an encrypted value");
   expect(await composeCalls("down")).toEqual([]);
 }, 60_000);
 
-test("without the key, a Compose model that cannot render is refused", async () => {
+test("without the key, a Compose model whose variables cannot be listed is refused", async () => {
   await storeSecretThenDropKey("APP_PORT", "global");
   await writeFile(join(root, "capture", "config.out"), "");
   await writeFile(join(root, "capture", "config.exit"), "15");
   const logs = await hack(["logs", "--no-follow", "web"]);
   expect(logs.code).not.toBe(0);
-  expect(logs.all).toContain("could not render the project's model");
+  expect(logs.all).toContain("could not confirm");
+}, 60_000);
+
+test("without the key, COMPOSE_ENV_FILES pointing elsewhere refuses", async () => {
+  await writeFile(
+    join(project, ".hack", "hack.env.default.yaml"),
+    "version: 1\nenvironment: default\nsecretsprovider: project_key\nvalues:\n  global:\n    COMPOSE_ENV_FILES: other.env\n"
+  );
+  await storeSecretThenDropKey("API_TOKEN", "global");
+  const down = await hack(["down"]);
+  expect(down.code).not.toBe(0);
+  expect(down.all).toContain("COMPOSE_ENV_FILES or COMPOSE_FILE");
 }, 60_000);

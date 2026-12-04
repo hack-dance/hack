@@ -6,10 +6,11 @@ import { composeModelUsesOmittedValues } from "../src/lib/compose-omission-probe
 import { OMITTED_ENCRYPTED_PLACEHOLDER } from "../src/lib/project-env-config.ts";
 
 /**
- * HACK-2939: whether the project's Compose model uses a value Hack left
- * undecrypted is Compose's own answer, so its rules for `extends`, YAML
- * escapes, `$$`, dotenv names and typed fields apply. These cases run the real
- * `docker compose config` (no engine needed) and skip where Compose is absent.
+ * HACK-2939: a keyless `down` or `logs` proceeds only when the project's
+ * Compose inputs show no use of the omitted values. The check over-approximates
+ * (a word scan of the Compose file and `.env`, plus Compose's own variable
+ * list for the whole model). Cases that need Compose run the real
+ * `docker compose config --variables` (no engine) and skip without it.
  */
 const hasCompose =
   Bun.spawnSync(["docker", "compose", "version"], {
@@ -42,55 +43,62 @@ const keyless = (name: string) => ({
   omitted: [name],
 });
 
-test.skipIf(!hasCompose)(
-  "an escaped project name that uses the value is caught",
-  async () => {
-    const composeFile = await project({
-      "docker-compose.yml":
-        'name: "app-\\u0024{STACK_ID:-fallback}"\nservices:\n  web:\n    image: alpine:3.22\n',
-    });
-    expect(
-      await composeModelUsesOmittedValues({
-        composeFile,
-        ...keyless("STACK_ID"),
-      })
-    ).toBe("uses");
-  }
-);
+const probe = (composeFile: string, name: string) =>
+  composeModelUsesOmittedValues({ composeFile, ...keyless(name) });
 
-test.skipIf(!hasCompose)(
-  "a dotenv project name that uses the value is caught",
-  async () => {
-    const composeFile = await project({
-      "docker-compose.yml": "services:\n  web:\n    image: alpine:3.22\n",
-      ".env": "COMPOSE_PROJECT_NAME=app-${STACK_ID:-fallback}\n",
-    });
-    expect(
-      await composeModelUsesOmittedValues({
-        composeFile,
-        ...keyless("STACK_ID"),
-      })
-    ).not.toBe("clean");
-  }
-);
+test("an escaped project name that uses the value is caught", async () => {
+  const composeFile = await project({
+    "docker-compose.yml":
+      'name: "app-\\u0024{STACK_ID:-fallback}"\nservices:\n  web:\n    image: alpine:3.22\n',
+  });
+  expect(await probe(composeFile, "STACK_ID")).toBe("uses");
+});
 
-test.skipIf(!hasCompose)(
-  "a typed field reached through extends is caught",
-  async () => {
-    const composeFile = await project({
-      "base.yaml":
-        'services:\n  base:\n    image: alpine:3.22\n    ports: ["${APP_PORT}:80"]\n',
-      "docker-compose.yml":
-        "services:\n  web:\n    extends:\n      file: base.yaml\n      service: base\n",
-    });
-    expect(
-      await composeModelUsesOmittedValues({
-        composeFile,
-        ...keyless("APP_PORT"),
-      })
-    ).not.toBe("clean");
-  }
-);
+test("a conditional form in the project name is caught", async () => {
+  const composeFile = await project({
+    "docker-compose.yml":
+      'name: "app-${STACK_ID:+production}"\nservices:\n  web:\n    image: alpine:3.22\n',
+  });
+  expect(await probe(composeFile, "STACK_ID")).toBe("uses");
+});
+
+test("values that cancel out through a dotenv chain are caught", async () => {
+  // Review finding: renders with A and B varied together all agree, but the
+  // real values (A set, B empty) select another project.
+  const composeFile = await project({
+    "docker-compose.yml": "services:\n  web:\n    image: alpine:3.22\n",
+    ".env":
+      "A_ON=${A:+x}\nB_ON=${B:+xx}\nCOMPOSE_PROJECT_NAME=${A_ON:-xx}${B_ON:-x}\n",
+  });
+  expect(await probe(composeFile, "A")).toBe("uses");
+  expect(await probe(composeFile, "B")).toBe("uses");
+});
+
+test("an include is not followed, so it is not clean", async () => {
+  const composeFile = await project({
+    "docker-compose.yml":
+      "include:\n  - other/compose.yml\nservices:\n  web:\n    image: alpine:3.22\n",
+  });
+  expect(await probe(composeFile, "API_TOKEN")).toBe("unknown");
+});
+
+test("a use in a service of an inactive profile is caught", async () => {
+  const composeFile = await project({
+    "docker-compose.yml":
+      "services:\n  web:\n    image: alpine:3.22\n  debug:\n    image: alpine:3.22\n    profiles: [debug]\n    networks: [dbg]\nnetworks:\n  dbg:\n    name: net-${NET_ID}\n",
+  });
+  expect(await probe(composeFile, "NET_ID")).toBe("uses");
+});
+
+test.skipIf(!hasCompose)("a use in an extends file is caught", async () => {
+  const composeFile = await project({
+    "base.yaml":
+      'services:\n  base:\n    image: alpine:3.22\n    labels:\n      x: "${APP_PORT:+on}"\n',
+    "docker-compose.yml":
+      "services:\n  web:\n    extends:\n      file: base.yaml\n      service: base\n",
+  });
+  expect(await probe(composeFile, "APP_PORT")).toBe("uses");
+});
 
 test.skipIf(!hasCompose)(
   "a $$ escape is not a use, and an unused value is clean",
@@ -99,41 +107,6 @@ test.skipIf(!hasCompose)(
       "docker-compose.yml":
         'services:\n  web:\n    image: alpine:3.22\n    command: ["sh", "-c", "echo $$API_TOKEN"]\n',
     });
-    expect(
-      await composeModelUsesOmittedValues({
-        composeFile,
-        ...keyless("API_TOKEN"),
-      })
-    ).toBe("clean");
-  }
-);
-
-test.skipIf(!hasCompose)(
-  "a conditional form that consumes the value is caught",
-  async () => {
-    // `${NAME:+x}` never prints the value but depends on whether it is empty.
-    const composeFile = await project({
-      "docker-compose.yml":
-        'name: "app-${STACK_ID:+production}"\nservices:\n  web:\n    image: alpine:3.22\n',
-    });
-    expect(
-      await composeModelUsesOmittedValues({
-        composeFile,
-        ...keyless("STACK_ID"),
-      })
-    ).toBe("uses");
-  }
-);
-
-test.skipIf(!hasCompose)(
-  "a use in a service of an inactive profile is caught",
-  async () => {
-    const composeFile = await project({
-      "docker-compose.yml":
-        "services:\n  web:\n    image: alpine:3.22\n  debug:\n    image: alpine:3.22\n    profiles: [debug]\n    networks: [dbg]\nnetworks:\n  dbg:\n    name: net-${NET_ID}\n",
-    });
-    expect(
-      await composeModelUsesOmittedValues({ composeFile, ...keyless("NET_ID") })
-    ).toBe("uses");
+    expect(await probe(composeFile, "API_TOKEN")).toBe("clean");
   }
 );

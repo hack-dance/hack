@@ -2305,6 +2305,11 @@ export async function resolveModernComposeEnvOverrides(opts: {
           env: modern.globalEnv,
           omitted: modern.omittedEncrypted,
         }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
     });
   }
   // After a successful read, so a refusal stays one line.
@@ -2494,6 +2499,11 @@ export async function resolveProjectExecutionEnv(opts: {
           env: modern.globalEnv,
           omitted: modern.omittedEncrypted,
         }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
     });
   }
   // After a successful read, so a refusal stays one line.

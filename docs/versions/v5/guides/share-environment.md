@@ -114,9 +114,10 @@ they find one; without it they leave encrypted values undecrypted and still stop
 the project or print its logs. They still need it when an encrypted global value
 could select the Docker engine or the Compose project: a Docker connection
 variable such as `DOCKER_HOST` or `CONTAINER_HOST`, any `COMPOSE_*` variable, or a
-value the project's Compose model uses. Hack asks Compose itself
-(`docker compose config`), so `extends`, `include`, the `.env` file and the
-project name all count. `down` also needs it when the project
+value the project's Compose files may use. Hack errs on the side of asking: a
+name that appears anywhere in the Compose file or its `.env`, in Compose's own
+list of the model's variables (`extends` files and every profile included), or a
+Compose file with `include:` all keep the key required. `down` also needs it when the project
 has `down` lifecycle hooks, which run with the project's env.
 
 ### Key format and who can read the secrets

@@ -48,6 +48,8 @@ export async function assertOmittedEncryptedNamesAreSafe(opts: {
   readonly command: EncryptedEnvOmissionCommand;
   readonly omitted: readonly string[];
   readonly modelCheck: () => Promise<"clean" | "uses" | "unknown">;
+  /** COMPOSE_ENV_FILES or COMPOSE_FILE points Compose at other files. */
+  readonly composeInputsRedirected: boolean;
 }): Promise<void> {
   if (opts.omitted.length === 0) {
     return;
@@ -60,12 +62,17 @@ export async function assertOmittedEncryptedNamesAreSafe(opts: {
       `hack ${opts.command} needs the project env key here: ${selecting.join(", ")} ${selecting.length === 1 ? "is" : "are"} encrypted and can select the Docker engine or Compose project. ${fix}`
     );
   }
+  if (opts.composeInputsRedirected) {
+    throw new ProjectEnvKeyMissingError(
+      `hack ${opts.command} needs the project env key here: COMPOSE_ENV_FILES or COMPOSE_FILE makes Compose read other files, which may use the encrypted ${opts.omitted.join(", ")}. ${fix}`
+    );
+  }
   const check = await opts.modelCheck();
   if (check !== "clean") {
     throw new ProjectEnvKeyMissingError(
       check === "uses"
-        ? `hack ${opts.command} needs the project env key here: the project's Compose model uses an encrypted value (one of ${opts.omitted.join(", ")}). ${fix}`
-        : `hack ${opts.command} needs the project env key here: Compose could not render the project's model without the encrypted ${opts.omitted.join(", ")}. ${fix}`
+        ? `hack ${opts.command} needs the project env key here: the project's Compose files use an encrypted value (one of ${opts.omitted.join(", ")}). ${fix}`
+        : `hack ${opts.command} needs the project env key here: Hack could not confirm that the project's Compose files do not use the encrypted ${opts.omitted.join(", ")}. ${fix}`
     );
   }
 }

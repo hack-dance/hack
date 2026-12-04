@@ -157,6 +157,13 @@ pub enum Field {
 /// when the row has none (the form offers Source for that).
 pub fn set(row: &Row, field: Field) -> Option<Vec<Op>> {
     let path = service(&row.name);
+    // Picking the kind it already has changes nothing, so the fields that
+    // kind carries (`max_retries` for on-failure) stay.
+    if let Field::Restart(kind) = &field
+        && row.restart.as_deref() == Some(kind.as_str())
+    {
+        return Some(Vec::new());
+    }
     // An emptied command means the image's own: drop the override rather
     // than write one the compiler refuses.
     if let Field::Command(command) = &field
@@ -329,6 +336,12 @@ mod tests {
                 path: JsonPath::parse("/services/api/command"),
                 value: json!({ "shell": "api serve" })
             }]
+        );
+        // Picking the current restart kind keeps what it carries.
+        assert!(
+            set(api, Field::Restart("on-failure".into()))
+                .unwrap()
+                .is_empty()
         );
         // Clearing the command removes the override.
         assert_eq!(

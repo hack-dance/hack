@@ -49,6 +49,9 @@ pub(super) struct ServiceInputs {
     shown: [String; 4],
     /// A port the draft can't take; Save waits while it is there.
     pub(super) invalid: Option<&'static str>,
+    /// Program or Shell, kept here so the choice holds even before there
+    /// is a command override to carry it.
+    shell: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -114,6 +117,9 @@ impl HackApp {
         if let Some(inputs) = self.config.service_inputs.as_mut()
             && inputs.name == row.name
         {
+            if let Some(command) = &row.command {
+                inputs.shell = matches!(command, Command::Shell(_));
+            }
             let states = [&inputs.image, &inputs.hostname, &inputs.port, &inputs.args];
             for (index, value) in values.iter().enumerate() {
                 if inputs.shown[index] == *value {
@@ -195,12 +201,10 @@ impl HackApp {
                         },
                         _ => {
                             let shell = app
-                                .service_rows()
-                                .and_then(|(_, rows)| {
-                                    let name = app.config.service_inputs.as_ref()?.name.clone();
-                                    rows.into_iter().find(|row| row.name == name)
-                                })
-                                .is_some_and(|row| matches!(row.command, Some(Command::Shell(_))));
+                                .config
+                                .service_inputs
+                                .as_ref()
+                                .is_some_and(|inputs| inputs.shell);
                             Field::Command(if shell {
                                 Command::Shell(value)
                             } else {
@@ -220,6 +224,7 @@ impl HackApp {
             args,
             shown: values,
             invalid: None,
+            shell: matches!(row.command, Some(Command::Shell(_))),
             _subs: subs,
         });
     }
@@ -707,7 +712,7 @@ impl HackApp {
                     )
             }
         };
-        let shell = matches!(row.command, Some(Command::Shell(_)));
+        let shell = inputs.shell;
         let row_ = row.clone();
         let third = div()
             .flex()
@@ -726,6 +731,10 @@ impl HackApp {
                         ui,
                         cx,
                         move |app, choice, cx| {
+                            if let Some(inputs) = app.config.service_inputs.as_mut() {
+                                inputs.shell = choice == 1;
+                            }
+                            cx.notify();
                             let line = row_.command.as_ref().map(Command::line).unwrap_or_default();
                             let command = if choice == 1 {
                                 Command::Shell(line)

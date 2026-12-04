@@ -45,6 +45,10 @@ private native home. Read [Try native on Apple Silicon](../native/start.md)
 first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).
+With the native engine selected, `hack config validate` also says when a valid
+native-format project will not start there yet. A project that sets `routes` or
+`open` gets one line, and `native_start` in `--json`, naming the setting and the
+`E_NATIVE_PROJECT_UNSUPPORTED` refusal that `hack up` gives. The check still exits 0.
 The preview shows where each project setting (`dev_host`, `internal`, `tools` and so on)
 goes in the native file. A setting that native projects do not apply yet is listed as
 `native_application_pending` and blocks the conversion rather than being dropped.

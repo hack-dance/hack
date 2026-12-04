@@ -13,14 +13,22 @@
 //! - [`containerd`]: Deterministic `containerd 2.2+` EROFS snapshotter + `crun` OCI 1.1
 //!   `config.json` planner producing read-only `virtio-blk` / fscache mounts, topmost-first
 //!   `overlayfs` mount specs, and least-privilege non-root container specs.
+//! - [`oci_manifest`]: OCI Image Manifest v1 / Docker V2 Schema 2 + OCI Image Config parser
+//!   and 4× parallel multi-layer OCI layout ingestion into [`store::ErofsLayerStore`].
+//! - [`containerd_runtime`]: Concrete [`containerd_runtime::ContainerdErofsRuntime`]
+//!   implementing [`ContainerRuntime`] over [`store::ErofsLayerStore`],
+//!   [`containerd::ContainerdErofsPlan`], and an injectable
+//!   [`containerd_runtime::GuestRuntimeTransport`].
 //! - [`runtime`]: Typed `ContainerRuntime` trait decoupling container orchestration from
 //!   `dockerd`, plus a deterministic [`runtime::MockContainerRuntime`] for contract testing.
 //! - [`error`]: Contextual, inspectable [`error::StoreError`] and [`error::RuntimeError`] types.
 
 pub mod containerd;
+pub mod containerd_runtime;
 pub mod erofs;
 pub mod error;
 pub mod index;
+pub mod oci_manifest;
 pub mod runtime;
 pub mod store;
 
@@ -32,6 +40,9 @@ pub use containerd::{
     OCI_RUNTIME_SPEC_VERSION, OciCapabilities, OciCpuResources, OciLinux, OciLinuxResources,
     OciMemoryResources, OciMount, OciNamespace, OciProcess, OciRlimit, OciRoot, OciRuntimeSpec,
     OciUser, OverlayfsMountSpec, VirtioBlkAttachment, virtio_blk_device_path,
+};
+pub use containerd_runtime::{
+    ContainerdErofsRuntime, GuestContainerStatus, GuestRuntimeTransport, InMemoryGuestTransport,
 };
 pub use erofs::{
     EROFS_BLKSZBITS_4K, EROFS_BLKSZBITS_16K, EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE_4K,
@@ -47,6 +58,17 @@ pub use index::{
     LAYER_INDEX_SCHEMA_VERSION, LAYER_INDEX_SCHEMA_VERSION_V1, LayerIndex, LayerRecord,
     format_sha256_digest, is_valid_sha256_hex, layer_index_key, parse_blob_filename,
     validate_owner_ref, validate_sha256_digest,
+};
+pub use oci_manifest::{
+    DOCKER_IMAGE_CONFIG_MEDIA_TYPE, DOCKER_LAYER_TAR_GZIP_MEDIA_TYPE,
+    DOCKER_MANIFEST_LIST_V2_MEDIA_TYPE, DOCKER_MANIFEST_V2_MEDIA_TYPE, IngestedOciImage,
+    IngestedOciLayer, MAX_LAYER_CONCURRENCY, MAX_OCI_JSON_BYTES, MAX_OCI_LAYERS,
+    MAX_OCI_LAYERS_HARD_CAP, OCI_IMAGE_CONFIG_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE,
+    OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE, OCI_LAYER_TAR_MEDIA_TYPE,
+    OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, OciContainerConfig, OciDescriptor, OciImageConfig,
+    OciImageDefaults, OciImageIndex, OciImageManifest, OciIngestOptions, OciLayoutMarker,
+    OciPlatform, OciRootfs, compression_for_layer_media_type, ingest_oci_layout,
+    parse_oci_image_config, parse_oci_image_index, parse_oci_manifest,
 };
 pub use runtime::{
     BuildSpec, ContainerId, ContainerInspection, ContainerRuntime, ContainerSpec, ContainerState,

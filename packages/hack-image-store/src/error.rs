@@ -82,6 +82,13 @@ pub enum StoreError {
         /// Normalized path inside the EROFS image.
         entry_path: String,
     },
+    /// An OCI image layout, manifest, or image config failed validation or parsing.
+    InvalidManifest {
+        /// Optional path to the offending layout/manifest/config file.
+        path: Option<PathBuf>,
+        /// Specific validation or parse failure detail.
+        detail: String,
+    },
     /// Internal mutex was poisoned by a panic on another thread.
     LockPoisoned,
 }
@@ -99,6 +106,14 @@ impl StoreError {
     /// Construct a structural EROFS validation error.
     pub(crate) fn invalid_erofs(path: Option<PathBuf>, detail: impl Into<String>) -> Self {
         Self::InvalidErofs {
+            path,
+            detail: detail.into(),
+        }
+    }
+
+    /// Construct an OCI layout/manifest/config validation error.
+    pub(crate) fn invalid_manifest(path: Option<PathBuf>, detail: impl Into<String>) -> Self {
+        Self::InvalidManifest {
             path,
             detail: detail.into(),
         }
@@ -156,6 +171,13 @@ impl fmt::Display for StoreError {
             }
             Self::EntryNotFound { entry_path } => {
                 write!(f, "entry '{entry_path}' not found in EROFS image")
+            }
+            Self::InvalidManifest {
+                path: Some(path),
+                detail,
+            } => write!(f, "invalid OCI manifest ({}): {detail}", path.display()),
+            Self::InvalidManifest { path: None, detail } => {
+                write!(f, "invalid OCI manifest: {detail}")
             }
             Self::LockPoisoned => write!(f, "store internal lock poisoned"),
         }

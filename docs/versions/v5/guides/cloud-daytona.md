@@ -92,6 +92,11 @@ page was checked on 2026-12-04, so this alternative was not part of the run.
 An image ships `hack` itself (no `hack-next` channel), so the image-layer
 refusal above does not apply; commands are then `hack`, not `hack-next`.
 
+With the image, edit `hack-start.sh`: delete its install block (from
+`if ! "$hack" --version` to its `fi`) and change
+`hack="$HOME/.hack-next/bin/hack-next"` to `hack=hack`, so it uses the image's
+`hack` instead of downloading a `hack-next` channel.
+
 ## Cloud credentials
 
 Not documented in the Daytona pages read for this guide. Daytona *Secrets*

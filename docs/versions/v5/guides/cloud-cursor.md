@@ -137,6 +137,7 @@ Engine setup above, or copy the binaries into your own Dockerfile:
 
 ```dockerfile
 FROM ghcr.io/hack-dance/hack:next AS hack
+FROM ubuntu:24.04
 COPY --from=hack /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler /usr/local/bin/
 ```
 
@@ -146,6 +147,11 @@ An image ships `hack` itself (no `hack-next` channel), so the image-layer
 refusal above does not apply; commands are then `hack`, not `hack-next`. Check that `sudo service docker start` works with the Docker
 package you install: Ubuntu's `docker.io` failed it in the run, and Debian's
 was not checked.
+
+With an image, edit the two `.cursor` scripts: delete the install block in
+`hack-install.sh` (from `if ! "$hack" --version` to its `fi`) and change the
+line `hack="$HOME/.hack-next/bin/hack-next"` to `hack=hack` in both, so they use
+the image's `hack` instead of downloading a `hack-next` channel.
 
 ## Cloud credentials
 

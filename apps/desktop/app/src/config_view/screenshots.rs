@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 14] = [
+const FRAMES: [&str; 16] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -106,7 +106,12 @@ const FRAMES: [&str; 14] = [
     "config-dirty-invalid",
     "config-saved",
     "config-read-only",
+    "config-viewed-compose",
+    "config-not-committed",
 ];
+
+/// A Compose file a legacy project still has, opened from Files.
+const COMPOSE: &str = "services:\n  api:\n    image: ghcr.io/storefront/api:dev\n    ports:\n      - \"3000\"\n  web:\n    image: ghcr.io/storefront/web:dev\n    depends_on:\n      - api\n";
 
 fn buffer(text: &str) -> Buffer {
     Buffer::from_text(&config_path(Path::new(ROOT)), Format::Json, text)
@@ -243,6 +248,28 @@ fn setup(
         "config-lifecycle-legacy" => {
             install(app, buffer(LEGACY));
             app.config.section = Section::Lifecycle;
+        }
+        "config-viewed-compose" => {
+            // Clicked in Files: Hack reads hack.config.json, so the Compose
+            // file is only shown, read-only, with the way back.
+            let path = Path::new(ROOT).join(".hack/docker-compose.yml");
+            let mut viewed = Buffer::from_text(&path, Format::Text, COMPOSE);
+            viewed.set_read_only(true);
+            app.config.viewing = Some(path.clone());
+            app.config.viewing_reads = Some(config_path(Path::new(ROOT)));
+            app.config.file = path.clone();
+            app.config.buffers.insert(path, viewed);
+            app.config.load = Load::Ready;
+            app.config.refresh_issues();
+            app.config.mode = Mode::Source;
+        }
+        "config-not-committed" => {
+            // The Config tab's tag opens this section; the list is the
+            // shared Git status read the tag counts.
+            install(app, buffer(NATIVE));
+            app.show_changes_fixture("changes-dirty");
+            app.tab = TAB;
+            app.config.section = Section::NotCommitted;
         }
         _ => unreachable!(),
     }

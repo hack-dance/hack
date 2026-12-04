@@ -69,6 +69,8 @@ const runCalls: string[][] = [];
 /** Where each `run` call sent the child's stdout. */
 const runStdoutTargets: string[] = [];
 let runExitResponder: ((cmd: readonly string[]) => number | null) | null = null;
+/** When true, the fake PATH lookup finds no `docker` (HACK-2898). */
+let dockerMissing = false;
 let execMockResponder:
   | ((
       cmd: readonly string[]
@@ -104,8 +106,12 @@ const shellMock = await registerScopedModuleMock({
       runStdoutTargets.push(opts?.stdout ?? "inherit");
       return runExitResponder?.(cmd) ?? 0;
     },
-    findExecutableInPath: (name?: string) =>
-      name === "hack" ? "/usr/local/bin/hack" : "/usr/bin/mkcert",
+    findExecutableInPath: (name?: string) => {
+      if (name === "docker" && dockerMissing) {
+        return null;
+      }
+      return name === "hack" ? "/usr/local/bin/hack" : "/usr/bin/mkcert";
+    },
     CommandError: class CommandError extends Error {},
   },
 });
@@ -215,6 +221,7 @@ beforeEach(async () => {
   fakeLinuxResolvedActive = false;
   execMockResponder = null;
   runExitResponder = null;
+  dockerMissing = false;
 });
 
 afterEach(async () => {
@@ -661,6 +668,36 @@ test(
         (call) => call.includes(loggingCompose) && call.includes("up")
       )
     ).toBe(true);
+  },
+  { timeout: 20_000 }
+);
+
+// HACK-2898: the no-Docker decision must come from the PATH lookup the tests
+// replace. Read from Bun.which directly, it followed the host instead: every
+// install test failed on a host without Docker, and this one on a host with it.
+test(
+  "global install skips the Docker steps when the PATH lookup finds no docker",
+  async () => {
+    dockerMissing = true;
+    await writeExecutable(join(tempDir!, GLOBAL_HACK_DIR_NAME, "bin", "gum"));
+    await writeExecutable(
+      join(tempDir!, GLOBAL_HACK_DIR_NAME, "bin", "mutagen")
+    );
+    const { runCli } = await import("../src/cli/run.ts");
+    const code = await runCli(["global", "install"]);
+    expect(code).toBe(0);
+
+    const caddyCompose = join(
+      tempDir!,
+      GLOBAL_HACK_DIR_NAME,
+      GLOBAL_CADDY_DIR_NAME,
+      GLOBAL_CADDY_COMPOSE_FILENAME
+    );
+    expect(await Bun.file(caddyCompose).exists()).toBe(false);
+    const dockerCalls = [...runCalls, ...execCalls].filter(
+      (call) => call[0] === "docker"
+    );
+    expect(dockerCalls).toEqual([]);
   },
   { timeout: 20_000 }
 );

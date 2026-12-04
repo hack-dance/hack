@@ -1150,7 +1150,9 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
 
   // HACK-2883: a native-only user has no Docker. Host DNS consent and the
   // custom-domain claim serve the Docker proxy, so they are skipped with it.
-  const docker = Bun.which("docker") !== null;
+  // The lookup goes through findExecutableInPath like every other tool here:
+  // it reads the current PATH, and tests replace it (HACK-2898).
+  const docker = findExecutableInPath("docker") !== null;
   if (docker) {
     await requireGlobalBrewInstallConsent(installBrewDeps);
     await preflightCustomDomainDnsClaim();

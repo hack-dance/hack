@@ -581,6 +581,22 @@ fn step(
     step.keeps_running = node
         .get(&JsonPath::parse("/persistent"))
         .is_some_and(|flag| flag.to_value() == Value::Bool(true));
+    // A legacy hook's singleton only applies to a persistent Before start
+    // step; anywhere else the CLI runs the command without it, so the form
+    // must not show guard ports or Reuse as if they protect anything.
+    if kind == DocKind::Legacy
+        && origin == Origin::Hook
+        && !(stage == Stage::BeforeStart && step.keeps_running)
+        && node.get(&JsonPath::parse("/singleton")).is_some()
+    {
+        step.ports.clear();
+        step.reuse = false;
+        if step.read_only.is_none() {
+            step.read_only = Some(
+                "Has guard ports that only apply to a long-running Before start step. Edit it in Source.",
+            );
+        }
+    }
     step
 }
 
@@ -970,6 +986,10 @@ pub fn move_to(
     // the row says so; legacy processes don't take the key at all.
     if doc == DocKind::Legacy && target != Stage::BeforeStart {
         map.remove("persistent");
+        // Without `persistent` a legacy hook's singleton does nothing.
+        if target != Stage::KeepsRunning {
+            map.remove("singleton");
+        }
     }
     let remove = delete(step)?;
     let (add, path) = match (target.hooks(doc), doc) {
@@ -1572,6 +1592,25 @@ mod tests {
     }
 
     #[test]
+    fn a_legacy_hook_shows_guard_ports_only_where_they_apply() {
+        let steps = read(
+            &root(
+                r#"{"lifecycle": {"up": {"before": [
+              {"command": "serve", "persistent": true, "singleton": {"ports": [4010], "onConflict": "adopt"}},
+              {"command": "once", "singleton": {"ports": [4011], "onConflict": "adopt"}}],
+              "after": [{"command": "later", "singleton": {"ports": [4012]}}]}}}"#,
+            ),
+            DocKind::Legacy,
+        );
+        assert_eq!(steps[0].ports, [4010]);
+        assert!(steps[0].reuse && steps[0].read_only.is_none());
+        for step in &steps[1..] {
+            assert!(step.ports.is_empty() && !step.reuse, "{step:?}");
+            assert!(step.read_only.is_some());
+        }
+    }
+
+    #[test]
     fn each_format_shows_the_conflict_key_its_runtime_reads() {
         let legacy = read(
             &root(
@@ -1590,10 +1629,25 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_hook_keeps_its_singleton_when_moved() {
+    fn a_legacy_hook_keeps_its_singleton_only_where_it_applies() {
         let text = r#"{"lifecycle": {"up": {"before": [{"name": "h", "command": "serve", "persistent": true, "singleton": {"ports": [4010], "onConflict": "adopt"}}]}}}"#;
         let tree = root(text);
         let steps = read(&tree, DocKind::Legacy);
+        // A process uses its guard ports: they move along.
+        let (ops, _) = move_to(
+            &tree,
+            &steps[0],
+            Stage::KeepsRunning,
+            DocKind::Legacy,
+            &names(&steps),
+        )
+        .unwrap();
+        let value = json::parse(&apply(text, &ops)).unwrap().to_value();
+        assert_eq!(
+            value["lifecycle"]["processes"][0]["singleton"]["ports"],
+            json!([4010])
+        );
+        // A run-once hook doesn't: they'd only look like a guard.
         let (ops, _) = move_to(
             &tree,
             &steps[0],
@@ -1603,9 +1657,10 @@ mod tests {
         )
         .unwrap();
         let value = json::parse(&apply(text, &ops)).unwrap().to_value();
-        assert_eq!(
-            value["lifecycle"]["up"]["after"][0]["singleton"]["ports"],
-            json!([4010])
+        assert!(
+            value["lifecycle"]["up"]["after"][0]
+                .get("singleton")
+                .is_none()
         );
     }
 

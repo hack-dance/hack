@@ -967,6 +967,9 @@ impl HackApp {
         self.config.error = None;
         self.config.cli = CliState::Idle;
         self.open_config(cx);
+        // Git status belongs to the checkout, not its config: read it now,
+        // even when this checkout has no config Hack can open.
+        self.read_changes(cx);
     }
 
     /// Apply a change to the draft, then re-run the fast checks.

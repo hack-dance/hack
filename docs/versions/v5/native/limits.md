@@ -1,9 +1,17 @@
 # What works and known limits
 
+## Commands on native
+
 See the [native command table](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#commands-on-native)
-for supported commands, refusal codes and the Compose capabilities that remain
-unavailable on native. `hack config adopt` requires Compose even with
-`--dry-run`. On native it refuses with `E_NATIVE_PROJECT_UNSUPPORTED`.
+for supported commands and refusal codes. `hack config adopt` requires Compose
+even with `--dry-run`. On native it refuses with `E_NATIVE_PROJECT_UNSUPPORTED`.
+
+## Compose features that stay on Compose
+
+See the [Compose feature limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#compose-features-that-stay-on-compose)
+in the full table for the Compose capabilities that remain unavailable on native.
+
+## Other limits
 
 Projects the pool was started with can run together. If a running pool does
 not share a project root, `hack up` restarts the pool to add it when nothing uses
@@ -54,3 +62,29 @@ fills, the oldest receipts expire as new ones are added.
 
 If all 64 attempts need their active directories, startup reports the attempt
 limit. Run `hack doctor --native-cleanup inspect` for cleanup guidance.
+
+## Idle polling and guest memory cadence
+
+To avoid continuous idle CPU wakeups on quiet projects, background watchers back
+off when state is steady and reset immediately on observed changes:
+
+- **Restart supervision (HTTPS routes and loopback ports).** The foreground
+  graph owner polls restart-supervised services every 1 s after startup or
+  activity, then doubles the interval up to a 15 s cap while idle. The 15 s cap
+  bounds the idle polling interval before a restart on a quiet graph is noticed;
+  readiness checks, lease contention, and rebind work can extend the total
+  outage beyond 15 s. Any probe recovery, route or port rebind, publisher exit,
+  extension, restore, or lease deferral resets the interval to 1 s.
+- **Attached `hack up` exit monitoring.** When all supervised services remain
+  running in an attached `hack up` session, the exit monitor backs off from 2 s
+  up to 30 s. Attached `up` can therefore take up to 30 s plus one status RPC
+  round-trip to notice the final service exit and start cleanup.
+- **Guest memory peak sampling.** The guest memory sampler backs off from 5 s
+  up to 30 s while idle. Brief memory spikes between 30 s samples can be missed
+  by the sampled peak, while kernel cumulative counters (PSI stalls, OOM kills,
+  and major faults) remain preserved.
+- **Guest memory return.** After its initial post-startup reclaim, the guest
+  memory-return loop continues watching for quiet periods (60 s idle watch,
+  90 s quiet window) and can compact and return free guest memory repeatedly
+  while the pool stays idle.
+

@@ -340,18 +340,18 @@ test("a balloon reading that cannot be right never breaks the figure or the samp
 
 test("a balloon that moves during one sample is subtracted at its larger reading", async () => {
   // One sample opens, in this order: the vmstat stand-in (balloon before), the memory
-  // figures, vmstat again (balloon after), the pressure counters, and vmstat a third time.
-  // Named pipes stand in for all three files and one writer feeds them in that order.
-  // Each of its writes blocks until the sampler opens that pipe, and the sampler opens the
-  // next pipe only after it has read the one before to its end, so every read gets
-  // exactly the contents meant for it without any timing.
+  // figures, vmstat again (balloon after, plus oom_kill/pgmajfault in the same pass),
+  // and the pressure counters. Named pipes stand in for all three files and one writer
+  // feeds them in that order. Each of its writes blocks until the sampler opens that
+  // pipe, and the sampler opens the next pipe only after it has read the one before to
+  // its end, so every read gets exactly the contents meant for it without any timing.
   const growing = [
     "nr_balloon_pages 0\n",
-    "nr_balloon_pages 1000000\n",
+    "nr_balloon_pages 1000000\noom_kill 0\npgmajfault 7\n",
   ] as const;
   const shrinking = [
     "nr_balloon_pages 1000000\n",
-    "nr_balloon_pages 0\n",
+    "nr_balloon_pages 0\noom_kill 0\npgmajfault 7\n",
   ] as const;
   for (const [before, after] of [growing, shrinking]) {
     const { root, paths } = await fixture();
@@ -363,7 +363,6 @@ test("a balloon that moves during one sample is subtracted at its larger reading
         [paths.meminfo, meminfo(6_000_000, 1_000_000)],
         [paths.vmstat, after],
         [paths.pressure, PRESSURE],
-        [paths.vmstat, "oom_kill 0\npgmajfault 7\n"],
       ];
       for (const pipe of [paths.vmstat, paths.meminfo, paths.pressure]) {
         await rm(pipe);
@@ -528,6 +527,37 @@ test("every POSIX shell on this host gives the same status line", async () => {
     } finally {
       await rm(root, { recursive: true, force: true });
     }
+  }
+});
+
+test("backs off sleep interval while memory is steady and resets immediately on change", async () => {
+  const { root, paths } = await fixture();
+  const sleepsFile = join(root, "sleeps.log");
+  try {
+    // Rounds 1-6 steady at 1,000,000 KiB used -> intervals 5, 5, 10, 20, 30, 30.
+    // Before round 7 memory jumps to 2,000,000 KiB -> interval resets to 5.
+    await writeFile(paths.meminfo, meminfo(6_000_000, 5_000_000));
+    await writeFile(`${paths.meminfo}.6`, meminfo(6_000_000, 4_000_000));
+    await writeFile(
+      paths.between,
+      [
+        `printf '%s\\n' "$interval_seconds" >> "${sleepsFile}"`,
+        'if test -f "$meminfo_file.$rounds"; then cat "$meminfo_file.$rounds" > "$meminfo_file"; fi',
+        "",
+      ].join("\n")
+    );
+    const result = await run({ paths, rounds: 8 });
+    expect(result.exitCode).toBe(0);
+    const sleeps = (await readFile(sleepsFile, "utf8"))
+      .trim()
+      .split("\n")
+      .map(Number);
+    expect(sleeps).toEqual([5, 5, 10, 20, 30, 30, 5]);
+    expect(await readFile(paths.status, "utf8")).toContain(
+      "peak_kib=2000000 samples=8 "
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

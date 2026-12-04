@@ -146,9 +146,15 @@ const GIT_WORKTREE_CONFIG = "config.worktree";
  *
  * The same two settings can also sit in `config.worktree` next to `config`,
  * which git reads after it, and so with priority, when the repository has
- * `extensions.worktreeConfig` on. That file is read here whenever it exists,
- * without looking at the extension: a location git would ignore is at worst
- * one more forbidden directory.
+ * `extensions.worktreeConfig` on. The two settings are treated differently,
+ * because they pull in opposite directions:
+ *
+ * - a location from that file is taken whenever the file exists, whether or
+ *   not the extension is on: a location git would ignore is at worst one
+ *   more forbidden directory;
+ * - `bare` from that file counts only when the extension is on, exactly as
+ *   for git: "bare" is what lets a repository have no main checkout, so a
+ *   leftover file git ignores must not be able to say it.
  */
 async function readGitCoreSettings(
   directory: string,
@@ -156,23 +162,33 @@ async function readGitCoreSettings(
 ): Promise<GitCoreSettings> {
   const worktrees: string[] = [];
   let bare = false;
+  let perWorktreeConfigOn = false;
   for (const name of files) {
+    const perWorktreeFile = name === GIT_WORKTREE_CONFIG;
     const text = await readGitConfigText(
       join(directory, name),
       // Every repository has `config`; the per-worktree file is optional.
-      name !== "config"
+      perWorktreeFile
     );
-    // The last `bare` wins, as it does for git, later files included.
-    for (const [key, value] of plainCoreEntries(text ?? "")) {
-      if (key === "worktree") {
+    // Whether git itself would read this file's `bare`.
+    const bareCounts = !perWorktreeFile || perWorktreeConfigOn;
+    for (const [key, value] of plainGitConfigEntries(text ?? "")) {
+      if (key === "core.worktree") {
         worktrees.push(gitConfigPath(value));
-      } else if (key === "bare") {
-        // A name with no `=` is true.
-        bare = value === null || gitConfigBoolean(value);
+      } else if (key === "core.bare" && bareCounts) {
+        // The last one wins, as it does for git.
+        bare = gitConfigFlag(value);
+      } else if (key === "extensions.worktreeconfig" && !perWorktreeFile) {
+        perWorktreeConfigOn = gitConfigFlag(value);
       }
     }
   }
   return { worktrees, bare };
+}
+
+/** A boolean setting; a name written with no `=` is true. */
+function gitConfigFlag(value: string | null): boolean {
+  return value === null || gitConfigBoolean(value);
 }
 
 /** The text of a git config file; `null` only for an optional one that is not there. */
@@ -202,13 +218,15 @@ function gitConfigPath(value: string | null): string {
 }
 
 /**
- * The entries of the plain `[core]` section, names in lower case, in file
- * order; a value is `null` for a name written without `=`. Throws on a
- * section header it cannot parse, an include, and a continued line.
+ * The entries of every section that has no subsection, as `section.name` in
+ * lower case, in file order; a value is `null` for a name written without
+ * `=`. Entries under a `[section "name"]` subsection are left out: they are
+ * different settings. Throws on a section header it cannot parse, an
+ * include, and a continued line.
  */
-function plainCoreEntries(text: string): [string, string | null][] {
+function plainGitConfigEntries(text: string): [string, string | null][] {
   const entries: [string, string | null][] = [];
-  let inPlainCore = false;
+  let section: string | null = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (line === "" || line.startsWith("#") || line.startsWith(";")) {
@@ -218,27 +236,30 @@ function plainCoreEntries(text: string): [string, string | null][] {
       throw new Error("git config not understood");
     }
     if (line.startsWith("[")) {
-      inPlainCore = isPlainCoreHeader(line);
-    } else if (inPlainCore) {
+      section = plainGitConfigSection(line);
+    } else if (section !== null) {
       const entry = GIT_CONFIG_ENTRY.exec(line);
       entries.push(
         entry?.[1] === undefined
-          ? [line.toLowerCase(), null]
-          : [entry[1].toLowerCase(), entry[2] ?? ""]
+          ? [`${section}.${line.toLowerCase()}`, null]
+          : [`${section}.${entry[1].toLowerCase()}`, entry[2] ?? ""]
       );
     }
   }
   return entries;
 }
 
-/** Whether a section header is `[core]` with no subsection. Throws on one it cannot parse and on an include. */
-function isPlainCoreHeader(line: string): boolean {
+/**
+ * The lower-case name of a section header that has no subsection, or `null`
+ * for one that has. Throws on a header it cannot parse and on an include.
+ */
+function plainGitConfigSection(line: string): string | null {
   const header = GIT_CONFIG_SECTION.exec(line);
   const name = header?.[1]?.toLowerCase() ?? "";
   if (name === "" || name.startsWith("include")) {
     throw new Error("git config not understood");
   }
-  return name === "core" && header?.[2] === undefined;
+  return header?.[2] === undefined ? name : null;
 }
 
 function gitConfigBoolean(value: string): boolean {

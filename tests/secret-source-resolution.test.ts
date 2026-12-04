@@ -477,6 +477,50 @@ test("a checkout location in git's per-worktree config counts too", async () => 
   expect(await ranOp()).toBe(false);
 });
 
+test("a per-worktree config that git ignores cannot make a repository count as bare", async () => {
+  // The main checkout is recorded nowhere, and the shared config says the
+  // repository is not bare. A leftover `config.worktree` says it is, but the
+  // extension that makes git read that file is off.
+  const gitDirectory = join(root, "leftover-git-data");
+  const { main, linked, config } = await movedRepository(
+    "leftover",
+    gitDirectory
+  );
+  const original = await readFile(config, "utf8");
+  expect(original).toContain("bare = false");
+  await writeFile(
+    join(gitDirectory, "config.worktree"),
+    "[core]\n\tbare = true\n"
+  );
+  const planted = await fakeOp(join(main, "bin", "op"));
+  const outside = await fakeOp(join(root, "tools", "op"));
+  for (const text of [
+    original,
+    `${original}[extensions]\n\tworktreeConfig = false\n`,
+    `${original}[extensions "other"]\n\tworktreeConfig = true\n`,
+  ]) {
+    await writeFile(config, text);
+    expect(await secretSourceForbiddenRoots({ projectRoot: linked })).toBe(
+      "unknown"
+    );
+    for (const op of [planted, outside]) {
+      expect((await resolveWith(linked, op)).ok).toBe(false);
+    }
+  }
+  expect(await ranOp()).toBe(false);
+
+  // With the extension on, git reads the file, and so does Hack: the
+  // repository is bare, has no main checkout, and resolution goes ahead.
+  await writeFile(config, `${original}[extensions]\n\tworktreeConfig = true\n`);
+  expect(await secretSourceForbiddenRoots({ projectRoot: linked })).not.toBe(
+    "unknown"
+  );
+  expect(await resolveWith(linked, outside)).toEqual({
+    ok: true,
+    value: VALUE,
+  });
+});
+
 test("a sparse checkout, which turns per-worktree config on, still resolves", async () => {
   const repo = await repository("sparse");
   await git(repo, ["sparse-checkout", "init", "--cone"]);

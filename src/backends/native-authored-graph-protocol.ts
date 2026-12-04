@@ -58,7 +58,39 @@ type Resource = {
   readonly phase: string;
   readonly networks?: readonly string[];
   readonly outbound: boolean;
+  /** The reviewed route a publishing owner serves from this service (HACK-2908). */
+  readonly routing?: NativeAuthoredRoute;
 };
+/** Canonical hostnames and the service port, as the runtime's route review lowers them. */
+export type NativeAuthoredRoute = {
+  readonly hostnames: readonly string[];
+  readonly port: number;
+};
+const HOSTNAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+/** One to eight sorted, distinct canonical hostnames and a port; anything else refuses. */
+function route(value: unknown): NativeAuthoredRoute {
+  if (
+    !(
+      fields(value, ["hostnames", "port"]) &&
+      Array.isArray(value.hostnames) &&
+      value.hostnames.length >= 1 &&
+      value.hostnames.length <= 8 &&
+      value.hostnames.every(
+        (name, index, names) =>
+          typeof name === "string" &&
+          HOSTNAME.test(name) &&
+          (index === 0 || (names[index - 1] as string) < name)
+      ) &&
+      unsigned(value.port) &&
+      value.port >= 1 &&
+      value.port <= 65_535
+    )
+  ) {
+    return refused();
+  }
+  return { hostnames: [...(value.hostnames as string[])], port: value.port };
+}
 type Terminal = {
   readonly id: string;
   readonly exit_code: number;
@@ -454,12 +486,20 @@ function resource(
     ) ||
     (value.id !== null && !hash(value.id)) ||
     typeof value.phase !== "string" ||
-    ["routing", "cache", "cache_provenance"].some(
+    ["cache", "cache_provenance"].some(
       (key) => value[key] !== undefined && value[key] !== null
-    )
+    ) ||
+    // Only a service container carries a route; a network never does.
+    (service === undefined &&
+      value.routing !== undefined &&
+      value.routing !== null)
   ) {
     return refused();
   }
+  const routing =
+    value.routing === undefined || value.routing === null
+      ? undefined
+      : route(value.routing);
   if (service) {
     if (
       value.kind !== "container" ||
@@ -506,6 +546,7 @@ function resource(
       phase: value.phase,
       networks: [...service.networks],
       outbound: false,
+      ...(routing ? { routing } : {}),
     };
   }
   if (
@@ -731,6 +772,8 @@ function receiptResources(opts: {
   );
   if (
     new Set(ids).size !== ids.length ||
+    // The runtime admits at most one routed service.
+    Object.values(resources).filter((item) => item.routing).length > 1 ||
     (phase === "ready-observed" &&
       Object.values(resources).some(
         (item) =>
@@ -963,6 +1006,8 @@ export function nativeAuthoredReceiptBinding(
           image: item.image,
           networks: item.networks,
           outbound: item.outbound,
+          // Present only for a routed service, so other bindings keep their bytes.
+          ...(item.routing ? { routing: item.routing } : {}),
         },
       ])
     ),

@@ -1,10 +1,12 @@
 # Give an agent the right context
 
 Read this version's [LLM index](/v5/llms.txt) or [full corpus](/v5/llms-full.txt).
+Every docs page is also served as plain Markdown by appending `.md` to its URL.
 They contain only the selected version's public docs:
 
 ```text
 https://hack.foo/v5/llms.txt
+https://hack.foo/docs/v5/guides/cloud-environments.md
 https://hack.foo/v5/llms-full.txt
 ```
 

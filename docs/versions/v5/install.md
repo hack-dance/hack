@@ -43,6 +43,35 @@ less hack-install.sh
 bash hack-install.sh
 ```
 
+The installer checks the downloaded archive against a SHA-256 before it unpacks
+or runs anything, and stops on a mismatch. The digest never comes from inside
+the archive. It is, in order:
+
+1. `HACK_INSTALL_SHA256`, if you set it;
+2. the digest written into the installer for the release it was published with;
+3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
+
+`HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
+change where the digest comes from, so a mirror cannot swap the archive. This
+protects against a changed archive; it still trusts the GitHub release itself.
+
+On a host that cannot reach GitHub, set all three: the mirror, the version and
+the digest (lowercase hex) from the release's `hack-<version>-SHA256SUMS` file:
+
+```sh
+HACK_RELEASE_BASE_URL=https://mirror.example/hack \
+HACK_INSTALL_VERSION=<version> \
+HACK_INSTALL_SHA256=<sha256> \
+  bash hack-install.sh
+```
+
+Releases published before this check have no checksum file, and their own
+installers do not verify the archive. To install one, run the current installer
+with `HACK_INSTALL_VERSION` and a `HACK_INSTALL_SHA256` from a source you trust.
+
+The installer keeps its download in a scratch folder under `TMPDIR` (`/tmp` when
+unset), on Linux and macOS, and removes it when it exits.
+
 Check the install:
 
 ```sh
@@ -81,7 +110,8 @@ Compose is the default backend on every platform. Updates keep your projects,
 settings and Docker volumes.
 
 - Homebrew: `brew upgrade hack-dance/tap/hack`
-- Release installer: `hack update`
+- Release installer: `hack update`. It checks the archive against the SHA-256
+  that GitHub records for the release file, and refuses a release that has none.
 
 To check for a newer release without changing anything, run
 `hack update --check --json --observe`. It prints the right upgrade command for
@@ -115,6 +145,11 @@ hack config set runtime.engine native          # current project
 hack native setup                             # prepare the VM runtime once
 hack status
 ```
+
+Native projects do not need Docker. Without a `docker` executable on the current `PATH`,
+`hack global install` skips its Docker steps (networks, proxy, DNS and logging
+containers) in one line and still succeeds. Until `hack native setup` has run,
+`hack status` and `hack doctor` say the native runtime is not set up yet.
 
 Use `hack config set --global runtime.engine native` to set the machine default.
 A project setting overrides the machine default. Set

@@ -206,7 +206,8 @@ pub(crate) fn guarded_names_with(
                 && meta.is_dir()
                 && meta.uid() == 0
                 && meta.mode() & 0o1000 != 0;
-            let allowed_dir = (index > 0 || as_ancestor) && writable_dir(component, &meta);
+            let allowed_dir = ((index > 0 || as_ancestor) && writable_dir(component, &meta))
+                || crate::source::admin_group_dir(&meta);
             if (index > 0 && !meta.is_dir())
                 || (meta.mode() & 0o022 != 0 && !sticky_root && !allowed_dir)
             {
@@ -603,6 +604,49 @@ pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Docker Desktop and OrbStack plugin links live in owner-only
+    /// directories (`~/.docker/cli-plugins`, `~/.orbstack/bin`) or under
+    /// `/Applications`, which is `root:admin` 775. A system plugin directory
+    /// under an admin-group 775 parent (`/usr/local/lib` from an Intel
+    /// Homebrew install) is now accepted; a world-writable one, or one
+    /// another group can write, still is not.
+    #[test]
+    fn plugin_directories_follow_the_admin_group_rule() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let base = std::env::temp_dir().join(format!("hack-plugin-admin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let lib = base.join("lib");
+        let plugins = lib.join("docker/cli-plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        for dir in [&base, &lib.join("docker"), &plugins] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let group = std::fs::metadata(&lib).unwrap().gid();
+        let set =
+            |m: u32| std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(m)).unwrap();
+        let admin = |gid| crate::source::TEST_ADMIN_GID.with(|cell| cell.set(gid));
+
+        set(0o775);
+        admin(Some(group));
+        assert!(
+            guarded_dir(&plugins, uid).is_some(),
+            "user:admin 775 parent"
+        );
+        admin(Some(group.wrapping_add(1)));
+        assert!(
+            guarded_dir(&plugins, uid).is_none(),
+            "another group can write"
+        );
+        admin(Some(group));
+        set(0o777);
+        assert!(guarded_dir(&plugins, uid).is_none(), "everyone can write");
+        set(0o755);
+        admin(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn private_discovery_preserves_file_precedence_and_masks_refused_system_plugins() {

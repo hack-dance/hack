@@ -733,8 +733,11 @@ fixture controls do not establish a live pass.
 
 The separate private version 14 mapper admits literal legacy `dev_host`, its
 already configured OAuth alias and `open.prefer`, together with closed static
-Caddy HTTP upstream labels. It pins full HTTPS origins rather than deriving a
-new host from the project name or a global domain. Routed services must configure
+Caddy HTTP upstream labels. It carries `dev_host` and `oauth` as the same
+top-level native keys (not folded into `routes.origin` or `routes.aliases`), so
+the compiler derives the same project origin and OAuth alias v4 served, never a
+new host from the project name or a global domain; the owner still checks every
+resolved origin against the literal legacy hosts. Routed services must configure
 exactly the existing `hack-dev` attachment and the project default bridge; other
 services retain only the default bridge and existing local named storage.
 

@@ -217,6 +217,28 @@ test("native next steps name only commands the native backend accepts", () => {
   });
 });
 
+test("compose next steps name the launcher the user ran", () => {
+  // A candidate run passes its launcher; the stable default stays `hack`.
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  expect(
+    initNextSteps({
+      backend: "compose",
+      devHost: "synthetic.hack.local",
+      command: candidate,
+    })
+  ).toEqual({
+    commands: [
+      "~/.hack-next/bin/hack-next up",
+      "~/.hack-next/bin/hack-next open",
+    ],
+    autoCommand:
+      "~/.hack-next/bin/hack-next up --detach && ~/.hack-next/bin/hack-next open",
+    routing:
+      "Check DNS/TLS for synthetic.hack.local; ~/.hack-next/bin/hack-next global install configures managed global domains (needs sudo).",
+  });
+});
+
 async function runInitAuto(opts: {
   readonly root: string;
   readonly repo: string;

@@ -54,6 +54,7 @@ exports, legacy redirects and unknown-version handling.
   editorial page with the same slug as a snapshot replaces it.
 - `bun run docs:prepare` rewrites relative links to site routes or pinned GitHub
   URLs, curates the generated CLI reference to the supported surface, and writes
+  per-page raw Markdown files under `/docs/<version>/...md` along with
   `/<version>/llms.txt` and `/<version>/llms-full.txt`.
 
 To move v5 to a newer prerelease:

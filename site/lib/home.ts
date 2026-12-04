@@ -20,7 +20,7 @@ export const tagline = taglineLines.join(" ");
 export const descriptionParts = {
   lead: "One command starts your API, your database and the tunnel to staging, and catches the sign-in you forgot.",
   emphasis: "Every branch gets its own running copy.",
-  tail: "One config, any machine.",
+  tail: "One config brings the right env to any machine or sandbox.",
 } as const;
 
 export const description = [

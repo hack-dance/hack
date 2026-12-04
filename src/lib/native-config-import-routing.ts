@@ -132,6 +132,7 @@ export function mapLegacyComposeRouting(opts: {
   }
   const devHost = config.dev_host;
   let aliasHost: string | null = null;
+  let oauth: { readonly enabled?: boolean; readonly tld?: string } | undefined;
   if (Object.hasOwn(config, "oauth")) {
     if (
       !(
@@ -146,15 +147,15 @@ export function mapLegacyComposeRouting(opts: {
     ) {
       return undefined;
     }
-    aliasHost = resolveProjectOauthAliasHost({
-      devHost,
-      oauth: {
-        ...(config.oauth.enabled === true ? { enabled: true } : {}),
-        ...(typeof config.oauth.tld === "string"
-          ? { tld: config.oauth.tld }
-          : {}),
-      },
+    oauth = Object.freeze({
+      ...(typeof config.oauth.enabled === "boolean"
+        ? { enabled: config.oauth.enabled }
+        : {}),
+      ...(typeof config.oauth.tld === "string"
+        ? { tld: config.oauth.tld }
+        : {}),
     });
+    aliasHost = resolveProjectOauthAliasHost({ devHost, oauth });
     if (aliasHost !== null && !host(aliasHost)) {
       return undefined;
     }
@@ -177,14 +178,14 @@ export function mapLegacyComposeRouting(opts: {
   }
   const routes: LegacyComposeRoutingIntent["routes"][number][] = [];
   const pointers: Pointer[] = [
-    { document: "config", source: "/dev_host", target: "/routes/origin" },
+    { document: "config", source: "/dev_host", target: "/dev_host" },
     { document: "compose", source: "/networks", target: "/existing_ingress" },
   ];
   if (Object.hasOwn(config, "oauth")) {
     pointers.push({
       document: "config",
       source: "/oauth",
-      target: "/routes/aliases",
+      target: "/oauth",
     });
   }
   if (Object.hasOwn(config, "open")) {
@@ -300,15 +301,12 @@ export function mapLegacyComposeRouting(opts: {
       openOrigin,
       routes: Object.freeze(routes),
     }),
+    // dev_host and oauth keep their own keys and meaning (HACK-2854): the
+    // compiler derives the same project origin and OAuth alias v4 serves.
     candidate: Object.freeze({
+      dev_host: devHost,
+      ...(oauth ? { oauth } : {}),
       routes: {
-        origin: `https://${devHost}`,
-        ...(aliasHost
-          ? {
-              aliases: { oauth: { origin: `https://${aliasHost}` } },
-              oauth_alias: "oauth",
-            }
-          : {}),
         http: Object.fromEntries(
           routes.map((route) => [
             route.service,
@@ -344,6 +342,51 @@ export function legacyRoutingStorageDocument(
         return [name, service];
       })
     );
+  }
+  return result;
+}
+
+/**
+ * The retained-routing candidate shape that adoptions prepared before
+ * HACK-2854 saved: dev_host and oauth folded into `routes.origin` and a
+ * declared `oauth` alias, in the same key order. Saved generations keep their
+ * bytes, so a generation prepared by an earlier CLI still matches; both
+ * shapes resolve to the same origins. Returns undefined for any other shape.
+ */
+export function legacyFoldedRoutingCandidate(
+  candidate: Readonly<Record<string, unknown>>
+): Record<string, unknown> | undefined {
+  const { dev_host: devHost, oauth, routes } = candidate;
+  if (
+    !(
+      host(devHost) &&
+      isRecord(routes) &&
+      exact(routes, ["http"]) &&
+      (oauth === undefined || isRecord(oauth))
+    )
+  ) {
+    return undefined;
+  }
+  const aliasHost = oauth
+    ? resolveProjectOauthAliasHost({ devHost, oauth })
+    : null;
+  const folded = {
+    origin: `https://${devHost}`,
+    ...(aliasHost
+      ? {
+          aliases: { oauth: { origin: `https://${aliasHost}` } },
+          oauth_alias: "oauth",
+        }
+      : {}),
+    http: routes.http,
+  };
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(candidate)) {
+    if (key === "dev_host") {
+      result.routes = folded;
+    } else if (key !== "oauth" && key !== "routes") {
+      result[key] = value;
+    }
   }
   return result;
 }

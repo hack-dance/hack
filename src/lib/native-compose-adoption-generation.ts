@@ -137,6 +137,7 @@ import {
 } from "./native-config-import-plan.ts";
 import {
   type LegacyComposeRoutingIntent,
+  legacyFoldedRoutingCandidate,
   mapLegacyComposeRouting,
 } from "./native-config-import-routing.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
@@ -984,6 +985,24 @@ async function requireSelectedTopologyOwner(opts: {
     refuse();
   }
 }
+/**
+ * The saved candidate bytes equal the current mapping. A retained-routing
+ * generation prepared before HACK-2854 saved the folded routing shape instead;
+ * both resolve to the same origins, so either exact form matches.
+ */
+function savedCandidateMatches(opts: {
+  readonly candidateText: string;
+  readonly preparedCandidate: Readonly<Record<string, unknown>>;
+  readonly routing: boolean;
+}): boolean {
+  if (opts.candidateText === JSON.stringify(opts.preparedCandidate)) {
+    return true;
+  }
+  const folded = opts.routing
+    ? legacyFoldedRoutingCandidate(opts.preparedCandidate)
+    : undefined;
+  return folded !== undefined && opts.candidateText === JSON.stringify(folded);
+}
 function retainedRoutingIntent(input: {
   readonly configText: string;
   readonly composeText: string;
@@ -1290,7 +1309,7 @@ async function readInputs(
           containers: savedRetainedFileContainers(meta),
         })
       : (projection?.candidate ?? mapped.candidate);
-    if (candidateText !== JSON.stringify(preparedCandidate)) {
+    if (!savedCandidateMatches({ candidateText, preparedCandidate, routing })) {
       refuse();
     }
     requireRetainedGenerationVersion(

@@ -21,6 +21,7 @@ Coming from v4? Follow [Upgrade from v4](upgrade.md). Using v4? See the
 
 [Troubleshooting](troubleshooting.md) maps common Doctor findings to their fixes.
 [What's new in 5.0](release-notes.md) summarizes the release.
+[License](license.md) says what you can do with Hack.
 
 Hack runs your services with Docker Compose on macOS and Linux. On Apple
 Silicon Macs you can opt in to the [native backend preview](native/start.md),

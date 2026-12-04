@@ -301,7 +301,8 @@ Start with [Install](https://hack.foo/docs/v5/install) and
 
 ## Contributing
 
-See [AGENTS.md](AGENTS.md) for how to build, test and propose changes.
+See [AGENTS.md](AGENTS.md) for how to build, test and propose changes, and
+[CONTRIBUTING.md](CONTRIBUTING.md) for the licence of contributions.
 
 Contributor notes for the native runtime, including how a new version of the
 VM software it pins is qualified, are in the
@@ -309,4 +310,27 @@ VM software it pins is qualified, are in the
 
 ## License
 
-See [LICENSE](./LICENSE).
+Hack is source available under the
+[Functional Source License, Version 1.1, MIT Future License](LICENSE)
+(`FSL-1.1-MIT`). The licence text decides; in plain words:
+
+- You can use, copy, modify and redistribute Hack for any purpose except a
+  Competing Use. The licence defines that as "making the Software available to
+  others in a commercial product or service" that substitutes for Hack,
+  substitutes for another product or service we offer using Hack that existed
+  when the release was published, or "offers the same or substantially similar
+  functionality as the Software".
+- Each release becomes available under the MIT license on the second
+  anniversary of the date it was published.
+- The agent plugins in [`plugins/`](plugins/) are MIT. Each package carries its
+  own `LICENSE`.
+- Releases published before the licence changed stay MIT: every 4.x release and
+  the 5.0 prereleases published before the change. Contributions other people
+  made to them under MIT remain available under MIT. The MIT text is in
+  [LICENSES/MIT.txt](LICENSES/MIT.txt).
+- Third-party software that ships with Hack keeps its own licence.
+
+The Functional Source License applies from the first release published after
+the change, in the 5.0 line. The `LICENSE` file at a release's tag says which
+terms cover that release. See the
+[license page](https://hack.foo/docs/v5/license) for the longer summary.

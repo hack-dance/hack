@@ -81,6 +81,10 @@ skills and nothing else: no hooks, no rules, no MCP server.
 | `hack-install` | Installation, stable or native preview selection, upgrade and rollback |
 | `hack-remote` | Prepare a project on a fresh dev machine, Codex Cloud or a CI container |
 
+Both plugin packages, `hack` and `hack-mcp`, are MIT licensed. Each carries its
+own `LICENSE` file. The `hack` executable they use has its own
+[licence](../LICENSE).
+
 ### Install
 
 Codex:

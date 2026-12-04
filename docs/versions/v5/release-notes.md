@@ -15,6 +15,8 @@ In short:
   starts and stops, and background commands.
 - **Optional:** the agent plugin, and the native backend preview on Apple Silicon.
 - **Gone:** hosted accounts, the dashboard, Hack Tickets and zellij.
+- **License:** Hack 5.0 is source available under the Functional Source
+  License; each release becomes MIT after two years. See [License](#license).
 
 ```mermaid
 ---
@@ -131,6 +133,22 @@ separate data. See [Try native](native/start.md) and
 
 Remote, gateway, node and dispatch commands and the macOS app remain in the
 repository. They are unsupported.
+
+## License
+
+Hack 5.0 changes licence from MIT to the Functional Source License, Version
+1.1, MIT Future License (`FSL-1.1-MIT`).
+
+- You can use, copy, modify and redistribute Hack for any purpose except
+  offering a competing commercial product or service.
+- Each release becomes available under the MIT license two years after it is
+  published.
+- The agent plugins stay MIT.
+- Everything already released stays MIT: every 4.x release and the 5.0
+  prereleases published before the change. The new licence applies from the
+  first release published after it.
+
+[License](license.md) has the licence's own wording and the links.
 
 ## Platforms
 

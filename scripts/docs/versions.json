@@ -6406,6 +6406,10 @@
         "title": "What's new in 5.0"
       },
       {
+        "slug": "license",
+        "title": "License"
+      },
+      {
         "slug": "guides/breaking-changes",
         "title": "Breaking changes from v4"
       },

@@ -1041,6 +1041,7 @@ export default function Home() {
             <a href={GITHUB}>github</a>
             <a href={CHANGELOG}>changelog</a>
             <Link href="/docs/v4">v4 docs</Link>
+            <Link href="/docs/v5/license">license</Link>
             <a href="/llms.txt">llms.txt</a>
             <a href="/llms-full.txt">markdown corpus</a>
           </nav>

@@ -67,6 +67,7 @@ the separate `hack-next` channel; `hack` always runs Compose.
 - [What's new in 5.0](versions/v5/release-notes.md) — the release notes.
 - [Breaking changes from v4](versions/v5/guides/breaking-changes.md) — one table, with what to do.
 - [Release process](guides/prereleases.md) — how preview releases are published.
+- [License](versions/v5/license.md) — source available now, MIT after two years; the agent plugins are MIT.
 
 ## Contribute
 

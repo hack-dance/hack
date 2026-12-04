@@ -504,6 +504,7 @@ async function stageVersion(
         "cli",
         "architecture",
         "reference",
+        ...optional("license"),
       ],
     })
   );

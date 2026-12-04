@@ -301,6 +301,21 @@ incompatible service whose unit points to another existing executable, it
 refuses and names `hack daemon install` as the repair. See
 [Upgrade the CLI](../versions/v5/upgrade.md#2-upgrade-the-cli).
 
+## License
+
+### Hack 5.0 is under the Functional Source License
+
+Hack changes licence from MIT to the Functional Source License, Version 1.1,
+MIT Future License (`FSL-1.1-MIT`). You can use, copy, modify and redistribute
+Hack for any purpose except offering a competing commercial product or service.
+Each release becomes available under the MIT license two years after it is
+published.
+
+The agent plugins under `plugins/` stay MIT. Everything already released stays
+MIT: every 4.x release and the 5.0 prereleases published before the change. The
+new licence applies from the first release published after it. Contributions
+are submitted under MIT. See [License](../versions/v5/license.md).
+
 For commit-level changes, see the
 [full history since v4.3.1](https://github.com/hack-dance/hack/compare/v4.3.1...next)
 and the [CHANGELOG](../../CHANGELOG.md).

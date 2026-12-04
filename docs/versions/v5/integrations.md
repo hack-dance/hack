@@ -29,6 +29,9 @@ server.
 | hack-remote | Prepare a project on another host or in a cloud environment |
 | hack-feedback | Report a Hack problem with redacted evidence |
 
+Both plugin packages, `hack` and `hack-mcp`, are MIT licensed. The `hack`
+executable they use has its own licence; see [License](license.md).
+
 Install it from this repository's marketplace:
 
 ```sh

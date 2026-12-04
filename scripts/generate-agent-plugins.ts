@@ -17,6 +17,11 @@ import {
 } from "../src/agents/focused-skills.ts";
 import { renderHackInitSkill } from "../src/agents/hack-init-skill.ts";
 import { renderHackInstallSkill } from "../src/agents/install-skill.ts";
+import {
+  PLUGIN_BRAND_ASSETS,
+  PLUGIN_BRAND_INTERFACE,
+  renderPluginBrandAssets,
+} from "../src/agents/plugin-brand.ts";
 import { renderHackRemoteSkill } from "../src/agents/remote-bootstrap-skill.ts";
 import {
   type PluginSkillName,
@@ -103,11 +108,24 @@ export async function generateAgentPlugins({
   for (const retired of RETIRED_SKILLS_PACKAGE_FILES) {
     await rm(resolve(pluginRoot, retired), { force: true });
   }
+  await writeBrandAssets({ pluginRoot });
 
-  await generateMcpPlugin({
-    pluginRoot: resolve(repoRoot, "plugins", HACK_MCP_PLUGIN_NAME),
-    version,
-  });
+  const mcpPluginRoot = resolve(repoRoot, "plugins", HACK_MCP_PLUGIN_NAME);
+  await generateMcpPlugin({ pluginRoot: mcpPluginRoot, version });
+  await writeBrandAssets({ pluginRoot: mcpPluginRoot });
+}
+
+/** Write the listing images into one plugin's `assets/` folder. */
+async function writeBrandAssets({
+  pluginRoot,
+}: {
+  readonly pluginRoot: string;
+}): Promise<void> {
+  for (const [relative, content] of renderPluginBrandAssets()) {
+    const path = resolve(pluginRoot, relative);
+    await Bun.$`mkdir -p ${dirname(path)}`;
+    await Bun.write(path, content);
+  }
 }
 
 /** Default plugin: explicitly invoked skills; no MCP. */
@@ -149,6 +167,8 @@ export const HACK_MCP_PLUGIN_FILES = [
   ".cursor-plugin/plugin.json",
   ".mcp.json",
   "README.md",
+  PLUGIN_BRAND_ASSETS.logoDark,
+  PLUGIN_BRAND_ASSETS.logo,
   "mcp.json",
   "plugin.json",
 ] as const;
@@ -161,7 +181,8 @@ const HACK_MCP_KEYWORDS = [
   "agents",
   "mcp",
 ] as const;
-const HACK_HOMEPAGE = "https://github.com/hack-dance/hack";
+const HACK_HOMEPAGE = "https://hack.foo";
+const HACK_REPOSITORY = "https://github.com/hack-dance/hack";
 const HACK_AUTHOR = {
   name: "Hack Dance LLC",
   url: "https://github.com/hack-dance",
@@ -192,7 +213,7 @@ export function renderMcpPluginManifests({
     description: HACK_MCP_DESCRIPTION,
     author: { ...HACK_AUTHOR },
     homepage: HACK_HOMEPAGE,
-    repository: HACK_HOMEPAGE,
+    repository: HACK_REPOSITORY,
     license: "MIT",
     keywords: [...HACK_MCP_KEYWORDS],
   };
@@ -209,7 +230,7 @@ export function renderMcpPluginManifests({
         capabilities: ["MCP tools"],
         websiteURL: HACK_HOMEPAGE,
         defaultPrompt: ["List my Hack projects and their status."],
-        brandColor: "#FF5C35",
+        ...PLUGIN_BRAND_INTERFACE,
       },
       mcpServers: MCP_DECLARATION,
     },

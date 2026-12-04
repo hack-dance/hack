@@ -24,6 +24,13 @@ import {
 import { FOCUSED_SKILLS } from "../src/agents/focused-skills.ts";
 import { renderHackInitSkill } from "../src/agents/hack-init-skill.ts";
 import { renderHackInstallSkill } from "../src/agents/install-skill.ts";
+import {
+  PLUGIN_BRAND_INTERFACE,
+  PLUGIN_BRAND_MARK_CELLS,
+  PLUGIN_BRAND_MARK_SOURCE,
+  pluginBrandMarkCells,
+  renderPluginBrandAssets,
+} from "../src/agents/plugin-brand.ts";
 import { renderHackRemoteSkill } from "../src/agents/remote-bootstrap-skill.ts";
 import { isRecord } from "../src/lib/guards.ts";
 import { fixtureChildren } from "./helpers/fixture-children.ts";
@@ -1044,4 +1051,51 @@ test("install guidance branches on installed schema and real release assets with
   );
   expect(skill).toContain("Never use a stable MCP tool to mutate a candidate");
   expect(skill).toContain("does not establish that every optional setup or");
+});
+
+test("plugin listing images come from the desktop mark and every OpenAI interface names them", async () => {
+  const markSource = await Bun.file(
+    join(repoRoot, PLUGIN_BRAND_MARK_SOURCE)
+  ).text();
+  expect(PLUGIN_BRAND_MARK_CELLS).toBe(pluginBrandMarkCells(markSource));
+  expect(() => pluginBrandMarkCells("<svg/>")).toThrow("Hack mark source");
+  const assets = renderPluginBrandAssets();
+  expect([...assets.keys()]).toEqual([
+    "assets/logo.svg",
+    "assets/logo-dark.svg",
+  ]);
+  for (const content of assets.values()) {
+    // Plugin clients require a square image of at least 48 by 48.
+    expect(content).toContain('width="96" height="96" viewBox="0 0 96 96"');
+    expect(content).not.toContain('<rect x="0" y="0" width="96"');
+  }
+  // The primary image follows the colour scheme; the dark one is fixed ink.
+  expect(assets.get("assets/logo.svg")).toContain("prefers-color-scheme:dark");
+  expect(assets.get("assets/logo-dark.svg")).not.toContain(
+    "prefers-color-scheme"
+  );
+
+  for (const plugin of [HACK_PLUGIN_NAME, HACK_MCP_PLUGIN_NAME]) {
+    const root = join(repoRoot, "plugins", plugin);
+    for (const [relative, content] of assets) {
+      expect(await Bun.file(join(root, relative)).text()).toBe(content);
+    }
+    const codex = await readJsonObject(join(root, ".codex-plugin/plugin.json"));
+    const portable = await readJsonObject(join(root, "plugin.json"));
+    const extensions = portable.extensions;
+    const openai = isRecord(extensions) ? extensions["com.openai"] : undefined;
+    for (const presentation of [
+      codex.interface,
+      isRecord(openai) ? openai.interface : undefined,
+    ]) {
+      expect(presentation).toMatchObject(PLUGIN_BRAND_INTERFACE);
+    }
+    for (const reference of new Set(
+      Object.values(PLUGIN_BRAND_INTERFACE).filter((value) =>
+        value.startsWith("./")
+      )
+    )) {
+      expect(await Bun.file(join(root, reference)).exists()).toBe(true);
+    }
+  }
 });

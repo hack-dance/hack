@@ -655,6 +655,178 @@ fn check_network_request(
     Ok(())
 }
 
+/// Run two independent fallible operations concurrently when `parallel` is true,
+/// preserving deterministic first-error precedence. When `parallel` is false
+/// (such as deterministic fixture tests), run `first` then `second` serially so
+/// scripted request sequences remain unchanged.
+fn overlap_pair<A, B, E>(
+    parallel: bool,
+    first: impl FnOnce() -> Result<A, E>,
+    second: impl FnOnce() -> Result<B, E> + Send,
+    panic_error: impl FnOnce() -> E,
+) -> Result<(A, B), E>
+where
+    B: Send,
+    E: Send,
+{
+    if !parallel {
+        let a = first()?;
+        let b = second()?;
+        return Ok((a, b));
+    }
+    let (res_a, res_b) = std::thread::scope(|scope| {
+        let handle = scope.spawn(second);
+        let a = first();
+        let b = handle.join().unwrap_or_else(|_| Err(panic_error()));
+        (a, b)
+    });
+    Ok((res_a?, res_b?))
+}
+
+/// Run read-only pre-checks for `retained` (restore) and `regular` (create)
+/// storage keys. When `parallel` is true and both groups are non-empty, both
+/// groups share bounded `MAX_WAVE_CONCURRENCY` waves so a restore graph's
+/// retained-volume checks overlap with its new-network absence check while
+/// preserving retained-first error precedence and main-thread `prepare_retained`.
+fn precheck_storage_batch(
+    retained: &[String],
+    regular: &[String],
+    parallel: bool,
+    check_cancelled: &impl Fn() -> Result<(), CandidateError>,
+    check_retained: &(impl Fn(&str) -> Result<(), CandidateError> + Sync),
+    prepare_retained: &mut impl FnMut(&str) -> Result<(), CandidateError>,
+    check_regular: &(impl Fn(&str) -> Result<(), CandidateError> + Sync),
+) -> Result<(), CandidateError> {
+    if !parallel || retained.is_empty() || regular.is_empty() {
+        for chunk in retained.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            check_cancelled()?;
+            let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+                vec![check_retained(&chunk[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|key| scope.spawn(move || check_retained(key)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_data_missing",
+                                    "Retained storage check worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
+                })
+            };
+            for outcome in outcomes {
+                outcome?;
+            }
+            for key in chunk {
+                prepare_retained(key)?;
+            }
+        }
+        for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            check_cancelled()?;
+            let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+                vec![check_regular(&chunk[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|key| scope.spawn(move || check_regular(key)))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_resource_exists",
+                                    "Storage pre-check worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
+                })
+            };
+            for outcome in outcomes {
+                outcome?;
+            }
+        }
+        return Ok(());
+    }
+    #[derive(Clone, Copy)]
+    enum StoragePrecheckKind {
+        Retained,
+        Regular,
+    }
+    let items: Vec<(StoragePrecheckKind, &str)> = retained
+        .iter()
+        .map(|key| (StoragePrecheckKind::Retained, key.as_str()))
+        .chain(
+            regular
+                .iter()
+                .map(|key| (StoragePrecheckKind::Regular, key.as_str())),
+        )
+        .collect();
+    let mut first_regular_error: Option<CandidateError> = None;
+    for chunk in items.chunks(execution::MAX_WAVE_CONCURRENCY) {
+        check_cancelled()?;
+        let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            let (kind, key) = chunk[0];
+            vec![match kind {
+                StoragePrecheckKind::Retained => check_retained(key),
+                StoragePrecheckKind::Regular => check_regular(key),
+            }]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&(kind, key)| {
+                        scope.spawn(move || match kind {
+                            StoragePrecheckKind::Retained => check_retained(key),
+                            StoragePrecheckKind::Regular => check_regular(key),
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_resource_exists",
+                                "Storage pre-check worker panicked.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        let mut retained_to_prepare = Vec::new();
+        for (&(kind, key), outcome) in chunk.iter().zip(outcomes) {
+            match (kind, outcome) {
+                (StoragePrecheckKind::Retained, Ok(())) => retained_to_prepare.push(key),
+                (StoragePrecheckKind::Retained, Err(err)) => return Err(err),
+                (StoragePrecheckKind::Regular, Ok(())) => {}
+                (StoragePrecheckKind::Regular, Err(err)) => {
+                    if first_regular_error.is_none() {
+                        first_regular_error = Some(err);
+                    }
+                }
+            }
+        }
+        for key in retained_to_prepare {
+            prepare_retained(key)?;
+        }
+    }
+    if let Some(err) = first_regular_error {
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn same_resource_bindings(
     requested: &BTreeMap<String, Resource>,
     retained: &BTreeMap<String, Resource>,
@@ -1155,111 +1327,47 @@ impl Session<'_, '_> {
                 regular.push(key.clone());
             }
         }
-        // Retained volumes (restore): verify presence and cache provenance concurrently,
-        // then prepare subpaths on the main thread (which touches `run/volume-preparation`).
-        if !retained.is_empty() {
-            for chunk in retained.chunks(execution::MAX_WAVE_CONCURRENCY) {
-                self.check_cancelled()?;
-                let engine = &self.engine;
-                let receipt = &self.receipt;
-                let checked: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
-                    let resource = &receipt.resources[&chunk[0]];
-                    vec![(move || {
-                        if inspect_resource(engine, receipt, resource)?.is_none() {
-                            return Err(error(
-                                "graph_data_missing",
-                                "Retained data disappeared; restore will not recreate it.",
-                            ));
-                        }
-                        cache_provenance::verify(engine, receipt, resource)
-                    })()]
-                } else {
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = chunk
-                            .iter()
-                            .map(|key| {
-                                let resource = &receipt.resources[key];
-                                scope.spawn(move || {
-                                    if inspect_resource(engine, receipt, resource)?.is_none() {
-                                        return Err(error(
-                                            "graph_data_missing",
-                                            "Retained data disappeared; restore will not recreate it.",
-                                        ));
-                                    }
-                                    cache_provenance::verify(engine, receipt, resource)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle.join().unwrap_or_else(|_| {
-                                    Err(error(
-                                        "graph_data_missing",
-                                        "Retained storage check worker panicked.",
-                                    ))
-                                })
-                            })
-                            .collect()
-                    })
-                };
-                for outcome in checked {
-                    outcome?;
+        // Retained volumes (restore) and regular networks/volumes: overlap their
+        // read-only pre-checks into shared bounded waves when live, while preserving
+        // retained-first error precedence and main-thread `volume_subpaths::prepare`.
+        precheck_storage_batch(
+            &retained,
+            &regular,
+            !self.engine.is_fixture_active(),
+            &|| self.check_cancelled(),
+            &|key| {
+                let resource = &self.receipt.resources[key];
+                if inspect_resource(&self.engine, &self.receipt, resource)?.is_none() {
+                    return Err(error(
+                        "graph_data_missing",
+                        "Retained data disappeared; restore will not recreate it.",
+                    ));
                 }
-                for key in chunk {
-                    volume_subpaths::prepare(
-                        &self.engine,
-                        &self.receipt,
-                        &self.receipt.resources[key],
-                        &self.configs,
-                        false,
-                    )?;
+                cache_provenance::verify(&self.engine, &self.receipt, resource)
+            },
+            &mut |key| {
+                volume_subpaths::prepare(
+                    &self.engine,
+                    &self.receipt,
+                    &self.receipt.resources[key],
+                    &self.configs,
+                    false,
+                )
+            },
+            &|key| {
+                let resource = &self.receipt.resources[key];
+                if inspect_resource(&self.engine, &self.receipt, resource)?.is_some() {
+                    return Err(error(
+                        "graph_resource_exists",
+                        "Fresh graph cannot adopt an existing resource.",
+                    ));
                 }
-            }
-        }
+                Ok(())
+            },
+        )?;
         // Regular networks & volumes: batch all into 1 `create-intent` commit,
         // create+inspect concurrently in bounded chunks, then 1 `created` commit.
         if !regular.is_empty() {
-            for chunk in regular.chunks(execution::MAX_WAVE_CONCURRENCY) {
-                self.check_cancelled()?;
-                let engine = &self.engine;
-                let receipt = &self.receipt;
-                let exists: Vec<Result<bool, CandidateError>> = if chunk.len() == 1 {
-                    let resource = &receipt.resources[&chunk[0]];
-                    vec![inspect_resource(engine, receipt, resource).map(|v| v.is_some())]
-                } else {
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = chunk
-                            .iter()
-                            .map(|key| {
-                                let resource = &receipt.resources[key];
-                                scope.spawn(move || {
-                                    inspect_resource(engine, receipt, resource).map(|v| v.is_some())
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|handle| {
-                                handle.join().unwrap_or_else(|_| {
-                                    Err(error(
-                                        "graph_resource_exists",
-                                        "Storage pre-check worker panicked.",
-                                    ))
-                                })
-                            })
-                            .collect()
-                    })
-                };
-                for present in exists {
-                    if present? {
-                        return Err(error(
-                            "graph_resource_exists",
-                            "Fresh graph cannot adopt an existing resource.",
-                        ));
-                    }
-                }
-            }
             self.check_cancelled()?;
             for key in &regular {
                 self.receipt
@@ -2024,79 +2132,129 @@ impl Driver for Session<'_, '_> {
                 let resource = &receipt.resources[&format!("container:{service}")];
                 match mode {
                     Mode::Fresh => {
-                        if crate::timings::measure_candidate(
-                            crate::timings::Step::ContainerInspect,
-                            None,
-                            |_| inspect_resource(engine, receipt, resource),
-                        )?
-                        .is_some()
-                        {
-                            return Err(error(
-                                "graph_resource_exists",
-                                "Fresh graph cannot adopt an existing container.",
-                            ));
-                        }
+                        let inspect = || {
+                            if crate::timings::measure_candidate(
+                                crate::timings::Step::ContainerInspect,
+                                None,
+                                |_| inspect_resource(engine, receipt, resource),
+                            )?
+                            .is_some()
+                            {
+                                return Err(error(
+                                    "graph_resource_exists",
+                                    "Fresh graph cannot adopt an existing container.",
+                                ));
+                            }
+                            Ok(())
+                        };
                         if receipt.probes.contains_key(service) {
-                            probes::execute(engine, receipt, service, "create")?;
+                            overlap_pair(
+                                !engine.is_fixture_active(),
+                                inspect,
+                                || probes::execute(engine, receipt, service, "create"),
+                                || error("graph_probe_storage", "Probe setup worker panicked."),
+                            )?;
                             #[cfg(test)]
                             fault_pause(root, &receipt.run, "probe-after-allocation")?;
+                        } else {
+                            inspect()?;
                         }
                         Ok(())
                     }
                     Mode::Restart => {
-                        let inspected =
-                            inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
-                                if receipt.probes.contains_key(service) {
-                                    error("graph_probe_identity", "Restart container disappeared.")
-                                } else {
-                                    error("graph_resource_missing", "Restart resource is missing.")
-                                }
-                            })?;
-                        Self::verify_config(
-                            receipt,
-                            service,
-                            &configs[service],
-                            &expected_environment[service],
-                            &inspected,
-                        )?;
-                        if receipt.probes.contains_key(service) {
-                            if !matches!(observation(&inspected)?, Observation::Exited { .. }) {
+                        let inspect = || {
+                            let inspected = inspect_resource(engine, receipt, resource)?
+                                .ok_or_else(|| {
+                                    if receipt.probes.contains_key(service) {
+                                        error(
+                                            "graph_probe_identity",
+                                            "Restart container disappeared.",
+                                        )
+                                    } else {
+                                        error(
+                                            "graph_resource_missing",
+                                            "Restart resource is missing.",
+                                        )
+                                    }
+                                })?;
+                            Self::verify_config(
+                                receipt,
+                                service,
+                                &configs[service],
+                                &expected_environment[service],
+                                &inspected,
+                            )?;
+                            if receipt.probes.contains_key(service)
+                                && !matches!(observation(&inspected)?, Observation::Exited { .. })
+                            {
                                 return Err(error(
                                     "graph_probe_running",
                                     "Restart container is not stopped.",
                                 ));
                             }
-                            if probes::exec(engine, receipt, service)?
-                                .is_some_and(|v| v["Running"] == true)
-                            {
+                            Ok(())
+                        };
+                        if receipt.probes.contains_key(service) {
+                            let (_, prior_exec) = overlap_pair(
+                                !engine.is_fixture_active(),
+                                inspect,
+                                || probes::exec(engine, receipt, service),
+                                || {
+                                    error(
+                                        "graph_probe_running",
+                                        "Probe exec inspect worker panicked.",
+                                    )
+                                },
+                            )?;
+                            if prior_exec.is_some_and(|v| v["Running"] == true) {
                                 return Err(error(
                                     "graph_probe_running",
                                     "Prior probe is still running.",
                                 ));
                             }
+                        } else {
+                            inspect()?;
                         }
                         Ok(())
                     }
                     Mode::Resume => {
-                        let inspected =
-                            inspect_resource(engine, receipt, resource)?.ok_or_else(|| {
-                                error("graph_resource_missing", "Selected container disappeared.")
-                            })?;
-                        if !matches!(observation(&inspected)?, Observation::Exited { .. }) {
-                            return Err(error(
-                                "graph_extend",
-                                "Selected container is no longer stopped.",
-                            ));
-                        }
-                        restart_policy::verify_admitted(resource, &inspected)?;
-                        if receipt.probes.contains_key(service)
-                            && probes::exec(engine, receipt, service)?
-                                .is_some_and(|v| v["Running"] == true)
-                        {
-                            return Err(error(
-                                "graph_probe_running",
-                                "Prior probe is still running.",
-                            ));
+                        let inspect = || {
+                            let inspected = inspect_resource(engine, receipt, resource)?
+                                .ok_or_else(|| {
+                                    error(
+                                        "graph_resource_missing",
+                                        "Selected container disappeared.",
+                                    )
+                                })?;
+                            if !matches!(observation(&inspected)?, Observation::Exited { .. }) {
+                                return Err(error(
+                                    "graph_extend",
+                                    "Selected container is no longer stopped.",
+                                ));
+                            }
+                            restart_policy::verify_admitted(resource, &inspected)?;
+                            Ok(())
+                        };
+                        if receipt.probes.contains_key(service) {
+                            let (_, prior_exec) = overlap_pair(
+                                !engine.is_fixture_active(),
+                                inspect,
+                                || probes::exec(engine, receipt, service),
+                                || {
+                                    error(
+                                        "graph_probe_running",
+                                        "Probe exec inspect worker panicked.",
+                                    )
+                                },
+                            )?;
+                            if prior_exec.is_some_and(|v| v["Running"] == true) {
+                                return Err(error(
+                                    "graph_probe_running",
+                                    "Prior probe is still running.",
+                                ));
+                            }
+                        } else {
+                            inspect()?;
                         }
                         Ok(())
                     }
@@ -2467,10 +2625,47 @@ impl Driver for Session<'_, '_> {
         }
         // Main-thread pre-start checks (lease path, startup verify once per wave, cancellation,
         // and `startup.before_start` for fresh containers).
-        for &idx in &fresh_indices {
-            let service = services[idx];
-            if let Some(lease) = self.leases.get(service) {
+        let leased_fresh: Vec<usize> = fresh_indices
+            .iter()
+            .copied()
+            .filter(|&idx| self.leases.contains_key(services[idx]))
+            .collect();
+        if leased_fresh.len() == 1 || self.engine.is_fixture_active() {
+            for idx in leased_fresh {
+                let service = services[idx];
+                let lease = &self.leases[service];
                 if let Err(err) = lease.verified_path_with_guest(self.engine.guest(), service) {
+                    return abort_single(services.len(), idx, err);
+                }
+            }
+        } else if leased_fresh.len() > 1 {
+            let guest = self.engine.guest();
+            let leases = &self.leases;
+            let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = leased_fresh
+                    .iter()
+                    .map(|&idx| {
+                        let service = services[idx];
+                        let lease = &leases[service];
+                        scope.spawn(move || {
+                            lease.verified_path_with_guest(guest, service).map(|_| ())
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_environment",
+                                "Environment lease verification worker panicked.",
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            for (idx, outcome) in leased_fresh.into_iter().zip(outcomes) {
+                if let Err(err) = outcome {
                     return abort_single(services.len(), idx, err);
                 }
             }
@@ -3273,9 +3468,6 @@ fn run_inputs(
     )?;
     check_network_intent(&engine, &prepared.resources)?;
     admission::check(candidate, &engine, None, &prepared.configs)?;
-    if !environments.is_empty() {
-        super::environment::preflight_capacity(engine.guest(), environments.len())?;
-    }
     // Resolve inherited process defaults only from the exact verified image,
     // before the private launcher or the dependency release barrier takes
     // ownership of Entrypoint and Cmd.
@@ -3288,33 +3480,77 @@ fn run_inputs(
         file_owners.remove(name);
         wrapped.insert(name.clone());
     }
-    let expected_environment = verify_images(
-        &engine,
-        &prepared.resources,
-        &mut prepared.configs,
-        &wrapped,
-        &file_owners,
-        Some(&mut prepared.default_health_cadence),
-    )?;
+    let expected_environment = if environments.is_empty() {
+        verify_images(
+            &engine,
+            &prepared.resources,
+            &mut prepared.configs,
+            &wrapped,
+            &file_owners,
+            Some(&mut prepared.default_health_cadence),
+        )?
+    } else {
+        let (_, expected) = overlap_pair(
+            !engine.is_fixture_active(),
+            || super::environment::preflight_capacity(engine.guest(), environments.len()),
+            || {
+                verify_images(
+                    &engine,
+                    &prepared.resources,
+                    &mut prepared.configs,
+                    &wrapped,
+                    &file_owners,
+                    Some(&mut prepared.default_health_cadence),
+                )
+            },
+            || {
+                error(
+                    "graph_image",
+                    "Image inspection worker terminated unexpectedly.",
+                )
+            },
+        )?;
+        expected
+    };
     validate_private_delivery(&prepared.configs, &environments)?;
     validate_dependency_processes(&prepared.configs, &dependency_processes)?;
     if let Some(driver) = startup.as_ref() {
         driver.check_cancelled()?;
     }
-    let launcher = if environments.is_empty() {
-        None
-    } else {
-        Some(launcher::publish(&engine)?)
-    };
-    if let Some(driver) = startup.as_ref() {
-        driver.check_cancelled()?;
-    }
-    state::private_directory(root.parent().expect("graph parent"))?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&root)
-        .map_err(state::io)?;
-    let probe_states = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
+    let (launcher, probe_states) =
+        if !environments.is_empty() && !prepared.probes.is_empty() && !engine.is_fixture_active() {
+            let (launcher_path, probe_states) = overlap_pair(
+                true,
+                || launcher::publish(&engine),
+                || probes::fresh(&engine, &prepared.configs, prepared.probes),
+                || error("graph_probe_storage", "Probe publish worker panicked."),
+            )?;
+            if let Some(driver) = startup.as_ref() {
+                driver.check_cancelled()?;
+            }
+            state::private_directory(root.parent().expect("graph parent"))?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(state::io)?;
+            (Some(launcher_path), probe_states)
+        } else {
+            let launcher = if environments.is_empty() {
+                None
+            } else {
+                Some(launcher::publish(&engine)?)
+            };
+            if let Some(driver) = startup.as_ref() {
+                driver.check_cancelled()?;
+            }
+            state::private_directory(root.parent().expect("graph parent"))?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .map_err(state::io)?;
+            let probe_states = probes::fresh(&engine, &prepared.configs, prepared.probes)?;
+            (launcher, probe_states)
+        };
     let receipt = Receipt {
         started_from: None,
         extending: BTreeSet::new(),
@@ -4082,117 +4318,91 @@ fn remove_owned_resource(
     Ok(())
 }
 
-/// Remove a batch of same-kind journaled resources concurrently (bounded to
-/// [`execution::MAX_WAVE_CONCURRENCY`]) and independently observe absence.
-///
-/// Re-checks `fence` before inspecting each chunk and again before issuing
-/// `DELETE` requests so `fence` does not need to be `Sync`, while preserving
-/// exact ownership verification and deterministic error ordering.
-fn remove_owned_resources_parallel(
-    engine: &Engine<'_>,
-    receipt: &Receipt,
-    resources: &[&Resource],
-    fence: &impl Fn() -> Result<(), CandidateError>,
-) -> Result<(), CandidateError> {
-    if resources.len() <= 1 {
-        for &resource in resources {
-            remove_owned_resource(engine, receipt, resource, fence)?;
-        }
-        return Ok(());
+/// Reuse an immutable 64-hex container ID already observed and ownership-verified
+/// during the immediately preceding lease-held `shutdown::stop_owned` pass.
+fn verified_container_target(
+    resource: &Resource,
+    verified_containers: Option<&BTreeMap<String, shutdown::Terminal>>,
+) -> Option<String> {
+    if resource.kind != Kind::Container {
+        return None;
     }
+    let key = format!("container:{}", resource.key);
+    let terminal = verified_containers?.get(&key)?;
+    let recorded_id = resource.id.as_deref()?;
+    if recorded_id == terminal.id && hex(&terminal.id, 64) {
+        Some(terminal.id.clone())
+    } else {
+        None
+    }
+}
+
+fn remove_owned_resources_with(
+    resources: &[&Resource],
+    verified_containers: Option<&BTreeMap<String, shutdown::Terminal>>,
+    fence: &impl Fn() -> Result<(), CandidateError>,
+    inspect_target: &(impl Fn(&Resource) -> Result<Option<String>, CandidateError> + Sync),
+    delete_and_confirm: &(impl Fn(&Resource, &str) -> Result<(), CandidateError> + Sync),
+    forget_removed: &impl Fn(&Resource) -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
     for chunk in resources.chunks(execution::MAX_WAVE_CONCURRENCY) {
-        fence()?;
-        let targets: Vec<Result<Option<String>, CandidateError>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|&resource| {
-                    scope.spawn(move || {
-                        let Some(value) = inspect_resource(engine, receipt, resource)? else {
-                            return Ok(None);
-                        };
-                        let target = if resource.kind == Kind::Volume {
-                            resource.name.clone()
-                        } else {
-                            value["Id"].as_str().expect("verified id").to_owned()
-                        };
-                        Ok(Some(target))
-                    })
+        let mut resolved: Vec<Option<String>> = chunk
+            .iter()
+            .map(|&resource| verified_container_target(resource, verified_containers))
+            .collect();
+        let need_inspect: Vec<usize> = resolved
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, target)| target.is_none().then_some(idx))
+            .collect();
+        if !need_inspect.is_empty() {
+            fence()?;
+            let inspected: Vec<Result<Option<String>, CandidateError>> = if need_inspect.len() == 1
+            {
+                vec![inspect_target(chunk[need_inspect[0]])]
+            } else {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = need_inspect
+                        .iter()
+                        .map(|&idx| {
+                            let resource = chunk[idx];
+                            scope.spawn(move || inspect_target(resource))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_cleanup_uncertain",
+                                    "Resource inspect worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(error(
-                            "graph_cleanup_uncertain",
-                            "Resource inspect worker panicked.",
-                        ))
-                    })
-                })
-                .collect()
-        });
-        let mut to_delete = Vec::new();
-        for (&resource, target) in chunk.iter().zip(targets) {
-            if let Some(target) = target? {
-                to_delete.push((resource, target));
+            };
+            for (idx, target) in need_inspect.into_iter().zip(inspected) {
+                resolved[idx] = target?;
             }
         }
+        let to_delete: Vec<(&Resource, String)> = chunk
+            .iter()
+            .zip(resolved)
+            .filter_map(|(&resource, target)| target.map(|target| (resource, target)))
+            .collect();
         if !to_delete.is_empty() {
             fence()?;
             let deleted: Vec<Result<(), CandidateError>> = if to_delete.len() == 1 {
                 let (resource, ref target) = to_delete[0];
-                let kind = resource.kind;
-                vec![(move || {
-                    engine.request(
-                        Method::DELETE,
-                        &format!(
-                            "/v1.53/{}/{target}{}",
-                            kind.collection(),
-                            if kind == Kind::Container {
-                                "?v=true"
-                            } else {
-                                ""
-                            }
-                        ),
-                        None,
-                    )?;
-                    if inspect_resource(engine, receipt, resource)?.is_some() {
-                        return Err(error(
-                            "graph_cleanup_uncertain",
-                            "Removed graph resource remains visible.",
-                        ));
-                    }
-                    Ok(())
-                })()]
+                vec![delete_and_confirm(resource, target)]
             } else {
                 std::thread::scope(|scope| {
                     let handles: Vec<_> = to_delete
                         .iter()
                         .map(|&(resource, ref target)| {
                             let target = target.as_str();
-                            scope.spawn(move || {
-                                let kind = resource.kind;
-                                engine.request(
-                                    Method::DELETE,
-                                    &format!(
-                                        "/v1.53/{}/{target}{}",
-                                        kind.collection(),
-                                        if kind == Kind::Container {
-                                            "?v=true"
-                                        } else {
-                                            ""
-                                        }
-                                    ),
-                                    None,
-                                )?;
-                                if inspect_resource(engine, receipt, resource)?.is_some() {
-                                    return Err(error(
-                                        "graph_cleanup_uncertain",
-                                        "Removed graph resource remains visible.",
-                                    ));
-                                }
-                                Ok(())
-                            })
+                            scope.spawn(move || delete_and_confirm(resource, target))
                         })
                         .collect();
                     handles
@@ -4214,9 +4424,136 @@ fn remove_owned_resources_parallel(
         }
         // Serial on main thread to avoid concurrent `run/volume-preparation` directory syncs.
         for &resource in chunk {
-            volume_subpaths::forget_removed(engine, receipt, resource)?;
+            forget_removed(resource)?;
         }
     }
+    Ok(())
+}
+
+/// Remove a batch of same-kind journaled resources concurrently (bounded to
+/// [`execution::MAX_WAVE_CONCURRENCY`]) and independently observe absence.
+///
+/// Re-checks `fence` before any unverified inspection chunk and again before
+/// issuing `DELETE` requests so `fence` does not need to be `Sync`, while
+/// preserving exact ownership verification and deterministic error ordering.
+fn remove_owned_resources_parallel_verified(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resources: &[&Resource],
+    verified_containers: Option<&BTreeMap<String, shutdown::Terminal>>,
+    fence: &impl Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    if resources.len() <= 1 && verified_containers.is_none() {
+        for &resource in resources {
+            remove_owned_resource(engine, receipt, resource, fence)?;
+        }
+        return Ok(());
+    }
+    remove_owned_resources_with(
+        resources,
+        verified_containers,
+        fence,
+        &|resource| {
+            let Some(value) = inspect_resource(engine, receipt, resource)? else {
+                return Ok(None);
+            };
+            let target = if resource.kind == Kind::Volume {
+                resource.name.clone()
+            } else {
+                value["Id"].as_str().expect("verified id").to_owned()
+            };
+            Ok(Some(target))
+        },
+        &|resource, target| {
+            let kind = resource.kind;
+            engine.request(
+                Method::DELETE,
+                &format!(
+                    "/v1.53/{}/{target}{}",
+                    kind.collection(),
+                    if kind == Kind::Container {
+                        "?v=true"
+                    } else {
+                        ""
+                    }
+                ),
+                None,
+            )?;
+            if inspect_resource(engine, receipt, resource)?.is_some() {
+                return Err(error(
+                    "graph_cleanup_uncertain",
+                    "Removed graph resource remains visible.",
+                ));
+            }
+            Ok(())
+        },
+        &|resource| volume_subpaths::forget_removed(engine, receipt, resource),
+    )
+}
+
+fn remove_owned_resources_parallel(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resources: &[&Resource],
+    fence: &impl Fn() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    remove_owned_resources_parallel_verified(engine, receipt, resources, None, fence)
+}
+
+/// Run the independent post-resource cleanup branches (`startup`, `probes`,
+/// `environment`) concurrently when `parallel` is true and at least two branches
+/// have work, preserving deterministic error precedence (`startup` -> `probes` -> `env`).
+///
+/// `env_fn` runs on the calling thread so callers can pass a `!Sync` fence.
+fn run_post_resource_teardown(
+    has_startup: bool,
+    has_probes: bool,
+    has_env: bool,
+    parallel: bool,
+    startup_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    probes_fn: impl FnOnce() -> Result<(), CandidateError> + Send,
+    env_fn: impl FnOnce() -> Result<(), CandidateError>,
+) -> Result<(), CandidateError> {
+    let active = usize::from(has_startup) + usize::from(has_probes) + usize::from(has_env);
+    if !parallel || active < 2 {
+        if has_startup {
+            startup_fn()?;
+        }
+        if has_probes {
+            probes_fn()?;
+        }
+        if has_env {
+            env_fn()?;
+        }
+        return Ok(());
+    }
+    let (startup_res, probes_res, env_res) = std::thread::scope(|scope| {
+        let startup_handle = has_startup.then(|| scope.spawn(startup_fn));
+        let probes_handle = has_probes.then(|| scope.spawn(probes_fn));
+        let env_res = if has_env { env_fn() } else { Ok(()) };
+        let startup_res = match startup_handle {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                Err(error(
+                    "graph_startup_cleanup",
+                    "Guest startup cleanup worker panicked.",
+                ))
+            }),
+            None => Ok(()),
+        };
+        let probes_res = match probes_handle {
+            Some(handle) => handle.join().unwrap_or_else(|_| {
+                Err(error(
+                    "graph_cleanup_uncertain",
+                    "Probe cleanup worker panicked.",
+                ))
+            }),
+            None => Ok(()),
+        };
+        (startup_res, probes_res, env_res)
+    });
+    startup_res?;
+    probes_res?;
+    env_res?;
     Ok(())
 }
 
@@ -4273,7 +4610,7 @@ fn cleanup_owned_fenced(
         slots
     };
     fence()?;
-    shutdown::stop_owned(engine, &mut receipt, root, &fence)?;
+    let stopped_containers = shutdown::stop_owned(engine, &mut receipt, root, &fence)?;
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
         if kind == Kind::Volume && !remove_data {
             // A lost append create reply leaves a volume at create-intent.
@@ -4348,7 +4685,15 @@ fn cleanup_owned_fenced(
                 .iter()
                 .map(|key| &receipt.resources[key])
                 .collect();
-            remove_owned_resources_parallel(engine, &receipt, &resources, &fence)?;
+            let verified_containers = (!engine.is_fixture_active() && kind == Kind::Container)
+                .then_some(&stopped_containers);
+            remove_owned_resources_parallel_verified(
+                engine,
+                &receipt,
+                &resources,
+                verified_containers,
+                &fence,
+            )?;
             for key in &removable_keys {
                 receipt.resources.get_mut(key).expect("resource").phase = "absent".into();
             }
@@ -4363,20 +4708,36 @@ fn cleanup_owned_fenced(
         }
     }
     fence()?;
-    startup::cleanup_guest(engine, &receipt, true)?;
-    if !receipt
+    let has_startup = receipt.relay_startup.is_some();
+    let has_probes = !receipt.probes.is_empty();
+    let has_env = !environment_slots.is_empty();
+    let startup_receipt = has_startup.then(|| receipt.clone());
+    let startup_control_only = receipt
         .relay_startup
         .as_ref()
-        .is_some_and(|startup| startup.control_only)
-    {
-        startup::verify_cleanup(engine, &receipt)?;
-    }
-    probes::cleanup(engine, &mut receipt)?;
-    super::environment_recovery::retire_slots_parallel(
-        candidate,
-        engine.guest(),
-        &environment_slots,
-        &fence,
+        .is_some_and(|startup| startup.control_only);
+    run_post_resource_teardown(
+        has_startup,
+        has_probes,
+        has_env,
+        !engine.is_fixture_active(),
+        || {
+            let startup_receipt = startup_receipt.as_ref().expect("cloned startup receipt");
+            startup::cleanup_guest(engine, startup_receipt, true)?;
+            if !startup_control_only {
+                startup::verify_cleanup(engine, startup_receipt)?;
+            }
+            Ok(())
+        },
+        || probes::cleanup(engine, &mut receipt),
+        || {
+            super::environment_recovery::retire_slots_parallel(
+                candidate,
+                engine.guest(),
+                &environment_slots,
+                &fence,
+            )
+        },
     )?;
     fence()?;
     // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
@@ -4653,14 +5014,62 @@ pub fn restart(candidate: &Candidate, options: RunOptions<'_>) -> Result<Receipt
         Some(&mut prepared.default_health_cadence),
     )?;
     probes::unchanged(&prepared.configs, &prepared.probes, &receipt)?;
-    for resource in receipt.resources.values() {
-        let value = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
-            error(
-                "graph_resource_missing",
-                "Restart requires every recorded resource.",
-            )
-        })?;
-        cache_provenance::verify(&engine, &receipt, resource)?;
+    let restart_resources: Vec<&Resource> = receipt.resources.values().collect();
+    let inspected_resources: Vec<Value> =
+        if restart_resources.len() <= 1 || engine.is_fixture_active() {
+            let mut values = Vec::with_capacity(restart_resources.len());
+            for &resource in &restart_resources {
+                let value = inspect_resource(&engine, &receipt, resource)?.ok_or_else(|| {
+                    error(
+                        "graph_resource_missing",
+                        "Restart requires every recorded resource.",
+                    )
+                })?;
+                cache_provenance::verify(&engine, &receipt, resource)?;
+                values.push(value);
+            }
+            values
+        } else {
+            let mut values = Vec::with_capacity(restart_resources.len());
+            for chunk in restart_resources.chunks(execution::MAX_WAVE_CONCURRENCY) {
+                let outcomes: Vec<Result<Value, CandidateError>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|&resource| {
+                            let engine = &engine;
+                            let receipt = &receipt;
+                            scope.spawn(move || {
+                                let value = inspect_resource(engine, receipt, resource)?
+                                    .ok_or_else(|| {
+                                        error(
+                                            "graph_resource_missing",
+                                            "Restart requires every recorded resource.",
+                                        )
+                                    })?;
+                                cache_provenance::verify(engine, receipt, resource)?;
+                                Ok(value)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| {
+                                Err(error(
+                                    "graph_resource_missing",
+                                    "Restart resource inspect worker panicked.",
+                                ))
+                            })
+                        })
+                        .collect()
+                });
+                for outcome in outcomes {
+                    values.push(outcome?);
+                }
+            }
+            values
+        };
+    for (&resource, value) in restart_resources.iter().zip(inspected_resources) {
         if resource.kind == Kind::Container {
             admission::unchanged(&value, &prepared.configs[&resource.key])?;
             if let Some(cadence) = prepared.default_health_cadence.get(&resource.key)
@@ -4759,8 +5168,37 @@ fn reconcile_receipt(
     mut receipt: Receipt,
     root: &std::path::Path,
 ) -> Result<Receipt, CandidateError> {
-    for resource in receipt.resources.values() {
-        inspect_resource(engine, &receipt, resource)?;
+    let resources: Vec<&Resource> = receipt.resources.values().collect();
+    if resources.len() <= 1 || engine.is_fixture_active() {
+        for resource in resources {
+            inspect_resource(engine, &receipt, resource)?;
+        }
+    } else {
+        for chunk in resources.chunks(execution::MAX_WAVE_CONCURRENCY) {
+            let outcomes: Vec<Result<(), CandidateError>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&resource| {
+                        let receipt = &receipt;
+                        scope.spawn(move || inspect_resource(engine, receipt, resource).map(|_| ()))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_journal_uncertain",
+                                "Reconcile resource inspect worker panicked.",
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            for outcome in outcomes {
+                outcome?;
+            }
+        }
     }
     if let Some(retained) = journal::retain(root)? {
         state::write(&retained.join("committed.json"), &receipt)?;
@@ -5258,5 +5696,350 @@ mod rosetta_mount_tests {
         let mut near = json!({"HostConfig":{"Mounts":[{"Type":"volume","Source":"x","Target":"/mnt/rosetta-data"}]}});
         mount_rosetta_runtime(&mut near).unwrap();
         assert!(mount_rosetta_runtime(&mut json!({"HostConfig":{}})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wave7_perf_tests {
+    use super::*;
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn container_resource(service: &str, id: Option<&str>) -> Resource {
+        Resource {
+            kind: Kind::Container,
+            key: service.into(),
+            name: format!("hkg-{}-container-{service}", "a".repeat(32)),
+            id: id.map(str::to_owned),
+            image: Some(format!("sha256:{}", "b".repeat(64))),
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            outbound: false,
+            routing: None,
+            loopback_ports: Vec::new(),
+            restart_policy: None,
+            networks: None,
+            phase: "started".into(),
+            cleanup_observed_create: false,
+            amd64_emulation: None,
+        }
+    }
+
+    fn network_resource(name: &str, id: Option<&str>) -> Resource {
+        Resource {
+            kind: Kind::Network,
+            key: name.into(),
+            name: format!("hkg-{}-network-{name}", "a".repeat(32)),
+            id: id.map(str::to_owned),
+            image: None,
+            cache: None,
+            cache_provenance: None,
+            disposable_caches: Vec::new(),
+            outbound: true,
+            routing: None,
+            loopback_ports: Vec::new(),
+            restart_policy: None,
+            networks: None,
+            phase: "created".into(),
+            cleanup_observed_create: false,
+            amd64_emulation: None,
+        }
+    }
+
+    fn terminal(id: &str) -> shutdown::Terminal {
+        shutdown::Terminal {
+            id: id.into(),
+            exit_code: 0,
+            oom_killed: false,
+            stop_requested: true,
+        }
+    }
+
+    #[test]
+    fn overlap_pair_runs_concurrently_and_preserves_first_error_precedence() {
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let (a, b) = overlap_pair(
+            true,
+            || {
+                b1.wait();
+                Ok::<_, CandidateError>(1usize)
+            },
+            move || {
+                b2.wait();
+                Ok::<_, CandidateError>(2usize)
+            },
+            || error("panic", "panic"),
+        )
+        .unwrap();
+        assert_eq!((a, b), (1, 2));
+
+        // When both branches fail concurrently, first error takes precedence.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let err = overlap_pair(
+            true,
+            || {
+                b1.wait();
+                Err::<(), _>(error("first_err", "first"))
+            },
+            move || {
+                b2.wait();
+                Err::<(), _>(error("second_err", "second"))
+            },
+            || error("panic", "panic"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "first_err");
+
+        // Serial mode short-circuits second branch when first fails.
+        let second_called = AtomicUsize::new(0);
+        let err = overlap_pair(
+            false,
+            || Err::<(), _>(error("first_err", "first")),
+            || {
+                second_called.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), CandidateError>(())
+            },
+            || error("panic", "panic"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "first_err");
+        assert_eq!(second_called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn precheck_storage_batch_overlaps_retained_and_regular_with_retained_error_precedence() {
+        let retained = vec!["volume:db-data".into()];
+        let regular = vec!["network:default".into()];
+        let barrier = Arc::new(Barrier::new(2));
+        let prepared = Mutex::new(Vec::new());
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        precheck_storage_batch(
+            &retained,
+            &regular,
+            true,
+            &|| Ok(()),
+            &|key| {
+                b1.wait();
+                assert_eq!(key, "volume:db-data");
+                Ok(())
+            },
+            &mut |key| {
+                prepared.lock().unwrap().push(key.to_owned());
+                Ok(())
+            },
+            &|key| {
+                b2.wait();
+                assert_eq!(key, "network:default");
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared.into_inner().unwrap(), vec!["volume:db-data"]);
+
+        // Retained error takes precedence over regular error observed in the same wave.
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let err = precheck_storage_batch(
+            &retained,
+            &regular,
+            true,
+            &|| Ok(()),
+            &|_| {
+                b1.wait();
+                Err(error("graph_data_missing", "retained missing"))
+            },
+            &mut |_| Ok(()),
+            &|_| {
+                b2.wait();
+                Err(error("graph_resource_exists", "regular exists"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_data_missing");
+
+        // Regular error still surfaces after retained checks and prepare succeed.
+        let prepared_count = AtomicUsize::new(0);
+        let err = precheck_storage_batch(
+            &retained,
+            &regular,
+            true,
+            &|| Ok(()),
+            &|_| Ok(()),
+            &mut |_| {
+                prepared_count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &|_| Err(error("graph_resource_exists", "regular exists")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "graph_resource_exists");
+        assert_eq!(prepared_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remove_owned_resources_skips_pre_delete_inspect_for_verified_containers_and_falls_back() {
+        let id_a = "1".repeat(64);
+        let id_b = "2".repeat(64);
+        let id_c = "3".repeat(64);
+        let c_a = container_resource("api", Some(&id_a));
+        let c_b = container_resource("web", Some(&id_b));
+        let mut verified = BTreeMap::new();
+        verified.insert("container:api".into(), terminal(&id_a));
+        verified.insert("container:web".into(), terminal(&id_b));
+
+        // Fast path: 0 pre-delete inspects, concurrent deletes verified with Barrier,
+        // fence checked before DELETE, and forget_removed called for every container.
+        let inspect_calls = AtomicUsize::new(0);
+        let fence_calls = AtomicUsize::new(0);
+        let delete_barrier = Arc::new(Barrier::new(2));
+        let deleted_targets = Mutex::new(Vec::new());
+        let forgotten = Mutex::new(Vec::new());
+        remove_owned_resources_with(
+            &[&c_a, &c_b],
+            Some(&verified),
+            &|| {
+                fence_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &|_| {
+                inspect_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            },
+            &|resource, target| {
+                delete_barrier.wait();
+                deleted_targets
+                    .lock()
+                    .unwrap()
+                    .push((resource.key.clone(), target.to_owned()));
+                Ok(())
+            },
+            &|resource| {
+                forgotten.lock().unwrap().push(resource.key.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(inspect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fence_calls.load(Ordering::SeqCst), 1);
+        let mut deleted = deleted_targets.into_inner().unwrap();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec![("api".into(), id_a.clone()), ("web".into(), id_b.clone())]
+        );
+        assert_eq!(forgotten.into_inner().unwrap(), vec!["api", "web"]);
+
+        // Mixed chunk: verified container skips inspect; mismatched/missing container falls back.
+        let c_mismatch = container_resource("db", Some(&id_c));
+        verified.insert("container:db".into(), terminal(&"9".repeat(64)));
+        let inspected_keys = Mutex::new(Vec::new());
+        let deleted_keys = Mutex::new(Vec::new());
+        let fence_calls = AtomicUsize::new(0);
+        remove_owned_resources_with(
+            &[&c_a, &c_mismatch],
+            Some(&verified),
+            &|| {
+                fence_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &|resource| {
+                inspected_keys.lock().unwrap().push(resource.key.clone());
+                Ok(Some(id_c.clone()))
+            },
+            &|resource, target| {
+                deleted_keys
+                    .lock()
+                    .unwrap()
+                    .push((resource.key.clone(), target.to_owned()));
+                Ok(())
+            },
+            &|_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(inspected_keys.into_inner().unwrap(), vec!["db"]);
+        assert_eq!(fence_calls.load(Ordering::SeqCst), 2);
+        let mut deleted = deleted_keys.into_inner().unwrap();
+        deleted.sort();
+        assert_eq!(
+            deleted,
+            vec![("api".into(), id_a.clone()), ("db".into(), id_c.clone())]
+        );
+
+        // Non-container resources never bypass pre-delete inspect even if map is supplied.
+        let net = network_resource("default", Some(&id_a));
+        assert!(verified_container_target(&net, Some(&verified)).is_none());
+    }
+
+    #[test]
+    fn post_resource_teardown_overlaps_active_branches_with_deterministic_error_order() {
+        let barrier = Arc::new(Barrier::new(3));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let b3 = Arc::clone(&barrier);
+        run_post_resource_teardown(
+            true,
+            true,
+            true,
+            true,
+            move || {
+                b1.wait();
+                Ok(())
+            },
+            move || {
+                b2.wait();
+                Ok(())
+            },
+            move || {
+                b3.wait();
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // Error precedence: startup > probes > env.
+        let err = run_post_resource_teardown(
+            true,
+            true,
+            true,
+            true,
+            || Err(error("startup_err", "startup")),
+            || Err(error("probes_err", "probes")),
+            || Err(error("env_err", "env")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "startup_err");
+
+        let err = run_post_resource_teardown(
+            true,
+            true,
+            true,
+            true,
+            || Ok(()),
+            || Err(error("probes_err", "probes")),
+            || Err(error("env_err", "env")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "probes_err");
+
+        let err = run_post_resource_teardown(
+            true,
+            true,
+            true,
+            true,
+            || Ok(()),
+            || Ok(()),
+            || Err(error("env_err", "env")),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "env_err");
     }
 }

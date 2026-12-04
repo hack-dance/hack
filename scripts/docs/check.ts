@@ -11,6 +11,7 @@ import {
   extractMarkdownHeadingSlugs,
   extractMarkdownLinkTargets,
   getCuratedLlmsDescription,
+  normalizeMarkdownTitle,
   renderMarkdownDocument,
   rewriteMarkdownExportLinks,
   rewriteMarkdownExportTarget,
@@ -850,19 +851,22 @@ for (const forbiddenSlug of ["a-amp-b", "bar-2", "hack-updocsv5install"]) {
   }
 }
 
-// Title normalization controls: fenced `# comment` is never treated as an H1,
-// and an existing leading prose H1 is aligned to the canonical manifest title.
+// Title normalization controls: fenced and indented `# comment` lines are never
+// treated as headings, leading HTML comments and multiline Setext H1s are
+// replaced cleanly without duplicate H1s, and leading prose H1s align to the
+// canonical manifest title.
+const sampleDocSource = {
+  revision: versions.v5.revision,
+  label: versions.v5.label,
+  file: "docs/example.md",
+  explicit: false,
+} as const;
 const fencedOnlyDoc = ["```sh", "# shell comment", "echo ok", "```"].join("\n");
 const renderedFencedOnly = renderMarkdownDocument({
   title: "Shell Example",
   file: "docs/example.md",
   text: fencedOnlyDoc,
-  source: {
-    revision: versions.v5.revision,
-    label: versions.v5.label,
-    file: "docs/example.md",
-    explicit: false,
-  },
+  source: sampleDocSource,
 });
 if (
   !renderedFencedOnly.startsWith("# Shell Example\n\n```sh\n# shell comment\n")
@@ -876,16 +880,56 @@ if (stripLeadingMarkdownH1(fencedOnlyDoc) !== fencedOnlyDoc) {
     "stripLeadingMarkdownH1 stripped a `# ` line inside a fenced code block"
   );
 }
+for (const indentedDoc of [
+  "    # Shell comment\n    echo hi",
+  "\t# Shell comment\n\techo hi",
+]) {
+  if (extractLeadingMarkdownH1(indentedDoc) !== null) {
+    throw new Error(
+      `extractLeadingMarkdownH1 treated an indented code block as a title: ${JSON.stringify(indentedDoc)}`
+    );
+  }
+  if (stripLeadingMarkdownH1(indentedDoc) !== indentedDoc) {
+    throw new Error(
+      `stripLeadingMarkdownH1 altered an indented code block: ${JSON.stringify(indentedDoc)}`
+    );
+  }
+  const renderedIndented = renderMarkdownDocument({
+    title: "Shell Example",
+    file: "docs/example.md",
+    text: indentedDoc,
+    source: sampleDocSource,
+  });
+  if (!renderedIndented.startsWith(`# Shell Example\n\n${indentedDoc}\n`)) {
+    throw new Error(
+      `renderMarkdownDocument altered an indented code block: ${JSON.stringify(indentedDoc)}`
+    );
+  }
+}
+const commentedH1Doc = "<!-- editorial note -->\n\n# Old Title\n\nBody text.";
+if (
+  extractLeadingMarkdownH1(commentedH1Doc) !== "Old Title" ||
+  normalizeMarkdownTitle(commentedH1Doc, "Canonical Title") !==
+    "<!-- editorial note -->\n\n# Canonical Title\n\nBody text." ||
+  stripLeadingMarkdownH1(commentedH1Doc) !==
+    "<!-- editorial note -->\n\n\nBody text."
+) {
+  throw new Error("Leading HTML comment H1 normalization control failed");
+}
+const multilineSetextDoc = "First line\nSecond line\n=====\n\nBody text.";
+if (
+  extractLeadingMarkdownH1(multilineSetextDoc) !== "First line Second line" ||
+  normalizeMarkdownTitle(multilineSetextDoc, "Canonical Title") !==
+    "# Canonical Title\n\nBody text." ||
+  stripLeadingMarkdownH1(multilineSetextDoc) !== "Body text."
+) {
+  throw new Error("Multiline Setext H1 normalization control failed");
+}
 const renderedAlignedTitle = renderMarkdownDocument({
   title: "Manifest Title",
   file: "docs/example.md",
   text: "# Source Heading\n\nBody paragraph.",
-  source: {
-    revision: versions.v5.revision,
-    label: versions.v5.label,
-    file: "docs/example.md",
-    explicit: false,
-  },
+  source: sampleDocSource,
 });
 if (
   extractLeadingMarkdownH1(renderedAlignedTitle) !== "Manifest Title" ||
@@ -916,7 +960,7 @@ const descriptionClaimRules: readonly {
   },
   {
     phrase: /\bruntime backends?\b/i,
-    requiredInPage: /\bbackend\b/i,
+    requiredInPage: /\bbackends?\b/i,
     label: "runtime backend",
   },
   {
@@ -929,6 +973,106 @@ const descriptionClaimRules: readonly {
     requiredInPage: /\btasks?\b/i,
     label: "reusable project tasks",
   },
+  {
+    phrase: /\bApple Silicon\b/i,
+    requiredInPage: /\bApple Silicon\b/i,
+    label: "Apple Silicon",
+  },
+  {
+    phrase: /\bvirtualization\b/i,
+    requiredInPage: /\bvirtualization\b/i,
+    label: "virtualization",
+  },
+  {
+    phrase: /\bDocker\b/i,
+    requiredInPage: /\bDocker\b/i,
+    label: "Docker",
+  },
+  {
+    phrase: /\bCompose\b/,
+    requiredInPage: /\bCompose\b/i,
+    label: "Compose",
+  },
+  {
+    phrase: /\bmacOS\b/i,
+    requiredInPage: /\bmacOS\b/i,
+    label: "macOS",
+  },
+  {
+    phrase: /\bLinux\b/i,
+    requiredInPage: /\bLinux\b/i,
+    label: "Linux",
+  },
+  {
+    phrase: /\btmux\b/i,
+    requiredInPage: /\btmux\b/i,
+    label: "tmux",
+  },
+  {
+    phrase: /\bMCP\b/,
+    requiredInPage: /\bMCP\b/i,
+    label: "MCP",
+  },
+  {
+    phrase: /\bCodex\b/,
+    requiredInPage: /\bCodex\b/i,
+    label: "Codex",
+  },
+  {
+    phrase: /\bCursor\b/,
+    requiredInPage: /\bCursor\b/i,
+    label: "Cursor",
+  },
+  {
+    phrase: /\bClaude\b/,
+    requiredInPage: /\bClaude\b/i,
+    label: "Claude",
+  },
+  {
+    phrase: /\bDaytona\b/,
+    requiredInPage: /\bDaytona\b/i,
+    label: "Daytona",
+  },
+  {
+    phrase: /\bCodespaces\b/,
+    requiredInPage: /\bCodespaces\b/i,
+    label: "Codespaces",
+  },
+  {
+    phrase: /\bboat\.dev\b/i,
+    requiredInPage: /\bboat\.dev\b/i,
+    label: "boat.dev",
+  },
+  {
+    phrase: /\bDesktop\b/,
+    requiredInPage: /\bDesktop\b/i,
+    label: "Desktop",
+  },
+  {
+    phrase: /\btunnels?\b/i,
+    requiredInPage: /\btunnels?\b/i,
+    label: "tunnel",
+  },
+  {
+    phrase: /\bdaemons?\b/i,
+    requiredInPage: /\bdaemons?\b/i,
+    label: "daemon",
+  },
+  {
+    phrase: /\bworktrees?\b/i,
+    requiredInPage: /\bworktrees?\b/i,
+    label: "worktree",
+  },
+  {
+    phrase: /\bproxy network\b/i,
+    requiredInPage: /\bproxy network\b/i,
+    label: "proxy network",
+  },
+  {
+    phrase: /\bprereleases?\b/i,
+    requiredInPage: /\bprereleases?\b/i,
+    label: "prerelease",
+  },
 ];
 
 function assertLlmsDescriptionMatchesPage(input: {
@@ -938,6 +1082,19 @@ function assertLlmsDescriptionMatchesPage(input: {
   readonly pageText: string;
 }): void {
   const normalizedPage = input.pageText.replace(/\s+/g, " ");
+  if (input.version === "v5") {
+    for (const retired of agentCompatibilityCommands) {
+      const pattern = new RegExp(
+        `\\bhack\\s+${retired.replace(/\s+/g, "\\s+")}\\b`,
+        "i"
+      );
+      if (pattern.test(input.description)) {
+        throw new Error(
+          `llms.txt description for v5/${input.slug} names retired v4 command \`hack ${retired}\``
+        );
+      }
+    }
+  }
   for (const token of extractBacktickCodeTokens(input.description)) {
     if (!normalizedPage.includes(token)) {
       throw new Error(
@@ -1112,33 +1269,51 @@ for (const version of ["v4", "v5"] as const) {
   await assertValidLlmsIndex({ version, text: indexText, pages: checkedPages });
 }
 
+function assertValidMarkdownLinkTarget(
+  route: string,
+  target: string,
+  selfHeadings: ReadonlySet<string> | undefined
+): boolean {
+  if (target.startsWith("#")) {
+    const anchor = decodeURIComponent(target.slice(1));
+    if (anchor && selfHeadings && !selfHeadings.has(anchor)) {
+      throw new Error(`Broken same-page fragment in ${route}: ${target}`);
+    }
+    return true;
+  }
+  if (/^\/docs\/(?:v4|v5)(?:\.md|\/|\?|#|$)/.test(target)) {
+    throw new Error(`Unrewritten relative docs link in ${route}: ${target}`);
+  }
+  if (!target.startsWith("https://hack.foo/docs/")) {
+    return false;
+  }
+  const parsed = new URL(target);
+  if (!/^\/docs\/(?:v4|v5)(?:\/|$|\.)/.test(parsed.pathname)) {
+    return false;
+  }
+  if (!parsed.pathname.endsWith(".md")) {
+    throw new Error(`Non-.md internal docs link in ${route}: ${target}`);
+  }
+  const targetHeadings = markdownHeadings.get(parsed.pathname);
+  if (!targetHeadings) {
+    throw new Error(`Dead internal .md link in ${route}: ${target}`);
+  }
+  if (parsed.hash) {
+    const anchor = decodeURIComponent(parsed.hash.slice(1));
+    if (!targetHeadings.has(anchor)) {
+      throw new Error(`Broken internal .md fragment in ${route}: ${target}`);
+    }
+  }
+  return true;
+}
+
 function assertValidMarkdownInternalLinks(route: string, text: string): number {
   let checkedLinks = 0;
+  const selfHeadings = markdownHeadings.get(route);
   for (const target of extractMarkdownLinkTargets(text)) {
-    if (/^\/docs\/(?:v4|v5)(?:\.md|\/|\?|#|$)/.test(target)) {
-      throw new Error(`Unrewritten relative docs link in ${route}: ${target}`);
+    if (assertValidMarkdownLinkTarget(route, target, selfHeadings)) {
+      checkedLinks += 1;
     }
-    if (!target.startsWith("https://hack.foo/docs/")) {
-      continue;
-    }
-    const parsed = new URL(target);
-    if (!/^\/docs\/(?:v4|v5)(?:\/|$|\.)/.test(parsed.pathname)) {
-      continue;
-    }
-    if (!parsed.pathname.endsWith(".md")) {
-      throw new Error(`Non-.md internal docs link in ${route}: ${target}`);
-    }
-    const targetHeadings = markdownHeadings.get(parsed.pathname);
-    if (!targetHeadings) {
-      throw new Error(`Dead internal .md link in ${route}: ${target}`);
-    }
-    if (parsed.hash) {
-      const anchor = decodeURIComponent(parsed.hash.slice(1));
-      if (!targetHeadings.has(anchor)) {
-        throw new Error(`Broken internal .md fragment in ${route}: ${target}`);
-      }
-    }
-    checkedLinks += 1;
   }
   return checkedLinks;
 }
@@ -1148,25 +1323,46 @@ for (const [route, text] of markdownContents) {
   internalMarkdownLinksChecked += assertValidMarkdownInternalLinks(route, text);
 }
 
-// Negative controls: relative version-root .md links and broken fragments must fail.
-for (const invalidMarkdown of [
-  "See [relative root](/docs/v5.md?source=agent).",
-  "See [broken](https://hack.foo/docs/v5/install.md#not-a-real-heading).",
-]) {
-  let rejected = false;
+// Negative controls: relative version-root .md links and broken cross/same-page fragments must fail.
+for (const [route, invalidMarkdown, expectedError] of [
+  [
+    "/docs/v5/install.md",
+    "See [relative root](/docs/v5.md?source=agent).",
+    /Unrewritten relative docs link/,
+  ],
+  [
+    "/docs/v5/install.md",
+    "See [broken](https://hack.foo/docs/v5/install.md#not-a-real-heading).",
+    /Broken internal \.md fragment/,
+  ],
+  [
+    "/docs/v5/install.md",
+    "See [same-page broken](#not-a-real-heading).",
+    /Broken same-page fragment/,
+  ],
+] as const) {
+  let caughtMessage: string | null = null;
   try {
-    assertValidMarkdownInternalLinks("/docs/v5/test.md", invalidMarkdown);
-  } catch {
-    rejected = true;
+    assertValidMarkdownInternalLinks(route, invalidMarkdown);
+  } catch (error) {
+    caughtMessage = error instanceof Error ? error.message : String(error);
   }
-  if (!rejected) {
+  if (!(caughtMessage && expectedError.test(caughtMessage))) {
     throw new Error(
-      `Invalid internal .md link negative control was accepted: ${invalidMarkdown}`
+      `Invalid internal .md link negative control failed (${invalidMarkdown}): got ${caughtMessage ?? "no error"}`
     );
   }
 }
 
-// Negative controls: inaccurate llms.txt descriptions must fail fidelity checks.
+// Positive control: plural "backends" in page satisfies "runtime backends" description.
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "core",
+  description: "Compare runtime backends.",
+  pageText: "# Core concepts\n\nThis page compares available backends.\n",
+});
+
+// Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
 for (const badDesc of [
   {
     version: "v5" as const,
@@ -1174,6 +1370,7 @@ for (const badDesc of [
     description:
       "Choose between `hack exec`, `hack host exec`, and `hack env exec`.",
     route: "/docs/v5/guides/run-commands.md",
+    expectedError: /names `hack env exec`/,
   },
   {
     version: "v5" as const,
@@ -1181,6 +1378,7 @@ for (const badDesc of [
     description:
       "Configure host-side helper processes and reusable project tasks.",
     route: "/docs/v5/guides/project-helpers.md",
+    expectedError: /claims "reusable project tasks"/,
   },
   {
     version: "v4" as const,
@@ -1188,13 +1386,28 @@ for (const badDesc of [
     description:
       "Context, guardrails, and raw Markdown URLs for handing a Hack repo to an agent.",
     route: "/docs/v4/agent-handoff.md",
+    expectedError: /claims "raw Markdown"/,
   },
   {
     version: "v4" as const,
     slug: "core",
-    description:
-      "Core concepts: services, routing/TLS, `.hack/` config, and runtime backends.",
+    description: "Core concepts: services, routing/TLS, and runtime backends.",
     route: "/docs/v4/core.md",
+    expectedError: /claims "runtime backend"/,
+  },
+  {
+    version: "v4" as const,
+    slug: "core",
+    description: "Support for Docker and Apple Silicon virtualization engines.",
+    route: "/docs/v4/core.md",
+    expectedError: /claims "(?:Docker|Apple Silicon|virtualization)"/,
+  },
+  {
+    version: "v5" as const,
+    slug: "integrations",
+    description: "Enable instruction injection with `hack setup sync`.",
+    route: "/docs/v5/integrations.md",
+    expectedError: /names retired v4 command `hack setup sync`/,
   },
 ]) {
   const pageText = markdownContents.get(badDesc.route);
@@ -1203,7 +1416,7 @@ for (const badDesc of [
       `Inaccurate llms.txt negative control missing generated page: ${badDesc.route}`
     );
   }
-  let rejected = false;
+  let caughtMessage: string | null = null;
   try {
     assertLlmsDescriptionMatchesPage({
       version: badDesc.version,
@@ -1211,18 +1424,18 @@ for (const badDesc of [
       description: badDesc.description,
       pageText,
     });
-  } catch {
-    rejected = true;
+  } catch (error) {
+    caughtMessage = error instanceof Error ? error.message : String(error);
   }
-  if (!rejected) {
+  if (!(caughtMessage && badDesc.expectedError.test(caughtMessage))) {
     throw new Error(
-      `Inaccurate llms.txt description negative control was accepted: ${badDesc.version}/${badDesc.slug}`
+      `Inaccurate llms.txt description negative control failed (${badDesc.version}/${badDesc.slug}): got ${caughtMessage ?? "no error"}`
     );
   }
 }
 
-// Negative control: dead link in llms.txt must fail validation.
-let deadLinkRejected = false;
+// Negative control: dead link in llms.txt must fail specifically on the filesystem check.
+let deadLinkMessage: string | null = null;
 try {
   await assertValidLlmsIndex({
     version: "v5",
@@ -1231,7 +1444,7 @@ try {
       "",
       "## Start here",
       "",
-      "- [Missing](https://hack.foo/docs/v5/does-not-exist.md): Missing page.",
+      "- [Install](https://hack.foo/docs/v5/does-not-exist.md): Install the Hack CLI.",
       "",
       "## Guides",
       "",
@@ -1244,13 +1457,23 @@ try {
       "## Reference",
       "",
     ].join("\n"),
-    pages: [{ slug: "does-not-exist", title: "Missing", text: "# Missing\n" }],
+    pages: [
+      {
+        slug: "install",
+        title: "Install",
+        text: "# Install\n\nInstall the Hack CLI.\n",
+      },
+    ],
   });
-} catch {
-  deadLinkRejected = true;
+} catch (error) {
+  deadLinkMessage = error instanceof Error ? error.message : String(error);
 }
-if (!deadLinkRejected) {
-  throw new Error("llms.txt dead-link negative control was accepted");
+if (
+  !(deadLinkMessage && /^Dead link in v5\/llms\.txt:/.test(deadLinkMessage))
+) {
+  throw new Error(
+    `llms.txt dead-link negative control failed: got ${deadLinkMessage ?? "no error"}`
+  );
 }
 console.log(
   `Per-page raw Markdown twins (${markdownTwinsChecked} pages, ${internalMarkdownLinksChecked} internal links/fragments) and grouped llms.txt link checks passed.`

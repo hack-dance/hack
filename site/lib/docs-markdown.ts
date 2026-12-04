@@ -87,11 +87,66 @@ function isContainedInRoot(root: string, candidate: string): boolean {
 
 export function computeMarkdownEtag(content: string): string {
   const digest = createHash("sha256").update(content, "utf8").digest("hex");
-  return `"${digest}"`;
+  return `W/"${digest}"`;
 }
 
 function stripWeakEtagPrefix(tag: string): string {
   return tag.startsWith("W/") ? tag.slice(2) : tag;
+}
+
+/**
+ * Parse a comma-separated RFC 9110 `If-None-Match` entity-tag list without
+ * splitting inside quoted opaque-tags (e.g. `"x,*,y"`). Returns `null` if the
+ * header is syntactically malformed.
+ */
+function parseEntityTagList(headerValue: string): string[] | null {
+  const tags: string[] = [];
+  let cursor = 0;
+  const len = headerValue.length;
+
+  const skipOws = () => {
+    while (
+      cursor < len &&
+      (headerValue[cursor] === " " || headerValue[cursor] === "\t")
+    ) {
+      cursor += 1;
+    }
+  };
+
+  while (cursor < len) {
+    skipOws();
+    if (cursor >= len) {
+      break;
+    }
+    if (headerValue[cursor] === ",") {
+      cursor += 1;
+      continue;
+    }
+    const start = cursor;
+    if (headerValue.startsWith("W/", cursor)) {
+      cursor += 2;
+    }
+    if (headerValue[cursor] !== '"') {
+      return null;
+    }
+    cursor += 1;
+    while (cursor < len && headerValue[cursor] !== '"') {
+      cursor += 1;
+    }
+    if (cursor >= len) {
+      return null;
+    }
+    cursor += 1;
+    tags.push(headerValue.slice(start, cursor));
+    skipOws();
+    if (cursor < len) {
+      if (headerValue[cursor] !== ",") {
+        return null;
+      }
+      cursor += 1;
+    }
+  }
+  return tags;
 }
 
 export function ifNoneMatchMatches(
@@ -105,16 +160,12 @@ export function ifNoneMatchMatches(
   if (trimmed === "*") {
     return true;
   }
-  for (const rawTag of trimmed.split(",")) {
-    const tag = rawTag.trim();
-    if (!tag) {
-      continue;
-    }
-    if (tag === "*" || stripWeakEtagPrefix(tag) === etag) {
-      return true;
-    }
+  const tags = parseEntityTagList(trimmed);
+  if (!tags) {
+    return false;
   }
-  return false;
+  const normalizedTarget = stripWeakEtagPrefix(etag);
+  return tags.some((tag) => stripWeakEtagPrefix(tag) === normalizedTarget);
 }
 
 type ResolvedMarkdownTarget =
@@ -186,6 +237,7 @@ function buildMarkdownResponse(request: Request, markdown: string): Response {
       headers: {
         ETag: etag,
         "Cache-Control": MARKDOWN_CACHE_CONTROL,
+        Vary: "Accept-Encoding",
       },
     });
   }
@@ -195,6 +247,7 @@ function buildMarkdownResponse(request: Request, markdown: string): Response {
       "Content-Type": "text/markdown; charset=utf-8",
       "Cache-Control": MARKDOWN_CACHE_CONTROL,
       ETag: etag,
+      Vary: "Accept-Encoding",
     },
   });
 }

@@ -1,7 +1,7 @@
 export const SITE_ORIGIN = "https://hack.foo";
 
-const atxH1Pattern = /^[ \t]{0,3}#[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
-const setextH1UnderlinePattern = /^[ \t]{0,3}=+[ \t]*$/;
+const atxH1Pattern = /^ {0,3}#[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const setextH1UnderlinePattern = /^ {0,3}=+[ \t]*$/;
 export const inlineLinkPattern =
   /(!?\[(?:[^[\]\n]|\n(?![ \t]*\n)|\[[^[\]\n]*\])*\]\([ \t]*(?:\n(?:[ \t]*>)*[ \t]*)?)(<[^>\n]+>|[^\s)]+)((?:[^)\n]|\n(?![ \t]*\n))*\))/g;
 export const definitionLinkPattern =
@@ -14,8 +14,8 @@ const llmsTargetPattern =
   /^(?:https:\/\/hack\.foo)?(\/(?:v4|v5)\/llms(?:-full)?\.txt)(\?[^#\s)>]*)?(#[^)\s>]*)?$/;
 const fenceOpenPattern =
   /^([ \t]*(?:(?:>[ \t]*|(?:[-*+]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
-const atxHeadingPattern = /^[ \t]{0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
-const setextUnderlinePattern = /^[ \t]{0,3}(?:=+|-+)[ \t]*$/;
+const atxHeadingPattern = /^ {0,3}#{1,6}[ \t]+(.+?)(?:[ \t]+#+[ \t]*)?$/;
+const setextUnderlinePattern = /^ {0,3}(?:=+|-+)[ \t]*$/;
 const nonSetextParagraphLinePattern =
   /^[ \t]*(?:$|>|#{1,6}(?:[ \t]|$)|(?:[-*+]|\d+[.)])[ \t]|\[[^\]\n]+\]:[ \t]|(?:[-*_][ \t]*){3,}$)/;
 const customHeadingIdPattern = /\s*\[#([^\]]+)\]\s*$/;
@@ -542,6 +542,73 @@ interface LeadingH1Location {
   readonly text: string;
 }
 
+function trimBlankLines(content: string): string {
+  return content.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+}
+
+function skipLeadingCommentsAndBlanks(lines: readonly string[]): number {
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    if (line.trim().length === 0) {
+      i += 1;
+      continue;
+    }
+    if (leadingIndentWidth(line) < 4 && line.trimStart().startsWith("<!--")) {
+      while (i < lines.length && !(lines[i] ?? "").includes("-->")) {
+        i += 1;
+      }
+      if (i >= lines.length) {
+        return lines.length;
+      }
+      if ((lines[i] ?? "").replace(/^.*?-->/, "").trim().length === 0) {
+        i += 1;
+        continue;
+      }
+      return i;
+    }
+    return i;
+  }
+  return i;
+}
+
+function matchSetextH1(
+  lines: readonly string[],
+  startLine: number,
+  blockIndex: number
+): LeadingH1Location | null {
+  const firstLine = lines[startLine] ?? "";
+  if (
+    leadingIndentWidth(firstLine) >= 4 ||
+    nonSetextParagraphLinePattern.test(firstLine)
+  ) {
+    return null;
+  }
+  let end = startLine;
+  while (end + 1 < lines.length) {
+    const nextLine = lines[end + 1] ?? "";
+    if (setextH1UnderlinePattern.test(nextLine)) {
+      return {
+        blockIndex,
+        startLine,
+        endLine: end + 1,
+        text: lines
+          .slice(startLine, end + 1)
+          .map((part) => part.trim())
+          .join(" "),
+      };
+    }
+    if (
+      nextLine.trim().length === 0 ||
+      nonSetextParagraphLinePattern.test(nextLine)
+    ) {
+      return null;
+    }
+    end += 1;
+  }
+  return null;
+}
+
 function findLeadingMarkdownH1(
   blocks: readonly MarkdownBlock[]
 ): LeadingH1Location | null {
@@ -554,50 +621,39 @@ function findLeadingMarkdownH1(
       return null;
     }
     const lines = block.text.split("\n");
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      if (line.trim().length === 0) {
-        continue;
-      }
-      const atx = atxH1Pattern.exec(line);
-      if (atx?.[1]) {
-        return {
-          blockIndex,
-          startLine: i,
-          endLine: i,
-          text: atx[1].trim(),
-        };
-      }
-      const nextLine = lines[i + 1];
-      if (
-        nextLine !== undefined &&
-        setextH1UnderlinePattern.test(nextLine) &&
-        !nonSetextParagraphLinePattern.test(line)
-      ) {
-        return {
-          blockIndex,
-          startLine: i,
-          endLine: i + 1,
-          text: line.trim(),
-        };
-      }
+    const startLine = skipLeadingCommentsAndBlanks(lines);
+    if (startLine >= lines.length) {
+      continue;
+    }
+    const line = lines[startLine] ?? "";
+    if (leadingIndentWidth(line) >= 4) {
       return null;
     }
+    const atx = atxH1Pattern.exec(line);
+    if (atx?.[1]) {
+      return {
+        blockIndex,
+        startLine,
+        endLine: startLine,
+        text: atx[1].trim(),
+      };
+    }
+    return matchSetextH1(lines, startLine, blockIndex);
   }
   return null;
 }
 
-/** Return the leading top-level H1 text outside fenced code blocks, if present. */
+/** Return the leading top-level H1 text outside fenced and indented code blocks, if present. */
 export function extractLeadingMarkdownH1(content: string): string | null {
   return findLeadingMarkdownH1(splitMarkdownBlocks(content))?.text ?? null;
 }
 
-/** Strip a leading top-level H1 outside fenced code blocks without touching code fences. */
+/** Strip a leading top-level H1 outside fenced/indented code blocks without losing code indentation. */
 export function stripLeadingMarkdownH1(content: string): string {
   const blocks = splitMarkdownBlocks(content);
   const location = findLeadingMarkdownH1(blocks);
   if (!location) {
-    return content.trim();
+    return trimBlankLines(content);
   }
   const updated = blocks.map((block, index) => {
     if (index !== location.blockIndex) {
@@ -607,20 +663,22 @@ export function stripLeadingMarkdownH1(content: string): string {
     lines.splice(location.startLine, location.endLine - location.startLine + 1);
     return lines.join("\n");
   });
-  return updated.join("\n").trim();
+  return trimBlankLines(updated.join("\n"));
 }
 
 /**
  * Align the document's leading H1 with the canonical manifest title so the
  * HTML page `<DocsTitle>`, `llms.txt` link text, and `.md` twin H1 agree,
- * without treating `# ` lines inside fenced code blocks as headings.
+ * without treating `# ` lines inside fenced or indented code blocks as headings.
  */
 export function normalizeMarkdownTitle(content: string, title: string): string {
-  const trimmed = content.trim();
+  const trimmed = trimBlankLines(content);
   const blocks = splitMarkdownBlocks(trimmed);
   const location = findLeadingMarkdownH1(blocks);
   if (!location) {
-    return trimmed ? `# ${title}\n\n${trimmed}` : `# ${title}`;
+    return trimmed.trim().length > 0
+      ? `# ${title}\n\n${trimmed}`
+      : `# ${title}`;
   }
   const updated = blocks.map((block, index) => {
     if (index !== location.blockIndex) {
@@ -634,7 +692,7 @@ export function normalizeMarkdownTitle(content: string, title: string): string {
     );
     return lines.join("\n");
   });
-  return updated.join("\n").trim();
+  return trimBlankLines(updated.join("\n"));
 }
 
 /** Extract inline backtick code span values from a short prose string such as an `llms.txt` description. */
@@ -654,7 +712,7 @@ export function extractBacktickCodeTokens(text: string): string[] {
 
 /** Build the raw Markdown document served at `<page-url>.md`. */
 export function renderMarkdownDocument(input: MarkdownDocumentInput): string {
-  const rewritten = rewriteMarkdownExportLinks(input.text).trim();
+  const rewritten = trimBlankLines(rewriteMarkdownExportLinks(input.text));
   const body = normalizeMarkdownTitle(rewritten, input.title);
   const sourceFile = input.source.explicit ? input.source.file : input.file;
   const sourceUrl = `https://github.com/hack-dance/hack/blob/${input.source.revision}/${input.source.file}`;
@@ -677,8 +735,6 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   sessions: "Persistent project shells and tmux-backed workspaces.",
   dev: "Run a foreground project runner via `hack dev` and `.hack/dev.json` alongside an installed app.",
   cli: "Supported CLI command surface and decision guide for running commands.",
-  architecture:
-    "System architecture, proxy network, daemon, and container runtime layers.",
   troubleshooting:
     "Diagnostic checklist starting with `hack doctor` for common failures.",
 
@@ -704,7 +760,7 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
     "macOS local DNS, HTTPS routing, and browser connectivity.",
   "guides/macos-certificate-trust": "Trust local HTTPS certificates on macOS.",
   "guides/linux-setup":
-    "Configure Linux host DNS routing, local CA trust, and the optional daemon via `hack global install`.",
+    "Configure Linux host DNS routing via `hack global install`, local CA trust via `hack global trust`, and the optional `hack daemon`.",
   "guides/linux-certificate-trust":
     "Configure Linux host trust env, distribution trust store (sudo), and browser CA trust.",
   "guides/install-plugin":
@@ -733,7 +789,8 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   "guides/cloud-cursor": "Use Hack inside Cursor cloud agent environments.",
   "guides/cloud-boat": "Use Hack inside boat.dev workspaces.",
   "guides/cloud-daytona": "Use Hack inside Daytona workspaces.",
-  "guides/cloud-codex": "Use Hack inside OpenAI Codex cloud sandboxes.",
+  "guides/cloud-codex":
+    "Status and limitations for OpenAI Codex cloud (`hack up` unsupported without Docker; unverified slim env-only workflow).",
   "guides/codex-managed-environments":
     "Run Hack in managed coding-agent containers and slim execution mode.",
 
@@ -811,6 +868,8 @@ const versionSlugDescriptions: Readonly<
 > = {
   v4: {
     core: "Core v4 workflow: local project orchestration, stable hostnames, env, lifecycle, sessions, and `hack doctor`.",
+    architecture:
+      "System architecture: Caddy proxy, CoreDNS, logging stack, optional `hackd` daemon, and Compose networks.",
     "agent-handoff":
       "Context, agent instructions, and versioned LLM index URLs for handing a Hack v4 repo to an agent.",
     integrations:
@@ -826,6 +885,8 @@ const versionSlugDescriptions: Readonly<
   },
   v5: {
     core: "Core concepts: projects, instances, services, local URLs, `.hack/` config, and Compose/native backends.",
+    architecture:
+      "System architecture, proxy network, daemon, and container runtime layers.",
     "agent-handoff":
       "Context, agent instructions, and raw Markdown URLs for handing a Hack repo to an agent.",
     integrations:

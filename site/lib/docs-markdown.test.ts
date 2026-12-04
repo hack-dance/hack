@@ -52,7 +52,7 @@ afterAll(async () => {
   }
 });
 
-test("serves an allowlisted raw Markdown twin with ETag and Cache-Control", async () => {
+test("serves an allowlisted raw Markdown twin with weak ETag, Cache-Control, and Vary", async () => {
   const GET = makeHandler();
   const response = await GET(
     new Request("https://hack.foo/docs/v5/install.md"),
@@ -66,17 +66,25 @@ test("serves an allowlisted raw Markdown twin with ETag and Cache-Control", asyn
     "text/markdown; charset=utf-8"
   );
   expect(response.headers.get("cache-control")).toBe(MARKDOWN_CACHE_CONTROL);
-  expect(response.headers.get("etag")).toBe(
-    computeMarkdownEtag(installMarkdown)
-  );
+  expect(response.headers.get("vary")).toBe("Accept-Encoding");
+  const etag = computeMarkdownEtag(installMarkdown);
+  expect(etag.startsWith('W/"')).toBe(true);
+  expect(response.headers.get("etag")).toBe(etag);
   expect(await response.text()).toBe(installMarkdown);
 });
 
-test("returns 304 Not Modified when If-None-Match matches strong, weak, list, or wildcard ETag", async () => {
+test("returns 304 with Vary on RFC 9110 If-None-Match matches and 200 on non-matches including quoted wildcards", async () => {
   const GET = makeHandler();
-  const etag = computeMarkdownEtag(installMarkdown);
+  const weakEtag = computeMarkdownEtag(installMarkdown);
+  const strongForm = weakEtag.slice(2);
 
-  for (const header of [etag, `W/${etag}`, `"other", W/${etag}`, "*"]) {
+  for (const header of [
+    weakEtag,
+    strongForm,
+    `"other", ${weakEtag}`,
+    `"a,b", ${strongForm}`,
+    "*",
+  ]) {
     const response = await GET(
       new Request("https://hack.foo/docs/v5/install.md", {
         headers: { "if-none-match": header },
@@ -84,19 +92,27 @@ test("returns 304 Not Modified when If-None-Match matches strong, weak, list, or
       { params: Promise.resolve({ slug: ["docs", "md", "v5", "install"] }) }
     );
     expect(response.status).toBe(304);
-    expect(response.headers.get("etag")).toBe(etag);
+    expect(response.headers.get("etag")).toBe(weakEtag);
     expect(response.headers.get("cache-control")).toBe(MARKDOWN_CACHE_CONTROL);
+    expect(response.headers.get("vary")).toBe("Accept-Encoding");
     expect(await response.text()).toBe("");
   }
 
-  const mismatch = await GET(
-    new Request("https://hack.foo/docs/v5/install.md", {
-      headers: { "if-none-match": '"stale-etag"' },
-    }),
-    { params: Promise.resolve({ slug: ["docs", "md", "v5", "install"] }) }
-  );
-  expect(mismatch.status).toBe(200);
-  expect(await mismatch.text()).toBe(installMarkdown);
+  for (const nonMatchHeader of [
+    '"stale-etag"',
+    '"x,*,y"',
+    '"other", *',
+    "not-a-quoted-tag",
+  ]) {
+    const mismatch = await GET(
+      new Request("https://hack.foo/docs/v5/install.md", {
+        headers: { "if-none-match": nonMatchHeader },
+      }),
+      { params: Promise.resolve({ slug: ["docs", "md", "v5", "install"] }) }
+    );
+    expect(mismatch.status).toBe(200);
+    expect(await mismatch.text()).toBe(installMarkdown);
+  }
 });
 
 test("returns 404 text/plain instead of 500 when an allowlisted traced file is missing on disk", async () => {

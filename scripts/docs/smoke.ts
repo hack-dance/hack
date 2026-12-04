@@ -22,6 +22,13 @@ async function read(path: string) {
   }
   return response.text();
 }
+function hasAcceptEncodingVary(response: Response): boolean {
+  const vary = response.headers.get("vary") ?? "";
+  return vary
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .includes("accept-encoding");
+}
 async function readMarkdown(path: string) {
   const response = await fetch(new URL(path, base), {
     signal: AbortSignal.timeout(20_000),
@@ -37,9 +44,14 @@ async function readMarkdown(path: string) {
     );
   }
   const etag = response.headers.get("etag") ?? "";
-  if (!/^"[a-f0-9]{64}"$/.test(etag.trim())) {
+  if (!/^W\/"[a-f0-9]{64}"$/.test(etag.trim())) {
     throw new Error(
-      `${path}: expected SHA-256 ETag, got ${etag || "(missing)"}`
+      `${path}: expected weak SHA-256 ETag, got ${etag || "(missing)"}`
+    );
+  }
+  if (!hasAcceptEncodingVary(response)) {
+    throw new Error(
+      `${path}: expected Vary: Accept-Encoding, got ${response.headers.get("vary") ?? "(missing)"}`
     );
   }
   const text = await response.text();
@@ -49,7 +61,8 @@ async function readMarkdown(path: string) {
   return { text, etag: etag.trim() };
 }
 async function assertMarkdownConditionalGet(path: string, etag: string) {
-  for (const header of [etag, `W/${etag}`]) {
+  const strongForm = etag.slice(2);
+  for (const header of [etag, strongForm]) {
     const response = await fetch(new URL(path, base), {
       headers: { "if-none-match": header },
       signal: AbortSignal.timeout(20_000),
@@ -65,19 +78,26 @@ async function assertMarkdownConditionalGet(path: string, etag: string) {
         `Conditional GET ${path} (${header}): ETag mismatch (${response.headers.get("etag") ?? "(missing)"})`
       );
     }
+    if (!hasAcceptEncodingVary(response)) {
+      throw new Error(
+        `Conditional GET ${path} (${header}): 304 missing Vary: Accept-Encoding`
+      );
+    }
     if ((await response.text()) !== "") {
       throw new Error(`Conditional GET ${path} (${header}): 304 had body`);
     }
   }
-  const miss = await fetch(new URL(path, base), {
-    headers: { "if-none-match": '"0000000000000000"' },
-    signal: AbortSignal.timeout(20_000),
-    redirect: "error",
-  });
-  if (miss.status !== 200) {
-    throw new Error(
-      `Conditional GET ${path} (mismatch): expected 200, got HTTP ${miss.status}`
-    );
+  for (const nonMatchHeader of ['"0000000000000000"', '"x,*,y"']) {
+    const miss = await fetch(new URL(path, base), {
+      headers: { "if-none-match": nonMatchHeader },
+      signal: AbortSignal.timeout(20_000),
+      redirect: "error",
+    });
+    if (miss.status !== 200) {
+      throw new Error(
+        `Conditional GET ${path} (${nonMatchHeader}): expected 200, got HTTP ${miss.status}`
+      );
+    }
   }
 }
 async function assertMarkdownHead(path: string) {
@@ -96,9 +116,14 @@ async function assertMarkdownHead(path: string) {
     );
   }
   const etag = response.headers.get("etag") ?? "";
-  if (!/^"[a-f0-9]{64}"$/.test(etag.trim())) {
+  if (!/^W\/"[a-f0-9]{64}"$/.test(etag.trim())) {
     throw new Error(
-      `HEAD ${path}: expected SHA-256 ETag, got ${etag || "(missing)"}`
+      `HEAD ${path}: expected weak SHA-256 ETag, got ${etag || "(missing)"}`
+    );
+  }
+  if (!hasAcceptEncodingVary(response)) {
+    throw new Error(
+      `HEAD ${path}: expected Vary: Accept-Encoding, got ${response.headers.get("vary") ?? "(missing)"}`
     );
   }
 }

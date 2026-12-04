@@ -1350,22 +1350,25 @@ function isTokenDirectlyUnsupportedInClause(
       "i"
     ).test(clause) ||
     new RegExp(
-      `${escapedMarker}\\s+(?:cannot|can't|won't|does\\s+not|doesn't|refuses?)\\b`,
+      `${escapedMarker}\\s+(?:(?:cannot|can't|won't|does\\s+not|doesn't)\\s+(?:run|work|start|launch|execute|succeed)\\b|refuses?(?:\\s+to\\s+(?:run|work|start|launch|execute)\\b|(?=[,.;:!?)]|$)))`,
       "i"
     ).test(clause) ||
     new RegExp(
-      `\\b(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated)\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
+      `(?<!\\b(?:not|never|no\\s+longer)\\s+)\\b(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated)\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
       "i"
     ).test(clause) ||
     new RegExp(
-      `\\b(?:unsupported|retired|removed|deprecated)\\s+(?:command\\s+|flag\\s+|field\\s+|option\\s+)?${escapedMarker}`,
+      `(?<!\\b(?:not|never|no\\s+longer)\\s+)\\b(?:unsupported|retired|removed|deprecated)\\s+(?:command\\s+|flag\\s+|field\\s+|option\\s+)?${escapedMarker}`,
       "i"
     ).test(clause) ||
     new RegExp(
       `\\b(?:cannot|can't|won't|does\\s+not|doesn't|do\\s+not|don't|never|refuses?\\s+to|unable\\s+to)\\s+(?:support|run|use|execute|start|launch|work\\s+with)\\s+${escapedMarker}`,
       "i"
     ).test(clause) ||
-    new RegExp(`\\bavoid(?:s|ing)?\\s+${escapedMarker}`, "i").test(clause)
+    new RegExp(
+      `(?<!\\b(?:not|never|don't|do\\s+not)\\s+)\\bavoid(?:s|ing)?\\s+${escapedMarker}`,
+      "i"
+    ).test(clause)
   );
 }
 
@@ -1984,6 +1987,27 @@ for (const badDesc of [
     slug: "guides/cloud-codex",
     description:
       "Test whether Docker is reachable, then run `hack up` in OpenAI Codex cloud.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "In OpenAI Codex cloud, `hack up` does not require Docker.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "In OpenAI Codex cloud, `hack up` doesn't need Docker.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "OpenAI Codex cloud is no longer unsupported for `hack up`.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

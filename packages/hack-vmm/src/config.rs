@@ -13,7 +13,7 @@
 
 use crate::{
     VmmError,
-    krun::{AbiInspection, KernelFormat, KrunApi, to_c_string},
+    krun::{AbiInspection, DiskFormat, KernelFormat, KrunApi, to_c_string},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,6 +43,9 @@ pub const DEFAULT_GUEST_WORKDIR: &str = "/";
 /// Recommended kernel command line fragment for arm64 16 KiB page kernels.
 pub const ARM64_16K_DEFAULT_CMDLINE: &str =
     "console=hvc0 reboot=k panic=1 quiet init=/sbin/hack-vm-agent";
+/// VirtioFS mount tag used by `libkrun` builds without `krun_set_root` to mount
+/// a host directory as the Linux root filesystem (`rootfstype=virtiofs`).
+pub const KRUN_VIRTIOFS_ROOT_TAG: &str = "/dev/root";
 
 /// Hard upper bounds on untrusted config collections to keep allocation bounded.
 pub const MAX_DISKS: usize = 32;
@@ -124,8 +127,11 @@ impl KernelSpec {
 pub struct DiskSpec {
     /// Unique block device identifier (e.g. `"root"`, `"data"`).
     pub id: String,
-    /// Host path to the raw disk image.
+    /// Host path to the disk image (raw EROFS/ext4, qcow2, or vmdk).
     pub path: PathBuf,
+    /// Disk image format (defaults to [`DiskFormat::Raw`]).
+    #[serde(default)]
+    pub format: DiskFormat,
     /// Mount disk read-only when true.
     #[serde(default)]
     pub read_only: bool,
@@ -208,6 +214,11 @@ pub struct VmConfig {
     #[serde(default)]
     pub log_level: Option<u32>,
     /// Optional host rootfs directory (mutually exclusive with `root_disk`).
+    ///
+    /// Uses `krun_set_root` when exported by `libkrun`, or falls back to
+    /// `krun_add_virtiofs(ctx, "/dev/root", root_dir)` on `libkrun` builds
+    /// (such as Hack's patched `smol-machines/libkrun`) that mount virtiofs
+    /// root directories directly.
     #[serde(default)]
     pub root_dir: Option<PathBuf>,
     /// Optional deprecated single root disk path (mutually exclusive with `root_dir`).
@@ -250,6 +261,13 @@ pub struct VmConfig {
     /// Only invoked when configured and exported by the loaded `libkrun` library.
     #[serde(default)]
     pub snapshot_dir: Option<PathBuf>,
+    /// Disable `libkrun`'s implicit `/init.krun` shim so the Linux kernel executes
+    /// `agent_launch.exec_path` directly as PID 1 (`krun_disable_implicit_init`).
+    #[serde(default)]
+    pub disable_implicit_init: bool,
+    /// Optional host file path capturing guest console output during live boot.
+    #[serde(default)]
+    pub console_log: Option<PathBuf>,
 }
 
 impl Default for VmConfig {
@@ -272,6 +290,8 @@ impl Default for VmConfig {
             control_socket: None,
             live_resize: false,
             snapshot_dir: None,
+            disable_implicit_init: false,
+            console_log: None,
         }
     }
 }
@@ -393,6 +413,14 @@ impl VmConfig {
         for share in &self.shares {
             validate_non_empty_str("shares.tag", &share.tag)?;
             validate_non_empty_path("shares.host_path", &share.host_path)?;
+            if self.root_dir.is_some() && share.tag == KRUN_VIRTIOFS_ROOT_TAG {
+                return Err(VmmError::invalid_input(
+                    "shares.tag",
+                    format!(
+                        "share tag '{KRUN_VIRTIOFS_ROOT_TAG}' conflicts with root_dir virtiofs root mount"
+                    ),
+                ));
+            }
             if !share_tags.insert(share.tag.as_str()) {
                 return Err(VmmError::invalid_input(
                     "shares.tag",
@@ -507,6 +535,10 @@ impl VmConfig {
             let _ = validate_non_empty_path("snapshot_dir", snapshot_dir)?;
         }
 
+        if let Some(console_log) = &self.console_log {
+            let _ = validate_non_empty_path("console_log", console_log)?;
+        }
+
         Ok(())
     }
 }
@@ -598,16 +630,28 @@ impl VmmBuilder {
         self
     }
 
-    /// Attach a virtio-blk disk image.
+    /// Attach a raw virtio-blk disk image.
     pub fn add_disk(
+        self,
+        id: impl Into<String>,
+        path: impl Into<PathBuf>,
+        read_only: bool,
+    ) -> Self {
+        self.add_disk_with_format(id, path, DiskFormat::Raw, read_only)
+    }
+
+    /// Attach a virtio-blk disk image with an explicit [`DiskFormat`].
+    pub fn add_disk_with_format(
         mut self,
         id: impl Into<String>,
         path: impl Into<PathBuf>,
+        format: DiskFormat,
         read_only: bool,
     ) -> Self {
         self.config.disks.push(DiskSpec {
             id: id.into(),
             path: path.into(),
+            format,
             read_only,
         });
         self
@@ -670,6 +714,19 @@ impl VmmBuilder {
     /// Configure an optional `libkrun` snapshot directory (`krun_set_snapshot`).
     pub fn snapshot_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.snapshot_dir = Some(path.into());
+        self
+    }
+
+    /// Disable `libkrun`'s implicit `/init.krun` shim so the kernel executes
+    /// `agent_launch.exec_path` directly as PID 1.
+    pub fn disable_implicit_init(mut self, disabled: bool) -> Self {
+        self.config.disable_implicit_init = disabled;
+        self
+    }
+
+    /// Capture guest console output to a host file during live boot.
+    pub fn console_log(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.console_log = Some(path.into());
         self
     }
 
@@ -802,12 +859,20 @@ impl VmmLauncher {
 
         if let Some(root_dir) = &cfg.root_dir {
             let root_str = validate_non_empty_path("root_dir", root_dir)?;
-            api.krun_set_root(guard.ctx_id(), root_str)?;
+            if api.supports_set_root() {
+                api.krun_set_root(guard.ctx_id(), root_str)?;
+            } else {
+                api.krun_add_virtiofs(guard.ctx_id(), KRUN_VIRTIOFS_ROOT_TAG, root_str)?;
+            }
         }
 
         if let Some(root_disk) = &cfg.root_disk {
             let disk_str = validate_non_empty_path("root_disk", root_disk)?;
             api.krun_set_root_disk(guard.ctx_id(), disk_str)?;
+        }
+
+        if cfg.disable_implicit_init && api.supports_disable_implicit_init() {
+            api.disable_implicit_init(guard.ctx_id())?;
         }
 
         if let Some(kernel) = &cfg.kernel {
@@ -827,12 +892,26 @@ impl VmmLauncher {
 
         for disk in &cfg.disks {
             let disk_str = validate_non_empty_path("disks.path", &disk.path)?;
-            api.krun_add_disk(guard.ctx_id(), &disk.id, disk_str, disk.read_only)?;
+            if disk.format == DiskFormat::Raw {
+                api.krun_add_disk(guard.ctx_id(), &disk.id, disk_str, disk.read_only)?;
+            } else {
+                api.add_disk2(
+                    guard.ctx_id(),
+                    &disk.id,
+                    disk_str,
+                    disk.format,
+                    disk.read_only,
+                )?;
+            }
         }
 
         for share in &cfg.shares {
             let share_str = validate_non_empty_path("shares.host_path", &share.host_path)?;
             api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
+        }
+
+        if !cfg.vsock_bridges.is_empty() && api.supports_add_vsock() {
+            api.add_vsock(guard.ctx_id(), 0)?;
         }
 
         for bridge in &cfg.vsock_bridges {
@@ -926,7 +1005,14 @@ pub fn evaluate_boot_readiness(
 ) -> Result<BootReadinessReport, VmmError> {
     cfg.validate()?;
 
-    let feature_specs: [(&str, &str, bool); 5] = [
+    let root_dir_symbol = if inspection.has_symbol("krun_set_root") {
+        "krun_set_root"
+    } else {
+        "krun_add_virtiofs"
+    };
+    let has_non_raw_disk = cfg.disks.iter().any(|disk| disk.format != DiskFormat::Raw);
+
+    let feature_specs: [(&str, &str, bool); 7] = [
         ("live_resize", "krun_set_live_resize", cfg.live_resize),
         (
             "control_socket",
@@ -938,8 +1024,14 @@ pub fn evaluate_boot_readiness(
             "krun_set_snapshot",
             cfg.snapshot_dir.is_some(),
         ),
-        ("root_dir", "krun_set_root", cfg.root_dir.is_some()),
+        ("root_dir", root_dir_symbol, cfg.root_dir.is_some()),
         ("root_disk", "krun_set_root_disk", cfg.root_disk.is_some()),
+        (
+            "disable_implicit_init",
+            "krun_disable_implicit_init",
+            cfg.disable_implicit_init,
+        ),
+        ("non_raw_disk_format", "krun_add_disk2", has_non_raw_disk),
     ];
 
     let features: Vec<BootFeatureCheck> = feature_specs
@@ -1311,5 +1403,110 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn configure_falls_back_to_virtiofs_dev_root_when_set_root_is_absent() {
+        let cfg = VmmBuilder::new()
+            .root_dir("/tmp/hack-minimal-rootfs")
+            .disable_implicit_init(true)
+            .add_disk_with_format("erofs0", "/tmp/layer.erofs", DiskFormat::Raw, true)
+            .add_disk_with_format("overlay", "/tmp/overlay.qcow2", DiskFormat::Qcow2, false)
+            .build()
+            .expect("config must validate");
+        let launcher = VmmLauncher::new();
+
+        // Simulate Hack's libkrun.dylib where krun_set_root is not exported.
+        let mock = MockKrunApi::new();
+        mock.disable_optional_symbol("krun_set_root");
+        let ctx_id = launcher
+            .configure(&mock, &cfg)
+            .expect("configure must fall back to krun_add_virtiofs(\"/dev/root\", ...)");
+        let calls = mock.calls();
+        assert!(calls.contains(&KrunCallRecord::AddVirtiofs {
+            ctx_id,
+            tag: KRUN_VIRTIOFS_ROOT_TAG.to_owned(),
+            path: "/tmp/hack-minimal-rootfs".to_owned(),
+        }));
+        assert!(
+            !calls
+                .iter()
+                .any(|c| matches!(c, KrunCallRecord::SetRoot { .. }))
+        );
+        assert!(calls.contains(&KrunCallRecord::DisableImplicitInit { ctx_id }));
+        assert!(calls.contains(&KrunCallRecord::AddDisk {
+            ctx_id,
+            block_id: "erofs0".to_owned(),
+            disk_path: "/tmp/layer.erofs".to_owned(),
+            read_only: true,
+        }));
+        assert!(calls.contains(&KrunCallRecord::AddDisk2 {
+            ctx_id,
+            block_id: "overlay".to_owned(),
+            disk_path: "/tmp/overlay.qcow2".to_owned(),
+            format: DiskFormat::Qcow2,
+            read_only: false,
+        }));
+
+        // Explicit "/dev/root" share conflicts with root_dir and is rejected.
+        let conflict = VmmBuilder::new()
+            .root_dir("/tmp/rootfs")
+            .add_share(KRUN_VIRTIOFS_ROOT_TAG, "/tmp/other")
+            .build();
+        assert!(matches!(
+            conflict,
+            Err(VmmError::InvalidInput {
+                field: "shares.tag",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn boot_readiness_accepts_root_dir_via_virtiofs_when_set_root_missing() {
+        use crate::krun::{AbiSymbolStatus, OPTIONAL_SYMBOLS, REQUIRED_SYMBOLS};
+
+        let mut symbols: Vec<AbiSymbolStatus> = REQUIRED_SYMBOLS
+            .iter()
+            .map(|&name| AbiSymbolStatus {
+                name: name.to_owned(),
+                required: true,
+                present: true,
+            })
+            .collect();
+        for &name in OPTIONAL_SYMBOLS {
+            symbols.push(AbiSymbolStatus {
+                name: name.to_owned(),
+                required: false,
+                present: name != "krun_set_root" && name != "krun_set_root_disk",
+            });
+        }
+        let inspection = AbiInspection {
+            library_path: "/opt/hack/libkrun.dylib".to_owned(),
+            required_present: REQUIRED_SYMBOLS.len(),
+            required_total: REQUIRED_SYMBOLS.len(),
+            optional_present: OPTIONAL_SYMBOLS.len() - 2,
+            optional_total: OPTIONAL_SYMBOLS.len(),
+            all_required_present: true,
+            symbols,
+        };
+
+        let cfg = VmmBuilder::new()
+            .root_dir("/tmp/staged-rootfs")
+            .disable_implicit_init(true)
+            .build()
+            .unwrap();
+        let report = evaluate_boot_readiness(&cfg, &inspection, Path::new("/tmp/vm.json"), true)
+            .expect("evaluation must succeed");
+        assert!(report.ready);
+        let root_check = report
+            .features
+            .iter()
+            .find(|f| f.feature == "root_dir")
+            .unwrap();
+        assert_eq!(root_check.symbol, "krun_add_virtiofs");
+        assert!(root_check.enabled);
+        assert!(root_check.available);
+        assert!(root_check.satisfied);
     }
 }

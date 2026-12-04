@@ -6,6 +6,8 @@
 //!
 //! - [`krun`]: safe dynamic loader (`dlopen`/`dlsym`/`dlclose`) and mockable
 //!   trait wrapper for the `libkrun` C ABI.
+//! - [`live_boot`]: minimal virtiofs rootfs staging, isolated VMM worker entry,
+//!   RAII child reaping, and end-to-end `hack-vm-protocol` v2 + EROFS probing.
 //! - [`config`]: typed elastic small-start VM configuration, strict boundary
 //!   validation, boot-readiness evaluation, and RAII-guarded context launcher.
 //! - [`control_client`]: bounded, timeout-guarded `libkrun` control-socket
@@ -30,6 +32,7 @@ pub mod config;
 pub mod control_client;
 pub mod initramfs;
 pub mod krun;
+pub mod live_boot;
 pub mod memory_controller;
 pub mod power;
 pub mod supervisor;

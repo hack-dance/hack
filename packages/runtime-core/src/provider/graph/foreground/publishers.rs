@@ -42,7 +42,7 @@ impl Owned {
 
 /// What one publisher child serves: a route's hostname set over Unix, or one
 /// reviewed loopback TCP port.
-pub(in crate::provider::graph) enum Frontend<'a> {
+enum Frontend<'a> {
     Hostnames(&'a [String]),
     Port(u16),
 }
@@ -270,7 +270,7 @@ impl EarlyPublications {
     }
 }
 
-pub(in crate::provider::graph) fn command(
+fn command(
     executable: &Path,
     checkout: &Path,
     run: &str,
@@ -301,6 +301,26 @@ pub(in crate::provider::graph) fn command(
         }
     }
     command
+}
+
+/// The same publisher command for a native-format run's owner (HACK-2908).
+#[cfg(feature = "native-config-plan")]
+pub(in crate::provider::graph) fn route_command(
+    executable: &Path,
+    checkout: &Path,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    hostnames: &[String],
+) -> Command {
+    command(
+        executable,
+        checkout,
+        run,
+        slot,
+        reservation,
+        Frontend::Hostnames(hostnames),
+    )
 }
 
 impl Publishers {

@@ -574,9 +574,13 @@ pub fn serve_with_storage_tool(
             Some(&receipt),
             Some(&|| publication.verify()),
         )?;
-        if let Some(mut published) = route.borrow_mut().take() {
+        // The handle is dropped only once the child is reaped; a refused
+        // reap keeps it for the next attempt.
+        let mut kept = route.borrow_mut();
+        if let Some(published) = kept.as_mut() {
             published.reap()?;
         }
+        *kept = None;
         Ok(receipt)
     };
     if signals.pending() {

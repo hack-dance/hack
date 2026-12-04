@@ -1686,10 +1686,13 @@ fn cleanup_inner(
     // the Compose-format graph uses. Under this same provider lease, for the
     // run's own owner and for the dead-owner recovery alike; a run that
     // holds no slot is a no-op.
+    // Never for an id that also names a Compose-format run: its slots are that
+    // run's, and this run could not have reserved one (see `native_targets`).
     if receipt
         .resources
         .values()
         .any(|resource| resource.routing.is_some())
+        && !super::super::compose_journal_exists(candidate, run)
     {
         super::super::bridges::release_run_id(candidate, &backend.engine, run)?;
         check_startup(guard)?;

@@ -660,6 +660,11 @@ pub(super) fn reserve(candidate: &Candidate, receipt: &Receipt) -> Result<PathBu
     if !directory_absent(candidate, &super::archive::directory(candidate, run)?)? {
         return Err(refused());
     }
+    // HACK-2908: bridge slots and host publications are keyed by run id alone.
+    // An id that already names a Compose-format run is never reused here.
+    if super::super::compose_journal_exists(candidate, run) {
+        return Err(refused());
+    }
     state::private_directory(root.parent().ok_or_else(refused)?)?;
     fs::DirBuilder::new()
         .mode(0o700)

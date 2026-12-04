@@ -8,7 +8,7 @@
 //! only keeps the child, binds an early exit to its journal entry before that
 //! cleanup, and reaps it afterwards. It never signals the publisher.
 use super::*;
-use crate::provider::graph::foreground::publishers::{Frontend, command, matches_publication};
+use crate::provider::graph::foreground::publishers::{matches_publication, route_command};
 use crate::provider::{graph::bridges, publication};
 
 /// From the ready run to an observed publication: one lease for the
@@ -82,13 +82,13 @@ pub(super) fn publish(
     )?;
     in_time()?;
     let executable = std::env::current_exe().map_err(|_| refused())?;
-    let child = crate::provider::process::spawn_child(&mut command(
+    let child = crate::provider::process::spawn_child(&mut route_command(
         &executable,
         &candidate.checkout,
         run,
         reserved.slot,
         reservation,
-        Frontend::Hostnames(&route.hostnames),
+        &route.hostnames,
     ))
     .map_err(|_| refused())?;
     let published = kept.insert(Published {
@@ -109,7 +109,9 @@ pub(super) fn publish(
             publication::lookup_hostname(candidate, hostname)
                 .is_ok_and(|value| matches_publication(&value, hostname, run, reservation))
         }) {
-            return Ok(());
+            // The lookup itself takes time; an observation that completes
+            // after the deadline is not accepted.
+            return in_time();
         }
         std::thread::sleep(PUBLISHED_POLL);
     }
@@ -119,6 +121,11 @@ impl Published {
     /// Whether the publisher has exited. Observes only; the zombie keeps its
     /// PID until [`Self::before_cleanup`] binds the exit to its journal entry.
     pub(super) fn exited(&self) -> Result<bool, CandidateError> {
+        // A child whose exit is already bound was reaped; asking the kernel
+        // about it again would fail.
+        if self.exit.is_some() {
+            return Ok(true);
+        }
         publication::child_exit_pending(&self.child)
     }
     /// Before the run's cleanup: record an already-observed exit against the

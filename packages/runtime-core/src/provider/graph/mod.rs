@@ -513,6 +513,19 @@ fn directory(candidate: &Candidate, run: &str) -> Result<PathBuf, CandidateError
     }
     Ok(candidate.state_root.join("run/graphs").join(run))
 }
+/// Whether a native-format run keeps a journal under this run id. Anything
+/// other than a confirmed absence counts as present.
+fn native_journal_exists(candidate: &Candidate, run: &std::ffi::OsStr) -> bool {
+    !fs::symlink_metadata(candidate.state_root.join("run/native-graphs").join(run))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+/// Whether a Compose-format run keeps a journal under this run id. Anything
+/// other than a confirmed absence counts as present.
+#[cfg(feature = "native-config-plan")]
+pub(super) fn compose_journal_exists(candidate: &Candidate, run: &str) -> bool {
+    !fs::symlink_metadata(candidate.state_root.join("run/graphs").join(run))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
 fn inspect_resource(
     engine: &impl Inspection,
     receipt: &Receipt,
@@ -1986,6 +1999,18 @@ fn run_inputs(
         driver.check_cancelled()?;
     }
     state::private_directory(root.parent().expect("graph parent"))?;
+    // HACK-2908: bridge slots and host publications are keyed by run id alone,
+    // and a native-format run keeps its journal elsewhere. Under this provider
+    // lease, an id that already names a native-format run is never reused.
+    if root
+        .file_name()
+        .is_some_and(|run| native_journal_exists(candidate, run))
+    {
+        return Err(error(
+            "graph_run_id",
+            "This graph attempt ID already names a native-format run; nothing was created.",
+        ));
+    }
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&root)

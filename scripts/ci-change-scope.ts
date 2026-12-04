@@ -114,6 +114,25 @@ export function touchesDocsSite(path: string): boolean {
 }
 
 /**
+ * Inputs of the Claude plugin strict validator: marketplace manifests, plugin
+ * packages, agent guidance/manifest generators, the validator itself, and CI.
+ */
+const CLAUDE_PLUGIN_PATHS = [
+  /^\.claude-plugin\//,
+  /^plugins\//,
+  /^src\/agents\//,
+  /^scripts\/validate-claude-plugins\.ts$/,
+  /^scripts\/generate-agent-plugins\.ts$/,
+  /^package\.json$/,
+  /^\.github\/workflows\/ci\.yml$/,
+] as const;
+
+/** Whether a changed path can affect Claude plugin strict validation. */
+export function touchesClaudePlugins(path: string): boolean {
+  return CLAUDE_PLUGIN_PATHS.some((pattern) => pattern.test(path));
+}
+
+/**
  * Relocated bundles exercise CLI refusals as well as compiler transports. Any
  * CLI source may change HOME writes, output or dispatch before the refusal.
  * Keep this independent of the unit-test import graph and compiler Rust inputs.
@@ -178,6 +197,8 @@ export type ScopeOutputs = {
   readonly test_focus: string;
   /** Docs corpus checks, the site build and its HTTP smoke. */
   readonly docs_site: boolean;
+  /** Strict validation of Claude marketplace and plugin manifests. */
+  readonly claude_plugins: boolean;
 };
 
 /** The job switches for a pull request that changes `paths`. */
@@ -185,6 +206,7 @@ export function planScope(paths: readonly string[]): ScopeOutputs {
   const outputs = {
     ...scopeOutputs(changeScope(paths)),
     docs_site: paths.length === 0 || paths.some(touchesDocsSite),
+    claude_plugins: paths.length === 0 || paths.some(touchesClaudePlugins),
   };
   if (
     outputs.scope === "runtime-core" &&
@@ -210,6 +232,7 @@ export function scopeOutputs(scope: ChangeScope): ScopeOutputs {
         test_layout: "pooled",
         test_focus: "",
         docs_site: true,
+        claude_plugins: true,
       };
     case "code":
       return {
@@ -221,6 +244,7 @@ export function scopeOutputs(scope: ChangeScope): ScopeOutputs {
         test_layout: "pooled",
         test_focus: "",
         docs_site: false,
+        claude_plugins: false,
       };
     case "typescript":
       return {
@@ -232,6 +256,7 @@ export function scopeOutputs(scope: ChangeScope): ScopeOutputs {
         test_layout: "pooled",
         test_focus: "",
         docs_site: false,
+        claude_plugins: false,
       };
     case "runtime-core":
       return {
@@ -243,6 +268,7 @@ export function scopeOutputs(scope: ChangeScope): ScopeOutputs {
         test_layout: "pooled",
         test_focus: "runtime-core",
         docs_site: false,
+        claude_plugins: false,
       };
     case "docs":
       return {
@@ -254,6 +280,7 @@ export function scopeOutputs(scope: ChangeScope): ScopeOutputs {
         test_layout: "pooled",
         test_focus: "docs",
         docs_site: false,
+        claude_plugins: false,
       };
     default:
       throw new Error(`Unknown change scope: ${String(scope satisfies never)}`);

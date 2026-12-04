@@ -80,11 +80,35 @@ pub struct Report {
 /// # Errors
 /// A plain reason when the output isn't a report this app reads.
 pub fn parse(text: &str) -> Result<Report, String> {
-    const UNREADABLE: &str = "The CLI's conversion report couldn't be read.";
     let value: Value = serde_json::from_str(text.trim()).map_err(|_| UNREADABLE.to_owned())?;
     if value.get("report_version").and_then(Value::as_u64) != Some(1) {
         return Err("This CLI's conversion report is a version the app doesn't read.".into());
     }
+    report_fields(&value)
+}
+
+/// Read `hack config adopt --dry-run --json`. Its report is its own shape:
+/// `{ complete, adoption: "not_performed", fields }`, with no
+/// `report_version` (`previewLegacyComposeAdoption`). A version, if one is
+/// ever added, must be 1.
+///
+/// # Errors
+/// A plain reason when the output isn't an adoption preview.
+pub fn parse_adoption(text: &str) -> Result<Report, String> {
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| UNREADABLE.to_owned())?;
+    if value.get("adoption").and_then(Value::as_str) != Some("not_performed")
+        || value
+            .get("report_version")
+            .is_some_and(|version| version.as_u64() != Some(1))
+    {
+        return Err(UNREADABLE.into());
+    }
+    report_fields(&value)
+}
+
+const UNREADABLE: &str = "The CLI's conversion report couldn't be read.";
+
+fn report_fields(value: &Value) -> Result<Report, String> {
     let complete = value
         .get("complete")
         .or_else(|| value.get("supported"))
@@ -322,6 +346,29 @@ mod tests {
         assert_eq!(api.blocker.as_ref().map(|field| field.line), Some(7));
         assert!(blocker_message("unsupported_field").starts_with("Hack config has no place"));
         assert_eq!(blocker_message("odd_new_code"), "Odd new code.");
+    }
+
+    #[test]
+    fn reads_the_adoption_preview_as_the_cli_prints_it() {
+        // `hack config adopt --dry-run --json`: no report_version.
+        let ready = parse_adoption(
+            r#"{ "complete": true, "adoption": "not_performed", "fields": [
+                { "document": "compose", "pointer": "/services/api/image", "line": 3, "column": 5, "status": "exact", "code": "exact" } ] }"#,
+        )
+        .unwrap();
+        assert!(ready.complete);
+        let running = parse_adoption(
+            r#"{ "complete": false, "adoption": "not_performed", "fields": [
+                { "document": "config", "pointer": "", "line": 1, "column": 1, "status": "refused", "code": "original_containers_must_be_stopped" } ] }"#,
+        )
+        .unwrap();
+        assert!(!running.complete);
+        // Not an adoption preview, or a version it doesn't read.
+        assert!(parse_adoption(r#"{ "complete": true, "fields": [] }"#).is_err());
+        assert!(
+            parse_adoption(r#"{ "report_version": 2, "complete": true, "adoption": "not_performed", "fields": [] }"#)
+                .is_err()
+        );
     }
 
     #[test]

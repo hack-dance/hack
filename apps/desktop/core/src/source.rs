@@ -3021,7 +3021,9 @@ impl Source for LiveSource {
     /// it. A failed lookup returns `None` rather than guess a file.
     fn config_convert_preview(&self, root: &Path) -> crate::config_edit::convert::Preview {
         use crate::config_edit::convert::{self, Preview};
-        let ask = |args: &[&str]| -> Result<convert::Report, String> {
+        let ask = |args: &[&str],
+                   read: fn(&str) -> Result<convert::Report, String>|
+         -> Result<convert::Report, String> {
             let root = trusted_root(root).map_err(|_| "Hack couldn't check this checkout.")?;
             let path = root.to_string_lossy().into_owned();
             let mut args = args.to_vec();
@@ -3031,11 +3033,17 @@ impl Source for LiveSource {
                 .map(|(runner, _)| runner.with_env("HACK_DAEMON_AUTOSTART_DISABLE", "1"))?
                 .run_raw(&args, Some(&root), Self::READ)
                 .map_err(|_| "The CLI didn't answer. Check again.".to_owned())?;
-            convert::parse(&stdout).map_err(|_| convert::cli_error(&stdout))
+            read(&stdout).map_err(|_| convert::cli_error(&stdout))
         };
-        let mapping = ask(&["config", "import", "--dry-run"]);
-        let conversion = matches!(&mapping, Ok(report) if report.complete)
-            .then(|| ask(&["config", "adopt", "--dry-run"]));
+        let mapping = ask(&["config", "import", "--dry-run"], convert::parse);
+        // The same adoption Convert runs: with --stop, so running original
+        // containers are planned to stop rather than refused.
+        let conversion = matches!(&mapping, Ok(report) if report.complete).then(|| {
+            ask(
+                &["config", "adopt", "--dry-run", "--stop"],
+                convert::parse_adoption,
+            )
+        });
         Preview {
             mapping,
             conversion,
@@ -3052,8 +3060,7 @@ impl Source for LiveSource {
         let program = runner
             .resolve_program()
             .map_err(|_| "The Hack CLI is unavailable.")?;
-        let context =
-            crate::execution::ExecutionContext::capture(&runner)?.with_backend("compose")?;
+        let context = crate::execution::ExecutionContext::capture(&runner)?.for_conversion()?;
         context.bind(&crate::terminal::CommandSpec {
             program: program
                 .to_str()

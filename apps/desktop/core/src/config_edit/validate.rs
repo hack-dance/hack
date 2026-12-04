@@ -98,6 +98,7 @@ pub fn check(text: &str) -> Vec<Issue> {
                 DocKind::Native => checker.native(),
                 DocKind::Legacy => checker.legacy(),
             }
+            checker.settings();
             let mut issues = checker.issues;
             // One closing line per severity, so dropped hints never block
             // Save and dropped errors always do.
@@ -497,6 +498,29 @@ impl Checker<'_> {
                 && command.items().is_empty()
             {
                 self.error_at(path.key("command"), Some(command), "Add a command.");
+            }
+        }
+    }
+
+    /// Settings the form edits, checked as the compiler checks them (both
+    /// formats use the same keys). A value the form can't show (a wrong
+    /// type) is left to the CLI, which names the expected type.
+    fn settings(&mut self) {
+        let root = self.root;
+        for field in super::settings::FIELDS {
+            let path = field.path();
+            let Some(node) = root.get(&path) else {
+                continue;
+            };
+            let text = match node.as_str() {
+                Some(text) => text.to_owned(),
+                None => match node.to_value().as_u64() {
+                    Some(number) => number.to_string(),
+                    None => continue,
+                },
+            };
+            if let Some(message) = super::settings::problem(*field, &text) {
+                self.error_at(path, Some(node), message);
             }
         }
     }

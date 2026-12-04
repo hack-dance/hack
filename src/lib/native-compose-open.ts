@@ -66,6 +66,25 @@ function preferredOrigin(opts: {
   return opts.automatic;
 }
 
+/**
+ * `auto` without `--prefer` follows the saved preference; an explicit
+ * `--prefer auto` overrides it and takes the OAuth alias when there is one,
+ * as v4's `hack open --prefer auto` does.
+ */
+function automaticOrigin(opts: {
+  readonly explicitAuto: boolean;
+  readonly defaults: boolean;
+  readonly alias?: string;
+  readonly origin: string;
+  readonly saved: string;
+  readonly route: string;
+}): string {
+  if (opts.explicitAuto) {
+    return opts.alias ?? opts.origin;
+  }
+  return opts.defaults ? opts.saved : opts.route;
+}
+
 /** Select only admitted saved origins; this does not assert that a stopped app is reachable. */
 export function resolveNativeComposeOpenOrigin(opts: {
   readonly resolution: NativeRoutingResolution;
@@ -87,17 +106,30 @@ export function resolveNativeComposeOpenOrigin(opts: {
   }
   const origin = route?.origin ?? opts.resolution.project_origin;
   const aliases = route?.aliases ?? opts.resolution.aliases;
-  const alias =
+  // A derived OAuth origin that is the project origin itself makes the
+  // route's own origin its OAuth origin (one host serving both).
+  const shared =
+    opts.resolution.oauth_alias === null &&
+    opts.resolution.derived_oauth_alias === opts.resolution.project_origin;
+  const declared =
     opts.resolution.oauth_alias &&
     Object.hasOwn(aliases, opts.resolution.oauth_alias)
       ? aliases[opts.resolution.oauth_alias]
       : undefined;
+  const alias = declared ?? (shared ? origin : undefined);
   const automaticRouteOrigin =
     alias && opts.resolution.open_preference !== "dev" ? alias : origin;
   const selected = preferredOrigin({
     origin,
     alias,
-    automatic: defaults ? opts.resolution.open_origin : automaticRouteOrigin,
+    automatic: automaticOrigin({
+      explicitAuto: opts.prefer === "auto",
+      defaults,
+      alias,
+      origin,
+      saved: opts.resolution.open_origin,
+      route: automaticRouteOrigin,
+    }),
     preference,
   });
   const declaredOrigins = Object.values(opts.resolution.routes).flatMap(

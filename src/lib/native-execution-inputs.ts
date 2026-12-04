@@ -100,8 +100,12 @@ type NativeExecutionInputSelection = {
 
 function planDevHost(plan: Readonly<Record<string, unknown>>): {
   readonly devHost?: string;
+  readonly oauth?: unknown;
 } {
-  return typeof plan.dev_host === "string" ? { devHost: plan.dev_host } : {};
+  return {
+    ...(typeof plan.dev_host === "string" ? { devHost: plan.dev_host } : {}),
+    ...(plan.oauth === undefined ? {} : { oauth: plan.oauth }),
+  };
 }
 
 function projectName(plan: Readonly<Record<string, unknown>>): string {

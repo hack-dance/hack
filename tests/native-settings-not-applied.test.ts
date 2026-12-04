@@ -11,7 +11,7 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
 // HACK-2854: a setting is either applied or reported, never silently ignored.
-// Native-format projects do not apply internal, oauth, logs or
+// Native-format projects do not apply internal, logs or
 // native.startTimeoutSeconds yet, so up, restart and config validate say so.
 const CLI_TEST_TIMEOUT_MS = 240_000;
 const COMPILER = requireTestConfigCompiler();
@@ -24,7 +24,6 @@ const SETTINGS = {
 };
 const LINES = [
   "internal is set, not applied by the Compose backend for a native-format project yet.",
-  "oauth is set, not applied by the Compose backend for a native-format project yet.",
   "logs is set, not applied by the Compose backend for a native-format project yet.",
   "native.startTimeoutSeconds is set, not applied by the Compose backend for a native-format project yet.",
 ];
@@ -158,7 +157,6 @@ test(
   "an explicit default is still reported: presence comes from the authored document",
   async () => {
     for (const [settings, key] of [
-      [{ oauth: { enabled: false } }, "oauth"],
       [{ logs: { clear_on_down: false } }, "logs"],
       [{ internal: {} }, "internal"],
     ] as const) {
@@ -224,3 +222,16 @@ test("the launcher's report names the native engine once per setting, and is sil
   });
   expect(legacy).toEqual([]);
 });
+
+test(
+  "oauth is applied now, so it is no longer reported",
+  async () => {
+    const root = await project("hack.project.json", {
+      oauth: { enabled: true },
+    });
+    const validate = run(root, ["config", "validate"]);
+    expect(validate.exit).toBe(0);
+    expect(validate.stdout).not.toContain("oauth is set, not applied");
+  },
+  CLI_TEST_TIMEOUT_MS
+);

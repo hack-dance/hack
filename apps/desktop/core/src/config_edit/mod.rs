@@ -25,6 +25,8 @@ pub mod json;
 pub mod lifecycle;
 pub mod patch;
 pub mod sections;
+pub mod services;
+pub mod settings;
 pub mod validate;
 
 pub use buffer::{Buffer, DiskCheck, Format, MergeBlock, OpenError, Phase, SaveError, Saved};

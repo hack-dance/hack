@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 17] = [
+const FRAMES: [&str; 21] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -109,7 +109,25 @@ const FRAMES: [&str; 17] = [
     "config-viewed-compose",
     "config-not-committed",
     "config-not-committed-no-config",
+    "config-settings",
+    "config-add-option",
+    "config-add-option-picked",
+    "config-add-option-empty",
 ];
+
+/// Settings as a project writes them; the dev host has an underscore.
+const SETTINGS: &str = r#"{
+  "schema_version": 1,
+  "name": "storefront",
+  "dev_host": "storefront_web.example.test",
+  "open": { "prefer": "dev" },
+  "internal": { "dns": true, "tls": true },
+  "oauth": { "enabled": false },
+  "sessions": { "mux": "none" },
+  "worktree": { "auto_branch": true },
+  "services": { "web": { "image": "ghcr.io/storefront/web:dev" } }
+}
+"#;
 
 /// A Compose file a legacy project still has, opened from Files.
 const COMPOSE: &str = "services:\n  api:\n    image: ghcr.io/storefront/api:dev\n    ports:\n      - \"3000\"\n  web:\n    image: ghcr.io/storefront/web:dev\n    depends_on:\n      - api\n";
@@ -271,6 +289,41 @@ fn setup(
             app.show_changes_fixture("changes-dirty");
             app.tab = TAB;
             app.config.section = Section::NotCommitted;
+        }
+        "config-settings" => {
+            install(app, buffer(SETTINGS));
+            app.config.global_mux = super::settings::GlobalMux::Read(Some("tmux".into()));
+            app.config.section = Section::Settings;
+        }
+        "config-add-option" | "config-add-option-empty" => {
+            install(
+                app,
+                buffer(&SETTINGS.replace("storefront_web", "storefront-web")),
+            );
+            app.config.section = Section::Settings;
+            app.toggle_add_option(window, cx);
+            if frame == "config-add-option-empty" {
+                let search = app
+                    .config
+                    .add_option
+                    .as_ref()
+                    .map(super::settings::AddOption::search);
+                if let Some(search) = search {
+                    search.update(cx, |state, cx| state.set_value("retry", window, cx));
+                }
+            }
+        }
+        "config-add-option-picked" => {
+            install(
+                app,
+                buffer(&SETTINGS.replace("storefront_web", "storefront-web")),
+            );
+            app.config.section = Section::Settings;
+            if let Some(field) =
+                hack_desktop_core::config_edit::settings::field("native.startTimeoutSeconds")
+            {
+                app.pick_option(field, cx);
+            }
         }
         "config-not-committed-no-config" => {
             // No config yet, but Hack files changed: the list still shows.

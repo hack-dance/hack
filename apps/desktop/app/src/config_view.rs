@@ -46,6 +46,7 @@ mod lifecycle;
 mod overview;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
+mod settings;
 
 pub(crate) const TAB: usize = 7;
 /// Rows the form builds per section; the rest are one row that opens Source.
@@ -171,6 +172,19 @@ pub(crate) struct ConfigPane {
     viewing: Option<PathBuf>,
     /// The config Hack read when `viewing` opened, named in its note.
     viewing_reads: Option<PathBuf>,
+    /// Inputs of the Settings text and number rows, by key.
+    setting_inputs: settings::Inputs,
+    /// The Add option popover, while open.
+    add_option: Option<settings::AddOption>,
+    /// The option just added: tinted, tagged "new", with Remove option.
+    new_option: Option<&'static str>,
+    /// Focus this option's input once it exists.
+    focus_option: Option<&'static str>,
+    /// Scroll Settings to this option's group on the next render.
+    scroll_option: Option<(&'static str, u8)>,
+    settings_scroll: gpui_kit::ScrollHandle,
+    /// The global `sessions.mux`, for "Overrides global".
+    global_mux: settings::GlobalMux,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -912,9 +926,7 @@ impl HackApp {
 
     /// Hack files not committed in the checkout Config edits.
     fn config_not_committed(&self) -> usize {
-        self.changes_for(&self.config.selection.root)
-            .and_then(|changes| changes.as_ref().ok())
-            .map_or(0, |changes| changes.files.len())
+        self.changes.count_for(&self.config.selection.root)
     }
 
     /// Whether the open file is committed, once Git status is in.
@@ -1725,6 +1737,7 @@ impl HackApp {
         {
             match self.config.section {
                 Section::Lifecycle => return self.config_lifecycle(ui, window, cx),
+                Section::Settings => return self.config_settings(ui, window, cx),
                 Section::Overview => {
                     let kind = DocKind::detect(&root);
                     return self.config_overview(&root, kind, ui, cx);
@@ -2744,6 +2757,14 @@ fn config_loading(instance: &str, ui: &Ui) -> AnyElement {
                 .child(skeleton(200., ui))
         }))
         .into_any_element()
+}
+
+/// The draft line a dotted settings key starts on, for Edit in Source.
+fn key_line(pane: &ConfigPane, key: &str) -> Option<usize> {
+    let buffer = pane.buffer()?;
+    let root = buffer.tree()?.ok()?;
+    let node = root.get(&JsonPath::parse(&format!("/{}", key.replace('.', "/"))))?;
+    Some(json::line_col(buffer.draft(), node.span.start).0)
 }
 
 fn muted(label: impl Into<SharedString>, ui: &Ui) -> gpui_kit::Div {

@@ -30,6 +30,27 @@ pub(crate) struct ChangesPane {
     again: bool,
 }
 
+impl ChangesPane {
+    /// Git status for `root`, once read: the current checkout's or the last
+    /// one kept for another.
+    fn for_root(&self, root: &Path) -> Option<&Result<Changes, &'static str>> {
+        if self.root.as_deref() == Some(root) {
+            self.result.as_ref()
+        } else {
+            self.earlier.get(root)
+        }
+    }
+
+    /// Uncommitted Hack files in `root`. The Config tab's count and Config ›
+    /// Not committed both come from here, over the one shared read, so they
+    /// can't disagree.
+    pub(crate) fn count_for(&self, root: &Path) -> usize {
+        self.for_root(root)
+            .and_then(|result| result.as_ref().ok())
+            .map_or(0, |changes| changes.files.len())
+    }
+}
+
 impl HackApp {
     pub(crate) fn reset_changes(&mut self, cx: &mut Context<Self>) {
         self.changes = ChangesPane::default();
@@ -99,11 +120,7 @@ impl HackApp {
     /// Git status for `root`, if the shared read is for that checkout and
     /// has finished.
     pub(crate) fn changes_for(&self, root: &Path) -> Option<&Result<Changes, &'static str>> {
-        if self.changes.root.as_deref() == Some(root) {
-            self.changes.result.as_ref()
-        } else {
-            self.changes.earlier.get(root)
-        }
+        self.changes.for_root(root)
     }
 
     /// A read of the shared Git status is running.
@@ -124,8 +141,7 @@ impl HackApp {
     /// Git status was read.
     pub(crate) fn changes_count(&self) -> usize {
         self.changes_root()
-            .and_then(|root| self.changes_for(&root).and_then(|r| r.as_ref().ok()))
-            .map_or(0, |report| report.files.len())
+            .map_or(0, |root| self.changes.count_for(&root))
     }
 
     pub(crate) fn changes_view(&self, ui: &Ui, cx: &mut Context<Self>) -> impl IntoElement {
@@ -231,5 +247,47 @@ impl HackApp {
                 },
             })),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(files: &[&str]) -> Result<Changes, &'static str> {
+        Ok(Changes {
+            branch: "main".into(),
+            checkout: "storefront".into(),
+            files: files
+                .iter()
+                .map(|path| ChangedFile {
+                    path: (*path).into(),
+                    state: "Modified".into(),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn the_tab_count_and_not_committed_read_one_status_per_checkout() {
+        // One read per checkout: the count on the Config tab and the Not
+        // committed entry both call `count_for` on this same value, so
+        // there is nothing for them to disagree about.
+        let a = PathBuf::from("/work/storefront");
+        let b = PathBuf::from("/work/storefront-wt/fix-login");
+        let mut pane = ChangesPane {
+            root: Some(a.clone()),
+            result: Some(status(&[".hack/hack.config.json", ".hack/notes.md"])),
+            ..ChangesPane::default()
+        };
+        assert_eq!(pane.count_for(&a), 2);
+        // Config moves to another checkout: its own read, the first kept.
+        pane.earlier.insert(a.clone(), pane.result.take().unwrap());
+        pane.root = Some(b.clone());
+        pane.result = Some(status(&[]));
+        assert_eq!(pane.count_for(&b), 0);
+        assert_eq!(pane.count_for(&a), 2);
+        // A checkout never read counts nothing rather than borrowing another's.
+        assert_eq!(pane.count_for(Path::new("/work/other")), 0);
     }
 }

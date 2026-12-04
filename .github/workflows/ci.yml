@@ -148,7 +148,7 @@ jobs:
                   src/lib/env.ts|src/lib/hack-env*.ts|src/lib/env-layer-*.ts|src/lib/env-migration*.ts|\
                   src/lib/env-hydrate-input.ts|src/lib/env-value-stdin.ts|src/lib/legacy-env-cleanup-receipt.ts|\
                   src/lib/private-env-file.ts|src/lib/secret-store*.ts|src/lib/keychain.ts|src/lib/native-keychain.ts|\
-                  src/lib/secrets-hygiene.ts|src/lib/upgrade-key-permissions.ts|\
+                  src/lib/secret-sources.ts|src/lib/secrets-hygiene.ts|src/lib/upgrade-key-permissions.ts|\
                   src/lib/compose-env-at-rest.ts|src/lib/compose-managed-env.ts|\
                   src/lib/native-compose-adoption-env-inputs.ts|\
                   src/init/*|src/lib/init-existing-project.ts|src/agents/init-*.ts|tests/e2e/*)

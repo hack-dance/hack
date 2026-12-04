@@ -363,6 +363,7 @@ test.each([
   "src/lib/env-value-stdin.ts",
   "src/lib/hack-env-status.ts",
   "src/lib/legacy-env-cleanup-receipt.ts",
+  "src/lib/secret-sources.ts",
   "src/lib/secrets-hygiene.ts",
   "src/lib/upgrade-key-permissions.ts",
   "src/commands/project.ts",

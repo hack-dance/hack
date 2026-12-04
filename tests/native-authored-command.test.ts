@@ -1,5 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
@@ -1056,6 +1063,46 @@ macTest(
     expect(startup.run).toMatch(/^[a-f0-9]{32}$/);
     expect(startup.signal?.aborted).toBe(false);
     expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+  }
+);
+
+macTest(
+  "native.startTimeoutSeconds is the start budget unless HACK_COMPOSE_STARTUP_TIMEOUT_MS is set, and over 300 s refuses before the owner",
+  async () => {
+    const budget = async (
+      seconds: number,
+      env: Readonly<Record<string, string | undefined>>
+    ) => {
+      const selected = await fixture();
+      await writeFile(
+        join(selected.root, ".hack/hack.project.json"),
+        JSON.stringify({
+          schema_version: 1,
+          name: "fixture",
+          native: { startTimeoutSeconds: seconds },
+          services: { web: { image: `sha256:${"a".repeat(64)}` } },
+        })
+      );
+      let observed: number | undefined;
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env: { ...selected.env, ...env },
+        serve: (startup) => {
+          observed = startup.startupTimeoutMs;
+          return Promise.resolve(0);
+        },
+      });
+      return observed;
+    };
+    expect(
+      await budget(120, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: undefined })
+    ).toBe(120_000);
+    expect(await budget(450, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: "1500" })).toBe(
+      1500
+    );
+    await expect(
+      budget(450, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: undefined })
+    ).rejects.toThrow("supports at most 300 seconds");
   }
 );
 

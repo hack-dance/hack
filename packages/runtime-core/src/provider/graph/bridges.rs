@@ -823,9 +823,12 @@ pub(super) fn admit_ready_service(
     targets.receipt.resources.retain(|name, _| name == &key);
     let requested = BTreeMap::from_iter(route.map(|slot| (service.to_owned(), slot)));
     let capacity = engine.guest().bridge_intent().ok_or_else(invalid)?.slots;
-    let reserved = reserve_all(
-        candidate,
-        load_store(candidate, engine, false)?,
+    let mut store = load_store(candidate, engine, false)?;
+    // Stage the slot reservations in memory and let `start_selected` commit them
+    // together with the `starting` relay launch intents in a single fsynced write
+    // before any guest relay effect occurs.
+    let reserved = stage_reservations(
+        &mut store,
         &requested,
         capacity,
         &Observed {
@@ -854,7 +857,7 @@ pub(super) fn admit_ready_service(
             engine,
             input: &input,
         },
-        &mut load_store(candidate, engine, false)?,
+        &mut store,
         StartSelection {
             run,
             selected: &selected,
@@ -866,9 +869,8 @@ pub(super) fn admit_ready_service(
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn reserve_all(
-    candidate: &Candidate,
-    mut store: Store,
+fn stage_reservations(
+    store: &mut Store,
     requested: &BTreeMap<String, RouteSlot>,
     capacity: u8,
     observed: &Observed<'_>,
@@ -876,7 +878,7 @@ fn reserve_all(
     let mut reserved = Reserved::default();
     if !requested.is_empty() {
         reserved.routes = add_routes(
-            &mut store,
+            store,
             requested,
             capacity,
             &observed.receipt.run,
@@ -885,7 +887,7 @@ fn reserve_all(
         )?;
     }
     reserved.ports = add_loopback_ports(
-        &mut store,
+        store,
         capacity,
         observed.receipt,
         observed.port_endpoints,
@@ -895,7 +897,22 @@ fn reserve_all(
     if reserved.routes.is_empty() && reserved.ports.is_empty() {
         return Ok(reserved);
     }
-    validate(&store, &store.owner, capacity)?;
+    validate(store, &store.owner, capacity)?;
+    Ok(reserved)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn reserve_all(
+    candidate: &Candidate,
+    mut store: Store,
+    requested: &BTreeMap<String, RouteSlot>,
+    capacity: u8,
+    observed: &Observed<'_>,
+) -> Result<Reserved, CandidateError> {
+    let reserved = stage_reservations(&mut store, requested, capacity, observed)?;
+    if reserved.routes.is_empty() && reserved.ports.is_empty() {
+        return Ok(reserved);
+    }
     save(candidate, &store)?;
     Ok(reserved)
 }

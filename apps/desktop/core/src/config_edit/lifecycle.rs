@@ -986,10 +986,16 @@ pub fn move_to(
     // the row says so; legacy processes don't take the key at all.
     if doc == DocKind::Legacy && target != Stage::BeforeStart {
         map.remove("persistent");
-        // Without `persistent` a legacy hook's singleton does nothing.
-        if target != Stage::KeepsRunning {
-            map.remove("singleton");
-        }
+    }
+    // A legacy hook uses its singleton only as a persistent Before start
+    // step; anywhere else (including a process moved to Before start, which
+    // runs once there) the guard would do nothing, so it is dropped.
+    let persistent = map.get("persistent") == Some(&Value::Bool(true));
+    if doc == DocKind::Legacy
+        && target != Stage::KeepsRunning
+        && !(target == Stage::BeforeStart && persistent)
+    {
+        map.remove("singleton");
     }
     let remove = delete(step)?;
     let (add, path) = match (target.hooks(doc), doc) {
@@ -1662,6 +1668,19 @@ mod tests {
                 .get("singleton")
                 .is_none()
         );
+        // A process moved to Before start runs once there: no inert guard,
+        // and the row stays editable.
+        let text = r#"{"lifecycle": {"processes": [{"name": "p", "command": "serve", "singleton": {"ports": [4011]}}]}}"#;
+        let tree = root(text);
+        let steps = read(&tree, DocKind::Legacy);
+        let (ops, _) = move_to(&tree, &steps[0], Stage::BeforeStart, DocKind::Legacy, &[]).unwrap();
+        let moved = json::parse(&apply(text, &ops)).unwrap();
+        assert!(
+            moved.to_value()["lifecycle"]["up"]["before"][0]
+                .get("singleton")
+                .is_none()
+        );
+        assert!(read(&moved, DocKind::Legacy)[0].read_only.is_none());
     }
 
     #[test]

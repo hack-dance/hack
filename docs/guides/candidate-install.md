@@ -313,9 +313,9 @@ See [ignore rules](../env.md#ignore-rules-committed-hackgitignore).
 ### Printed commands name your launcher
 
 Stable `hack` stays on your PATH, so a candidate never tells you to run a
-bare `hack`. Commands it prints, such as the next steps of `upgrade check` and
-`upgrade apply`, the `native setup` fix and the Compose-backend hint, name the
-launcher the command ran through:
+bare `hack`. Commands it prints, such as the next steps of `init`,
+`global install`, `upgrade check` and `upgrade apply`, the `native setup` fix and
+the Compose-backend hint, name the launcher the command ran through:
 
 | You ran | Printed commands start with |
 | --- | --- |

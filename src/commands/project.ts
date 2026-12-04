@@ -5807,6 +5807,12 @@ export function resolveInitComposeBackend(
 export function initNextSteps(opts: {
   readonly backend: InitComposeBackend;
   readonly devHost: string;
+  /**
+   * Renders a command for the launcher the user ran (default
+   * {@link currentLauncherCommand}): `hack` for stable, the `hack-next`
+   * launcher for a candidate, so the printed steps run as pasted.
+   */
+  readonly command?: (args: readonly string[]) => string;
 }): {
   readonly commands: readonly string[];
   readonly autoCommand: string;
@@ -5823,10 +5829,11 @@ export function initNextSteps(opts: {
       routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
     };
   }
+  const command = opts.command ?? currentLauncherCommand;
   return {
-    commands: ["hack up", "hack open"],
-    autoCommand: "hack up --detach && hack open",
-    routing: `Check DNS/TLS for ${opts.devHost}; hack global install configures managed global domains (needs sudo).`,
+    commands: [command(["up"]), command(["open"])],
+    autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,
+    routing: `Check DNS/TLS for ${opts.devHost}; ${command(["global", "install"])} configures managed global domains (needs sudo).`,
   };
 }
 

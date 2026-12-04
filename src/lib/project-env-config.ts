@@ -410,8 +410,8 @@ async function directoryHoldsEnvCiphertext(opts: {
       continue;
     }
     const path = resolve(opts.projectDir, name);
-    // A dangling link has no content, so no ciphertext; the writer replaces
-    // it with a regular file.
+    // A missing target exposes no ciphertext; a dangling mutation
+    // destination may be replaced by the writer. Not an atomic census.
     const target = await stat(path).catch((error: unknown) =>
       isRecord(error) && error.code === "ENOENT" ? null : error
     );

@@ -20,10 +20,10 @@ permission, approval or sandbox overrides, no output-style settings, and no hook
 | `src/agents/hack-init-skill.ts` | Thin Claude/Codex/plugin adapter that fetches onboarding guidance |
 | `src/agents/init-patterns.ts`, `init-assistant.ts` | Repo inventory embedded by the onboarding builder, and pattern hints |
 | `src/agents/install-skill.ts`, `remote-bootstrap-skill.ts` | Plugin installation/channel selection and fresh-host/cloud setup skills |
-| `src/agents/focused-skills.ts` | Plugin `hack-branches`, `hack-env` and `hack-diagnose` skills, composed from canonical section ids, and the plugin `hack-cli` routing description |
+| `src/agents/focused-skills.ts` | Plugin `hack-branches`, `hack-env`, `hack-diagnose`, `hack-config` and `hack-native` skills, composed from canonical section ids, and the plugin `hack-cli` routing description |
 | `src/agents/feedback-review.ts`, `feedback-skill.ts` | Plugin `hack-feedback` skill, its issue-template and examples references, and `.github/ISSUE_TEMPLATE/hack-feedback.md`, all rendered from one typed contract (taxonomy, statuses, evidence classes, redaction kinds, posting-gate refusals) |
 | `src/agents/error-code-reference.ts` | `hack-diagnose` error-code reference, rendered from the exported `HACK_ERROR_CODES` registry in `src/lib/cli-result.ts` |
-| `scripts/generate-agent-plugins.ts` | Skills-only `hack` plugin (portable manifest, three client compatibility manifests, eight skills), the feedback issue template, and the complete opt-in `hack-mcp` plugin |
+| `scripts/generate-agent-plugins.ts` | Skills-only `hack` plugin (portable manifest, three client compatibility manifests, ten skills), the feedback issue template, and the complete opt-in `hack-mcp` plugin |
 
 The `hack` plugin is skills-only: the generator refuses a client manifest that
 declares `mcpServers` and removes stale `.mcp.json`/`mcp.json` files from it. Each
@@ -109,7 +109,8 @@ toolchain service against its card. Every `hack` command in a fixture README
 must resolve in CLI_SPEC and name a declared service and profile. These checks
 are static: they do not start containers or qualify the runtime gates.
 
-The focused plugin skills `hack-branches`, `hack-env` and `hack-diagnose` list
+The focused plugin skills `hack-branches`, `hack-env`, `hack-diagnose`,
+`hack-config` and `hack-native` list
 canonical section ids in `src/agents/focused-skills.ts` and carry no prose of
 their own; composition fails on an unknown id. A section with no surface tags
 renders only in the focused skills that name it. Each trigger phrase belongs to

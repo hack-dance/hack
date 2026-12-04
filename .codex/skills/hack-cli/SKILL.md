@@ -1,7 +1,7 @@
 ---
 name: hack-cli
 description: >
-  Use the hack CLI for local runtime orchestration (compose, DNS/TLS, logs, env, persistent project workspaces) and agent setup.
+  Use the hack CLI for local runtime orchestration (services on the Compose or native engine, DNS/TLS, logs, env, persistent project workspaces) and agent setup.
   Trigger when asked to run/start/stop services, inspect logs, manage lifecycle/workspace workflows, or update
   agent integrations. Prefer CLI over MCP when shell access is available.
 ---
@@ -12,14 +12,16 @@ Use `hack` as the primary interface for local-first development.
 
 ## Product boundary
 
-- Supported CLI surface: project init, up/down/restart, open, logs, env, host exec/shell, sessions, doctor, and daemon.
-- Hosted auth/account/org/team flows, the web dashboard, and built-in GitHub/Linear integrations are retired. The retained macOS app is unsupported and is not distributed with the CLI.
+- Supported CLI surface: project init and config, up/down/restart, run/exec, open, logs, env, host exec/shell, sessions, doctor, update/upgrade, and daemon.
+- Two engines run a project's services: Compose (the default; needs a Docker-compatible engine) and native (an opt-in preview on Apple Silicon macOS that needs no Docker). `hack config get runtime.engine --json` reports the configured and active engine.
+- Hosted auth/account/org/team flows, the web dashboard, and built-in GitHub/Linear integrations are retired.
+- Hack Desktop is an optional, unsupported preview for macOS 15 or newer and Linux, published as release assets; it runs the selected `hack` CLI and is not needed to use Hack. The older macOS app in the Hack repository (`apps/macos`) is a different, unsupported app and is not distributed.
 - Experimental and unsupported: remote/gateway/node/dispatch commands. They are hidden from default help (list with `hack help --all`) and warn on use; do not use them unless explicitly requested.
 
 ## Operating rules
 
 - Prefer `hack` over raw `docker` / `docker compose` for project workflows.
-- Do not start/stop services from Docker Desktop UI for `hack`-managed projects.
+- Do not start or stop a `hack`-managed project's containers from Docker Desktop or another container UI. Projects on the native engine do not use Docker.
 - Treat `.hack/.internal` and `.hack/.branch` as hack-managed artifacts; do not hand-edit generated files there.
 - Use `--json` for machine-readable output when available; `hack up/down/restart/doctor --json` emit an `{ok, data | error: {code, message}}` envelope with stable E_* error codes.
 - When the exit status matters, do not pipe `hack` output through `| tail` or `| grep`: the pipeline reports the filter's status, and filtered text can hide failures. Check the `hack` exit status or `--json` envelope first, and use finite reads such as `hack logs --no-follow --tail 100`.
@@ -33,15 +35,17 @@ Use `hack` as the primary interface for local-first development.
 
 ## Core objects
 
-- Project: a repo with `.hack/` config + compose file.
-- Service: a compose service (e.g. api, web, worker).
+- Project: a repo with a `.hack/` folder, in one of two formats. Compose format: `.hack/docker-compose.yml` plus a settings-only `.hack/hack.config.json`. Native format: one `.hack/hack.config.json` with a top-level `schema_version` key that also declares the services. A `hack.config.json` without `schema_version` is the legacy settings file and keeps working.
+- Service: one workload of the project (e.g. api, web, worker), declared as a Compose service or in the native-format file.
+- Engine: what runs the services, `compose` or `native` (setting `runtime.engine`). The file format and the engine are separate choices.
 - Instance: a running project; branch instances are separate copies started with `--branch`.
 
 ## Config + schema
 
-- Project config: `.hack/hack.config.json`
+- Project config: `.hack/hack.config.json`. With a top-level `schema_version` it is the native-format project file; without one it is the legacy settings file beside `.hack/docker-compose.yml`. `.hack/hack.project.json` is the earlier name of the native-format file and is still read.
 - Global config: `~/.hack/hack.config.json`
-- Schema URL: `https://schemas.hack/hack.config.schema.json`
+- Schema URL in new legacy settings files: `https://schemas.hack.local/hack.config.schema.json` (older projects keep `https://schemas.hack/...`).
+- Check either format without starting anything: `hack config validate` (add `--json`).
 - Prefer CLI writes: `hack config get <path>`, `hack config set <path> <value>`, `hack config set --global <path> <value>`
 
 ## Hostname routing + Caddy labels
@@ -65,10 +69,11 @@ Use `hack` as the primary interface for local-first development.
 
 ## Project files (managed vs generated)
 
-- Source-of-truth files: `.hack/docker-compose.yml`, `.hack/hack.config.json`, `.hack/hack.env.default.yaml`, and optional `.hack/hack.env.<overlay>.yaml`.
+- Source-of-truth files: `.hack/hack.config.json`, `.hack/docker-compose.yml` in a Compose-format project (a native-format project has none), `.hack/hack.env.default.yaml`, and optional `.hack/hack.env.<overlay>.yaml`.
 - Worktree-local env override files: `.hack/hack.env.local.yaml` and `.hack/hack.env.<overlay>.local.yaml`.
 - Local-only files: `.hack.secret.key`, optional `.hack/.env` compatibility output, `.hack/.env.state.json`, and `.hack/.internal/` (runtime/local machine state; keep gitignored).
 - Generated (do not hand-edit): `.hack/.internal/compose.override.yml`, `.hack/.internal/compose.env.override.yml`, `.hack/.internal/compose.runtime.override.yml`, `.hack/.branch/compose.<branch>.override.yml`, `.hack/.branch/compose.<branch>.runtime.override.yml`.
+- Use `hack use` to inspect Compose remote selections and save a stopped checkout preference. For projects with remotes, start the whole project with `hack up`.
 - Managed via CLI: `.hack/.internal/extra-hosts.json` (use `hack internal extra-hosts ...` commands).
 - Lifecycle runtime files: `.hack/.internal/lifecycle/state.json`, `.hack/.internal/lifecycle/*.log`.
 - Ignore rules: hack owns a committed `.hack/.gitignore` (created by init; for an existing project without it, `hack doctor` warns and `hack doctor --fix` creates or repairs it; runtime commands never write it and keep `git status` clean via the repo-local `info/exclude`) covering machine-local generated files (`.internal/`, `.branch/`, `.env`, `.env.state.json`, `hack.env*.local.yaml`) plus the retired `tickets/` cache path for upgrade safety; keep it committed, and if generated files leaked into git, `hack doctor --fix` untracks them (files stay on disk).
@@ -92,7 +97,8 @@ Use `hack` as the primary interface for local-first development.
 
 - If `.hack/` is missing: `hack init`
 - Start services: `hack up --detach` (or `hack up -d`)
-- Check status: `hack ps` or `hack status`
+- On the native engine, `hack up` returns once every container has started, while health checks and routes are still warming; use `hack up --wait` before calling a project URL. On Compose, `--wait` is passed to `docker compose up --wait` and needs `--detach`. `hack exec` and `hack run` wait for ready on their own.
+- Check status: `hack ps` or `hack status`. `hack ps --wide` adds container, exit code and port details; `hack ps --copies` lists every checkout and branch instance of the project.
 - Open app URL: `hack open --json`
 - Restart: `hack restart`
 - Stop services: `hack down`
@@ -103,12 +109,14 @@ Use `hack` as the primary interface for local-first development.
 - Command inside an already-running service container: `hack exec <service> -- <cmd...>`.
 - Host script that needs managed env: `hack host exec --env <overlay> --scope <service> -- <cmd...>`. Inspect variable names and non-secret config; never expose secret values in prompts, command arguments, logs, or source control.
 - Interactive host shell with injected env: `hack host shell --env <overlay> --scope <service>`.
+- Long command without holding the shell: `hack run --detach <service> -- <cmd...>` or `hack exec --detach <service> -- <cmd...>` prints a command id at once. Read it with `hack commands read <id> --follow`, check its state with `hack commands show <id>`, and stop it with `hack commands cancel <id>`. `--capture metadata` stores events and the outcome without output.
+- Look inside a running Compose service: `hack files ls <service> <container-path>` and `hack files cat <service> <container-path>`.
 - Browser/host URL: use `hack open <service> --json` (OAuth aliases are preferred when enabled). Container-to-container traffic should use Compose DNS.
 
-## Logs (default is compose)
+## Logs
 
 - Before reading logs, assess whether application output may contain sensitive values. Logs are not redacted; JSON is formatting, not redaction. Do not automatically ingest sensitive output into agent context.
-- Fast tail: `hack logs --pretty`
+- Fast tail: `hack logs --pretty` (reads the running engine's own logs by default; Loki is opt-in)
 - Per-service tail: `hack logs <service>`
 - Machine snapshot: `hack logs --json --no-follow`
 - Loki history/query: `hack logs --loki --since 2h --pretty` or `hack logs --loki --query '{project="<name>"}'`
@@ -131,6 +139,9 @@ Use `hack` as the primary interface for local-first development.
 - Target only affected services with `hack up <service...> --detach`, `hack restart <service...>`, or `hack env apply --service <service>`; scoped operations skip project lifecycle hooks and implicit dependency startup.
 - Use `hack env explain <KEY> --env <overlay> --service <service> --target <host|compose>` for redacted source, precedence, availability, and delivery diagnostics.
 - Dependency installer services are detected generically by command or `hack.dependencies.bootstrap=true`; registry env references are preflighted before container mutation. Optional `hack.dependencies.cache-volume`, `hack.dependencies.lockfiles`, and `hack.dependencies.runtime-files` labels enable lockfile/runtime-keyed volumes shared across compatible worktrees.
+- `hack up --always` marks the project for machine-local autostart and starts it; review with `hack autostart list` and undo with `hack autostart remove`.
+- Native engine only: `hack down --recover` reconciles an interrupted stop and keeps data. `hack down --remove-data` deletes the project's owned data volumes after a confirmed stop; it asks first, needs `--yes` in scripted runs, and is for explicit requests only.
+- Compose only: `hack data export` backs up a stopped project's named volumes to verified tar files and `hack data import <backupDir>` restores them; import never overwrites a volume that holds data.
 - `hack down --prune-caches` can remove only confirmed Compose-owned named volumes mounted exclusively at `.next` destinations or explicitly labeled `hack.cache.disposable=true`; it is confirmation-gated, requires `--yes` for JSON/scripted runs, and never performs broad volume pruning.
 
 ## Workspaces (mux-managed, tmux-first by default)
@@ -152,14 +163,14 @@ Use `hack` as the primary interface for local-first development.
 - Use `hack env explain <KEY> --env <overlay> --service <service>` for provenance without the value; `hack env get <KEY>` and `hack secrets get <name>` print plaintext. Use them only when the value itself is explicitly needed, and treat their output as secret.
 - Store a secret by piping it: `<secret-source> | hack env add <KEY> --service <service> --secret --value-stdin` (or the hidden prompt in a terminal); never pass secret values as command arguments, where shell history and process listings expose them.
 - Running containers keep the env they were created with; after an env change, refresh with `hack env apply --service <service>` or `hack restart`.
-- Accepted flags, injection timing and refresh path per command: the command and delivery matrix in Hack's env guide (`docs/env.md` in the Hack repository).
+- Accepted flags, injection timing and refresh path per command: the command and delivery matrix in Hack's env guide, `https://hack.foo/docs/v5/env`.
 
 ## Branch instances (parallel envs)
 
 - Use a branch instance when you need two versions running at once (PR review, experiments, migrations) or want to keep a stable environment while testing another branch.
-- Target one with `--branch <name>` on up/open/logs/down (for example: `hack up --branch <name> --detach`).
+- Target one with `--branch <name>` (for example: `hack up --branch <name> --detach`). It works on up, down, restart, ps, open, logs, run, exec, doctor, `config show`, `data`, `files` and `commands`.
 - Linked worktrees pick a branch instance automatically (see Linked git worktrees).
-- Containers in Compose-file and authored `.hack/hack.project.json` projects, on the Compose and native backends, receive `HACK_RUNTIME_METADATA` plus `HACK_DEV_URL`, `HACK_ALIAS_URL`, and current-service URL fields derived from effective routes; explicit project env and authored env values win. Use Compose DNS for internal traffic and this metadata for browser-facing links, OAuth callbacks, and webhooks.
+- Containers in Compose-format and native-format projects, on both engines, receive `HACK_RUNTIME_METADATA` plus `HACK_DEV_URL`, `HACK_ALIAS_URL`, and current-service URL fields derived from effective routes; explicit project env and authored env values win. Use Compose DNS for internal traffic and this metadata for browser-facing links, OAuth callbacks, and webhooks.
 
 ## Project targeting
 

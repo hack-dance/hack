@@ -998,17 +998,37 @@ test("install guidance branches on installed schema and real release assets with
     "hack-next-install.sh",
     "hack-next-manager-darwin-arm64",
     "INSTALLER-SHA256SUMS",
+    "hack-next-manager-linux-x86_64",
+    "hack-next-manager-linux-arm64",
+    "SHA256SUMS-linux",
   ]) {
     expect(fresh).toContain(asset);
   }
   expect(fresh).toContain("report that the Python-free route is unavailable");
   expect(fresh).toContain("Do not silently install Python");
-  expect(fresh).toContain("next.5");
+  // No prerelease number is hard-coded; only the 5.0.0-next.N placeholder.
+  expect(skill.replaceAll("5.0.0-next.N", "")).not.toMatch(/next\.\d/);
   const reading = skill.split("## Further reading")[1] ?? "";
-  expect(reading).toContain("[Legacy v1/Python candidate installation guide]");
-  expect(reading).toContain("not v2 standalone instructions");
-  expect(reading).toContain("verify actual release asset availability");
-  expect(reading).not.toContain("[Candidate installation guide]");
+  expect(reading).toContain(
+    "[Install the hack-next prerelease](https://hack.foo/docs/v5/native/install)"
+  );
+  expect(reading).toContain("Python-free");
+  expect(reading).toContain("Verify actual release asset availability");
+  expect(reading).not.toMatch(/legacy v1\/python/i);
+  expect(skill).not.toContain("Claude hook");
+  expect(skill).toContain("Hack v5 installs no session hooks");
+  for (const command of [
+    "hack update --check --json --observe",
+    "hack upgrade check",
+    "hack upgrade snapshot",
+    "hack upgrade apply --dry-run",
+    "hack upgrade review",
+    "hack upgrade rollback --rollback-manifest <manifest>",
+    "hack env migrate --apply",
+    "hack secrets retire-store",
+  ]) {
+    expect(skill).toContain(command);
+  }
   expect(fresh).not.toMatch(/https:\/\/[^\s]+\/hack-next-install\.sh/);
   const legacy =
     skill

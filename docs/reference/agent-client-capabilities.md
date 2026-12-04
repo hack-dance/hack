@@ -59,7 +59,7 @@ Matrix version 4, latest observation 2026-11-13. Older cells retain their record
 | Capability | Meaning |
 | --- | --- |
 | Packaging | The client accepts, installs and enables the default `hack` plugin package in a session. |
-| Skill discovery | A fresh session discovers the plugin's bundled skills (hack-cli, hack-branches, hack-env, hack-diagnose, hack-feedback, hack-init, hack-install, hack-remote). |
+| Skill discovery | A fresh session discovers the plugin's bundled skills (hack-cli, hack-branches, hack-env, hack-diagnose, hack-config, hack-native, hack-feedback, hack-init, hack-install, hack-remote). |
 | Hooks | The client runs plugin-shipped hooks; Hack v5 declares none. |
 | Plugin MCP | The client starts the `hack mcp serve` server declared by the opt-in `hack-mcp` plugin and lists its tools. The default `hack` plugin ships no MCP. |
 | Standalone MCP | The client loads an MCP entry written by `hack mcp install` (stdio or a selected MCP bundle) without the plugin. |

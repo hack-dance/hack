@@ -14,7 +14,12 @@ import {
   renderInstructionSection,
 } from "./instruction-source.ts";
 
-export type FocusedSkillName = "hack-branches" | "hack-env" | "hack-diagnose";
+export type FocusedSkillName =
+  | "hack-branches"
+  | "hack-env"
+  | "hack-diagnose"
+  | "hack-config"
+  | "hack-native";
 
 /** One canonical section in a focused skill, optionally marked as optional. */
 export type FocusedSkillSection = {
@@ -47,7 +52,7 @@ export type FocusedSkillSpec = {
  */
 export const HACK_CLI_PLUGIN_ROUTING: SkillRouting = {
   summary:
-    "Use the hack CLI for local runtime orchestration (compose, DNS/TLS, routed URLs, persistent project workspaces) and agent setup.",
+    "Use the hack CLI for local runtime orchestration (services on the Compose or native engine, DNS/TLS, routed URLs, persistent project workspaces) and agent setup.",
   triggers: [
     "run, start or stop services",
     "tail service logs",
@@ -56,7 +61,7 @@ export const HACK_CLI_PLUGIN_ROUTING: SkillRouting = {
     "update agent integrations",
   ],
   closing:
-    "Use hack-branches for branch instances, hack-env for env values, hack-diagnose for a failing project and hack-feedback to draft a report about Hack itself. Prefer CLI over MCP when shell access is available.",
+    "Use hack-branches for branch instances, hack-env for env values, hack-diagnose for a failing project, hack-config for project config files, hack-native for the native engine and hack-feedback to draft a report about Hack itself. Prefer CLI over MCP when shell access is available.",
 };
 
 /** Focused plugin skills, in generation order. */
@@ -93,12 +98,14 @@ export const FOCUSED_SKILLS: readonly FocusedSkillSpec[] = [
         "write a worktree-local env override",
         "run a host command with managed env",
         "refresh a service after an env change",
+        "check a project env key or its format",
       ],
     },
     sections: [
       { id: "env-composition" },
       { id: "env-commands" },
       { id: "env-safety" },
+      { id: "env-keys" },
     ],
   },
   {
@@ -115,6 +122,38 @@ export const FOCUSED_SKILLS: readonly FocusedSkillSpec[] = [
       ],
     },
     sections: [{ id: "diagnose" }, { id: "operating-rules" }],
+  },
+  {
+    name: "hack-config",
+    heading: "Hack project config",
+    routing: {
+      summary:
+        "Read, check and change a Hack project's config files in either format (Compose format, or the native format with `schema_version`) with `hack config`.",
+      triggers: [
+        "validate a project config",
+        "tell which config format a project uses",
+        "read or set a config setting",
+        "preview a conversion to the native format",
+        "check which env names a native-format project still lacks",
+      ],
+    },
+    sections: [{ id: "config-formats" }, { id: "config-commands" }],
+  },
+  {
+    name: "hack-native",
+    heading: "Hack native engine",
+    routing: {
+      summary:
+        "Select, prepare and recover Hack's native engine, the opt-in preview that runs a project without Docker on Apple Silicon macOS.",
+      triggers: [
+        "switch a project between the Compose and native engines",
+        "set up the native runtime",
+        "run the native preflight",
+        "recover an interrupted native start or stop",
+        "report native disk usage",
+      ],
+    },
+    sections: [{ id: "native-engine" }],
   },
 ];
 

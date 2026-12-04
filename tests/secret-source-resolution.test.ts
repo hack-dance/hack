@@ -432,6 +432,63 @@ test("a configured main checkout counts even when the git directory is named .gi
   expect(await ranOp()).toBe(false);
 });
 
+test("a checkout location in git's per-worktree config counts too", async () => {
+  // With `extensions.worktreeConfig`, git reads `config.worktree` after
+  // `config`. The main checkout's location can live only there.
+  const { main, linked, config } = await movedRepository(
+    "perworktree",
+    join(root, "perworktree-meta", ".git")
+  );
+  const gitDirectory = join(root, "perworktree-meta", ".git");
+  await writeFile(
+    config,
+    `${await readFile(config, "utf8")}[extensions]\n\tworktreeConfig = true\n`
+  );
+  await writeFile(
+    join(gitDirectory, "config.worktree"),
+    `[core]\n\tworktree = ${main}\n`
+  );
+  const planted = await fakeOp(join(main, "bin", "op"));
+  const roots = await secretSourceForbiddenRoots({ projectRoot: linked });
+  expect(roots).toContain(main);
+  expect((await resolveWith(linked, planted)).ok).toBe(false);
+
+  // A linked worktree's own per-worktree config can move its files as well.
+  const elsewhere = join(root, "perworktree-elsewhere");
+  await mkdir(elsewhere);
+  await writeFile(
+    join(gitDirectory, "worktrees", "perworktree-linked", "config.worktree"),
+    `[core]\n\tworktree = ${elsewhere}\n`
+  );
+  expect(await secretSourceForbiddenRoots({ projectRoot: linked })).toContain(
+    elsewhere
+  );
+  const inElsewhere = await fakeOp(join(elsewhere, "op"));
+  expect((await resolveWith(linked, inElsewhere)).ok).toBe(false);
+
+  // One that cannot be read exactly is not guessed at.
+  await writeFile(
+    join(gitDirectory, "config.worktree"),
+    `[core]\n\tworktree = ${main} # note\n`
+  );
+  expect(await secretSourceForbiddenRoots({ projectRoot: linked })).toBe(
+    "unknown"
+  );
+  expect(await ranOp()).toBe(false);
+});
+
+test("a sparse checkout, which turns per-worktree config on, still resolves", async () => {
+  const repo = await repository("sparse");
+  await git(repo, ["sparse-checkout", "init", "--cone"]);
+  expect(await Bun.file(join(repo, ".git", "config.worktree")).exists()).toBe(
+    true
+  );
+  const roots = await secretSourceForbiddenRoots({ projectRoot: repo });
+  expect(roots).not.toBe("unknown");
+  const outside = await fakeOp(join(root, "tools", "op"));
+  expect(await resolveWith(repo, outside)).toEqual({ ok: true, value: VALUE });
+});
+
 test("a bare repository has no main checkout and its worktrees still count", async () => {
   const origin = await repository("origin");
   const bare = join(root, "bare.git");

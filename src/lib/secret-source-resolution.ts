@@ -123,10 +123,17 @@ const GIT_CONFIG_FALSE = new Set(["false", "no", "off", "0", ""]);
 const GIT_CONFIG_PATH_NOT_TAKEN = /["\\#;]/;
 
 type GitCoreSettings = {
-  /** `core.worktree`, as written. Relative to the git directory. */
-  readonly worktree: string | null;
+  /**
+   * Every `core.worktree` found, as written, each relative to the directory
+   * of the file it came from. All of them are kept, not only the one git
+   * would use: forbidding one directory too many is safe.
+   */
+  readonly worktrees: readonly string[];
   readonly bare: boolean;
 };
+
+/** Git's per-worktree config file, read when `extensions.worktreeConfig` is on. */
+const GIT_WORKTREE_CONFIG = "config.worktree";
 
 /**
  * The two settings of a repository's own config file that say where its main
@@ -136,33 +143,62 @@ type GitCoreSettings = {
  * answer: a section header it cannot parse, an include, a line continued
  * with a backslash, and a `worktree` or `bare` value in a form it does not
  * take. An answer that is not certain must stop resolution.
+ *
+ * The same two settings can also sit in `config.worktree` next to `config`,
+ * which git reads after it, and so with priority, when the repository has
+ * `extensions.worktreeConfig` on. That file is read here whenever it exists,
+ * without looking at the extension: a location git would ignore is at worst
+ * one more forbidden directory.
  */
 async function readGitCoreSettings(
-  commonDirectory: string
+  directory: string,
+  files: readonly string[] = ["config", GIT_WORKTREE_CONFIG]
 ): Promise<GitCoreSettings> {
-  const file = Bun.file(join(commonDirectory, "config"));
-  if (file.size > GIT_CONFIG_LIMIT_BYTES) {
-    throw new Error("git config too large");
-  }
-  let worktree: string | null = null;
+  const worktrees: string[] = [];
   let bare = false;
-  // The last entry of a name wins, as it does for git.
-  for (const [name, value] of plainCoreEntries(await file.text())) {
-    if (name === "worktree") {
-      if (
-        value === null ||
-        value === "" ||
-        GIT_CONFIG_PATH_NOT_TAKEN.test(value)
-      ) {
-        throw new Error("git config not understood");
+  for (const name of files) {
+    const text = await readGitConfigText(
+      join(directory, name),
+      // Every repository has `config`; the per-worktree file is optional.
+      name !== "config"
+    );
+    // The last `bare` wins, as it does for git, later files included.
+    for (const [key, value] of plainCoreEntries(text ?? "")) {
+      if (key === "worktree") {
+        worktrees.push(gitConfigPath(value));
+      } else if (key === "bare") {
+        // A name with no `=` is true.
+        bare = value === null || gitConfigBoolean(value);
       }
-      worktree = value;
-    } else if (name === "bare") {
-      // A name with no `=` is true.
-      bare = value === null || gitConfigBoolean(value);
     }
   }
-  return { worktree, bare };
+  return { worktrees, bare };
+}
+
+/** The text of a git config file; `null` only for an optional one that is not there. */
+async function readGitConfigText(
+  path: string,
+  optional: boolean
+): Promise<string | null> {
+  try {
+    const file = Bun.file(path);
+    if (file.size > GIT_CONFIG_LIMIT_BYTES) {
+      throw new Error("git config too large");
+    }
+    return await file.text();
+  } catch (error: unknown) {
+    if (optional && isMissing(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function gitConfigPath(value: string | null): string {
+  if (value === null || value === "" || GIT_CONFIG_PATH_NOT_TAKEN.test(value)) {
+    throw new Error("git config not understood");
+  }
+  return value;
 }
 
 /**
@@ -261,15 +297,15 @@ async function checkoutFamilyAt(directory: string): Promise<string[] | null> {
   // The repository's config is always read: `core.worktree` puts the main
   // checkout wherever it says, whatever the git directory is called.
   const core = await readGitCoreSettings(canonicalCommon);
-  if (core.worktree !== null) {
+  for (const worktree of core.worktrees) {
     roots.push(
-      resolve(commonDirectory, core.worktree),
-      resolve(canonicalCommon, core.worktree)
+      resolve(commonDirectory, worktree),
+      resolve(canonicalCommon, worktree)
     );
   }
   roots.push(...insideCheckout.map((path) => dirname(path)));
   if (
-    core.worktree === null &&
+    core.worktrees.length === 0 &&
     insideCheckout.length === 0 &&
     common !== null &&
     !core.bare
@@ -354,6 +390,13 @@ async function linkedWorktreeRoots(commonDirectory: string): Promise<string[]> {
     // A worktree that was removed without `git worktree prune` is still
     // listed; the caller drops what no longer exists.
     roots.push(dirname(resolve(join(registry, name), pointer)));
+    // Its own per-worktree config can place its files somewhere else.
+    const own = await readGitCoreSettings(join(registry, name), [
+      GIT_WORKTREE_CONFIG,
+    ]);
+    for (const worktree of own.worktrees) {
+      roots.push(resolve(join(registry, name), worktree));
+    }
   }
   return roots;
 }

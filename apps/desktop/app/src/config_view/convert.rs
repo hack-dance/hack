@@ -59,6 +59,9 @@ impl Flow {
     }
 }
 
+/// Why Preview waits on a dirty draft.
+const UNSAVED: &str = "Save or revert your changes to hack.config.json first: converting reads the files on disk, so unsaved edits would be left out.";
+
 /// c22's "Today and after".
 const TODAY_AND_AFTER: [(&str, &str, &str); 4] = [
     (
@@ -82,8 +85,24 @@ impl HackApp {
             && self.config.kind() == DocKind::Legacy
     }
 
+    /// Unsaved edits to the open config: both previews and Convert read the
+    /// files on disk, so they would leave the edits out, and the converted
+    /// project would no longer show them.
+    fn convert_blocked_by_draft(&self) -> bool {
+        self.config.buffer().is_some_and(|buffer| buffer.is_dirty())
+    }
+
     /// Run the preview: nothing is written.
     pub(super) fn preview_convert(&mut self, cx: &mut Context<Self>) {
+        if self.convert_blocked_by_draft() {
+            self.config.mode = Mode::Form;
+            self.config.convert = Flow::Preview(Preview {
+                mapping: Err(UNSAVED.into()),
+                conversion: None,
+            });
+            cx.notify();
+            return;
+        }
         let root = self.config.selection.root.clone();
         let selection = self.config.selection.clone();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
@@ -118,6 +137,11 @@ impl HackApp {
         use hack_desktop_core::terminal::{
             CommandAvailability, CommandControl, CommandControlSize, CommandExit,
         };
+        if !undo && self.convert_blocked_by_draft() {
+            self.config.error = Some(UNSAVED.into());
+            cx.notify();
+            return;
+        }
         let selection = self.config.selection.clone();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
         let spec = match source.config_convert_command(&selection.root, undo) {
@@ -459,7 +483,7 @@ impl HackApp {
                 if let Some(Err(message)) = &preview.conversion {
                     body = body.child(error_line(message.clone(), ui));
                 }
-                let ready = preview.ready();
+                let ready = preview.ready() && !self.convert_blocked_by_draft();
                 body = body.child(
                     div()
                         .pt(space::S4)

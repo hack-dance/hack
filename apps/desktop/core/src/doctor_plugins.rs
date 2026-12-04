@@ -594,6 +594,33 @@ pub(crate) fn prepare_with(
     Ok(result)
 }
 
+/// Docker plugin discovery is safe to hand to a command that runs
+/// `docker compose` with the selected client config (Convert's preview and
+/// its terminal command): every plugin directory and plugin passes the same
+/// owner and ancestry rules Doctor uses. The check builds its overlay in a
+/// throwaway owner-only directory and removes it.
+///
+/// # Errors
+/// Why discovery isn't safe: a directory or plugin another account can
+/// change, or a selector Hack doesn't read.
+pub(crate) fn check_discovery(discovery: &Discovery) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let private = std::env::temp_dir().join(format!(
+        "hack-plugin-check-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .map_err(|e| format!("Could not check Docker's plugins: {e}"))?;
+    let prepared = prepare(discovery, &private);
+    let _ = std::fs::remove_dir_all(&private);
+    prepared?.refused.into_values().next().map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 pub(crate) fn validate(discovery: &Discovery) -> Result<(), String> {
     let tools = crate::source::scan_probe_path(std::ffi::OsStr::new(""), 1, 1, |_, _, _| None)?;

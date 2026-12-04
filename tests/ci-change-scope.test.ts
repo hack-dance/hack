@@ -11,6 +11,7 @@ import {
   pullRequestPaths,
   revisionPaths,
   scopeOutputs,
+  touchesClaudePlugins,
   touchesDocsSite,
 } from "../scripts/ci-change-scope.ts";
 import { fullPushPlan } from "../scripts/ci-pr-plan.ts";
@@ -197,6 +198,29 @@ describe("change scope classification", () => {
     ).toMatchObject({ test_focus: "docs,runtime-core", docs_site: true });
     expect(planScope(["src/a.ts"]).docs_site).toBe(false);
     expect(planScope(["packages/runtime-core/src/a.rs"]).docs_site).toBe(false);
+  });
+
+  test("the Claude plugin validator follows its own inputs, whatever the scope", () => {
+    for (const [path, expected] of [
+      [".claude-plugin/marketplace.json", true],
+      ["plugins/hack/.claude-plugin/plugin.json", true],
+      ["plugins/hack-mcp/.mcp.json", true],
+      ["src/agents/instruction-source.ts", true],
+      ["scripts/validate-claude-plugins.ts", true],
+      ["scripts/generate-agent-plugins.ts", true],
+      ["package.json", true],
+      [".github/workflows/ci.yml", true],
+      ["src/commands/project.ts", false],
+      ["docs/versions/v5/install.md", false],
+      ["packages/runtime-core/src/a.rs", false],
+    ] as const) {
+      expect(touchesClaudePlugins(path), path).toBe(expected);
+    }
+    expect(scopeOutputs("full").claude_plugins).toBe(true);
+    expect(planScope([]).claude_plugins).toBe(true);
+    expect(planScope(["plugins/hack/README.md"]).claude_plugins).toBe(true);
+    expect(planScope(["src/commands/project.ts"]).claude_plugins).toBe(false);
+    expect(planScope(["docs/a.md"]).claude_plugins).toBe(false);
   });
 
   test("a runtime-core change with docs focuses on both sets of tests", () => {

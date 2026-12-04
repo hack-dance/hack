@@ -6510,6 +6510,10 @@
         "title": "Agent integrations"
       },
       {
+        "slug": "guides/install-plugin",
+        "title": "Install the Hack plugin"
+      },
+      {
         "slug": "guides/agent-first-setup",
         "title": "Explicit agent setup"
       },

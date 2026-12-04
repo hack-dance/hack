@@ -23,17 +23,25 @@ not.
 }
 ```
 
-`.cursor/Dockerfile`: the parts of Cursor's documented Docker recipe that matter
-here (a Docker engine and the Compose plugin, `fuse-overlayfs` as the storage
-driver, legacy iptables, and a sudo user in the `docker` group), using Ubuntu's
-own Docker packages, then `hack` from the release installer. No Docker engine
-runs during the build, so the installer's own `hack global install` step cannot
-start the proxy; the `install` line above does that:
+`.cursor/Dockerfile`: start from the plain v5 runtime image
+(`ghcr.io/hack-dance/hack:next`, or `:latest` once v5.0.0 ships) — which already
+includes `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, the Docker
+CLI, Compose v2, `git`, `curl`, and `tmux` with no custom entrypoint — or copy
+the binaries into your existing Ubuntu Dockerfile in two lines:
 
 ```dockerfile
-FROM ubuntu:24.04
+FROM ghcr.io/hack-dance/hack:next AS hack
+COPY --from=hack /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler /usr/local/bin/
+```
+
+Complete `.cursor/Dockerfile` with Cursor's documented Docker Engine setup
+(`docker.io`, `fuse-overlayfs`, legacy iptables, and a sudo user in the `docker`
+group):
+
+```dockerfile
+FROM ghcr.io/hack-dance/hack:next
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git sudo docker.io docker-compose-v2 fuse-overlayfs iptables tmux \
+      sudo docker.io fuse-overlayfs iptables \
  && rm -rf /var/lib/apt/lists/*
 RUN update-alternatives --set iptables /usr/sbin/iptables-legacy \
  && update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
@@ -41,8 +49,6 @@ RUN mkdir -p /etc/docker && printf '{"storage-driver":"fuse-overlayfs"}\n' > /et
 RUN (id ubuntu >/dev/null 2>&1 || useradd -m -s /bin/bash ubuntu) \
  && echo 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu \
  && usermod -aG docker ubuntu
-RUN curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh \
-  | HACK_INSTALL_NONINTERACTIVE=1 HACK_INSTALL_BIN=/usr/local/bin bash
 USER ubuntu
 ```
 

@@ -1,0 +1,19 @@
+{
+  "install_next_nonroot": {
+    "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+    "remoteUser": "vscode",
+    "features": {
+      "hack": {
+        "version": "next"
+      }
+    }
+  },
+  "install_pinned_next": {
+    "image": "debian:bookworm-slim",
+    "features": {
+      "hack": {
+        "version": "5.0.0-next.35"
+      }
+    }
+  }
+}

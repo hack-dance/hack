@@ -172,10 +172,16 @@ was left behind.
   (`hostname_authority.rs`, `serve_locked`) learned of its owner's exit only
   from `poll` on its stdin FIFO, and with no clients it waited with a `-1`
   timeout. On a named FIFO Darwin's `poll` reports nothing after the writer
-  closes, the same defect the startup wait had (#1260, M1). It now reads the
-  pipe once without blocking after every wake-up (`managed::owner_pipe_open`:
-  0 is the owner's exit, `EAGAIN` a live owner) and never waits longer than
-  1 s (`OWNER_CHECK_MS`), so it ends within about 2 s, on Linux as on macOS.
+  closes, the same defect the startup wait had (#1260, M1). `OwnerWatch` now
+  avoids idle polling while noticing EOF immediately on both platforms: on
+  macOS a dedicated `FifoWatch` thread blocks in `read()` on a private
+  `F_DUPFD_CLOEXEC` duplicate of the FIFO, discards stray payload, retries
+  unexpected read errors instead of signalling death, sets an explicit atomic
+  `OWNER_WATCH_EOF` outcome only on a zero-byte read, and wakes an anonymous
+  pipe polled with `timeout = -1` (falling back to bounded direct pipe reads
+  if the wake pipe ever hangs up without `OWNER_WATCH_EOF`); on Linux the loop
+  polls the FIFO directly with `timeout = -1` and drains it via
+  `drain_owner_pipe`, accepting only a zero-byte read as owner exit.
 - **Nothing stopped Caddy.** Caddy is the owner's child and routes every
   request through the authority. The authority is now told Caddy's admin socket
   (`--caddy-admin-socket`) and, whenever serving ends, asks that Caddy to stop
@@ -224,8 +230,10 @@ loop, `StopsCaddy = FALSE` an authority that leaves Caddy running,
 reports end of file while the owner still holds its writer) and
 `ProveOwnerGone = FALSE` (recovery without its owner-process proof) exist so
 `NoFalseExit` and `NoLiveRetire` have controls that fail: in the fixed
-configuration they hold because the check reads only real end of file and the
-recovery proves the owner gone, which the controls remove.
+configuration they hold because `Notice` requires an explicit zero-byte read
+(`OWNER_WATCH_EOF` from `FifoWatch` on macOS or `drain_owner_pipe == false` on
+Linux, never a read error or wake-pipe hangup alone) and recovery proves the
+owner gone, which the controls remove.
 
 | Config | Result | Shows |
 | --- | --- | --- |
@@ -241,6 +249,13 @@ recovery proves the owner gone, which the controls remove.
 
 Tests:
 
+- `hostname_authority::tests::serving_loop_has_zero_idle_wakeups_and_exits_immediately_on_fifo_eof`,
+  `injected_fifo_read_error_does_not_cause_false_owner_gone`, and
+  `fifo_watch_hangup_without_eof_outcome_does_not_report_owner_gone`:
+  the real serving loop on a real named FIFO has zero idle wakeups, discards
+  stray bytes, retries injected `EIO` read errors while keeping the authority
+  serving, refuses to treat a wake-pipe `POLLHUP` without `OWNER_WATCH_EOF` as
+  owner death, and exits immediately (`OwnerGone`) once the writer closes.
 - `hostname_authority::managed::tests::serving_authority_exits_soon_after_its_owner_fifo_closes`:
   the real serving loop on a real named FIFO with no clients keeps serving
   1.5 s while the writer is open, then ends under 2 s after it closes, sends

@@ -2,7 +2,7 @@
 export function renderHackInstallSkill(): string {
   return `---
 name: hack-install
-description: Install, upgrade, or roll back Hack; diagnose a missing CLI or plugin MCP launch failure; select stable versus a native prerelease without mixing their runtime state. Use hack-init for project configuration and hack-remote for a fresh remote host or Codex Cloud.
+description: Install, update, or roll back Hack; upgrade a machine and its projects from v4; diagnose a missing CLI or plugin MCP launch failure; select stable versus a hack-next prerelease without mixing their runtime state. Use hack-native to turn on the native engine, hack-init for project configuration and hack-remote for a fresh remote host or Codex Cloud.
 ---
 
 # Install and select Hack
@@ -29,22 +29,70 @@ On a Homebrew host, use the official formula \`hack-dance/tap/hack\`. Inspect
 \`brew install hack-dance/tap/hack\` or \`brew upgrade hack-dance/tap/hack\` as
 appropriate. Run Homebrew as the user, never with sudo.
 
-For another supported host, read the installation instructions in the Hack
-repository (see Further reading) and inspect the official release's platform
+For another supported host, read the Install page (see Further reading) and inspect the official release's platform
 assets. Pin a release for reproducible setup, save and review its installer,
 and follow its documented verification. Do not guess asset names or run an
 unreviewed download through a shell. Managed containers use the slim path in
 \`hack-remote\`; slim mode does not provision a full container runtime.
 
-## Native prerelease alongside stable
+Stable runs projects on Compose by default. The standard Apple Silicon macOS
+install also carries the native engine as an opt-in preview: no prerelease is
+needed to try it. Selecting and preparing it is the \`hack-native\` skill.
 
-Inspect the actual installed channel schema and selected release's published
-asset inventory. The linked legacy v1/Python guide is not v2 standalone
-installation guidance. Do not
+## Update stable
+
+- Check without changing anything: \`hack update --check --json --observe\`. It
+  reports the current and latest versions, the install kind and the upgrade
+  command for this install.
+- Homebrew install: \`brew upgrade hack-dance/tap/hack\`. \`hack update\` refuses
+  to self-update a Homebrew, symlink or local development install.
+- Release-installer install: \`hack update\` (\`--yes\` applies without a prompt;
+  \`--tag <tag>\` selects one release).
+- A new CLI does not replace a running daemon. After a Homebrew upgrade run
+  \`hack daemon start --json\` when the daemon was in use.
+
+Updates keep projects, settings and volumes.
+
+## Upgrade a v4 machine
+
+Follow the upgrade guide (see Further reading) in order. Each step below changes
+only what it says; application data needs its own backup first.
+
+1. On v4: stop zellij-backed projects with \`hack down\`, keep a private copy of
+   each project key outside the checkout, and stop the daemon.
+2. Upgrade the CLI the way it was installed, then run \`hack global install\`.
+3. \`hack upgrade check\` reads the machine and every registered project and
+   changes nothing; it exits 1 when something blocks the upgrade. Add \`--json\`
+   for the full report.
+4. \`hack upgrade snapshot\` keeps a private copy of the files the upgrade
+   changes and prints the rollback command.
+5. \`hack upgrade apply --dry-run\`, then \`hack upgrade apply\`, runs the safe
+   repairs. \`hack upgrade review\` explains findings that need a decision and
+   changes nothing.
+6. Per project: \`hack env migrate --json\` previews the env migration and
+   \`hack env migrate --apply\` runs it with a snapshot. \`--cleanup\` is a
+   separate, later step.
+7. Undo with \`hack upgrade rollback --rollback-manifest <manifest>\` or
+   \`hack env migrate --rollback-manifest <manifest>\`.
+
+A secret store whose key is gone for good can be moved aside, not deleted, with
+\`hack secrets retire-store\`. Run it only when the user asks. Inside a project
+it selects that project's store; run it outside any project for the global one.
+Follow its refusal text: it needs \`--allow-unchecked\` once the user has confirmed
+no other shell sets a key for that store, and \`--yes\` as well without a terminal.
+
+## hack-next prerelease alongside stable
+
+Use the \`hack-next\` channel only to test one specific prerelease build beside
+stable. Inspect the actual installed channel schema and the selected release's
+published asset inventory. Do not
 infer channel layout from a skill version, a package version, or the presence of a
 launcher alone. Read the owned channel's \`.channel.json\` without modifying it.
 A source checkout is not evidence that installer assets have been published.
-Native candidate packages support Apple Silicon macOS, not arbitrary Linux hosts.
+The Apple Silicon macOS candidate carries the native engine and also runs
+Compose. Releases that publish Linux assets carry Compose-only candidates for
+glibc Linux on x86_64 and arm64; there the native engine refuses. Intel macOS,
+musl-based Linux and Windows have no candidate.
 
 ### Standalone v2 channel
 
@@ -81,17 +129,22 @@ or overwrite an existing custom command.
 ### New Python-free installation
 
 Pin an actual published \`5.0.0-next.N\` release and inspect its API asset list.
-Require \`hack-next-install.sh\`, \`hack-next-manager-darwin-arm64\`, and
+On Apple Silicon macOS, require \`hack-next-install.sh\`,
+\`hack-next-manager-darwin-arm64\`, and
 \`INSTALLER-SHA256SUMS\` beside the native archive, \`prerelease.json\`, and
-archive \`SHA256SUMS\`. Save and review the bootstrap from that release's actual
+archive \`SHA256SUMS\`. On Linux, require the same installer with
+\`hack-next-manager-linux-x86_64\` or \`hack-next-manager-linux-arm64\`, the
+matching Compose archive and \`SHA256SUMS-linux\`; a release without them has no
+Linux candidate. Save and review the bootstrap from that release's actual
 asset URL; its embedded version and manager digest must match the selected assets.
 Keep HTTPS/redirect restrictions, hashes, archive validation and structural
 signature verification. Ad-hoc signatures are not Developer ID origin proof.
 
 If the selected release lacks these assets and the user requires Python-free
 installation, report that the Python-free route is unavailable for that release.
-Do not silently install Python, invent a bootstrap URL or v5 Homebrew formula,
-or present next.5 as already shipping the new standalone assets. A checkout's
+Do not silently install Python, invent a bootstrap URL or a prerelease Homebrew
+formula, or assume a prerelease number ships assets you have not seen in its
+asset list. A checkout's
 packaging implementation does not make its release URLs available.
 
 ### Legacy v1 channel (optional advanced path)
@@ -118,8 +171,9 @@ separate setup and readiness gates; preserve their native approvals.
 
 ## Plugin and MCP selection
 
-The \`hack-mcp\` server and the Claude hook run \`hack\` from the client process's PATH.
-They do not automatically follow \`hack-next\`. Prefer the explicit selected CLI
+The \`hack-mcp\` server runs \`hack\` from the client process's PATH, and so do
+commands an agent runs from these skills. Hack v5 installs no session hooks.
+Neither follows \`hack-next\` automatically. Prefer the explicit selected CLI
 when shell access is available. Never use a stable MCP tool to mutate a candidate
 project, or infer channel selection from the skill/plugin version.
 
@@ -142,7 +196,10 @@ browser access is a separate check from a successful CLI HTTPS request.
 
 ## Further reading
 
-- [Hack repository and releases](https://github.com/hack-dance/hack)
-- [Legacy v1/Python candidate installation guide](https://github.com/hack-dance/hack/blob/next/docs/guides/candidate-install.md) — not v2 standalone instructions; verify actual release asset availability as described above.
+- [Install](https://hack.foo/docs/v5/install)
+- [Upgrade from v4](https://hack.foo/docs/v5/upgrade)
+- [Install the hack-next prerelease](https://hack.foo/docs/v5/native/install): the Python-free \`hack-next-install.sh\` guide. Verify actual release asset availability as described above.
+- [Prerelease platforms and artifacts](https://hack.foo/docs/v5/guides/prereleases)
+- [Hack releases](https://github.com/hack-dance/hack/releases)
 `;
 }

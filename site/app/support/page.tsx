@@ -48,13 +48,13 @@ export default function Support() {
       <p>
         Issues are public, so take private details out first: secrets, tokens,
         host names, user names, file paths, and project or company names.
-        Summarize logs instead of pasting them. The issue form carries the full
-        checklist.
+        Summarize logs instead of pasting them.
       </p>
       <p>
-        If you use the Hack agent plugin, its <code>hack-feedback</code> skill
-        drafts a report offline with the same checklist. It posts nothing until
-        you confirm where the report goes and approve the exact text.
+        If your Hack agent plugin includes the <code>hack-feedback</code> skill,
+        it drafts a report offline and has a checklist for removing private
+        details. It posts nothing until you confirm where the report goes and
+        approve the exact text.
       </p>
 
       <h2>Security problems</h2>

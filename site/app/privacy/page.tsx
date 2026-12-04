@@ -54,7 +54,8 @@ export default function Privacy() {
         <li>
           <strong>Integrations you set up.</strong> Tunnels, Tailscale,
           Cloudflare and remote machines are optional. When you configure one,
-          Hack talks to that service with your own account.
+          its requests go to that service, with your own account where it needs
+          one.
         </li>
         <li>
           <strong>Your project.</strong> Hack runs your services and commands.
@@ -82,10 +83,10 @@ export default function Privacy() {
         settings with them, not under this page.
       </p>
       <p>
-        The <code>hack-feedback</code> skill drafts a report about Hack offline.
-        Nothing is posted until you confirm the destination and approve the
-        exact text, and it is then posted with your own tools, for example the
-        GitHub CLI.
+        Where the plugin includes the <code>hack-feedback</code> skill, it
+        drafts a report about Hack offline. Nothing is posted until you confirm
+        the destination and approve the exact text, and it is then posted with
+        your own tools, for example the GitHub CLI.
       </p>
 
       <h2>The website</h2>

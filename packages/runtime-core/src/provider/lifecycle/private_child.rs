@@ -994,4 +994,16 @@ mod tests {
         assert_eq!(err.code, "runtime_changed");
         assert!(handle.child.is_some());
     }
+
+    #[test]
+    fn smolvm_cli_exposes_no_spawn_exec_escape_hatch_outside_vm_backend() {
+        let cli_source = include_str!("backend/smolvm_cli.rs");
+        assert!(!cli_source.contains("fn spawn_exec"));
+        assert!(!cli_source.contains("\"exec\""));
+        let private_child_source = include_str!("private_child.rs");
+        let (prod_source, _) = private_child_source
+            .split_once("mod tests {")
+            .expect("private_child.rs has a tests module");
+        assert!(!prod_source.contains("smolvm_cli"));
+    }
 }

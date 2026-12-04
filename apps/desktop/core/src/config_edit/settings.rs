@@ -240,7 +240,8 @@ pub const FIELDS: &[Field] = &[
         label: "Past logs from",
         help: "Where hack logs reads earlier output.",
         control: Control::Choice(BACKEND),
-        default: "compose",
+        // The CLI reads past logs from Loki unless told otherwise.
+        default: "loki",
         required_native: false,
     },
     Field {
@@ -700,6 +701,26 @@ mod tests {
         let mux = field("sessions.mux").unwrap();
         assert!(problem(mux, "screen").is_some());
         assert!(problem(field("oauth.tld").unwrap(), "g.y").is_some());
+    }
+
+    #[test]
+    fn add_option_writes_the_clis_own_defaults() {
+        // Adding an option makes the current behaviour explicit; it must not
+        // change it (src/commands/project.ts, src/lib/project.ts).
+        for (key, default) in [
+            ("open.prefer", "auto"),
+            ("internal", "true"),
+            ("oauth.enabled", "false"),
+            ("sessions.mux", "auto"),
+            ("worktree.auto_branch", "true"),
+            ("worktree.inherit_local", "true"),
+            ("logs.follow_backend", "compose"),
+            ("logs.snapshot_backend", "loki"),
+            ("logs.clear_on_down", "false"),
+            ("native.startTimeoutSeconds", "300"),
+        ] {
+            assert_eq!(field(key).unwrap().default, default, "{key}");
+        }
     }
 
     #[test]

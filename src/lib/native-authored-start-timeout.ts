@@ -4,6 +4,11 @@ import {
   resolveComposeStartupTimeoutMs,
 } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import {
+  NativeConfigCompilerError,
+  readNativeConfigInput,
+} from "./native-config-compiler.ts";
+import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
 
 /**
  * `native.startTimeoutSeconds` for a native-format project on the native
@@ -30,6 +35,77 @@ export function authoredNativeStartTimeoutSeconds(
   return typeof value === "number" && Number.isSafeInteger(value)
     ? value
     : undefined;
+}
+
+/**
+ * The value in the exact authored bytes the compiler reads. Plain JSON, with
+ * no import-parser node limit, so a document the compiler accepts is never
+ * read as unset; anything unparsable is left to the compiler to refuse.
+ */
+export function nativeStartTimeoutSecondsFromInput(
+  input: Uint8Array
+): number | undefined {
+  try {
+    return authoredNativeStartTimeoutSeconds(
+      JSON.parse(new TextDecoder().decode(input))
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+/** The value of the native-format project at `projectRoot`; undefined for a legacy project. */
+export async function readNativeStartTimeoutSeconds(
+  projectRoot: string
+): Promise<number | undefined> {
+  const selected = await inspectProjectInputsAtRoot({ projectRoot }).catch(
+    () => null
+  );
+  if (selected?.kind !== "native") {
+    return undefined;
+  }
+  return nativeStartTimeoutSecondsFromInput(
+    await readNativeConfigInput({ path: selected.nativeFile })
+  );
+}
+
+/**
+ * The detached launcher's own check, so `up -d` and a detached restart refuse
+ * with the cap message before an owner starts (its output is not shown).
+ */
+export async function assertNativeAuthoredStartTimeoutWithinCap(opts: {
+  readonly projectRoot: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+}): Promise<void> {
+  if (nativeStartTimeoutEnvWins(opts.env)) {
+    return;
+  }
+  // An unreadable project is the owner's to report, with its own error.
+  const projectSeconds = await readNativeStartTimeoutSeconds(
+    opts.projectRoot
+  ).catch(() => undefined);
+  resolveNativeAuthoredStartupTimeoutMs({ env: opts.env, projectSeconds });
+}
+
+/**
+ * After the start compiled its input: the value it compiled must be the one
+ * the budget was chosen from. `expected` undefined means the host variable
+ * chose the budget, so the project value is not consulted.
+ */
+export function assertCompiledNativeStartTimeout(opts: {
+  readonly expected: number | null | undefined;
+  readonly compiled: number | undefined;
+}): void {
+  if (
+    opts.expected !== undefined &&
+    (opts.compiled ?? null) !== opts.expected
+  ) {
+    // Inside the start, only a compiler code crosses its fixed diagnostics.
+    throw new NativeConfigCompilerError(
+      "E_CONFIG_INPUT",
+      `${NATIVE_AUTHORED_START_TIMEOUT_KEY} changed while this command read it; nothing was started. Run it again.`
+    );
+  }
 }
 
 /** The host variable is set for this invocation, so it wins over the project. */

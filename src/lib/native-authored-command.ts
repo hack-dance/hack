@@ -83,8 +83,8 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import {
-  authoredNativeStartTimeoutSeconds,
   nativeStartTimeoutEnvWins,
+  readNativeStartTimeoutSeconds,
   resolveNativeAuthoredStartupTimeoutMs,
 } from "./native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
@@ -102,7 +102,6 @@ import {
   createNativeEnvFingerprintSession,
   type NativeEnvFingerprintSession,
 } from "./native-env-fingerprint-state.ts";
-import { readNativeFormatDocument } from "./native-settings-not-applied.ts";
 import {
   NATIVE_AUTHORED_ATTEMPT_LIMIT,
   NativeAuthoredAttemptLimitError,
@@ -763,6 +762,10 @@ type RunnerInput = {
 type LifecycleInput = RunnerInput & {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly startupTimeoutMs: number;
+  /** Restart's stop half: always the host budget, never the project's start deadline. */
+  readonly stopTimeoutMs: number;
+  /** See `expectedStartTimeoutSeconds` on the authored start. */
+  readonly expectedStartTimeoutSeconds: number | null | undefined;
   readonly signal: AbortSignal;
   readonly forceSignal: AbortSignal;
 };
@@ -1126,6 +1129,9 @@ function startupSelection(
     },
     httpsPort: nativeHttpsPort(input.env),
     startupTimeoutMs: input.startupTimeoutMs,
+    ...(input.expectedStartTimeoutSeconds === undefined
+      ? {}
+      : { expectedStartTimeoutSeconds: input.expectedStartTimeoutSeconds }),
     signal: input.signal,
     forceSignal: input.forceSignal,
     onHookDiagnostic: (event) => {
@@ -1171,6 +1177,7 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   try {
     return await restartNativeAuthoredProject({
       ...startupSelection(input, envFingerprints),
+      stopTimeoutMs: input.stopTimeoutMs,
       onStopped: () => {
         // The stopped run's record is stale; a failed start leaves none.
         envFingerprints.drop();
@@ -1193,24 +1200,41 @@ async function runRestart(input: LifecycleInput): Promise<number> {
  * `HACK_COMPOSE_STARTUP_TIMEOUT_MS` is not set (HACK-2854); stop and recovery
  * keep the host budget, and status its fixed read bound.
  */
-async function authoredStartupTimeoutMs(
+async function authoredBudgets(
   input: RunnerInput,
   mode: Exclude<Mode, "exec" | "run" | "logs">
-): Promise<number> {
+): Promise<{
+  readonly startupTimeoutMs: number;
+  readonly stopTimeoutMs: number;
+  readonly expectedStartTimeoutSeconds: number | null | undefined;
+}> {
   if (mode === "status") {
-    return 15_000;
+    return {
+      startupTimeoutMs: 15_000,
+      stopTimeoutMs: 15_000,
+      expectedStartTimeoutSeconds: undefined,
+    };
   }
-  if (mode !== "start" && mode !== "restart") {
-    return resolveComposeStartupTimeoutMs({ env: input.env });
+  const host = resolveComposeStartupTimeoutMs({ env: input.env });
+  if (
+    (mode !== "start" && mode !== "restart") ||
+    nativeStartTimeoutEnvWins(input.env)
+  ) {
+    return {
+      startupTimeoutMs: host,
+      stopTimeoutMs: host,
+      expectedStartTimeoutSeconds: undefined,
+    };
   }
-  return resolveNativeAuthoredStartupTimeoutMs({
-    env: input.env,
-    projectSeconds: nativeStartTimeoutEnvWins(input.env)
-      ? undefined
-      : authoredNativeStartTimeoutSeconds(
-          await readNativeFormatDocument(input.projectRoot)
-        ),
-  });
+  const projectSeconds = await readNativeStartTimeoutSeconds(input.projectRoot);
+  return {
+    startupTimeoutMs: resolveNativeAuthoredStartupTimeoutMs({
+      env: input.env,
+      projectSeconds,
+    }),
+    stopTimeoutMs: host,
+    expectedStartTimeoutSeconds: projectSeconds ?? null,
+  };
 }
 
 /** Two-stage cancellation and the bounded startup budget shared by the lifecycle modes. */
@@ -1219,7 +1243,8 @@ async function runAuthoredLifecycle(
   mode: Exclude<Mode, "exec" | "run" | "logs">,
   action: (lifecycle: LifecycleInput) => Promise<number>
 ): Promise<number> {
-  const startupTimeoutMs = await authoredStartupTimeoutMs(input, mode);
+  const budgets = await authoredBudgets(input, mode);
+  const startupTimeoutMs = budgets.startupTimeoutMs;
   if (startupTimeoutMs > 300_000) {
     throw new CliUsageError(
       "Native authored startup supports at most 300000 milliseconds (HACK_COMPOSE_STARTUP_TIMEOUT_MS)."
@@ -1254,7 +1279,7 @@ async function runAuthoredLifecycle(
     return await action({
       ...input,
       scope,
-      startupTimeoutMs,
+      ...budgets,
       signal: controller.signal,
       forceSignal: forceController.signal,
     });

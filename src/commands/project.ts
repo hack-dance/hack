@@ -497,6 +497,7 @@ import {
 } from "../lib/logs.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
 import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
 import {
@@ -8325,6 +8326,16 @@ async function launchNativeDetachedUp(opts: {
     typeof explainUnconfirmedNativeDetachedStart
   >[0]["scope"];
 }): Promise<number> {
+  // The detached owner's output is not shown, so a native-format project's
+  // start deadline over the native engine's cap refuses here (HACK-2854).
+  const projectRoot =
+    opts.diagnosticScope?.projectRoot ?? opts.scope?.projectRoot;
+  if (projectRoot !== undefined) {
+    await assertNativeAuthoredStartTimeoutWithinCap({
+      projectRoot,
+      env: process.env,
+    });
+  }
   try {
     return await startNativeDetachedUp({
       cwd: opts.cwd,

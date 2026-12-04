@@ -5,6 +5,7 @@ import {
   withComposeServiceEnvFingerprints,
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
+import { assertCompiledNativeStartTimeout } from "../lib/native-authored-start-timeout.ts";
 import { NativeComposeHostHookError } from "../lib/native-compose-host-contract.ts";
 import {
   NATIVE_CONFIG_COMPILER_MAX_TIMEOUT_MS,
@@ -246,6 +247,12 @@ type Options = {
    */
   readonly httpsPort?: number | null;
   readonly startupTimeoutMs: number;
+  /**
+   * The project `native.startTimeoutSeconds` the budget was chosen from (null
+   * when unset); the compiled input must carry the same value. Undefined when
+   * the host variable chose the budget (HACK-2854).
+   */
+  readonly expectedStartTimeoutSeconds?: number | null;
   readonly signal?: AbortSignal;
   readonly forceSignal?: AbortSignal;
   /** Observation after publication; the immutable selection grants no runtime authority. */
@@ -1185,6 +1192,10 @@ export async function serveNativeAuthoredProject(
                   : settlementCompilerTimeoutMs,
             });
           let inputs = await acquire(controller.signal);
+          assertCompiledNativeStartTimeout({
+            expected: opts.expectedStartTimeoutSeconds,
+            compiled: inputs.startTimeoutSeconds,
+          });
           if (nativeAuthoredStorageToolRequired(inputs.result.plan)) {
             stage = "storage-tool";
             storageTool = await resolveNativeAuthoredStorageTool(

@@ -199,6 +199,11 @@ for (const [kind, render] of [
       });
       // Non-root tar defaults can hide regressions in root/capability-limited runners.
       expect(script).toContain('tar --no-same-owner -xzf "$tmpdir/$TARBALL"');
+      // A bare `mktemp -d` ignores TMPDIR on macOS, which would make the
+      // empty-TMPDIR assertion below prove nothing there.
+      expect(script).toContain(
+        'tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/hack-install.XXXXXX")'
+      );
       await Bun.write(installer, script);
       await run({ cmd: ["bash", installer], cwd: root, env });
       const installed = join(env.HACK_INSTALL_BIN, "hack");

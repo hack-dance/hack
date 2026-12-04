@@ -17,8 +17,14 @@ default network policy blocks. `https://hack.foo` is blocked too, so the docs
 had to be read from the repository.
 
 Section 10 is a second pass, after the owner allowed `hack.foo` and
-`deb.debian.org` in a new environment. Sections 1 to 9 describe the default
-environment and are left as first written, except where marked "Corrected".
+`deb.debian.org` in a new environment. Section 11 is a fresh session on that
+environment. Sections 1 to 9 describe the default environment and are left as
+first written, except where marked "Corrected".
+
+State after all three passes: this repository's project starts in neither
+environment as committed. In the default one the image cannot build. In the
+one with allowed hosts the image builds, and then the container's own
+`bun install` fails TLS verification.
 
 ## 1. Sandbox facts
 
@@ -355,7 +361,7 @@ What this shows:
   so `docker build` still cannot reach `deb.debian.org` in this session. The
   environment's own note says tools that bypass the proxy keep the earlier
   rules until the machine is replaced. A new session on the new environment was
-  not tried.
+  tried afterwards; see section 11.
 - The repository's project therefore still did not start. This time it stopped
   earlier, at Docker Hub's anonymous rate limit (two `429` answers in a row for
   an image that had pulled about 30 minutes earlier).
@@ -396,4 +402,65 @@ Additional suggestions from this pass:
 26. In the cloud recipe, pre-pull the project's base images in the
     environment's setup script, so a session does not depend on Docker Hub's
     anonymous limit at start.
+
+## 11. Third pass: a fresh session on the environment with allowed hosts
+
+A second agent session was started on the new environment, on unmodified `next`
+(by then at `74c4107f`), with the same prerelease. It changed no files.
+
+| # | Step | Result | s |
+| --- | --- | --- | --- |
+| 56 | `curl` to `https://hack.foo/` and `https://deb.debian.org/debian/dists/bookworm/InRelease` | 200, 200 | 1 |
+| 57 | `getent hosts hack.foo deb.debian.org` | both resolve | 0 |
+| 58 | Start `dockerd` | up on the first poll | 1 |
+| 59 | `docker run --rm busybox:1.36 nslookup deb.debian.org` | resolves inside a container | 2 |
+| 60 | Download and run `hack-next-install.sh` (same command as step 8) | `hack v5.0.0-next.34` | 11 |
+| 61 | `hack-next config set --global proxy.bind_address 127.0.0.1`, `hack-next global install --no-interactive` | "Global infra is up" | 24 |
+| 62 | **`hack-next up --detach --no-interactive --json`** in `<repo>` | **exit 0**, `{"ok":true,... "started":["docs"] ...,"durationMs":20500}`. The apt step fetched from `deb.debian.org`; "Image hack-cli-docs Built". No `429`. | 21 |
+| 63 | `hack-next ps`, right after | `docs  https://docs.hack-cli.hack.local  running` | 0 |
+| 64 | Poll the page for 4 minutes (the `curl --noproxy ... --resolve ... -k` form) | `502` from Hack's proxy at first, then no answer. Never 200, never 500. | 250 |
+| 65 | `docker ps -a`, `docker logs hack-cli-docs-1`, `hack-next ps` | container `Exited (1)` 36 s after start; `ps` now says `exited (1)`. Log: `bun install v1.4.4`, then for every package `error: SELF_SIGNED_CERT_IN_CHAIN downloading tarball ...` | 1 |
+| 66 | Host: `curl -sv --noproxy '*' https://registry.npmjs.org/` | `issuer: O=Anthropic; CN=Egress Gateway SDS Issuing CA (production)`, verify ok, 200 | 0 |
+| 67 | Container: `docker run --rm curlimages/curl -sv https://registry.npmjs.org/` and `https://github.com/` | same issuer, `self-signed certificate in certificate chain (19)`, both fail | 2 |
+| 68 | Container: `oven/bun:1.4.4`, `bun add is-odd`, no CA | fails, `SELF_SIGNED_CERT_IN_CHAIN` | 2 |
+| 69 | Same with the host's CA bundle mounted at `/ca.crt` and `-e NODE_EXTRA_CA_CERTS=/ca.crt -e SSL_CERT_FILE=/ca.crt` | passes, `installed is-odd@3.0.1` | 2 |
+| 70 | `hack-next up --help`, `hack-next env --help` | no option for a CA bundle or proxy settings for project containers | 0 |
+| 71 | Back in the first session's VM, after it had moved to the new environment: `docker run --rm oven/bun:1.4.4 ... bun add is-odd` | fails, `SELF_SIGNED_CERT_IN_CHAIN`. The same VM ran `bun install` in a container successfully in step 27, while on the default environment. | 3 |
+
+What this shows:
+
+- In a new session the allowed host works everywhere, including inside
+  containers and `docker build`. The build blocker from section 4 is gone.
+- On the environment with allowed hosts, all outbound HTTPS is re-signed by the
+  sandbox's egress CA, also for hosts listed in `NO_PROXY` and also from
+  containers. The host trusts that CA through its CA variables; containers get
+  neither the bundle nor the variables. Any HTTPS download inside a project
+  container fails verification. On the default environment the same download
+  from a container passed (steps 27 and 42). The difference was observed twice
+  (step 71 in the same VM before and after the move, and the fresh session);
+  why the two environments differ was not established.
+- Giving the container the host's CA bundle fixes it (step 69). Hack has no
+  documented way to do that for project containers.
+- `up --json` said `ok: true` and `ps` said `running` for a service that
+  exited 36 seconds later.
+- The HTTP 500 from step 43 could be neither confirmed nor ruled out on the
+  committed image: the dev server never started.
+
+Additional suggestions from this pass:
+
+27. `cloud-claude-code.md`: "On an environment with custom allowed hosts, HTTPS
+    from containers is re-signed by the sandbox's CA and fails verification
+    (`SELF_SIGNED_CERT_IN_CHAIN`). Mount the file `SSL_CERT_FILE` points to
+    into the service and set `NODE_EXTRA_CA_CERTS` and `SSL_CERT_FILE` to it."
+    Say that the default environment did not need this in this trial.
+28. CLI: an opt-in way to pass the host's CA bundle into project containers,
+    for example a `hack up` option or a project setting that mounts the bundle
+    and sets the usual CA variables. `hack global trust` already builds a
+    combined bundle for the host.
+29. `hack up --detach --json`: in the cloud recipe, follow it with a check that
+    the service is still running (`hack ps` after the app's start time, or
+    `--wait`, which was not tested here), since a container that fails in its
+    start command is reported as started.
+30. When a service exits right after `up`, `hack ps` or `hack logs` could show
+    the first error line of the container log.
 

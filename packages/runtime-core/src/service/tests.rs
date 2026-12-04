@@ -1484,10 +1484,50 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             planned["value"]["plan"]["namespace"]
         );
 
-        // 6. graph.inspect and 7. graph.foreground_owner on an unreserved run id
+        // 6. graph.inspect (with optional startup_wait/report_lease_wait),
+        //    graph.retained_preflight, graph.restore_selection, graph.source_compatibility,
+        //    and graph.foreground_owner on an unreserved run id.
         let run_id = "a".repeat(32);
         let inspected = call(&state_root, "graph.inspect", json!({ "run_id": run_id })).unwrap();
         assert!(inspected["ok"].is_boolean(), "{inspected}");
+        let inspected_startup = call(
+            &state_root,
+            "graph.inspect",
+            json!({ "run_id": run_id, "startup_wait": true, "report_lease_wait": true }),
+        )
+        .unwrap();
+        assert!(inspected_startup["ok"].is_boolean(), "{inspected_startup}");
+        let preflight = call(
+            &state_root,
+            "graph.retained_preflight",
+            json!({ "run_id": run_id, "report_lease_wait": true }),
+        )
+        .unwrap();
+        assert!(preflight["ok"].is_boolean(), "{preflight}");
+        let selection = call(
+            &state_root,
+            "graph.restore_selection",
+            json!({ "run_id": run_id, "report_lease_wait": true }),
+        )
+        .unwrap();
+        assert!(selection["ok"].is_boolean(), "{selection}");
+        let expect_plan = planned_norm["value"]["plan_id"].as_str().unwrap();
+        let compat = call(
+            &state_root,
+            "graph.source_compatibility",
+            json!({
+                "run_id": run_id,
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+                "normalized_file": normalized_path.to_str().unwrap(),
+                "expect_original": original_sha,
+                "expect_namespace": namespace,
+                "expect_plan": expect_plan,
+                "report_lease_wait": true,
+            }),
+        )
+        .unwrap();
+        assert!(compat["ok"].is_boolean(), "{compat}");
         #[cfg(target_os = "macos")]
         {
             let owner = call(
@@ -1513,6 +1553,9 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             "runtime.check_project_share",
             "runtime.managed_hostname_authority",
             "graph.inspect",
+            "graph.retained_preflight",
+            "graph.restore_selection",
+            "graph.source_compatibility",
             "graph.foreground_owner",
             "project.plan",
             "project.source_size",
@@ -1545,6 +1588,40 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             ),
             ("project.source_size", json!({ "project": "relative/path" })),
             ("graph.inspect", json!({ "run_id": "invalid" })),
+            (
+                "graph.inspect",
+                json!({ "run_id": run_id, "startup_wait": "yes" }),
+            ),
+            ("graph.retained_preflight", json!({ "run_id": "invalid" })),
+            (
+                "graph.retained_preflight",
+                json!({ "run_id": run_id, "extra": 1 }),
+            ),
+            ("graph.restore_selection", json!({ "run_id": "invalid" })),
+            (
+                "graph.source_compatibility",
+                json!({
+                    "run_id": run_id,
+                    "project": "relative/path",
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap(),
+                    "expect_original": original_sha,
+                    "expect_namespace": namespace,
+                    "expect_plan": expect_plan,
+                }),
+            ),
+            (
+                "graph.source_compatibility",
+                json!({
+                    "run_id": run_id,
+                    "project": project.0.to_str().unwrap(),
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap(),
+                    "expect_original": original_sha,
+                    "expect_namespace": namespace,
+                    "expect_plan": "not-a-hash",
+                }),
+            ),
             ("graph.foreground_owner", json!({ "run_id": "invalid" })),
         ] {
             let reply = ask(
@@ -1553,6 +1630,42 @@ fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bound
             );
             assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
         }
+
+        // Holding the provider lease causes report_lease_wait reads to refuse with
+        // E_LEASE_WAIT_FALLBACK without closing the session.
+        let test_candidate = crate::Candidate::discover(&home.0).unwrap();
+        let mut owner = crate::provider::state::Owner::create(
+            &test_candidate,
+            crate::provider::Profile::Research,
+            None,
+            crate::provider::NetworkIntent::Isolated,
+        )
+        .unwrap();
+        owner.phase = "running".into();
+        owner.guest_boot_id = Some("00000000-0000-4000-8000-000000000001".into());
+        owner.save(&test_candidate).unwrap();
+        let pool_dir = state_root.join("run/smolvm");
+        let reserved_run_dir = state_root.join("run/graphs").join(&run_id);
+        crate::provider::state::private_directory(&reserved_run_dir).unwrap();
+        let _held_lease = crate::provider::state::Lock::acquire(&pool_dir).unwrap();
+        let contended = ask(
+            &mut stream,
+            json!({
+                "v": 1,
+                "id": "lw",
+                "op": "graph.inspect",
+                "args": { "run_id": run_id, "startup_wait": true, "report_lease_wait": true }
+            }),
+        );
+        assert_eq!(code(&contended), "E_LEASE_WAIT_FALLBACK", "{contended}");
+        // Session stays open and usable after E_LEASE_WAIT_FALLBACK.
+        let status_after = ask(
+            &mut stream,
+            json!({ "v": 1, "id": "st", "op": "service.status" }),
+        );
+        assert_eq!(status_after["ok"], true, "{status_after}");
+        drop(_held_lease);
+        let _ = std::fs::remove_file(&owner.short_home);
 
         drop(stream);
         call(&state_root, "service.retire", json!({})).unwrap();

@@ -80,7 +80,7 @@ pub fn inspect(candidate: &Candidate, run: &str) -> Result<Snapshot, CandidateEr
 fn inspect_with(
     candidate: &Candidate,
     run: &str,
-    observer: &impl Inspection,
+    observer: &(impl Inspection + Sync),
 ) -> Result<Snapshot, CandidateError> {
     stable(&directory(candidate, run)?, || {
         observer.verify()?;
@@ -109,7 +109,7 @@ fn inspect_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn a_warming_graph_lists_the_ports_already_published() {
@@ -123,7 +123,7 @@ mod tests {
 
     struct Read<'a> {
         receipt: &'a Receipt,
-        during: &'a dyn Fn(),
+        during: &'a (dyn Fn() + Sync),
     }
     impl Inspection for Read<'_> {
         fn incarnation(&self) -> &str {
@@ -166,11 +166,11 @@ mod tests {
         let before = fs::read(root.join("state.json")).unwrap();
         {
             let held = state::Lock::acquire(&pool).unwrap();
-            let calls = Cell::new(0);
+            let calls = AtomicUsize::new(0);
             let read = Read {
                 receipt: &receipt,
                 during: &|| {
-                    calls.set(calls.get() + 1);
+                    calls.fetch_add(1, Ordering::Relaxed);
                     // A second mutation still refuses while the first holds the lease.
                     assert!(
                         matches!(state::Lock::acquire(&pool), Err(e) if e.code == "provider_busy")
@@ -179,7 +179,7 @@ mod tests {
             };
             let snapshot = inspect_with(&candidate, &receipt.run, &read).unwrap();
             assert_eq!(snapshot.observations["container:web"]["state"], "running");
-            assert_eq!(calls.get(), 1);
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
             drop(held);
             // A mutation arriving in the middle of a status GET can acquire immediately.
             let read = Read {

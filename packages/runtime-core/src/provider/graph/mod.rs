@@ -3567,24 +3567,50 @@ pub fn inspect_with_startup_wait(
 pub fn observe(candidate: &Candidate, run: &str) -> Result<Value, CandidateError> {
     let observer = super::engine::Observer::connect(candidate)?;
     let (receipt, _) = load_at(directory(candidate, run)?, run, observer.incarnation())?;
-    let mut services = serde_json::Map::new();
-    for resource in receipt
+    let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|resource| resource.kind == Kind::Container)
-    {
-        let state = match resource.id.as_deref() {
-            None => json!({"state":"absent"}),
+        .collect();
+    let observe_one = |resource: &Resource| -> Result<Value, CandidateError> {
+        match resource.id.as_deref() {
+            None => Ok(json!({"state":"absent"})),
             Some(id) => match observer.get(&format!("/v1.53/containers/{id}/json")) {
                 Ok(value) => {
                     verify_resource_identity(&receipt, resource, &value)?;
-                    observed_service_state(resource, &value)?
+                    observed_service_state(resource, &value)
                 }
-                Err(error) if error.code == "engine_not_found" => json!({"state":"absent"}),
-                Err(error) => return Err(error),
+                Err(error) if error.code == "engine_not_found" => Ok(json!({"state":"absent"})),
+                Err(error) => Err(error),
             },
+        }
+    };
+    let mut services = serde_json::Map::new();
+    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<Value, CandidateError>> = if chunk.len() == 1 {
+            vec![observe_one(chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|resource| scope.spawn(|| observe_one(resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_output",
+                                "Graph observation worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
         };
-        services.insert(resource.key.clone(), state);
+        for (resource, outcome) in chunk.iter().zip(outcomes) {
+            services.insert(resource.key.clone(), outcome?);
+        }
     }
     Ok(json!({"run":receipt.run,"phase":receipt.phase,"services":services}))
 }
@@ -3758,7 +3784,7 @@ pub fn source_compatibility(
 }
 fn inspect_using(
     candidate: &Candidate,
-    engine: &impl Inspection,
+    engine: &(impl Inspection + Sync),
     run: &str,
 ) -> Result<Snapshot, CandidateError> {
     let (receipt, root) = load_at(inspection_root(candidate, run)?, run, engine.incarnation())?;
@@ -3776,26 +3802,66 @@ fn inspect_using(
         || startup::require_dependency_rebind_complete(&root, &receipt).is_err();
     #[cfg(target_os = "macos")]
     let interrupted_start_cleanup_incomplete = interrupted_start_cleanup::incomplete(&root, run)?;
+    type InspectEntry = Result<(Option<Value>, Option<Observation>), CandidateError>;
+    let entries: Vec<(&String, &Resource)> = receipt.resources.iter().collect();
+    let inspect_entry = |resource: &Resource| -> InspectEntry {
+        let inspected = inspect_resource(engine, &receipt, resource)?;
+        let observed = match &inspected {
+            Some(v) if resource.kind == Kind::Container => {
+                Some(probes::observe(engine, &receipt, &resource.key, v)?)
+            }
+            _ => None,
+        };
+        Ok((inspected, observed))
+    };
+    let mut raw_results: BTreeMap<&String, InspectEntry> = BTreeMap::new();
+    for chunk in entries.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<InspectEntry> = if chunk.len() == 1 {
+            vec![inspect_entry(chunk[0].1)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(_, resource)| scope.spawn(|| inspect_entry(resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_state",
+                                "Graph inspection worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for ((key, _), outcome) in chunk.iter().zip(outcomes) {
+            raw_results.insert(*key, outcome);
+        }
+    }
     let mut networks = BTreeMap::new();
-    for (key, resource) in receipt
+    for (key, _resource) in receipt
         .resources
         .iter()
         .filter(|(_, r)| r.kind == Kind::Network)
     {
-        networks.insert(key.clone(), inspect_resource(engine, &receipt, resource)?);
+        let (inspected, _) = raw_results.remove(key).expect("network inspected")?;
+        networks.insert(key.clone(), inspected);
     }
     let mut guest_endpoints = BTreeMap::new();
     let mut port_endpoints = BTreeMap::new();
     for (key, resource) in &receipt.resources {
-        let inspected = if resource.kind == Kind::Network {
-            networks.get(key).expect("network inspected").clone()
+        let (inspected, container_observation) = if resource.kind == Kind::Network {
+            (networks.get(key).expect("network inspected").clone(), None)
         } else {
-            inspect_resource(engine, &receipt, resource)?
+            raw_results.remove(key).expect("resource inspected")?
         };
         let value = match inspected {
             None => json!({"state":"absent"}),
             Some(v) if resource.kind == Kind::Container => {
-                let observation = probes::observe(engine, &receipt, &resource.key, &v)?;
+                let observation = container_observation.expect("container observation");
                 if !journal_incomplete
                     && receipt.phase == "ready-observed"
                     && resource.id.is_some()
@@ -4288,12 +4354,20 @@ fn cleanup_owned_fenced(
     }
     fence()?;
     startup::cleanup_guest(engine, &receipt, true)?;
-    startup::verify_cleanup(engine, &receipt)?;
-    probes::cleanup(engine, &mut receipt)?;
-    for slot in environment_slots {
-        fence()?;
-        super::environment_recovery::retire(candidate, engine.guest(), &slot, None)?;
+    if !receipt
+        .relay_startup
+        .as_ref()
+        .is_some_and(|startup| startup.control_only)
+    {
+        startup::verify_cleanup(engine, &receipt)?;
     }
+    probes::cleanup(engine, &mut receipt)?;
+    super::environment_recovery::retire_slots_parallel(
+        candidate,
+        engine.guest(),
+        &environment_slots,
+        &fence,
+    )?;
     fence()?;
     // HACK-2719 / ForegroundLossRecovery.tla durability contract (audited in Wave 1-C):
     // `sync -f /storage` MUST remain here before host `state.json` records `stopped-data-retained`
@@ -5005,25 +5079,70 @@ fn verify_images(
     file_owners: &BTreeSet<String>,
     mut cadence: Option<&mut BTreeMap<String, config::DefaultHealthCadence>>,
 ) -> Result<BTreeMap<String, image_environment::Expected>, CandidateError> {
-    let mut expected = BTreeMap::new();
-    let mut refusals = process_refusals::Collector::default();
-    // The selected configs determine which images to inspect. Volume
-    // admission still needs the full set of owned and newly enrolled storage.
-    for service in configs.keys().cloned().collect::<Vec<_>>() {
+    let services: Vec<String> = configs.keys().cloned().collect();
+    let mut unique_images: Vec<&str> = Vec::new();
+    let mut seen_images: BTreeSet<&str> = BTreeSet::new();
+    for service in &services {
         let resource = resources
             .get(&format!("container:{service}"))
             .filter(|resource| resource.kind == Kind::Container)
             .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
-        let image = engine.request(
-            Method::GET,
-            &format!(
-                "/v1.53/images/{}/json",
-                resource.image.as_deref().expect("image")
-            ),
-            None,
-        )?;
+        let image_id = resource.image.as_deref().expect("image");
+        if seen_images.insert(image_id) {
+            unique_images.push(image_id);
+        }
+    }
+    let mut fetched_images: BTreeMap<&str, Value> = BTreeMap::new();
+    for chunk in unique_images.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<Value, CandidateError>> = if chunk.len() == 1 {
+            vec![engine.request(
+                Method::GET,
+                &format!("/v1.53/images/{}/json", chunk[0]),
+                None,
+            )]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|image_id| {
+                        scope.spawn(move || {
+                            engine.request(
+                                Method::GET,
+                                &format!("/v1.53/images/{image_id}/json"),
+                                None,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_image",
+                                "Image inspection worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (&image_id, outcome) in chunk.iter().zip(outcomes) {
+            fetched_images.insert(image_id, outcome?);
+        }
+    }
+    let mut expected = BTreeMap::new();
+    let mut refusals = process_refusals::Collector::default();
+    // The selected configs determine which images to inspect. Volume
+    // admission still needs the full set of owned and newly enrolled storage.
+    for service in services {
+        let resource = resources
+            .get(&format!("container:{service}"))
+            .filter(|resource| resource.kind == Kind::Container)
+            .ok_or_else(|| error("graph_image", "Selected service has no container resource."))?;
+        let image = &fetched_images[resource.image.as_deref().expect("image")];
         if image["Id"].as_str() != resource.image.as_deref()
-            || !admitted_architecture(engine, resource, &image)
+            || !admitted_architecture(engine, resource, image)
         {
             return Err(error(
                 "graph_image",
@@ -5057,7 +5176,7 @@ fn verify_images(
             );
         }
         if private_services.contains(&resource.key) || file_owners.contains(&resource.key) {
-            resolve_named_user(engine, &image, configs, &resource.key)?;
+            resolve_named_user(engine, image, configs, &resource.key)?;
         }
         if private_services.contains(&resource.key) {
             refusals.check(

@@ -864,6 +864,7 @@ impl Publishers {
         deadline: Instant,
     ) -> Result<(), CandidateError> {
         signals.unwatch_child(&self.children.get(index).ok_or_else(refused)?.child)?;
+        let started = Instant::now();
         loop {
             if self
                 .children
@@ -880,7 +881,7 @@ impl Publishers {
             if Instant::now() >= deadline {
                 return Err(refused());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(published_poll_delay(started));
         }
     }
 
@@ -899,6 +900,7 @@ impl Publishers {
         for owned in &self.children {
             signals.unwatch_child(&owned.child)?;
         }
+        let started = Instant::now();
         loop {
             let mut all = true;
             for owned in &mut self.children {
@@ -911,7 +913,7 @@ impl Publishers {
             if Instant::now() >= deadline {
                 return Err(refused());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(published_poll_delay(started));
         }
     }
 }

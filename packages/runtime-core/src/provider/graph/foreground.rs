@@ -273,19 +273,38 @@ pub fn restore_selection(candidate: &Candidate, run: &str) -> Result<Value, Cand
         return Err(refused());
     }
     super::cleanup_enrollment::retention(&root, &receipt)?;
-    for resource in receipt.resources.values() {
-        let observed = super::inspect_resource(&engine, &receipt, resource)?;
-        if resource.kind == super::Kind::Volume {
-            // A never-created (`reserved`) volume must be absent; settled data present.
-            // A not-yet-selected shared dependency cache may already exist.
-            let retained = super::plan_reconcile::retained_volume(resource);
-            if (retained && observed.is_none())
-                || (!retained && resource.cache.is_none() && observed.is_some())
-            {
+    let resources: Vec<&super::Resource> = receipt.resources.values().collect();
+    for chunk in resources.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Value>, CandidateError>> = if chunk.len() == 1 {
+            vec![super::inspect_resource(&engine, &receipt, chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|resource| {
+                        scope.spawn(|| super::inspect_resource(&engine, &receipt, resource))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or_else(|_| Err(refused())))
+                    .collect()
+            })
+        };
+        for (resource, outcome) in chunk.iter().zip(inspected) {
+            let observed = outcome?;
+            if resource.kind == super::Kind::Volume {
+                // A never-created (`reserved`) volume must be absent; settled data present.
+                // A not-yet-selected shared dependency cache may already exist.
+                let retained = super::plan_reconcile::retained_volume(resource);
+                if (retained && observed.is_none())
+                    || (!retained && resource.cache.is_none() && observed.is_some())
+                {
+                    return Err(refused());
+                }
+            } else if resource.phase != "absent" || observed.is_some() {
                 return Err(refused());
             }
-        } else if resource.phase != "absent" || observed.is_some() {
-            return Err(refused());
         }
     }
     #[cfg(target_os = "macos")]
@@ -318,9 +337,8 @@ fn serve_input<'a>(
     if options.routing_enrolled != !route_slots.is_empty() {
         return Err(refused());
     }
-    let input = managed;
-    let (managed, files) = (input.values, input.files);
-    if let Some((compose, _)) = normalized {
+    let (managed, files) = (managed.values, managed.files);
+    let compiled_normalized = if let Some((compose, _)) = normalized {
         let compiled = super::compile_normalized_inputs(
             candidate,
             &super::NormalizedRunOptions {
@@ -336,11 +354,15 @@ fn serve_input<'a>(
         // verified the actual input and its binding to the source file.
         runtime.extension_input =
             super::extend::Input::read(compose, &compiled.executable.review.plan).ok();
-    } else if !managed.is_empty() || !files.is_empty() {
-        // Refuse invalid scoped ownership or payload before publishing an owner.
-        // Runtime admission compiles again to detect intervening project changes.
-        super::compile_environment_inputs_until(candidate, &options, managed, files, deadline)?;
-    }
+        Some(compiled)
+    } else {
+        if !managed.is_empty() || !files.is_empty() {
+            // Refuse invalid scoped ownership or payload before publishing an owner.
+            // Runtime admission compiles again to detect intervening project changes.
+            super::compile_environment_inputs_until(candidate, &options, managed, files, deadline)?;
+        }
+        None
+    };
     let run_id = options.run_id.to_owned();
     let fresh_generation = normalized.and_then(|(_, generation)| generation);
     let mut publication = if fresh_generation.is_some() {
@@ -387,40 +409,43 @@ fn serve_input<'a>(
         runtime.early_publications =
             Some(publishers::EarlyPublications::new(route_slots, deadline));
     }
-    let attempt = if let Some((compose, Some(generation))) = normalized {
-        super::restore::restore_normalized_foreground(
-            candidate,
-            super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            input,
-            deadline,
-            &mut runtime,
-            generation,
-            &|| publication.verify(),
-        )
-    } else if let Some((compose, _)) = normalized {
-        super::run_normalized_with_host_dependencies_until(
-            candidate,
-            super::NormalizedRunOptions {
-                run: redelivery::options(&options),
-                compose,
-            },
-            &mut runtime,
-            managed,
-            files,
-            deadline,
-        )
-    } else {
-        super::run_with_host_dependencies_until(
+    let attempt = match (normalized, compiled_normalized) {
+        (Some((compose, Some(generation))), Some(compiled)) => {
+            super::restore::restore_normalized_foreground_compiled(
+                candidate,
+                super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                compiled,
+                files,
+                deadline,
+                &mut runtime,
+                generation,
+                &|| publication.verify(),
+            )
+        }
+        (Some((compose, None)), Some(compiled)) => {
+            super::normalized::run_normalized_with_host_dependencies_compiled(
+                candidate,
+                super::NormalizedRunOptions {
+                    run: redelivery::options(&options),
+                    compose,
+                },
+                compiled,
+                &mut runtime,
+                files,
+                deadline,
+            )
+        }
+        _ => super::run_with_host_dependencies_until(
             candidate,
             redelivery::options(&options),
             &mut runtime,
             managed,
             files,
             deadline,
-        )
+        ),
     };
     runtime.set_startup_cancellation(None);
     runtime.set_startup_requests(None);

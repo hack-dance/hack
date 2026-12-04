@@ -56,6 +56,47 @@ pub(super) struct ServiceInputs {
 }
 
 impl HackApp {
+    /// The Services tab's Edit service and Edit route (c17): Config ›
+    /// Services and routes with that row expanded and its Image (or Route
+    /// host) focused. The Services tab never edits in place, so there is one
+    /// editor.
+    pub(crate) fn edit_service_in_config(
+        &mut self,
+        service: String,
+        route: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_tab(super::TAB, cx);
+        // The row belongs to the selected instance: edit that checkout's
+        // config even if Viewing as last chose another.
+        if let Some((root, _)) = self.selected_root()
+            && self.config_root().as_ref() != Some(&root)
+            && let Some((_, choice)) = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == root)
+                .cloned()
+        {
+            self.select_config_target(choice, cx);
+        }
+        // A file opened read-only from Files gives way to the config Hack
+        // reads, opened again (not just un-flagged).
+        if self.config.viewing.is_some() {
+            self.close_viewed(cx);
+        }
+        let pane = &mut self.config;
+        pane.convert = super::convert::Flow::Closed;
+        pane.section = super::Section::Services;
+        pane.mode = super::Mode::Form;
+        if pane.expanded_service.as_deref() != Some(service.as_str()) {
+            pane.service_inputs = None;
+        }
+        pane.expanded_service = Some(service);
+        pane.focus_service = Some(route);
+        cx.notify();
+    }
+
     fn service_rows(&self) -> Option<(Node, Vec<Row>)> {
         let root = self.config.buffer()?.tree()?.ok()?;
         let rows = services::read(&root);
@@ -289,6 +330,18 @@ impl HackApp {
             Some(row) if services::editable(row) && !read_only => {
                 let row = row.clone();
                 self.service_inputs(&row, window, cx);
+                // Edit service / Edit route from the Services tab: focus
+                // the field it asked for, once the row's inputs exist.
+                if let Some(route) = self.config.focus_service.take()
+                    && let Some(inputs) = &self.config.service_inputs
+                {
+                    let state = if route {
+                        inputs.hostname.clone()
+                    } else {
+                        inputs.image.clone()
+                    };
+                    state.update(cx, |state, cx| state.focus(window, cx));
+                }
             }
             _ => self.config.service_inputs = None,
         }

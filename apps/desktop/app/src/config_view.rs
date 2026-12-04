@@ -205,6 +205,9 @@ pub(crate) struct ConfigPane {
     /// The service row expanded in Services and routes, by name.
     expanded_service: Option<String>,
     service_inputs: Option<services::ServiceInputs>,
+    /// Focus the expanded service's Route host (`true`) or Image once its
+    /// inputs exist: Edit route or Edit service from the Services tab.
+    focus_service: Option<bool>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -224,6 +227,12 @@ impl ConfigPane {
             buffers,
             ..Self::default()
         };
+    }
+
+    /// Services and routes shows `name` expanded (Edit service).
+    #[cfg(feature = "screenshots")]
+    pub(crate) fn edits_service(&self, name: &str) -> bool {
+        self.section == Section::Services && self.expanded_service.as_deref() == Some(name)
     }
 
     pub(crate) fn is_global(&self) -> bool {

@@ -82,6 +82,12 @@ import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import {
+  assertNativeAuthoredStartTimeoutWithinCap,
+  nativeStartTimeoutEnvWins,
+  readNativeStartTimeoutSeconds,
+  resolveNativeAuthoredStartupTimeoutMs,
+} from "./native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
@@ -89,6 +95,7 @@ import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
   nativeDetachedOwnerArgs,
+  nativeDetachedUpKeepsHookOutput,
   nativeDetachedUpPrestart,
   nativeDetachedUpReady,
   startNativeDetachedUp,
@@ -776,6 +783,10 @@ type RunnerInput = {
 type LifecycleInput = RunnerInput & {
   readonly scope: NativeAuthoredProjectRunScope;
   readonly startupTimeoutMs: number;
+  /** Restart's stop half: always the host budget, never the project's start deadline. */
+  readonly stopTimeoutMs: number;
+  /** See `expectedStartTimeoutSeconds` on the authored start. */
+  readonly expectedStartTimeoutSeconds: number | null | undefined;
   readonly signal: AbortSignal;
   readonly forceSignal: AbortSignal;
 };
@@ -1139,6 +1150,9 @@ function startupSelection(
     },
     httpsPort: nativeHttpsPort(input.env),
     startupTimeoutMs: input.startupTimeoutMs,
+    ...(input.expectedStartTimeoutSeconds === undefined
+      ? {}
+      : { expectedStartTimeoutSeconds: input.expectedStartTimeoutSeconds }),
     signal: input.signal,
     forceSignal: input.forceSignal,
     onHookDiagnostic: (event) => {
@@ -1184,6 +1198,7 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   try {
     return await restartNativeAuthoredProject({
       ...startupSelection(input, envFingerprints),
+      stopTimeoutMs: input.stopTimeoutMs,
       onStopped: () => {
         // The stopped run's record is stale; a failed start leaves none.
         envFingerprints.drop();
@@ -1200,16 +1215,63 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   }
 }
 
+/**
+ * The lifecycle budget. Start and restart honour the project's
+ * `native.startTimeoutSeconds` as their whole-start deadline when
+ * `HACK_COMPOSE_STARTUP_TIMEOUT_MS` is not set (HACK-2854); stop and recovery
+ * keep the host budget, and status its fixed read bound.
+ */
+async function authoredBudgets(
+  input: RunnerInput,
+  mode: Exclude<Mode, "exec" | "run" | "logs">
+): Promise<{
+  readonly startupTimeoutMs: number;
+  readonly stopTimeoutMs: number;
+  readonly expectedStartTimeoutSeconds: number | null | undefined;
+}> {
+  if (mode === "status") {
+    return {
+      startupTimeoutMs: 15_000,
+      stopTimeoutMs: 15_000,
+      expectedStartTimeoutSeconds: undefined,
+    };
+  }
+  const host = resolveComposeStartupTimeoutMs({ env: input.env });
+  if (
+    (mode !== "start" && mode !== "restart") ||
+    nativeStartTimeoutEnvWins(input.env)
+  ) {
+    return {
+      startupTimeoutMs: host,
+      stopTimeoutMs: host,
+      expectedStartTimeoutSeconds: undefined,
+    };
+  }
+  const projectSeconds = await readNativeStartTimeoutSeconds(input.projectRoot);
+  return {
+    startupTimeoutMs: resolveNativeAuthoredStartupTimeoutMs({
+      env: input.env,
+      projectSeconds,
+    }),
+    stopTimeoutMs: host,
+    expectedStartTimeoutSeconds: projectSeconds ?? null,
+  };
+}
+
 /** Two-stage cancellation and the bounded startup budget shared by the lifecycle modes. */
 async function runAuthoredLifecycle(
   input: RunnerInput,
   mode: Exclude<Mode, "exec" | "run" | "logs">,
   action: (lifecycle: LifecycleInput) => Promise<number>
 ): Promise<number> {
-  const startupTimeoutMs =
-    mode === "status"
-      ? 15_000
-      : resolveComposeStartupTimeoutMs({ env: input.env });
+  // In a detached owner, a budget refusal (the 300 s cap) crosses to the
+  // launcher as the foreground would print it; the phase stays open on a
+  // refusal so the owner's failure handler can send it (HACK-2854).
+  const prestartWasOpen = nativeDetachedUpKeepsHookOutput();
+  nativeDetachedUpPrestart(true);
+  const budgets = await authoredBudgets(input, mode);
+  nativeDetachedUpPrestart(prestartWasOpen);
+  const startupTimeoutMs = budgets.startupTimeoutMs;
   if (startupTimeoutMs > 300_000) {
     throw new CliUsageError(
       "Native authored startup supports at most 300000 milliseconds (HACK_COMPOSE_STARTUP_TIMEOUT_MS)."
@@ -1244,7 +1306,7 @@ async function runAuthoredLifecycle(
     return await action({
       ...input,
       scope,
-      startupTimeoutMs,
+      ...budgets,
       signal: controller.signal,
       forceSignal: forceController.signal,
     });
@@ -1448,6 +1510,8 @@ export async function tryNativeAuthoredCommand(
       authored: true,
     };
     if ((await loadNativeAuthoredProjectRun(scope))?.record.detached) {
+      // The detached owner's output is not shown: refuse the cap here.
+      await assertNativeAuthoredStartTimeoutWithinCap({ projectRoot, env });
       return await startNativeDetachedUp({
         action: "restart",
         cwd: options.cwd,

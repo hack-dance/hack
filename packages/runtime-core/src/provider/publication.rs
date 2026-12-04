@@ -856,7 +856,10 @@ fn read_socket_receipt(
         return Err(error());
     }
     let mut bytes = Vec::new();
-    (&file).take(257).read_to_end(&mut bytes).map_err(state::io)?;
+    (&file)
+        .take(257)
+        .read_to_end(&mut bytes)
+        .map_err(state::io)?;
     let after = file.metadata().map_err(state::io)?;
     if bytes.len() as u64 != m.len()
         || FileFingerprint::from_metadata(&after) != FileFingerprint::from_metadata(&m)
@@ -1530,7 +1533,8 @@ fn verify_staged_binary_with_cache(
         let current_fp = fs::symlink_metadata(&e.process.executable)
             .ok()
             .map(|current| FileFingerprint::from_metadata(&current));
-        if current_fp == Some(opened_fp) && read_started.is_some_and(|t| opened_fp.settled_before(t))
+        if current_fp == Some(opened_fp)
+            && read_started.is_some_and(|t| opened_fp.settled_before(t))
         {
             if cache.verified_binaries.len() >= MAX_CACHED_BINARIES {
                 cache.verified_binaries.clear();
@@ -1987,8 +1991,7 @@ fn lookup_hostname_cached_inner(
     let now = cache.now_nanos();
     let owner_unchanged = owner_fp_before.is_some_and(|before| {
         cache.owner.as_ref().is_some_and(|cached| {
-            cached.owner_fp == before
-                && verify_cached_owner(c, cached, now, uid).ok() == Some(true)
+            cached.owner_fp == before && verify_cached_owner(c, cached, now, uid).ok() == Some(true)
         })
     });
     let state_unchanged = state_fp_before.is_some_and(|before| {

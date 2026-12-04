@@ -439,7 +439,10 @@ impl FifoWatch {
         Self::new_with_reader(input, Box::new(raw_fifo_read))
     }
 
-    fn new_with_reader(input: libc::c_int, mut read_fn: FifoReadFn) -> Result<Self, CandidateError> {
+    fn new_with_reader(
+        input: libc::c_int,
+        mut read_fn: FifoReadFn,
+    ) -> Result<Self, CandidateError> {
         use std::os::fd::{FromRawFd, OwnedFd};
         use std::sync::{
             Arc,
@@ -542,8 +545,7 @@ impl FifoWatch {
 #[cfg(any(target_os = "macos", test))]
 impl Drop for FifoWatch {
     fn drop(&mut self) {
-        self.stop
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1047,7 +1049,9 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         stream
-            .write_all(b"GET /lookup?hostname=still-alive.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n")
+            .write_all(
+                b"GET /lookup?hostname=still-alive.demo.hack HTTP/1.1\r\nHost: local\r\n\r\n",
+            )
             .unwrap();
         let mut reply = String::new();
         let _ = stream.read_to_string(&mut reply);

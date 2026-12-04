@@ -834,7 +834,10 @@ impl Publishers {
             &mut BTreeMap<String, String>,
             &BTreeSet<String>,
         ) -> Result<bool, CandidateError>,
-        mut changed_publications: impl FnMut() -> Result<(Vec<graph::bridges::Rebind>, bool), CandidateError>,
+        mut changed_publications: impl FnMut() -> Result<
+            (Vec<graph::bridges::Rebind>, bool),
+            CandidateError,
+        >,
         mut apply_rebind: impl FnMut(
             &mut Self,
             usize,

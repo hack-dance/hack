@@ -73,6 +73,9 @@ export const HACK_ERROR_CODES = [
   "E_CANCELLED",
   "E_LIFECYCLE_FAILED",
   "E_ENV_KEY_MISSING",
+  // A winning env entry is an external secret reference that this command
+  // cannot resolve (HACK-2882).
+  "E_ENV_SOURCE_UNAVAILABLE",
   "E_ENV_TOO_LARGE",
   "E_PERMISSION",
   "E_NO_SPACE",

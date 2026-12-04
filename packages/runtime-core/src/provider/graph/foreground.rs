@@ -513,7 +513,7 @@ fn serve_input<'a>(
         let mut supervise_restarts = receipt.resources.values().any(|r| {
             r.restart_policy.is_some() && (r.routing.is_some() || !r.loopback_ports.is_empty())
         });
-        let mut restart_tick = Instant::now() + Duration::from_secs(1);
+        let mut restart_poll = RestartPollBackoff::new(Instant::now());
         let mut automatic = dependency_refresh::AutomaticRefresh::default();
         let mut watches = dependency_refresh::ListenerWatches::default();
         if watches.sync(&signals, &runtime) {
@@ -522,10 +522,11 @@ fn serve_input<'a>(
         loop {
             if queued.is_none() {
                 let mut wake = if supervise_restarts {
+                    let restart_due = restart_poll.deadline();
                     Some(
                         automatic
                             .deadline()
-                            .map_or(restart_tick, |due| due.min(restart_tick)),
+                            .map_or(restart_due, |due| due.min(restart_due)),
                     )
                 } else {
                     automatic.deadline()
@@ -543,6 +544,7 @@ fn serve_input<'a>(
                         // authenticated down control available. A dead publisher
                         // is not authority to replace it or replay guest work.
                         publishers.reap_exited(candidate)?;
+                        restart_poll.reset(Instant::now());
                     }
                     // A watched refreshable listener exited: a stale notice
                     // without traffic. Its replacement may still be starting.
@@ -553,10 +555,10 @@ fn serve_input<'a>(
             if publishers.has_pending_reap() {
                 publishers.reap_exited(candidate)?;
             }
-            if queued.is_none() && supervise_restarts && Instant::now() >= restart_tick {
+            if queued.is_none() && supervise_restarts && restart_poll.is_due(Instant::now()) {
                 publication.verify()?;
-                publishers.supervise_restarts(candidate, &receipt.run, &signals)?;
-                restart_tick = Instant::now() + Duration::from_secs(1);
+                let activity = publishers.supervise_restarts(candidate, &receipt.run, &signals)?;
+                restart_poll.record_tick(Instant::now(), activity);
             }
             if queued.is_none() && runtime.drain_dependency_notifications()? {
                 // Authenticated traffic reports drift once; there is no idle scan.
@@ -627,6 +629,7 @@ fn serve_input<'a>(
                     Ok(value) => {
                         // An added route or port may introduce the first restart-supervised service.
                         supervise_restarts = true;
+                        restart_poll.reset(Instant::now());
                         if has_routes {
                             // The frontend may have started this graph without
                             // HTTPS. It can now acquire an ingress lease on the
@@ -729,6 +732,7 @@ fn serve_input<'a>(
                 let response = match restored {
                     Ok(restored) => {
                         restore_recovery_error = None;
+                        restart_poll.reset(Instant::now());
                         json!({"ok":true,"run":restored.run,"phase":restored.phase,"plan":restored.plan_id,"generation":redelivery::generation(&restored)?,"receipt":restored})
                     }
                     Err(error) => {
@@ -1129,4 +1133,310 @@ pub fn restore_request(
         return Err(refused());
     }
     Ok(response)
+}
+
+const RESTART_POLL_MIN: Duration = Duration::from_secs(1);
+const RESTART_POLL_MAX: Duration = Duration::from_secs(15);
+const RESTART_POLL_FAST_TICKS: u32 = 2;
+
+/// Adaptive restart supervision schedule for the foreground owner loop.
+///
+/// Stays at [`RESTART_POLL_MIN`] for the first [`RESTART_POLL_FAST_TICKS`] steady
+/// checks after startup or any lifecycle/publisher event so immediate post-start
+/// restarts are rebound promptly, then doubles up to [`RESTART_POLL_MAX`] while
+/// the graph stays steady so idle graphs do not wake at 1 Hz forever.
+struct RestartPollBackoff {
+    interval: Duration,
+    steady_ticks: u32,
+    next_tick: Instant,
+}
+
+impl RestartPollBackoff {
+    fn new(now: Instant) -> Self {
+        Self {
+            interval: RESTART_POLL_MIN,
+            steady_ticks: 0,
+            next_tick: now + RESTART_POLL_MIN,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        self.next_tick
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        now >= self.next_tick
+    }
+
+    fn reset(&mut self, now: Instant) {
+        self.interval = RESTART_POLL_MIN;
+        self.steady_ticks = 0;
+        self.next_tick = now + RESTART_POLL_MIN;
+    }
+
+    fn record_tick(&mut self, now: Instant, activity_observed: bool) {
+        if activity_observed {
+            self.reset(now);
+            return;
+        }
+        self.steady_ticks = self.steady_ticks.saturating_add(1);
+        if self.steady_ticks >= RESTART_POLL_FAST_TICKS {
+            self.interval = self.interval.saturating_mul(2).min(RESTART_POLL_MAX);
+        }
+        self.next_tick = now + self.interval;
+    }
+}
+
+#[cfg(test)]
+mod restart_poll_tests {
+    use super::*;
+
+    #[test]
+    fn restart_poll_backs_off_when_steady_and_resets_immediately_on_activity() {
+        let mut now = Instant::now();
+        let mut poll = RestartPollBackoff::new(now);
+        assert!(!poll.is_due(now));
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+
+        let mut intervals = Vec::new();
+        for _ in 0..7 {
+            now = poll.deadline();
+            assert!(poll.is_due(now));
+            poll.record_tick(now, false);
+            intervals.push(poll.deadline() - now);
+        }
+        assert_eq!(
+            intervals,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ]
+        );
+
+        // Observed restart/publisher activity resets immediately to 1s.
+        now = poll.deadline();
+        poll.record_tick(now, true);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+
+        // Explicit reset (e.g. publisher exit, extend, restore) also restores 1s.
+        now = poll.deadline();
+        poll.record_tick(now, false);
+        now = poll.deadline();
+        poll.record_tick(now, false);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(2));
+        poll.reset(now);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn idle_https_only_restart_resets_backoff_through_probe_recovery_and_rebind() {
+        use crate::provider::engine::ConnectionMode;
+        use std::net::Ipv4Addr;
+
+        // An HTTPS-only graph has no loopback TCP ports, so port_status() stays
+        // empty across both probe recovery and route rebind.
+        let run = "a".repeat(32);
+        let reservation = "b".repeat(32);
+        let mut publishers = publishers::Publishers::default();
+        publishers.push_https_child_for_test(&run, &reservation, "web", vec!["web.hack".into()]);
+        struct Cleanup<'a>(&'a mut publishers::Publishers);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.cleanup_test_children();
+            }
+        }
+        let guard = Cleanup(&mut publishers);
+        assert!(guard.0.port_status().is_empty());
+
+        let mut now = Instant::now();
+        let mut poll = RestartPollBackoff::new(now);
+
+        // Advance steady ticks to the 15s idle cap through production supervise_restarts_with.
+        for _ in 0..6 {
+            now = poll.deadline();
+            let active = guard
+                .0
+                .supervise_restarts_with(
+                    &run,
+                    |_| Ok(()),
+                    |generations, excluded| {
+                        generations
+                            .entry("web".to_string())
+                            .or_insert_with(|| "gen-1".to_string());
+                        super::super::bridges::probe_tick(
+                            false,
+                            generations,
+                            excluded,
+                            |_| Ok(()),
+                            |_| Ok(BTreeMap::from([("web".into(), "gen-1".into())])),
+                            |_, _, _| panic!("steady tick must not rearm"),
+                        )
+                    },
+                    || Ok((Vec::new(), false)),
+                    |_, _, _| panic!("steady tick must not rebind"),
+                )
+                .unwrap();
+            assert!(!active);
+            assert!(guard.0.port_status().is_empty());
+            poll.record_tick(now, active);
+        }
+        assert_eq!(poll.deadline() - now, RESTART_POLL_MAX);
+
+        // Container restarts to gen-2 while allocation lease is briefly busy:
+        // supervise_restarts_with reports deferral activity and resets to 1s.
+        now = poll.deadline();
+        let deferred_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |mode| match mode {
+                            ConnectionMode::Cleanup => Ok(()),
+                            ConnectionMode::Allocation => {
+                                Err(CandidateError::new("provider_busy", "busy"))
+                            }
+                        },
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("busy allocation must not rearm"),
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("deferred tick must not rebind"),
+            )
+            .unwrap();
+        assert!(deferred_activity);
+        assert!(guard.0.port_status().is_empty());
+        poll.record_tick(now, deferred_activity);
+        assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
+
+        // Next 1s tick rearms the HTTP probe for gen-2: port_status() is still
+        // empty, yet probe recovery resets the interval to 1s so the subsequent
+        // HTTPS-only rebind runs on the next 1s tick instead of at the 15s cap.
+        now = poll.deadline();
+        let mut rearmed = Vec::new();
+        let probe_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, service, expected| {
+                            rearmed.push((service.to_string(), expected.to_string()));
+                            Ok(true)
+                        },
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("probe tick has no changed publication yet"),
+            )
+            .unwrap();
+        assert!(probe_activity);
+        assert_eq!(rearmed, vec![("web".into(), "gen-2".into())]);
+        assert!(guard.0.port_status().is_empty());
+        poll.record_tick(now, probe_activity);
+        assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
+
+        // Next 1s tick sees no further probe change, then observes a changed
+        // HTTPS-only route assignment (loopback_port: None, so port_status()
+        // stays empty): production supervise_restarts_with itself reports
+        // activity = true and invokes the rebind path, keeping the poll at 1s.
+        now = poll.deadline();
+        let https_rebind = super::super::bridges::Rebind {
+            slot: 0,
+            previous: super::super::bridges::Assignment {
+                reservation: reservation.clone(),
+                run: run.clone(),
+                service: "web".into(),
+                generation: "gen-1".into(),
+                container_id: "c".repeat(64),
+                network_id: "d".repeat(64),
+                boot_id: "boot-1".into(),
+                phase: "running".into(),
+                relay: None,
+                loopback_port: None,
+            },
+            endpoint: super::super::endpoints::GuestEndpoint {
+                generation: "gen-2".into(),
+                container_id: "c".repeat(64),
+                network_id: "d".repeat(64),
+                address: Ipv4Addr::new(10, 88, 0, 2),
+                port: 3000,
+                scope: "guest-network",
+                reachability: "guest-bridge",
+            },
+        };
+        let mut rebound_reservations = Vec::new();
+        let rebind_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("already rearmed"),
+                    )
+                },
+                || Ok((vec![https_rebind.clone()], false)),
+                |_, index, selected| {
+                    assert_eq!(index, 0);
+                    rebound_reservations.push(selected.previous.reservation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(rebind_activity);
+        assert_eq!(rebound_reservations, vec![reservation]);
+        assert!(guard.0.port_status().is_empty());
+        poll.record_tick(now, rebind_activity);
+        assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
+
+        // Steady ticks after rebind return false and resume backoff.
+        now = poll.deadline();
+        let steady_after = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("steady after rebind"),
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("no rebind when steady"),
+            )
+            .unwrap();
+        assert!(!steady_after);
+        poll.record_tick(now, steady_after);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(1));
+        now = poll.deadline();
+        poll.record_tick(now, false);
+        assert_eq!(poll.deadline() - now, Duration::from_secs(2));
+    }
 }

@@ -24,7 +24,7 @@ description: >
 ## Operating rules
 
 - Prefer `hack` over raw `docker` / `docker compose` for project workflows.
-- Do not start/stop services from Docker Desktop UI for `hack`-managed projects.
+- Do not start or stop a `hack`-managed project's containers from Docker Desktop or another container UI. Projects on the native engine do not use Docker.
 - Treat `.hack/.internal` and `.hack/.branch` as hack-managed artifacts; do not hand-edit generated files there.
 - Use `--json` for machine-readable output when available; `hack up/down/restart/doctor --json` emit an `{ok, data | error: {code, message}}` envelope with stable E_* error codes.
 - When the exit status matters, do not pipe `hack` output through `| tail` or `| grep`: the pipeline reports the filter's status, and filtered text can hide failures. Check the `hack` exit status or `--json` envelope first, and use finite reads such as `hack logs --no-follow --tail 100`.

@@ -1,0 +1,94 @@
+name: Publish Dev Container Feature
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: "Exact git commit SHA to test and publish"
+        type: string
+        required: true
+      push:
+        description: "Publish Feature OCI artifact to GHCR after tests pass"
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Optional git ref or commit SHA (defaults to workflow ref SHA)"
+        type: string
+        required: false
+      push:
+        description: "Publish Feature OCI artifact to GHCR (leave false for test-only dry run)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout exact revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Test Dev Container Feature
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          npx --yes @devcontainers/cli features test \
+            --features hack \
+            --base-image mcr.microsoft.com/devcontainers/base:ubuntu-24.04 \
+            devcontainer
+
+      - name: Login to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish Dev Container Feature to GHCR
+        if: ${{ inputs.push }}
+        env:
+          GHCR_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$GHCR_OWNER" | tr '[:upper:]' '[:lower:]')
+          # Use a 3-segment namespace (<owner>/hack/features) so the Feature
+          # collection index (<owner>/hack/features:latest) never collides with
+          # the container image tag (<owner>/hack:latest).
+          npx --yes @devcontainers/cli features publish devcontainer/src \
+            --registry ghcr.io \
+            --namespace "${owner}/hack/features"
+
+      - name: Summary
+        env:
+          GHCR_OWNER: ${{ github.repository_owner }}
+          SHOULD_PUSH: ${{ inputs.push }}
+        run: |
+          owner=$(printf '%s' "$GHCR_OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            if [ "$SHOULD_PUSH" = "true" ]; then
+              echo "### Hack Dev Container Feature Published"
+            else
+              echo "### Hack Dev Container Feature Tested (Dry Run — Not Pushed)"
+            fi
+            echo ""
+            echo "- Feature reference: \`ghcr.io/${owner}/hack/features/hack:1\`"
+            echo "- Collection namespace: \`ghcr.io/${owner}/hack/features\`"
+          } >> "$GITHUB_STEP_SUMMARY"

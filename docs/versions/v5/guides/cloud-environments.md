@@ -15,6 +15,21 @@ Docker Compose v2. Stable releases publish Linux x86_64 and arm64 archives;
 command. The runs recorded below used a `hack` built from source before those
 archives were published, and have not been repeated with them.
 
+## Container images and Dev Container Feature
+
+v5 publishes multi-arch (`linux/amd64`, `linux/arm64`) OCI artifacts from
+releases:
+
+| Artifact | Prerelease tag (`next`) | Stable tag (v5.0.0+) | What is inside |
+| --- | --- | --- | --- |
+| Runtime image | `ghcr.io/hack-dance/hack:next` (and `hackdance/hack:next`) | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
+| Slim image | `ghcr.io/hack-dance/hack:next-slim` (and `hackdance/hack:next-slim`) | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
+| Dev Container Feature | `ghcr.io/hack-dance/hack/features/hack:1` (`"version": "next"`) | `"version": "latest"` or `"5.x"` | Checksum-verified `hack` install for glibc Linux (`x86_64`, `arm64`) dev containers. |
+
+Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote
+image. Use `:next` / `:next-slim` (or pin a specific `5.0.0-next.N` tag) for v5
+prereleases.
+
 ## Pick your environment
 
 Each page says at the top whether it was run, when, and with which build.

@@ -19,46 +19,38 @@
 
 ## Files to commit
 
-`.devcontainer/devcontainer.json`:
+`.devcontainer/devcontainer.json` — add the Hack Dev Container Feature
+(`ghcr.io/hack-dance/hack/features/hack:1`) alongside `docker-in-docker`:
 
 ```json
 {
   "name": "hack project",
   "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
-    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+    "ghcr.io/hack-dance/hack/features/hack:1": { "version": "next" }
   },
   "remoteUser": "vscode",
   "containerEnv": {
     "HACK_NO_INTERACTIVE": "1"
   },
-  "remoteEnv": {
-    "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.hack/bin"
-  },
-  "onCreateCommand": "sh .devcontainer/install-hack.sh",
   "postStartCommand": "hack config set --global proxy.bind_address 127.0.0.1 && hack global install --no-interactive && hack up --detach --no-interactive --json"
 }
 ```
 
 The `docker-in-docker` feature gives the container its own Docker Engine and
-Compose. `postStartCommand` runs on every start, so the project comes back
-after a stop.
-
-`.devcontainer/install-hack.sh` installs `hack` with the release installer
-into `~/.hack/bin`, which `remoteEnv` adds to `PATH`. The release archive
-includes `hack-lifecycle-supervisor`. A project with lifecycle processes also
-needs `tmux` (see
+Compose. The Hack Feature verifies release checksums and installs `hack`,
+`hack-lifecycle-supervisor`, and `hack-config-compiler` into `/usr/local/bin`
+without running `hack global install` during image build (`"version": "next"`
+during v5 prereleases; switch to `"latest"` or `"5.x"` once v5.0.0 ships).
+`postStartCommand` runs on every start, so the project comes back after a stop.
+A project with lifecycle processes also needs `tmux` (see
 [Any Linux machine with Docker](cloud-linux-docker.md#what-you-need)).
 
-```sh
-#!/bin/sh
-set -eu
-curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | HACK_INSTALL_NONINTERACTIVE=1 bash
-"$HOME/.hack/bin/hack" --version
-```
-
-The installer also runs `hack global install` once, with the proxy on every
-interface; `postStartCommand` moves it to loopback.
+If you prefer a prebuilt base image instead of a Feature, use
+`"image": "ghcr.io/hack-dance/hack:next"` (`:latest` at v5.0.0), which already
+includes `hack`, Docker CLI, Compose v2, and `tmux`, paired with
+`docker-in-docker` or `docker-outside-of-docker`.
 
 The key is not in the file. In Codespaces, add `HACK_ENV_SECRET_KEY` as a
 Codespaces secret for the repository (**Settings → Secrets and variables →
@@ -66,8 +58,8 @@ Codespaces → New repository secret**); Codespaces gives it to the container's
 processes, including `postStartCommand`. Locally, the Dev Container CLI does the
 same with `--secrets-file`, a JSON file such as
 `{"HACK_ENV_SECRET_KEY": "..."}` kept outside the repository with mode 0600.
-`devcontainer up` runs the checkout's `onCreateCommand`, `postStartCommand`
-and install script with that key, so pass `--secrets-file`
+`devcontainer up` runs the checkout's lifecycle hooks (such as
+`postStartCommand`) with that key, so pass `--secrets-file`
 only for a checkout you have reviewed (a contributor's branch can change those
 files to send the key out). Codespaces does not give repository secrets to a
 codespace created from a pull request branch in a fork (see GitHub's
@@ -107,10 +99,12 @@ and the key did not appear in the CLI's output.
 - **Persistence.** The `docker-in-docker` feature keeps Docker's data
   (`/var/lib/docker`: images, volumes, stopped containers) in a Docker volume,
   so it survives a stop and a rebuild. A rebuild replaces the container's own
-  filesystem and runs `onCreateCommand` again.
+  filesystem and reinstalls configured Features.
 
 ## What does not work yet
 
-- The release installer has not been run in a dev container; the verified
-  run used a `hack` built from source.
+- The Hack Dev Container Feature (`"version": "next"`) has been tested locally
+  with `@devcontainers/cli features test`, while the earlier full
+  `devcontainer up` project run used a `hack` built from source. Stable
+  `"version": "latest"` / `"5.x"` becomes usable once `v5.0.0` ships.
 - Browser preview through forwarded ports (see Addresses).

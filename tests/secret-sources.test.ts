@@ -58,6 +58,9 @@ async function script(path: string, body: string): Promise<string> {
     path,
     [
       "#!/bin/sh",
+      // The script finds its own tools. The PATH the lookup searches holds
+      // this file's directory and nothing else; see `env` below.
+      "PATH=/usr/bin:/bin; export PATH",
       // One line per call: the working directory, then each argument on its own line.
       `{ printf 'cwd=%s\\n' "$PWD"; for a in "$@"; do printf 'arg=%s\\n' "$a"; done; printf 'end\\n'; } >> "${calls}"`,
       body,
@@ -72,8 +75,14 @@ async function fakeOp(body: string): Promise<string> {
   return await script(join(bin, "op"), body);
 }
 
+/**
+ * The environment every lookup in this file searches. Its PATH is the test's
+ * own directory only, never a system directory: on a machine where the real
+ * 1Password program is installed in one, a lookup that fell through to it
+ * would run it. No test here may be able to reach a real `op`.
+ */
 function env(extra: Record<string, string | undefined> = {}) {
-  return { PATH: `${bin}:/usr/bin:/bin`, ...extra };
+  return { PATH: bin, ...extra };
 }
 
 function context(

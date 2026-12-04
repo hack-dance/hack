@@ -4491,6 +4491,7 @@ fn remove_owned_resources_parallel_verified(
     )
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn remove_owned_resources_parallel(
     engine: &Engine<'_>,
     receipt: &Receipt,

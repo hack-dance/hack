@@ -25,6 +25,7 @@ pub mod json;
 pub mod lifecycle;
 pub mod patch;
 pub mod sections;
+pub mod services;
 pub mod settings;
 pub mod validate;
 

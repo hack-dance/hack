@@ -46,6 +46,7 @@ mod lifecycle;
 mod overview;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
+mod services;
 mod settings;
 
 pub(crate) const TAB: usize = 7;
@@ -185,6 +186,9 @@ pub(crate) struct ConfigPane {
     settings_scroll: gpui_kit::ScrollHandle,
     /// The global `sessions.mux`, for "Overrides global".
     global_mux: settings::GlobalMux,
+    /// The service row expanded in Services and routes, by name.
+    expanded_service: Option<String>,
+    service_inputs: Option<services::ServiceInputs>,
     watch: Option<Task<()>>,
     load_task: Option<Task<()>>,
     copies_task: Option<Task<()>>,
@@ -293,6 +297,10 @@ impl ConfigPane {
                 .setting_inputs
                 .values()
                 .all(|input| input.invalid.is_none())
+            && self
+                .service_inputs
+                .as_ref()
+                .is_none_or(|inputs| inputs.invalid.is_none())
             && self.cli_settled()
     }
 
@@ -1744,6 +1752,10 @@ impl HackApp {
             match self.config.section {
                 Section::Lifecycle => return self.config_lifecycle(ui, window, cx),
                 Section::Settings => return self.config_settings(ui, window, cx),
+                Section::Services => {
+                    let kind = DocKind::detect(&root);
+                    return self.config_services(kind, ui, window, cx);
+                }
                 Section::Overview => {
                     let kind = DocKind::detect(&root);
                     return self.config_overview(&root, kind, ui, cx);

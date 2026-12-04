@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 21] = [
+const FRAMES: [&str; 23] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -113,7 +113,34 @@ const FRAMES: [&str; 21] = [
     "config-add-option",
     "config-add-option-picked",
     "config-add-option-empty",
+    "config-services",
+    "config-services-legacy",
 ];
+
+/// Services as a native file writes them; api waits on a `cache` the file
+/// doesn't define.
+const SERVICES: &str = r#"{
+  "schema_version": 1,
+  "name": "storefront",
+  "services": {
+    "api": {
+      "image": "ghcr.io/storefront/api:dev",
+      "command": { "exec": ["api", "--port", "3000"] },
+      "restart": { "kind": "on-failure" },
+      "depends_on": [{ "service": "postgres", "condition": "ready" }, { "service": "redis", "condition": "started" }, { "service": "cache", "condition": "started" }],
+      "environment": { "LOG_LEVEL": { "literal": "info" }, "DATABASE_URL": { "env_ref": "DATABASE_URL" }, "REDIS_URL": { "env_ref": "REDIS_URL" } }
+    },
+    "web": { "image": "ghcr.io/storefront/web:dev", "depends_on": [{ "service": "api", "condition": "started" }] },
+    "worker": { "image": "ghcr.io/storefront/worker:dev", "depends_on": [{ "service": "postgres", "condition": "ready" }, { "service": "redis", "condition": "started" }] },
+    "postgres": { "image": "postgres:17" },
+    "redis": { "image": "redis:7" }
+  },
+  "routes": { "http": {
+    "api": { "service": "api", "port": 3000, "hostname": "api" },
+    "web": { "service": "web", "port": 5173, "hostname": "www" }
+  } }
+}
+"#;
 
 /// Settings as a project writes them; the dev host has an underscore.
 const SETTINGS: &str = r#"{
@@ -324,6 +351,15 @@ fn setup(
             {
                 app.pick_option(field, cx);
             }
+        }
+        "config-services" => {
+            install(app, buffer(SERVICES));
+            app.config.section = Section::Services;
+            app.config.expanded_service = Some("api".into());
+        }
+        "config-services-legacy" => {
+            install(app, buffer(LEGACY));
+            app.config.section = Section::Services;
         }
         "config-not-committed-no-config" => {
             // No config yet, but Hack files changed: the list still shows.

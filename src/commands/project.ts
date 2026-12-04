@@ -495,6 +495,7 @@ import {
   resolveUseLoki,
   runLokiSnapshotWithFallback,
 } from "../lib/logs.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
 import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
@@ -1094,13 +1095,19 @@ const optLogTimestamps = defineOption({
   description: "Include Engine timestamps in native followed logs",
 } as const);
 
+const optLogsFollow = defineOption({
+  ...optFollow,
+  description:
+    "Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given",
+} as const);
+
 const logsOptions = [
   optLogTimestamps,
   optPath,
   optProject,
   optBranch,
   optExpectComposeProject,
-  optFollow,
+  optLogsFollow,
   optNoFollow,
   optTail,
   optPretty,
@@ -16553,7 +16560,7 @@ async function handleNativeLogs({
   const service = args.positionals.service;
   const tail = args.options.tail ?? 200;
   assertNativeLogFlags(args.options);
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const scope = {
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -16715,7 +16722,7 @@ async function handleLogs({
         : parseCsvList(args.options.profile),
     service: args.positionals.service,
     json: args.options.json,
-    follow: !args.options.noFollow,
+    follow: resolveLogsFollow(args.options),
     tail: args.options.tail,
     since: args.options.since,
     timestamps: args.options.timestamps,
@@ -16741,7 +16748,7 @@ async function handleLogs({
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const tail = args.options.tail ?? 200;
   const service = args.positionals.service;
   const native = resolveNativeRuntimeSelection();

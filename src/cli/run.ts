@@ -17,6 +17,7 @@ import {
 import { LegacyComposeAdoptionSelectionError } from "../lib/native-compose-adoption-marker.ts";
 import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
+import { ProjectEnvValueDecryptError } from "../lib/project-env-decrypt-error.ts";
 import {
   type EngineSelection,
   runtimeEngineScope,
@@ -175,6 +176,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       error,
       jsonRequested,
       handlerPath,
+      usagePath: handlerPath ?? usagePathFromArgv(CLI_SPEC, argv),
       startSelector,
       logFollowJson:
         jsonRequested &&
@@ -315,6 +317,11 @@ export async function handleRunCliError(opts: {
   readonly error: unknown;
   readonly jsonRequested: boolean;
   readonly handlerPath?: readonly string[];
+  /**
+   * The deepest command the arguments named, when parsing failed before a
+   * handler took the request: its help is printed instead of the root help.
+   */
+  readonly usagePath?: readonly string[];
   readonly logFollowJson?: boolean;
   readonly startSelector?: {
     readonly path?: string;
@@ -358,7 +365,9 @@ export async function handleRunCliError(opts: {
     // Do not use the UI logger here: clack writes errors to stdout.
     process.stderr.write(`ERROR: ${error.message}\n`);
     if (opts.handlerPath === undefined) {
-      await printHelpForPath(CLI_SPEC, []);
+      // The arguments were wrong: show the help of the command they named
+      // (HACK-2938), and the root help only when they named none.
+      await printHelpForPath(CLI_SPEC, opts.usagePath ?? []);
     } else {
       process.stderr.write(`${usageHint(opts.handlerPath)}\n`);
     }
@@ -399,6 +408,9 @@ export async function handleRunCliError(opts: {
     // A known refusal: its message is the whole report. A stack would only
     // repeat it with internal frames.
     logger.error({ message: error.message });
+    if (error instanceof ProjectEnvValueDecryptError) {
+      logger.error({ message: error.hint });
+    }
     logDebugStack(error);
     return 1;
   }
@@ -500,6 +512,27 @@ function selectedProjectBlocker(
 }
 
 /** One-line pointer to a command's help, printed after a handler refusal. */
+/**
+ * The command path that the leading words of `argv` name, ignoring options
+ * and stopping at `--`. Used only to choose which help to print after a
+ * parse error; an option value read as a word just ends the match early.
+ */
+export function usagePathFromArgv(
+  cli: typeof CLI_SPEC,
+  argv: readonly string[]
+): readonly string[] {
+  const words: string[] = [];
+  for (const token of argv) {
+    if (token === "--") {
+      break;
+    }
+    if (!token.startsWith("-")) {
+      words.push(token);
+    }
+  }
+  return resolveCommand(cli, words).path.map((command) => command.name);
+}
+
 export function usageHint(path: readonly string[]): string {
   return `See \`${["hack", ...path].join(" ")} --help\` for usage.`;
 }

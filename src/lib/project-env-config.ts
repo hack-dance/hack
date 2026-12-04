@@ -124,6 +124,7 @@ import {
   parseEnvConfigSelection,
   readProjectDefaultEnvConfig,
 } from "./project.ts";
+import { ProjectEnvValueDecryptError } from "./project-env-decrypt-error.ts";
 import {
   decryptProjectEnvValueV2,
   encryptProjectEnvValueV2,
@@ -4742,7 +4743,7 @@ function projectEnvSetKeyRefusal(
 ): ProjectEnvKeyRefusalError {
   if (reason === "key_env_only") {
     return new ProjectEnvKeyRefusalError(
-      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. Store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry; nothing was written.`
+      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. To use that key for this run, retry with --key-env ${PROJECT_ENV_SECRET_KEY_ENV}; to keep it, store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry. Nothing was written.`
     );
   }
   return new ProjectEnvKeyRefusalError(
@@ -7071,7 +7072,7 @@ function encryptProjectEnvValue(opts: {
 }
 
 function invalidSecureEnvValueError(): Error {
-  return new Error("Invalid secure env value.");
+  return new ProjectEnvValueDecryptError();
 }
 
 /**

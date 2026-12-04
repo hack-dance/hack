@@ -1291,7 +1291,8 @@ with the original key. Copy `.hack.secret.key` from a machine that has it, or se
 the key and finds none, its error says this instead of suggesting a new key.
 `hack env add --secret` and `hack env set --secret` refuse, before writing anything,
 when `HACK_ENV_SECRET_KEY` is set but no `.hack.secret.key` exists (a new key file
-would be used instead of that key), and when a secret already in the layer does not
+would be used instead of that key; pass `--key-env HACK_ENV_SECRET_KEY` to use the
+environment's key for that run), and when a secret already in the layer does not
 open under the key readers use (the layer would end up with mixed keys). Replacing
 the one entry being set is allowed. `hack doctor`'s `secret integrity` check reports
 a layer whose secrets do not all open under one key, naming the secrets that do not

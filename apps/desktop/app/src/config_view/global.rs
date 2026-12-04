@@ -36,6 +36,7 @@ impl HackApp {
         if self.config.global == global {
             return;
         }
+        self.config.park();
         std::mem::swap(&mut self.config, &mut self.parked_config);
         self.config.global = global;
         // A read that finished while parked found the other pane and was
@@ -44,7 +45,33 @@ impl HackApp {
         if global {
             self.open_global_config(cx);
         } else {
+            let recheck = std::mem::take(&mut self.config.recheck);
             self.sync_config_tab(cx);
+            if self.config.choices.is_empty() && self.config.load != Load::Loading {
+                self.load_config_copies(cx);
+            }
+            // The check set aside when it was parked runs again for the
+            // draft as it is now, so Save isn't left waiting on it.
+            if let Some(legacy_saved) = recheck
+                && self.config.buffer().is_some()
+            {
+                self.config.refresh_issues();
+                if legacy_saved {
+                    self.check_saved_checkout(cx);
+                } else {
+                    self.queue_config_check(cx);
+                }
+            }
+        }
+    }
+
+    /// The project's pane, shown or parked: where a project-only result
+    /// (a restart) lands even if Global config opened meanwhile.
+    pub(super) fn project_pane(&mut self) -> &mut ConfigPane {
+        if self.config.global {
+            &mut self.parked_config
+        } else {
+            &mut self.config
         }
     }
 
@@ -334,5 +361,22 @@ mod tests {
         assert!(pane.cli_settled());
         let issues = pane.fast_checks(r#"{ "default_domain": "localhost" }"#);
         assert_eq!(issues.len(), 1);
+    }
+
+    #[test]
+    fn a_parked_pane_drops_its_pending_check_and_remembers_it() {
+        let mut pane = ConfigPane {
+            cli: super::super::CliState::Checking,
+            ..ConfigPane::default()
+        };
+        pane.park();
+        // Nothing left to land on the pane shown instead, and Save doesn't
+        // wait on a check that no longer runs: it is queued again on return.
+        assert!(matches!(pane.cli, super::super::CliState::Idle));
+        assert!(pane.check_task.is_none() && pane.source_task.is_none());
+        assert_eq!(pane.recheck, Some(false));
+        let mut idle = ConfigPane::default();
+        idle.park();
+        assert_eq!(idle.recheck, None);
     }
 }

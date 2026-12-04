@@ -141,7 +141,15 @@ pub fn check_global(text: &str) -> Vec<Issue> {
         kept: [0, 0],
         unlisted: [0, 0],
     };
-    checker.catalog(super::settings::GLOBAL_FIELDS);
+    // A value of the wrong type gets that one error, not a second about
+    // its text.
+    let wrong = checker.global_types();
+    let typed: Vec<super::settings::Field> = super::settings::GLOBAL_FIELDS
+        .iter()
+        .copied()
+        .filter(|field| !wrong.contains(&field.key))
+        .collect();
+    checker.catalog(&typed);
     checker.issues
 }
 
@@ -528,6 +536,54 @@ impl Checker<'_> {
         self.catalog(super::settings::FIELDS);
     }
 
+    /// The JSON type each global option needs, as the CLI parses it: there
+    /// is no CLI check of the global file, so a wrong type is caught here.
+    /// Every object on the way to an option must be an object too.
+    fn global_types(&mut self) -> Vec<&'static str> {
+        let root = self.root;
+        let mut wrong = Vec::new();
+        let mut parents: Vec<JsonPath> = Vec::new();
+        for field in super::settings::GLOBAL_FIELDS {
+            let segments: Vec<&str> = field.key.split('.').collect();
+            for depth in 1..segments.len() {
+                let path = JsonPath::parse(&format!("/{}", segments[..depth].join("/")));
+                if parents.contains(&path) {
+                    continue;
+                }
+                if let Some(node) = root.get(&path)
+                    && !matches!(node.kind, Kind::Object(_))
+                {
+                    self.error_at(path.clone(), Some(node), "Use an object here.");
+                }
+                parents.push(path);
+            }
+            let path = field.path();
+            let Some(node) = root.get(&path) else {
+                continue;
+            };
+            let message = match (field.control, &node.kind) {
+                (super::settings::Control::Switch, Kind::Bool(_)) => continue,
+                // `logging.enabled` also takes the strings true and false.
+                (super::settings::Control::Switch, Kind::String(text))
+                    if field.key == "logging.enabled"
+                        && matches!(text.as_str(), "true" | "false") =>
+                {
+                    continue;
+                }
+                (super::settings::Control::Switch, _) => "Use true or false.",
+                (super::settings::Control::Number { .. }, Kind::Number(_)) => continue,
+                (super::settings::Control::Number { .. }, _) => {
+                    "Use a whole number, without quotes."
+                }
+                (_, Kind::String(_)) => continue,
+                _ => "Use text in quotes.",
+            };
+            wrong.push(field.key);
+            self.error_at(path, Some(node), message);
+        }
+        wrong
+    }
+
     fn catalog(&mut self, fields: &[super::settings::Field]) {
         let root = self.root;
         for field in fields {
@@ -840,6 +896,16 @@ mod tests {
         assert_eq!(issues.len(), 2, "{messages:?}");
         assert!(issues.iter().all(|issue| issue.severity == Severity::Error));
         assert!(check_global(r#"{ "sessions": { "mux": "tmux" } }"#).is_empty());
+        // Types the CLI refuses, with no CLI check to catch them.
+        for wrong in [
+            r#"{ "default_domain": false }"#,
+            r#"{ "controlPlane": { "gateway": { "port": "7788" } } }"#,
+            r#"{ "controlPlane": { "daemon": { "autoStart": "yes" } } }"#,
+            r#"{ "controlPlane": { "gateway": 1 } }"#,
+        ] {
+            assert_eq!(check_global(wrong).len(), 1, "{wrong}");
+        }
+        assert!(check_global(r#"{ "logging": { "enabled": "true" } }"#).is_empty());
         assert_eq!(check_global("[1]").len(), 1);
     }
 

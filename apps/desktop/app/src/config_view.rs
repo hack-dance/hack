@@ -137,6 +137,9 @@ pub(crate) struct ConfigPane {
     /// checkout's. No discovery, trust gate, Git status, CLI check or
     /// Restart; the path is the CLI's own (`file`).
     global: bool,
+    /// Set when the pane was parked with a check pending or about to be
+    /// queued: `Some(true)` for a legacy file's after-save check.
+    recheck: Option<bool>,
     project: Option<InstanceKey>,
     selection: Selection,
     choices: Vec<(String, Selection)>,
@@ -217,6 +220,29 @@ impl ConfigPane {
 
     pub(crate) fn is_global(&self) -> bool {
         self.global
+    }
+
+    /// Set aside the work whose result applies to whichever pane is shown
+    /// (CLI checks, the Source debounce, the copies and global reads), so
+    /// none of it lands on the other pane. What was pending is remembered
+    /// and run again when this pane comes back.
+    fn park(&mut self) {
+        let checking = matches!(self.cli, CliState::Checking) || self.check_task.is_some();
+        if checking || self.source_task.is_some() {
+            let legacy_saved = matches!(self.cli, CliState::Checking)
+                && self.kind() == DocKind::Legacy
+                && self.saved_at.is_some();
+            self.recheck = Some(legacy_saved);
+        }
+        if matches!(self.cli, CliState::Checking) {
+            self.cli = CliState::Idle;
+        }
+        self.check_task = None;
+        self.source_task = None;
+        self.copies_task = None;
+        if matches!(self.global_mux, settings::GlobalMux::Reading(_)) {
+            self.global_mux = settings::GlobalMux::Unread;
+        }
     }
 
     /// Which option catalog the Settings form uses.
@@ -1333,15 +1359,20 @@ impl HackApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if app.model.source_epoch() != epoch || app.config.selection != selection {
+                if app.model.source_epoch() != epoch {
                     return;
                 }
-                app.config.restarting = false;
+                // The project's pane, even while Global config is open.
+                let pane = app.project_pane();
+                if pane.selection != selection {
+                    return;
+                }
+                pane.restarting = false;
                 if outcome.is_ok() {
-                    app.config.saved_at = None;
+                    pane.saved_at = None;
                     app.refresh_now_async(cx);
                 } else {
-                    app.config.error =
+                    pane.error =
                         Some("Restart failed. Check the instance's status and try again.".into());
                 }
                 cx.notify();

@@ -322,7 +322,8 @@ pub const GLOBAL_FIELDS: &[Field] = &[
         label: "Default domain",
         help: "The domain new projects' hosts end in.",
         control: Control::Text,
-        default: "hack",
+        // The CLI's default when the key is absent (`DEFAULT_NEW_PROJECT_TLD`).
+        default: "hack.local",
         required_native: false,
     },
     Field {

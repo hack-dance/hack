@@ -469,7 +469,10 @@ export function extractMarkdownHeadingSlugs(content: string): Set<string> {
 }
 
 function trimBlankLines(content: string): string {
-  return content.replace(/^(?:[ \t]*\n)+/, "").replace(/(?:\n[ \t]*)+$/, "");
+  const trimmed = content
+    .replace(/^(?:[ \t]*\r?\n)+/, "")
+    .replace(/(?:\r?\n[ \t]*)+$/, "");
+  return /^[ \t]*$/.test(trimmed) ? "" : trimmed;
 }
 
 function findLeadingH1Node(tree: MdastNode): MdastNode | null {
@@ -488,6 +491,38 @@ function findLeadingH1Node(tree: MdastNode): MdastNode | null {
   return null;
 }
 
+function leadingH1Span(content: string): {
+  readonly lineStart: number;
+  readonly lineEnd: number;
+  readonly afterNewline: number;
+} | null {
+  const heading = findLeadingH1Node(fromMarkdown(content));
+  const start = heading?.position?.start.offset;
+  const end = heading?.position?.end.offset;
+  if (start === undefined || end === undefined) {
+    return null;
+  }
+  const previousNewline = start > 0 ? content.lastIndexOf("\n", start - 1) : -1;
+  const candidateLineStart = previousNewline === -1 ? 0 : previousNewline + 1;
+  const lineStart = /^[ \t]*$/.test(content.slice(candidateLineStart, start))
+    ? candidateLineStart
+    : start;
+  let lineEnd = end;
+  while (
+    lineEnd < content.length &&
+    (content[lineEnd] === " " || content[lineEnd] === "\t")
+  ) {
+    lineEnd += 1;
+  }
+  let afterNewline = lineEnd;
+  if (content[afterNewline] === "\r" && content[afterNewline + 1] === "\n") {
+    afterNewline += 2;
+  } else if (content[afterNewline] === "\n") {
+    afterNewline += 1;
+  }
+  return { lineStart, lineEnd, afterNewline };
+}
+
 /** Return the leading top-level H1 text outside code and HTML blocks, if present. */
 export function extractLeadingMarkdownH1(content: string): string | null {
   const heading = findLeadingH1Node(fromMarkdown(content));
@@ -497,16 +532,15 @@ export function extractLeadingMarkdownH1(content: string): string | null {
   return mdastToString(heading).replace(/\s+/g, " ").trim();
 }
 
-/** Strip a leading top-level H1 outside code and HTML blocks without altering code indentation. */
+/** Strip a leading top-level H1 outside code and HTML blocks without altering following indentation. */
 export function stripLeadingMarkdownH1(content: string): string {
-  const heading = findLeadingH1Node(fromMarkdown(content));
-  const start = heading?.position?.start.offset;
-  const end = heading?.position?.end.offset;
-  if (start === undefined || end === undefined) {
+  const span = leadingH1Span(content);
+  if (!span) {
     return trimBlankLines(content);
   }
-  const spliceEnd = content[end] === "\n" ? end + 1 : end;
-  return trimBlankLines(content.slice(0, start) + content.slice(spliceEnd));
+  return trimBlankLines(
+    content.slice(0, span.lineStart) + content.slice(span.afterNewline)
+  );
 }
 
 /**
@@ -516,16 +550,14 @@ export function stripLeadingMarkdownH1(content: string): string {
  */
 export function normalizeMarkdownTitle(content: string, title: string): string {
   const trimmed = trimBlankLines(content);
-  const heading = findLeadingH1Node(fromMarkdown(trimmed));
-  const start = heading?.position?.start.offset;
-  const end = heading?.position?.end.offset;
-  if (start === undefined || end === undefined) {
+  const span = leadingH1Span(trimmed);
+  if (!span) {
     return trimmed.trim().length > 0
       ? `# ${title}\n\n${trimmed}`
       : `# ${title}`;
   }
   return trimBlankLines(
-    `${trimmed.slice(0, start)}# ${title}${trimmed.slice(end)}`
+    `${trimmed.slice(0, span.lineStart)}# ${title}${trimmed.slice(span.lineEnd)}`
   );
 }
 

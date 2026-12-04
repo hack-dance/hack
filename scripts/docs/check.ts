@@ -1010,6 +1010,40 @@ if (
     "Indented code after a tab-only blank line was treated as prose"
   );
 }
+const indentedLeadingH1HeadingDoc = "   # Old\n  ## Install\n\nText";
+const strippedIndentedH1HeadingDoc = stripLeadingMarkdownH1(
+  indentedLeadingH1HeadingDoc
+);
+if (
+  strippedIndentedH1HeadingDoc !== "  ## Install\n\nText" ||
+  !extractMarkdownHeadingSlugs(strippedIndentedH1HeadingDoc).has("install") ||
+  normalizeMarkdownTitle(indentedLeadingH1HeadingDoc, "Canonical Title") !==
+    "# Canonical Title\n  ## Install\n\nText"
+) {
+  throw new Error(
+    "Indented leading H1 stripping or normalization altered following heading indentation"
+  );
+}
+const indentedLeadingH1CodeDoc = "   # Old\n    code()\n";
+if (
+  stripLeadingMarkdownH1(indentedLeadingH1CodeDoc) !== "    code()" ||
+  normalizeMarkdownTitle(indentedLeadingH1CodeDoc, "Canonical Title") !==
+    "# Canonical Title\n    code()"
+) {
+  throw new Error(
+    "Indented leading H1 stripping or normalization altered following code indentation"
+  );
+}
+const indentedSetextH1Doc = "   Old\n   ===\n  ## Install\n\nText";
+if (
+  stripLeadingMarkdownH1(indentedSetextH1Doc) !== "  ## Install\n\nText" ||
+  normalizeMarkdownTitle(indentedSetextH1Doc, "Canonical Title") !==
+    "# Canonical Title\n  ## Install\n\nText"
+) {
+  throw new Error(
+    "Indented Setext H1 stripping or normalization altered following heading indentation"
+  );
+}
 const lowercaseDoctypeSetextDoc =
   "Intro paragraph.\n<!doctype html\n=====\n>\n\nAnother paragraph.";
 if (
@@ -1184,9 +1218,87 @@ const descriptionClaimRules: readonly {
 ];
 
 const descriptionUnsupportedQualifier =
-  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated|(?:test|check|verify)\s+(?:whether|if))\b/i;
+  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated)\b/i;
 const descriptionPrerequisiteRequirement =
-  /(?<!\b(?:no|not|never|without|doesn't|does not|don't|do not)\s+)\b(?:requires?|needs?)\s+(?!(?:no|removing|disabling|without)\b)/i;
+  /(?<!\b(?:no|not|never|without|doesn't|does not|don't|do not)\s+)\b(?:requires?|needs?)\s+([^.!?;,]+)/i;
+const descriptionPrerequisiteProbe =
+  /\b(?:test|check|verify|confirm)\s+(?:(?:whether|if)\s+)?([^.!?;,]+)/i;
+const pagePrerequisiteClausePattern =
+  /(?<!\b(?:no|not|never|doesn't|does not|don't|do not)\s+)\b(?:needs?|requires?)\s+([^.!?;,]+)/gi;
+const negatedPrerequisiteValuePattern =
+  /\b(?:no|none|zero|not|never|without|remov(?:e|ed|ing)|disabl(?:e|ed|ing)|uninstall(?:ed|ing)?|absent|missing)\b/i;
+const prerequisiteContradictionPattern = /\b(?:unless|except|instead of)\b/i;
+const withoutPrerequisitePattern =
+  /\bwithout\s+(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9._-]*)/gi;
+const wordTokenPattern = /[a-z0-9][a-z0-9._-]*/g;
+const sentenceSplitPattern = /(?<=[.!?])\s+/;
+const clauseSplitPattern =
+  /(?:[.!?;\n]+|,\s+(?:though|although|while|whereas|but)\b)/i;
+const disjunctionSplitPattern = /\bor\b/i;
+const pagePrerequisiteTailPattern =
+  /\b(?:that|which|who|where|when|while|before|after|until|unless|for|to|in|on|with)\b.*$/i;
+const pagePrerequisiteRelativeClausePattern =
+  /\b(?:a|an|the)\s+[a-z0-9_-]+\s+(?:can|must|should|will|may)\b.*$/i;
+const clausePrerequisiteTailPattern =
+  /\b(?:that|which|who|where|when|while|before|after|until|unless)\b.*$/i;
+const prerequisiteStopWords = new Set([
+  "a",
+  "an",
+  "and",
+  "any",
+  "are",
+  "as",
+  "at",
+  "available",
+  "be",
+  "before",
+  "by",
+  "can",
+  "check",
+  "confirm",
+  "for",
+  "from",
+  "has",
+  "have",
+  "if",
+  "in",
+  "is",
+  "it",
+  "its",
+  "just",
+  "local",
+  "may",
+  "must",
+  "of",
+  "on",
+  "one",
+  "only",
+  "or",
+  "reachable",
+  "run",
+  "running",
+  "should",
+  "some",
+  "supported",
+  "test",
+  "that",
+  "the",
+  "these",
+  "this",
+  "those",
+  "to",
+  "try",
+  "trying",
+  "use",
+  "using",
+  "valid",
+  "verify",
+  "whether",
+  "which",
+  "will",
+  "with",
+  "working",
+]);
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1194,37 +1306,19 @@ function escapeRegExp(value: string): string {
 
 function splitDescriptionClauses(description: string): string[] {
   return description
-    .split(/(?:[.!?;\n]+|,\s+(?:though|although|while|whereas|but)\b)/i)
+    .split(clauseSplitPattern)
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
 }
 
-function isClauseQualifiedForToken(clause: string, token: string): boolean {
-  if (
-    descriptionUnsupportedQualifier.test(clause) ||
-    descriptionPrerequisiteRequirement.test(clause)
-  ) {
-    return true;
-  }
-  const escapedMarker = escapeRegExp(`\`${token}\``);
-  return new RegExp(
-    `\\bbefore\\s+(?:trying|running|using)\\s+${escapedMarker}`,
-    "i"
-  ).test(clause);
+function extractPrerequisiteWords(phrase: string): string[] {
+  return (phrase.toLowerCase().match(wordTokenPattern) ?? []).filter(
+    (word) => word.length > 1 && !prerequisiteStopWords.has(word)
+  );
 }
 
-function isTokenQualifiedInDescription(
-  description: string,
-  token: string
-): boolean {
-  const marker = `\`${token}\``;
-  const clauses = splitDescriptionClauses(description).filter((clause) =>
-    clause.includes(marker)
-  );
-  return (
-    clauses.length > 0 &&
-    clauses.every((clause) => isClauseQualifiedForToken(clause, token))
-  );
+function extractPageWordSet(normalizedPage: string): Set<string> {
+  return new Set(normalizedPage.toLowerCase().match(wordTokenPattern) ?? []);
 }
 
 function isTokenMarkedUnsupportedInPage(
@@ -1237,6 +1331,170 @@ function isTokenMarkedUnsupportedInPage(
       normalizedPage
     ) ||
     new RegExp(`${escaped}[^.!?]*\\bunsupported\\b`, "i").test(normalizedPage)
+  );
+}
+
+function extractPagePrerequisiteTerms(
+  normalizedPage: string,
+  token: string
+): Set<string> {
+  const terms = new Set<string>();
+  const sentences = normalizedPage.split(sentenceSplitPattern);
+  for (let i = 0; i < sentences.length; i += 1) {
+    const sentence = sentences[i] ?? "";
+    if (!isTokenMarkedUnsupportedInPage(sentence, token)) {
+      continue;
+    }
+    const candidates = i > 0 ? [sentences[i - 1] ?? "", sentence] : [sentence];
+    for (const candidate of candidates) {
+      for (const match of candidate.matchAll(pagePrerequisiteClausePattern)) {
+        const rawObject = (match[1] ?? "")
+          .replace(pagePrerequisiteTailPattern, "")
+          .replace(pagePrerequisiteRelativeClausePattern, "")
+          .trim();
+        for (const word of extractPrerequisiteWords(rawObject)) {
+          terms.add(word);
+        }
+      }
+    }
+  }
+  return terms;
+}
+
+function trimPrerequisitePhrase(rawPhrase: string, token: string): string {
+  const escapedMarker = escapeRegExp(`\`${token}\``);
+  return rawPhrase
+    .replace(
+      new RegExp(
+        `\\b(?:for|to\\s+(?:run|use|try)|before\\s+(?:trying|running|using))\\s+${escapedMarker}.*$`,
+        "i"
+      ),
+      ""
+    )
+    .replace(new RegExp(escapedMarker, "g"), "")
+    .replace(clausePrerequisiteTailPattern, "")
+    .trim();
+}
+
+function clauseNegatesPagePrerequisite(
+  clause: string,
+  pagePrereqTerms: ReadonlySet<string>
+): boolean {
+  if (prerequisiteContradictionPattern.test(clause)) {
+    return true;
+  }
+  for (const match of clause.matchAll(withoutPrerequisitePattern)) {
+    const term = (match[1] ?? "").toLowerCase();
+    if (pagePrereqTerms.has(term)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPrerequisitePhraseGrounded(input: {
+  readonly rawPhrase: string;
+  readonly token: string;
+  readonly pagePrereqTerms: ReadonlySet<string>;
+  readonly pageWords: ReadonlySet<string>;
+}): boolean {
+  const trimmed = trimPrerequisitePhrase(input.rawPhrase, input.token);
+  if (!trimmed || negatedPrerequisiteValuePattern.test(trimmed)) {
+    return false;
+  }
+  const branches = trimmed
+    .split(disjunctionSplitPattern)
+    .map((branch) => branch.trim())
+    .filter((branch) => branch.length > 0);
+  if (branches.length === 0) {
+    return false;
+  }
+  return branches.every((branch) => {
+    const words = extractPrerequisiteWords(branch);
+    return (
+      words.length > 0 &&
+      words.some((word) => input.pagePrereqTerms.has(word)) &&
+      words.every((word) => input.pageWords.has(word))
+    );
+  });
+}
+
+function isClauseQualifiedForToken(input: {
+  readonly clause: string;
+  readonly token: string;
+  readonly pagePrereqTerms: ReadonlySet<string>;
+  readonly pageWords: ReadonlySet<string>;
+}): boolean {
+  if (descriptionUnsupportedQualifier.test(input.clause)) {
+    return true;
+  }
+  if (
+    input.pagePrereqTerms.size === 0 ||
+    clauseNegatesPagePrerequisite(input.clause, input.pagePrereqTerms)
+  ) {
+    return false;
+  }
+  const requirementMatch = descriptionPrerequisiteRequirement.exec(
+    input.clause
+  );
+  if (
+    requirementMatch?.[1] &&
+    isPrerequisitePhraseGrounded({
+      rawPhrase: requirementMatch[1],
+      token: input.token,
+      pagePrereqTerms: input.pagePrereqTerms,
+      pageWords: input.pageWords,
+    })
+  ) {
+    return true;
+  }
+  const probeMatch = descriptionPrerequisiteProbe.exec(input.clause);
+  const tokenIndex = input.clause.indexOf(`\`${input.token}\``);
+  if (
+    probeMatch?.[1] &&
+    tokenIndex !== -1 &&
+    probeMatch.index < tokenIndex &&
+    (/\b(?:whether|if)\b/i.test(probeMatch[0]) ||
+      new RegExp(
+        `\\bbefore\\s+(?:trying|running|using)\\s+${escapeRegExp(`\`${input.token}\``)}`,
+        "i"
+      ).test(input.clause)) &&
+    isPrerequisitePhraseGrounded({
+      rawPhrase: probeMatch[1],
+      token: input.token,
+      pagePrereqTerms: input.pagePrereqTerms,
+      pageWords: input.pageWords,
+    })
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isTokenQualifiedInDescription(input: {
+  readonly description: string;
+  readonly token: string;
+  readonly normalizedPage: string;
+}): boolean {
+  const marker = `\`${input.token}\``;
+  const clauses = splitDescriptionClauses(input.description).filter((clause) =>
+    clause.includes(marker)
+  );
+  if (clauses.length === 0) {
+    return false;
+  }
+  const pagePrereqTerms = extractPagePrerequisiteTerms(
+    input.normalizedPage,
+    input.token
+  );
+  const pageWords = extractPageWordSet(input.normalizedPage);
+  return clauses.every((clause) =>
+    isClauseQualifiedForToken({
+      clause,
+      token: input.token,
+      pagePrereqTerms,
+      pageWords,
+    })
   );
 }
 
@@ -1260,7 +1518,11 @@ function assertLlmsDescriptionMatchesPage(input: {
     }
     if (
       isTokenMarkedUnsupportedInPage(normalizedPage, token) &&
-      !isTokenQualifiedInDescription(input.description, token)
+      !isTokenQualifiedInDescription({
+        description: input.description,
+        token,
+        normalizedPage,
+      })
     ) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} promotes \`${token}\`, which the page marks as unsupported`
@@ -1622,6 +1884,52 @@ for (const badDesc of [
     version: "v5" as const,
     slug: "guides/cloud-codex",
     description: "OpenAI Codex cloud does not require Docker for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "OpenAI Codex cloud requires only Bun for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "OpenAI Codex cloud requires only internet access for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "OpenAI Codex cloud requires Docker or internet access for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "OpenAI Codex cloud requires Docker to be disabled for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "Test whether Bun is installed before trying `hack up` in OpenAI Codex cloud.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "Remove Docker before trying `hack up` in OpenAI Codex cloud.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

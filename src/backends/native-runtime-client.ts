@@ -924,7 +924,6 @@ export async function invokeNativeRuntime(opts: {
   const serviceEligible =
     bound === undefined &&
     !opts.onImageWait &&
-    !opts.onLeaseWait &&
     !opts.serviceExecResponse &&
     opts.processGroup !== "own" &&
     stepStoreRuntimeArgs().length === 0 &&
@@ -934,6 +933,7 @@ export async function invokeNativeRuntime(opts: {
     ? selectNativeServiceRequest({
         args: opts.args,
         privateInput: opts.privateInput,
+        reportLeaseWait: opts.onLeaseWait !== undefined,
       })
     : undefined;
   let verifiedSocket = serviceRequest
@@ -1789,6 +1789,9 @@ type NativeServiceOp =
   | "graph.owner_status"
   | "graph.inspect"
   | "graph.foreground_owner"
+  | "graph.retained_preflight"
+  | "graph.restore_selection"
+  | "graph.source_compatibility"
   | "project.plan"
   | "project.source_size";
 
@@ -1854,27 +1857,165 @@ function destroyPooledSession(session: PooledServiceSession): void {
   }
 }
 
-function selectGraphServiceRequest(
-  args: readonly string[]
+function extractUniqueSelectorFlag(
+  current: string | undefined,
+  value: string | undefined,
+  pattern: RegExp
+): string | undefined {
+  if (current !== undefined || value === undefined || !pattern.test(value)) {
+    return undefined;
+  }
+  return value;
+}
+
+function extractGraphSourceCompatibilityFlags(rest: readonly string[]):
+  | {
+      readonly runId: string;
+      readonly expectPlan: string;
+      readonly planArgs: readonly string[];
+    }
+  | undefined {
+  let runId: string | undefined;
+  let expectPlan: string | undefined;
+  const planArgs: string[] = [];
+  for (let index = 0; index < rest.length; ) {
+    const flag = rest[index];
+    if (flag === undefined) {
+      return undefined;
+    }
+    if (flag === "--run-id") {
+      runId = extractUniqueSelectorFlag(runId, rest[index + 1], NATIVE_RUN);
+      if (runId === undefined) {
+        return undefined;
+      }
+      index += 2;
+      continue;
+    }
+    if (flag === "--expect-plan") {
+      expectPlan = extractUniqueSelectorFlag(
+        expectPlan,
+        rest[index + 1],
+        NATIVE_HASH
+      );
+      if (expectPlan === undefined) {
+        return undefined;
+      }
+      index += 2;
+      continue;
+    }
+    planArgs.push(flag);
+    index += 1;
+  }
+  return runId && expectPlan ? { runId, expectPlan, planArgs } : undefined;
+}
+
+function selectGraphSourceCompatibilityServiceRequest(
+  rest: readonly string[],
+  reportLeaseWait: boolean
 ): NativeServiceRpcRequest | undefined {
+  const extracted = extractGraphSourceCompatibilityFlags(rest);
+  if (!extracted) {
+    return undefined;
+  }
+  const planReq = selectProjectPlanServiceRequest(extracted.planArgs);
+  if (
+    !planReq ||
+    typeof planReq.args.normalized_file !== "string" ||
+    typeof planReq.args.expect_original !== "string" ||
+    typeof planReq.args.expect_namespace !== "string" ||
+    planReq.args.start_managed_services !== undefined
+  ) {
+    return undefined;
+  }
+  return {
+    op: "graph.source_compatibility",
+    args: {
+      ...planReq.args,
+      run_id: extracted.runId,
+      expect_plan: extracted.expectPlan,
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectGraphInspectServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  const runId = args[3];
+  if (args[2] !== "--run-id" || !NATIVE_RUN.test(runId ?? "")) {
+    return undefined;
+  }
+  const plain = args.length === 5 && args[4] === "--json";
+  const startupWait =
+    args.length === 6 &&
+    ((args[4] === "--json" && args[5] === "--startup-wait") ||
+      (args[4] === "--startup-wait" && args[5] === "--json"));
+  if (!(plain || startupWait)) {
+    return undefined;
+  }
+  return {
+    op: "graph.inspect",
+    args: {
+      run_id: runId,
+      ...(startupWait ? { startup_wait: true } : {}),
+      ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+    },
+    unwrapSingle: false,
+  };
+}
+
+function selectGraphServiceRequest(
+  args: readonly string[],
+  reportLeaseWait: boolean
+): NativeServiceRpcRequest | undefined {
+  if (args[0] !== "graph") {
+    return undefined;
+  }
+  if (args[1] === "source-compatibility") {
+    return selectGraphSourceCompatibilityServiceRequest(
+      args.slice(2),
+      reportLeaseWait
+    );
+  }
+  if (args[1] === "inspect") {
+    return selectGraphInspectServiceRequest(args, reportLeaseWait);
+  }
+  const runId = args[3];
   if (
     args.length !== 5 ||
-    args[0] !== "graph" ||
     args[2] !== "--run-id" ||
-    !NATIVE_RUN.test(args[3] ?? "") ||
+    !NATIVE_RUN.test(runId ?? "") ||
     args[4] !== "--json"
   ) {
     return undefined;
   }
-  const runId = args[3];
-  const map: Readonly<Record<string, NativeServiceOp>> = {
+  const leaseOps: Readonly<Record<string, NativeServiceOp>> = {
+    "retained-preflight": "graph.retained_preflight",
+    "restore-selection": "graph.restore_selection",
+  };
+  const leaseOp = args[1] !== undefined ? leaseOps[args[1]] : undefined;
+  if (leaseOp) {
+    return {
+      op: leaseOp,
+      args: {
+        run_id: runId,
+        ...(reportLeaseWait ? { report_lease_wait: true } : {}),
+      },
+      unwrapSingle: false,
+    };
+  }
+  if (reportLeaseWait) {
+    return undefined;
+  }
+  const readOps: Readonly<Record<string, NativeServiceOp>> = {
     status: "graph.status",
     observe: "graph.observe",
     "owner-status": "graph.owner_status",
-    inspect: "graph.inspect",
     "foreground-owner": "graph.foreground_owner",
   };
-  const op = args[1] !== undefined ? map[args[1]] : undefined;
+  const op = args[1] !== undefined ? readOps[args[1]] : undefined;
   return op ? { op, args: { run_id: runId }, unwrapSingle: false } : undefined;
 }
 
@@ -2203,18 +2344,20 @@ function selectProjectPlanServiceRequest(
 function selectNativeServiceRequest(opts: {
   readonly args: readonly string[];
   readonly privateInput?: Uint8Array;
+  readonly reportLeaseWait?: boolean;
 }): NativeServiceRpcRequest | undefined {
+  const reportLeaseWait = opts.reportLeaseWait === true;
   if (opts.args[0] === "runtime") {
-    return selectRuntimeServiceRequest(opts);
+    return reportLeaseWait ? undefined : selectRuntimeServiceRequest(opts);
   }
   if (opts.privateInput) {
     return undefined;
   }
   if (opts.args[0] === "graph") {
-    return selectGraphServiceRequest(opts.args);
+    return selectGraphServiceRequest(opts.args, reportLeaseWait);
   }
   if (opts.args[0] === "project") {
-    return selectProjectServiceRequest(opts.args);
+    return reportLeaseWait ? undefined : selectProjectServiceRequest(opts.args);
   }
   return undefined;
 }
@@ -2883,7 +3026,7 @@ type SessionCallResult =
       readonly keepSession: true;
     }
   | { readonly kind: "transport_fallback"; readonly keepSession: false }
-  | { readonly kind: "protocol_fallback"; readonly keepSession: false };
+  | { readonly kind: "protocol_fallback"; readonly keepSession: boolean };
 
 async function sendSessionRequest(opts: {
   readonly session: PooledServiceSession;
@@ -3036,8 +3179,14 @@ function interpretServiceReply(
   args: readonly string[]
 ): SessionCallResult {
   if (!isRecord(reply) || reply.id !== expectedId || reply.ok !== true) {
-    // Protocol refusal (draining, session limit, unknown op, etc.) falls back to CLI.
-    return { kind: "protocol_fallback", keepSession: false };
+    const keepSession =
+      isRecord(reply) &&
+      reply.id === expectedId &&
+      reply.ok === false &&
+      isRecord(reply.error) &&
+      reply.error.code === "E_LEASE_WAIT_FALLBACK";
+    // Protocol refusal (draining, session limit, unknown op, lease-wait fallback, etc.) falls back to CLI.
+    return { kind: "protocol_fallback", keepSession };
   }
   if (!isRecord(reply.result) || typeof reply.result.ok !== "boolean") {
     return { kind: "protocol_fallback", keepSession: false };

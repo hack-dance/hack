@@ -157,6 +157,18 @@ pub fn run_normalized_with_host_dependencies_until(
     run_until(candidate, options, managed, files, deadline, Some(runtime))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn run_normalized_with_host_dependencies_compiled(
+    candidate: &Candidate,
+    options: NormalizedRunOptions<'_>,
+    compiled: ScopedExecutionInputs,
+    runtime: &mut HostRelayRuntime,
+    files: &ManagedFiles,
+    deadline: Instant,
+) -> Result<Receipt, CandidateError> {
+    run_compiled(candidate, options, compiled, files, deadline, Some(runtime))
+}
+
 fn run_until(
     candidate: &Candidate,
     options: NormalizedRunOptions<'_>,
@@ -170,6 +182,21 @@ fn run_until(
     }
     check_environment_deadline(deadline)?;
     let compiled = compile_normalized_inputs(candidate, &options, managed)?;
+    run_compiled(candidate, options, compiled, files, deadline, startup)
+}
+
+fn run_compiled(
+    candidate: &Candidate,
+    options: NormalizedRunOptions<'_>,
+    compiled: ScopedExecutionInputs,
+    files: &ManagedFiles,
+    deadline: Instant,
+    startup: Option<&mut dyn startup::Driver>,
+) -> Result<Receipt, CandidateError> {
+    if let Some(driver) = startup.as_ref() {
+        driver.check_cancelled()?;
+    }
+    check_environment_deadline(deadline)?;
     if (!compiled.managed_environment.is_empty() || !files.is_empty())
         && !cfg!(feature = "environment-launcher")
     {

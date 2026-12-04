@@ -101,6 +101,9 @@ const OPS: &[&str] = &[
     "runtime.managed_hostname_authority",
     "graph.inspect",
     "graph.foreground_owner",
+    "graph.retained_preflight",
+    "graph.restore_selection",
+    "graph.source_compatibility",
     "project.plan",
     "project.source_size",
 ];
@@ -121,6 +124,9 @@ const OPS: &[&str] = &[
     "runtime.managed_hostname_authority",
     "graph.inspect",
     "graph.foreground_owner",
+    "graph.retained_preflight",
+    "graph.restore_selection",
+    "graph.source_compatibility",
     "project.plan",
     "project.source_size",
     "test.hold",
@@ -1448,13 +1454,7 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
                 candidate,
             ))
         }
-        "graph.inspect" => {
-            let run_id = parse_run_id(&request.args)?;
-            let candidate = require_candidate(shared)?;
-            encode_result(crate::provider::graph::inspect_with_startup_wait(
-                candidate, run_id, false,
-            ))
-        }
+        "graph.inspect" => graph_inspect_rpc(shared, &request.args),
         "graph.foreground_owner" => {
             let run_id = parse_run_id(&request.args)?;
             let candidate = require_candidate(shared)?;
@@ -1468,6 +1468,9 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
                 Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
             }
         }
+        "graph.retained_preflight" => graph_retained_preflight_rpc(shared, &request.args),
+        "graph.restore_selection" => graph_restore_selection_rpc(shared, &request.args),
+        "graph.source_compatibility" => graph_source_compatibility_rpc(shared, &request.args),
         "project.plan" => project_plan_rpc(shared, &request.args),
         "project.source_size" => project_source_size_rpc(shared, &request.args),
         #[cfg(feature = "service-test-hooks")]
@@ -1823,6 +1826,21 @@ fn require_candidate(shared: &Shared) -> Result<&crate::Candidate, Refusal> {
     ))
 }
 
+fn validate_run_id_str(run_id: &str) -> Result<&str, Refusal> {
+    if run_id.len() == 32
+        && run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(run_id)
+    } else {
+        Err((
+            "E_BAD_REQUEST",
+            "Operation requires a 32-character hexadecimal run_id.",
+        ))
+    }
+}
+
 fn parse_run_id(args: &Value) -> Result<&str, Refusal> {
     let object = args
         .as_object()
@@ -1837,18 +1855,199 @@ fn parse_run_id(args: &Value) -> Result<&str, Refusal> {
         "E_BAD_REQUEST",
         "Operation requires a 32-character hexadecimal run_id.",
     ))?;
-    if run_id.len() == 32
-        && run_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        Ok(run_id)
+    validate_run_id_str(run_id)
+}
+
+/// Cap silent lease contention for service reads whose caller wants `onLeaseWait`
+/// progress lines: well below `state::LEASE_WAIT_REPORT_AFTER` (3 s) so the client
+/// falls back to the direct CLI path before a long wait would otherwise report.
+const LEASE_WAIT_FALLBACK_AFTER: Duration = Duration::from_millis(200);
+
+fn encode_lease_read<T: serde::Serialize>(
+    report_lease_wait: bool,
+    run: impl FnOnce() -> Result<T, CandidateError>,
+) -> Result<Value, Refusal> {
+    let result = if report_lease_wait {
+        crate::provider::state::with_lease_wait_fallback(LEASE_WAIT_FALLBACK_AFTER, run)
     } else {
-        Err((
-            "E_BAD_REQUEST",
-            "Operation requires a 32-character hexadecimal run_id.",
-        ))
+        run()
+    };
+    if let Err(error) = &result
+        && error.code == crate::provider::state::SERVICE_LEASE_WAIT_FALLBACK_CODE
+    {
+        return Err((
+            "E_LEASE_WAIT_FALLBACK",
+            "Provider lease contention requires direct client wait reporting.",
+        ));
     }
+    encode_result(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphInspectArgs {
+    run_id: String,
+    #[serde(default)]
+    startup_wait: bool,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_inspect_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphInspectArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.inspect requires run_id with optional startup_wait and report_lease_wait flags.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::inspect_with_startup_wait(candidate, run_id, parsed.startup_wait)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphLeaseReadArgs {
+    run_id: String,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_retained_preflight_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.retained_preflight requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::retained_startup_preflight(candidate, run_id)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+fn graph_restore_selection_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphLeaseReadArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "graph.restore_selection requires run_id with optional report_lease_wait flag.",
+        )
+    })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    let candidate = require_candidate(shared)?;
+    #[cfg(target_os = "macos")]
+    {
+        encode_lease_read(parsed.report_lease_wait, || {
+            crate::provider::graph::foreground::restore_selection(candidate, run_id)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (candidate, run_id, parsed.report_lease_wait);
+        Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphSourceCompatibilityArgs {
+    run_id: String,
+    expect_plan: String,
+    project: String,
+    file: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    normalized_file: String,
+    expect_original: String,
+    expect_namespace: String,
+    #[serde(default)]
+    report_lease_wait: bool,
+}
+
+fn graph_source_compatibility_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: GraphSourceCompatibilityArgs =
+        serde_json::from_value(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "graph.source_compatibility requires reviewed normalized project arguments, expect_plan, and run_id.",
+            )
+        })?;
+    let run_id = validate_run_id_str(&parsed.run_id)?;
+    if !is_sha256_hex(&parsed.expect_plan)
+        || !is_sha256_hex(&parsed.expect_original)
+        || !is_sha256_hex(&parsed.expect_namespace)
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.source_compatibility requires 64-character hexadecimal digest arguments.",
+        ));
+    }
+    let project = validate_path_arg(&parsed.project, true)?;
+    let compose_file = validate_path_arg(&parsed.file, false)?;
+    let normalized_file = validate_path_arg(&parsed.normalized_file, true)?;
+    if parsed.profiles.len() > 64 {
+        return Err((
+            "E_BAD_REQUEST",
+            "graph.source_compatibility profiles exceed input bounds.",
+        ));
+    }
+    let candidate = require_candidate(shared)?;
+    if let Some(branch) = parsed.branch.as_deref()
+        && let Err(error) = crate::validate_branch(branch)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    let bytes = match load_normalized_file(normalized_file) {
+        Ok(bytes) => bytes,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    let report = match crate::project::plan_normalized(
+        candidate,
+        crate::project::NormalizedComposeOptions {
+            branch: parsed.branch.as_deref(),
+            project,
+            compose_file,
+            profiles: &parsed.profiles,
+            expected_namespace: &parsed.expect_namespace,
+            expected_compose_sha256: &parsed.expect_original,
+            compose_bytes: &bytes,
+        },
+    ) {
+        Ok(report) => report,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    if report.plan_id != parsed.expect_plan {
+        return encode_result::<()>(Err(CandidateError::new(
+            "stale_plan",
+            "Normalized graph requires its current reviewed plan ID.",
+        )));
+    }
+    encode_lease_read(parsed.report_lease_wait, || {
+        crate::provider::graph::source_compatibility(
+            candidate,
+            run_id,
+            &report.plan_id,
+            &report.plan,
+            &crate::provider::graph::NormalizedInputIdentity {
+                namespace: report.plan.namespace.clone(),
+                original_compose_sha256: parsed.expect_original.clone(),
+                normalized_compose_sha256: report.plan.compose_sha256.clone(),
+            },
+        )
+    })
 }
 
 fn encode_result<T: serde::Serialize>(result: Result<T, CandidateError>) -> Result<Value, Refusal> {

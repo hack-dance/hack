@@ -78,7 +78,8 @@ fn compaction_triggers_stay_wired_at_their_lease_points() {
         "fn retain_restore_failure(",
     );
     let retired = restore
-        .find("environment_recovery::retire(")
+        .find("environment_recovery::retire_slots_parallel(")
+        .or_else(|| restore.find("environment_recovery::retire("))
         .expect("prior slots re-retired");
     let captured = restore
         .find("environment::bound_containers(&receipt)")

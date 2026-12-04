@@ -939,7 +939,11 @@ pub(super) fn cleanup_identity(receipt: &Receipt) -> Result<Value, CandidateErro
 #[cfg(target_os = "macos")]
 pub(super) fn verify_cleanup(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
     validate(receipt)?;
-    for (name, probe) in &receipt.probes {
+    let probes: Vec<_> = receipt.probes.iter().collect();
+    if probes.is_empty() {
+        return Ok(());
+    }
+    let verify_one = |name: &str, probe: &Probe| -> Result<(), CandidateError> {
         if probe.phase != "retired"
             || inspect_resource(
                 engine,
@@ -963,6 +967,33 @@ pub(super) fn verify_cleanup(engine: &Engine<'_>, receipt: &Receipt) -> Result<(
                 "graph_probe_cleanup_uncertain",
                 "Probe allocation absence was not confirmed.",
             ));
+        }
+        Ok(())
+    };
+    for chunk in probes.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let outcomes: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            vec![verify_one(chunk[0].0, chunk[0].1)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(name, probe)| scope.spawn(|| verify_one(name, probe)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_probe_cleanup_uncertain",
+                                "Probe cleanup verification worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for outcome in outcomes {
+            outcome?;
         }
     }
     Ok(())

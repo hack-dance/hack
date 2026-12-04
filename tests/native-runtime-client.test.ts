@@ -2607,10 +2607,14 @@ bunTest(
       "runtime.check_project_share",
       "runtime.managed_hostname_authority",
       "graph.inspect",
+      "graph.retained_preflight",
+      "graph.restore_selection",
+      "graph.source_compatibility",
       "graph.foreground_owner",
       "project.plan",
       "project.source_size",
     ];
+    let forceLeaseFallback = false;
     const server = createServer((socket) => {
       connections += 1;
       lastSocket = socket;
@@ -2641,6 +2645,21 @@ bunTest(
             );
             continue;
           }
+          if (forceLeaseFallback && req.args?.report_lease_wait === true) {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "E_LEASE_WAIT_FALLBACK",
+                  message:
+                    "Contended lease requires direct CLI wait reporting.",
+                  admitted: false,
+                },
+              })
+            );
+            continue;
+          }
           socket.write(
             encodeFrame({
               id: req.id,
@@ -2660,6 +2679,7 @@ bunTest(
     const runtime = { binary, home };
     const runId = "b".repeat(32);
     const hash = "c".repeat(64);
+    const noopLeaseWait = () => {};
     try {
       expect(
         await invokeNativeRuntime({
@@ -2709,7 +2729,8 @@ bunTest(
         })
       ).toEqual({ op: "graph.inspect", args: { run_id: runId } });
 
-      // `--startup-wait` stays on the one-shot CLI path.
+      // `--startup-wait` routes over `graph.inspect` with `startup_wait: true`,
+      // and passes `report_lease_wait: true` when `onLeaseWait` is set.
       expect(
         await invokeNativeRuntime({
           runtime,
@@ -2722,8 +2743,114 @@ bunTest(
             "--startup-wait",
             "--json",
           ],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({
+        op: "graph.inspect",
+        args: {
+          run_id: runId,
+          startup_wait: true,
+          report_lease_wait: true,
+        },
+      });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "retained-preflight", "--run-id", runId, "--json"],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({
+        op: "graph.retained_preflight",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "restore-selection", "--run-id", runId, "--json"],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({
+        op: "graph.restore_selection",
+        args: { run_id: runId, report_lease_wait: true },
+      });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "graph",
+            "source-compatibility",
+            "--project",
+            home,
+            "--file",
+            ".hack/docker-compose.yml",
+            "--branch",
+            "feat",
+            "--profile",
+            "dev",
+            "--normalized-file",
+            join(home, "norm.json"),
+            "--expect-original",
+            hash,
+            "--expect-namespace",
+            hash,
+            "--expect-plan",
+            hash,
+            "--run-id",
+            runId,
+            "--json",
+          ],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({
+        op: "graph.source_compatibility",
+        args: {
+          run_id: runId,
+          project: home,
+          file: ".hack/docker-compose.yml",
+          branch: "feat",
+          profiles: ["dev"],
+          normalized_file: join(home, "norm.json"),
+          expect_original: hash,
+          expect_namespace: hash,
+          expect_plan: hash,
+          report_lease_wait: true,
+        },
+      });
+
+      // Ops without lease-wait support still stay on CLI when `onLeaseWait` is passed.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "managed-hostname-authority", "--json"],
+          onLeaseWait: noopLeaseWait,
         })
       ).toEqual({ via: "cli" });
+
+      // `E_LEASE_WAIT_FALLBACK` falls back to CLI while keeping the pooled session open.
+      forceLeaseFallback = true;
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "graph",
+            "inspect",
+            "--run-id",
+            runId,
+            "--startup-wait",
+            "--json",
+          ],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({ via: "cli" });
+      forceLeaseFallback = false;
 
       expect(
         await invokeNativeRuntime({

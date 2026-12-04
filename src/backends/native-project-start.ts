@@ -256,6 +256,10 @@ import {
   nativeRuntimeStatusStopped,
 } from "./native-project-runtime-up.ts";
 import { selectNativeEnvFile } from "./native-project-selection.ts";
+import {
+  isSleepingReceiptPhase,
+  wakeNativeProjectRun,
+} from "./native-project-sleep.ts";
 import { preflightNativeProjectSource } from "./native-project-source-preflight.ts";
 import {
   requireCapturedNativeSourceWithinLimit,
@@ -2227,8 +2231,15 @@ async function selectNativeStartup(opts: {
           aws: opts.aws,
           gcloud: opts.gcloud,
         };
-  const extend = async (run: NativeProjectRun) => {
-    const extension = await selectNativeGraphExtension({ ...opts, run });
+  const extend = async (
+    run: NativeProjectRun,
+    onSleeping?: (services: string[]) => void
+  ) => {
+    const extension = await selectNativeGraphExtension({
+      ...opts,
+      run,
+      onSleeping,
+    });
     return extension
       ? {
           retained: run,
@@ -2236,6 +2247,7 @@ async function selectNativeStartup(opts: {
           selection,
           retainedFlags: [],
           extension,
+          wakeSleeping: undefined,
         }
       : undefined;
   };
@@ -2275,20 +2287,36 @@ async function selectNativeStartup(opts: {
         error instanceof NativeRuntimeRequestError &&
         error.nativeCode === "graph_foreground_owner_running"
       ) {
-        const selected = await extend(retained).catch((refusal: unknown) => {
+        let sleepingServices: string[] | undefined;
+        const selected = await extend(retained, (services) => {
+          sleepingServices = services;
+        }).catch((refusal: unknown) => {
           if (refusal instanceof HackCliError) {
             throw refusal;
           }
           return undefined;
         });
+        if (sleepingServices !== undefined) {
+          return {
+            retained,
+            restore: undefined,
+            selection,
+            retainedFlags: [] as string[],
+            extension: undefined,
+            wakeSleeping: { run: retained, services: sleepingServices },
+          };
+        }
         if (selected) {
-          return selected;
+          return { ...selected, wakeSleeping: undefined };
         }
       }
       throw error;
     });
-    if ("extension" in preflight) {
+    if ("wakeSleeping" in preflight && preflight.wakeSleeping !== undefined) {
       return preflight;
+    }
+    if ("extension" in preflight) {
+      return { ...preflight, wakeSleeping: undefined };
     }
     retainedFlags = preflight.flags;
     await confirmRunningRetainedGraph({
@@ -2301,7 +2329,14 @@ async function selectNativeStartup(opts: {
     });
   }
   const restore = opts.restore ?? retained ?? undefined;
-  return { retained, restore, selection, retainedFlags, extension: undefined };
+  return {
+    retained,
+    restore,
+    selection,
+    retainedFlags,
+    extension: undefined,
+    wakeSleeping: undefined,
+  };
 }
 
 function nativeGraphStillStarting() {
@@ -2318,6 +2353,7 @@ async function selectNativeGraphExtension(opts: {
   readonly run: NativeProjectRun;
   readonly invoke: typeof invokeNativeRuntime;
   readonly signal?: AbortSignal;
+  readonly onSleeping?: (services: string[]) => void;
 }) {
   const { run, planId, namespace } = opts.run;
   const askOwner = (timeoutMs: number) =>
@@ -2374,6 +2410,25 @@ async function selectNativeGraphExtension(opts: {
     snapshot.receipt.phase === "started-observed"
   ) {
     throw nativeGraphStillStarting();
+  }
+  if (isSleepingReceiptPhase(snapshot.receipt.phase)) {
+    if (opts.onSleeping) {
+      const services: string[] = [];
+      if (isRecord(snapshot.receipt.resources)) {
+        for (const resource of Object.values(snapshot.receipt.resources)) {
+          if (
+            isRecord(resource) &&
+            resource.kind === "container" &&
+            typeof resource.key === "string"
+          ) {
+            services.push(resource.key);
+          }
+        }
+      }
+      services.sort();
+      opts.onSleeping(services);
+    }
+    return undefined;
   }
   if (snapshot.receipt.phase !== "ready-observed") {
     return undefined;
@@ -3675,19 +3730,44 @@ async function startNativeProjectAttempt(
       invoke: deps.invoke,
       signal: opts.signal,
     });
-  const { retained, restore, selection, retainedFlags, extension } =
-    await selectNativeStartupRecoveringStoppedPool({
-      select,
+  const {
+    retained,
+    restore,
+    selection,
+    retainedFlags,
+    extension,
+    wakeSleeping,
+  } = await selectNativeStartupRecoveringStoppedPool({
+    select,
+    runtime: opts.runtime,
+    projectRoot: opts.scope.projectRoot,
+    invoke: deps.invoke,
+    recover: opts.recoverStoppedPool,
+    warn: deps.warn,
+    signal: opts.signal,
+    poolBootEnded: deps.poolBootEnded,
+    endedBootOwnerWaitMs: deps.endedBootOwnerWaitMs,
+  });
+  requireActiveStartup(opts.signal);
+  if (wakeSleeping) {
+    await wakeNativeProjectRun({
       runtime: opts.runtime,
       projectRoot: opts.scope.projectRoot,
+      run: wakeSleeping.run.run,
       invoke: deps.invoke,
-      recover: opts.recoverStoppedPool,
-      warn: deps.warn,
       signal: opts.signal,
-      poolBootEnded: deps.poolBootEnded,
-      endedBootOwnerWaitMs: deps.endedBootOwnerWaitMs,
     });
-  requireActiveStartup(opts.signal);
+    overlayTiming?.();
+    graph.onSelected?.(true, wakeSleeping.run);
+    graph.onReady?.(wakeSleeping.run);
+    progress({
+      phase: "ready",
+      services: wakeSleeping.services,
+      run: wakeSleeping.run.run,
+      endpoints: [],
+    });
+    return 0;
+  }
   graph.onSelected?.(restore !== undefined, restore);
   const runtimeMetadata = nativeRuntimeMetadataSelected({
     selection: opts.runtimeMetadata,

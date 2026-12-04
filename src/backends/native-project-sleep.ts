@@ -11,6 +11,12 @@ const SLEEPABLE_RECEIPT_PHASES = new Set([
   "sleeping",
 ]);
 
+const SLEEPING_RECEIPT_PHASES = new Set([
+  "sleeping",
+  "sleep-intent",
+  "wake-intent",
+]);
+
 const WAKEABLE_RECEIPT_PHASES = new Set([
   "sleeping",
   "sleep-intent",
@@ -46,6 +52,11 @@ export function isNativeSleepOptInEnabled(
 
 export function isSleepableReceiptPhase(phase: unknown): boolean {
   return typeof phase === "string" && SLEEPABLE_RECEIPT_PHASES.has(phase);
+}
+
+/** True when a run's receipt phase is in the sleeping/transition state (not already ready-observed). */
+export function isSleepingReceiptPhase(phase: unknown): boolean {
+  return typeof phase === "string" && SLEEPING_RECEIPT_PHASES.has(phase);
 }
 
 export function isWakeableReceiptPhase(phase: unknown): boolean {

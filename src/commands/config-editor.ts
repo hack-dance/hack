@@ -157,18 +157,15 @@ export async function readConfigPatchStdin(): Promise<string | null> {
   return (input + decoder.decode()).trim() || null;
 }
 
-/** Return null only when the invocation is the established compiler command. */
+/** `config validate --stdin`: a missing or empty patch is a usage error. */
 export async function validateConfigEditorStdin(
   selection: Selection
-): Promise<number | null> {
+): Promise<number> {
   let input: string | null;
   try {
     input = await readConfigPatchStdin();
   } catch (error) {
     return await runConfigEditor(() => Promise.reject(error));
-  }
-  if (input === null && selection.branch === undefined) {
-    return null;
   }
   return await runConfigEditor(async () => {
     const patch = readConfigPatch(input ?? "");

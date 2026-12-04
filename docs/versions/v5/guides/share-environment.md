@@ -97,7 +97,23 @@ key itself:
 | `key_source` | Where the key came from: a key file (this checkout, shared by worktrees, the primary checkout, or `--key-file`), an environment variable by name, or none. It is `null` when a key file was refused. |
 
 If `key_state` is `missing`, copy the original key from a checkout that has it.
-A new key cannot decrypt existing values.
+A new key cannot decrypt existing values. Hack does not create a new key while
+an env file in the checkout already holds encrypted values.
+
+### Key format and who can read the secrets
+
+The first `--secret` value in a project creates its key, `.hack.secret.key`.
+`hack doctor` reports the key's format.
+
+- **A project started with this version** gets a key that begins with
+  `hack-env-key-v2:`. Its secrets are stored as `v2:...`, and an env file that
+  holds one has `version: 2` and an `id` line. Keep both lines. Each secret
+  opens only in the file, scope and variable it was written for, so copy the
+  whole file, not single values.
+- **Everyone who shares that project needs this version of Hack.** Hack v4
+  cannot read a `version: 2` env file. Have teammates upgrade before they pull.
+- **An existing project is unchanged.** It keeps its key and its `v1:...`
+  secrets, and v4 can still read them.
 
 ### Use another key for one run
 

@@ -252,6 +252,37 @@ impl Preview {
     }
 }
 
+/// Where `hack config adopt` records a conversion, relative to the
+/// checkout.
+pub const RECEIPT: &str = ".hack/.internal/legacy-compose-adoption-v1/receipt.json";
+
+/// The receipt says the project is converted: adopted, and not rolled
+/// back. While it is, the CLI pins `.hack/hack.project.json`: any change
+/// to it, even the same valid edit written in place, makes `hack up` and
+/// Undo refuse (HACK-2905; `tests/fixtures/convert/up-after-in-place-edit.txt`),
+/// so the app must not save that file.
+pub fn converted_receipt(text: &str) -> bool {
+    serde_json::from_str::<Value>(text.trim()).is_ok_and(|value| {
+        value.get("kind").and_then(Value::as_str) == Some("legacy-compose-adopted")
+            && value
+                .pointer("/publication/phase")
+                .and_then(Value::as_str)
+                .is_some_and(|phase| phase != "rolled-back")
+    })
+}
+
+/// [`converted_receipt`] for the checkout at `root`, read the way the
+/// editor reads (bounded, no links). No receipt, or one that can't be read,
+/// is not converted.
+pub fn converted(root: &std::path::Path) -> bool {
+    match super::disk::read(&root.join(RECEIPT)) {
+        Ok(super::disk::DiskState::Present { bytes, .. }) => {
+            std::str::from_utf8(&bytes).is_ok_and(converted_receipt)
+        }
+        _ => false,
+    }
+}
+
 /// A CLI result that isn't a report: its own error message when it gave
 /// one (`{ "error": { "message" } }`), else a plain line.
 pub fn cli_error(stdout: &str) -> String {
@@ -524,6 +555,27 @@ mod tests {
         assert!(mapped.mapping.as_ref().unwrap().complete && !mapped.ready());
         // The import reader refuses the adoption's shape (no version).
         assert!(parse(fixture!("adopt-dry-stop-ready.json")).is_err());
+    }
+
+    #[test]
+    fn a_converted_project_is_known_by_its_receipt() {
+        // Real receipts: after Convert, and after Undo.
+        assert!(converted_receipt(fixture!("receipt-active.json")));
+        assert!(!converted_receipt(fixture!("receipt-rolled-back.json")));
+        assert!(!converted_receipt("{}") && !converted_receipt("not json"));
+        // Why the app doesn't save a converted project's file: the same
+        // valid edit written in place (same inode) still made `hack up`
+        // refuse on the real CLI.
+        assert!(fixture!("up-after-in-place-edit.txt").contains("generation state is invalid"));
+        let dir = std::env::temp_dir().join(format!("hack-convert-receipt-{}", std::process::id()));
+        let receipt = dir.join(RECEIPT);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        assert!(!converted(&dir));
+        std::fs::write(&receipt, fixture!("receipt-active.json")).unwrap();
+        assert!(converted(&dir));
+        std::fs::write(&receipt, fixture!("receipt-rolled-back.json")).unwrap();
+        assert!(!converted(&dir));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

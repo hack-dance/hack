@@ -177,7 +177,7 @@ impl HackApp {
                     (true, true) => Flow::Closed,
                     (false, _) => {
                         pane.error = Some(if undo {
-                            "Undo didn't run. It needs the project stopped, and hack.project.json unchanged since converting; after an edit or a Save there, Hack can't put the originals back itself (they stay in .hack/.internal/legacy-compose-adoption-v1).".into()
+                            "Undo didn't run. It works when the project is stopped and hack.project.json is unchanged since converting; the terminal shows the CLI's reason.".into()
                         } else {
                             "Convert didn't finish. The terminal shows which step failed; nothing was switched unless it says so.".into()
                         });
@@ -202,6 +202,35 @@ impl HackApp {
                 Some("Another command is running. Try again when it finishes.".into());
         }
         cx.notify();
+    }
+
+    /// Above a converted project's file, shown read-only (HACK-2905): why,
+    /// in one sentence, and Undo conversion as the way back.
+    pub(super) fn converted_note(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .pb(space::S4)
+            .flex()
+            .items_center()
+            .gap(space::S4)
+            .child(
+                muted(
+                    "Hack doesn't save hack.project.json after converting, because any change to it makes hack up and Undo refuse; to change the project, stop it, undo the conversion and edit the original files.",
+                    ui,
+                )
+                .flex_1()
+                .min_w_0(),
+            )
+            .when(cfg!(hack_terminal), |row| {
+                row.child(
+                    text_link("config-converted-undo", "Undo conversion", ui).on_click(cx.listener(
+                        |_app, _, _window, _cx| {
+                            #[cfg(hack_terminal)]
+                            _app.run_convert(true, _window, _cx);
+                        },
+                    )),
+                )
+            })
+            .into_any_element()
     }
 
     /// The one-line notice above a legacy project's content. It never goes
@@ -360,7 +389,7 @@ impl HackApp {
                 body = body
                     .child(head(&format!("Converted {}", short_time(*at)), ui))
                     .child(muted(
-                        "The project's config is now .hack/hack.project.json: services, storage and settings in one file. Edit it in Config or Source.",
+                        "The project's config is now .hack/hack.project.json.",
                         ui,
                     ))
                     .child(muted(
@@ -392,7 +421,7 @@ impl HackApp {
                             ),
                     )
                     .child(muted(
-                        "Undo needs the project stopped, and works only while hack.project.json is unchanged since converting: after an edit or a Save there, Hack can't put the originals back itself.",
+                        "Undo works when the project is stopped and hack.project.json is unchanged since converting.",
                         ui,
                     ));
             }

@@ -58,8 +58,30 @@ const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EngineCacheKey {
     socket: PathBuf,
+    socket_dev: u64,
+    socket_ino: u64,
     boot_id: String,
     incarnation: String,
+}
+
+impl EngineCacheKey {
+    fn for_socket(socket: PathBuf, boot_id: String, incarnation: String) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(&socket).ok()?;
+        Some(Self {
+            socket,
+            socket_dev: meta.dev(),
+            socket_ino: meta.ino(),
+            boot_id,
+            incarnation,
+        })
+    }
+
+    fn socket_matches_disk(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(&self.socket)
+            .is_ok_and(|meta| meta.dev() == self.socket_dev && meta.ino() == self.socket_ino)
+    }
 }
 
 struct CachedEngine {
@@ -138,6 +160,10 @@ fn engine_cache() -> &'static Mutex<EngineCache> {
 
 fn cached_engine_info(key: Option<&EngineCacheKey>) -> Option<EngineInfo> {
     let key = key?;
+    if !key.socket_matches_disk() {
+        evict_engine_cache(Some(key));
+        return None;
+    }
     engine_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -146,6 +172,10 @@ fn cached_engine_info(key: Option<&EngineCacheKey>) -> Option<EngineInfo> {
 
 fn store_engine_info(key: Option<&EngineCacheKey>, info: &EngineInfo) {
     if let Some(key) = key {
+        if !key.socket_matches_disk() {
+            evict_engine_cache(Some(key));
+            return;
+        }
         engine_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -889,21 +919,22 @@ impl<'a> Engine<'a> {
         deadline: Option<Instant>,
     ) -> Result<Self, CandidateError> {
         let socket = guest.engine_socket()?;
-        #[cfg(all(test, target_os = "macos"))]
+        #[cfg(test)]
         let use_cache = !fixture::active(guest.candidate());
-        #[cfg(not(all(test, target_os = "macos")))]
+        #[cfg(not(test))]
         let use_cache = true;
-        let mut transport = if use_cache {
-            Transport::cached(
-                EngineCacheKey {
-                    socket,
-                    boot_id: guest.boot_id().to_owned(),
-                    incarnation: guest.incarnation().to_owned(),
-                },
-                Duration::from_secs(40),
-            )?
-        } else {
-            Transport::new(&socket, Duration::from_secs(40))?
+        let cache_key = use_cache
+            .then(|| {
+                EngineCacheKey::for_socket(
+                    socket.clone(),
+                    guest.boot_id().to_owned(),
+                    guest.incarnation().to_owned(),
+                )
+            })
+            .flatten();
+        let mut transport = match cache_key {
+            Some(key) => Transport::cached(key, Duration::from_secs(40))?,
+            None => Transport::new(&socket, Duration::from_secs(40))?,
         };
         transport.observation_deadline = deadline;
         let engine = Self {
@@ -915,6 +946,17 @@ impl<'a> Engine<'a> {
         };
         engine.info()?;
         Ok(engine)
+    }
+
+    pub(super) fn is_fixture_active(&self) -> bool {
+        #[cfg(test)]
+        {
+            fixture::active(self.guest.candidate())
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
     }
 
     /// Carry the private request's original admission deadline to dispatch. This
@@ -968,14 +1010,14 @@ pub(super) fn require_container_absent(
 ) -> Result<(), CandidateError> {
     guest.verify()?;
     let socket = guest.engine_socket()?;
-    let transport = Transport::cached(
-        EngineCacheKey {
-            socket,
-            boot_id: guest.boot_id().to_owned(),
-            incarnation: guest.incarnation().to_owned(),
-        },
-        Duration::from_secs(10),
-    )?;
+    let transport = match EngineCacheKey::for_socket(
+        socket.clone(),
+        guest.boot_id().to_owned(),
+        guest.incarnation().to_owned(),
+    ) {
+        Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+        None => Transport::new(&socket, Duration::from_secs(10))?,
+    };
     let result = transport.request(Method::GET, &format!("/v1.53/containers/{name}/json"), None);
     guest.verify()?;
     match result {
@@ -999,16 +1041,15 @@ impl<'a> Observer<'a> {
     pub(super) fn connect(candidate: &'a Candidate) -> Result<Self, CandidateError> {
         let guest = ObservedGuest::connect(candidate)?;
         let socket = guest.engine_socket()?;
-        let transport = match guest.boot_id() {
-            Ok(boot_id) => Transport::cached(
-                EngineCacheKey {
-                    socket,
-                    boot_id: boot_id.to_owned(),
-                    incarnation: guest.incarnation().to_owned(),
-                },
-                Duration::from_secs(10),
-            )?,
-            Err(_) => Transport::new(&socket, Duration::from_secs(10))?,
+        let transport = match guest.boot_id().ok().and_then(|boot_id| {
+            EngineCacheKey::for_socket(
+                socket.clone(),
+                boot_id.to_owned(),
+                guest.incarnation().to_owned(),
+            )
+        }) {
+            Some(key) => Transport::cached(key, Duration::from_secs(10))?,
+            None => Transport::new(&socket, Duration::from_secs(10))?,
         };
         Ok(Self { guest, transport })
     }
@@ -1832,11 +1873,8 @@ mod tests {
             Ok(info)
         };
 
-        let key1 = EngineCacheKey {
-            socket: path.clone(),
-            boot_id: "boot-a".into(),
-            incarnation: "inc-1".into(),
-        };
+        let key1 = EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-1".into())
+            .expect("socket key");
         let info1 = fetch_info(&key1).unwrap();
         assert_eq!(info1.version, artifact::ENGINE_VERSION);
         assert_eq!(version_hits.load(Ordering::SeqCst), 1);
@@ -1847,20 +1885,14 @@ mod tests {
         assert_eq!(version_hits.load(Ordering::SeqCst), 1);
 
         // Changing boot_id misses cache and re-fetches /version.
-        let key_boot = EngineCacheKey {
-            socket: path.clone(),
-            boot_id: "boot-b".into(),
-            incarnation: "inc-1".into(),
-        };
+        let key_boot = EngineCacheKey::for_socket(path.clone(), "boot-b".into(), "inc-1".into())
+            .expect("socket key");
         assert_eq!(fetch_info(&key_boot).unwrap(), info1);
         assert_eq!(version_hits.load(Ordering::SeqCst), 2);
 
         // Changing incarnation misses cache and re-fetches /version.
-        let key_inc = EngineCacheKey {
-            socket: path.clone(),
-            boot_id: "boot-a".into(),
-            incarnation: "inc-2".into(),
-        };
+        let key_inc = EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-2".into())
+            .expect("socket key");
         assert_eq!(fetch_info(&key_inc).unwrap(), info1);
         assert_eq!(version_hits.load(Ordering::SeqCst), 3);
 
@@ -1872,13 +1904,76 @@ mod tests {
         assert_eq!(fetch_info(&key1).unwrap(), info1);
         assert_eq!(version_hits.load(Ordering::SeqCst), 4);
 
+        // Same-boot socket replacement at the identical path with identical boot_id and
+        // incarnation invalidates the cached /version observation (both for stale keys
+        // and fresh connects) and rejects a mismatched replacement version.
+        let replacement_path = path.with_extension("s2");
+        let _ = std::fs::remove_file(&replacement_path);
+        let replacement_listener = UnixListener::bind(&replacement_path).unwrap();
+        std::fs::rename(&replacement_path, &path).unwrap();
+        let stop_rep = Arc::new(AtomicBool::new(false));
+        let stop_rep_clone = Arc::clone(&stop_rep);
+        let rep_hits = Arc::new(AtomicUsize::new(0));
+        let rep_hits_clone = Arc::clone(&rep_hits);
+        let bad_version_body = serde_json::json!({
+            "Version": "99.99.99-unpinned",
+            "ApiVersion": "1.53",
+            "Os": "linux",
+            "Arch": "arm64",
+        })
+        .to_string();
+        let rep_server = std::thread::spawn(move || {
+            replacement_listener.set_nonblocking(true).unwrap();
+            let mut workers = Vec::new();
+            while !stop_rep_clone.load(Ordering::Relaxed) {
+                match replacement_listener.accept() {
+                    Ok((mut socket, _)) => {
+                        let hits = Arc::clone(&rep_hits_clone);
+                        let body = bad_version_body.clone();
+                        workers.push(std::thread::spawn(move || {
+                            let _ = socket.set_nonblocking(false);
+                            let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+                            let mut buf = [0_u8; 4096];
+                            if let Ok(n) = socket.read(&mut buf)
+                                && n > 0
+                                && std::str::from_utf8(&buf[..n])
+                                    .unwrap_or("")
+                                    .starts_with("GET /version ")
+                            {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = socket.write_all(resp.as_bytes());
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+        assert!(cached_engine_info(Some(&key1)).is_none());
+        let replaced_key =
+            EngineCacheKey::for_socket(path.clone(), "boot-a".into(), "inc-1".into())
+                .expect("replaced socket key");
+        assert_ne!(replaced_key.socket_ino, key1.socket_ino);
+        let err = fetch_info(&replaced_key).unwrap_err();
+        assert_eq!(err.code, "engine_protocol");
+        assert_eq!(rep_hits.load(Ordering::SeqCst), 1);
+
         // Bounded capacity: inserting more than ENGINE_CACHE_CAPACITY keys never exceeds the cap.
         for i in 0..(ENGINE_CACHE_CAPACITY + 4) {
-            let k = EngineCacheKey {
-                socket: path.clone(),
-                boot_id: format!("boot-cap-{i}"),
-                incarnation: "inc-cap".into(),
-            };
+            let k =
+                EngineCacheKey::for_socket(path.clone(), format!("boot-cap-{i}"), "inc-cap".into())
+                    .expect("cap socket key");
             let _ = Transport::cached(k, Duration::from_millis(500)).unwrap();
         }
         assert!(
@@ -1890,6 +1985,8 @@ mod tests {
                 <= ENGINE_CACHE_CAPACITY
         );
 
+        stop_rep.store(true, Ordering::SeqCst);
+        rep_server.join().unwrap();
         stop.store(true, Ordering::SeqCst);
         server.join().unwrap();
         let _ = std::fs::remove_file(&path);

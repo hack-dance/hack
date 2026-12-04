@@ -2224,10 +2224,12 @@ bunTest(
   }
 );
 
+const TEST_SERVICE_BUILD_ID = "a1".repeat(32);
+
 bunTest(
   "hack-runtime-service Unix-socket fast-path serves read-only RPCs without spawning the CLI binary",
   async () => {
-    const { mkdir } = await import("node:fs/promises");
+    const { mkdir, writeFile } = await import("node:fs/promises");
     const { createServer } = await import("node:net");
     const home = await mkdtemp(join("/tmp", "hsvc-"));
     roots.push(home);
@@ -2271,6 +2273,7 @@ bunTest(
                 result: {
                   schema: "hack.runtime.service.hello.v1",
                   frame: 1,
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
                   ops: [
                     { name: "hello", versions: [1] },
                     { name: "runtime.status", versions: [1] },
@@ -2346,9 +2349,16 @@ bunTest(
 
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
     await chmod(socketPath, 0o600);
+    // Failing CLI stub with matching build_id marker proves the CLI subprocess is never spawned.
+    const unspawnableBinary = join(home, "never-spawn.sh");
+    await writeFile(
+      unspawnableBinary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nexit 99\n`,
+      { mode: 0o700 }
+    );
+    await chmod(unspawnableBinary, 0o700);
     try {
-      // Non-existent binary proves the CLI subprocess was never spawned.
-      const unspawnable = { binary: join(home, "does-not-exist"), home };
+      const unspawnable = { binary: unspawnableBinary, home };
       const status = await invokeNativeRuntime({
         runtime: unspawnable,
         cwd: home,
@@ -2439,7 +2449,7 @@ bunTest(
     const binary = join(home, "fake-runtime.sh");
     await writeFile(
       binary,
-      '#!/bin/sh\nprintf \'{"via":"cli-fallback"}\n\'\n',
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nprintf '{"via":"cli-fallback"}\\n'\n`,
       { mode: 0o700 }
     );
     await chmod(binary, 0o700);
@@ -2472,6 +2482,7 @@ bunTest(
                 id: req.id,
                 ok: true,
                 result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
                   ops:
                     mode === "no-op"
                       ? [{ name: "hello", versions: [1] }]
@@ -2586,9 +2597,13 @@ bunTest(
     const socketPath = join(serviceDir, "hack-runtime.sock");
 
     const binary = join(home, "fake-cli.sh");
-    await writeFile(binary, '#!/bin/sh\nprintf \'{"via":"cli"}\n\'\n', {
-      mode: 0o700,
-    });
+    await writeFile(
+      binary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nprintf '{"via":"cli"}\\n'\n`,
+      {
+        mode: 0o700,
+      }
+    );
     await chmod(binary, 0o700);
 
     const seen: { op: string; args?: Record<string, unknown> }[] = [];
@@ -2639,6 +2654,7 @@ bunTest(
                 id: req.id,
                 ok: true,
                 result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
                   ops: advertisedOps.map((name) => ({ name, versions: [1] })),
                 },
               })
@@ -2993,7 +3009,10 @@ const server = createServer((socket) => {
         socket.write(encodeFrame({
           id: req.id,
           ok: true,
-          result: { ops: [{ name: "hello", versions: [1] }, { name: "runtime.status", versions: [1] }] },
+          result: {
+            service: { build_id: ${JSON.stringify(TEST_SERVICE_BUILD_ID)} },
+            ops: [{ name: "hello", versions: [1] }, { name: "runtime.status", versions: [1] }],
+          },
         }));
       } else {
         stats.calls += 1;
@@ -3019,7 +3038,7 @@ setTimeout(() => process.exit(0), 5000).unref();
     const binary = join(home, "mock-hack-native.sh");
     await writeFile(
       binary,
-      `#!/bin/sh\nexec "${process.execPath}" "${mockScript}" "$@"\n`,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nexec "${process.execPath}" "${mockScript}" "$@"\n`,
       { mode: 0o700 }
     );
     await chmod(binary, 0o700);
@@ -3058,7 +3077,7 @@ setTimeout(() => process.exit(0), 5000).unref();
       const refuseBinary = join(refusedHome, "refuse-hack-native.sh");
       await writeFile(
         refuseBinary,
-        `#!/bin/sh\nMOCK_REFUSE=1 exec "${process.execPath}" "${mockScript}" "$@"\n`,
+        `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nMOCK_REFUSE=1 exec "${process.execPath}" "${mockScript}" "$@"\n`,
         { mode: 0o700 }
       );
       await chmod(refuseBinary, 0o700);
@@ -3136,6 +3155,7 @@ bunTest(
                 id: req.id,
                 ok: true,
                 result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
                   ops: [
                     { name: "hello", versions: [1] },
                     { name: "runtime.up_warm", versions: [1] },
@@ -3193,9 +3213,13 @@ bunTest(
     await chmod(socketPath, 0o600);
 
     const cliFallback = join(home, "fake-cli.sh");
-    await writeFile(cliFallback, `#!/bin/sh\necho '{"via":"cli"}'\n`, {
-      mode: 0o700,
-    });
+    await writeFile(
+      cliFallback,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\necho '{"via":"cli"}'\n`,
+      {
+        mode: 0o700,
+      }
+    );
     await chmod(cliFallback, 0o700);
 
     const runtime = { binary: cliFallback, home };
@@ -3344,6 +3368,555 @@ bunTest(
     } finally {
       closeNativeServicePool(home);
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);
+
+bunTest(
+  "hack-runtime-service refuses fallback when warm RPC reply is lost or unproven (RuntimeService Disconnect->Fallback guard)",
+  async () => {
+    const { access, mkdir, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-unc-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const cliInvokedMarker = join(home, "cli-invoked");
+    const cliBinary = join(home, "cli-marker.sh");
+    await writeFile(
+      cliBinary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\ntouch "${cliInvokedMarker}"\necho '{"via":"cli"}'\n`,
+      { mode: 0o700 }
+    );
+    await chmod(cliBinary, 0o700);
+
+    type Mode = "eof" | "missing_admitted_false" | "pre_effect_refusal";
+    let mode: Mode = "eof";
+    let connections = 0;
+    const seenOps: string[] = [];
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    const server = createServer((socket) => {
+      connections += 1;
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 4) {
+          const len = buf.readUInt32BE(0);
+          if (buf.byteLength < 4 + len) {
+            return;
+          }
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+            id: string;
+            op: string;
+          };
+          buf = buf.subarray(4 + len);
+          seenOps.push(req.op);
+          if (req.op === "hello") {
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: {
+                  service: { build_id: TEST_SERVICE_BUILD_ID },
+                  ops: [
+                    { name: "hello", versions: [1] },
+                    { name: "runtime.up_warm", versions: [1] },
+                    { name: "image.ensure_warm", versions: [1] },
+                  ],
+                },
+              })
+            );
+            continue;
+          }
+          if (mode === "eof") {
+            socket.destroy();
+            return;
+          }
+          if (mode === "missing_admitted_false") {
+            // Error reply without `admitted: false` cannot prove no effect occurred.
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: false,
+                error: {
+                  code: "E_NEEDS_FULL_IMAGE_ENSURE",
+                  message: "ambiguous refusal",
+                },
+              })
+            );
+            continue;
+          }
+          socket.write(
+            encodeFrame({
+              id: req.id,
+              ok: false,
+              error: {
+                code: "E_NEEDS_FULL_IMAGE_ENSURE",
+                message: "Second batch image requires full ensure.",
+                admitted: false,
+              },
+            })
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    await chmod(socketPath, 0o600);
+    const runtime = { binary: cliBinary, home };
+    try {
+      // 1. Peer closes socket after receiving image.ensure_warm batch: MUST fail uncertain without retry or CLI fallback.
+      mode = "eof";
+      const err1 = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["runtime", "ensure-images", "--json"],
+        privateInput: new TextEncoder().encode(
+          JSON.stringify([
+            ["alpine:3.20", "native"],
+            ["nginx:1.27", "native"],
+          ])
+        ),
+      }).catch((error: unknown) => error);
+      expect(err1).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((err1 as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect(connections).toBe(1);
+      expect(seenOps).toEqual(["hello", "image.ensure_warm"]);
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 2. Peer closes socket after receiving runtime.up_warm: MUST fail uncertain without retry or CLI fallback.
+      const err2 = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["runtime", "up", "--profile", "development", "--json"],
+      }).catch((error: unknown) => error);
+      expect(err2).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((err2 as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      expect(connections).toBe(2);
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 3. Reply missing `admitted: false` is treated as uncertain (no fallback).
+      mode = "missing_admitted_false";
+      const err3 = await invokeNativeRuntime({
+        runtime,
+        cwd: home,
+        args: ["runtime", "ensure-images", "--json"],
+        privateInput: new TextEncoder().encode(
+          JSON.stringify([
+            ["alpine:3.20", "native"],
+            ["nginx:1.27", "native"],
+          ])
+        ),
+      }).catch((error: unknown) => error);
+      expect(err3).toBeInstanceOf(NativeRuntimeRequestError);
+      expect((err3 as NativeRuntimeRequestError).nativeCode).toBe(
+        "service_reply_uncertain"
+      );
+      await expect(access(cliInvokedMarker)).rejects.toThrow();
+
+      // 4. Proven pre-effect refusal (`admitted: false`) falls back cleanly to one-shot CLI.
+      mode = "pre_effect_refusal";
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["runtime", "ensure-images", "--json"],
+          privateInput: new TextEncoder().encode(
+            JSON.stringify([
+              ["alpine:3.20", "native"],
+              ["nginx:1.27", "native"],
+            ])
+          ),
+        })
+      ).toEqual({ via: "cli" });
+      await expect(access(cliInvokedMarker)).resolves.toBeNull();
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+);
+
+bunTest(
+  "hack-runtime-service enforces build_id SameBuild across A->B upgrade and B->A rollback at one home",
+  async () => {
+    const { mkdir, rename, writeFile } = await import("node:fs/promises");
+    const { createServer } = await import("node:net");
+    const home = await mkdtemp(join("/tmp", "hsvc-skew-"));
+    roots.push(home);
+    const serviceDir = join(home, ".hack-local", "run", "service");
+    await mkdir(serviceDir, { recursive: true, mode: 0o700 });
+    await chmod(serviceDir, 0o700);
+    const socketPath = join(serviceDir, "hack-runtime.sock");
+
+    const buildA = "aa".repeat(32);
+    const buildB = "bb".repeat(32);
+
+    const binaryA = join(home, "hack-local-a.sh");
+    const binaryB = join(home, "hack-local-b.sh");
+    const installedBinary = join(home, "hack-local-installed.sh");
+    const makeBinScript = (buildId: string, label: string) =>
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${buildId}\nprintf '{"via":"oneshot-${label}"}\\n'\n`;
+    await writeFile(binaryA, makeBinScript(buildA, "A"), { mode: 0o700 });
+    await chmod(binaryA, 0o700);
+    await writeFile(binaryB, makeBinScript(buildB, "B"), { mode: 0o700 });
+    await chmod(binaryB, 0o700);
+    await writeFile(installedBinary, makeBinScript(buildA, "A"), {
+      mode: 0o700,
+    });
+    await chmod(installedBinary, 0o700);
+
+    const encodeFrame = (payload: unknown): Buffer => {
+      const body = Buffer.from(JSON.stringify(payload), "utf8");
+      const frame = Buffer.alloc(4 + body.byteLength);
+      frame.writeUInt32BE(body.byteLength, 0);
+      body.copy(frame, 4);
+      return frame;
+    };
+
+    const startMockService = async (buildId: string, label: string) => {
+      const nonHelloOps: string[] = [];
+      const srv = createServer((socket) => {
+        let buf = Buffer.alloc(0);
+        socket.on("data", (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          while (buf.byteLength >= 4) {
+            const len = buf.readUInt32BE(0);
+            if (buf.byteLength < 4 + len) {
+              return;
+            }
+            const req = JSON.parse(
+              buf.subarray(4, 4 + len).toString("utf8")
+            ) as { id: string; op: string };
+            buf = buf.subarray(4 + len);
+            if (req.op === "hello") {
+              socket.write(
+                encodeFrame({
+                  id: req.id,
+                  ok: true,
+                  result: {
+                    service: { build_id: buildId },
+                    ops: [
+                      { name: "hello", versions: [1] },
+                      { name: "runtime.status", versions: [1] },
+                      { name: "runtime.up_warm", versions: [1] },
+                    ],
+                  },
+                })
+              );
+              continue;
+            }
+            nonHelloOps.push(req.op);
+            socket.write(
+              encodeFrame({
+                id: req.id,
+                ok: true,
+                result: { ok: true, value: { via: `service-${label}` } },
+              })
+            );
+          }
+        });
+      });
+      await new Promise<void>((resolve) => srv.listen(socketPath, resolve));
+      await chmod(socketPath, 0o600);
+      return { srv, nonHelloOps };
+    };
+
+    // Phase 1: Build A service is live; build A warms the pooled session.
+    const svcA = await startMockService(buildA, "A");
+    try {
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: installedBinary, home },
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "service-A" });
+      expect(svcA.nonHelloOps).toEqual(["runtime.status"]);
+
+      // Upgrade A -> B (both distinct binary path AND in-place replacement at same path)
+      // while build A's socket stays live: ZERO cross-build ops reach service A!
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: binaryB, home },
+          cwd: home,
+          args: ["runtime", "up", "--profile", "development", "--json"],
+        })
+      ).toEqual({ via: "oneshot-B" });
+      expect(svcA.nonHelloOps).toEqual(["runtime.status"]);
+
+      // Re-warm pool for installedBinary (still build A), then replace it in-place with build B.
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: installedBinary, home },
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "service-A" });
+      const stagedB = join(home, "hack-local-staged-b.sh");
+      await writeFile(stagedB, makeBinScript(buildB, "B-inplace"), {
+        mode: 0o700,
+      });
+      await chmod(stagedB, 0o700);
+      await rename(stagedB, installedBinary);
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: installedBinary, home },
+          cwd: home,
+          args: ["runtime", "up", "--profile", "development", "--json"],
+        })
+      ).toEqual({ via: "oneshot-B-inplace" });
+      expect(svcA.nonHelloOps).toEqual(["runtime.status", "runtime.status"]);
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => svcA.srv.close(() => resolve()));
+    }
+
+    // Phase 2: Rollback B -> A at the same home while build B's service is live.
+    const svcB = await startMockService(buildB, "B");
+    try {
+      // Build B warms pooled session on B's service.
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: binaryB, home },
+          cwd: home,
+          args: ["runtime", "status", "--json"],
+        })
+      ).toEqual({ via: "service-B" });
+      expect(svcB.nonHelloOps).toEqual(["runtime.status"]);
+
+      // Rollback to build A while build B's socket stays live: ZERO ops reach service B!
+      expect(
+        await invokeNativeRuntime({
+          runtime: { binary: binaryA, home },
+          cwd: home,
+          args: ["runtime", "up", "--profile", "development", "--json"],
+        })
+      ).toEqual({ via: "oneshot-A" });
+      expect(svcB.nonHelloOps).toEqual(["runtime.status"]);
+    } finally {
+      closeNativeServicePool(home);
+      await new Promise<void>((resolve) => svcB.srv.close(() => resolve()));
+    }
+  }
+);
+
+bunTest(
+  "hack-runtime-service auto-start keeps clean env, preserves lease-wait reporting on first & second clients, and honors abort before one-shot spawn",
+  async () => {
+    const { access, mkdir, writeFile } = await import("node:fs/promises");
+    const home = await mkdtemp(join("/tmp", "hsvc-env-"));
+    roots.push(home);
+    await mkdir(join(home, ".hack-local", "run"), {
+      recursive: true,
+      mode: 0o700,
+    });
+
+    const pidFile = join(home, "server.pid");
+    const envReportFile = join(home, "serve-env.json");
+    const mockScript = join(home, "mock-autostart-env.ts");
+    await writeFile(
+      mockScript,
+      `
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { join } from "node:path";
+
+const args = process.argv.slice(2);
+const rootIdx = args.indexOf("--candidate-root");
+const home = rootIdx >= 0 ? args[rootIdx + 1] : process.cwd();
+const isServe = args.includes("service") && args.includes("serve");
+if (!isServe) {
+  if (process.env.HACK_INTERNAL_REPORT_LEASE_WAIT === "1") {
+    process.stderr.write("hack.lease-wait:begin project-stop\\nhack.lease-wait:end\\n");
+  }
+  process.stdout.write(JSON.stringify({ via: "cli-fallback", reported: process.env.HACK_INTERNAL_REPORT_LEASE_WAIT ?? null }) + "\\n");
+  process.exit(0);
+}
+writeFileSync(
+  ${JSON.stringify(envReportFile)},
+  JSON.stringify({
+    reportLeaseWait: process.env.HACK_INTERNAL_REPORT_LEASE_WAIT ?? null,
+    reportImageWait: process.env.HACK_INTERNAL_REPORT_IMAGE_WAIT ?? null,
+  })
+);
+const serviceDir = join(home, ".hack-local", "run", "service");
+mkdirSync(serviceDir, { recursive: true, mode: 0o700 });
+chmodSync(serviceDir, 0o700);
+const sock = join(serviceDir, "hack-runtime.sock");
+const encodeFrame = (payload: unknown): Buffer => {
+  const body = Buffer.from(JSON.stringify(payload), "utf8");
+  const frame = Buffer.alloc(4 + body.byteLength);
+  frame.writeUInt32BE(body.byteLength, 0);
+  body.copy(frame, 4);
+  return frame;
+};
+const server = createServer((socket) => {
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.byteLength >= 4) {
+      const len = buf.readUInt32BE(0);
+      if (buf.byteLength < 4 + len) return;
+      const req = JSON.parse(buf.subarray(4, 4 + len).toString("utf8")) as {
+        id: string;
+        op: string;
+        args?: Record<string, unknown>;
+      };
+      buf = buf.subarray(4 + len);
+      if (req.op === "hello") {
+        socket.write(encodeFrame({
+          id: req.id,
+          ok: true,
+          result: {
+            service: { build_id: ${JSON.stringify(TEST_SERVICE_BUILD_ID)} },
+            ops: [
+              { name: "hello", versions: [1] },
+              { name: "graph.inspect", versions: [1] },
+            ],
+          },
+        }));
+      } else if (req.args?.report_lease_wait === true) {
+        socket.write(encodeFrame({
+          id: req.id,
+          ok: false,
+          error: {
+            code: "E_LEASE_WAIT_FALLBACK",
+            message: "Lease held by project-stop.",
+            admitted: false,
+          },
+        }));
+      }
+    }
+  });
+});
+server.listen(sock, () => {
+  chmodSync(sock, 0o600);
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  writeFileSync(3, JSON.stringify({ listening: { pid: process.pid } }) + "\\n");
+});
+setTimeout(() => process.exit(0), 5000).unref();
+`,
+      { mode: 0o700 }
+    );
+    const binary = join(home, "mock-autostart-env.sh");
+    await writeFile(
+      binary,
+      `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nexec "${process.execPath}" "${mockScript}" "$@"\n`,
+      { mode: 0o700 }
+    );
+    await chmod(binary, 0o700);
+
+    const previousMode = process.env.HACK_NATIVE_RUNTIME_SERVICE;
+    process.env.HACK_NATIVE_RUNTIME_SERVICE = "1";
+    const runId = "d".repeat(32);
+    try {
+      // First client triggers auto-start with onLeaseWait set: service must NOT inherit HACK_INTERNAL_REPORT_LEASE_WAIT.
+      const holders1: string[] = [];
+      const res1 = await invokeNativeRuntime({
+        runtime: { binary, home },
+        cwd: home,
+        args: [
+          "graph",
+          "inspect",
+          "--run-id",
+          runId,
+          "--startup-wait",
+          "--json",
+        ],
+        onLeaseWait: (holder) => holders1.push(holder),
+      });
+      expect(res1).toEqual({ via: "cli-fallback", reported: "1" });
+      expect(holders1).toEqual(["project-stop"]);
+
+      const serveEnv = JSON.parse(await readFile(envReportFile, "utf8")) as {
+        reportLeaseWait: string | null;
+        reportImageWait: string | null;
+      };
+      expect(serveEnv).toEqual({
+        reportLeaseWait: null,
+        reportImageWait: null,
+      });
+
+      // Second client (fresh session after closing pool) also receives E_LEASE_WAIT_FALLBACK and reports lease wait.
+      closeNativeServicePool(home);
+      const holders2: string[] = [];
+      const res2 = await invokeNativeRuntime({
+        runtime: { binary, home },
+        cwd: home,
+        args: [
+          "graph",
+          "inspect",
+          "--run-id",
+          runId,
+          "--startup-wait",
+          "--json",
+        ],
+        onLeaseWait: (holder) => holders2.push(holder),
+      });
+      expect(res2).toEqual({ via: "cli-fallback", reported: "1" });
+      expect(holders2).toEqual(["project-stop"]);
+
+      // Abort arriving during auto-start MUST fail canceled-before-admission and NEVER spawn the one-shot CLI.
+      const abortHome = await mkdtemp(join("/tmp", "hsvc-abrt-"));
+      roots.push(abortHome);
+      await mkdir(join(abortHome, ".hack-local", "run"), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const spawnedMarker = join(abortHome, "oneshot-spawned");
+      const slowStartBin = join(abortHome, "slow-autostart.sh");
+      await writeFile(
+        slowStartBin,
+        `#!/bin/sh\n# HACK_RUNTIME_BUILD_ID_V1=${TEST_SERVICE_BUILD_ID}\nfor arg in "$@"; do\n  if [ "$arg" = "serve" ]; then\n    sleep 2\n    exit 0\n  fi\ndone\ntouch "${spawnedMarker}"\necho '{"via":"unexpected-oneshot"}'\n`,
+        { mode: 0o700 }
+      );
+      await chmod(slowStartBin, 0o700);
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 50);
+      try {
+        await expect(
+          invokeNativeRuntime({
+            runtime: { binary: slowStartBin, home: abortHome },
+            cwd: abortHome,
+            args: ["runtime", "status", "--json"],
+            signal: controller.signal,
+          })
+        ).rejects.toThrow("canceled before admission");
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      await expect(access(spawnedMarker)).rejects.toThrow();
+    } finally {
+      closeNativeServicePool();
+      if (previousMode === undefined) {
+        Reflect.deleteProperty(process.env, "HACK_NATIVE_RUNTIME_SERVICE");
+      } else {
+        process.env.HACK_NATIVE_RUNTIME_SERVICE = previousMode;
+      }
+      try {
+        const pid = Number.parseInt(await readFile(pidFile, "utf8"), 10);
+        if (Number.isInteger(pid) && pid > 0) {
+          process.kill(pid, "SIGTERM");
+        }
+      } catch {
+        // Already exited.
+      }
     }
   }
 );

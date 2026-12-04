@@ -4354,6 +4354,43 @@ fn cleanup_owned(
     )
 }
 
+fn delete_and_confirm_absent(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resource: &Resource,
+    target: &str,
+) -> Result<(), CandidateError> {
+    let kind = resource.kind;
+    let deleted = engine.request(
+        Method::DELETE,
+        &format!(
+            "/v1.53/{}/{target}{}",
+            kind.collection(),
+            if kind == Kind::Container {
+                "?v=true"
+            } else {
+                ""
+            }
+        ),
+        None,
+    );
+    match deleted {
+        Ok(_) => {}
+        Err(err) if err.code == "engine_not_found" => {
+            // A resource that disappeared between terminal observation/pre-inspect and DELETE
+            // is accepted only after the independent post-DELETE inspect below proves absence.
+        }
+        Err(err) => return Err(err),
+    }
+    if inspect_resource(engine, receipt, resource)?.is_some() {
+        return Err(error(
+            "graph_cleanup_uncertain",
+            "Removed graph resource remains visible.",
+        ));
+    }
+    Ok(())
+}
+
 /// Remove one journaled resource after stop, then independently observe absence.
 fn remove_owned_resource(
     engine: &Engine<'_>,
@@ -4370,25 +4407,7 @@ fn remove_owned_resource(
             value["Id"].as_str().expect("verified id")
         };
         fence()?;
-        engine.request(
-            Method::DELETE,
-            &format!(
-                "/v1.53/{}/{target}{}",
-                kind.collection(),
-                if kind == Kind::Container {
-                    "?v=true"
-                } else {
-                    ""
-                }
-            ),
-            None,
-        )?;
-        if inspect_resource(engine, receipt, resource)?.is_some() {
-            return Err(error(
-                "graph_cleanup_uncertain",
-                "Removed graph resource remains visible.",
-            ));
-        }
+        delete_and_confirm_absent(engine, receipt, resource, target)?;
     }
     volume_subpaths::forget_removed(engine, receipt, resource)?;
     Ok(())
@@ -4527,29 +4546,7 @@ fn remove_owned_resources_parallel_verified(
             let target = value["Id"].as_str().expect("verified id").to_owned();
             Ok(Some(target))
         },
-        &|resource, target| {
-            let kind = resource.kind;
-            engine.request(
-                Method::DELETE,
-                &format!(
-                    "/v1.53/{}/{target}{}",
-                    kind.collection(),
-                    if kind == Kind::Container {
-                        "?v=true"
-                    } else {
-                        ""
-                    }
-                ),
-                None,
-            )?;
-            if inspect_resource(engine, receipt, resource)?.is_some() {
-                return Err(error(
-                    "graph_cleanup_uncertain",
-                    "Removed graph resource remains visible.",
-                ));
-            }
-            Ok(())
-        },
+        &|resource, target| delete_and_confirm_absent(engine, receipt, resource, target),
         &|resource| volume_subpaths::forget_removed(engine, receipt, resource),
     )
 }
@@ -8229,6 +8226,346 @@ mod parallel_wave_review_tests {
                         .unwrap();
                 assert_ne!(persisted.phase, "failed-retained");
             },
+        );
+    }
+
+    #[test]
+    fn cleanup_delete_404_after_terminal_observation_independently_proves_absence() {
+        // Case 1: container disappears between stop terminal observation and DELETE (404),
+        // independent post-404 inspect proves absence, and cleanup commits cleanly.
+        let f = PortableFixture::new();
+        let id_a = "1".repeat(64);
+        let id_b = "2".repeat(64);
+        let mut receipt = base_receipt(&f, "running");
+        let res_a = container_resource(&f.run, "a", Some(&id_a), "running", None);
+        let res_b = container_resource(&f.run, "b", Some(&id_b), "running", None);
+        receipt
+            .resources
+            .insert("container:a".into(), res_a.clone());
+        receipt
+            .resources
+            .insert("container:b".into(), res_b.clone());
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+
+        let containers: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::from([
+            (
+                id_a.clone(),
+                inspected_container(&receipt, &res_a, &id_a, "exited", false, false, ""),
+            ),
+            (
+                id_b.clone(),
+                inspected_container(&receipt, &res_b, &id_b, "exited", false, false, ""),
+            ),
+        ])));
+        let delete_404_issued = Arc::new(AtomicBool::new(false));
+        let post_404_inspects = Arc::new(AtomicUsize::new(0));
+        let containers_e = Arc::clone(&containers);
+        let delete_404_e = Arc::clone(&delete_404_issued);
+        let post_404_e = Arc::clone(&post_404_inspects);
+        let id_a_e = id_a.clone();
+        let id_b_e = id_b.clone();
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let target = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    if delete_404_e.load(Ordering::SeqCst)
+                        && (target == id_a_e || target == res_a.name)
+                    {
+                        post_404_e.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let map = containers_e.lock().unwrap();
+                    if let Some(v) = map.get(target) {
+                        return Ok(v.clone());
+                    }
+                    if let Some(v) = map
+                        .values()
+                        .find(|v| v["Name"].as_str() == Some(&format!("/{target}")))
+                    {
+                        return Ok(v.clone());
+                    }
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_a_e}?v=true")
+                {
+                    // Container vanished between stop terminal and DELETE.
+                    containers_e.lock().unwrap().remove(&id_a_e);
+                    delete_404_e.store(true, Ordering::SeqCst);
+                    return Err(CandidateError::new("engine_not_found", "already gone"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_b_e}?v=true")
+                {
+                    containers_e.lock().unwrap().remove(&id_b_e);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |script, _, _| {
+                if script == STORAGE_BARRIER {
+                    return Ok(STORAGE_BARRIER_DONE.into());
+                }
+                Ok(String::new())
+            },
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                let cleaned =
+                    cleanup_owned(&f.candidate, &engine, receipt.clone(), &f.root, true).unwrap();
+                assert_eq!(cleaned.phase, "removed");
+            },
+        );
+        assert!(delete_404_issued.load(Ordering::SeqCst));
+        assert!(
+            post_404_inspects.load(Ordering::SeqCst) >= 1,
+            "must independently inspect container after DELETE 404"
+        );
+
+        // Case 2: DELETE returns 404, but independent post-404 inspect still observes the
+        // container -> must refuse with graph_cleanup_uncertain and keep cleanup-intent.
+        let f2 = PortableFixture::new();
+        let mut receipt2 = base_receipt(&f2, "running");
+        let res_a2 = container_resource(&f2.run, "a", Some(&id_a), "running", None);
+        let res_b2 = container_resource(&f2.run, "b", Some(&id_b), "running", None);
+        receipt2
+            .resources
+            .insert("container:a".into(), res_a2.clone());
+        receipt2
+            .resources
+            .insert("container:b".into(), res_b2.clone());
+        state::write(&f2.root.join("state.json"), &receipt2).unwrap();
+
+        let containers2: Arc<Mutex<HashMap<String, Value>>> =
+            Arc::new(Mutex::new(HashMap::from([
+                (
+                    id_a.clone(),
+                    inspected_container(&receipt2, &res_a2, &id_a, "exited", false, false, ""),
+                ),
+                (
+                    id_b.clone(),
+                    inspected_container(&receipt2, &res_b2, &id_b, "exited", false, false, ""),
+                ),
+            ])));
+        let containers2_e = Arc::clone(&containers2);
+        let id_a2 = id_a.clone();
+        let id_b2 = id_b.clone();
+        with_concurrent_provider(
+            &f2.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let target = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    let map = containers2_e.lock().unwrap();
+                    if let Some(v) = map.get(target) {
+                        return Ok(v.clone());
+                    }
+                    if let Some(v) = map
+                        .values()
+                        .find(|v| v["Name"].as_str() == Some(&format!("/{target}")))
+                    {
+                        return Ok(v.clone());
+                    }
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_a2}?v=true") {
+                    // Return 404 WITHOUT removing from containers2, so post-404 inspect sees it.
+                    return Err(CandidateError::new("engine_not_found", "spurious 404"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_b2}?v=true") {
+                    containers2_e.lock().unwrap().remove(&id_b2);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            |script, _, _| {
+                if script == STORAGE_BARRIER {
+                    return Ok(STORAGE_BARRIER_DONE.into());
+                }
+                Ok(String::new())
+            },
+            || {
+                let engine = Engine::connect_cleanup(&f2.candidate).unwrap();
+                let err = cleanup_owned(&f2.candidate, &engine, receipt2.clone(), &f2.root, true)
+                    .unwrap_err();
+                assert_eq!(err.code, "graph_cleanup_uncertain");
+                let persisted: Receipt =
+                    serde_json::from_slice(&fs::read(f2.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(persisted.phase, "cleanup-intent");
+            },
+        );
+    }
+
+    #[test]
+    fn cleanup_post_resource_partial_failure_recovers_from_durable_intent_and_runs_storage_barrier()
+    {
+        let f = PortableFixture::new();
+        let id_a = "1".repeat(64);
+        let mut receipt = base_receipt(&f, "running");
+        let res_a = container_resource(&f.run, "a", Some(&id_a), "running", None);
+        receipt
+            .resources
+            .insert("container:a".into(), res_a.clone());
+        receipt.relay_startup = Some(startup::Startup {
+            control_only: true,
+            guest_root: None,
+            control_root: f.root.join("startup-control"),
+            control_generation: None,
+            artifact: "d".repeat(64),
+            services: BTreeMap::new(),
+        });
+        let probe_binary = format!("/storage/hack-native-http-probe/{}", "e".repeat(64));
+        receipt.probes.insert(
+            "a".into(),
+            probes::Probe {
+                config: super::super::http_probe::HttpProbe {
+                    port: 3000,
+                    path: "/health".into(),
+                    interval_ms: 500,
+                    timeout_ms: 500,
+                    start_period_ms: 0,
+                    start_interval_ms: None,
+                    retries: 1,
+                    policy: None,
+                },
+                allocation: "1".repeat(32),
+                generation: "2".repeat(32),
+                binary: probe_binary,
+                uid: 0,
+                gid: 0,
+                exec_id: None,
+                started_ms: 0,
+                phase: "allocated".into(),
+                start_interval_argv: true,
+            },
+        );
+        state::write(&f.root.join("state.json"), &receipt).unwrap();
+
+        let containers: Arc<Mutex<HashMap<String, Value>>> =
+            Arc::new(Mutex::new(HashMap::from([(
+                id_a.clone(),
+                inspected_container(&receipt, &res_a, &id_a, "exited", false, false, ""),
+            )])));
+        let fail_probe_remove = Arc::new(AtomicBool::new(true));
+        let startup_absent_calls = Arc::new(AtomicUsize::new(0));
+        let probe_remove_calls = Arc::new(AtomicUsize::new(0));
+        let barrier_calls = Arc::new(AtomicUsize::new(0));
+        let barrier_saw_cleanup_intent = Arc::new(AtomicBool::new(false));
+
+        let containers_e = Arc::clone(&containers);
+        let id_a_e = id_a.clone();
+        let fail_probe_e = Arc::clone(&fail_probe_remove);
+        let startup_calls_e = Arc::clone(&startup_absent_calls);
+        let probe_calls_e = Arc::clone(&probe_remove_calls);
+        let barrier_calls_e = Arc::clone(&barrier_calls);
+        let barrier_saw_e = Arc::clone(&barrier_saw_cleanup_intent);
+        let state_path_e = f.root.join("state.json");
+
+        with_concurrent_provider(
+            &f.candidate,
+            move |method, path, _| {
+                if method == Method::GET && path == "/version" {
+                    return Ok(version_json());
+                }
+                if method == Method::GET
+                    && path.starts_with("/v1.53/containers/")
+                    && path.ends_with("/json")
+                {
+                    let target = path
+                        .strip_prefix("/v1.53/containers/")
+                        .unwrap()
+                        .strip_suffix("/json")
+                        .unwrap();
+                    let map = containers_e.lock().unwrap();
+                    if let Some(v) = map.get(target) {
+                        return Ok(v.clone());
+                    }
+                    if let Some(v) = map
+                        .values()
+                        .find(|v| v["Name"].as_str() == Some(&format!("/{target}")))
+                    {
+                        return Ok(v.clone());
+                    }
+                    return Err(CandidateError::new("engine_not_found", "not found"));
+                }
+                if method == Method::DELETE && path == format!("/v1.53/containers/{id_a_e}?v=true")
+                {
+                    containers_e.lock().unwrap().remove(&id_a_e);
+                    return Ok(Value::Null);
+                }
+                panic!("unexpected {method} {path}");
+            },
+            move |script, args, _| {
+                if script == STORAGE_BARRIER {
+                    let persisted: Receipt =
+                        serde_json::from_slice(&fs::read(&state_path_e).unwrap()).unwrap();
+                    if persisted.phase == "cleanup-intent" {
+                        barrier_saw_e.store(true, Ordering::SeqCst);
+                    }
+                    barrier_calls_e.fetch_add(1, Ordering::SeqCst);
+                    return Ok(STORAGE_BARRIER_DONE.into());
+                }
+                if script.contains("startup-absent-v1") {
+                    startup_calls_e.fetch_add(1, Ordering::SeqCst);
+                    return Ok("startup-absent-v1\n".into());
+                }
+                if args.first().copied() == Some("remove") {
+                    probe_calls_e.fetch_add(1, Ordering::SeqCst);
+                    if fail_probe_e.load(Ordering::SeqCst) {
+                        return Err(CandidateError::new(
+                            "guest_command_failed",
+                            "simulated probe cleanup failure",
+                        ));
+                    }
+                    return Ok("probe-storage-ready\n".into());
+                }
+                panic!("unexpected guest script args={args:?}");
+            },
+            || {
+                let engine = Engine::connect_cleanup(&f.candidate).unwrap();
+                // Attempt 1: startup sibling retires while probes cleanup fails.
+                let err = cleanup_owned(&f.candidate, &engine, receipt.clone(), &f.root, true)
+                    .unwrap_err();
+                assert_eq!(err.code, "guest_command_failed");
+                assert_eq!(barrier_calls.load(Ordering::SeqCst), 0);
+                let intent: Receipt =
+                    serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(intent.phase, "cleanup-intent");
+
+                // Attempt 2: restart cleanup from durable cleanup-intent; both post-resource
+                // branches succeed and the storage barrier runs BEFORE final receipt commit.
+                fail_probe_remove.store(false, Ordering::SeqCst);
+                let final_receipt =
+                    cleanup_owned(&f.candidate, &engine, intent, &f.root, true).unwrap();
+                assert_eq!(final_receipt.phase, "removed");
+                let persisted: Receipt =
+                    serde_json::from_slice(&fs::read(f.root.join("state.json")).unwrap()).unwrap();
+                assert_eq!(persisted.phase, "removed");
+            },
+        );
+        assert!(startup_absent_calls.load(Ordering::SeqCst) >= 2);
+        assert_eq!(probe_remove_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            barrier_saw_cleanup_intent.load(Ordering::SeqCst),
+            "storage barrier must execute before final receipt replaces cleanup-intent"
         );
     }
 }

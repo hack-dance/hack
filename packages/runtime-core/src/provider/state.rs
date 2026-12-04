@@ -215,25 +215,7 @@ pub(super) fn wait_for_acquisition<T>(
     acquire: impl FnMut() -> Result<T, CandidateError>,
     expired: impl FnOnce() -> CandidateError,
 ) -> Result<T, CandidateError> {
-    if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
-        wait_reporting(
-            deadline,
-            before_attempt,
-            acquire,
-            expired,
-            LEASE_WAIT_REPORT_AFTER,
-            &mut |line| eprintln!("{line}"),
-        )
-    } else if let Some(sink) = LEASE_WAIT_SINK.get() {
-        wait_reporting(
-            deadline,
-            before_attempt,
-            acquire,
-            expired,
-            LEASE_WAIT_REPORT_AFTER,
-            &mut |line| sink(line),
-        )
-    } else if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
+    if let Some(fallback_after) = LEASE_WAIT_FALLBACK_AFTER.with(std::cell::Cell::get) {
         let mut acquire = acquire;
         let mut contended: Option<Instant> = None;
         wait_quietly(
@@ -255,6 +237,24 @@ pub(super) fn wait_for_acquisition<T>(
                 result
             },
             expired,
+        )
+    } else if std::env::var("HACK_INTERNAL_REPORT_LEASE_WAIT").as_deref() == Ok("1") {
+        wait_reporting(
+            deadline,
+            before_attempt,
+            acquire,
+            expired,
+            LEASE_WAIT_REPORT_AFTER,
+            &mut |line| eprintln!("{line}"),
+        )
+    } else if let Some(sink) = LEASE_WAIT_SINK.get() {
+        wait_reporting(
+            deadline,
+            before_attempt,
+            acquire,
+            expired,
+            LEASE_WAIT_REPORT_AFTER,
+            &mut |line| sink(line),
         )
     } else {
         wait_quietly(deadline, before_attempt, acquire, expired)

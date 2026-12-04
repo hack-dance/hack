@@ -197,6 +197,10 @@ fn run_compiled(
         driver.check_cancelled()?;
     }
     check_environment_deadline(deadline)?;
+    project::inputs::verify_normalized_original_compose(
+        &compiled,
+        options.compose.expected_compose_sha256,
+    )?;
     if (!compiled.managed_environment.is_empty() || !files.is_empty())
         && !cfg!(feature = "environment-launcher")
     {
@@ -541,6 +545,81 @@ mod tests {
                 );
                 assert!(!candidate.state_root.exists());
             }
+        });
+        fs::remove_dir_all(&root).unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn compiled_start_rejects_original_compose_mutation_after_pre_publication_compile() {
+        let root = crate::unique_test_root(&std::env::temp_dir(), "hkg-norm-recheck");
+        let result = std::panic::catch_unwind(|| {
+            let project = root.join("project");
+            let checkout = root.join("candidate");
+            fs::create_dir(&project).unwrap();
+            fs::create_dir(&checkout).unwrap();
+            let original = "services:\n  web:\n    image: alpine:3.21\n";
+            fs::write(project.join("compose.yml"), original).unwrap();
+            let candidate = Candidate::discover(&checkout).unwrap();
+            let namespace = candidate.plan(&project).unwrap().namespace;
+            let hash = format!("{:x}", crate::Hex(Sha256::digest(original)));
+            let normalized =
+                b"services:\n  web:\n    image: alpine:3.21\n    command: [echo, normalized]\n";
+            let compose = NormalizedComposeOptions {
+                branch: None,
+                project: &project,
+                expected_namespace: &namespace,
+                compose_file: Path::new("compose.yml"),
+                expected_compose_sha256: &hash,
+                compose_bytes: normalized,
+                profiles: &[],
+            };
+            let review = project::plan_normalized(&candidate, compose).unwrap();
+            let values = BTreeMap::new();
+            let readiness = BTreeMap::new();
+            let options = NormalizedRunOptions {
+                compose,
+                run: RunOptions {
+                    live_source: false,
+                    shared_source: false,
+                    release_initializer_cache: BTreeSet::new(),
+                    routing_enrolled: false,
+                    loopback_ports: false,
+                    project: PlanOptions {
+                        branch: None,
+                        project: &project,
+                        compose_file: Path::new("compose.yml"),
+                        profiles: &[],
+                    },
+                    expected_plan: &review.plan_id,
+                    source_revision: None,
+                    non_secret_values: &values,
+                    readiness: &readiness,
+                    run_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    timeout: Duration::from_secs(1),
+                },
+            };
+            let compiled =
+                compile_normalized_inputs(&candidate, &options, &BTreeMap::new()).unwrap();
+            // Simulate the original Compose file changing on disk between pre-publication
+            // compile and post-publication admission.
+            fs::write(
+                project.join("compose.yml"),
+                "services:\n  web:\n    image: alpine:3.20\n",
+            )
+            .unwrap();
+            let err = run_compiled(
+                &candidate,
+                options,
+                compiled,
+                &ManagedFiles::new(),
+                Instant::now() + Duration::from_secs(10),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "execution_plan_changed");
+            // Zero provider/guest state was touched or allocated.
+            assert!(!candidate.state_root.exists());
         });
         fs::remove_dir_all(&root).unwrap();
         result.unwrap();

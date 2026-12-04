@@ -1746,7 +1746,7 @@ pub fn up_warm(
         return Ok(WarmUpOutcome::NeedsFullUp);
     }
     let resumed = crate::timings::measure(crate::timings::Step::VmReattach, None, |_| {
-        running_start::resume(candidate, running, &request, |_lease| {
+        running_start::resume_read_only(candidate, running, &request, |_lease| {
             #[cfg(target_os = "macos")]
             if let Some(guard) = &retained_guard {
                 guard.verify(candidate, _lease)?;

@@ -855,8 +855,10 @@ fn ensure_one_warm(
         }) else {
             return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         };
-        if policy.build_deadline.is_none() {
-            image_tag_store::protect_service_image(candidate, reference)?;
+        if policy.build_deadline.is_none()
+            && !image_tag_store::is_service_image_protected(candidate, reference)?
+        {
+            return Ok(WarmEnsureOutcome::NeedsFullEnsure);
         }
         return Ok(WarmEnsureOutcome::Verified(EnsuredImage {
             pinned_reference: reference.to_owned(),
@@ -908,8 +910,11 @@ fn ensure_one_warm(
                 && receipt.image_id == config
         })
         .map(|receipt| receipt.archive_sha256);
-    if policy.build_deadline.is_none() && reference.contains('@') {
-        image_tag_store::protect_service_image(candidate, &config)?;
+    if policy.build_deadline.is_none()
+        && reference.contains('@')
+        && !image_tag_store::is_service_image_protected(candidate, &config)?
+    {
+        return Ok(WarmEnsureOutcome::NeedsFullEnsure);
     }
     Ok(WarmEnsureOutcome::Verified(EnsuredImage {
         pinned_reference: pinned,
@@ -2421,5 +2426,17 @@ mod tests {
         fs::create_dir(&root).unwrap();
         std::os::unix::fs::symlink("/dev/zero", root.join("receipt.json")).unwrap();
         assert!(read_receipt(&root.join("receipt.json")).is_err());
+    }
+    #[test]
+    fn warm_service_pin_check_is_read_only() {
+        let f = Fixture::new();
+        let id = format!("sha256:{}", "a".repeat(64));
+        let pins_root = f.1.state_root.join("artifacts/service-image-pins");
+        assert!(!pins_root.exists());
+        assert!(!image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
+        // Read-only warm probe must not create the pins directory or any pin entry.
+        assert!(!pins_root.exists());
+        image_tag_store::protect_service_image(&f.1, &id).unwrap();
+        assert!(image_tag_store::is_service_image_protected(&f.1, &id).unwrap());
     }
 }

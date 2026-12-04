@@ -1,5 +1,5 @@
 use super::Profile;
-use super::process::Clock;
+use super::process::{Clock, clean_command, run};
 use crate::CandidateError;
 use serde::Serialize;
 use std::path::Path;
@@ -160,54 +160,31 @@ pub fn parse_cache_headroom(text: &str) -> Result<u64, CandidateError> {
         })
 }
 
+const ADMISSION_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn parse_swapouts(text: &str) -> Result<u64, CandidateError> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("Swapouts:"))
+        .and_then(|s| s.trim().trim_end_matches('.').parse().ok())
+        .ok_or_else(|| CandidateError::new("admission_unavailable", "Cannot observe swapouts."))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VmSnapshot {
     free_memory_bytes: u64,
-    free_plus_file_cache_estimate_bytes: u64,
+    free_plus_file_cache_estimate_bytes: Option<u64>,
     swapouts: u64,
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl VmSnapshot {
-    fn from_counts(
-        page_size: u64,
-        free_pages: u64,
-        speculative_pages: u64,
-        external_pages: u64,
-        swapouts: u64,
-    ) -> Result<Self, CandidateError> {
-        if page_size == 0 {
-            return Err(CandidateError::new(
-                "admission_unavailable",
-                "Cannot observe host VM page size; refusing admission.",
-            ));
-        }
-        let free_memory_bytes = page_size.checked_mul(free_pages).ok_or_else(|| {
-            CandidateError::new(
-                "admission_unavailable",
-                "Host free memory calculation overflow.",
-            )
-        })?;
-        let speculative_bytes = page_size.checked_mul(speculative_pages).ok_or_else(|| {
-            CandidateError::new(
-                "admission_unavailable",
-                "Cannot observe file-cache estimate.",
-            )
-        })?;
-        let file_backed_bytes = page_size.checked_mul(external_pages).ok_or_else(|| {
-            CandidateError::new(
-                "admission_unavailable",
-                "Cannot observe file-cache estimate.",
-            )
-        })?;
-        // Same estimate as `parse_cache_headroom`: subtract speculative pages from
-        // free first so they are not double-counted with file-backed pages.
-        let free_plus_file_cache_estimate_bytes = free_memory_bytes
-            .saturating_sub(speculative_bytes)
-            .checked_add(file_backed_bytes)
-            .ok_or_else(|| {
-                CandidateError::new("admission_unavailable", "File-cache estimate overflow.")
-            })?;
+    fn parse_vm_stat(text: &str, include_cache_headroom: bool) -> Result<Self, CandidateError> {
+        let free_memory_bytes = parse_free_memory(text)?;
+        let free_plus_file_cache_estimate_bytes = if include_cache_headroom {
+            Some(parse_cache_headroom(text)?)
+        } else {
+            None
+        };
+        let swapouts = parse_swapouts(text)?;
         Ok(Self {
             free_memory_bytes,
             free_plus_file_cache_estimate_bytes,
@@ -216,88 +193,35 @@ impl VmSnapshot {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
-    // RAII guard for the send right returned by `mach_host_self()`.
-    struct HostPort(libc::host_t);
-    impl Drop for HostPort {
-        fn drop(&mut self) {
-            unsafe extern "C" {
-                static mach_task_self_: libc::mach_port_t;
-                fn mach_port_deallocate(
-                    task: libc::mach_port_t,
-                    name: libc::mach_port_t,
-                ) -> libc::kern_return_t;
-            }
-            // SAFETY: `self.0` is an owned send right acquired from `mach_host_self()`
-            // and is released exactly once on drop in this task.
-            let _ = unsafe { mach_port_deallocate(mach_task_self_, self.0) };
-        }
-    }
-
-    unsafe extern "C" {
-        fn mach_host_self() -> libc::host_t;
-        fn host_page_size(
-            host: libc::host_t,
-            out_page_size: *mut libc::vm_size_t,
-        ) -> libc::kern_return_t;
-    }
-
-    // Require the kernel to populate at least through `external_page_count`
-    // (which comes after `free_count`, `speculative_count`, and `swapouts`).
-    const MIN_VM_STAT64_COUNT: libc::mach_msg_type_number_t =
-        ((std::mem::offset_of!(libc::vm_statistics64, external_page_count)
-            + std::mem::size_of::<libc::natural_t>())
-            / std::mem::size_of::<libc::integer_t>()) as libc::mach_msg_type_number_t;
-
-    // SAFETY: `mach_host_self()` takes no pointers and returns a send right to
-    // the host port, which `HostPort` deallocates on drop.
-    let host = HostPort(unsafe { mach_host_self() });
-
-    let mut page_size: libc::vm_size_t = 0;
-    // SAFETY: `host.0` is a live host port and `page_size` is valid writable storage.
-    if unsafe { host_page_size(host.0, &raw mut page_size) } != libc::KERN_SUCCESS {
-        return Err(CandidateError::new(
-            "admission_unavailable",
-            "Cannot observe host VM page size; refusing admission.",
-        ));
-    }
-
-    // SAFETY: `vm_statistics64` is a plain C integer struct valid when zero-initialized.
-    let mut stat: libc::vm_statistics64 = unsafe { std::mem::zeroed() };
-    let mut count = libc::HOST_VM_INFO64_COUNT;
-    // SAFETY: `host.0` is a live host port, `stat` is valid writable storage of size
-    // `HOST_VM_INFO64_COUNT * sizeof(integer_t)`, and `count` is a live inout pointer.
-    let rc = unsafe {
-        libc::host_statistics64(
-            host.0,
-            libc::HOST_VM_INFO64,
-            (&raw mut stat).cast(),
-            &raw mut count,
-        )
-    };
-    if rc != libc::KERN_SUCCESS || count < MIN_VM_STAT64_COUNT {
-        return Err(CandidateError::new(
-            "admission_unavailable",
-            "Cannot observe host VM statistics; refusing admission.",
-        ));
-    }
-
-    VmSnapshot::from_counts(
-        page_size as u64,
-        u64::from(stat.free_count),
-        u64::from(stat.speculative_count),
-        u64::from(stat.external_page_count),
-        stat.swapouts,
-    )
+/// Observe host VM counters through Apple's `/usr/bin/vm_stat` platform binary.
+///
+/// XNU exempts Apple platform binaries from `host_statistics64`'s per-flavor
+/// 1-second shared cache, preserving fresh allocation-boundary and warm-recheck
+/// samples while also matching `vm_stat`'s `free_count - speculative_count`
+/// budgeting semantics and 3-second wall-clock bound.
+fn observe_vm_snapshot(include_cache_headroom: bool) -> Result<VmSnapshot, CandidateError> {
+    let text = run(
+        &mut clean_command(Path::new("/usr/bin/vm_stat")),
+        ADMISSION_PROBE_TIMEOUT,
+    )?;
+    VmSnapshot::parse_vm_stat(&text, include_cache_headroom)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn observe_vm_snapshot() -> Result<VmSnapshot, CandidateError> {
-    Err(CandidateError::new(
-        "admission_unavailable",
-        "Host VM statistics are only available on macOS.",
-    ))
+#[cfg(any(target_os = "macos", test))]
+fn run_bounded<T: Send + 'static>(
+    timeout: Duration,
+    probe: impl FnOnce() -> T + Send + 'static,
+    timeout_message: &'static str,
+) -> Result<T, CandidateError> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("hack-admission-probe".into())
+        .spawn(move || {
+            let _ = tx.send(probe());
+        })
+        .map_err(|_| CandidateError::new("admission_unavailable", timeout_message))?;
+    rx.recv_timeout(timeout)
+        .map_err(|_| CandidateError::new("admission_unavailable", timeout_message))
 }
 
 #[cfg(target_os = "macos")]
@@ -327,7 +251,7 @@ fn observe_memory_pressure() -> MemoryPressure {
 }
 
 #[cfg(target_os = "macos")]
-fn observe_thermal_normal() -> bool {
+fn observe_thermal_normal_raw() -> bool {
     // `IOReturn.h`: err_iokit | err_sub(0) | 0x2f0 (`kIOReturnNotFound`).
     // Matches `pmset -g therm` reporting "No thermal/performance warning level
     // has been recorded" only when both IOKit queries return `kIOReturnNotFound`.
@@ -352,9 +276,18 @@ fn observe_thermal_normal() -> bool {
     thermal_rc == K_IO_RETURN_NOT_FOUND && perf_rc == K_IO_RETURN_NOT_FOUND
 }
 
+#[cfg(target_os = "macos")]
+fn observe_thermal_normal() -> Result<bool, CandidateError> {
+    run_bounded(
+        ADMISSION_PROBE_TIMEOUT,
+        observe_thermal_normal_raw,
+        "Timed out observing thermal/performance status.",
+    )
+}
+
 #[cfg(not(target_os = "macos"))]
-fn observe_thermal_normal() -> bool {
-    false
+fn observe_thermal_normal() -> Result<bool, CandidateError> {
+    Ok(false)
 }
 
 #[derive(Debug, Serialize)]
@@ -368,12 +301,20 @@ pub struct OperatingSample {
 }
 
 pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    let vm = observe_vm_snapshot()?;
+    let vm = observe_vm_snapshot(true)?;
+    let free_plus_file_cache_estimate_bytes = vm
+        .free_plus_file_cache_estimate_bytes
+        .ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
     Ok(OperatingSample {
         free_memory_bytes: vm.free_memory_bytes,
-        free_plus_file_cache_estimate_bytes: vm.free_plus_file_cache_estimate_bytes,
+        free_plus_file_cache_estimate_bytes,
         memory_pressure: observe_memory_pressure(),
-        thermal_normal: observe_thermal_normal(),
+        thermal_normal: observe_thermal_normal()?,
         swapouts: vm.swapouts,
     })
 }
@@ -537,14 +478,20 @@ fn probe_with_disk_budget(
             .push("WU02 provider requires Apple Silicon macOS.".into());
         return Ok(result);
     }
-    let vm = observe_vm_snapshot()?;
+    let vm = observe_vm_snapshot(profile == Profile::Development)?;
     result.free_memory_bytes = Some(vm.free_memory_bytes);
     result.memory_pressure = observe_memory_pressure();
     result.memory_pressure_normal =
         result.memory_pressure.memory_pressure_state == MemoryPressureState::Normal;
     let budget_memory = if profile == Profile::Development {
-        result.free_plus_file_cache_estimate_bytes = Some(vm.free_plus_file_cache_estimate_bytes);
-        vm.free_plus_file_cache_estimate_bytes
+        let estimate = vm.free_plus_file_cache_estimate_bytes.ok_or_else(|| {
+            CandidateError::new(
+                "admission_unavailable",
+                "Cannot observe file-cache estimate.",
+            )
+        })?;
+        result.free_plus_file_cache_estimate_bytes = Some(estimate);
+        estimate
     } else {
         vm.free_memory_bytes
     };
@@ -597,7 +544,7 @@ fn probe_with_disk_budget(
     if let Some(reason) = disk_shortfall(profile, owned, available) {
         result.reasons.push(reason.into());
     }
-    result.thermal_normal = observe_thermal_normal();
+    result.thermal_normal = observe_thermal_normal()?;
     if !result.thermal_normal {
         result
             .reasons
@@ -1117,40 +1064,193 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vm_snapshot_matches_text_parsers_and_refuses_zero_or_overflow() {
-        let snapshot = VmSnapshot::from_counts(4096, 12, 10, 100, 7).unwrap();
-        assert_eq!(snapshot.free_memory_bytes, 12 * 4096);
-        assert_eq!(snapshot.free_plus_file_cache_estimate_bytes, 102 * 4096);
-        assert_eq!(snapshot.swapouts, 7);
+    fn format_apple_vm_stat(
+        page_size: u64,
+        raw_free_pages: u64,
+        speculative_pages: u64,
+        file_backed_pages: u64,
+        swapouts: u64,
+    ) -> String {
+        // Apple's `vm_stat` prints `free_count - speculative_count` as "Pages free:".
+        let printed_free = raw_free_pages.saturating_sub(speculative_pages);
+        format!(
+            "Mach Virtual Memory Statistics: (page size of {page_size} bytes)\n\
+             Pages free: {printed_free}.\n\
+             Pages speculative: {speculative_pages}.\n\
+             File-backed pages: {file_backed_pages}.\n\
+             Swapouts: {swapouts}.\n"
+        )
+    }
 
-        // Speculative larger than free saturates at zero before adding file-backed pages.
-        let saturated = VmSnapshot::from_counts(16384, 5, 20, 10, 0).unwrap();
-        assert_eq!(saturated.free_memory_bytes, 5 * 16384);
-        assert_eq!(saturated.free_plus_file_cache_estimate_bytes, 10 * 16384);
-
-        // Zero page size and arithmetic overflow fail closed as admission_unavailable.
-        for bad in [
-            VmSnapshot::from_counts(0, 12, 0, 0, 0),
-            VmSnapshot::from_counts(16384, u64::MAX, 0, 0, 0),
-            VmSnapshot::from_counts(16384, 1, u64::MAX, 0, 0),
-            VmSnapshot::from_counts(16384, 1, 0, u64::MAX, 0),
-            VmSnapshot::from_counts(1, u64::MAX, 0, 1, 0),
-        ] {
-            assert_eq!(bad.unwrap_err().code, "admission_unavailable");
+    fn admission_from_vm_stat(profile: Profile, text: &str) -> Admission {
+        let vm = VmSnapshot::parse_vm_stat(text, profile == Profile::Development).unwrap();
+        let budget_memory = if profile == Profile::Development {
+            vm.free_plus_file_cache_estimate_bytes.unwrap()
+        } else {
+            vm.free_memory_bytes
+        };
+        let mut reasons = Vec::new();
+        if budget_memory < profile.minimum_free_memory_bytes() {
+            reasons.push("memory below floor".into());
         }
+        Admission {
+            profile,
+            host_supported: true,
+            free_memory_bytes: Some(vm.free_memory_bytes),
+            minimum_free_memory_bytes: profile.minimum_free_memory_bytes(),
+            free_plus_file_cache_estimate_bytes: vm.free_plus_file_cache_estimate_bytes,
+            memory_budget_basis: if profile == Profile::Research {
+                "raw-free-pages"
+            } else {
+                "free-plus-file-cache-estimate"
+            },
+            memory_pressure: MemoryPressure::from_level(Some(1)),
+            memory_pressure_normal: true,
+            disk_free_bytes: Some(200 * 1024 * 1024 * 1024),
+            minimum_disk_free_bytes: disk_budget(profile, OwnedPool::Fresh).0,
+            disk_budget_basis: disk_budget(profile, OwnedPool::Fresh).1,
+            one_minute_load: Some(1.0),
+            load_ceiling: load_ceiling(profile),
+            thermal_normal: true,
+            swapouts: Some(vm.swapouts),
+            admitted: reasons.is_empty(),
+            reasons,
+            retained_reserve_refusal: None,
+        }
+    }
+
+    #[test]
+    fn vm_stat_snapshot_matches_text_parsers_and_preserves_speculative_floors() {
+        const PAGE: u64 = 16_384;
+        const GIB_PAGES: u64 = (1024 * 1024 * 1024) / PAGE;
+
+        // 15.5 GiB printed free + 1 GiB speculative => raw Mach free_count is 16.5 GiB.
+        // Research MUST still refuse because printed "Pages free" is 15.5 GiB < 16 GiB.
+        let research_below = format_apple_vm_stat(
+            PAGE,
+            (16 * GIB_PAGES) + (GIB_PAGES / 2),
+            GIB_PAGES,
+            0,
+            7,
+        );
+        let research_snap = VmSnapshot::parse_vm_stat(&research_below, false).unwrap();
+        assert_eq!(
+            research_snap.free_memory_bytes,
+            parse_free_memory(&research_below).unwrap()
+        );
+        assert_eq!(research_snap.free_plus_file_cache_estimate_bytes, None);
+        assert_eq!(research_snap.swapouts, 7);
+        let research_sample = admission_from_vm_stat(Profile::Research, &research_below);
+        assert!(!research_sample.admitted);
+        assert!(check(Profile::Research, &research_sample, None).is_err());
+
+        // 16 GiB printed free + 1 GiB speculative (raw 17 GiB) clears the 16 GiB floor.
+        let research_at = format_apple_vm_stat(PAGE, 17 * GIB_PAGES, GIB_PAGES, 0, 7);
+        let research_ok = admission_from_vm_stat(Profile::Research, &research_at);
+        assert!(research_ok.admitted);
+        assert_eq!(check(Profile::Research, &research_ok, None).unwrap(), 7);
+
+        // Development subtracts speculative pages from printed free before adding file-backed:
+        // 9.5 GiB printed free + 1 GiB speculative (raw 10.5 GiB) + 1 GiB file-backed
+        // => (9.5 - 1.0) + 1.0 = 9.5 GiB < 10 GiB => refused.
+        let dev_below = format_apple_vm_stat(
+            PAGE,
+            (10 * GIB_PAGES) + (GIB_PAGES / 2),
+            GIB_PAGES,
+            GIB_PAGES,
+            11,
+        );
+        let dev_snap = VmSnapshot::parse_vm_stat(&dev_below, true).unwrap();
+        assert_eq!(
+            dev_snap.free_memory_bytes,
+            parse_free_memory(&dev_below).unwrap()
+        );
+        assert_eq!(
+            dev_snap.free_plus_file_cache_estimate_bytes,
+            Some(parse_cache_headroom(&dev_below).unwrap())
+        );
+        let dev_sample = admission_from_vm_stat(Profile::Development, &dev_below);
+        assert!(!dev_sample.admitted);
+        assert!(check(Profile::Development, &dev_sample, None).is_err());
+
+        // Adding 0.5 GiB file-backed reaches the exact 10 GiB Development floor.
+        let dev_at = format_apple_vm_stat(
+            PAGE,
+            (10 * GIB_PAGES) + (GIB_PAGES / 2),
+            GIB_PAGES,
+            GIB_PAGES + (GIB_PAGES / 2),
+            11,
+        );
+        let dev_ok = admission_from_vm_stat(Profile::Development, &dev_at);
+        assert!(dev_ok.admitted);
+        assert_eq!(check(Profile::Development, &dev_ok, None).unwrap(), 11);
+
+        // Malformed, missing swapouts, zero page size, or overflow fail closed.
+        for bad in [
+            "",
+            "(page size of 0 bytes)\nPages free: 12.\nPages speculative: 0.\nFile-backed pages: 0.\nSwapouts: 0.\n",
+            "(page size of 16384 bytes)\nPages free: 12.\nPages speculative: 0.\nFile-backed pages: 0.\n",
+            "(page size of 16384 bytes)\nPages free: 18446744073709551615.\nPages speculative: 0.\nFile-backed pages: 0.\nSwapouts: 0.\n",
+        ] {
+            assert_eq!(
+                VmSnapshot::parse_vm_stat(bad, true).unwrap_err().code,
+                "admission_unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_observation_enforces_wall_clock_timeout_and_parses_thermal_text() {
+        assert!(thermal_normal(
+            "No thermal warning level has been recorded\nNo performance warning level has been recorded\n"
+        ));
+        assert!(!thermal_normal("CPU_Speed_Limit = 80\n"));
+
+        assert_eq!(
+            run_bounded(Duration::from_secs(1), || 42u32, "timed out").unwrap(),
+            42
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let err = run_bounded(
+            Duration::from_millis(25),
+            move || {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                true
+            },
+            "Timed out observing thermal/performance status.",
+        )
+        .unwrap_err();
+        let _ = tx.send(());
+        assert_eq!(err.code, "admission_unavailable");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn native_macos_observation_returns_valid_vm_pressure_and_probe() {
-        let vm = observe_vm_snapshot().unwrap();
-        assert!(vm.free_plus_file_cache_estimate_bytes > 0);
+    fn native_macos_observation_matches_platform_tools_and_probe() {
+        let vm = observe_vm_snapshot(true).unwrap();
+        assert!(vm.free_plus_file_cache_estimate_bytes.unwrap() > 0);
+        let pmset = run(
+            clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
+            ADMISSION_PROBE_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(observe_thermal_normal().unwrap(), thermal_normal(&pmset));
+        let sysctl = run(
+            clean_command(Path::new("/usr/sbin/sysctl"))
+                .args(["-n", "kern.memorystatus_vm_pressure_level"]),
+            ADMISSION_PROBE_TIMEOUT,
+        )
+        .unwrap();
         let pressure = observe_memory_pressure();
         assert!(pressure.memory_pressure_level.is_some());
+        assert_eq!(
+            pressure.memory_pressure_state,
+            MemoryPressure::parse(&sysctl).memory_pressure_state
+        );
         let op = operating_sample().unwrap();
         assert!(op.free_plus_file_cache_estimate_bytes > 0);
         assert!(op.memory_pressure.memory_pressure_level.is_some());
+        assert_eq!(op.thermal_normal, thermal_normal(&pmset));
         let admission = probe_for(&std::env::temp_dir(), Profile::Development).unwrap();
         assert!(admission.free_memory_bytes.is_some());
         assert!(admission.free_plus_file_cache_estimate_bytes.is_some());

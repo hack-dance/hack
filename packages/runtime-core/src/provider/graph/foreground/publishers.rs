@@ -728,22 +728,28 @@ impl Publishers {
     /// The foreground owner alone follows engine restart generations. Fully
     /// retire and reap one old reservation before reserving its replacement;
     /// neighboring publishers remain enrolled and watched throughout.
+    /// Returns `true` when any restart, probe recovery, HTTPS/port rebind,
+    /// publisher exit, or lease deferral occurred so the caller resets its
+    /// adaptive poll interval to 1 s.
     pub(super) fn supervise_restarts(
         &mut self,
         candidate: &Candidate,
         run: &str,
         signals: &signals::Events,
-    ) -> Result<(), CandidateError> {
+    ) -> Result<bool, CandidateError> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let check = || check_deadline(signals, deadline);
+        let down_before = self.children.iter().filter(|child| child.down()).count();
         self.reap_exited(candidate)?;
+        let mut activity = self.has_pending_reap()
+            || self.children.iter().filter(|child| child.down()).count() != down_before;
         let excluded = self
             .children
             .iter()
             .filter(|child| child.down())
             .map(|child| child.service.clone())
             .collect();
-        graph::bridges::supervise_probes(
+        activity |= graph::bridges::supervise_probes(
             candidate,
             run,
             &mut self.probe_generations,
@@ -751,7 +757,9 @@ impl Publishers {
             &excluded,
             &check,
         )?;
-        for selected in graph::bridges::changed_publications(candidate, run)? {
+        let (changed, deferred) = graph::bridges::changed_publications(candidate, run)?;
+        activity |= deferred;
+        for selected in changed {
             let index = self
                 .children
                 .iter()
@@ -766,6 +774,7 @@ impl Publishers {
             {
                 continue;
             }
+            activity = true;
             check_deadline(signals, deadline)?;
             if !graph::bridges::retire_rebind(candidate, &selected, &check)? {
                 continue;
@@ -833,7 +842,8 @@ impl Publishers {
                 eprintln!("Published port busy; publication remains retired.");
             }
         }
-        Ok(())
+        activity |= self.has_pending_reap();
+        Ok(activity)
     }
 
     fn frontend_for(

@@ -54,3 +54,29 @@ fills, the oldest receipts expire as new ones are added.
 
 If all 64 attempts need their active directories, startup reports the attempt
 limit. Run `hack doctor --native-cleanup inspect` for cleanup guidance.
+
+## Idle polling and guest memory cadence
+
+To avoid continuous idle CPU wakeups on quiet projects, background watchers back
+off when state is steady and reset immediately on observed changes:
+
+- **Restart supervision (HTTPS routes and loopback ports).** The foreground
+  graph owner polls restart-supervised services every 1 s after startup or
+  activity, then doubles the interval up to a 15 s cap while idle. An engine
+  restart on an idle graph can therefore leave a stale HTTPS route or port
+  binding for up to 15 s before rebinding. Any probe recovery, route or port
+  rebind, publisher exit, extension, restore, or lease deferral resets the
+  interval to 1 s.
+- **Attached `hack up` exit monitoring.** When all supervised services remain
+  running in an attached `hack up` session, the exit monitor backs off from 1 s
+  up to 30 s. Attached `up` can therefore take up to 30 s plus one status RPC
+  round-trip to notice the final service exit and start cleanup.
+- **Guest memory peak sampling.** The guest memory sampler backs off from 2 s
+  up to 30 s while idle. Brief memory spikes between 30 s samples can be missed
+  by the sampled peak, while kernel cumulative counters (PSI stalls, OOM kills,
+  and major faults) remain preserved.
+- **Guest memory return.** After its initial post-startup reclaim, the guest
+  memory-return loop continues watching for quiet periods (60 s idle watch,
+  90 s quiet window) and can compact and return free guest memory repeatedly
+  while the pool stays idle.
+

@@ -366,15 +366,22 @@ describe("CI workflow wiring", () => {
 
   test("the changes job exposes every scope output and checks out the merge parent", async () => {
     const changes = (await ciWorkflow()).jobs.changes;
-    const keys = [...Object.keys(fullPushPlan()), "ci_evidence"].sort();
+    const keys = [
+      ...Object.keys(fullPushPlan()),
+      "ci_evidence",
+      "no_docker",
+    ].sort();
     expect(Object.keys(changes?.outputs ?? {}).sort()).toEqual(
-      [...keys, "guest_hosts"].sort()
+      [...keys, "docker_tier", "guest_hosts"].sort()
     );
     for (const key of keys) {
       expect(changes?.outputs?.[key]).toBe(
         `\${{ steps.scope.outputs.${key} }}`
       );
     }
+    expect(changes?.outputs?.docker_tier).toBe(
+      "${{ steps.scope.outputs.docker_tier || steps.scope.outputs.docker_suite }}"
+    );
     const checkout = changes?.steps?.find((step) =>
       String((step as { uses?: string }).uses).startsWith("actions/checkout")
     );
@@ -470,16 +477,24 @@ describe("CI workflow wiring", () => {
     expect(
       guest?.steps?.some((step) => step.name === "Test bounded guest protocol")
     ).toBe(true);
-    for (const name of [
-      "runtime-images",
-      "docker-e2e-shard",
-      "linux-process-lifetime",
-    ]) {
+    expect(jobs["docker-e2e-shard"]?.needs).toBe("changes");
+    expect(jobs["docker-e2e-shard"]?.if).toBe(
+      "${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}"
+    );
+    for (const name of ["runtime-images", "linux-process-lifetime"]) {
       expect(jobs[name]?.needs, name).toBe("changes");
       expect(jobs[name]?.if, name).toBe(
-        "${{ needs.changes.outputs.docker_suite == 'true' && needs.changes.outputs.draft != 'true' }}"
+        "${{ needs.changes.outputs.docker_tier == 'true' && needs.changes.outputs.draft != 'true' }}"
       );
     }
+    const noDockerTest = jobs["test-focus"]?.steps?.find(
+      (step) => step.name === "Test global commands without Docker on PATH"
+    );
+    expect(noDockerTest?.if).toBe(
+      "${{ needs.changes.outputs.no_docker == 'true' }}"
+    );
+    expect(jobs.test?.needs).toContain("test-focus");
+    expect(jobs.test?.needs).toContain("docker-e2e");
     expect(jobs["resource-e2e"]?.needs).toBe("changes");
     expect(jobs["resource-e2e"]?.if).toBe(
       "${{ needs.changes.outputs.resource_e2e == 'true' }}"

@@ -235,8 +235,11 @@ unexpected skips. This adds no default Mac minutes; the existing Linux lane also
 builds the release bundle. Ready Rust-input PRs retain Linux
 candidate/compiler checks while deferring macOS. Protected CI inputs retain full
 Linux/Docker/build tiers. Ready PRs defer macOS unless labeled `ci:mac` or
-`ci:full`, or targeting `main`; the latter retains Intel. Light PRs skip build smoke,
-macOS and Docker;
+`ci:full`, or targeting `main`; the latter retains Intel. Ready PRs that touch env
+storage, init or the E2E harness run the four Docker E2E shards. Global install
+inputs also select a Linux pass with Docker absent from `PATH` in `test focus`.
+The required `test` check waits for both when selected. Light PRs otherwise skip
+build smoke, macOS and Docker;
 ordinary `next` integrations defer Intel to explicit release qualification. Deferred
 platform/Docker evidence comes from next pushes. Lead readiness requires green Linux jobs,
 clean persistent review and handled bot findings; list pending Mac/Docker jobs.

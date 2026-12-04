@@ -1891,11 +1891,12 @@ pub fn sample_process_footprint(pid: u32) -> Option<HostFootprintSample> {
     if rc != 0 {
         return None;
     }
+    let phys_footprint_kib = info.ri_phys_footprint / 1024;
     Some(HostFootprintSample {
         pid,
         rss_kib: info.ri_resident_size / 1024,
-        phys_footprint_kib: info.ri_phys_footprint / 1024,
-        max_phys_footprint_kib: info.ri_lifetime_max_phys_footprint / 1024,
+        phys_footprint_kib,
+        max_phys_footprint_kib: (info.ri_lifetime_max_phys_footprint / 1024).max(phys_footprint_kib),
     })
 }
 
@@ -2468,13 +2469,24 @@ fn splice_tcp_to_uds(tcp: TcpStream, vsock_socket: &Path) -> io::Result<()> {
 /// [`DEFAULT_STACK_WEB_BODY`] on `127.0.0.1:<guest_port>/health` and trapping `TERM`/`INT`
 /// cleanly as container PID 1.
 pub fn default_web_container_argv(guest_port: u16) -> Vec<String> {
+    let body_len = DEFAULT_STACK_WEB_BODY.len();
     let script = format!(
         "trap 'kill $PID 2>/dev/null; wait $PID 2>/dev/null; exit 0' TERM INT; \
-         mkdir -p /www && printf '{DEFAULT_STACK_WEB_BODY}' > /www/health && \
+         mkdir -p /www && printf '%s' '{DEFAULT_STACK_WEB_BODY}' > /www/health && \
          if command -v httpd >/dev/null 2>&1; then \
            httpd -f -p 127.0.0.1:{guest_port} -h /www & \
          else \
-           (while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 15\\r\\nConnection: close\\r\\n\\r\\n{DEFAULT_STACK_WEB_BODY}' | nc -l -p {guest_port}; done) & \
+           cat <<'SERVEEOF' > /www/serve.sh\n\
+#!/bin/sh\n\
+CR=$(printf '\\r')\n\
+while IFS= read -r l; do\n\
+  [ -z \"$l\" ] || [ \"$l\" = \"$CR\" ] && break\n\
+done\n\
+printf 'HTTP/1.1 200 OK\\r\\nContent-Length: {body_len}\\r\\nConnection: close\\r\\n\\r\\n'\n\
+cat /www/health\n\
+SERVEEOF\n\
+           chmod +x /www/serve.sh && \
+           nc -lk -p {guest_port} -e /www/serve.sh & \
          fi; \
          PID=$!; wait $PID"
     );

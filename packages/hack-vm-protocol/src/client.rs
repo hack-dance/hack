@@ -222,6 +222,121 @@ pub struct MemoryTrimResult {
     pub elapsed_us: u64,
 }
 
+/// Parameters for starting a persistent isolated container inside the guest (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStartSpec {
+    /// Bounded container identifier (`[a-zA-Z0-9_-]{1,64}`).
+    pub id: String,
+    /// Ordered list of guest virtio-blk EROFS devices (`/dev/vd[a-z]`).
+    pub erofs_devices: Vec<String>,
+    /// Container program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Container environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` limit in MiB (`0` = unlimited).
+    pub memory_max_mib: u32,
+}
+
+/// Outcome returned by `Session::container_start` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStarted {
+    /// Container identifier echoed from the request.
+    pub id: String,
+    /// Container PID 1 in the guest root PID namespace.
+    pub pid: u32,
+    /// Microseconds spent mounting EROFS block layers.
+    pub erofs_mount_us: u64,
+    /// Microseconds spent mounting tmpfs and OverlayFS.
+    pub overlay_mount_us: u64,
+    /// Total elapsed microseconds spent starting the container.
+    pub start_us: u64,
+}
+
+/// Parameters for executing a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerExecSpec {
+    /// Target persistent container identifier.
+    pub id: String,
+    /// Program and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Additional environment variables in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the container rootfs.
+    pub workdir: String,
+    /// Execution timeout in milliseconds (`1..=600_000`).
+    pub timeout_ms: u32,
+    /// Maximum captured bytes per stdout/stderr stream.
+    pub max_output_bytes: u32,
+}
+
+/// Outcome returned by `Session::container_exec` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerExecResult {
+    /// Observed process exit code (`-128..=255`).
+    pub exit_code: i32,
+    /// Bounded captured standard output bytes.
+    pub stdout: Vec<u8>,
+    /// Bounded captured standard error bytes.
+    pub stderr: Vec<u8>,
+    /// Microseconds spent running the `setns` exec process.
+    pub exec_us: u64,
+}
+
+/// Outcome returned by `Session::container_freeze` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerFreezeResult {
+    /// Target container identifier.
+    pub id: String,
+    /// True when the container cgroup is frozen.
+    pub frozen: bool,
+    /// Microseconds spent freezing the cgroup.
+    pub elapsed_us: u64,
+}
+
+/// Outcome returned by `Session::container_thaw` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerThawResult {
+    /// Target container identifier.
+    pub id: String,
+    /// True when the container cgroup remains frozen (`false` after successful thaw).
+    pub frozen: bool,
+    /// Microseconds spent thawing the cgroup.
+    pub elapsed_us: u64,
+}
+
+/// Outcome returned by `Session::container_stop` (`CAP_CONTAINER`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerStopped {
+    /// Target container identifier.
+    pub id: String,
+    /// Observed container exit code.
+    pub exit_code: i32,
+    /// Microseconds spent stopping and cleaning up the container.
+    pub stop_us: u64,
+}
+
+/// Outcome returned by `Session::tcp_forward_start` (`CAP_SOCKETS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpForwardStarted {
+    /// Listening guest `AF_VSOCK` port (`1024..=65535`, excluding `5000`).
+    pub vsock_port: u32,
+    /// Target guest loopback TCP port (`1..=65535`).
+    pub guest_port: u16,
+    /// True when the forwarder is active.
+    pub active: bool,
+}
+
+/// Outcome returned by `Session::tcp_forward_stop` (`CAP_SOCKETS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpForwardStopped {
+    /// Guest `AF_VSOCK` port targeted for teardown.
+    pub vsock_port: u32,
+    /// True when an active forwarder was stopped.
+    pub stopped: bool,
+}
+
 /// Host-side command transport. Each call uses a new channel on the session.
 pub trait GuestClient {
     /// Submit one command and collect its final response.
@@ -672,6 +787,173 @@ impl<'a> Session<'a> {
             _ => Err(Error::Invalid),
         }
     }
+
+    /// Start a persistent isolated container on EROFS + OverlayFS (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_start(
+        &mut self,
+        spec: ContainerStartSpec,
+    ) -> Result<ContainerStarted, Error> {
+        let req = Request::ContainerStart {
+            id: spec.id,
+            erofs_devices: spec.erofs_devices,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            memory_max_mib: spec.memory_max_mib,
+        };
+        match self.execute(&req)? {
+            Response::ContainerStarted {
+                id,
+                pid,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            } => Ok(ContainerStarted {
+                id,
+                pid,
+                erofs_mount_us,
+                overlay_mount_us,
+                start_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Execute a command inside a running persistent container via `setns` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or any field is invalid.
+    pub fn container_exec(
+        &mut self,
+        spec: ContainerExecSpec,
+    ) -> Result<ContainerExecResult, Error> {
+        let req = Request::ContainerExec {
+            id: spec.id,
+            argv: spec.argv,
+            env: spec.env,
+            workdir: spec.workdir,
+            timeout_ms: spec.timeout_ms,
+            max_output_bytes: spec.max_output_bytes,
+        };
+        match self.execute(&req)? {
+            Response::ContainerExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                exec_us,
+            } => Ok(ContainerExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                exec_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// List all persistent managed containers and their live status/memory usage (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated.
+    pub fn container_ps(&mut self) -> Result<Vec<ContainerSummary>, Error> {
+        match self.execute(&Request::ContainerPs {})? {
+            Response::ContainerPsResult { containers } => Ok(containers),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Freeze a running persistent container via cgroup v2 `cgroup.freeze` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or `id` is invalid.
+    pub fn container_freeze(&mut self, id: impl Into<String>) -> Result<ContainerFreezeResult, Error> {
+        match self.execute(&Request::ContainerFreeze { id: id.into() })? {
+            Response::ContainerFreezeResult {
+                id,
+                frozen,
+                elapsed_us,
+            } => Ok(ContainerFreezeResult {
+                id,
+                frozen,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Thaw a frozen persistent container via cgroup v2 `cgroup.freeze` (`CAP_CONTAINER`).
+    /// Returns `Error::Invalid` before sending if `CAP_CONTAINER` was not negotiated or `id` is invalid.
+    pub fn container_thaw(&mut self, id: impl Into<String>) -> Result<ContainerThawResult, Error> {
+        match self.execute(&Request::ContainerThaw { id: id.into() })? {
+            Response::ContainerThawResult {
+                id,
+                frozen,
+                elapsed_us,
+            } => Ok(ContainerThawResult {
+                id,
+                frozen,
+                elapsed_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Gracefully stop and clean up a persistent container (`CAP_CONTAINER`).
+    /// `grace_ms` must be in `0..=60_000`.
+    pub fn container_stop(
+        &mut self,
+        id: impl Into<String>,
+        grace_ms: u32,
+    ) -> Result<ContainerStopped, Error> {
+        match self.execute(&Request::ContainerStop {
+            id: id.into(),
+            grace_ms,
+        })? {
+            Response::ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            } => Ok(ContainerStopped {
+                id,
+                exit_code,
+                stop_us,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Start forwarding host connections on `AF_VSOCK` `vsock_port` (`1024..=65535`, `!= 5000`)
+    /// to guest loopback `127.0.0.1:guest_port` (`1..=65535`) (`CAP_SOCKETS`).
+    pub fn tcp_forward_start(
+        &mut self,
+        vsock_port: u32,
+        guest_port: u16,
+    ) -> Result<TcpForwardStarted, Error> {
+        match self.execute(&Request::TcpForwardStart {
+            vsock_port,
+            guest_port,
+        })? {
+            Response::TcpForwardStarted {
+                vsock_port,
+                guest_port,
+                active,
+            } => Ok(TcpForwardStarted {
+                vsock_port,
+                guest_port,
+                active,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    /// Stop an active `AF_VSOCK`-to-loopback TCP forwarder on `vsock_port` (`CAP_SOCKETS`).
+    pub fn tcp_forward_stop(&mut self, vsock_port: u32) -> Result<TcpForwardStopped, Error> {
+        match self.execute(&Request::TcpForwardStop { vsock_port })? {
+            Response::TcpForwardStopped {
+                vsock_port,
+                stopped,
+            } => Ok(TcpForwardStopped {
+                vsock_port,
+                stopped,
+            }),
+            _ => Err(Error::Invalid),
+        }
+    }
 }
 impl GuestClient for Session<'_> {
     fn execute(&mut self, req: &Request) -> Result<Response, Error> {
@@ -704,8 +986,16 @@ impl GuestClient for Session<'_> {
             | Request::ExposeUnixSocket { .. }
             | Request::MountUnixSocket { .. }
             | Request::RemoveSocket { .. }
+            | Request::TcpForwardStart { .. }
+            | Request::TcpForwardStop { .. }
             | Request::InvalidatePaths { .. }
-            | Request::ContainerRun { .. } => None,
+            | Request::ContainerRun { .. }
+            | Request::ContainerStart { .. }
+            | Request::ContainerExec { .. }
+            | Request::ContainerPs {}
+            | Request::ContainerFreeze { .. }
+            | Request::ContainerThaw { .. }
+            | Request::ContainerStop { .. } => None,
         };
         if handle.is_some_and(|h| h.boot != self.boot || h.incarnation != self.incarnation) {
             return Err(Error::StaleHandle);

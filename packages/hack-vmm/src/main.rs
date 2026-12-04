@@ -8,8 +8,10 @@ use hack_vmm::{
     initramfs::{AgentInitramfsSpec, build_agent_initramfs},
     krun::DlopenKrunApi,
     live_boot::{
-        DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTAINER_MAX_OUTPUT_BYTES, DEFAULT_CONTAINER_WORKDIR,
-        DEFAULT_EROFS_DEVICE, DEFAULT_SHUTDOWN_TIMEOUT, ErofsVerifySpec, LiveBootOptions,
+        BenchStackOptions, DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTAINER_MAX_OUTPUT_BYTES,
+        DEFAULT_CONTAINER_WORKDIR, DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EROFS_DEVICE,
+        DEFAULT_SHUTDOWN_TIMEOUT, DEFAULT_STACK_EXEC_PROBES, DEFAULT_STACK_GUEST_PORT,
+        DEFAULT_STACK_HTTP_REQUESTS, DEFAULT_STACK_VSOCK_PORT, ErofsVerifySpec, LiveBootOptions,
         LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
 };
@@ -74,6 +76,20 @@ enum Command {
         console_log: Option<PathBuf>,
         timeout_ms: Option<u64>,
         max_output_bytes: u32,
+        json: bool,
+    },
+    BenchStack {
+        config: PathBuf,
+        libkrun: PathBuf,
+        erofs_devices: Vec<String>,
+        vsock_port: u32,
+        guest_port: u16,
+        http_requests: u32,
+        exec_probes: u32,
+        memory_max_mib: u32,
+        trim_memory: bool,
+        console_log: Option<PathBuf>,
+        timeout_ms: Option<u64>,
         json: bool,
     },
     InternalVmmWorker {
@@ -349,6 +365,7 @@ where
         "boot" => parse_boot_flags("boot", false, iter),
         "probe-boot" => parse_boot_flags("probe-boot", true, iter),
         "run-container" => parse_run_container_flags(iter),
+        "bench-stack" => parse_bench_stack_flags(iter),
         "--internal-vmm-worker" => {
             let mut config: Option<PathBuf> = None;
             let mut libkrun: Option<PathBuf> = None;
@@ -536,6 +553,147 @@ where
     })
 }
 
+fn parse_bench_stack_flags<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut config: Option<PathBuf> = None;
+    let mut libkrun: Option<PathBuf> = None;
+    let mut erofs_devices: Vec<String> = Vec::new();
+    let mut vsock_port = DEFAULT_STACK_VSOCK_PORT;
+    let mut guest_port = DEFAULT_STACK_GUEST_PORT;
+    let mut http_requests = DEFAULT_STACK_HTTP_REQUESTS;
+    let mut exec_probes = DEFAULT_STACK_EXEC_PROBES;
+    let mut memory_max_mib: u32 = 0;
+    let mut trim_memory = false;
+    let mut console_log: Option<PathBuf> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--config'".to_owned())?;
+                config = Some(PathBuf::from(val));
+            }
+            "--libkrun" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                libkrun = Some(PathBuf::from(val));
+            }
+            "--erofs-device" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing device path after '--erofs-device'".to_owned())?;
+                erofs_devices.push(val);
+            }
+            "--vsock-port" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing port after '--vsock-port'".to_owned())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--vsock-port' value: '{val}'"))?;
+                if !(1024..=65_535).contains(&parsed) || parsed == DEFAULT_CONTROL_VSOCK_PORT {
+                    return Err("'--vsock-port' must be in 1024..=65535 and not 5000".to_owned());
+                }
+                vsock_port = parsed;
+            }
+            "--guest-port" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing port after '--guest-port'".to_owned())?;
+                let parsed = val
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid '--guest-port' value: '{val}'"))?;
+                if parsed == 0 {
+                    return Err("'--guest-port' must be in 1..=65535".to_owned());
+                }
+                guest_port = parsed;
+            }
+            "--http-requests" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing count after '--http-requests'".to_owned())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--http-requests' value: '{val}'"))?;
+                if parsed == 0 || parsed > 10_000 {
+                    return Err("'--http-requests' must be in 1..=10000".to_owned());
+                }
+                http_requests = parsed;
+            }
+            "--exec-probes" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing count after '--exec-probes'".to_owned())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--exec-probes' value: '{val}'"))?;
+                if parsed == 0 || parsed > 1_000 {
+                    return Err("'--exec-probes' must be in 1..=1000".to_owned());
+                }
+                exec_probes = parsed;
+            }
+            "--memory-max-mib" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing MiB count after '--memory-max-mib'".to_owned())?;
+                memory_max_mib = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--memory-max-mib' value: '{val}'"))?;
+            }
+            "--trim-memory" => trim_memory = true,
+            "--console-log" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--console-log'".to_owned())?;
+                console_log = Some(PathBuf::from(val));
+            }
+            "--timeout-ms" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing milliseconds after '--timeout-ms'".to_owned())?;
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+                if parsed == 0 || parsed > 600_000 {
+                    return Err("'--timeout-ms' must be in 1..=600000".to_owned());
+                }
+                timeout_ms = Some(parsed);
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown flag for 'bench-stack': {other}")),
+        }
+    }
+
+    let config =
+        config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
+    let libkrun =
+        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    if erofs_devices.is_empty() {
+        return Err("at least one '--erofs-device <dev>' is required for 'bench-stack'".to_owned());
+    }
+
+    Ok(Command::BenchStack {
+        config,
+        libkrun,
+        erofs_devices,
+        vsock_port,
+        guest_port,
+        http_requests,
+        exec_probes,
+        memory_max_mib,
+        trim_memory,
+        console_log,
+        timeout_ms,
+        json,
+    })
+}
+
 fn read_bounded_file(path: &Path) -> Result<String, VmmError> {
     let file = File::open(path).map_err(|source| VmmError::Io {
         context: "opening config file",
@@ -578,7 +736,8 @@ fn usage() -> &'static str {
      \x20 hack-vmm stage-rootfs --agent <path> --out-dir <dir> [--owner-token <tok>] [--json]\n\
      \x20 hack-vmm boot --config <path> --libkrun <path> [--dry-run] [--probe-and-exit] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
      \x20 hack-vmm probe-boot --config <path> --libkrun <path> [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
-     \x20 hack-vmm run-container --config <path> --libkrun <path> --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n"
+     \x20 hack-vmm run-container --config <path> --libkrun <path> --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n\
+     \x20 hack-vmm bench-stack --config <path> --libkrun <path> --erofs-device <dev>... [--vsock-port <port>] [--guest-port <port>] [--http-requests <N>] [--exec-probes <N>] [--memory-max-mib <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--json]\n"
 }
 
 fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
@@ -878,6 +1037,90 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
                     out.push('\n');
                 }
             }
+            Ok((out, ExitCode::SUCCESS))
+        }
+        Command::BenchStack {
+            config,
+            libkrun,
+            erofs_devices,
+            vsock_port,
+            guest_port,
+            http_requests,
+            exec_probes,
+            memory_max_mib,
+            trim_memory,
+            console_log,
+            timeout_ms,
+            json,
+        } => {
+            let options = BenchStackOptions {
+                config_path: config,
+                libkrun_path: libkrun,
+                erofs_devices,
+                web_cmd: None,
+                worker_cmd: None,
+                vsock_port,
+                guest_port,
+                http_requests,
+                exec_probes,
+                memory_max_mib,
+                trim_memory,
+                console_log,
+                timeout: timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_BOOT_TIMEOUT),
+                shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            };
+            let report = LiveBootRunner::new().bench_stack(&options)?;
+            if json {
+                let text =
+                    serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                        context: "serializing bench-stack report",
+                        reason: err.to_string(),
+                    })?;
+                return Ok((format!("{text}\n"), ExitCode::SUCCESS));
+            }
+            let trim_line = report
+                .memory_trim
+                .as_ref()
+                .map(|t| {
+                    format!(
+                        " trim(reclaimed={}KiB,{}us)",
+                        t.reclaimed_available_kb, t.elapsed_us
+                    )
+                })
+                .unwrap_or_default();
+            let footprint_line = report
+                .host_footprint_after_trim
+                .or(report.host_footprint_after_stack)
+                .map(|fp| {
+                    format!(
+                        " host_rss={}KiB host_phys={}KiB",
+                        fp.rss_kib, fp.phys_footprint_kib
+                    )
+                })
+                .unwrap_or_default();
+            let out = format!(
+                "ready=true boot={:.1}ms web_start={:.1}ms worker_start={:.1}ms \
+                 http(n={},status={},median={:.2}ms,p95={:.2}ms) \
+                 exec(n={},median={:.2}ms,guest={}us) \
+                 freeze={}us thaw={}us ps_after_stop={}{}{}\n",
+                report.spawn_to_ready_ms,
+                report.web_start.host_roundtrip_ms,
+                report.worker_start.host_roundtrip_ms,
+                report.http_latency.count,
+                report.http_status_code,
+                report.http_latency.median_ms,
+                report.http_latency.p95_ms,
+                report.exec_latency.count,
+                report.exec_latency.median_ms,
+                report.exec_guest_median_us,
+                report.freeze_us,
+                report.thaw_us,
+                report.ps_after_stop_count,
+                trim_line,
+                footprint_line,
+            );
             Ok((out, ExitCode::SUCCESS))
         }
         Command::InternalVmmWorker {
@@ -1438,5 +1681,139 @@ mod tests {
         assert!(report_ready.all_required_symbols_present);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_bench_stack_cli_flags_and_rejects_invalid_invocations() {
+        assert_eq!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vdb".to_owned(),
+                "--vsock-port".to_owned(),
+                "8088".to_owned(),
+                "--guest-port".to_owned(),
+                "8080".to_owned(),
+                "--http-requests".to_owned(),
+                "50".to_owned(),
+                "--exec-probes".to_owned(),
+                "10".to_owned(),
+                "--memory-max-mib".to_owned(),
+                "128".to_owned(),
+                "--trim-memory".to_owned(),
+                "--console-log".to_owned(),
+                "/tmp/console.log".to_owned(),
+                "--timeout-ms".to_owned(),
+                "15000".to_owned(),
+                "--json".to_owned(),
+            ]),
+            Ok(Command::BenchStack {
+                config: PathBuf::from("/tmp/vm.json"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+                erofs_devices: vec!["/dev/vda".to_owned(), "/dev/vdb".to_owned()],
+                vsock_port: 8088,
+                guest_port: 8080,
+                http_requests: 50,
+                exec_probes: 10,
+                memory_max_mib: 128,
+                trim_memory: true,
+                console_log: Some(PathBuf::from("/tmp/console.log")),
+                timeout_ms: Some(15_000),
+                json: true,
+            })
+        );
+
+        // Defaults work with only required flags.
+        assert_eq!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+            ]),
+            Ok(Command::BenchStack {
+                config: PathBuf::from("/tmp/vm.json"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+                erofs_devices: vec!["/dev/vda".to_owned()],
+                vsock_port: DEFAULT_STACK_VSOCK_PORT,
+                guest_port: DEFAULT_STACK_GUEST_PORT,
+                http_requests: DEFAULT_STACK_HTTP_REQUESTS,
+                exec_probes: DEFAULT_STACK_EXEC_PROBES,
+                memory_max_mib: 0,
+                trim_memory: false,
+                console_log: None,
+                timeout_ms: None,
+                json: false,
+            })
+        );
+
+        // Missing --erofs-device must fail.
+        assert!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Reserved control vsock port 5000 must fail.
+        assert!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--vsock-port".to_owned(),
+                "5000".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Zero --guest-port must fail.
+        assert!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--guest-port".to_owned(),
+                "0".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Zero --http-requests must fail.
+        assert!(
+            parse_args([
+                "bench-stack".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--http-requests".to_owned(),
+                "0".to_owned(),
+            ])
+            .is_err()
+        );
     }
 }

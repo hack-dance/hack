@@ -3,17 +3,26 @@
 use hack_vm_agent::{
     AGENT_CAPABILITIES, Agent,
     bootstrap::{BootstrapOps, atomic_write_file, format_rosetta_registration},
-    container::{ContainerOps, ContainerRunInput, ContainerRunOutcome},
+    container::{
+        ContainerExecInput, ContainerExecOutcome, ContainerFreezeOutcome, ContainerOps,
+        ContainerRunInput, ContainerRunOutcome, ContainerStartInput, ContainerStartOutcome,
+        ContainerStopOutcome,
+    },
     daemon::{DaemonOps, DaemonProcess, OsDaemonProcess},
     fs_notify::OsFsNotify,
+    port_forward::{PortForwardHandle, PortForwardOps},
     serve_connection, serve_listener,
     sockets::{SocketBridge, SocketOps, atomic_bind_unix_listener, remove_unix_socket_file},
     system::SystemOps,
 };
 use hack_vm_protocol::{
     ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_CONTAINER, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY,
-    CAP_POWER, CAP_SOCKETS, DaemonKind, DaemonLifecycle, Error, Request, Response,
-    client::{ContainerRunSpec, DaemonState, GuestClient, Session, SocketReady},
+    CAP_POWER, CAP_SOCKETS, ContainerSummary, DaemonKind, DaemonLifecycle, Error, Request,
+    Response,
+    client::{
+        ContainerExecSpec, ContainerRunSpec, ContainerStartSpec, DaemonState, GuestClient, Session,
+        SocketReady,
+    },
     read_frame, write_frame,
 };
 use std::{
@@ -545,6 +554,38 @@ fn server_enforces_capability_gating_for_all_new_v2_capabilities() {
                 timeout_ms: 1_000,
                 max_output_bytes: 1_024,
             },
+            Request::ContainerStart {
+                id: "denied-web".into(),
+                erofs_devices: vec!["/dev/vda".into()],
+                argv: vec!["/bin/sh".into()],
+                env: vec![],
+                workdir: "/".into(),
+                memory_max_mib: 64,
+            },
+            Request::ContainerExec {
+                id: "denied-web".into(),
+                argv: vec!["/bin/true".into()],
+                env: vec![],
+                workdir: "/".into(),
+                timeout_ms: 1_000,
+                max_output_bytes: 1_024,
+            },
+            Request::ContainerPs {},
+            Request::ContainerFreeze {
+                id: "denied-web".into(),
+            },
+            Request::ContainerThaw {
+                id: "denied-web".into(),
+            },
+            Request::ContainerStop {
+                id: "denied-web".into(),
+                grace_ms: 1_000,
+            },
+            Request::TcpForwardStart {
+                vsock_port: 5100,
+                guest_port: 8080,
+            },
+            Request::TcpForwardStop { vsock_port: 5100 },
         ];
         for (idx, req) in forbidden.iter().enumerate() {
             let chan = (idx as u32) + 1;
@@ -688,3 +729,303 @@ fn container_run_and_memory_trim_end_to_end() {
     server_thread.join().unwrap();
     assert_eq!(runtime.runs.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn persistent_containers_and_tcp_forward_end_to_end() {
+    use std::collections::BTreeMap;
+
+    #[derive(Clone)]
+    struct FakeSlot {
+        pid: u32,
+        frozen: bool,
+        memory_bytes: u64,
+    }
+
+    struct StatefulContainerRuntime {
+        slots: Mutex<BTreeMap<String, FakeSlot>>,
+        next_pid: AtomicUsize,
+        stop_all_calls: AtomicUsize,
+    }
+
+    impl StatefulContainerRuntime {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                slots: Mutex::new(BTreeMap::new()),
+                next_pid: AtomicUsize::new(100),
+                stop_all_calls: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl ContainerOps for StatefulContainerRuntime {
+        fn run_container(&self, _input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        fn start_container(
+            &self,
+            input: &ContainerStartInput,
+        ) -> io::Result<ContainerStartOutcome> {
+            let mut slots = self.slots.lock().unwrap();
+            if slots.contains_key(&input.id) {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst) as u32;
+            slots.insert(
+                input.id.clone(),
+                FakeSlot {
+                    pid,
+                    frozen: false,
+                    memory_bytes: 4 * 1024 * 1024,
+                },
+            );
+            Ok(ContainerStartOutcome {
+                pid,
+                erofs_mount_us: 310,
+                overlay_mount_us: 140,
+                start_us: 1_050,
+            })
+        }
+
+        fn exec_container(&self, input: &ContainerExecInput) -> io::Result<ContainerExecOutcome> {
+            let slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get(&input.id) else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            if slot.frozen {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(ContainerExecOutcome {
+                exit_code: 0,
+                stdout: format!("exec:{}:{}", input.id, input.argv.join(" ")).into_bytes(),
+                stderr: Vec::new(),
+                exec_us: 275,
+            })
+        }
+
+        fn ps_containers(&self) -> io::Result<Vec<ContainerSummary>> {
+            let slots = self.slots.lock().unwrap();
+            Ok(slots
+                .iter()
+                .map(|(id, slot)| ContainerSummary {
+                    id: id.clone(),
+                    pid: slot.pid,
+                    state: if slot.frozen { "frozen" } else { "running" }.into(),
+                    exit_code: 0,
+                    memory_current_bytes: slot.memory_bytes,
+                })
+                .collect())
+        }
+
+        fn freeze_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+            let mut slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get_mut(id) else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            slot.frozen = true;
+            Ok(ContainerFreezeOutcome {
+                frozen: true,
+                elapsed_us: 55,
+            })
+        }
+
+        fn thaw_container(&self, id: &str) -> io::Result<ContainerFreezeOutcome> {
+            let mut slots = self.slots.lock().unwrap();
+            let Some(slot) = slots.get_mut(id) else {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            };
+            slot.frozen = false;
+            Ok(ContainerFreezeOutcome {
+                frozen: false,
+                elapsed_us: 40,
+            })
+        }
+
+        fn stop_container(&self, id: &str, _grace_ms: u32) -> io::Result<ContainerStopOutcome> {
+            let mut slots = self.slots.lock().unwrap();
+            if slots.remove(id).is_none() {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(ContainerStopOutcome {
+                exit_code: 0,
+                stop_us: 780,
+            })
+        }
+
+        fn stop_all_containers(&self) {
+            self.stop_all_calls.fetch_add(1, Ordering::SeqCst);
+            self.slots.lock().unwrap().clear();
+        }
+    }
+
+    struct RecordingForwardHandle {
+        stops: Arc<AtomicUsize>,
+    }
+    impl PortForwardHandle for RecordingForwardHandle {
+        fn stop(&mut self) {
+            self.stops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct RecordingForwardOps {
+        started: Mutex<Vec<(u32, u16)>>,
+        stops: Arc<AtomicUsize>,
+    }
+    impl RecordingForwardOps {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                started: Mutex::new(Vec::new()),
+                stops: Arc::new(AtomicUsize::new(0)),
+            })
+        }
+    }
+    impl PortForwardOps for RecordingForwardOps {
+        fn start_forward(
+            &self,
+            vsock_port: u32,
+            guest_port: u16,
+        ) -> io::Result<Box<dyn PortForwardHandle>> {
+            self.started.lock().unwrap().push((vsock_port, guest_port));
+            Ok(Box::new(RecordingForwardHandle {
+                stops: self.stops.clone(),
+            }))
+        }
+    }
+
+    let env = TestEnv::new("persistent-stack");
+    let runtime = StatefulContainerRuntime::new();
+    let forwards = RecordingForwardOps::new();
+    let agent = Arc::new(
+        Agent::from_proc(env.clone())
+            .unwrap()
+            .with_containers(runtime.clone())
+            .with_port_forwards(forwards.clone()),
+    );
+
+    let (client_stream, server_stream) = UnixStream::pair().unwrap();
+    let server_agent = agent.clone();
+    let server_thread = thread::spawn(move || serve_connection(server_stream, &server_agent));
+
+    let mut session = Session::ready(&client_stream, Duration::from_secs(5)).unwrap();
+
+    // Start two persistent containers: web + worker.
+    let web = session
+        .container_start(ContainerStartSpec {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/httpd".into(), "-f".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 64,
+        })
+        .unwrap();
+    assert_eq!(web.id, "web");
+    assert!(web.pid >= 100);
+
+    let worker = session
+        .container_start(ContainerStartSpec {
+            id: "worker".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 64,
+        })
+        .unwrap();
+    assert_eq!(worker.id, "worker");
+
+    // Duplicate ID conflicts.
+    assert_eq!(
+        session.execute(&Request::ContainerStart {
+            id: "web".into(),
+            erofs_devices: vec!["/dev/vda".into()],
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            memory_max_mib: 0,
+        }),
+        Ok(Response::Conflict {})
+    );
+
+    // Ps lists both containers running with memory accounting.
+    let ps = session.container_ps().unwrap();
+    assert_eq!(ps.len(), 2);
+    assert_eq!(ps[0].id, "web");
+    assert_eq!(ps[0].state, "running");
+    assert!(ps[0].memory_current_bytes > 0);
+    assert_eq!(ps[1].id, "worker");
+    assert_eq!(ps[1].state, "running");
+
+    // Exec inside running container returns raw stdout bytes.
+    let exec_res = session
+        .container_exec(ContainerExecSpec {
+            id: "web".into(),
+            argv: vec!["/bin/echo".into(), "hello".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 2_000,
+            max_output_bytes: 8_192,
+        })
+        .unwrap();
+    assert_eq!(exec_res.exit_code, 0);
+    assert_eq!(exec_res.stdout, b"exec:web:/bin/echo hello");
+
+    // Freeze worker, verify ps reports frozen and exec conflicts while frozen, then thaw.
+    let frozen = session.container_freeze("worker").unwrap();
+    assert!(frozen.frozen);
+    let ps_frozen = session.container_ps().unwrap();
+    assert_eq!(ps_frozen[1].state, "frozen");
+    assert_eq!(
+        session.execute(&Request::ContainerExec {
+            id: "worker".into(),
+            argv: vec!["/bin/true".into()],
+            env: vec![],
+            workdir: "/".into(),
+            timeout_ms: 1_000,
+            max_output_bytes: 1_024,
+        }),
+        Ok(Response::Conflict {})
+    );
+    let thawed = session.container_thaw("worker").unwrap();
+    assert!(!thawed.frozen);
+    assert_eq!(session.container_ps().unwrap()[1].state, "running");
+
+    // Stop worker explicitly; stopping missing returns Absent.
+    let stopped = session.container_stop("worker", 1_000).unwrap();
+    assert_eq!(stopped.id, "worker");
+    assert_eq!(stopped.exit_code, 0);
+    assert_eq!(
+        session.execute(&Request::ContainerStop {
+            id: "worker".into(),
+            grace_ms: 0,
+        }),
+        Ok(Response::Absent {})
+    );
+
+    // TCP forwarding start / duplicate conflict / stop / idempotent stop.
+    let fwd = session.tcp_forward_start(5100, 8080).unwrap();
+    assert_eq!(fwd.vsock_port, 5100);
+    assert_eq!(fwd.guest_port, 8080);
+    assert!(fwd.active);
+    assert_eq!(
+        session.execute(&Request::TcpForwardStart {
+            vsock_port: 5100,
+            guest_port: 8080,
+        }),
+        Ok(Response::Conflict {})
+    );
+    assert_eq!(session.tcp_forward_start(5000, 8080), Err(Error::Invalid));
+    assert!(session.tcp_forward_stop(5100).unwrap().stopped);
+    assert!(!session.tcp_forward_stop(5100).unwrap().stopped);
+
+    // Start another forwarder and leave both `web` and forwarder 5101 active across shutdown.
+    assert!(session.tcp_forward_start(5101, 8081).unwrap().active);
+    session.shutdown(false).unwrap();
+    drop(client_stream);
+    server_thread.join().unwrap();
+
+    // Verify shutdown cleaned up remaining persistent containers and port forwarders.
+    assert_eq!(runtime.stop_all_calls.load(Ordering::SeqCst), 1);
+    assert!(runtime.slots.lock().unwrap().is_empty());
+    assert_eq!(forwards.stops.load(Ordering::SeqCst), 2);
+}
+

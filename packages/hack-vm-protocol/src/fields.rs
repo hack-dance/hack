@@ -1,4 +1,4 @@
-use super::{DaemonKind, DaemonLifecycle, Error, Handle, Signal, Stream};
+use super::{ContainerSummary, DaemonKind, DaemonLifecycle, Error, Handle, Signal, Stream};
 
 pub fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
     let (value, rest) = r.split_at_checked(n).ok_or(Error::Invalid)?;
@@ -313,3 +313,45 @@ checked!(FileMode, U32, |n: &u32| (*n & 0o600) == 0o600
     && (*n & !0o770) == 0);
 checked!(ContainerTimeoutMs, U32, |n: &u32| (1..=600_000).contains(n));
 checked!(MaxOutputBytes, U32, |n: &u32| *n <= super::MAX_FRAME as u32);
+checked!(ContainerGraceMs, U32, |n: &u32| *n <= 60_000);
+checked!(ForwardVsockPort, U32, |n: &u32| (1024..=65535).contains(n)
+    && *n != 5000);
+checked!(TcpPort, U16, |n: &u16| *n >= 1);
+checked!(ContainerStateText, Text<16>, |s: &str| matches!(
+    s,
+    "running" | "frozen" | "exited"
+));
+
+pub struct ContainerOutputBytes;
+impl Field for ContainerOutputBytes {
+    type Value = Vec<u8>;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        Ok(bytes(r, super::MAX_CONTAINER_OUTPUT_BYTES)?.to_vec())
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        write_bytes(w, v, super::MAX_CONTAINER_OUTPUT_BYTES)
+    }
+}
+
+pub struct ContainerSummaryField;
+impl Field for ContainerSummaryField {
+    type Value = ContainerSummary;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        Ok(ContainerSummary {
+            id: ContainerId::read(r)?,
+            pid: U32::read(r)?,
+            state: ContainerStateText::read(r)?,
+            exit_code: ContainerExitCode::read(r)?,
+            memory_current_bytes: U64::read(r)?,
+        })
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        ContainerId::write(w, &v.id)?;
+        U32::write(w, &v.pid)?;
+        ContainerStateText::write(w, &v.state)?;
+        ContainerExitCode::write(w, &v.exit_code)?;
+        U64::write(w, &v.memory_current_bytes)
+    }
+}
+
+pub type ContainerSummaryList = List<ContainerSummaryField, 64>;

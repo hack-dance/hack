@@ -6,7 +6,7 @@
     "name": "Hack Dance LLC",
     "url": "https://github.com/hack-dance"
   },
-  "homepage": "https://github.com/hack-dance/hack",
+  "homepage": "https://hack.foo",
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "docker", "developer-tools", "agents"],
@@ -18,12 +18,17 @@
     "developerName": "Hack Dance LLC",
     "category": "Developer Tools",
     "capabilities": ["Local development", "Project onboarding"],
-    "websiteURL": "https://github.com/hack-dance/hack",
+    "websiteURL": "https://hack.foo",
     "defaultPrompt": [
       "Start this Hack project and verify its services.",
       "Set this repository up to run with Hack.",
       "Diagnose this Hack project's local runtime."
     ],
-    "brandColor": "#FF5C35"
+    "brandColor": "#111111",
+    "brandColorDark": "#F4F4F4",
+    "composerIcon": "./assets/logo.svg",
+    "composerIconDark": "./assets/logo-dark.svg",
+    "logo": "./assets/logo.svg",
+    "logoDark": "./assets/logo-dark.svg"
   }
 }

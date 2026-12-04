@@ -1,5 +1,8 @@
 <p align="center">
-  <img alt="Hack" src="./apps/macos/512@2x.png" width="160" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/hack-mark-dark.svg" />
+    <img alt="Hack" src="./assets/brand/hack-mark-light.svg" width="132" />
+  </picture>
 </p>
 
 # Hack

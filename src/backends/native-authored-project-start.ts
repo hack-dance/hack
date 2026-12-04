@@ -5,6 +5,7 @@ import {
   withComposeServiceEnvFingerprints,
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
+import { assertCompiledNativeStartTimeout } from "../lib/native-authored-start-timeout.ts";
 import { NativeComposeHostHookError } from "../lib/native-compose-host-contract.ts";
 import {
   NATIVE_CONFIG_COMPILER_MAX_TIMEOUT_MS,
@@ -246,6 +247,12 @@ type Options = {
    */
   readonly httpsPort?: number | null;
   readonly startupTimeoutMs: number;
+  /**
+   * The project `native.startTimeoutSeconds` the budget was chosen from (null
+   * when unset); the compiled input must carry the same value. Undefined when
+   * the host variable chose the budget (HACK-2854).
+   */
+  readonly expectedStartTimeoutSeconds?: number | null;
   readonly signal?: AbortSignal;
   readonly forceSignal?: AbortSignal;
   /** Observation after publication; the immutable selection grants no runtime authority. */
@@ -1168,7 +1175,21 @@ export async function serveNativeAuthoredProject(
             );
           }
           stage = "inputs";
-          const acquire = (signal: AbortSignal) =>
+          // Every acquisition under the startup signal (the first, the hook
+          // runner's and the one after up.before) must carry the start
+          // deadline's value: the semantic hash omits `native` (HACK-2854).
+          // Teardown's hard-signal acquisition is not a start.
+          const acquire = async (signal: AbortSignal) => {
+            const acquired = await acquireInputs(signal);
+            if (signal === controller.signal) {
+              assertCompiledNativeStartTimeout({
+                expected: opts.expectedStartTimeoutSeconds,
+                compiled: acquired.startTimeoutSeconds,
+              });
+            }
+            return acquired;
+          };
+          const acquireInputs = (signal: AbortSignal) =>
             acquireNativeExecutionInputs({
               projectRoot: opts.scope.projectRoot,
               profiles: opts.profiles,

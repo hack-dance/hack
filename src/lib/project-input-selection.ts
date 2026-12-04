@@ -298,6 +298,36 @@ export async function assertLegacyProjectDirectory(opts: {
   });
 }
 
+/**
+ * Env layers (`.hack/hack.env.*.yaml`) are the same for both project formats:
+ * the native engine reads them under `.hack/` (HACK-2904). A native-format
+ * root is admitted for env layer reads and writes; a conflict and every other
+ * shape keep the legacy check.
+ */
+export async function assertEnvLayerProjectInputFamily(opts: {
+  readonly projectRoot: string;
+}): Promise<void> {
+  if ((await inspectProjectInputsAtRoot(opts)).kind === "native") {
+    return;
+  }
+  await assertLegacyProjectInputFamily(opts);
+}
+
+/** {@link assertEnvLayerProjectInputFamily} for a project's `.hack` directory. */
+export async function assertEnvLayerProjectDirectory(opts: {
+  readonly projectDir: string;
+}): Promise<void> {
+  const projectDir = resolve(opts.projectDir);
+  if (
+    basename(projectDir) === HACK_PROJECT_DIR_PRIMARY &&
+    (await inspectProjectInputsAtRoot({ projectRoot: dirname(projectDir) }))
+      .kind === "native"
+  ) {
+    return;
+  }
+  await assertLegacyProjectDirectory(opts);
+}
+
 /** Stop init/discovery before it can choose an ancestor repository or start onboarding. */
 export async function assertLegacyProjectDiscovery(opts: {
   readonly startDir: string;

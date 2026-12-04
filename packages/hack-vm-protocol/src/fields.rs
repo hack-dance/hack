@@ -1,4 +1,4 @@
-use super::{Error, Handle, Signal, Stream};
+use super::{DaemonKind, DaemonLifecycle, Error, Handle, Signal, Stream};
 
 pub fn take<'a>(r: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
     let (value, rest) = r.split_at_checked(n).ok_or(Error::Invalid)?;
@@ -117,6 +117,31 @@ macro_rules! checked {
 fn hex(b: u8) -> bool {
     b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
+fn is_valid_mount_tag(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+fn is_valid_domain(s: &str) -> bool {
+    if s.is_empty() || s.len() > 253 {
+        return false;
+    }
+    let trimmed = s.strip_suffix('.').unwrap_or(s);
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        let b = label.as_bytes();
+        (1..=63).contains(&b.len())
+            && b[0].is_ascii_alphanumeric()
+            && b[b.len() - 1].is_ascii_alphanumeric()
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+    })
+}
+fn is_valid_relative_path(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('/') && !s.contains('\0') && s.split('/').all(|seg| seg != "..")
+}
+
 checked!(Uuid, Text<36>, |s: &str| s.len() == 36
     && s.bytes().enumerate().all(|(i, b)| {
         if matches!(i, 8 | 13 | 18 | 23) {
@@ -128,6 +153,17 @@ checked!(Uuid, Text<36>, |s: &str| s.len() == 36
 checked!(Id, Text<32>, |s: &str| s.len() == 32 && s.bytes().all(hex));
 checked!(Directory, Text<4096>, |s: &str| s.starts_with('/'));
 checked!(Name, Text<255>, |s: &str| !s.is_empty() && !s.contains('='));
+checked!(MountTag, Text<64>, is_valid_mount_tag);
+checked!(BinfmtPath, Directory, |s: &str| !s.contains(':')
+    && !s.bytes().any(|b| b.is_ascii_control())
+    && s.split('/').all(|seg| seg != ".."));
+checked!(OwnerToken, Text<128>, |s: &str| !s.is_empty()
+    && !s.bytes().any(|b| b.is_ascii_control()));
+checked!(IpAddress, Text<45>, |s: &str| s
+    .parse::<std::net::IpAddr>()
+    .is_ok());
+checked!(DomainName, Text<253>, is_valid_domain);
+checked!(RelativePath, Text<4096>, is_valid_relative_path);
 
 pub struct Execution;
 impl Field for Execution {
@@ -161,6 +197,10 @@ impl<F: Field, const N: usize> Field for List<F, N> {
     }
 }
 pub type Inventory = List<Execution, { super::MAX_JOBS as usize }>;
+pub type Nameservers = List<IpAddress, 8>;
+pub type SearchDomains = List<DomainName, 8>;
+pub type DaemonArgs = List<Text<4096>, 128>;
+pub type PathList = List<RelativePath, 128>;
 checked!(Arguments, List<Text<4096>, 128>, |v: &Vec<String>| v
     .first()
     .is_some_and(|s| !s.is_empty()));
@@ -193,6 +233,8 @@ const ON: bool = true;
 choice!(Flag,bool;0=>OFF,1=>ON);
 choice!(SignalCode,Signal;1=>Signal::Interrupt,2=>Signal::Terminate,3=>Signal::Kill);
 choice!(StreamCode,Stream;1=>Stream::Stdout,2=>Stream::Stderr);
+choice!(DaemonKindCode,DaemonKind;1=>DaemonKind::Dockerd,2=>DaemonKind::Containerd,3=>DaemonKind::Buildkitd);
+choice!(DaemonLifecycleCode,DaemonLifecycle;1=>DaemonLifecycle::Stopped,2=>DaemonLifecycle::Starting,3=>DaemonLifecycle::Running,4=>DaemonLifecycle::Quiescing);
 
 checked!(ExitCode, I32, |n: &i32| (0..=255).contains(n));
 checked!(SignalNumber, I32, |n: &i32| (1..=64).contains(n));
@@ -203,3 +245,7 @@ checked!(FrameSize, U32, |n: &u32| (128..=super::MAX_FRAME as u32)
 checked!(Retention, U32, |n: &u32| (1..=65536).contains(n));
 checked!(DropCaches, U8, |n: &u8| *n <= 3);
 checked!(PsiPercent, U32, |n: &u32| *n <= 10_000);
+checked!(Mtu, U16, |n: &u16| (576..=65535).contains(n));
+checked!(VsockPort, U32, |n: &u32| *n > 0 && *n < u32::MAX);
+checked!(FileMode, U32, |n: &u32| (*n & 0o600) == 0o600
+    && (*n & !0o770) == 0);

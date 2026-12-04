@@ -1,7 +1,10 @@
 #![cfg(unix)]
 use hack_vm_protocol::{
-    CAP_MEMORY, CAP_POWER, Error, Frame, Handle, Request, Response, VERSION,
-    client::{Exchange, GuestClient, MemoryReclaimed, MemoryStats, Session},
+    ALL_CAPABILITIES, CAP_BOOTSTRAP, CAP_DAEMON, CAP_FS_NOTIFY, CAP_MEMORY, CAP_POWER, CAP_SOCKETS,
+    DaemonKind, DaemonLifecycle, Error, Frame, Handle, Request, Response, VERSION,
+    client::{
+        DaemonState, Exchange, GuestClient, MemoryReclaimed, MemoryStats, Session, SocketReady,
+    },
     read_frame, write_frame,
 };
 use std::{
@@ -434,6 +437,299 @@ fn v2_session_capability_gating_and_typed_rpcs() {
         });
         let result = Session::offer(&host, Duration::from_secs(2), (1, 2), CAP_MEMORY);
         assert!(matches!(result, Err(Error::Invalid)));
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn v2_control_plane_typed_client_rpcs_and_capability_gating() {
+    // 1. All capabilities negotiated: verify every new typed method and fail-before-send validation.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, ALL_CAPABILITIES);
+
+            let expect =
+                |guest: &mut UnixStream, channel: u32, expected: Request, reply: Response| {
+                    let frame = read_frame::<Request>(&mut *guest).unwrap();
+                    assert_eq!(
+                        frame,
+                        Frame {
+                            channel,
+                            end: true,
+                            message: expected,
+                        }
+                    );
+                    write_frame(guest, channel, true, &reply).unwrap();
+                };
+
+            expect(
+                &mut guest,
+                1,
+                Request::ConfigureMount {
+                    tag: "engine".into(),
+                    guest_path: "/opt/hack-engine".into(),
+                    readonly: true,
+                },
+                Response::BootstrapOk {
+                    detail: "mounted".into(),
+                },
+            );
+            expect(
+                &mut guest,
+                2,
+                Request::ConfigureNetwork {
+                    mtu: 1500,
+                    nameservers: vec!["1.1.1.1".into()],
+                    search_domains: vec!["hack.internal".into()],
+                },
+                Response::BootstrapOk {
+                    detail: "network-configured".into(),
+                },
+            );
+            expect(
+                &mut guest,
+                3,
+                Request::EnableRosetta {
+                    binfmt_path: "/mnt/rosetta/rosetta".into(),
+                },
+                Response::BootstrapOk {
+                    detail: "rosetta-enabled".into(),
+                },
+            );
+            expect(
+                &mut guest,
+                4,
+                Request::VerifyOwner {
+                    expected_token: "owner-123".into(),
+                },
+                Response::BootstrapOk {
+                    detail: "owner-verified".into(),
+                },
+            );
+            expect(
+                &mut guest,
+                5,
+                Request::DaemonStart {
+                    kind: DaemonKind::Dockerd,
+                    socket_path: "/run/hack-local/docker.sock".into(),
+                    data_root: "/var/lib/docker".into(),
+                    args: vec!["--bridge=none".into()],
+                },
+                Response::DaemonState {
+                    state: DaemonLifecycle::Starting,
+                    pid: 4242,
+                },
+            );
+            expect(
+                &mut guest,
+                6,
+                Request::DaemonStatus {
+                    kind: DaemonKind::Dockerd,
+                },
+                Response::DaemonState {
+                    state: DaemonLifecycle::Running,
+                    pid: 4242,
+                },
+            );
+            expect(
+                &mut guest,
+                7,
+                Request::DaemonQuiesce {
+                    kind: DaemonKind::Dockerd,
+                    timeout_ms: 5000,
+                },
+                Response::DaemonState {
+                    state: DaemonLifecycle::Stopped,
+                    pid: 0,
+                },
+            );
+            expect(
+                &mut guest,
+                8,
+                Request::ExposeUnixSocket {
+                    guest_path: "/run/hack-local/docker.sock".into(),
+                    vsock_port: 2375,
+                    mode: 0o600,
+                },
+                Response::SocketReady {
+                    guest_path: "/run/hack-local/docker.sock".into(),
+                    mode: 0o600,
+                },
+            );
+            expect(
+                &mut guest,
+                9,
+                Request::MountUnixSocket {
+                    guest_path: "/run/hack-local/host.sock".into(),
+                    vsock_port: 5000,
+                    mode: 0o660,
+                },
+                Response::SocketReady {
+                    guest_path: "/run/hack-local/host.sock".into(),
+                    mode: 0o660,
+                },
+            );
+            expect(
+                &mut guest,
+                10,
+                Request::RemoveSocket {
+                    guest_path: "/run/hack-local/host.sock".into(),
+                },
+                Response::Ack {},
+            );
+            expect(
+                &mut guest,
+                11,
+                Request::InvalidatePaths {
+                    mount_tag: "workspace".into(),
+                    paths: vec!["src/lib.rs".into()],
+                },
+                Response::Invalidated { count: 1 },
+            );
+        });
+
+        let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert_eq!(session.capabilities, ALL_CAPABILITIES);
+
+        // Locally invalid inputs fail before sending and consume no channel!
+        assert_eq!(
+            session.configure_network(500, vec![], vec![]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.expose_unix_socket("/run/s.sock", 2375, 0o777),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.invalidate_paths("workspace", vec!["../escape".into()]),
+            Err(Error::Invalid)
+        );
+
+        assert_eq!(
+            session.configure_mount("engine", "/opt/hack-engine", true),
+            Ok("mounted".into())
+        );
+        assert_eq!(
+            session.configure_network(1500, vec!["1.1.1.1".into()], vec!["hack.internal".into()]),
+            Ok("network-configured".into())
+        );
+        assert_eq!(
+            session.enable_rosetta("/mnt/rosetta/rosetta"),
+            Ok("rosetta-enabled".into())
+        );
+        assert_eq!(
+            session.verify_owner("owner-123"),
+            Ok("owner-verified".into())
+        );
+        assert_eq!(
+            session.daemon_start(
+                DaemonKind::Dockerd,
+                "/run/hack-local/docker.sock",
+                "/var/lib/docker",
+                vec!["--bridge=none".into()],
+            ),
+            Ok(DaemonState {
+                state: DaemonLifecycle::Starting,
+                pid: 4242,
+            })
+        );
+        assert_eq!(
+            session.daemon_status(DaemonKind::Dockerd),
+            Ok(DaemonState {
+                state: DaemonLifecycle::Running,
+                pid: 4242,
+            })
+        );
+        assert_eq!(
+            session.daemon_quiesce(DaemonKind::Dockerd, 5000),
+            Ok(DaemonState {
+                state: DaemonLifecycle::Stopped,
+                pid: 0,
+            })
+        );
+        assert_eq!(
+            session.expose_unix_socket("/run/hack-local/docker.sock", 2375, 0o600),
+            Ok(SocketReady {
+                guest_path: "/run/hack-local/docker.sock".into(),
+                mode: 0o600,
+            })
+        );
+        assert_eq!(
+            session.mount_unix_socket("/run/hack-local/host.sock", 5000, 0o660),
+            Ok(SocketReady {
+                guest_path: "/run/hack-local/host.sock".into(),
+                mode: 0o660,
+            })
+        );
+        assert_eq!(session.remove_socket("/run/hack-local/host.sock"), Ok(()));
+        assert_eq!(
+            session.invalidate_paths("workspace", vec!["src/lib.rs".into()]),
+            Ok(1)
+        );
+        server.join().unwrap();
+    }
+
+    // 2. Peer without CAP_BOOTSTRAP/CAP_DAEMON/CAP_SOCKETS/CAP_FS_NOTIFY: all gated locally.
+    {
+        let (host, mut guest) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            welcome_with_caps(&mut guest, 2, CAP_MEMORY | CAP_POWER);
+            // Only List arrives on channel 1 because all unnegotiated calls fail locally.
+            let frame = read_frame::<Request>(&mut guest).unwrap();
+            assert_eq!(frame.channel, 1);
+            assert_eq!(frame.message, Request::List {});
+            write_frame(&mut guest, 1, true, &Response::Handles { handles: vec![] }).unwrap();
+        });
+        let mut session = Session::negotiate(&host, Duration::from_secs(2)).unwrap();
+        assert!(!session.has_capability(CAP_BOOTSTRAP));
+        assert!(!session.has_capability(CAP_DAEMON));
+        assert!(!session.has_capability(CAP_SOCKETS));
+        assert!(!session.has_capability(CAP_FS_NOTIFY));
+
+        assert_eq!(
+            session.configure_mount("tag", "/mnt/x", true),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.configure_network(1500, vec![], vec![]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.enable_rosetta("/mnt/rosetta/rosetta"),
+            Err(Error::Invalid)
+        );
+        assert_eq!(session.verify_owner("tok"), Err(Error::Invalid));
+        assert_eq!(
+            session.daemon_start(DaemonKind::Dockerd, "/run/d.sock", "/var/lib/d", vec![]),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.daemon_status(DaemonKind::Containerd),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.daemon_quiesce(DaemonKind::Buildkitd, 1000),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.expose_unix_socket("/run/d.sock", 2375, 0o600),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            session.mount_unix_socket("/run/h.sock", 5000, 0o600),
+            Err(Error::Invalid)
+        );
+        assert_eq!(session.remove_socket("/run/h.sock"), Err(Error::Invalid));
+        assert_eq!(
+            session.invalidate_paths("work", vec!["a".into()]),
+            Err(Error::Invalid)
+        );
+
+        assert_eq!(
+            session.execute(&Request::List {}),
+            Ok(Response::Handles { handles: vec![] })
+        );
         server.join().unwrap();
     }
 }

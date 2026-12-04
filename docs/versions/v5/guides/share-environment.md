@@ -156,16 +156,35 @@ the secret. In the layer file the value is written as
 `{ ref: op://example-vault/example-item/token }`. A reference needs no project
 key, and Hack reports it as a secret.
 
-This version records and lists references but does not resolve them yet:
+Store one and read it back:
+
+```bash
+hack env set --ref API_TOKEN=op://example-vault/example-item/token
+hack env get API_TOKEN
+```
+
+- `hack env set --ref` checks the form and writes the reference as given. It
+  contacts no provider.
+- `hack env get KEY` resolves that one variable and prints the value. For an
+  `op://` reference it runs the 1Password command line tool you installed and
+  signed in to, as `op read --no-newline -- <reference>`. Hack never asks for
+  or stores a 1Password credential. It uses the file named by `HACK_OP_PATH`,
+  or the first `op` in the absolute entries of your `PATH`, and never one that
+  lies inside the project or its repository. On failure it names the variable
+  and a fixed reason; 1Password's own message is never shown.
+
+Every other command records and lists references but does not resolve them
+yet:
 
 - A command that loads the project's env values (`up`, `restart`, `run`,
-  `exec`, `down`, `logs`, `hack env get`, `hack env exec`,
+  `exec`, `down`, `logs`, `hack env exec`,
   `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
   reads the project key or hands any value to a process. On the Compose
   engine, `up`, `restart`, `run` and `exec` also check before they write
   generated Compose files or start anything. The message names the variable
   and its provider, not the reference.
-- To run now, set the value on your machine with `hack env set --local KEY`.
+- To run now, set the value on your machine with
+  `hack env set --local KEY <value>`.
   The local value wins and the shared reference stays in the file.
 - `hack env list`, `hack env explain KEY` and `hack doctor` never resolve a
   reference. Only `hack env explain KEY` prints the reference itself.

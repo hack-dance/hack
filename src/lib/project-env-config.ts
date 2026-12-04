@@ -3874,7 +3874,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this version of Hack does not resolve external references yet. To run now, override each with a local value: hack env set --local <KEY>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and in this version only \`hack env get <KEY>\` resolves one; this command does not yet. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }

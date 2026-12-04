@@ -69,6 +69,25 @@ start script or `AGENTS.md` section to commit. Keep setup scripts in the
 repository too, and have the environment's form only call them. Whether each service loads
 those skills was not tested.
 
+## Container images and Dev Container Feature
+
+v5 publishes multi-arch (`linux/amd64`, `linux/arm64`) OCI artifacts from
+releases:
+
+| Artifact | Prerelease tag (`next`) | Stable tag (v5.0.0+) | What is inside |
+| --- | --- | --- | --- |
+| Runtime image | `ghcr.io/hack-dance/hack:next` (and `hackdance/hack:next`) | `:latest` and `:<version>` | Plain Debian image with `hack`, `hack-lifecycle-supervisor`, `hack-config-compiler`, Docker CLI, Compose v2, `git`, `curl`, `tmux`. No daemon or gateway entrypoint. |
+| Slim image | `ghcr.io/hack-dance/hack:next-slim` (and `hackdance/hack:next-slim`) | `:slim` and `:<version>-slim` | `hack` + Bun for env and host commands without Docker (`HACK_EXECUTION_MODE=codex`). |
+| Dev Container Feature | `ghcr.io/hack-dance/hack/features/hack:1` (`"version": "next"`) | `"version": "latest"` or `"5.x"` | Checksum-verified `hack` install for glibc Linux (`x86_64`, `arm64`) dev containers. |
+
+Until `v5.0.0` ships on `main`, `:latest` still points to the legacy v4 remote
+image. Use `:next` / `:next-slim` (or pin a specific `5.0.0-next.N` tag) for v5
+prereleases.
+These tags publish with the next prerelease; on 2026-12-04 none of them
+resolved yet, so the runs on these pages install `hack-next` instead. Where an
+environment builds from a Dockerfile, an image avoids that page's run-time
+install step, because it ships `hack` itself rather than a `hack-next` channel.
+
 ## Pick your environment
 
 Each page says at the top what was run, when, with which version, and where:
@@ -78,7 +97,7 @@ environment as its provider documents it.
 | Environment | Status | Page |
 | --- | --- | --- |
 | Any Linux machine with Docker | Run 2026-12-04 with `5.0.0-next.34`, in a local Ubuntu 24.04 container | [Any Linux machine with Docker](cloud-linux-docker.md) |
-| Dev containers (local) | Run 2026-12-04 with `5.0.0-next.34`, Dev Container CLI 0.91.0 | [Codespaces and dev containers](cloud-dev-containers.md) |
+| Dev containers (local) | Run 2026-12-04 with `5.0.0-next.34`, Dev Container CLI 0.91.0; the Hack Dev Container Feature was tested separately with its own feature tests 2026-12-04 | [Codespaces and dev containers](cloud-dev-containers.md) |
 | GitHub Codespaces | Not run in the service | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Cursor cloud agents](cloud-cursor.md) |
@@ -180,7 +199,7 @@ When something is missing, it stops with one line that says what and what to do
 
 | Code | What it means | What to do |
 | --- | --- | --- |
-| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. An environment that cannot run a container engine cannot start the project with Hack. |
+| `E_DOCKER_UNAVAILABLE` "This machine has no `docker` command…" | No Docker CLI on PATH. | Install Docker Engine and Docker Compose v2, or turn on the environment's Docker option. Where no container engine can run, `hack up` cannot start the project, but `hack env exec --service <service> -- <command>` still runs host commands with the project's env (see [Codex cloud](cloud-codex.md)). |
 | `E_PERMISSION` "Permission denied connecting to the Docker engine…" | Docker runs, but this user cannot open its socket. | Add the user to the `docker` group and start a new login session, or select a usable engine with `docker context use`. |
 | `E_DOCKER_UNAVAILABLE` "The Docker engine is not reachable…" | The CLI is there, but no engine answers (not started, or `DOCKER_HOST` points elsewhere). | Start the engine (in a container sandbox, `dockerd` must already run or be started by the environment's setup), then retry. |
 | `E_DOCKER_UNAVAILABLE` "…Hack needs the Docker Compose v2 plugin" | `docker compose version` fails. | Install the Compose plugin (`docker-compose-v2` or `docker-compose-plugin` on Ubuntu and Debian). |

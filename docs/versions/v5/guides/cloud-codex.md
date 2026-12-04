@@ -125,6 +125,14 @@ from reading `.env` itself. If you need a Bun version other than the image's,
 install it from the npm registry (`@oven/bun-linux-<arch>`), which the preset
 allows, rather than from `bun.sh`, which it does not.
 
+If an environment accepts a custom base image, use
+`ghcr.io/hack-dance/hack:next-slim` (or `hackdance/hack:next-slim`, moving to
+`:slim` at v5.0.0) instead of running the installer on every setup. Codex's
+current environment form has no base-image field, and these images publish
+with the next prerelease (they did not resolve on 2026-12-04), so neither was
+part of this run. See
+[Managed environments](https://github.com/hack-dance/hack/blob/next/docs/guides/codex-managed-environments.md).
+
 - **Start skill:** keep the startup instructions in the repository's
   `AGENTS.md`, and make the form's Start skill one line: "Follow the Cloud
   environment section of AGENTS.md." Add the section below to `AGENTS.md`,

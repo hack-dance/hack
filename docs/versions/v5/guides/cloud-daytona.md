@@ -79,6 +79,19 @@ case "$code" in 000|502|503|504) echo "hack: https://$host did not answer (HTTP 
 echo "hack: https://$host answers (HTTP $code)"
 ```
 
+## Alternative: start from the Hack runtime image
+
+The snapshot Dockerfile can start `FROM ghcr.io/hack-dance/hack:next`
+(`:latest` once v5.0.0 ships), which already includes `hack`,
+`hack-lifecycle-supervisor`, `hack-config-compiler`, the Docker CLI, Compose
+v2, `git`, `curl` and `tmux`, with no custom entrypoint. Install Docker Engine
+(`dockerd`) on top, for example with Daytona's documented
+`curl -fsSL https://get.docker.com | VERSION=28.3.3 sh -`, plus your project's
+language toolchains. These images publish with the next prerelease and did not resolve when this
+page was checked on 2026-12-04, so this alternative was not part of the run.
+An image ships `hack` itself (no `hack-next` channel), so the image-layer
+refusal above does not apply; commands are then `hack`, not `hack-next`.
+
 ## Cloud credentials
 
 Not documented in the Daytona pages read for this guide. Daytona *Secrets*

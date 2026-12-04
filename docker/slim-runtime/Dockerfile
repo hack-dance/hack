@@ -3,9 +3,13 @@
 FROM rust:1.97.1-slim-bookworm AS supervisor-build
 WORKDIR /src
 COPY packages/lifecycle-supervisor ./packages/lifecycle-supervisor
-RUN cargo +1.97.1 build --locked --release --jobs 2 --manifest-path packages/lifecycle-supervisor/Cargo.toml --target-dir /build
+COPY packages/config-compiler ./packages/config-compiler
+RUN cargo +1.97.1 build --locked --release --jobs 2 --manifest-path packages/lifecycle-supervisor/Cargo.toml --target-dir /build/supervisor \
+  && cargo +1.97.1 build --locked --release --jobs 2 --manifest-path packages/config-compiler/Cargo.toml --target-dir /build/compiler
 
 FROM oven/bun:1.4.4 AS hack-build
+
+ARG HACK_VERSION=""
 
 WORKDIR /src
 COPY package.json bun.lock bunfig.toml tsconfig.json index.ts ./
@@ -14,7 +18,11 @@ COPY packages ./packages
 COPY src ./src
 RUN bun install --frozen-lockfile
 # No autoload: the working directory of this CLI is a mounted project.
-RUN bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --outfile /out/hack
+RUN if [ -n "${HACK_VERSION}" ] && [ "${HACK_VERSION}" != "dev" ]; then \
+      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --define "__HACK_BUILD_VERSION__=\"${HACK_VERSION}\"" --outfile /out/hack; \
+    else \
+      bun build index.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-tsconfig --no-compile-autoload-package-json --define 'process.env.OPENTUI_LIBC="glibc"' --outfile /out/hack; \
+    fi
 
 FROM oven/bun:1.4.4
 
@@ -39,9 +47,10 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=hack-build /out/hack /usr/local/bin/hack
-COPY --from=supervisor-build /build/release/hack-lifecycle-supervisor /usr/local/bin/hack-lifecycle-supervisor
+COPY --from=supervisor-build /build/supervisor/release/hack-lifecycle-supervisor /usr/local/bin/hack-lifecycle-supervisor
+COPY --from=supervisor-build /build/compiler/release/hack-config-compiler /usr/local/bin/hack-config-compiler
 
-RUN chmod 755 /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor \
+RUN chmod 755 /usr/local/bin/hack /usr/local/bin/hack-lifecycle-supervisor /usr/local/bin/hack-config-compiler \
   && mkdir -p /var/lib/hack /workspace
 
 ENV HOME=/var/lib/hack

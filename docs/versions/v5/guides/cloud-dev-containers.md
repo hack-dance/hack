@@ -120,6 +120,37 @@ Codespaces does not give repository secrets to a codespace created from a pull
 request branch in a fork (see GitHub's
 [security in Codespaces](https://docs.github.com/en/codespaces/reference/security-in-github-codespaces#working-with-other-peoples-contributions-and-repositories)).
 
+## Alternative: the Hack Dev Container Feature or runtime image
+
+Instead of the two scripts, add the Hack Dev Container Feature
+(`ghcr.io/hack-dance/hack/features/hack:1`) alongside `docker-in-docker`, and
+run `hack` directly from `postStartCommand`:
+
+```json
+"features": {
+  "ghcr.io/devcontainers/features/docker-in-docker:2": {},
+  "ghcr.io/hack-dance/hack/features/hack:1": { "version": "next" }
+},
+"postStartCommand": "hack config set --global proxy.bind_address 127.0.0.1 && hack global install --no-interactive && hack up --detach --no-interactive --json"
+```
+
+The Feature verifies release checksums and installs `hack`,
+`hack-lifecycle-supervisor` and `hack-config-compiler` into `/usr/local/bin`
+without running `hack global install` during the image build (`"version":
+"next"` during v5 prereleases; `"latest"` or `"5.x"` once v5.0.0 ships). It was
+tested locally with `@devcontainers/cli features test`; a full
+`devcontainer up` with it was not part of the run above.
+
+For a prebuilt base image instead, use `"image": "ghcr.io/hack-dance/hack:next"`
+(`:latest` at v5.0.0), which already includes `hack`, the Docker CLI, Compose
+v2 and `tmux`, paired with `docker-in-docker` or `docker-outside-of-docker`.
+That plain Debian image runs as `root` and creates no `vscode` user, so omit
+`"remoteUser"` or add `ghcr.io/devcontainers/features/common-utils:2` for a
+non-root user. These images publish with the next prerelease and did not resolve when this
+page was checked on 2026-12-04, so this alternative was not part of the run.
+An image ships `hack` itself (no `hack-next` channel), so the image-layer
+refusal above does not apply; commands are then `hack`, not `hack-next`.
+
 ## Start it
 
 Locally (run):
@@ -176,7 +207,7 @@ read for this page. Codespaces secrets arrive as environment variables.
 - **Persistence.** The `docker-in-docker` feature keeps Docker's data
   (`/var/lib/docker`: images, volumes, stopped containers) in a Docker volume,
   so it survives a stop and a rebuild. A rebuild replaces the container's own
-  filesystem and runs `onCreateCommand` again.
+  filesystem and reinstalls configured Features.
 
 ## What does not work yet
 

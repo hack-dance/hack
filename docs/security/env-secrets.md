@@ -57,9 +57,13 @@ AES-256-GCM(key, nonce, plaintext, associated data = context)
   v1 values. Inside a project there is no v2-to-v1 downgrade to accept.
   A format-2 layer holds v2 values only; a legacy key neither reads nor writes
   secrets in one.
-- Hack creates a key only when the project has none and no layer holds
-  ciphertext. With ciphertext present and no key, it refuses instead of leaving
-  the project's secrets under two keys.
+- Hack creates a key only when it finds none and no env layer of the project in
+  this checkout holds ciphertext; a layer it cannot read or parse also stops it.
+  With ciphertext present and no key, it refuses instead of leaving the
+  project's secrets under two keys. This check covers the current checkout
+  only. A key written to the shared location in a repository also serves its
+  other checkouts and projects, which are not inspected yet; that comes with the
+  rotation command.
 - Only `node:crypto` is used. There is no new dependency, no public-key step and
   no post-quantum label; none applies to symmetric encryption under a 256-bit key.
 

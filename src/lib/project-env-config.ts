@@ -72,7 +72,6 @@ import {
 } from "./fs.ts";
 import { ensureHackGitInfoExclude } from "./git-info-exclude.ts";
 import {
-  listGitWorktrees,
   resolveGitPrimaryWorktreeRoot,
   resolveGitRepositoryIdentity,
   resolveGitWorktreeDir,
@@ -348,62 +347,32 @@ function projectEnvLayerForSecretWrite(
 }
 
 /**
- * Whether any env layer a new key would serve already holds an encrypted
- * value. A key lives in a location every checkout of the repository can
- * read, so this looks at the project in every checkout: the primary, each
- * linked worktree, and so the local layers a worktree inherits. It opens
- * nothing.
+ * Whether an env layer of this project, in this checkout, already holds an
+ * encrypted value. It opens nothing, and reads each layer the way runtime
+ * reads it (inside the project, a regular file).
  *
  * It fails closed: a layer file that exists but cannot be read or parsed is a
  * refusal, because it may hold ciphertext under the key that is missing.
- * Outside git, or when git cannot list worktrees, a new key is written beside
- * this checkout only, so only this checkout is inspected.
+ *
+ * Scope: this checkout only. A key written to the shared location also serves
+ * the repository's other checkouts and projects, and those are not inspected
+ * here; that needs the exact participant discovery the rotation command
+ * brings. Before this check existed, no layer was inspected at all.
  */
 async function projectHoldsEnvCiphertext(opts: {
   readonly projectRoot: string;
 }): Promise<boolean> {
-  for (const projectRoot of await projectRootsSharingEnvKey(opts)) {
-    for (const directory of [
-      HACK_PROJECT_DIR_PRIMARY,
-      HACK_PROJECT_DIR_LEGACY,
-    ]) {
-      if (await directoryHoldsEnvCiphertext(resolve(projectRoot, directory))) {
-        return true;
-      }
+  for (const directory of [HACK_PROJECT_DIR_PRIMARY, HACK_PROJECT_DIR_LEGACY]) {
+    if (
+      await directoryHoldsEnvCiphertext({
+        projectRoot: opts.projectRoot,
+        projectDir: resolve(opts.projectRoot, directory),
+      })
+    ) {
+      return true;
     }
   }
   return false;
-}
-
-/** This project's root in each checkout of its repository; itself when not in git. */
-async function projectRootsSharingEnvKey(opts: {
-  readonly projectRoot: string;
-}): Promise<readonly string[]> {
-  const worktrees = await listGitWorktrees({ repoRoot: opts.projectRoot });
-  if (worktrees === null) {
-    return [opts.projectRoot];
-  }
-  const canonical = async (path: string) =>
-    await realpath(path).catch(() => path);
-  const projectRoot = await canonical(opts.projectRoot);
-  let ownRoot: string | null = null;
-  const roots: string[] = [];
-  for (const worktree of worktrees) {
-    const root = await canonical(worktree.path);
-    roots.push(root);
-    if (
-      (projectRoot === root || projectRoot.startsWith(`${root}${sep}`)) &&
-      (ownRoot === null || root.length > ownRoot.length)
-    ) {
-      ownRoot = root;
-    }
-  }
-  if (ownRoot === null) {
-    return [opts.projectRoot];
-  }
-  // A project can sit below the repository root; it does in every checkout.
-  const within = relative(ownRoot, projectRoot);
-  return [...new Set(roots.map((root) => resolve(root, within)))];
 }
 
 function envCiphertextCensusRefusal(path: string): ClosedCliError {
@@ -412,12 +381,13 @@ function envCiphertextCensusRefusal(path: string): ClosedCliError {
   );
 }
 
-async function directoryHoldsEnvCiphertext(
-  projectDir: string
-): Promise<boolean> {
+async function directoryHoldsEnvCiphertext(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+}): Promise<boolean> {
   let names: string[];
   try {
-    names = await readdir(projectDir);
+    names = await readdir(opts.projectDir);
   } catch (error: unknown) {
     if (
       isRecord(error) &&
@@ -425,7 +395,7 @@ async function directoryHoldsEnvCiphertext(
     ) {
       return false;
     }
-    throw envCiphertextCensusRefusal(projectDir);
+    throw envCiphertextCensusRefusal(opts.projectDir);
   }
   for (const name of names) {
     // Compared without case: a case-insensitive file system reaches
@@ -439,10 +409,15 @@ async function directoryHoldsEnvCiphertext(
     ) {
       continue;
     }
-    const path = resolve(projectDir, name);
-    let text: string;
+    const path = resolve(opts.projectDir, name);
+    let text: string | null;
     try {
-      text = await Bun.file(path).text();
+      // The canonical layer read: contained in the project, a regular file.
+      text = await readProjectEnvLayerText({
+        projectRoot: opts.projectRoot,
+        path,
+        strictRead: true,
+      });
     } catch {
       throw envCiphertextCensusRefusal(path);
     }
@@ -4174,9 +4149,27 @@ async function mutateLockedProjectEnvLayer(
   if (opts.expected && opts.expected.text !== text) {
     throw new AtomicWriteConflictError();
   }
+  // Any rewrite that names the file as the overlay can change its role
+  // (outside git it stamps `environment: local`). v2 secrets already in the
+  // file are bound to the role they were written for, so a rewrite that
+  // would keep them under another role is refused, plain changes included.
+  if (
+    namesSharedLocalOverlay &&
+    read.config.version === PROJECT_ENV_CONFIG_VERSION_2 &&
+    hasSecretEntries({ config: read.config }) &&
+    selectedAsLocal ===
+      (await isLegacyTrackedLocalOverlay({
+        projectRoot: opts.projectRoot,
+        projectDir: opts.projectDir,
+      }))
+  ) {
+    throw new ClosedCliError(
+      `Refusing to change ${filePath} through --env ${PROJECT_ENV_LOCAL_SEGMENT}: the write would change whether this file is the machine-local base layer or the shared overlay named "${PROJECT_ENV_LOCAL_SEGMENT}", and the secrets in it are bound to the layer they were written for. Use --local for the machine-local layer; nothing was written.`
+    );
+  }
   const secrets = await projectEnvMutationKey(opts, read.config);
   const hasSet = opts.changes.some((change) => change.op === "set");
-  if (hasSet && opts.local === true && opts.repairGitignore !== false) {
+  if (hasSet && selectedAsLocal && opts.repairGitignore !== false) {
     await ensureHackDirGitignoreForLocalEnvWrite({
       projectDir: opts.projectDir,
     });
@@ -4202,7 +4195,9 @@ async function mutateLockedProjectEnvLayer(
       beforePublish: opts.beforePublish,
       noFollow: opts.expected !== undefined,
       expectedExisting: text,
-      machineLocal: opts.local === true,
+      // The placement readers select, so a local base layer reached through
+      // `--env local` is still created private and ignored.
+      machineLocal: selectedAsLocal,
       repairGitignore: opts.repairGitignore,
     });
   }

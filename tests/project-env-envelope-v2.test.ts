@@ -39,7 +39,6 @@ import {
   projectEnvKeyFormat,
 } from "../src/lib/project-env-envelope.ts";
 import { runFixtureGit } from "./helpers/fixture-git.ts";
-import { createSecretWorktreeFixture } from "./helpers/secret-fixture.ts";
 
 const LIMIT = 1024 * 1024;
 const INVALID = "Invalid secure env value.";
@@ -1115,50 +1114,56 @@ test("`--env local` outside git makes the file the overlay, and its secret opens
   expect((await resolved(project)).globalEnv.NAMED_OVERLAY).toBeUndefined();
 });
 
-test("a linked worktree does not create a key while another checkout holds ciphertext", async () => {
-  const parent = await mkdtemp(join(tmpdir(), "hack-env-v2-worktree-"));
-  roots.add(parent);
-  const fixture = await createSecretWorktreeFixture({
-    parent,
-    home: join(parent, "home"),
-    name: "census",
+test("a rewrite through `--env local` that would change the file's role is refused while it holds v2 secrets", async () => {
+  // Outside git, hack.env.local.yaml is the machine-local base layer here,
+  // and any `--env local` write would stamp it as the shared overlay.
+  const project = await createProject();
+  await setSecret(project, { key: "PLAIN", value: "visible", secret: false });
+  await setSecret(project, {
+    key: "LOCAL_BASE",
+    value: FIRST_VALUE,
+    local: true,
   });
-  // The primary's machine-local layer holds an old secret whose key is gone.
-  // The linked worktree would inherit that layer, and a key created there is
-  // shared with the primary.
-  const legacyKey = randomBytes(32).toString("base64url");
-  await writeFile(
-    join(fixture.primaryRoot, ".hack", "hack.env.local.yaml"),
-    YAML.stringify(
-      {
-        version: 1,
-        environment: "default",
-        secretsprovider: "project_key",
-        values: { global: { OLD: { secure: sealV1(legacyKey, OTHER) } } },
-      },
-      null,
-      2
-    )
-  );
-  const linked: Project = {
-    projectRoot: fixture.linkedRoot,
-    projectDir: join(fixture.linkedRoot, ".hack"),
-    keyFile: join(fixture.linkedRoot, PROJECT_ENV_KEY_FILENAME),
-  };
-  let caught: unknown;
-  try {
-    await setSecret(linked, { key: "API_TOKEN", value: FIRST_VALUE });
-  } catch (error) {
-    caught = error;
+  await setSecret(project, {
+    key: "LOCAL_PLAIN",
+    value: "visible",
+    local: true,
+    secret: false,
+  });
+  const localPath = resolveProjectEnvLocalConfigPath({
+    projectDir: project.projectDir,
+    envName: null,
+  });
+  const bytes = await readFile(localPath);
+  const attempts = [
+    () =>
+      setSecret(project, {
+        key: "ANOTHER",
+        value: "visible",
+        envName: "local",
+        secret: false,
+      }),
+    () =>
+      setSecret(project, { key: "ANOTHER", value: OTHER, envName: "local" }),
+    () =>
+      unsetProjectEnvValue({
+        projectRoot: project.projectRoot,
+        projectDir: project.projectDir,
+        envName: "local",
+        scope: "global",
+        key: "LOCAL_PLAIN",
+      }),
+  ];
+  for (const attempt of attempts) {
+    let message = "";
+    try {
+      await attempt();
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("Refusing to change");
+    expect(message).not.toContain(FIRST_VALUE);
+    expect((await readFile(localPath)).equals(bytes)).toBe(true);
   }
-  expect((caught as { code?: string } | undefined)?.code).toBe(
-    "E_ENV_KEY_MISSING"
-  );
-  for (const keyPath of [
-    linked.keyFile,
-    join(fixture.primaryRoot, PROJECT_ENV_KEY_FILENAME),
-    join(fixture.primaryRoot, ".git", PROJECT_ENV_KEY_FILENAME),
-  ]) {
-    expect(await Bun.file(keyPath).exists()).toBe(false);
-  }
+  expect((await resolved(project)).globalEnv.LOCAL_BASE).toBe(FIRST_VALUE);
 });

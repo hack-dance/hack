@@ -43,7 +43,14 @@ impl HackApp {
         // dropped; start it again.
         self.config.load_task = None;
         if global {
+            let recheck = self.config.recheck.take();
             self.open_global_config(cx);
+            // Source's checks were waiting to run when it was parked; run
+            // them now for the draft as it is (the global file has only
+            // the fast checks).
+            if recheck.is_some() && self.config.buffer().is_some() {
+                self.config.refresh_issues();
+            }
         } else {
             let recheck = std::mem::take(&mut self.config.recheck);
             self.sync_config_tab(cx);

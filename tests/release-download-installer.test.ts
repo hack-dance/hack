@@ -751,7 +751,14 @@ test("a version argument selects the release and wins over the environment", asy
 test("a malformed version argument is refused before any download", async () => {
   const f = await installerFixture();
   try {
-    for (const args of [["latest"], ["5.0.0/../x"], [version, "extra"]]) {
+    for (const args of [
+      ["latest"],
+      ["5.0.0/../x"],
+      ["5x.0.0"],
+      ["5.0.0junk"],
+      ["5.0.0.."],
+      [version, "extra"],
+    ]) {
       const result = await f.install(
         renderDownloadCodexSlimInstallScript(),
         mirrorEnv,

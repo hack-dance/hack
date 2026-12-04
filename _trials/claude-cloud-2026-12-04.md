@@ -1,0 +1,322 @@
+# Trial: Hack setup in a Claude Code cloud session (2026-12-04)
+
+One agent, one session, default cloud environment. Task given to the agent: "set
+this project up with Hack and get its dev environment running here". Sources
+used: the docs in this repository on `next`, GitHub release pages, and the CLI's
+own help. `src/` was not read. Paths are shortened: `~` is the home directory,
+`<repo>` is this checkout, `<tmp>` is a temp folder outside it.
+
+## Result in one paragraph
+
+A v5 prerelease (`hack-next` 5.0.0-next.34) installed and ran. A throwaway
+project with one public image started and answered through Hack's proxy; from
+`dockerd` start to a served page the commands took about 28 seconds. This
+repository's own project (`.hack/`, the docs site) did **not** start as
+committed: its image build runs `apt-get` against `deb.debian.org`, which the
+default network policy blocks. `https://hack.foo` is blocked too, so the docs
+had to be read from the repository.
+
+## 1. Sandbox facts
+
+| Item | Value |
+| --- | --- |
+| OS / arch | Ubuntu 24.04.5 LTS, x86_64, kernel 6.18 (Firecracker microVM) |
+| User | `uid=0(root)`, home is the root user's; `sudo` binary present |
+| Init | PID 1 is the VM's own process helper, not systemd. `systemctl is-system-running` prints `offline`. No systemd-resolved. |
+| CPU / RAM / disk | 4 CPUs, 15 GiB RAM, no swap, 60 GiB free on `/` |
+| Docker binaries | `docker` 29.9.3, `dockerd`, `containerd`, `runc`, Compose v5.7.1. No `dockerd-rootless.sh`, no `podman`. |
+| Docker daemon at session start | **Not running.** No `/var/run/docker.sock`. `service docker status`: "Docker is not running". |
+| Starting it | `dockerd` (rootful, plain, in the background) was ready in 1.4 s. overlayfs, cgroup v1 (cgroupfs driver). The daemon picks up the session's HTTPS proxy for pulls by itself. Rootless: not tried, the binary is not installed. |
+| Ports 80 / 443 | Hack's proxy bound `127.0.0.1:80` and `127.0.0.1:443` without trouble. |
+| Other tools | `curl`, `git`, `tar`, `unzip`, `jq`, `tmux`, `bun` 1.4.4, `node` 22. Missing: `mkcert`, `caddy`, `gum`, `fzf`. |
+| Env vars that identify it | `CLAUDE_CODE_REMOTE=true`, `CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE=cloud_default`, `IS_SANDBOX=1`, `CLAUDECODE=1`. Also set: `HTTPS_PROXY` (a local proxy on loopback), `NO_PROXY`, and CA variables that point at the sandbox's CA bundle (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `GIT_SSL_CAINFO`, `REQUESTS_CA_BUNDLE`). |
+
+### Network (default policy: "Limited" with package managers allowed)
+
+Outbound HTTPS from the host goes through the session proxy, which re-signs TLS.
+DNS inside the VM answers only for allowed hosts. Containers get no proxy
+variables; they reach allowed hosts directly.
+
+| Host | From the host | Note |
+| --- | --- | --- |
+| `github.com`, `api.github.com`, `raw.githubusercontent.com`, release asset downloads | reachable | installer and archives download fine |
+| `hack.foo` | **blocked** | `curl: (56) CONNECT tunnel failed, response 403`; the name does not resolve; the agent's web-fetch tool fails with `ENOTFOUND` |
+| `registry-1.docker.io`, `ghcr.io`, `gcr.io`, `public.ecr.aws` | reachable | pulls work; one anonymous pull got `429 Too Many Requests` from Docker Hub and worked on retry 4 minutes later |
+| `registry.npmjs.org`, `pypi.org` | reachable | also from inside containers (`bun install` in a container worked) |
+| `archive.ubuntu.com`, `security.ubuntu.com` | reachable | `apt-get update` works in an `ubuntu:24.04` container |
+| `deb.debian.org`, `security.debian.org` and five other Debian mirror names | **blocked** | no DNS answer; `apt-get update` fails in Debian-based images, including during `docker build` |
+| `dl-cdn.alpinelinux.org`, `quay.io` | no DNS answer | only the name lookup was tested |
+
+## 2. Step log
+
+Seconds are measured per command.
+
+| # | Step | Command | Result | s |
+| --- | --- | --- | --- | --- |
+| 1 | Probe sandbox | `uname`, `id`, `nproc`, `free`, `df`, `docker info` | facts above; `docker info`: "failed to connect to the docker API at unix:///var/run/docker.sock" | 0.7 |
+| 2 | Reach `hack.foo` | `curl https://hack.foo/` and `/llms.txt` | `CONNECT tunnel failed, response 403`, twice | 0.5 |
+| 3 | Reach `hack.foo` with the agent's web-fetch tool | fetch `https://hack.foo/` | `getaddrinfo ENOTFOUND hack.foo` | 7.5 |
+| 4 | Start Docker | `(nohup dockerd > <log> 2>&1 &)` then poll `docker info` | "API listen on /var/run/docker.sock" | 1.4 |
+| 5 | Switch to v5 line | `git fetch origin next && git checkout next` | at `a64e5802` | 7.0 |
+| 6 | Find install command | read 7 files, see section 3 | prerelease command found in the 7th | n/a |
+| 7 | Check what "latest" is | GitHub releases API | `releases/latest` is `v4.3.1`; newest prerelease is `v5.0.0-next.35`; the guide pins `next.34` | 2.0 |
+| 8 | Download prerelease installer | `curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh --output hack-next-install.sh` | 6857 bytes | 0.4 |
+| 9 | Review it | `less` is interactive; read it with `grep` instead | 126 lines; downloads a manager, checks its SHA-256 | n/a |
+| 10 | Install | `sh hack-next-install.sh` | `{"selected":"5.0.0-next.34",...}`, "Installed the Compose backend. The native backend is Apple Silicon macOS only." Installs `~/.hack-next` (264 MB). PATH unchanged. | 11.2 |
+| 11 | Version, as the task said | `hack --version` | `hack: command not found` (the command is `hack-next`) | 0 |
+| 12 | Version | `~/.hack-next/bin/hack-next --version` | `hack v5.0.0-next.34` | 0.4 |
+| 13 | Doctor, before machine setup | `hack-next doctor` | exit 1; 58 checks; 2 errors (`network:hack-dev: Missing`, `network:hack-logging: Missing`), each with "run: hack global install". Printed next steps say `hack global up` and `hack doctor --fix`. | 0.9 |
+| 14 | Proxy on loopback | `hack-next config set --global proxy.bind_address 127.0.0.1` | "Updated ~/.hack/hack.config.json" | 0.3 |
+| 15 | Machine setup | `hack-next global install --no-interactive` | exit 0. Installed managed mutagen, created networks, pulled and started Caddy and CoreDNS. "Linux DNS result: skipped" (no systemd-resolved). hackd not started (candidate run). | 8.6 |
+| 16 | **Start this repo's project** | `hack-next up --detach --no-interactive --json` (in `<repo>`) | **exit 1.** stdout: `{"ok": false, "error": {"code": "E_COMPOSE_FAILED", "message": "docker compose up failed (exit 1) during Compose image build/pull and container creation", ...}}`. stderr, from the build: `Could not resolve 'deb.debian.org'`, then `E: Unable to locate package inotify-tools`. | 12.9 |
+| 17 | After the failure | `hack-next ps` | "0 services / nothing running. try: hack up", exit 0 | 0.4 |
+| 18 | | `hack-next logs --no-follow` | no output, exit 0 | 0.4 |
+| 19 | | `hack-next open --json` | `"url": "https://hack-cli.hack.local", "dns": "unresolved"` plus a hint with a `curl --noproxy ... --resolve ...` command. `open docs --json` gives `https://docs.hack-cli.hack.local`. | 0.4 |
+| 20 | Diagnose (after the fact) | `docker run --rm busybox ...`, `getent hosts ...` | containers have no proxy variables; Debian mirror names do not resolve anywhere in the VM | 3 |
+| 21 | Config check | `hack-next config validate` | "Compose project configuration is valid." | 0.4 |
+| 22 | Env: add | `hack-next env add TRIAL_GREETING hello-from-trial --no-interactive` | "Updated <repo>/.hack/hack.env.default.yaml • shared repo env • scope=global" | 0.4 |
+| 23 | Env: list | `hack-next env list` | `TRIAL_GREETING global set`; `project_key missing` | 0.4 |
+| 24 | Env: get | `hack-next env get TRIAL_GREETING` | `hello-from-trial` | 0.3 |
+| 25 | Host command with env | `hack-next env exec printenv TRIAL_GREETING`; `hack-next host exec -- sh -c 'echo "greeting=$TRIAL_GREETING"'`; `hack-next env exec --shell 'echo "g=$TRIAL_GREETING"'` | all three print the value | 0.4 each |
+| 26 | Doctor as JSON | `hack-next doctor --json` | exit 0; 43 ok, 15 warn, 0 error (DNS, optional tools, CA not exported yet, `.hack/.gitignore` managed block) | 1.7 |
+| 27 | Repo's dependency service | `HACK_DEPS_USER="$(id -u):$(id -g)" hack-next run --profile deps deps` | exit 0; "589 packages installed" inside an `oven/bun` container | 12.6 |
+| 28 | **Throwaway project: init** | in an empty `<tmp>/hello`: `hack-next init --auto --no-interactive` | exit 0, asked nothing. See section 5. | 0.4 |
+| 29 | Edit | replaced the placeholder service with `image: nginx:1.27-alpine` and `caddy.reverse_proxy: "{{upstreams 80}}"` | | n/a |
+| 30 | Start | `hack-next up --detach --no-interactive --json` | `{"ok": true, ... "started": ["app"] ...}`. stderr: "WARN: Caddy Local CA cert not found; internal TLS trust is disabled. Run `hack global trust`". | 5.0 |
+| 31 | | `hack-next ps` | `app  https://hello.hack.local  running` | 0.4 |
+| 32 | | `hack-next logs --no-follow --tail 5` | nginx worker lines | 0.4 |
+| 33 | | `hack-next open --json` | URL, `"dns": "unresolved"`, hint with the curl command | 0.4 |
+| 34 | Fetch page, hint's command | `curl --noproxy 'hello.hack.local' --resolve 'hello.hack.local:443:127.0.0.1' 'https://hello.hack.local/'` | `curl: (60) SSL certificate problem` | 0 |
+| 35 | Fetch page, guide's command | same with `-k` | "Welcome to nginx!" | 0 |
+| 36 | Same without `--noproxy` | | `CONNECT tunnel failed, response 403` (the sandbox proxy takes the request) | 0 |
+| 37 | Trust | `hack-next global trust --no-interactive` | exit 0. "System trust not changed ... It needs root (sudo)" and two long `sudo` commands (the session already is root). Wrote `~/.hack/caddy/pki/caddy-host-trust-env.sh`. | 0.7 |
+| 38 | Fetch page without `-k` | `. ~/.hack/caddy/pki/caddy-host-trust-env.sh` then the command from step 34 | `200`. With that file loaded, `curl` to GitHub and npm and `git ls-remote` still worked. | 0 |
+| 39 | Env into a container | `hack-next env add TRIAL_COLOR teal --no-interactive`, `hack-next exec app -- printenv TRIAL_COLOR` | exit 1, with "Env for service "app" changed since it started ... Run `hack restart app`" | 0.7 |
+| 40 | | `hack-next restart app --no-interactive`, then the same `exec` | `teal` | 2.4 + 0.5 |
+| 41 | One-off container | `hack-next run app -- sh -c 'echo one-off color=$TRIAL_COLOR'` | `one-off color=teal` | 1.1 |
+| 42 | Experiment (after the fact, not committed): Ubuntu base | temporarily changed `.hack/docs/Dockerfile` to `FROM ubuntu:24.04` with Node copied from the Node image, then `hack-next up --detach --no-interactive --json` in `<repo>` | `{"ok": true, ... "started": ["docs"]}`; the image built, `bun install` ran in the container | 24.0 |
+| 43 | Fetch the docs site | `curl --noproxy docs.hack-cli.hack.local --resolve docs.hack-cli.hack.local:443:127.0.0.1 -k https://docs.hack-cli.hack.local/` | **HTTP 500** on `/` and every `/docs/...` page tried; `/llms.txt` and `/llms-full.txt` return 200. Log: `./app/page.tsx:45:1 Error: Module not found: Can't resolve '../../package.json'` (and the same for `../../scripts/docs/versions.json`). `/app/package.json` does not exist in the container. | 189 polling |
+| 44 | Clean up | `hack-next down --prune-caches --yes --no-interactive` in `<repo>` | stopped; removed the two cache volumes | 10.8 |
+| 45 | | `hack-next down --no-interactive` in `<tmp>/hello`, delete the folder | stopped | 1.8 |
+| 46 | | `hack-next projects prune --no-interactive` | `E_INTERACTIVE_REQUIRED ... Pass --json to apply the prune non-interactively`; with `--json` it removed the `hello` entry | 0.4 |
+| 47 | | `hack-next global down --no-interactive`, stop `dockerd`, restore the Dockerfile, delete the test env file and installed `node_modules` | done; `git status` clean apart from the ignored `.hack/.internal/` | 0.9 |
+
+Whole run, first probe to cleanup: about 12 minutes of wall-clock time.
+
+## 3. Finding the install command
+
+`https://hack.foo` could not be opened, so "start from hack.foo" became "start
+from `README.md` on `next`". Files opened, in order:
+
+1. `README.md`: `curl -fsSL https://github.com/hack-dance/hack/releases/latest/download/hack-install.sh | bash`. Says nothing about which version that is.
+2. `docs/versions/v5/install.md`: the same command, under a v5 heading.
+3. `docs/versions/v5/guides/cloud-claude-code.md`: the same command with `HACK_INSTALL_NONINTERACTIVE=1`, inside a session hook.
+4. `docs/versions/v5/guides/cloud-environments.md`: no install command; links to 5.
+5. `docs/versions/v5/guides/cloud-linux-docker.md`: the same command; says "installs the stable release".
+6. `docs/guides/prereleases.md`: found by listing `docs/guides/`; points to 7.
+7. `docs/guides/candidate-install.md`: the prerelease command, pinned to `v5.0.0-next.34`, with a Linux section.
+
+Ambiguities and failures:
+
+- `releases/latest` is `v4.3.1` today. Every v5 page (2, 3, 5) gives a command
+  that installs v4. None of them says so, and none links to the prerelease
+  installer. Whether the v5 pages' later commands work on 4.3.1 was not tested.
+- No page under `docs/versions/v5/` (outside `originals/`) contains
+  `hack-next-install`. An agent that reads only the published v5 pages cannot
+  find the v5 installer.
+- The prerelease installs `hack-next`, not `hack`, and does not touch PATH.
+  Every command in the cloud guides is written as `hack ...`.
+- The guide says `less hack-next-install.sh`; an agent has no pager.
+- The newest prerelease is `next.35`; the guide names `next.34`. Followed as
+  written.
+
+## 4. This repository's project: where it stops
+
+`hack-next up` stops in the image build for the `docs` service.
+`.hack/docs/Dockerfile` is `FROM node:24.22.1-bookworm-slim` and runs
+`apt-get update && apt-get install ... git ca-certificates inotify-tools`. The
+sandbox does not resolve `deb.debian.org`. The CLI's JSON says only
+`E_COMPOSE_FAILED ... during Compose image build/pull and container creation`;
+the cause is in Compose's stderr.
+
+With a temporary, uncommitted Ubuntu base (step 42) the service started, and
+then the site returned HTTP 500 because `site/app/page.tsx` imports
+`../../package.json`, which `.hack/docker-compose.yml` does not mount into the
+container. This was seen only on the modified image, so it is reported as
+likely, not proven, for the committed one.
+
+Without any container: `config validate`, `env add/list/get`, `env exec`,
+`host exec`, `doctor` and `doctor --json` all worked. `run --profile deps deps`
+(an image that needs no build) worked too.
+
+## 5. What `init` asked and assumed
+
+`hack-next init --auto --no-interactive` in an empty folder that is not a Git
+repository asked nothing and exited 0. It assumed:
+
+- project name `hello` from the folder name, `dev_host` `hello.hack.local`;
+- one placeholder service `app`: `image: imbios/bun-node:latest`,
+  `command: bun run dev -- --port 3000 --host 0.0.0.0`, the folder mounted at
+  `/app`, Caddy labels for port 3000, networks `hack-dev` and `default`;
+- `hack.env.default.yaml` with no values, `secretsprovider: project_key`.
+
+It warned: "No runnable service was found in this repository, so
+.hack/docker-compose.yml has a placeholder service "app" ... Set its image and
+command to how this project starts before hack up". It also wrote
+`.hack/README.md`, `.hack/.gitignore` and left an empty-looking
+`.hack/.hack-staging/` directory (it holds one `.gitignore`). There is no flag
+to give the image, command or port, so the Compose file has to be edited by
+hand after `init`.
+
+## 6. Where a new agent gets stuck, by time cost
+
+1. **The project's image cannot build** (about 5 minutes including the
+   experiment, and not solved). The error envelope does not name the cause;
+   the agent has to read build output, then work out that the sandbox blocks
+   Debian mirrors while allowing Ubuntu ones.
+2. **The site answers 500 after the build works** (about 3.5 minutes, mostly
+   waiting). Looks like a project issue, not a sandbox one.
+3. **Finding the v5 installer** (7 files, about 1 minute here because the files
+   were local). The v5 pages give the v4 command. With only the published site,
+   and that site blocked, this would not have ended.
+4. **`hack.foo` is blocked** (3 failed attempts, about 10 seconds, then a change
+   of plan).
+5. **`hack` does not exist after a prerelease install** (seconds, but it applies
+   to every documented command and to the CLI's own printed next steps).
+6. **Docker is installed but not running** (seconds once known; the guide lists
+   it under "Not known yet").
+7. **HTTPS check fails without `-k`** (seconds). `hack open --json` prints the
+   command without `-k`; the trust step is mentioned later in the same hint.
+8. **`global trust` asks for `sudo` while running as root** (seconds; the
+   no-sudo env file is enough for `curl`).
+9. **`projects prune --no-interactive` refuses** (seconds; `--json` applies it).
+
+## 7. Shortest sequence that worked
+
+For a project whose images pull, or build from Ubuntu-based images. Each line
+ran in this session; total about 28 seconds of command time.
+
+```sh
+# Claude Code cloud session: root, Ubuntu 24.04, Docker installed but stopped
+pgrep -x dockerd >/dev/null || (nohup dockerd >/var/log/dockerd.log 2>&1 &)
+for i in $(seq 1 30); do docker info >/dev/null 2>&1 && break; sleep 1; done
+
+curl --fail --location --proto '=https' --proto-redir '=https' --tlsv1.2 \
+  https://github.com/hack-dance/hack/releases/download/v5.0.0-next.34/hack-next-install.sh \
+  --output /tmp/hack-next-install.sh
+sh /tmp/hack-next-install.sh
+export PATH="$HOME/.hack-next/bin:$PATH"
+
+hack-next config set --global proxy.bind_address 127.0.0.1
+hack-next global install --no-interactive
+
+cd your-project            # for a new one: hack-next init --auto --no-interactive, then edit .hack/docker-compose.yml
+hack-next up --detach --no-interactive --json
+hack-next global trust --no-interactive
+. "$HOME/.hack/caddy/pki/caddy-host-trust-env.sh"
+curl --noproxy your-project.hack.local --resolve your-project.hack.local:443:127.0.0.1 https://your-project.hack.local/
+```
+
+Differences from what ran: the installer was downloaded to a scratch folder,
+not `/tmp`, and the trust env file was loaded in a subshell.
+
+For this repository, nothing shorter exists in the default environment: the
+environment's allowed hosts need `deb.debian.org` first, and that was not
+tried.
+
+## 8. Not done, and why
+
+- **Reading `hack.foo`**: blocked by the network policy. The repository docs on
+  `next` were used instead. The site's `llms.txt` was seen only from the local
+  docs container in step 43.
+- **Running this repository's docs site as committed**: blocked at
+  `deb.debian.org`. No network-policy change was requested, because the trial
+  measures the default environment.
+- **The stable installer** (`releases/latest`, v4.3.1): not run; the task was a
+  v5 prerelease.
+- **Rootless Docker**: `dockerd-rootless.sh` is not installed.
+- **The session hook, a setup script, and `HACK_ENV_SECRET_KEY`**: not tried.
+  No secret or key was created; only two made-up plain values.
+- **Session pause and resume**: not tried, so nothing is known about what
+  survives.
+- **DNS for `*.hack.local`**: not available (no systemd-resolved) and not
+  configured; `--resolve` was used.
+- **System trust store**: the printed `sudo` commands were not run.
+- **The logging stack** (`global up --logging`) and `hackd`: not started.
+- **A provider preview URL**: none was looked for.
+
+## 9. Suggestions
+
+Docs:
+
+1. On `docs/versions/v5/install.md` and the three cloud pages, say which
+   version `releases/latest` installs today, and link the prerelease installer
+   from them. Wording: "Until 5.0 is released, this command installs Hack 4. To
+   run v5 now on Linux, use the prerelease installer:" followed by the command
+   from `docs/guides/candidate-install.md`.
+2. In `cloud-claude-code.md`, replace "Not known yet" with: "`dockerd` is not
+   running at session start; `dockerd &` as root is ready in about 2 seconds.
+   Ports 80 and 443 bind on loopback."
+3. Same page, network paragraph: "The default allowlist covers Docker Hub,
+   `ghcr.io`, GitHub downloads, npm, PyPI and Ubuntu's package mirrors. It does
+   not cover `deb.debian.org`, so an image that runs `apt-get` on a Debian base
+   fails to build until you add that host to the environment's allowed hosts.
+   `hack.foo` is not covered either; read the docs in the repository."
+4. Same page: the hook checks `[ -x "$HOME/.hack/bin/hack" ]` and calls `hack`.
+   Give the `hack-next` variant, or say the hook is for stable only.
+5. Put `hack global trust --no-interactive` and the trust env file in the cloud
+   recipe before the `curl` check, or keep `-k` consistently. Say that loading
+   the trust env file replaces the sandbox's own CA variables and that proxied
+   HTTPS still worked afterwards in this run.
+6. Replace `less hack-next-install.sh` with wording that works without a
+   pager, for example "read it (`less`, or `cat` in an agent session)".
+7. In `getting-started.md`, next to `hack init --auto`, show the two-line edit
+   for "one service from a public image" (image and upstream port).
+8. Note that Docker Hub can answer `429` to anonymous pulls from shared
+   sandbox addresses, and that a retry or a pre-pull in the setup script helps.
+
+Installer:
+
+9. A flag or printed line for the missing `hack` name on a machine with no
+   stable install, for example `sh hack-next-install.sh --link-hack`, or print
+   "`hack` is not installed; every documented `hack ...` command is
+   `hack-next ...` here".
+10. A documented non-interactive one-liner for the prerelease, like the stable
+    `curl ... | HACK_INSTALL_NONINTERACTIVE=1 bash`.
+
+CLI messages:
+
+11. `hack-next doctor`, `global install`, `exec` and `init` print bare
+    `hack ...` next steps (`hack global up`, `hack doctor --fix`,
+    `hack init && hack up`, `hack restart app`). `candidate-install.md` says a
+    candidate never does that.
+12. `E_COMPOSE_FAILED` in `--json`: add the last error line of the failed step
+    to `detail`, and when it is a name-resolution failure during a build, add
+    "this machine's network policy may block that host".
+13. `global trust` when the user is root: run the two system-store steps
+    directly, or say "you are root; run these without sudo". Today it says it
+    "needs root (sudo)".
+14. `hack open --json` in a sandbox: print a command that works as pasted,
+    either with `-k` or after the trust step.
+15. `hack open --json` with no target printed `https://hack-cli.hack.local`,
+    which no service of this project serves; the routed host is
+    `docs.hack-cli.hack.local`.
+16. `hack logs` after a failed `up` prints nothing and exits 0. One line such
+    as "no containers; the last `up` failed during image build" would help.
+17. `projects prune`: accept `--yes`, or apply under `--no-interactive`.
+18. `init`: flags for a non-interactive first service, for example
+    `--image nginx:1.27-alpine --port 80`; remove `.hack/.hack-staging/` when
+    it finishes.
+19. `global install`: say where "managed mutagen" is downloaded from, so a
+    blocked host can be named.
+
+Project (this repository's `.hack/`):
+
+20. `.hack/docs/Dockerfile` needs `deb.debian.org`. An Ubuntu base, or a base
+    image that already has `git` and `inotify-tools`, would build in this
+    sandbox's default policy.
+21. `.hack/docker-compose.yml` does not mount the root `package.json` that
+    `site/app/page.tsx` imports. Check whether the docs site returns 500 under
+    `hack up` on an unmodified image.
+22. `hack env add` reported `.hack/hack.env.default.yaml` as "shared repo env",
+    and this repository's `.gitignore` ignores that file.

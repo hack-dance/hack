@@ -82,6 +82,7 @@
     "docs:cli-reference": "bun run scripts/generate-cli-reference.ts",
     "docs:agent-client-capabilities": "bun run scripts/generate-agent-client-capabilities.ts",
     "generate:agent-plugins": "bun run scripts/generate-agent-plugins.ts",
+    "validate:claude-plugins": "bun run scripts/validate-claude-plugins.ts",
     "docs:prepare": "bun scripts/docs/prepare.ts",
     "docs:readme-diagrams": "bun scripts/docs/readme-diagrams.ts",
     "docs:check": "bun scripts/docs/check.ts",

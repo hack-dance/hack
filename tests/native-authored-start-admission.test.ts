@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -26,7 +26,11 @@ const ROUTES = {
 let directory = "";
 
 beforeEach(async () => {
-  directory = await mkdtemp(join(tmpdir(), "hack-native-validate-start-"));
+  // The routing policy read refuses a global config path with a symlinked
+  // ancestor, and macOS reaches its temp directory through one.
+  directory = await realpath(
+    await mkdtemp(join(tmpdir(), "hack-native-validate-start-"))
+  );
 });
 afterEach(async () => {
   await rm(directory, { recursive: true, force: true });

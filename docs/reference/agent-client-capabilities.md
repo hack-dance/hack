@@ -146,7 +146,7 @@ owner, and none of them replaces the others. Users choose one per client.
 
 | Layout | What it contains | Authoritative owner | Installed and updated by |
 | --- | --- | --- | --- |
-| Native plugin (`plugins/hack`) | Client manifests and eight skills, with no hooks, rules or MCP server; opt-in `plugins/hack-mcp` separately declares `hack mcp serve` | `scripts/generate-agent-plugins.ts`, rendering from `src/agents/instruction-source.ts` and the skill renderers in `src/agents/` | The client's plugin manager. Hack commands never install or update it. |
+| Native plugin (`plugins/hack`) | Client manifests and ten skills, with no hooks, rules or MCP server; opt-in `plugins/hack-mcp` separately declares `hack mcp serve` | `scripts/generate-agent-plugins.ts`, rendering from `src/agents/instruction-source.ts` and the skill renderers in `src/agents/` | The client's plugin manager. Hack commands never install or update it. |
 | Standalone setup | The standalone Codex skill and MCP entries. Instruction snippets, Cursor rules and primer hooks are retired and no longer written. | `src/agents/instruction-source.ts` and its renderers, written by `hack setup codex`, `hack setup mcp` and `hack mcp install` | Those explicit commands, in a chosen scope |
 | MCP bundle | Native MCP adapter, owner and backend executables with a content-derived identity | `src/mcp/bundle.ts` (packaging and verification) | `hack mcp install --bundle ... --cli ...` writes the client entry; the bundle is never modified after selection |
 

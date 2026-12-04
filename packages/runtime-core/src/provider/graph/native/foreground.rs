@@ -4,13 +4,14 @@ use crate::provider::engine::LOG_STREAM_BUDGET;
 use crate::provider::graph::foreground::{signals, signals::Wake, transport};
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     io::Write,
     time::{Duration, Instant},
 };
 mod host_boot;
 mod owner;
 pub mod recovery;
+mod route;
 pub(super) use owner::DirectGuard;
 #[cfg(test)]
 mod tests;
@@ -556,13 +557,25 @@ pub fn serve_with_storage_tool(
             return Err(error);
         }
     };
+    // HACK-2908: the publisher child of the run's route, if it has one. The
+    // run's cleanup retires the publication, relay and slot under its provider
+    // lease; around it this owner binds an early publisher exit to the
+    // publication journal, then reaps the child.
+    let route = RefCell::new(None::<route::Published>);
     let clean = || {
-        runtime::cleanup_guarded(
+        if let Some(published) = route.borrow_mut().as_mut() {
+            published.before_cleanup(candidate)?;
+        }
+        let receipt = runtime::cleanup_guarded(
             candidate,
             &run,
             Some(&receipt),
             Some(&|| publication.verify()),
-        )
+        )?;
+        if let Some(mut published) = route.borrow_mut().take() {
+            published.reap()?;
+        }
+        Ok(receipt)
     };
     if signals.pending() {
         let receipt = clean()?;
@@ -570,6 +583,29 @@ pub fn serve_with_storage_tool(
         return Ok(receipt);
     }
     publication.verify()?;
+    // The route is published before the ready line: a frontend that reads
+    // ready may take its HTTPS lease and open the host at once. A refusal
+    // stops the run as a failed start after admission does.
+    let publishing = {
+        let check = || {
+            publication.verify()?;
+            if signals.pending() {
+                return Err(error(
+                    "native_graph_canceled",
+                    "Native foreground startup canceled; values omitted.",
+                ));
+            }
+            Ok(())
+        };
+        let mut kept = route.borrow_mut();
+        route::publish(candidate, &receipt, &check, &mut kept)
+    };
+    if let Err(error) = publishing {
+        if clean().is_ok() {
+            publication.finish()?;
+        }
+        return Err(error);
+    }
     {
         let ready = json!({"version":2,"kind":"native-graph-foreground-ready","run":run,"review":review.review_id(),"receipt":receipt});
         let mut stdout = std::io::stdout().lock();
@@ -606,6 +642,18 @@ pub fn serve_with_storage_tool(
                 return Ok(receipt);
             }
             Wake::Timeout => {
+                // HACK-2908: a ready run whose route publisher exited no longer
+                // serves its host. Stop it with data retained and say why,
+                // instead of keeping a run up whose host never answers.
+                let route_lost = match route.borrow().as_ref() {
+                    Some(published) => published.exited()?,
+                    None => false,
+                };
+                if route_lost {
+                    clean()?;
+                    publication.finish()?;
+                    return Err(route::lost());
+                }
                 // HACK-2715 review round 2 (seen on a real VM): a native-authored owner
                 // outlived `runtime down --force` and kept its publication until host
                 // reboot. Like a Compose owner, it now notices from the pool record that

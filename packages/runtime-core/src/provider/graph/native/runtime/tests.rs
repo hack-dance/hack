@@ -3421,6 +3421,7 @@ mod live_source {
                 explicit_overlay: None,
                 metadata,
                 deadline,
+                publish_route: false,
             },
         )
         .unwrap()

@@ -292,6 +292,35 @@ fn bridge_endpoint<'s>(snapshot: &'s Snapshot, a: &Assignment) -> Option<&'s Gue
             .get(&port_endpoint_key(&a.service, port.target)),
     }
 }
+/// What the bridge code needs from one native-format run: its resources (the
+/// routed one carries the reviewed [`RoutingPlan`](crate::project::RoutingPlan)),
+/// the route endpoint of each selected routed service that is currently
+/// ready, and that service's container process.
+pub(super) struct NativeTargets {
+    pub(super) resources: BTreeMap<String, Resource>,
+    pub(super) endpoints: BTreeMap<String, GuestEndpoint>,
+    pub(super) pids: BTreeMap<String, u32>,
+}
+
+/// The fence of a native-format run, or `None` when `run` is a Compose-format
+/// run. A build without the native adapter has no native-format runs.
+fn native_targets(
+    candidate: &Candidate,
+    engine: &impl Inspection,
+    run: &str,
+    services: &BTreeSet<&str>,
+) -> Result<Option<NativeTargets>, CandidateError> {
+    #[cfg(feature = "native-config-plan")]
+    {
+        native::routes::route_targets(candidate, engine, run, services)
+    }
+    #[cfg(not(feature = "native-config-plan"))]
+    {
+        let _ = (candidate, engine, run, services);
+        Ok(None)
+    }
+}
+
 /// The bridge fence: the current identity of selected publication targets.
 ///
 /// Endpoints are admitted exactly as [`inspect_using`] admits them (a committed
@@ -307,7 +336,7 @@ pub(super) struct Targets {
     /// The Compose-format receipt; absent for a native-format run, whose
     /// resources are in `native`.
     receipt: Option<Receipt>,
-    /// Resources of a native-format run (see [`native::routes::route_targets`]).
+    /// Resources of a native-format run (see [`native_targets`]).
     native: BTreeMap<String, Resource>,
     /// Route endpoints, keyed by service, at the service's probe port.
     endpoints: BTreeMap<String, GuestEndpoint>,
@@ -361,7 +390,7 @@ fn inspect_targets_scoped(
 ) -> Result<Targets, CandidateError> {
     // A native-format run keeps its own journal. Its fence admits only the
     // routed service of a ready run; it has no per-service startup admission.
-    if let Some(native) = native::routes::route_targets(candidate, engine, run, services)? {
+    if let Some(native) = native_targets(candidate, engine, run, services)? {
         if ready_service.is_some() {
             return Err(invalid());
         }
@@ -813,6 +842,58 @@ pub(in crate::provider::graph) fn reserve_publications(
             boot_id: engine.guest().boot_id(),
         },
     )
+}
+
+/// Reserve the one route of a native-format run under the provider lease.
+///
+/// The fence is [`native_targets`]: a committed ready run whose
+/// routed service is owned, running and ready. Any refusal writes no
+/// assignment and starts no relay; the caller's cleanup releases a reserved slot.
+#[cfg(all(target_os = "macos", feature = "native-config-plan"))]
+pub(in crate::provider::graph) fn reserve_native_route(
+    candidate: &Candidate,
+    run: &str,
+    service: &str,
+    deadline: std::time::Instant,
+    check: &dyn Fn() -> Result<(), CandidateError>,
+) -> Result<ReservedRoute, CandidateError> {
+    let engine = Engine::connect_for_start(
+        candidate,
+        super::super::engine::ConnectionMode::Cleanup,
+        deadline,
+        check,
+    )?;
+    let capacity = engine
+        .guest()
+        .bridge_intent()
+        .ok_or_else(|| {
+            error(
+                "bridge_unavailable",
+                "The pool has no application bridge capacity.",
+            )
+        })?
+        .slots;
+    let targets =
+        inspect_targets_scoped(candidate, &engine, run, &BTreeSet::from([service]), None)?;
+    if targets.receipt.is_some()
+        || targets
+            .resource(service)
+            .is_none_or(|resource| resource.routing.is_none())
+    {
+        return Err(invalid());
+    }
+    let mut store = load_store(candidate, &engine, false)?;
+    let mut reserved = add_routes(
+        &mut store,
+        &BTreeMap::from([(service.to_owned(), RouteSlot::Auto)]),
+        capacity,
+        run,
+        engine.guest().boot_id(),
+        &targets.endpoints,
+    )?;
+    validate(&store, &store.owner, capacity)?;
+    save(candidate, &store)?;
+    reserved.remove(service).ok_or_else(invalid)
 }
 
 /// The parts of one validated snapshot that a reservation reads.
@@ -1628,15 +1709,32 @@ pub(super) fn inspect_bridges_using(
     engine: &Engine<'_>,
     run: &str,
 ) -> Result<Value, CandidateError> {
-    let snapshot = inspect_using(candidate, engine, run)?;
     let store = load_store(candidate, engine, false)?;
+    // A native-format run is fenced from its own journal; a Compose-format run
+    // from its validated snapshot, as before.
+    let services = store
+        .slots
+        .values()
+        .filter(|a| a.run == run)
+        .map(|a| a.service.as_str())
+        .collect::<BTreeSet<_>>();
+    let native = native_targets(candidate, engine, run, &services)?;
+    let snapshot = match native {
+        Some(_) => None,
+        None => Some(inspect_using(candidate, engine, run)?),
+    };
     let slots = store
         .slots
         .iter()
         .filter(|(_, a)| a.run == run)
         .map(|(slot, a)| {
-            let current = bridge_endpoint(&snapshot, a)
-                .is_some_and(|e| matches_endpoint(a, e, engine.guest().boot_id()));
+            let endpoint = match (&native, &snapshot) {
+                (Some(native), _) => native.endpoints.get(&a.service),
+                (None, Some(snapshot)) => bridge_endpoint(snapshot, a),
+                (None, None) => None,
+            };
+            let current =
+                endpoint.is_some_and(|e| matches_endpoint(a, e, engine.guest().boot_id()));
             let status = if a.relay.is_some() && a.boot_id == engine.guest().boot_id() && a.phase != "stopped" {
                 relay::operate(engine, *slot, a, "inspect", None)?
             } else { "not-running".into() };
@@ -1678,12 +1776,22 @@ pub(super) fn release_run(
     engine: &Engine<'_>,
     receipt: &Receipt,
 ) -> Result<(), CandidateError> {
+    release_run_id(candidate, engine, &receipt.run)
+}
+
+/// [`release_run`] by run id, for a run without a Compose receipt. The caller
+/// holds the provider lease and has authenticated the run's own journal.
+pub(super) fn release_run_id(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+) -> Result<(), CandidateError> {
     let mut store = load_store(candidate, engine, false)?;
     release_selected(
         candidate,
         &LeasedRelease { candidate, engine },
         &mut store,
-        &receipt.run,
+        run,
     )
 }
 

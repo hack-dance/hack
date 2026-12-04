@@ -1681,6 +1681,19 @@ fn cleanup_inner(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = inventory;
+    // HACK-2908: a routed run retires its host publication, then its guest
+    // relay and bridge slot, before any of its containers stop, in the order
+    // the Compose-format graph uses. Under this same provider lease, for the
+    // run's own owner and for the dead-owner recovery alike; a run that
+    // holds no slot is a no-op.
+    if receipt
+        .resources
+        .values()
+        .any(|resource| resource.routing.is_some())
+    {
+        super::super::bridges::release_run_id(candidate, &backend.engine, run)?;
+        check_startup(guard)?;
+    }
     cleanup_using_guarded(&backend, &mut receipt, &root, guard)?;
     check_startup(guard)?;
     if !environment_retired {

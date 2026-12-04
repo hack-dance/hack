@@ -42,7 +42,7 @@ impl Owned {
 
 /// What one publisher child serves: a route's hostname set over Unix, or one
 /// reviewed loopback TCP port.
-enum Frontend<'a> {
+pub(in crate::provider::graph) enum Frontend<'a> {
     Hostnames(&'a [String]),
     Port(u16),
 }
@@ -270,7 +270,7 @@ impl EarlyPublications {
     }
 }
 
-fn command(
+pub(in crate::provider::graph) fn command(
     executable: &Path,
     checkout: &Path,
     run: &str,
@@ -985,7 +985,7 @@ fn published(candidate: &Candidate, owned: &Owned) -> Result<(), CandidateError>
     Ok(())
 }
 
-fn matches_publication(
+pub(in crate::provider::graph) fn matches_publication(
     value: &serde_json::Value,
     hostname: &str,
     run: &str,

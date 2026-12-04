@@ -128,6 +128,8 @@ fn current(
     )?;
     let resource = targets
         .receipt
+        .as_ref()
+        .ok_or_else(refused)?
         .resources
         .get(&format!("container:{}", selected.previous.service))
         .ok_or_else(refused)?;
@@ -198,6 +200,8 @@ pub(in crate::provider::graph) fn changed_publications(
             for (&slot, assignment) in assignments {
                 let resource = targets
                     .receipt
+                    .as_ref()
+                    .ok_or_else(refused)?
                     .resources
                     .get(&format!("container:{}", assignment.service))
                     .ok_or_else(refused)?;

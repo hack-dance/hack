@@ -1,17 +1,8 @@
 //! The bridge fence of a native-format run: the current identity of its routed
 //! service, read from the native journal instead of a Compose receipt.
+use super::super::bridges::NativeTargets;
 use super::*;
 use crate::provider::engine::inspection::Inspection;
-
-/// What the bridge code needs from one native run: its resources (the routed
-/// one carries the reviewed [`RoutingPlan`](crate::project::RoutingPlan)), the
-/// route endpoint of each selected routed service that is currently ready, and
-/// that service's container process.
-pub(in crate::provider::graph) struct RouteTargets {
-    pub resources: BTreeMap<String, Resource>,
-    pub endpoints: BTreeMap<String, GuestEndpoint>,
-    pub pids: BTreeMap<String, u32>,
-}
 
 /// `None` when `run` has no native journal, so the caller reads it as a
 /// Compose-format run. A native run of another pool owner or boot refuses.
@@ -27,7 +18,7 @@ pub(in crate::provider::graph) fn route_targets(
     engine: &impl Inspection,
     run: &str,
     services: &BTreeSet<&str>,
-) -> Result<Option<RouteTargets>, CandidateError> {
+) -> Result<Option<NativeTargets>, CandidateError> {
     let root = journal::directory(candidate, run)?;
     if fs::symlink_metadata(&root).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
@@ -35,7 +26,7 @@ pub(in crate::provider::graph) fn route_targets(
     }
     let boot = engine.boot_id()?;
     let (receipt, root) = journal::load(candidate, run, engine.incarnation(), boot)?;
-    let mut targets = RouteTargets {
+    let mut targets = NativeTargets {
         resources: receipt.resources.clone(),
         endpoints: BTreeMap::new(),
         pids: BTreeMap::new(),

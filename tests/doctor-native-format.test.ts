@@ -10,7 +10,10 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { buildDoctorRemediationPlanLines } from "../src/commands/doctor.ts";
+import {
+  buildDoctorRemediationPlanLines,
+  checkNativeFormatConfig,
+} from "../src/commands/doctor.ts";
 import {
   ADOPTED_PROJECT_NOT_APPLICABLE_CHECKS,
   NATIVE_FORMAT_PROJECT_NOT_APPLICABLE_MESSAGE,
@@ -187,6 +190,72 @@ test(
       )
     ).toBe(true);
     expect((await readdir(join(h.root, ".hack"))).sort()).toEqual(before);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "the explicit doctor modes refuse a native-format project with a named reason",
+  async () => {
+    const h = await fixture("hack.config.json");
+    for (const argv of [
+      ["--domain-migration", "preview"],
+      ["--native-run-mapping", "inspect"],
+      ["--native-cleanup", "inspect"],
+    ]) {
+      const run = await doctor(h, argv);
+      expect(run.exit).not.toBe(0);
+      expect(run.stdout + run.stderr).not.toContain("E_NATIVE_PROJECT");
+      expect(run.stdout + run.stderr).toContain(
+        `hack doctor ${argv[0]} inspects Compose-format or legacy native project state; this project is native-format, so it has none.`
+      );
+    }
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "native config agrees with config validate: a tag image warns when the native engine is selected",
+  async () => {
+    const h = await fixture("hack.config.json", {
+      schema_version: 1,
+      name: "acme-web",
+      services: { web: { image: "nginx:latest" } },
+    });
+    const project = {
+      projectRoot: h.root,
+      projectDir: join(h.root, ".hack"),
+      projectDirName: ".hack" as const,
+      state: "active" as const,
+      source: "native-format" as const,
+      nativeFile: join(h.root, ".hack/hack.config.json"),
+    };
+    const saved = {
+      backend: process.env.HACK_RUNTIME_BACKEND,
+      compiler: process.env.HACK_CONFIG_COMPILER_BINARY,
+    };
+    process.env.HACK_CONFIG_COMPILER_BINARY = COMPILER;
+    try {
+      process.env.HACK_RUNTIME_BACKEND = "compose";
+      expect(await checkNativeFormatConfig(project)).toMatchObject({
+        status: "ok",
+      });
+      process.env.HACK_RUNTIME_BACKEND = "native";
+      const native = await checkNativeFormatConfig(project);
+      expect(native.status).toBe("warn");
+      expect(native.message).toContain("native_graph_admission");
+    } finally {
+      for (const [key, value] of [
+        ["HACK_RUNTIME_BACKEND", saved.backend],
+        ["HACK_CONFIG_COMPILER_BINARY", saved.compiler],
+      ] as const) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    }
   },
   CLI_TEST_TIMEOUT_MS
 );

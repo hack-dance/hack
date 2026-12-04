@@ -192,7 +192,7 @@ export const configValidateCommand = withHandler(
 );
 
 /** The engine the validated project runs on: its selection, or the active one for --file. */
-async function validatedEngine(opts: {
+export async function validatedEngine(opts: {
   readonly file: string | undefined;
   readonly startDir: string;
 }): Promise<string | undefined> {

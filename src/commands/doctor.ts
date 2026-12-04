@@ -255,6 +255,11 @@ import {
   getMutagenPath,
 } from "../lib/mutagen.ts";
 import {
+  NATIVE_GRAPH_ADMISSION_CODE,
+  NATIVE_GRAPH_ADMISSION_MESSAGE,
+  nativeConsumerAdmitsImages,
+} from "../lib/native-authored-image-admission.ts";
+import {
   inspectNativeCaTrust,
   type NativeCaDoctorDependencies,
   repairNativeCaTrust,
@@ -369,6 +374,7 @@ import {
 import { type DisplayStatusItem, display } from "../ui/display.ts";
 import { getFzfPath } from "../ui/fzf.ts";
 import { getGumPath } from "../ui/gum.ts";
+import { validatedEngine } from "./config-validate.ts";
 import { resolveSystemdSummary } from "./daemon-systemd.ts";
 import {
   type DevPerformanceReport,
@@ -950,6 +956,7 @@ async function runDoctorAudit(
     : await preflightDoctorProject({
         startDir: resolveDoctorStartDir(args.options.path),
       });
+  assertDoctorModesApplyTo(adopted, args.options);
   const mappingResult = await maybeRunNativeMappingRecovery(args);
   if (mappingResult !== null) {
     return mappingResult;
@@ -4282,12 +4289,14 @@ async function findComposeEnvAtRestProject(opts: {
   const adopted = await selectLegacyComposeAdoptedRoot({
     cwd: opts.startDir,
   }).catch(() => null);
-  return adopted
-    ? {
-        projectDir: join(adopted, HACK_PROJECT_DIR_PRIMARY),
-        projectDirName: HACK_PROJECT_DIR_PRIMARY,
-      }
-    : null;
+  if (adopted) {
+    return {
+      projectDir: join(adopted, HACK_PROJECT_DIR_PRIMARY),
+      projectDirName: HACK_PROJECT_DIR_PRIMARY,
+    };
+  }
+  // A native-format project can carry an earlier generated override too.
+  return await findDoctorNativeFormatProject(opts).catch(() => null);
 }
 
 /**
@@ -4564,16 +4573,60 @@ async function nativeFormatProjectChecks(opts: {
   ];
 }
 
+/**
+ * `--domain-migration`, `--native-run-mapping` and `--native-cleanup` inspect
+ * Compose-format or legacy native run state. A native-format project has
+ * neither, so each refuses with that reason instead of the legacy-reader
+ * refusal (HACK-2923).
+ */
+function assertDoctorModesApplyTo(
+  project: DoctorAdoptedProject | null,
+  options: {
+    readonly domainMigration?: unknown;
+    readonly nativeRunMapping?: unknown;
+    readonly nativeCleanup?: unknown;
+  }
+): void {
+  if (project?.source !== "native-format") {
+    return;
+  }
+  const mode = [
+    ["--domain-migration", options.domainMigration],
+    ["--native-run-mapping", options.nativeRunMapping],
+    ["--native-cleanup", options.nativeCleanup],
+  ].find(([, value]) => value !== undefined)?.[0];
+  if (mode) {
+    throw new CliUsageError(
+      `hack doctor ${mode} inspects Compose-format or legacy native project state; this project is native-format, so it has none. Run hack doctor without ${mode}.`
+    );
+  }
+}
+
 /** `native config`: a native-format project's file validates (HACK-2923). */
 const NATIVE_CONFIG_CHECK = "native config";
 
-async function checkNativeFormatConfig(
+export async function checkNativeFormatConfig(
   project: DoctorAdoptedProject
 ): Promise<CheckResult> {
   try {
     const prepared = await prepareNativeProjectSelection({
       startDir: project.projectRoot,
     });
+    if (
+      prepared.result.ok &&
+      (await validatedEngine({
+        file: undefined,
+        startDir: project.projectRoot,
+      })) === "native" &&
+      !nativeConsumerAdmitsImages(prepared.result.plan)
+    ) {
+      // As `hack config validate` decides it for the selected native engine.
+      return {
+        name: NATIVE_CONFIG_CHECK,
+        status: "warn",
+        message: `${NATIVE_GRAPH_ADMISSION_CODE}: ${NATIVE_GRAPH_ADMISSION_MESSAGE} Run hack config validate for details.`,
+      };
+    }
     if (prepared.result.ok) {
       return {
         name: NATIVE_CONFIG_CHECK,

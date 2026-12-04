@@ -165,6 +165,11 @@ containers keep trusting `*.hack` names.
 - **Compose backend only.** The native backend does not apply the setting:
   `hack up --host-ca-bundle` is refused there, and a start with the setting on
   prints a notice (`host_ca_bundle_native_unsupported`).
+- **Not at login.** A project marked for automatic start (`hack up --always`)
+  is not started at login while the setting adds the mount. Automatic start
+  admits only Hack's own two trust files as bind mounts and refuses anything
+  else with `compose_inputs_require_manual_start`. Start the project with
+  `hack up`.
 - **Hint:** while the setting is off and the machine sets one of the two
   variables, `hack doctor` prints one line that names the setting.
 

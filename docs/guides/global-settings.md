@@ -83,7 +83,9 @@ Common settings:
   `host_ca_bundle_not_pem`). `hack up --host-ca-bundle <auto|off|path>`
   overrides the setting for one start. Not covered: image builds (`build:`
   steps that download over HTTPS) and the native backend, which prints a
-  notice instead (`host_ca_bundle_native_unsupported`). Cloud markers such as
+  notice instead (`host_ca_bundle_native_unsupported`). Automatic start at
+  login refuses a project whose start includes this mount
+  (`compose_inputs_require_manual_start`); start it with `hack up`. Cloud markers such as
   `CLAUDE_CODE_REMOTE` or `CODESPACES` do not turn it on; while it is off and
   the machine sets one of the two variables, `hack doctor` prints a one-line
   hint. The setting is global-only.

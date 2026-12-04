@@ -318,10 +318,16 @@ either, the origin is generated from `name` and the domain. As legacy branch hos
 under `dev_host` a route hostname that already ends in `.<branch>` is not qualified
 again. `dev_host` alone does not add routing: without `routes` or `open` nothing is
 served, though it still sets `HACK_DEV_HOST`. Case is folded; `dev_host` must be a
-domain with no trailing dot (`invalid_domain` at `/dev_host`). Unlike legacy, it
-does not derive an OAuth alias host; declare aliases under `routes`. The report
-fields `project_origin_source` and `overridden_dev_host` appear only when `dev_host`
-is set. An alias selects exactly
+domain with no trailing dot (`invalid_domain` at `/dev_host`). The report fields
+`project_origin_source` and `overridden_dev_host` appear only when `dev_host` is set.
+As in v4, an enabled `oauth` derives the alias `oauth`: a project host `<p>.hack` or
+`<p>.hack.local` (the `dev_host`, the host generated from `name`, or the host of
+`routes.origin`) maps to `https://<p>.hack.<tld>` (`tld` trimmed and lowercased; `gy`
+by default or when it is not one label). It is branch-qualified like other hosts
+(a pinned `routes.origin` keeps its alias pinned), becomes `oauth_alias`, and is
+reported as `derived_oauth_alias`. Other hosts get no alias. A declared
+`routes.oauth_alias` or alias named `oauth` wins and nothing is derived; a declared
+alias with the same origin collides (`route_collision` at `/oauth`). An alias selects exactly
 one `domain` or `origin`; generated domain aliases follow the same branch namespace,
 while explicit origins remain pinned. Origins normalize scheme/host case and
 default ports. Credentials, paths (including `/`), queries, fragments, wildcards,

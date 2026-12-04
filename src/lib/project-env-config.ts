@@ -3555,19 +3555,9 @@ export async function resolveProjectEnvConfig(
   const external = opts.external ?? "refuse";
   if (external === "refuse") {
     // Refuse once, naming every winning reference, before any key is read.
-    // Only the maps a command can deliver count: the bare `host` scope is not
-    // one of them, because a host target is `global` and the service with
-    // `host` on top, and a later layer can replace a `host` entry there.
     assertNoWinningExternalEntries({
       layers: envLayers,
-      scopeSets: [
-        ["global"],
-        projection.globalHostScopeNames,
-        ...projection.serviceTargets.flatMap((target) => [
-          target.composeScopeNames,
-          target.hostScopeNames,
-        ]),
-      ],
+      scopeSets: deliveredProjectEnvScopeSets(projection),
     });
   }
   // The key is touched only when a winning entry is encrypted. Every winning
@@ -3616,6 +3606,62 @@ export async function resolveProjectEnvConfig(
     hostTargetEnv,
     serviceEnv,
   };
+}
+
+/**
+ * The maps a command can deliver. The bare `host` scope is not one of them: a
+ * host target is `global` and the service with `host` on top, and a later
+ * layer can replace or remove a `host` entry there.
+ */
+function deliveredProjectEnvScopeSets(projection: {
+  readonly globalHostScopeNames: readonly string[];
+  readonly serviceTargets: readonly {
+    readonly composeScopeNames: readonly string[];
+    readonly hostScopeNames: readonly string[];
+  }[];
+}): readonly (readonly string[])[] {
+  return [
+    ["global"],
+    projection.globalHostScopeNames,
+    ...projection.serviceTargets.flatMap((target) => [
+      target.composeScopeNames,
+      target.hostScopeNames,
+    ]),
+  ];
+}
+
+/**
+ * Early check for a command that delivers env values: refuse an external
+ * reference before the command prepares anything, so a refusal leaves the
+ * project as it was. It reads the env layers only: no key, no value, no
+ * Compose file. The resolver makes the same check again when it runs.
+ *
+ * Every scope the layers declare is checked, without the Compose service
+ * list: a service with no scope of its own receives the `global` map, which
+ * is checked, so this refuses whenever the resolver would. Any other problem
+ * with the layers is left for the resolver to report in its usual place.
+ */
+export async function assertProjectEnvDeliverable(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly envName?: string | null;
+}): Promise<void> {
+  try {
+    const layers = await readProjectEnvLayers(opts);
+    if (!layers) {
+      return;
+    }
+    assertNoWinningExternalEntries({
+      layers: layers.envLayers,
+      scopeSets: deliveredProjectEnvScopeSets(
+        projectEnvProjection({ layers, serviceNames: [] })
+      ),
+    });
+  } catch (error: unknown) {
+    if (error instanceof ProjectEnvSourceUnavailableError) {
+      throw error;
+    }
+  }
 }
 
 /**
@@ -3812,7 +3858,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this version of Hack does not resolve external references yet. To run now, override each with a local value: hack env set --local <KEY>. Nothing was started or changed.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this version of Hack does not resolve external references yet. To run now, override each with a local value: hack env set --local <KEY>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }

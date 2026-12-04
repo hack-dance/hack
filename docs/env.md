@@ -233,7 +233,9 @@ values:
   `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
   variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
   `hack env get`, `hack env exec`, `hack env materialize` and host commands.
-  It stops before it reads a key, starts a process or writes a file. Unattended
+  It stops before it reads the project key or hands any value to a process.
+  `up`, `restart`, `run` and `exec` check for this first, before they prepare
+  anything, so a refusal leaves the project's files as they were. Unattended
   start does not start such a project. The message names each variable and its
   provider, never the reference. To run now, give the variable a value on this
   machine with `hack env set --local KEY`; the machine-local value wins and the

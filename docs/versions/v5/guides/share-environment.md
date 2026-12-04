@@ -159,8 +159,9 @@ This version records and lists references but does not resolve them yet:
 - A command that loads the project's env values (`up`, `restart`, `run`,
   `exec`, `down`, `logs`, `hack env get`, `hack env exec`,
   `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
-  starts or changes anything. The message names the variable and its provider,
-  not the reference.
+  reads the project key or hands any value to a process. `up`, `restart`,
+  `run` and `exec` check first, before they prepare anything. The message
+  names the variable and its provider, not the reference.
 - To run now, set the value on your machine with `hack env set --local KEY`.
   The local value wins and the shared reference stays in the file.
 - `hack env list`, `hack env explain KEY` and `hack doctor` never resolve a

@@ -11,13 +11,14 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join, relative, resolve } from "node:path";
 import { YAML } from "bun";
 import { PROJECT_ENV_KEY_FILENAME } from "../src/constants.ts";
 import {
@@ -37,6 +38,7 @@ import {
   unsetProjectEnvValue,
 } from "../src/lib/project-env-config.ts";
 import { resolveEnvMeta } from "../src/lib/project-meta.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 const ENTRYPOINT = resolve(import.meta.dir, "..", "index.ts");
@@ -773,4 +775,79 @@ test(
     expect(await keyExists(project)).toBe(false);
   },
   CLI_TEST_TIMEOUT_MS
+);
+
+/** Every file under `directory` with its content, to compare before and after. */
+async function tree(directory: string): Promise<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const entry of await readdir(directory, {
+    recursive: true,
+    withFileTypes: true,
+  })) {
+    if (entry.isFile()) {
+      const path = join(entry.parentPath, entry.name);
+      out[relative(directory, path)] = await readFile(path, "base64");
+    }
+  }
+  return out;
+}
+
+test(
+  "up, restart, run and exec refuse a reference before they prepare anything",
+  async () => {
+    const project = await createProject({
+      global: { PLAIN: "plain" },
+      api: { API_TOKEN: { ref: REFERENCE } },
+    });
+    // A stand-in engine that only records how it was called.
+    const engineLog = resolve(project.root, "engine-calls.log");
+    await writeFile(
+      resolve(project.fakeBin, "docker"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\nexit 0\n`
+    );
+    await chmod(resolve(project.fakeBin, "docker"), 0o755);
+    await writeFile(
+      resolve(project.projectDir, "hack.config.json"),
+      `${JSON.stringify({
+        name: "env-ref",
+        dev_host: "env-ref.hack",
+        internal: { dns: false, tls: false },
+        logs: { follow_backend: "compose", snapshot_backend: "compose" },
+      })}\n`
+    );
+
+    // A git repository: `up` adds Hack's entries to `.git/info/exclude`
+    // while it prepares, which is the earliest thing it writes. The refusal
+    // must come before that.
+    const init = await runFixtureGit({
+      args: ["init", "--quiet", "-b", "main"],
+      cwd: project.projectRoot,
+    });
+    expect(init.exitCode).toBe(0);
+    const before = await tree(project.projectRoot);
+
+    for (const args of [
+      ["up", "--detach", "--json"],
+      ["restart", "--json"],
+      ["run", "api", "true"],
+      ["exec", "api", "true"],
+    ]) {
+      const result = await runHack(project, args);
+      const output = `${result.stdout}${result.stderr}`;
+      expect(result.exitCode).not.toBe(0);
+      expect(output).toContain("E_ENV_SOURCE_UNAVAILABLE");
+      expect(output).toContain("API_TOKEN (op)");
+      expect(output).not.toContain(VAULT_WORD);
+      expect(await tree(project.projectRoot)).toEqual(before);
+    }
+
+    // The engine was never asked to create, start or run anything.
+    const calls = (await Bun.file(engineLog).exists())
+      ? await readFile(engineLog, "utf8")
+      : "";
+    expect(calls).not.toMatch(/\b(up|run|exec|create|start|restart)\b/);
+    expect(await providerStarted(project)).toBe(false);
+    expect(await keyExists(project)).toBe(false);
+  },
+  CLI_TEST_TIMEOUT_MS * 2
 );

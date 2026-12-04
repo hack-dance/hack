@@ -13,7 +13,7 @@
 
 use crate::{
     VmmError,
-    krun::{KernelFormat, KrunApi, to_c_string},
+    krun::{AbiInspection, KernelFormat, KrunApi, to_c_string},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -861,6 +861,130 @@ impl VmmLauncher {
 
         Ok(guard.disarm())
     }
+}
+
+/// Availability check for one optional `libkrun` feature configured on [`VmConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootFeatureCheck {
+    /// Logical feature name (e.g. `"live_resize"`, `"control_socket"`, `"snapshot_dir"`).
+    pub feature: String,
+    /// Exact optional `libkrun` C symbol required when `enabled` is true.
+    pub symbol: String,
+    /// True when the [`VmConfig`] requests this feature.
+    pub enabled: bool,
+    /// True when the inspected `libkrun` shared library exports `symbol`.
+    pub available: bool,
+    /// True when `!enabled || available`.
+    pub satisfied: bool,
+}
+
+/// Structured dry-run boot-readiness report produced without invoking `krun_start_enter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootReadinessReport {
+    /// True when the [`VmConfig`] is valid, all required `libkrun` symbols are
+    /// present, and every optional symbol needed by enabled config features is present.
+    pub ready: bool,
+    /// True when produced by `--dry-run` (never allocates a VM or enters hypervisor).
+    pub dry_run: bool,
+    /// Path to the validated [`VmConfig`] JSON file.
+    pub config_path: String,
+    /// Path to the inspected `libkrun` shared library.
+    pub libkrun_path: String,
+    /// True when every symbol in [`crate::krun::REQUIRED_SYMBOLS`] is exported.
+    pub all_required_symbols_present: bool,
+    /// Ordered list of missing required `krun_*` symbols (empty when ready).
+    pub missing_required_symbols: Vec<String>,
+    /// Per-feature optional symbol availability table for `VmConfig` features.
+    pub features: Vec<BootFeatureCheck>,
+    /// Configured small-start vCPU count.
+    pub initial_vcpus: u8,
+    /// Configured elastic maximum vCPU count.
+    pub max_vcpus: u8,
+    /// Configured small-start RAM in MiB.
+    pub initial_memory_mib: u32,
+    /// Configured elastic maximum RAM in MiB.
+    pub max_memory_mib: u32,
+    /// Number of configured virtio-blk disks.
+    pub disks: usize,
+    /// Number of configured VirtioFS shares.
+    pub shares: usize,
+    /// Number of configured vsock bridges.
+    pub vsock_bridges: usize,
+    /// True when an external kernel image is configured.
+    pub has_kernel: bool,
+    /// True when an external initramfs archive is configured.
+    pub has_initramfs: bool,
+}
+
+/// Evaluate boot readiness for a validated [`VmConfig`] against a read-only
+/// [`AbiInspection`] without creating a `libkrun` context or spawning a VM.
+pub fn evaluate_boot_readiness(
+    cfg: &VmConfig,
+    inspection: &AbiInspection,
+    config_path: &Path,
+    dry_run: bool,
+) -> Result<BootReadinessReport, VmmError> {
+    cfg.validate()?;
+
+    let feature_specs: [(&str, &str, bool); 5] = [
+        ("live_resize", "krun_set_live_resize", cfg.live_resize),
+        (
+            "control_socket",
+            "krun_set_control_socket",
+            cfg.control_socket.is_some(),
+        ),
+        (
+            "snapshot_dir",
+            "krun_set_snapshot",
+            cfg.snapshot_dir.is_some(),
+        ),
+        ("root_dir", "krun_set_root", cfg.root_dir.is_some()),
+        ("root_disk", "krun_set_root_disk", cfg.root_disk.is_some()),
+    ];
+
+    let features: Vec<BootFeatureCheck> = feature_specs
+        .into_iter()
+        .map(|(feature, symbol, enabled)| {
+            let available = inspection.has_symbol(symbol);
+            BootFeatureCheck {
+                feature: feature.to_owned(),
+                symbol: symbol.to_owned(),
+                enabled,
+                available,
+                satisfied: !enabled || available,
+            }
+        })
+        .collect();
+
+    let missing_required_symbols: Vec<String> = inspection
+        .missing_required()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let all_features_satisfied = features.iter().all(|f| f.satisfied);
+    let ready = inspection.all_required_present && all_features_satisfied;
+
+    Ok(BootReadinessReport {
+        ready,
+        dry_run,
+        config_path: config_path.display().to_string(),
+        libkrun_path: inspection.library_path.clone(),
+        all_required_symbols_present: inspection.all_required_present,
+        missing_required_symbols,
+        features,
+        initial_vcpus: cfg.initial_vcpus,
+        max_vcpus: cfg.max_vcpus,
+        initial_memory_mib: cfg.initial_memory_mib,
+        max_memory_mib: cfg.max_memory_mib,
+        disks: cfg.disks.len(),
+        shares: cfg.shares.len(),
+        vsock_bridges: cfg.vsock_bridges.len(),
+        has_kernel: cfg.kernel.is_some(),
+        has_initramfs: cfg
+            .kernel
+            .as_ref()
+            .is_some_and(|kernel| kernel.initramfs.is_some()),
+    })
 }
 
 #[cfg(test)]

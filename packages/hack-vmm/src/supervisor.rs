@@ -22,6 +22,7 @@
 use crate::{
     VmmError,
     config::VmConfig,
+    control_client::{ControlReply, ControlTransport},
     memory_controller::{
         GuestMemorySample, HostMemoryPressure, MemoryAction, MemoryController,
         MemoryControllerConfig,
@@ -34,6 +35,7 @@ use hack_vm_protocol::{
     client::{DaemonState, Session, SocketReady},
 };
 use serde::{Deserialize, Serialize};
+use std::{fmt, path::Path, sync::Arc};
 
 /// VirtioFS or EROFS mount configured during guest bootstrap (`CAP_BOOTSTRAP`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,15 +319,22 @@ pub struct MemoryTickOutcome {
     pub active_memory_mib: u32,
     /// Current online vCPU target after applying this tick.
     pub online_vcpus: u8,
+    /// Control-socket reply from `resize_memory_mib`, if a [`ControlTransport`] was dispatched.
+    #[serde(default)]
+    pub control_memory_reply: Option<ControlReply>,
+    /// Control-socket reply from `resize_vcpus`, if a [`ControlTransport`] was dispatched.
+    #[serde(default)]
+    pub control_vcpu_reply: Option<ControlReply>,
 }
 
 /// Host-side supervisor orchestrating bootstrap, elastic memory return,
 /// filesystem invalidation, idle freeze/thaw, and graceful shutdown against a
-/// live `hack-vm-agent` v2 [`Session`].
-#[derive(Debug, Clone)]
+/// live `hack-vm-agent` v2 [`Session`] and optional `libkrun` [`ControlTransport`].
+#[derive(Clone)]
 pub struct VmmSupervisor {
     memory: MemoryController,
     power: PowerController,
+    control_transport: Option<Arc<dyn ControlTransport>>,
     bootstrapped: bool,
     last_balloon_target_mib: u32,
     last_online_vcpus: u8,
@@ -335,6 +344,25 @@ pub struct VmmSupervisor {
     last_activity_ms: Option<u64>,
     last_synced_guest_unix_ns: Option<u64>,
     last_quiesce_state: Option<DaemonState>,
+}
+
+impl fmt::Debug for VmmSupervisor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VmmSupervisor")
+            .field("memory", &self.memory)
+            .field("power", &self.power)
+            .field("has_control_transport", &self.control_transport.is_some())
+            .field("bootstrapped", &self.bootstrapped)
+            .field("last_balloon_target_mib", &self.last_balloon_target_mib)
+            .field("last_online_vcpus", &self.last_online_vcpus)
+            .field("vcpus_frozen", &self.vcpus_frozen)
+            .field("freeze_count", &self.freeze_count)
+            .field("thaw_count", &self.thaw_count)
+            .field("last_activity_ms", &self.last_activity_ms)
+            .field("last_synced_guest_unix_ns", &self.last_synced_guest_unix_ns)
+            .field("last_quiesce_state", &self.last_quiesce_state)
+            .finish()
+    }
 }
 
 impl Default for VmmSupervisor {
@@ -355,6 +383,7 @@ impl VmmSupervisor {
         Self {
             memory,
             power: PowerController::new(power_config),
+            control_transport: None,
             bootstrapped: false,
             last_balloon_target_mib,
             last_online_vcpus,
@@ -371,6 +400,23 @@ impl VmmSupervisor {
     /// directly from a [`VmConfig`].
     pub fn from_vm_config(vm: &VmConfig, power_config: PowerControllerConfig) -> Self {
         Self::new(MemoryControllerConfig::from_vm_config(vm), power_config)
+    }
+
+    /// Attach a live `libkrun` [`ControlTransport`] used automatically during
+    /// memory/vCPU scaling, freeze/thaw, and graceful shutdown.
+    pub fn with_control_transport(mut self, transport: Arc<dyn ControlTransport>) -> Self {
+        self.control_transport = Some(transport);
+        self
+    }
+
+    /// Replace or clear the attached [`ControlTransport`].
+    pub fn set_control_transport(&mut self, transport: Option<Arc<dyn ControlTransport>>) {
+        self.control_transport = transport;
+    }
+
+    /// Return whether a default [`ControlTransport`] is attached to this supervisor.
+    pub fn has_control_transport(&self) -> bool {
+        self.control_transport.is_some()
     }
 
     /// Return a shared reference to the underlying [`MemoryController`].
@@ -585,10 +631,30 @@ impl VmmSupervisor {
     }
 
     /// Query guest memory telemetry (`CAP_MEMORY`), evaluate [`MemoryController`],
-    /// execute any emitted `MemoryReclaim` RPC, and record balloon/vCPU targets.
+    /// execute any emitted `MemoryReclaim` RPC, and dispatch live control-socket
+    /// resize operations if a [`ControlTransport`] is attached.
     pub fn tick_memory(
         &mut self,
         session: &mut Session<'_>,
+        host_pressure: HostMemoryPressure,
+        active_workloads: u32,
+        now_ms: u64,
+    ) -> Result<MemoryTickOutcome, VmmError> {
+        self.tick_memory_with_control(session, None, host_pressure, active_workloads, now_ms)
+    }
+
+    /// Same as [`Self::tick_memory`], allowing an explicit per-call
+    /// `&dyn ControlTransport` hook (falling back to any transport attached via
+    /// [`Self::with_control_transport`]).
+    ///
+    /// When [`MemoryController`] emits [`MemoryAction::AdjustBalloon`], the
+    /// live VMM control socket receives `resize_memory_mib(active_memory_mib)`.
+    /// When it emits [`MemoryAction::ScaleVcpus`], the live VMM control socket
+    /// receives `resize_vcpus(target_online_vcpus)`.
+    pub fn tick_memory_with_control(
+        &mut self,
+        session: &mut Session<'_>,
+        control: Option<&dyn ControlTransport>,
         host_pressure: HostMemoryPressure,
         active_workloads: u32,
         now_ms: u64,
@@ -614,9 +680,14 @@ impl VmmSupervisor {
             .memory
             .evaluate(sample, host_pressure, active_workloads, now_ms);
 
+        let attached = self.control_transport.clone();
+        let effective_control = control.or(attached.as_deref());
+
         let mut reclaim_executed = None;
         let mut balloon_target_mib = None;
         let mut vcpu_target = None;
+        let mut control_memory_reply = None;
+        let mut control_vcpu_reply = None;
 
         for &action in &actions {
             match action {
@@ -641,12 +712,25 @@ impl VmmSupervisor {
                     });
                 }
                 MemoryAction::AdjustBalloon { target_balloon_mib } => {
+                    let target_active_mib = self
+                        .memory
+                        .config()
+                        .max_memory_mib
+                        .saturating_sub(target_balloon_mib);
+                    if let Some(ctrl) = effective_control {
+                        let reply = ctrl.resize_memory_mib(target_active_mib)?;
+                        control_memory_reply = Some(reply);
+                    }
                     self.last_balloon_target_mib = target_balloon_mib;
                     balloon_target_mib = Some(target_balloon_mib);
                 }
                 MemoryAction::ScaleVcpus {
                     target_online_vcpus,
                 } => {
+                    if let Some(ctrl) = effective_control {
+                        let reply = ctrl.resize_vcpus(u32::from(target_online_vcpus))?;
+                        control_vcpu_reply = Some(reply);
+                    }
                     self.last_online_vcpus = target_online_vcpus;
                     vcpu_target = Some(target_online_vcpus);
                 }
@@ -662,6 +746,8 @@ impl VmmSupervisor {
             current_balloon_mib: self.memory.current_balloon_mib(),
             active_memory_mib: self.memory.active_memory_mib(),
             online_vcpus: self.memory.online_vcpus(),
+            control_memory_reply,
+            control_vcpu_reply,
         })
     }
 
@@ -692,7 +778,8 @@ impl VmmSupervisor {
     ///
     /// When the idle freeze threshold elapses and [`PowerAction::QuiesceGuest`]
     /// is emitted, flushes dirty guest buffers (via `MemoryReclaim { sync_first: true,
-    /// drop_caches: 0, compact: false }` when `CAP_MEMORY` is negotiated) and
+    /// drop_caches: 0, compact: false }` when `CAP_MEMORY` is negotiated),
+    /// dispatches `pause()` to any attached [`ControlTransport`], and
     /// transitions cleanly to [`PowerState::Frozen`].
     pub fn tick_power(
         &mut self,
@@ -700,7 +787,23 @@ impl VmmSupervisor {
         active_workloads: u32,
         now_ms: u64,
     ) -> Result<PowerState, VmmError> {
+        self.tick_power_with_control(session, None, active_workloads, now_ms)
+    }
+
+    /// Same as [`Self::tick_power`], allowing an explicit per-call
+    /// `&dyn ControlTransport` hook (falling back to any transport attached via
+    /// [`Self::with_control_transport`]).
+    pub fn tick_power_with_control(
+        &mut self,
+        session: &mut Session<'_>,
+        control: Option<&dyn ControlTransport>,
+        active_workloads: u32,
+        now_ms: u64,
+    ) -> Result<PowerState, VmmError> {
         Self::require_capabilities(session, CAP_POWER)?;
+
+        let attached = self.control_transport.clone();
+        let effective_control = control.or(attached.as_deref());
 
         let actions = self.power.tick(active_workloads, now_ms);
         for action in actions {
@@ -715,6 +818,9 @@ impl VmmSupervisor {
                             }
                         })?;
                     }
+                    if let Some(ctrl) = effective_control {
+                        let _ = ctrl.pause()?;
+                    }
                     let freeze_actions = self.power.on_quiesce_complete();
                     if freeze_actions.contains(&PowerAction::FreezeVcpus) {
                         self.vcpus_frozen = true;
@@ -722,10 +828,16 @@ impl VmmSupervisor {
                     }
                 }
                 PowerAction::FreezeVcpus => {
+                    if let Some(ctrl) = effective_control {
+                        let _ = ctrl.pause()?;
+                    }
                     self.vcpus_frozen = true;
                     self.freeze_count = self.freeze_count.saturating_add(1);
                 }
                 PowerAction::ThawVcpus => {
+                    if let Some(ctrl) = effective_control {
+                        let _ = ctrl.resume()?;
+                    }
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
                 }
@@ -747,7 +859,8 @@ impl VmmSupervisor {
     }
 
     /// Wake the microVM on incoming socket or workload activity, thawing vCPUs
-    /// and issuing a `CAP_POWER` `SyncClock` RPC when transitioning out of
+    /// (dispatching `resume()` to any attached [`ControlTransport`]) and
+    /// issuing a `CAP_POWER` `SyncClock` RPC when transitioning out of
     /// [`PowerState::Frozen`].
     ///
     /// Returns the synchronized guest wall-clock Unix nanosecond timestamp.
@@ -757,8 +870,24 @@ impl VmmSupervisor {
         host_unix_ns: u64,
         now_ms: u64,
     ) -> Result<u64, VmmError> {
+        self.wake_on_activity_with_control(session, None, host_unix_ns, now_ms)
+    }
+
+    /// Same as [`Self::wake_on_activity`], allowing an explicit per-call
+    /// `&dyn ControlTransport` hook (falling back to any transport attached via
+    /// [`Self::with_control_transport`]).
+    pub fn wake_on_activity_with_control(
+        &mut self,
+        session: &mut Session<'_>,
+        control: Option<&dyn ControlTransport>,
+        host_unix_ns: u64,
+        now_ms: u64,
+    ) -> Result<u64, VmmError> {
         Self::require_capabilities(session, CAP_POWER)?;
         self.last_activity_ms = Some(now_ms);
+
+        let attached = self.control_transport.clone();
+        let effective_control = control.or(attached.as_deref());
 
         let actions = self.power.on_socket_activity(host_unix_ns);
         let mut synced_guest_ns = None;
@@ -766,6 +895,9 @@ impl VmmSupervisor {
         for action in actions {
             match action {
                 PowerAction::ThawVcpus => {
+                    if let Some(ctrl) = effective_control {
+                        let _ = ctrl.resume()?;
+                    }
                     self.vcpus_frozen = false;
                     self.thaw_count = self.thaw_count.saturating_add(1);
                 }
@@ -790,6 +922,30 @@ impl VmmSupervisor {
             .unwrap_or(host_unix_ns))
     }
 
+    /// Flush dirty guest buffers (when `CAP_MEMORY` is negotiated) and trigger
+    /// a VMM snapshot via the provided or attached [`ControlTransport`].
+    pub fn snapshot_vm(
+        &mut self,
+        session: &mut Session<'_>,
+        control: Option<&dyn ControlTransport>,
+        dir: &Path,
+    ) -> Result<ControlReply, VmmError> {
+        let attached = self.control_transport.clone();
+        let ctrl = control.or(attached.as_deref()).ok_or_else(|| {
+            VmmError::control_socket("snapshot", "no VMM control transport configured")
+        })?;
+        if session.has_capability(CAP_MEMORY) {
+            let _ =
+                session
+                    .memory_reclaim(true, 0, false)
+                    .map_err(|source| VmmError::Protocol {
+                        context: "flushing guest buffers before VM snapshot",
+                        source,
+                    })?;
+        }
+        ctrl.snapshot(dir)
+    }
+
     /// Gracefully quiesce the managed guest container daemon (`CAP_DAEMON`) and
     /// request clean buffer-flushed guest shutdown (`CAP_POWER`).
     pub fn graceful_shutdown(
@@ -798,9 +954,27 @@ impl VmmSupervisor {
         daemon_kind: DaemonKind,
         quiesce_timeout_ms: u32,
     ) -> Result<(), VmmError> {
+        self.graceful_shutdown_with_control(session, None, daemon_kind, quiesce_timeout_ms)
+    }
+
+    /// Same as [`Self::graceful_shutdown`], resuming frozen vCPUs over the
+    /// provided or attached [`ControlTransport`] before quiescing the daemon.
+    pub fn graceful_shutdown_with_control(
+        &mut self,
+        session: &mut Session<'_>,
+        control: Option<&dyn ControlTransport>,
+        daemon_kind: DaemonKind,
+        quiesce_timeout_ms: u32,
+    ) -> Result<(), VmmError> {
         Self::require_capabilities(session, CAP_DAEMON | CAP_POWER)?;
 
+        let attached = self.control_transport.clone();
+        let effective_control = control.or(attached.as_deref());
+
         if self.vcpus_frozen {
+            if let Some(ctrl) = effective_control {
+                let _ = ctrl.resume()?;
+            }
             self.vcpus_frozen = false;
             self.thaw_count = self.thaw_count.saturating_add(1);
         }

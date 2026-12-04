@@ -4,10 +4,14 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
-description = "Shared host content-addressed OCI and 16 KiB-aligned EROFS layer store and ContainerRuntime trait"
+description = "Shared host content-addressed OCI and 4 KiB / 16 KiB EROFS layer store, containerd/crun planner, and ContainerRuntime trait"
 
 [lib]
 name = "hack_image_store"
+
+[[bin]]
+name = "hack-image-store"
+path = "src/main.rs"
 
 [dependencies]
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }

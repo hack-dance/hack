@@ -1,16 +1,23 @@
-//! Pure-Rust 16 KiB-aligned EROFS v1 image builder, reader, and verifier.
+//! Pure-Rust 4 KiB / 16 KiB-aligned EROFS v1 image builder, reader, and verifier.
 //!
-//! Produces deterministic, Linux-kernel-compliant EROFS images (`blkszbits = 14`,
-//! 16,384-byte blocks matching Apple Silicon host pages 1:1) using a single-pass
-//! streaming layout:
+//! Produces deterministic, Linux-kernel-compliant EROFS images supporting both:
+//! - **4 KiB (`blkszbits = 12`, 4,096-byte blocks)**: compatible with 4 KiB-page Linux
+//!   guest kernels (such as Hack's current Linux 6.18.60 aarch64 guest kernel).
+//! - **16 KiB (`blkszbits = 14`, 16,384-byte blocks)**: matches Apple Silicon host pages
+//!   and 16 KiB-page Linux arm64 guest kernels 1:1.
+//!
+//! Linux `erofs` requires `block_size <= PAGE_SIZE`, so a 4 KiB guest kernel mounts
+//! 4 KiB EROFS images while a 16 KiB guest kernel can mount both 4 KiB and 16 KiB images.
+//!
+//! Single-pass streaming layout (`B = 4096` or `16384`):
 //!
 //! ```text
-//! ┌──────────────────────────┐ Block 0 (16 KiB)
+//! ┌──────────────────────────┐ Block 0 (B bytes)
 //! │ 0..1024   : zero pad     │
-//! │ 1024..1152: superblock   │  magic=0xE0F5E1E2, blkszbits=14, CRC32C checksum
-//! │ 1152..16384: zero pad    │
+//! │ 1024..1152: superblock   │  magic=0xE0F5E1E2, blkszbits=12|14, CRC32C checksum
+//! │ 1152..B   : zero pad     │
 //! ├──────────────────────────┤ Blocks 1 .. dir_start_blk
-//! │ Regular file & symlink   │  FLAT_PLAIN, strictly 16 KiB block-aligned;
+//! │ Regular file & symlink   │  FLAT_PLAIN, strictly B-byte block-aligned;
 //! │ payloads (streamed)      │  streamed directly from tar without buffering
 //! ├──────────────────────────┤ Blocks dir_start_blk .. meta_blkaddr
 //! │ Directory blocks         │  sorted `erofs_dirent` headers + packed names
@@ -19,16 +26,19 @@
 //! └──────────────────────────┘
 //! ```
 //!
-//! Regular file bytes stream directly from the tar reader into 16 KiB-aligned disk
+//! Regular file bytes stream directly from the tar reader into block-aligned disk
 //! blocks using a fixed 64 KiB I/O buffer so memory usage scales with inode count
 //! rather than layer byte size.
 
 use crate::error::StoreError;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::str::FromStr;
 
 /// EROFS v1 superblock magic (`EROFS_SUPER_MAGIC_V1`).
 pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
@@ -36,16 +46,152 @@ pub const EROFS_SUPER_MAGIC_V1: u32 = 0xE0F5_E1E2;
 pub const EROFS_SUPER_OFFSET: usize = 1024;
 /// On-disk size of `struct erofs_super_block`.
 pub const EROFS_SUPER_SIZE: usize = 128;
+/// Log2 of the 4 KiB EROFS block size (`1 << 12 = 4096`).
+pub const EROFS_BLKSZBITS_4K: u8 = 12;
+/// 4 KiB block size compatible with 4 KiB-page Linux guest kernels.
+pub const EROFS_BLOCK_SIZE_4K: usize = 1 << EROFS_BLKSZBITS_4K;
 /// Log2 of the 16 KiB EROFS block size (`1 << 14 = 16384`).
 pub const EROFS_BLKSZBITS_16K: u8 = 14;
 /// 16 KiB block size matching Apple Silicon host page size 1:1.
-pub const EROFS_BLOCK_SIZE: usize = 1 << EROFS_BLKSZBITS_16K;
+pub const EROFS_BLOCK_SIZE_16K: usize = 1 << EROFS_BLKSZBITS_16K;
+/// Default 16 KiB block size constant retained for backwards compatibility.
+pub const EROFS_BLOCK_SIZE: usize = EROFS_BLOCK_SIZE_16K;
 /// Compatible feature flag enabling superblock CRC32C verification.
 pub const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 /// Inode slot size in bytes (`1 << EROFS_ISLOTBITS`, `EROFS_ISLOTBITS = 5`).
 pub const EROFS_ISLOT_SIZE: usize = 32;
 /// On-disk size of `struct erofs_dirent`.
 pub const EROFS_DIRENT_SIZE: usize = 12;
+
+/// Supported EROFS filesystem block sizes.
+///
+/// Linux's in-kernel `erofs` driver requires `block_size <= PAGE_SIZE`:
+/// - [`Self::Kib4`] (`blkszbits = 12`, 4,096 bytes) works on both 4 KiB and 16 KiB guest kernels.
+/// - [`Self::Kib16`] (`blkszbits = 14`, 16,384 bytes, default) aligns 1:1 with Apple Silicon
+///   host pages and 16 KiB-page Linux arm64 guest kernels.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+pub enum ErofsBlockSize {
+    /// 4 KiB blocks (`blkszbits = 12`, 4,096 bytes).
+    #[serde(rename = "4k")]
+    Kib4,
+    /// 16 KiB blocks (`blkszbits = 14`, 16,384 bytes).
+    #[default]
+    #[serde(rename = "16k")]
+    Kib16,
+}
+
+impl ErofsBlockSize {
+    /// Return the superblock `blkszbits` exponent (`12` for 4 KiB, `14` for 16 KiB).
+    pub const fn blkszbits(self) -> u8 {
+        match self {
+            Self::Kib4 => EROFS_BLKSZBITS_4K,
+            Self::Kib16 => EROFS_BLKSZBITS_16K,
+        }
+    }
+
+    /// Return the block size in bytes (`4096` for 4 KiB, `16384` for 16 KiB).
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Kib4 => EROFS_BLOCK_SIZE_4K,
+            Self::Kib16 => EROFS_BLOCK_SIZE_16K,
+        }
+    }
+
+    /// Return the block size in bytes as `u32`.
+    pub const fn bytes_u32(self) -> u32 {
+        self.bytes() as u32
+    }
+
+    /// Return the block size in bytes as `u64`.
+    pub const fn bytes_u64(self) -> u64 {
+        self.bytes() as u64
+    }
+
+    /// Short canonical identifier used in index keys, blob filenames, and CLI flags (`"4k"` or `"16k"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Kib4 => "4k",
+            Self::Kib16 => "16k",
+        }
+    }
+
+    /// Human-readable block size string (`"4 KiB"` or `"16 KiB"`).
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            Self::Kib4 => "4 KiB",
+            Self::Kib16 => "16 KiB",
+        }
+    }
+
+    /// Parse from an EROFS superblock `blkszbits` value.
+    pub const fn from_blkszbits(blkszbits: u8) -> Option<Self> {
+        match blkszbits {
+            EROFS_BLKSZBITS_4K => Some(Self::Kib4),
+            EROFS_BLKSZBITS_16K => Some(Self::Kib16),
+            _ => None,
+        }
+    }
+
+    /// Parse from an exact byte block size (`4096` or `16384`).
+    pub const fn from_bytes(bytes: u32) -> Option<Self> {
+        match bytes {
+            4096 => Some(Self::Kib4),
+            16384 => Some(Self::Kib16),
+            _ => None,
+        }
+    }
+
+    /// Check whether an EROFS image with this block size can be mounted on a guest kernel
+    /// with page size `guest_page_size` (Linux `erofs` requires `block_size <= PAGE_SIZE`).
+    pub const fn is_compatible_with_guest_page_size(self, guest_page_size: Self) -> bool {
+        self.bytes() <= guest_page_size.bytes()
+    }
+}
+
+impl fmt::Display for ErofsBlockSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+impl FromStr for ErofsBlockSize {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "4k" | "4kib" | "4096" => Ok(Self::Kib4),
+            "16k" | "16kib" | "16384" => Ok(Self::Kib16),
+            other => Err(format!(
+                "invalid EROFS block size '{other}': expected '4k' or '16k'"
+            )),
+        }
+    }
+}
+
+/// Format a 128-bit EROFS volume UUID as a canonical lowercase RFC 4122 string.
+pub fn format_erofs_uuid(uuid: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        uuid[0],
+        uuid[1],
+        uuid[2],
+        uuid[3],
+        uuid[4],
+        uuid[5],
+        uuid[6],
+        uuid[7],
+        uuid[8],
+        uuid[9],
+        uuid[10],
+        uuid[11],
+        uuid[12],
+        uuid[13],
+        uuid[14],
+        uuid[15]
+    )
+}
 
 const EROFS_INODE_LAYOUT_COMPACT: u16 = 0;
 const EROFS_INODE_LAYOUT_EXTENDED: u16 = 1;
@@ -162,6 +308,8 @@ pub enum WhiteoutMode {
 /// Configuration options for EROFS image construction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErofsBuildOptions {
+    /// Filesystem block size (`4 KiB` or `16 KiB`; defaults to [`ErofsBlockSize::Kib16`]).
+    pub block_size: ErofsBlockSize,
     /// Safety bounds against archive bombs and path traversal.
     pub limits: ErofsBuildLimits,
     /// Whiteout encoding mode.
@@ -176,6 +324,7 @@ pub struct ErofsBuildOptions {
 impl Default for ErofsBuildOptions {
     fn default() -> Self {
         Self {
+            block_size: ErofsBlockSize::default(),
             limits: ErofsBuildLimits::default(),
             whiteout_mode: WhiteoutMode::OverlayFs,
             volume_name: "hack-erofs".to_owned(),
@@ -185,11 +334,13 @@ impl Default for ErofsBuildOptions {
 }
 
 /// Build statistics returned after finalizing an EROFS image.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErofsBuildReport {
-    /// Total 16 KiB blocks in the generated EROFS image.
+    /// Configured EROFS block size (`4k` or `16k`).
+    pub block_size: ErofsBlockSize,
+    /// Total blocks in the generated EROFS image.
     pub blocks: u32,
-    /// Total byte length (`blocks * 16384`).
+    /// Total byte length (`blocks * block_size.bytes()`).
     pub image_bytes: u64,
     /// Total unpacked payload bytes streamed from the layer.
     pub unpacked_bytes: u64,
@@ -206,9 +357,9 @@ pub struct ErofsBuildReport {
 }
 
 /// Fast O(1) header check summary returned by [`verify_erofs_header`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErofsHeaderInfo {
-    /// Filesystem block size in bytes (always `16384`).
+    /// Filesystem block size in bytes (`4096` or `16384`).
     pub block_size: u32,
     /// Total blocks declared in superblock.
     pub blocks: u32,
@@ -230,14 +381,21 @@ pub struct ErofsHeaderInfo {
     pub uuid: [u8; 16],
 }
 
+impl ErofsHeaderInfo {
+    /// Return the strongly typed [`ErofsBlockSize`] corresponding to [`Self::block_size`].
+    pub const fn block_size_enum(&self) -> Option<ErofsBlockSize> {
+        ErofsBlockSize::from_bytes(self.block_size)
+    }
+}
+
 /// Full structural verification summary returned by [`verify_erofs_image`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErofsSummary {
-    /// Filesystem block size in bytes (always `16384`).
+    /// Filesystem block size in bytes (`4096` or `16384`).
     pub block_size: u32,
-    /// Total 16 KiB blocks in the image.
+    /// Total blocks in the image.
     pub blocks: u32,
-    /// Exact on-disk image size in bytes (`blocks * 16384`).
+    /// Exact on-disk image size in bytes (`blocks * block_size`).
     pub image_bytes: u64,
     /// Total verified inodes in the filesystem.
     pub inos: u64,
@@ -267,8 +425,15 @@ pub struct ErofsSummary {
     pub total_file_bytes: u64,
 }
 
+impl ErofsSummary {
+    /// Return the strongly typed [`ErofsBlockSize`] corresponding to [`Self::block_size`].
+    pub const fn block_size_enum(&self) -> Option<ErofsBlockSize> {
+        ErofsBlockSize::from_bytes(self.block_size)
+    }
+}
+
 /// Directory entry metadata returned by [`list_erofs_dir`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ErofsDirEntry {
     /// Entry filename.
     pub name: String,
@@ -451,14 +616,15 @@ pub struct ErofsStreamWriter {
 impl ErofsStreamWriter {
     /// Initialize a new streaming writer backed by `file`.
     ///
-    /// Truncates/rewinds `file` and reserves block 0 (16 KiB) for the superblock.
+    /// Truncates/rewinds `file` and reserves block 0 (`options.block_size.bytes()`) for the superblock.
     pub fn new(mut file: File, options: ErofsBuildOptions) -> Result<Self, StoreError> {
+        let block_size = options.block_size.bytes();
         file.set_len(0)
             .map_err(|e| StoreError::io("failed to truncate EROFS output file", None, e))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| StoreError::io("failed to seek EROFS output file", None, e))?;
-        let zero_block = [0u8; EROFS_BLOCK_SIZE];
-        file.write_all(&zero_block)
+        let zero_block = [0u8; EROFS_BLOCK_SIZE_16K];
+        file.write_all(&zero_block[..block_size])
             .map_err(|e| StoreError::io("failed to reserve EROFS superblock", None, e))?;
 
         Ok(Self {
@@ -721,10 +887,13 @@ impl ErofsStreamWriter {
         parents.insert(0, 0);
         self.collect_reachable(0, &mut order, &mut visited, &mut nlinks, &mut parents);
 
+        let block_size = self.options.block_size.bytes();
+        let blkszbits = self.options.block_size.blkszbits();
+
         // 2. Assign deterministic EROFS inode slot numbers (`nid >= 1`, starting at slot 1
         //    so slot 0 is reserved zero padding and no inode ever has `nid == 0`).
-        //    Also ensure no inode + inline xattr straddles a 16 KiB block boundary.
-        let slots_per_block = (EROFS_BLOCK_SIZE / EROFS_ISLOT_SIZE) as u64;
+        //    Also ensure no inode + inline xattr straddles a block boundary.
+        let slots_per_block = (block_size / EROFS_ISLOT_SIZE) as u64;
         let mut nids: BTreeMap<usize, u64> = BTreeMap::new();
         let mut next_slot: u64 = 1;
         for &node_id in &order {
@@ -777,8 +946,8 @@ impl ErofsStreamWriter {
         // 4. Write the inode metadata area starting at `meta_blkaddr = self.next_blk`.
         let meta_blkaddr = self.next_blk;
         let total_meta_bytes = (next_slot as usize) * EROFS_ISLOT_SIZE;
-        let meta_blocks = total_meta_bytes.div_ceil(EROFS_BLOCK_SIZE);
-        let padded_meta_bytes = meta_blocks * EROFS_BLOCK_SIZE;
+        let meta_blocks = total_meta_bytes.div_ceil(block_size);
+        let padded_meta_bytes = meta_blocks * block_size;
         let mut meta_buf = vec![0u8; padded_meta_bytes];
 
         for &node_id in &order {
@@ -799,12 +968,13 @@ impl ErofsStreamWriter {
         let inos = order.len() as u64;
 
         // 5. Build and write the 128-byte superblock at offset 1024 of block 0, with CRC32C.
-        let mut block0 = [0u8; EROFS_BLOCK_SIZE];
+        let mut block0_storage = [0u8; EROFS_BLOCK_SIZE_16K];
+        let block0 = &mut block0_storage[..block_size];
         let sb = &mut block0[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
         sb[0..4].copy_from_slice(&EROFS_SUPER_MAGIC_V1.to_le_bytes());
         // checksum at 4..8 stays 0 while computing CRC32C
         sb[8..12].copy_from_slice(&EROFS_FEATURE_COMPAT_SB_CHKSUM.to_le_bytes());
-        sb[12] = EROFS_BLKSZBITS_16K;
+        sb[12] = blkszbits;
         sb[13] = 0; // sb_extslots
         sb[14..16].copy_from_slice(&root_nid.to_le_bytes());
         sb[16..24].copy_from_slice(&inos.to_le_bytes());
@@ -819,7 +989,7 @@ impl ErofsStreamWriter {
         sb[64..64 + copy_len].copy_from_slice(&vol_bytes[..copy_len]);
         // feature_incompat (80..84), u1, extra_devices, devt_slotoff, dirblkbits=0, etc. stay 0.
 
-        let checksum = erofs_crc32c(0xFFFF_FFFF, &block0[EROFS_SUPER_OFFSET..EROFS_BLOCK_SIZE]);
+        let checksum = erofs_crc32c(0xFFFF_FFFF, &block0[EROFS_SUPER_OFFSET..block_size]);
         block0[EROFS_SUPER_OFFSET + 4..EROFS_SUPER_OFFSET + 8]
             .copy_from_slice(&checksum.to_le_bytes());
 
@@ -827,15 +997,16 @@ impl ErofsStreamWriter {
             .seek(SeekFrom::Start(0))
             .map_err(|e| StoreError::io("failed to seek to EROFS block 0", None, e))?;
         self.file
-            .write_all(&block0)
+            .write_all(block0)
             .map_err(|e| StoreError::io("failed to write EROFS superblock", None, e))?;
         self.file
             .flush()
             .map_err(|e| StoreError::io("failed to flush EROFS image", None, e))?;
 
         let report = ErofsBuildReport {
+            block_size: self.options.block_size,
             blocks: total_blocks,
-            image_bytes: u64::from(total_blocks) * (EROFS_BLOCK_SIZE as u64),
+            image_bytes: u64::from(total_blocks) * (block_size as u64),
             unpacked_bytes: self.unpacked_bytes,
             inos,
             root_nid,
@@ -955,16 +1126,17 @@ impl ErofsStreamWriter {
             return Ok((0, 0));
         }
 
-        let rem = (written as usize) % EROFS_BLOCK_SIZE;
+        let block_size = self.options.block_size.bytes();
+        let rem = (written as usize) % block_size;
         if rem != 0 {
-            let pad = EROFS_BLOCK_SIZE - rem;
-            let zeros = [0u8; EROFS_BLOCK_SIZE];
+            let pad = block_size - rem;
+            let zeros = [0u8; EROFS_BLOCK_SIZE_16K];
             self.file
                 .write_all(&zeros[..pad])
                 .map_err(|e| StoreError::io("failed padding EROFS data block", None, e))?;
         }
 
-        let blocks = written.div_ceil(EROFS_BLOCK_SIZE as u64);
+        let blocks = written.div_ceil(block_size as u64);
         self.advance_blocks(
             u32::try_from(blocks)
                 .map_err(|_| StoreError::invalid_erofs(None, "file block count overflowed u32"))?,
@@ -986,18 +1158,19 @@ impl ErofsStreamWriter {
                 actual: self.unpacked_bytes,
             });
         }
+        let block_size = self.options.block_size.bytes();
         let start_blk = self.next_blk;
         self.file
             .write_all(bytes)
             .map_err(|e| StoreError::io("failed writing EROFS payload block", None, e))?;
-        let rem = bytes.len() % EROFS_BLOCK_SIZE;
+        let rem = bytes.len() % block_size;
         if rem != 0 {
-            let zeros = [0u8; EROFS_BLOCK_SIZE];
+            let zeros = [0u8; EROFS_BLOCK_SIZE_16K];
             self.file
-                .write_all(&zeros[..EROFS_BLOCK_SIZE - rem])
+                .write_all(&zeros[..block_size - rem])
                 .map_err(|e| StoreError::io("failed padding EROFS payload block", None, e))?;
         }
-        let blocks = bytes.len().div_ceil(EROFS_BLOCK_SIZE);
+        let blocks = bytes.len().div_ceil(block_size);
         self.advance_blocks(
             u32::try_from(blocks).map_err(|_| {
                 StoreError::invalid_erofs(None, "payload block count overflowed u32")
@@ -1007,6 +1180,7 @@ impl ErofsStreamWriter {
     }
 
     fn write_directory_blocks(&mut self, entries: &[(String, u64, u8)]) -> Result<u64, StoreError> {
+        let block_size = self.options.block_size.bytes();
         let mut chunks: Vec<&[(String, u64, u8)]> = Vec::new();
         let mut start = 0usize;
         while start < entries.len() {
@@ -1014,7 +1188,7 @@ impl ErofsStreamWriter {
             let mut used = 0usize;
             while end < entries.len() {
                 let entry_cost = EROFS_DIRENT_SIZE + entries[end].0.len();
-                if used + entry_cost > EROFS_BLOCK_SIZE {
+                if used + entry_cost > block_size {
                     break;
                 }
                 used += entry_cost;
@@ -1023,7 +1197,10 @@ impl ErofsStreamWriter {
             if end == start {
                 return Err(StoreError::invalid_erofs(
                     None,
-                    "single directory entry exceeded 16 KiB block size",
+                    format!(
+                        "single directory entry exceeded {} block size",
+                        self.options.block_size.human_label()
+                    ),
                 ));
             }
             chunks.push(&entries[start..end]);
@@ -1032,7 +1209,8 @@ impl ErofsStreamWriter {
 
         let mut last_used = 0usize;
         for chunk in &chunks {
-            let mut block = [0u8; EROFS_BLOCK_SIZE];
+            let mut block_storage = [0u8; EROFS_BLOCK_SIZE_16K];
+            let block = &mut block_storage[..block_size];
             let mut nameoff = chunk.len() * EROFS_DIRENT_SIZE;
             for (idx, (name, nid, file_type)) in chunk.iter().enumerate() {
                 let off = idx * EROFS_DIRENT_SIZE;
@@ -1047,7 +1225,7 @@ impl ErofsStreamWriter {
             }
             last_used = nameoff;
             self.file
-                .write_all(&block)
+                .write_all(block)
                 .map_err(|e| StoreError::io("failed writing EROFS directory block", None, e))?;
             self.advance_blocks(1)?;
         }
@@ -1056,7 +1234,7 @@ impl ErofsStreamWriter {
         let total_size = if num_blocks == 0 {
             0
         } else {
-            ((num_blocks - 1) * EROFS_BLOCK_SIZE + last_used) as u64
+            ((num_blocks - 1) * block_size + last_used) as u64
         };
         Ok(total_size)
     }
@@ -1450,8 +1628,9 @@ pub fn build_erofs_from_tar_reader<R: Read>(
 
 /// Fast O(1) superblock and alignment check for deduplication hits.
 ///
-/// Reads only block 0 (16 KiB) and verifies magic, `blkszbits == 14`, CRC32C checksum,
-/// total block alignment, and `meta_blkaddr`/`root_nid` bounds.
+/// Reads only block 0 (4 KiB or 16 KiB depending on `blkszbits`) and verifies magic,
+/// `blkszbits` (`12` for 4 KiB or `14` for 16 KiB), CRC32C checksum, exact block-size
+/// alignment, and `meta_blkaddr`/`root_nid` bounds.
 pub fn verify_erofs_header(path: &Path) -> Result<ErofsHeaderInfo, StoreError> {
     let mut file = File::open(path)
         .map_err(|e| StoreError::io("failed to open EROFS image", Some(path.to_path_buf()), e))?;
@@ -1462,32 +1641,46 @@ pub fn verify_erofs_header(path: &Path) -> Result<ErofsHeaderInfo, StoreError> {
     verify_erofs_header_from_file(&mut file, file_len, Some(path))
 }
 
+/// Fast O(1) superblock check that also enforces an exact [`ErofsBlockSize`].
+pub fn verify_erofs_header_with_block_size(
+    path: &Path,
+    expected: ErofsBlockSize,
+) -> Result<ErofsHeaderInfo, StoreError> {
+    let info = verify_erofs_header(path)?;
+    if info.block_size != expected.bytes_u32() {
+        return Err(StoreError::invalid_erofs(
+            Some(path.to_path_buf()),
+            format!(
+                "unexpected EROFS block size {} bytes, expected {} ({} bytes)",
+                info.block_size,
+                expected.human_label(),
+                expected.bytes()
+            ),
+        ));
+    }
+    Ok(info)
+}
+
 fn verify_erofs_header_from_file(
     file: &mut File,
     file_len: u64,
     path: Option<&Path>,
 ) -> Result<ErofsHeaderInfo, StoreError> {
     let path_buf = path.map(Path::to_path_buf);
-    if file_len < EROFS_BLOCK_SIZE as u64 {
+    if file_len < EROFS_BLOCK_SIZE_4K as u64 {
         return Err(StoreError::invalid_erofs(
             path_buf,
-            format!("image too small: {file_len} bytes (min {EROFS_BLOCK_SIZE})"),
-        ));
-    }
-    if !file_len.is_multiple_of(EROFS_BLOCK_SIZE as u64) {
-        return Err(StoreError::invalid_erofs(
-            path_buf,
-            format!("image size {file_len} is not a multiple of 16 KiB ({EROFS_BLOCK_SIZE})"),
+            format!("image too small: {file_len} bytes (min {EROFS_BLOCK_SIZE_4K})"),
         ));
     }
 
     file.seek(SeekFrom::Start(0))
         .map_err(|e| StoreError::io("failed to seek EROFS block 0", path_buf.clone(), e))?;
-    let mut block0 = [0u8; EROFS_BLOCK_SIZE];
-    file.read_exact(&mut block0)
+    let mut block0_storage = [0u8; EROFS_BLOCK_SIZE_16K];
+    file.read_exact(&mut block0_storage[..EROFS_BLOCK_SIZE_4K])
         .map_err(|e| StoreError::io("failed to read EROFS block 0", path_buf.clone(), e))?;
 
-    let sb = &block0[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
+    let sb = &block0_storage[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + EROFS_SUPER_SIZE];
     let magic = read_u32_le(sb, 0);
     if magic != EROFS_SUPER_MAGIC_V1 {
         return Err(StoreError::invalid_erofs(
@@ -1507,10 +1700,33 @@ fn verify_erofs_header_from_file(
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&sb[48..64]);
 
-    if blkszbits != EROFS_BLKSZBITS_16K {
+    let Some(erofs_block_size) = ErofsBlockSize::from_blkszbits(blkszbits) else {
         return Err(StoreError::invalid_erofs(
             path_buf,
-            format!("unexpected blkszbits {blkszbits}, expected {EROFS_BLKSZBITS_16K} (16 KiB)"),
+            format!(
+                "unexpected blkszbits {blkszbits}, expected {EROFS_BLKSZBITS_4K} (4 KiB) or {EROFS_BLKSZBITS_16K} (16 KiB)"
+            ),
+        ));
+    };
+    let block_size = erofs_block_size.bytes();
+    let block_size_u64 = erofs_block_size.bytes_u64();
+
+    if file_len < block_size_u64 {
+        return Err(StoreError::invalid_erofs(
+            path_buf,
+            format!(
+                "image too small for {}: {file_len} bytes (min {block_size})",
+                erofs_block_size.human_label()
+            ),
+        ));
+    }
+    if !file_len.is_multiple_of(block_size_u64) {
+        return Err(StoreError::invalid_erofs(
+            path_buf,
+            format!(
+                "image size {file_len} is not a multiple of {} ({block_size})",
+                erofs_block_size.human_label()
+            ),
         ));
     }
     if (feature_compat & EROFS_FEATURE_COMPAT_SB_CHKSUM) == 0 {
@@ -1520,7 +1736,18 @@ fn verify_erofs_header_from_file(
         ));
     }
 
-    let mut check_region = block0[EROFS_SUPER_OFFSET..EROFS_BLOCK_SIZE].to_vec();
+    if block_size > EROFS_BLOCK_SIZE_4K {
+        file.read_exact(&mut block0_storage[EROFS_BLOCK_SIZE_4K..block_size])
+            .map_err(|e| {
+                StoreError::io(
+                    "failed to read remaining EROFS block 0",
+                    path_buf.clone(),
+                    e,
+                )
+            })?;
+    }
+
+    let mut check_region = block0_storage[EROFS_SUPER_OFFSET..block_size].to_vec();
     check_region[4..8].copy_from_slice(&[0u8; 4]);
     let computed_checksum = erofs_crc32c(0xFFFF_FFFF, &check_region);
     if computed_checksum != stored_checksum {
@@ -1532,7 +1759,7 @@ fn verify_erofs_header_from_file(
         ));
     }
 
-    let expected_bytes = u64::from(blocks) * (EROFS_BLOCK_SIZE as u64);
+    let expected_bytes = u64::from(blocks) * block_size_u64;
     if expected_bytes != file_len {
         return Err(StoreError::invalid_erofs(
             path_buf,
@@ -1561,7 +1788,7 @@ fn verify_erofs_header_from_file(
     }
 
     Ok(ErofsHeaderInfo {
-        block_size: EROFS_BLOCK_SIZE as u32,
+        block_size: erofs_block_size.bytes_u32(),
         blocks,
         image_bytes: file_len,
         inos,
@@ -1574,9 +1801,9 @@ fn verify_erofs_header_from_file(
     })
 }
 
-/// Thoroughly verify an EROFS image on disk: magic, 16 KiB block size, CRC32C superblock
-/// checksum, root inode, every reachable inode, inline xattrs, block bounds, and sorted
-/// directory traversal integrity.
+/// Thoroughly verify an EROFS image on disk: magic, 4 KiB / 16 KiB block size, CRC32C
+/// superblock checksum, root inode, every reachable inode, inline xattrs, block bounds,
+/// and sorted directory traversal integrity.
 pub fn verify_erofs_image(path: &Path) -> Result<ErofsSummary, StoreError> {
     let mut file = File::open(path)
         .map_err(|e| StoreError::io("failed to open EROFS image", Some(path.to_path_buf()), e))?;
@@ -1881,7 +2108,8 @@ fn read_inode(
     path: Option<&Path>,
 ) -> Result<DecodedInode, StoreError> {
     let path_buf = path.map(Path::to_path_buf);
-    let meta_base = u64::from(header.meta_blkaddr) * (EROFS_BLOCK_SIZE as u64);
+    let block_size = u64::from(header.block_size);
+    let meta_base = u64::from(header.meta_blkaddr) * block_size;
     let offset = nid
         .checked_mul(EROFS_ISLOT_SIZE as u64)
         .and_then(|rel| meta_base.checked_add(rel))
@@ -1939,7 +2167,7 @@ fn read_inode(
 
     // Validate data block range for payload-bearing inodes.
     if matches!(mode & S_IFMT, S_IFREG | S_IFDIR | S_IFLNK) && size > 0 {
-        let nblocks = size.div_ceil(EROFS_BLOCK_SIZE as u64);
+        let nblocks = size.div_ceil(block_size);
         let end_blk = u64::from(raw_blkaddr_or_rdev).checked_add(nblocks);
         if raw_blkaddr_or_rdev == 0 || end_blk.is_none_or(|end| end > u64::from(header.blocks)) {
             return Err(StoreError::invalid_erofs(
@@ -2041,10 +2269,12 @@ fn read_dir_entries(
         ));
     }
 
-    let nblocks = dir_inode.size.div_ceil(EROFS_BLOCK_SIZE as u64);
+    let block_size = header.block_size as usize;
+    let block_size_u64 = u64::from(header.block_size);
+    let nblocks = dir_inode.size.div_ceil(block_size_u64);
     let mut all_entries = Vec::new();
     let mut prev_name: Option<Vec<u8>> = None;
-    let mut block = [0u8; EROFS_BLOCK_SIZE];
+    let mut block = vec![0u8; block_size];
 
     for blk_idx in 0..nblocks {
         let phys_blk = u64::from(dir_inode.raw_blkaddr_or_rdev) + blk_idx;
@@ -2057,15 +2287,14 @@ fn read_dir_entries(
                 ),
             ));
         }
-        let offset = phys_blk * (EROFS_BLOCK_SIZE as u64);
+        let offset = phys_blk * block_size_u64;
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| StoreError::io("failed to seek EROFS dir block", path_buf.clone(), e))?;
         file.read_exact(&mut block)
             .map_err(|e| StoreError::io("failed to read EROFS dir block", path_buf.clone(), e))?;
 
-        let remaining = dir_inode.size - blk_idx * (EROFS_BLOCK_SIZE as u64);
-        let maxsize =
-            usize::try_from(remaining.min(EROFS_BLOCK_SIZE as u64)).unwrap_or(EROFS_BLOCK_SIZE);
+        let remaining = dir_inode.size - blk_idx * block_size_u64;
+        let maxsize = usize::try_from(remaining.min(block_size_u64)).unwrap_or(block_size);
         if maxsize < EROFS_DIRENT_SIZE {
             return Err(StoreError::invalid_erofs(
                 path_buf,
@@ -2172,7 +2401,7 @@ fn read_flat_plain_payload(
     let size = usize::try_from(inode.size).map_err(|_| {
         StoreError::invalid_erofs(path_buf.clone(), "payload exceeds addressable memory")
     })?;
-    let start = u64::from(inode.raw_blkaddr_or_rdev) * (EROFS_BLOCK_SIZE as u64);
+    let start = u64::from(inode.raw_blkaddr_or_rdev) * u64::from(header.block_size);
     if start.saturating_add(inode.size) > header.image_bytes {
         return Err(StoreError::invalid_erofs(
             path_buf,

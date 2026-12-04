@@ -3,7 +3,17 @@
 //! Commit point: `index.json` is always published by writing to a sibling temp file,
 //! calling `sync_all()`, atomically renaming over `index.json`, and fsyncing the parent
 //! directory. Readers never observe a partially written index.
+//!
+//! ## Schema versions
+//! - **v1 (`LAYER_INDEX_SCHEMA_VERSION_V1 = 1`)**: Legacy 16 KiB-only schema keyed by
+//!   `diff_id` (`"sha256:<64hex>"`) with blob path `blobs/sha256/<64hex>.erofs`. Loaded
+//!   transparently and upgraded in-memory to v2 without losing existing blobs.
+//! - **v2 (`LAYER_INDEX_SCHEMA_VERSION = 2`)**: Dual block-size schema keyed by
+//!   `"<diff_id>@<4k|16k>"` with blob paths `blobs/sha256/<64hex>.4k.erofs` and
+//!   `blobs/sha256/<64hex>.16k.erofs`, allowing a single host store to serve 4 KiB and
+//!   16 KiB Linux guest kernels simultaneously without collisions.
 
+use crate::erofs::ErofsBlockSize;
 use crate::error::StoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,21 +22,26 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Current on-disk schema version of `index.json`.
-pub const LAYER_INDEX_SCHEMA_VERSION: u32 = 1;
+/// Legacy v1 on-disk schema version (16 KiB-only, keyed by `diff_id`).
+pub const LAYER_INDEX_SCHEMA_VERSION_V1: u32 = 1;
+/// Current on-disk schema version of `index.json` (keyed by `(diff_id, block_size)`).
+pub const LAYER_INDEX_SCHEMA_VERSION: u32 = 2;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Metadata record for a single content-addressed 16 KiB EROFS layer blob.
+/// Metadata record for a single content-addressed 4 KiB or 16 KiB EROFS layer blob.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerRecord {
     /// Uncompressed OCI tar SHA-256 digest (`"sha256:<64 lowercase hex>"`).
     pub diff_id: String,
+    /// EROFS block size of this blob (`4k` or `16k`; defaults to `16k` for v1 records).
+    #[serde(default)]
+    pub block_size: ErofsBlockSize,
     /// Compressed (or raw) input stream SHA-256 digest (`"sha256:<64 lowercase hex>"`).
     pub compressed_digest: String,
-    /// SHA-256 digest of the immutable 16 KiB-aligned `.erofs` image file.
+    /// SHA-256 digest of the immutable block-aligned `.erofs` image file.
     pub erofs_sha256: String,
-    /// Exact on-disk byte size of the `.erofs` file (always a multiple of 16,384).
+    /// Exact on-disk byte size of the `.erofs` file (always a multiple of `block_size.bytes()`).
     pub erofs_bytes: u64,
     /// Total unpacked payload bytes read from the OCI layer tar.
     pub unpacked_bytes: u64,
@@ -36,14 +51,40 @@ pub struct LayerRecord {
     pub refs: BTreeSet<String>,
     /// Creation timestamp (Unix seconds).
     pub created_unix_s: u64,
+    /// Optional explicit filename inside `blobs/sha256/` (retained for migrated v1 blobs
+    /// named `<hex>.erofs`; `None` for v2 blobs named `<hex>.<4k|16k>.erofs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_file: Option<String>,
 }
 
-/// On-disk manifest index tracking all EROFS layers keyed by `diff_id`.
+impl LayerRecord {
+    /// Canonical v2 index key (`"<diff_id>@<4k|16k>"`).
+    pub fn index_key(&self) -> String {
+        layer_index_key(&self.diff_id, self.block_size)
+    }
+
+    /// Resolve the on-disk filename inside `blobs/sha256/` for this record.
+    pub fn blob_filename(&self) -> Result<String, StoreError> {
+        let hex = validate_sha256_digest(&self.diff_id)?;
+        if let Some(custom) = &self.blob_file {
+            return Ok(custom.clone());
+        }
+        Ok(format!("{hex}.{}.erofs", self.block_size.label()))
+    }
+
+    /// Resolve the full on-disk blob path under `store_root`.
+    pub fn blob_path(&self, store_root: &Path) -> Result<PathBuf, StoreError> {
+        let filename = self.blob_filename()?;
+        Ok(store_root.join("blobs").join("sha256").join(filename))
+    }
+}
+
+/// On-disk manifest index tracking all EROFS layers keyed by `(diff_id, block_size)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerIndex {
     /// Schema version (`LAYER_INDEX_SCHEMA_VERSION`).
     pub version: u32,
-    /// Mapping from `diff_id` (`"sha256:..."`) to its immutable layer record.
+    /// Mapping from canonical key (`"sha256:<hex>@<4k|16k>"`) to its immutable layer record.
     pub layers: BTreeMap<String, LayerRecord>,
 }
 
@@ -58,6 +99,10 @@ impl Default for LayerIndex {
 
 impl LayerIndex {
     /// Load and validate `index.json`, returning an empty index if the file does not yet exist.
+    ///
+    /// Legacy v1 (`version == 1`) indexes are validated against v1 invariants and migrated
+    /// in-memory to v2 keys (`"<diff_id>@16k"`) while preserving their existing `<hex>.erofs`
+    /// blob filenames.
     pub fn load(path: &Path) -> Result<Self, StoreError> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -71,12 +116,20 @@ impl LayerIndex {
             }
         };
 
-        let index: Self = serde_json::from_slice(&bytes).map_err(|e| StoreError::CorruptIndex {
-            path: path.to_path_buf(),
-            detail: format!("JSON parse error: {e}"),
-        })?;
-        index.validate(path)?;
-        Ok(index)
+        let parsed: Self =
+            serde_json::from_slice(&bytes).map_err(|e| StoreError::CorruptIndex {
+                path: path.to_path_buf(),
+                detail: format!("JSON parse error: {e}"),
+            })?;
+
+        if parsed.version == LAYER_INDEX_SCHEMA_VERSION_V1 {
+            let migrated = migrate_v1_index(parsed, path)?;
+            migrated.validate(path)?;
+            return Ok(migrated);
+        }
+
+        parsed.validate(path)?;
+        Ok(parsed)
     }
 
     /// Atomically persist the index to `path` (`write temp -> sync_all -> rename -> fsync dir`).
@@ -149,7 +202,7 @@ impl LayerIndex {
         write_result
     }
 
-    /// Validate schema version, digest formats, map key consistency, and ref invariants.
+    /// Validate schema version, digest formats, map key consistency, alignment, and ref invariants.
     pub fn validate(&self, path: &Path) -> Result<(), StoreError> {
         if self.version != LAYER_INDEX_SCHEMA_VERSION {
             return Err(StoreError::CorruptIndex {
@@ -162,30 +215,46 @@ impl LayerIndex {
         }
 
         for (key, record) in &self.layers {
-            if key != &record.diff_id {
+            let expected_key = layer_index_key(&record.diff_id, record.block_size);
+            if key != &expected_key {
                 return Err(StoreError::CorruptIndex {
                     path: path.to_path_buf(),
                     detail: format!(
-                        "index key '{key}' does not match record diff_id '{}'",
-                        record.diff_id
+                        "index key '{key}' does not match expected key '{expected_key}'"
                     ),
                 });
             }
-            validate_sha256_digest(&record.diff_id)?;
+            let hex = validate_sha256_digest(&record.diff_id)?;
             validate_sha256_digest(&record.compressed_digest)?;
             validate_sha256_digest(&record.erofs_sha256)?;
             if record.erofs_bytes == 0
                 || !record
                     .erofs_bytes
-                    .is_multiple_of(crate::erofs::EROFS_BLOCK_SIZE as u64)
+                    .is_multiple_of(record.block_size.bytes_u64())
             {
                 return Err(StoreError::CorruptIndex {
                     path: path.to_path_buf(),
                     detail: format!(
-                        "record '{}' has non-16KiB-aligned erofs_bytes {}",
-                        record.diff_id, record.erofs_bytes
+                        "record '{}' ({}) has non-{}-aligned erofs_bytes {}",
+                        record.diff_id,
+                        record.block_size,
+                        record.block_size.human_label(),
+                        record.erofs_bytes
                     ),
                 });
+            }
+            if let Some(blob_file) = &record.blob_file {
+                let legacy_name = format!("{hex}.erofs");
+                let canonical_name = format!("{hex}.{}.erofs", record.block_size.label());
+                if blob_file != &legacy_name && blob_file != &canonical_name {
+                    return Err(StoreError::CorruptIndex {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "record '{}' has invalid blob_file '{blob_file}'",
+                            record.diff_id
+                        ),
+                    });
+                }
             }
             for owner_ref in &record.refs {
                 validate_owner_ref(owner_ref)?;
@@ -194,6 +263,70 @@ impl LayerIndex {
 
         Ok(())
     }
+}
+
+fn migrate_v1_index(v1: LayerIndex, path: &Path) -> Result<LayerIndex, StoreError> {
+    let mut migrated = BTreeMap::new();
+    for (key, mut record) in v1.layers {
+        if key != record.diff_id {
+            return Err(StoreError::CorruptIndex {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "v1 index key '{key}' does not match record diff_id '{}'",
+                    record.diff_id
+                ),
+            });
+        }
+        let hex = validate_sha256_digest(&record.diff_id)?.to_owned();
+        if record.block_size != ErofsBlockSize::Kib16 {
+            return Err(StoreError::CorruptIndex {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "v1 index record '{}' had non-16k block_size {}",
+                    record.diff_id, record.block_size
+                ),
+            });
+        }
+        if record.blob_file.is_none() {
+            record.blob_file = Some(format!("{hex}.erofs"));
+        }
+        let v2_key = layer_index_key(&record.diff_id, ErofsBlockSize::Kib16);
+        migrated.insert(v2_key, record);
+    }
+
+    Ok(LayerIndex {
+        version: LAYER_INDEX_SCHEMA_VERSION,
+        layers: migrated,
+    })
+}
+
+/// Build the canonical v2 index key for a `(diff_id, block_size)` pair (`"<diff_id>@<4k|16k>"`).
+pub fn layer_index_key(diff_id: &str, block_size: ErofsBlockSize) -> String {
+    format!("{diff_id}@{}", block_size.label())
+}
+
+/// Parse a managed blob filename inside `blobs/sha256/`.
+///
+/// Recognizes:
+/// - `<64hex>.4k.erofs` -> `Some(("sha256:<64hex>", Some(ErofsBlockSize::Kib4)))`
+/// - `<64hex>.16k.erofs` -> `Some(("sha256:<64hex>", Some(ErofsBlockSize::Kib16)))`
+/// - `<64hex>.erofs` (legacy v1) -> `Some(("sha256:<64hex>", None))`
+pub fn parse_blob_filename(file_name: &str) -> Option<(String, Option<ErofsBlockSize>)> {
+    let stem = file_name.strip_suffix(".erofs")?;
+    if let Some(hex) = stem.strip_suffix(".4k")
+        && is_valid_sha256_hex(hex)
+    {
+        return Some((format!("sha256:{hex}"), Some(ErofsBlockSize::Kib4)));
+    }
+    if let Some(hex) = stem.strip_suffix(".16k")
+        && is_valid_sha256_hex(hex)
+    {
+        return Some((format!("sha256:{hex}"), Some(ErofsBlockSize::Kib16)));
+    }
+    if is_valid_sha256_hex(stem) {
+        return Some((format!("sha256:{stem}"), None));
+    }
+    None
 }
 
 /// Validate a `"sha256:<64 lowercase hex chars>"` digest string and return the 64-char hex slice.
@@ -264,9 +397,13 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Helper returning the expected blob path for a validated `diff_id`.
-pub(crate) fn blob_path_for_hex(root: &Path, diff_id_hex: &str) -> PathBuf {
+/// Helper returning the canonical v2 blob path for a validated `(diff_id_hex, block_size)`.
+pub(crate) fn blob_path_for_hex_and_block_size(
+    root: &Path,
+    diff_id_hex: &str,
+    block_size: ErofsBlockSize,
+) -> PathBuf {
     root.join("blobs")
         .join("sha256")
-        .join(format!("{diff_id_hex}.erofs"))
+        .join(format!("{diff_id_hex}.{}.erofs", block_size.label()))
 }

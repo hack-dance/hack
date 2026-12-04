@@ -1,8 +1,10 @@
 use hack_image_store::{
-    EROFS_BLOCK_SIZE, EROFS_FEATURE_COMPAT_SB_CHKSUM, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET,
-    ErofsBuildLimits, ErofsBuildOptions, ErofsTreeBuilder, StoreError, WhiteoutMode,
-    build_erofs_from_tar_reader, erofs_crc32c, list_erofs_dir, read_erofs_file, sanitize_tar_path,
-    verify_erofs_header, verify_erofs_image,
+    EROFS_BLKSZBITS_4K, EROFS_BLKSZBITS_16K, EROFS_BLOCK_SIZE, EROFS_BLOCK_SIZE_4K,
+    EROFS_BLOCK_SIZE_16K, EROFS_FEATURE_COMPAT_SB_CHKSUM, EROFS_SUPER_MAGIC_V1, EROFS_SUPER_OFFSET,
+    ErofsBlockSize, ErofsBuildLimits, ErofsBuildOptions, ErofsTreeBuilder, StoreError,
+    WhiteoutMode, build_erofs_from_tar_reader, erofs_crc32c, list_erofs_dir, read_erofs_file,
+    sanitize_tar_path, verify_erofs_header, verify_erofs_header_with_block_size,
+    verify_erofs_image,
 };
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
@@ -383,6 +385,347 @@ fn verifier_detects_superblock_corruption_and_misalignment() {
     let err = verify_erofs_header(&unaligned).unwrap_err();
     assert!(
         err.to_string().contains("not a multiple of 16 KiB"),
+        "got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn erofs_block_size_parsing_and_guest_page_size_compatibility() {
+    assert_eq!(
+        "4k".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib4
+    );
+    assert_eq!(
+        "4K".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib4
+    );
+    assert_eq!(
+        "4kib".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib4
+    );
+    assert_eq!(
+        "4096".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib4
+    );
+    assert_eq!(
+        "16k".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib16
+    );
+    assert_eq!(
+        "16KiB".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib16
+    );
+    assert_eq!(
+        "16384".parse::<ErofsBlockSize>().unwrap(),
+        ErofsBlockSize::Kib16
+    );
+    assert!("8k".parse::<ErofsBlockSize>().is_err());
+    assert!("0".parse::<ErofsBlockSize>().is_err());
+
+    assert_eq!(
+        ErofsBlockSize::from_blkszbits(EROFS_BLKSZBITS_4K),
+        Some(ErofsBlockSize::Kib4)
+    );
+    assert_eq!(
+        ErofsBlockSize::from_blkszbits(EROFS_BLKSZBITS_16K),
+        Some(ErofsBlockSize::Kib16)
+    );
+    assert_eq!(ErofsBlockSize::from_blkszbits(13), None);
+
+    assert_eq!(
+        ErofsBlockSize::from_bytes(EROFS_BLOCK_SIZE_4K as u32),
+        Some(ErofsBlockSize::Kib4)
+    );
+    assert_eq!(
+        ErofsBlockSize::from_bytes(EROFS_BLOCK_SIZE_16K as u32),
+        Some(ErofsBlockSize::Kib16)
+    );
+    assert_eq!(ErofsBlockSize::from_bytes(8192), None);
+
+    // Linux erofs requires block_size <= guest PAGE_SIZE.
+    assert!(ErofsBlockSize::Kib4.is_compatible_with_guest_page_size(ErofsBlockSize::Kib4));
+    assert!(!ErofsBlockSize::Kib16.is_compatible_with_guest_page_size(ErofsBlockSize::Kib4));
+    assert!(ErofsBlockSize::Kib4.is_compatible_with_guest_page_size(ErofsBlockSize::Kib16));
+    assert!(ErofsBlockSize::Kib16.is_compatible_with_guest_page_size(ErofsBlockSize::Kib16));
+}
+
+#[test]
+fn tree_builder_creates_valid_4k_erofs_and_roundtrips_all_entry_types() {
+    let dir = temp_test_dir("tree-roundtrip-4k");
+    let img = dir.join("layer.4k.erofs");
+
+    let large_payload: Vec<u8> = (0..(EROFS_BLOCK_SIZE_4K * 3 + 123))
+        .map(|i| ((i * 29 + 11) & 0xFF) as u8)
+        .collect();
+    let exact_block_payload = vec![0xCDu8; EROFS_BLOCK_SIZE_4K];
+
+    let mut tree = ErofsTreeBuilder::new();
+    tree.add_dir("etc", 0o755, 0, 0)
+        .unwrap()
+        .add_file("etc/hosts", b"127.0.0.1 localhost\n".to_vec(), 0o644, 0, 0)
+        .unwrap()
+        .add_file("empty.txt", Vec::new(), 0o644, 0, 0)
+        .unwrap()
+        .add_file("exact4k.bin", exact_block_payload.clone(), 0o644, 0, 0)
+        .unwrap()
+        .add_file(
+            "usr/share/large.bin",
+            large_payload.clone(),
+            0o644,
+            100_000,
+            100_000,
+        )
+        .unwrap()
+        .add_symlink("usr/bin/sh", "/bin/busybox", 0, 0)
+        .unwrap()
+        .add_whiteout("etc/old.conf")
+        .unwrap()
+        .mark_opaque_dir("var/cache")
+        .unwrap();
+
+    let opts_4k = ErofsBuildOptions {
+        block_size: ErofsBlockSize::Kib4,
+        ..ErofsBuildOptions::default()
+    };
+    let report = tree
+        .write_to_path(&img, &opts_4k)
+        .expect("build 4 KiB EROFS image");
+    assert_eq!(report.block_size, ErofsBlockSize::Kib4);
+    assert_eq!(report.image_bytes % (EROFS_BLOCK_SIZE_4K as u64), 0);
+    assert_eq!(
+        report.image_bytes,
+        u64::from(report.blocks) * (EROFS_BLOCK_SIZE_4K as u64)
+    );
+
+    // Check raw superblock blkszbits == 12 at offset 1024 + 12.
+    let raw = fs::read(&img).unwrap();
+    assert_eq!(raw[EROFS_SUPER_OFFSET + 12], EROFS_BLKSZBITS_4K);
+
+    // Verify expected-block-size checks accept 4k and reject 16k.
+    let hdr_4k =
+        verify_erofs_header_with_block_size(&img, ErofsBlockSize::Kib4).expect("4k header check");
+    assert_eq!(hdr_4k.block_size, EROFS_BLOCK_SIZE_4K as u32);
+    assert_eq!(hdr_4k.block_size_enum(), Some(ErofsBlockSize::Kib4));
+
+    let mismatch = verify_erofs_header_with_block_size(&img, ErofsBlockSize::Kib16)
+        .expect_err("16k check must reject 4k image");
+    assert!(
+        mismatch.to_string().contains("unexpected EROFS block size"),
+        "got: {mismatch}"
+    );
+
+    let summary = verify_erofs_image(&img).expect("verify 4 KiB EROFS image");
+    assert_eq!(summary.block_size, EROFS_BLOCK_SIZE_4K as u32);
+    assert_eq!(summary.block_size_enum(), Some(ErofsBlockSize::Kib4));
+    assert_eq!(summary.blocks, report.blocks);
+    assert_eq!(summary.inos, report.inos);
+    assert_eq!(summary.regular_files, 4);
+    assert_eq!(summary.symlinks, 1);
+    assert_eq!(summary.whiteouts, 1);
+    assert_eq!(summary.opaque_dirs, 1);
+    assert_eq!(
+        summary.total_file_bytes,
+        (b"127.0.0.1 localhost\n".len() + exact_block_payload.len() + large_payload.len()) as u64
+    );
+
+    assert_eq!(
+        read_erofs_file(&img, "etc/hosts").unwrap(),
+        b"127.0.0.1 localhost\n"
+    );
+    assert_eq!(read_erofs_file(&img, "empty.txt").unwrap(), b"");
+    assert_eq!(
+        read_erofs_file(&img, "exact4k.bin").unwrap(),
+        exact_block_payload
+    );
+    assert_eq!(
+        read_erofs_file(&img, "usr/share/large.bin").unwrap(),
+        large_payload
+    );
+    assert_eq!(
+        read_erofs_file(&img, "usr/bin/sh").unwrap(),
+        b"/bin/busybox"
+    );
+
+    let root_entries = list_erofs_dir(&img, "").unwrap();
+    let names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![".", "..", "empty.txt", "etc", "exact4k.bin", "usr", "var"]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_block_directory_4k_with_200_entries_verifies_cleanly() {
+    let dir = temp_test_dir("multiblock-dir-4k");
+    let img = dir.join("many.4k.erofs");
+
+    let mut tree = ErofsTreeBuilder::new();
+    // 200 entries * (12 + 32) bytes = ~8.8 KiB -> forces 3 separate 4 KiB directory blocks.
+    for i in 0..200u32 {
+        let name = format!("many/entry_file_with_long_name_{i:04}.txt");
+        tree.add_file(&name, format!("v{i}").into_bytes(), 0o644, 0, 0)
+            .unwrap();
+    }
+
+    let opts = ErofsBuildOptions {
+        block_size: ErofsBlockSize::Kib4,
+        ..ErofsBuildOptions::default()
+    };
+    tree.write_to_path(&img, &opts)
+        .expect("build 4 KiB multi-block dir image");
+    let summary = verify_erofs_image(&img).expect("verify 4 KiB multi-block dir image");
+    assert_eq!(summary.block_size, EROFS_BLOCK_SIZE_4K as u32);
+    assert_eq!(summary.regular_files, 200);
+    assert_eq!(summary.directories, 2);
+
+    let entries = list_erofs_dir(&img, "many").unwrap();
+    assert_eq!(entries.len(), 202); // 200 files + '.' + '..'
+    assert_eq!(
+        read_erofs_file(&img, "many/entry_file_with_long_name_0199.txt").unwrap(),
+        b"v199"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tar_whiteouts_hardlinks_and_determinism_in_4k_mode() {
+    let dir = temp_test_dir("tar-whiteout-4k");
+    let img_4k_a = dir.join("a.4k.erofs");
+    let img_4k_b = dir.join("b.4k.erofs");
+    let img_16k = dir.join("a.16k.erofs");
+    let img_preserve = dir.join("preserve.4k.erofs");
+
+    let tar_bytes = build_tar_bytes(|b| {
+        append_regular_file(b, "app/bin/server", b"ELF-mock-binary-payload-4k", 0o755);
+        let mut hlink = tar::Header::new_gnu();
+        hlink.set_entry_type(tar::EntryType::Link);
+        hlink.set_size(0);
+        hlink.set_mode(0o755);
+        hlink.set_cksum();
+        b.append_link(&mut hlink, "app/bin/server-alias", "app/bin/server")
+            .unwrap();
+        append_regular_file(b, "app/.wh.obsolete", b"", 0o644);
+        append_regular_file(b, "app/cache/.wh..wh..opq", b"", 0o644);
+        append_regular_file(b, "app/cache/fresh.dat", b"fresh-4k", 0o644);
+    });
+
+    let opts_4k = ErofsBuildOptions {
+        block_size: ErofsBlockSize::Kib4,
+        ..ErofsBuildOptions::default()
+    };
+    build_erofs_from_tar_reader(&tar_bytes[..], &img_4k_a, &opts_4k).expect("build 4k A");
+    build_erofs_from_tar_reader(&tar_bytes[..], &img_4k_b, &opts_4k).expect("build 4k B");
+    build_erofs_from_tar_reader(&tar_bytes[..], &img_16k, &ErofsBuildOptions::default())
+        .expect("build 16k");
+
+    let bytes_4k_a = fs::read(&img_4k_a).unwrap();
+    let bytes_4k_b = fs::read(&img_4k_b).unwrap();
+    let bytes_16k = fs::read(&img_16k).unwrap();
+    assert_eq!(bytes_4k_a, bytes_4k_b, "4 KiB EROFS must be deterministic");
+    assert_ne!(
+        bytes_4k_a, bytes_16k,
+        "4 KiB and 16 KiB images for same tar must differ"
+    );
+
+    let summary = verify_erofs_image(&img_4k_a).expect("verify 4k whiteout image");
+    assert_eq!(summary.block_size, EROFS_BLOCK_SIZE_4K as u32);
+    assert_eq!(summary.whiteouts, 1);
+    assert_eq!(summary.opaque_dirs, 1);
+    assert_eq!(
+        read_erofs_file(&img_4k_a, "app/bin/server-alias").unwrap(),
+        b"ELF-mock-binary-payload-4k"
+    );
+    let bin_entries = list_erofs_dir(&img_4k_a, "app/bin").unwrap();
+    let server_nid = bin_entries.iter().find(|e| e.name == "server").unwrap().nid;
+    let alias_nid = bin_entries
+        .iter()
+        .find(|e| e.name == "server-alias")
+        .unwrap()
+        .nid;
+    assert_eq!(server_nid, alias_nid);
+
+    let preserve_opts = ErofsBuildOptions {
+        block_size: ErofsBlockSize::Kib4,
+        whiteout_mode: WhiteoutMode::PreserveOci,
+        ..ErofsBuildOptions::default()
+    };
+    build_erofs_from_tar_reader(&tar_bytes[..], &img_preserve, &preserve_opts)
+        .expect("build 4k preserve-oci");
+    let preserve_summary = verify_erofs_image(&img_preserve).unwrap();
+    assert_eq!(preserve_summary.whiteouts, 0);
+    assert_eq!(preserve_summary.opaque_dirs, 0);
+    assert_eq!(
+        read_erofs_file(&img_preserve, "app/.wh.obsolete").unwrap(),
+        b""
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verifier_detects_4k_superblock_corruption_and_misalignment() {
+    let dir = temp_test_dir("corruption-4k");
+    let img = dir.join("valid.4k.erofs");
+
+    let mut tree = ErofsTreeBuilder::new();
+    tree.add_file("hello.txt", b"world-4k".to_vec(), 0o644, 0, 0)
+        .unwrap();
+    let opts_4k = ErofsBuildOptions {
+        block_size: ErofsBlockSize::Kib4,
+        ..ErofsBuildOptions::default()
+    };
+    tree.write_to_path(&img, &opts_4k).unwrap();
+
+    // 1. Flip byte at end of 4 KiB block 0 (offset 4095, inside CRC32C coverage 1024..4096).
+    let bad_crc = dir.join("bad_crc.4k.erofs");
+    fs::copy(&img, &bad_crc).unwrap();
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_crc)
+            .unwrap();
+        f.seek(SeekFrom::Start((EROFS_BLOCK_SIZE_4K - 1) as u64))
+            .unwrap();
+        f.write_all(&[0x01]).unwrap();
+    }
+    let err = verify_erofs_image(&bad_crc).unwrap_err();
+    assert!(err.to_string().contains("CRC32C mismatch"), "got: {err}");
+
+    // 2. Unaligned size (append 100 bytes).
+    let unaligned = dir.join("unaligned.4k.erofs");
+    fs::copy(&img, &unaligned).unwrap();
+    {
+        let mut f = OpenOptions::new().append(true).open(&unaligned).unwrap();
+        f.write_all(&[0u8; 100]).unwrap();
+    }
+    let err = verify_erofs_header(&unaligned).unwrap_err();
+    assert!(
+        err.to_string().contains("not a multiple of 4 KiB"),
+        "got: {err}"
+    );
+
+    // 3. Unsupported blkszbits (13 = 8 KiB).
+    let bad_blksz = dir.join("bad_blksz.erofs");
+    fs::copy(&img, &bad_blksz).unwrap();
+    {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bad_blksz)
+            .unwrap();
+        f.seek(SeekFrom::Start((EROFS_SUPER_OFFSET + 12) as u64))
+            .unwrap();
+        f.write_all(&[13u8]).unwrap();
+    }
+    let err = verify_erofs_header(&bad_blksz).unwrap_err();
+    assert!(
+        err.to_string().contains("unexpected blkszbits"),
         "got: {err}"
     );
 

@@ -1,0 +1,577 @@
+//! `hack-image-store` CLI for single-pass EROFS layer ingestion, full image
+//! verification, read-only store inspection, and crash-safe garbage collection.
+
+use hack_image_store::{
+    ErofsBlockSize, ErofsLayerStore, ErofsSummary, GcReport, IngestLayerRequest, IngestLayerResult,
+    StoreInspection, format_erofs_uuid, verify_erofs_image,
+};
+use serde::Serialize;
+use std::env;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const DEFAULT_OWNER_REF: &str = "cli";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    Version {
+        json: bool,
+    },
+    Ingest {
+        tar: PathBuf,
+        store: PathBuf,
+        block_size: ErofsBlockSize,
+        owner_ref: String,
+        json: bool,
+    },
+    Verify {
+        image: PathBuf,
+        json: bool,
+    },
+    Inspect {
+        store: PathBuf,
+        json: bool,
+    },
+    Gc {
+        store: PathBuf,
+        json: bool,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct VersionOutput {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct IngestOutput {
+    diff_id: String,
+    compressed_digest: String,
+    block_size: ErofsBlockSize,
+    block_size_bytes: usize,
+    erofs_path: String,
+    erofs_sha256: String,
+    erofs_bytes: u64,
+    unpacked_bytes: u64,
+    entry_count: u64,
+    deduplicated: bool,
+    refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VerifyOutput {
+    valid: bool,
+    image_path: String,
+    block_size: ErofsBlockSize,
+    block_size_bytes: u32,
+    blkszbits: u8,
+    blocks: u32,
+    image_bytes: u64,
+    meta_blkaddr: u32,
+    root_nid: u16,
+    checksum: u32,
+    uuid: String,
+    inos: u64,
+    directories: u64,
+    regular_files: u64,
+    symlinks: u64,
+    whiteouts: u64,
+    opaque_dirs: u64,
+    total_file_bytes: u64,
+}
+
+fn next_flag_value<I>(iter: &mut I, flag: &str, inline: Option<&str>) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    if let Some(value) = inline {
+        if value.is_empty() {
+            return Err(format!("missing value for '{flag}'"));
+        }
+        return Ok(value.to_owned());
+    }
+    iter.next()
+        .ok_or_else(|| format!("missing value after '{flag}'"))
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+        _ => (arg, None),
+    }
+}
+
+fn parse_args<I>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let Some(subcommand) = iter.next() else {
+        return Ok(Command::Help);
+    };
+
+    match subcommand.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => {
+            let mut json = false;
+            for arg in iter {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => return Err(format!("unknown flag for 'version': {other}")),
+                }
+            }
+            Ok(Command::Version { json })
+        }
+        "ingest" => {
+            let mut tar: Option<PathBuf> = None;
+            let mut store: Option<PathBuf> = None;
+            let mut block_size = ErofsBlockSize::Kib16;
+            let mut owner_ref = DEFAULT_OWNER_REF.to_owned();
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--tar" => {
+                        let val = next_flag_value(&mut iter, "--tar", inline)?;
+                        tar = Some(PathBuf::from(val));
+                    }
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--block-size" => {
+                        let val = next_flag_value(&mut iter, "--block-size", inline)?;
+                        block_size = val
+                            .parse::<ErofsBlockSize>()
+                            .map_err(|e| format!("invalid '--block-size': {e}"))?;
+                    }
+                    "--ref" => {
+                        owner_ref = next_flag_value(&mut iter, "--ref", inline)?;
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'ingest': {other}")),
+                }
+            }
+
+            let tar =
+                tar.ok_or_else(|| "required flag '--tar <path>' was not provided".to_owned())?;
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            Ok(Command::Ingest {
+                tar,
+                store,
+                block_size,
+                owner_ref,
+                json,
+            })
+        }
+        "verify" => {
+            let mut image: Option<PathBuf> = None;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--image" => {
+                        let val = next_flag_value(&mut iter, "--image", inline)?;
+                        image = Some(PathBuf::from(val));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'verify': {other}")),
+                }
+            }
+
+            let image = image
+                .ok_or_else(|| "required flag '--image <path>' was not provided".to_owned())?;
+            Ok(Command::Verify { image, json })
+        }
+        "inspect" => {
+            let mut store: Option<PathBuf> = None;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'inspect': {other}")),
+                }
+            }
+
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            Ok(Command::Inspect { store, json })
+        }
+        "gc" => {
+            let mut store: Option<PathBuf> = None;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'gc': {other}")),
+                }
+            }
+
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            Ok(Command::Gc { store, json })
+        }
+        other => Err(format!("unknown subcommand '{other}'")),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+hack-image-store {version}
+Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
+
+USAGE:
+  hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
+  hack-image-store verify --image <path> [--json]
+  hack-image-store inspect --store <dir> [--json]
+  hack-image-store gc --store <dir> [--json]
+  hack-image-store version [--json]
+  hack-image-store --help
+
+OPTIONS:
+  --block-size <4k|16k>   Target EROFS block size for ingest (default: 16k)
+  --ref <owner>           Owner reference pinned on ingested layer (default: {default_ref})
+  --json                  Emit machine-readable JSON output",
+        version = env!("CARGO_PKG_VERSION"),
+        default_ref = DEFAULT_OWNER_REF,
+    );
+}
+
+fn emit_json<T: Serialize>(value: &T) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(value)
+        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
+    println!("{serialized}");
+    Ok(())
+}
+
+fn run_ingest(
+    tar_path: &Path,
+    store_dir: &Path,
+    block_size: ErofsBlockSize,
+    owner_ref: String,
+    json: bool,
+) -> Result<(), String> {
+    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let tar_file = File::open(tar_path)
+        .map_err(|e| format!("opening input tar archive '{}': {e}", tar_path.display()))?;
+    let request = IngestLayerRequest::with_block_size(owner_ref, block_size);
+    let result: IngestLayerResult = store
+        .ingest_layer_stream(tar_file, &request)
+        .map_err(|e| e.to_string())?;
+
+    if json {
+        let output = IngestOutput {
+            diff_id: result.record.diff_id.clone(),
+            compressed_digest: result.record.compressed_digest.clone(),
+            block_size: result.record.block_size,
+            block_size_bytes: result.record.block_size.bytes(),
+            erofs_path: result.blob_path.display().to_string(),
+            erofs_sha256: result.record.erofs_sha256.clone(),
+            erofs_bytes: result.record.erofs_bytes,
+            unpacked_bytes: result.record.unpacked_bytes,
+            entry_count: result.record.entry_count,
+            deduplicated: result.deduplicated,
+            refs: result.record.refs.iter().cloned().collect(),
+        };
+        emit_json(&output)?;
+    } else {
+        println!(
+            "status={} block_size={} diff_id={} erofs_bytes={} inodes={} path={}",
+            if result.deduplicated {
+                "deduplicated"
+            } else {
+                "ingested"
+            },
+            result.record.block_size.label(),
+            result.record.diff_id,
+            result.record.erofs_bytes,
+            result.record.entry_count,
+            result.blob_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_verify(image_path: &Path, json: bool) -> Result<(), String> {
+    let summary: ErofsSummary = verify_erofs_image(image_path).map_err(|e| e.to_string())?;
+    let block_size = summary.block_size_enum().ok_or_else(|| {
+        format!(
+            "unsupported EROFS block_size {} in '{}'",
+            summary.block_size,
+            image_path.display()
+        )
+    })?;
+    let uuid = format_erofs_uuid(&summary.uuid);
+
+    if json {
+        let output = VerifyOutput {
+            valid: true,
+            image_path: image_path.display().to_string(),
+            block_size,
+            block_size_bytes: summary.block_size,
+            blkszbits: block_size.blkszbits(),
+            blocks: summary.blocks,
+            image_bytes: summary.image_bytes,
+            meta_blkaddr: summary.meta_blkaddr,
+            root_nid: summary.root_nid,
+            checksum: summary.checksum,
+            uuid,
+            inos: summary.inos,
+            directories: summary.directories,
+            regular_files: summary.regular_files,
+            symlinks: summary.symlinks,
+            whiteouts: summary.whiteouts,
+            opaque_dirs: summary.opaque_dirs,
+            total_file_bytes: summary.total_file_bytes,
+        };
+        emit_json(&output)?;
+    } else {
+        println!(
+            "valid=true block_size={} ({} bytes) blocks={} image_bytes={} inos={} dirs={} files={} symlinks={} whiteouts={} opaque_dirs={} uuid={}",
+            block_size.label(),
+            summary.block_size,
+            summary.blocks,
+            summary.image_bytes,
+            summary.inos,
+            summary.directories,
+            summary.regular_files,
+            summary.symlinks,
+            summary.whiteouts,
+            summary.opaque_dirs,
+            uuid
+        );
+    }
+    Ok(())
+}
+
+fn run_inspect(store_dir: &Path, json: bool) -> Result<(), String> {
+    let inspection: StoreInspection =
+        ErofsLayerStore::inspect_root(store_dir).map_err(|e| e.to_string())?;
+    if json {
+        emit_json(&inspection)?;
+    } else {
+        let missing_blobs = inspection.layers.iter().filter(|l| !l.blob_exists).count();
+        println!(
+            "store={} schema_version={} layers={} (4k={} 16k={}) total_erofs_bytes={} missing_blobs={}",
+            inspection.store_root.display(),
+            inspection.schema_version,
+            inspection.layer_count,
+            inspection.layers_4k,
+            inspection.layers_16k,
+            inspection.total_erofs_bytes,
+            missing_blobs,
+        );
+        for layer in &inspection.layers {
+            println!(
+                "  {} block_size={} bytes={} inodes={} refs={} blob_exists={} path={}",
+                layer.record.diff_id,
+                layer.record.block_size.label(),
+                layer.record.erofs_bytes,
+                layer.record.entry_count,
+                layer.record.refs.len(),
+                layer.blob_exists,
+                layer.blob_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_gc(store_dir: &Path, json: bool) -> Result<(), String> {
+    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let report: GcReport = store.gc_unreferenced().map_err(|e| e.to_string())?;
+    if json {
+        emit_json(&report)?;
+    } else {
+        println!(
+            "removed_layers={} removed_orphan_blobs={} removed_orphan_temps={} reclaimed_bytes={}",
+            report.removed_layer_keys.len(),
+            report.removed_orphan_blobs,
+            report.removed_orphan_temps,
+            report.reclaimed_bytes,
+        );
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let command = match parse_args(env::args().skip(1)) {
+        Ok(cmd) => cmd,
+        Err(message) => {
+            eprintln!("error: {message}");
+            eprintln!("Run 'hack-image-store --help' for usage.");
+            return ExitCode::from(2);
+        }
+    };
+
+    let result = match command {
+        Command::Help => {
+            print_usage();
+            Ok(())
+        }
+        Command::Version { json } => {
+            let output = VersionOutput {
+                name: "hack-image-store",
+                version: env!("CARGO_PKG_VERSION"),
+            };
+            if json {
+                emit_json(&output)
+            } else {
+                println!("{} {}", output.name, output.version);
+                Ok(())
+            }
+        }
+        Command::Ingest {
+            tar,
+            store,
+            block_size,
+            owner_ref,
+            json,
+        } => run_ingest(&tar, &store, block_size, owner_ref, json),
+        Command::Verify { image, json } => run_verify(&image, json),
+        Command::Inspect { store, json } => run_inspect(&store, json),
+        Command::Gc { store, json } => run_gc(&store, json),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_ingest_defaults_and_overrides() {
+        let cmd = parse_args(vec_s(&[
+            "ingest",
+            "--tar",
+            "a.tar",
+            "--store",
+            "/tmp/store",
+        ]))
+        .expect("parse ingest defaults");
+        assert_eq!(
+            cmd,
+            Command::Ingest {
+                tar: PathBuf::from("a.tar"),
+                store: PathBuf::from("/tmp/store"),
+                block_size: ErofsBlockSize::Kib16,
+                owner_ref: "cli".to_owned(),
+                json: false,
+            }
+        );
+
+        let cmd_4k = parse_args(vec_s(&[
+            "ingest",
+            "--tar=layer.tar.gz",
+            "--store=/var/store",
+            "--block-size=4k",
+            "--ref=img:dev",
+            "--json",
+        ]))
+        .expect("parse ingest 4k");
+        assert_eq!(
+            cmd_4k,
+            Command::Ingest {
+                tar: PathBuf::from("layer.tar.gz"),
+                store: PathBuf::from("/var/store"),
+                block_size: ErofsBlockSize::Kib4,
+                owner_ref: "img:dev".to_owned(),
+                json: true,
+            }
+        );
+    }
+
+    #[test]
+    fn parse_verify_inspect_gc_and_errors() {
+        assert_eq!(
+            parse_args(vec_s(&["verify", "--image", "layer.erofs", "--json"])).expect("verify"),
+            Command::Verify {
+                image: PathBuf::from("layer.erofs"),
+                json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["inspect", "--store", "/s"])).expect("inspect"),
+            Command::Inspect {
+                store: PathBuf::from("/s"),
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["gc", "--store", "/s", "--json"])).expect("gc"),
+            Command::Gc {
+                store: PathBuf::from("/s"),
+                json: true,
+            }
+        );
+        assert!(parse_args(vec_s(&["ingest", "--tar", "a.tar"])).is_err());
+        assert!(
+            parse_args(vec_s(&[
+                "ingest",
+                "--tar",
+                "a.tar",
+                "--store",
+                "/s",
+                "--block-size",
+                "8k"
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(vec_s(&["bogus"])).is_err());
+    }
+}

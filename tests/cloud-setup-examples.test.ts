@@ -6,6 +6,7 @@ import {
   parseDocIncludes,
   readRepoInclude,
 } from "../scripts/lib/doc-includes.ts";
+import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
 /**
  * The cloud environment pages (docs/versions/v5/guides/cloud-*.md) show the
@@ -68,7 +69,7 @@ test("the setup scripts parse and pin the v5 prerelease, never latest", async ()
   const scripts = (await exampleFiles()).filter((path) => path.endsWith(".sh"));
   expect(scripts.length).toBeGreaterThan(0);
   for (const path of scripts) {
-    const parse = Bun.spawnSync(["sh", "-n", join(REPO_ROOT, path)]);
+    const parse = spawnSyncBounded(["sh", "-n", join(REPO_ROOT, path)]);
     expect(parse.exitCode, path).toBe(0);
     const text = await Bun.file(join(REPO_ROOT, path)).text();
     expect(text, path).toStartWith("#!/bin/sh\n");

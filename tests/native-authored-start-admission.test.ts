@@ -98,8 +98,16 @@ async function runValidate(opts: {
   readonly backend?: string;
   readonly routed: boolean;
   readonly json?: boolean;
+  /** Validate with --file instead of discovering the project. */
+  readonly file?: boolean;
+  /** Select the native engine in the global configuration only. */
+  readonly globalNative?: boolean;
 }) {
   const home = join(directory, "home");
+  const globalPath = join(directory, "global.json");
+  if (opts.globalNative) {
+    await Bun.write(globalPath, '{"runtime":{"engine":"native"}}\n');
+  }
   await mkdir(home, { recursive: true });
   await mkdir(join(directory, ".hack"), { recursive: true });
   await Bun.write(
@@ -112,6 +120,9 @@ async function runValidate(opts: {
       join(root, "index.ts"),
       "config",
       "validate",
+      ...(opts.file
+        ? ["--file", join(directory, ".hack/hack.config.json")]
+        : []),
       ...(opts.json === false ? [] : ["--json"]),
     ],
     {
@@ -123,6 +134,7 @@ async function runValidate(opts: {
           PATH: "/usr/bin:/bin",
           HACK_LOGGER: "console",
           HACK_CONFIG_COMPILER_BINARY: compiler,
+          ...(opts.globalNative ? { HACK_GLOBAL_CONFIG_PATH: globalPath } : {}),
           ...(opts.backend === undefined
             ? {}
             : { HACK_RUNTIME_BACKEND: opts.backend }),
@@ -186,6 +198,33 @@ test(
       expect(text.exit).toBe(0);
       expect(text.stdout).not.toContain("will not start");
     }
+  },
+  CLI_TIMEOUT_MS * 2
+);
+
+test(
+  "the report follows a native engine selected only in the global configuration",
+  async () => {
+    for (const file of [false, true]) {
+      const json = await runValidate({
+        routed: true,
+        globalNative: true,
+        file,
+      });
+      expect(json.exit).toBe(0);
+      expect(JSON.parse(json.stdout).native_start?.unsupported).toEqual([
+        "routes",
+      ]);
+    }
+    // An explicit Compose backend overrides the global selection.
+    const compose = await runValidate({
+      backend: "compose",
+      routed: true,
+      globalNative: true,
+      file: true,
+    });
+    expect(compose.exit).toBe(0);
+    expect(JSON.parse(compose.stdout)).not.toHaveProperty("native_start");
   },
   CLI_TIMEOUT_MS * 2
 );

@@ -33,7 +33,6 @@ import {
 import { warnNativeSettingsNotApplied } from "../lib/native-settings-not-applied.ts";
 import { readProjectConfigInDirectory } from "../lib/project.ts";
 import { discoverProjectInputs } from "../lib/project-input-selection.ts";
-import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { validateConfigEditorStdin } from "./config-editor.ts";
 
 const spec = defineCommand({
@@ -196,13 +195,15 @@ export const configValidateCommand = withHandler(
   }
 );
 
-/** The engine the validated project runs on: its selection, or the active one for --file. */
+/** The engine the validated project runs on: its selection, or the machine's for --file. */
 async function validatedEngine(opts: {
   readonly file: string | undefined;
   readonly startDir: string;
 }): Promise<string | undefined> {
   if (opts.file !== undefined) {
-    return activeRuntimeEngine().engine;
+    // No project is discovered for --file: the environment, then the global
+    // selection, as `hack up` resolves them outside a project.
+    return (await resolveCliEngine({})).engine;
   }
   return (
     await resolveCliEngine({

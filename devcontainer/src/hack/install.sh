@@ -3,6 +3,8 @@ set -eu
 
 REPO="hack-dance/hack"
 GITHUB_API_RELEASES="https://api.github.com/repos/${REPO}/releases"
+GITHUB_RELEASES_ATOM="https://github.com/${REPO}/releases.atom"
+GITHUB_RELEASES_LATEST="https://github.com/${REPO}/releases/latest"
 GITHUB_DOWNLOAD_BASE="https://github.com/${REPO}/releases/download"
 
 fail() {
@@ -137,6 +139,62 @@ resolve_tag_from_releases_json() {
       }
     }
   '
+}
+
+# Parse GitHub public releases.atom feed (no REST API rate limit, published
+# non-draft releases only) and select the first matching tag.
+resolve_tag_from_releases_atom() {
+  mode=$1
+  awk -v mode="$mode" -v url_prefix="https://github.com/${REPO}/releases/tag/" '
+    {
+      line = $0
+      while ((pos = index(line, url_prefix)) > 0) {
+        rest = substr(line, pos + length(url_prefix))
+        if (match(rest, /^[^"<[:space:]&]+/)) {
+          tag = substr(rest, 1, RLENGTH)
+          line = substr(rest, RLENGTH + 1)
+          if (mode == "next") {
+            if (tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+-next\.[1-9][0-9]*$/) {
+              print tag
+              exit 0
+            }
+          } else if (mode == "latest") {
+            if (tag ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) {
+              print tag
+              exit 0
+            }
+          } else if (substr(mode, 1, 7) == "prefix:") {
+            prefix = substr(mode, 8)
+            escaped = prefix
+            gsub(/\./, "\\.", escaped)
+            if (tag ~ ("^v" escaped "\\.[0-9]+(\\.[0-9]+)?$")) {
+              print tag
+              exit 0
+            }
+          }
+        } else {
+          break
+        }
+      }
+    }
+  '
+}
+
+extract_tag_from_release_url() {
+  url=$1
+  prefix="https://github.com/${REPO}/releases/tag/"
+  case "$url" in
+    "${prefix}"*)
+      tag=${url#"$prefix"}
+      tag=${tag%%\?*}
+      tag=${tag%%#*}
+      if printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+        printf '%s\n' "$tag"
+        return 0
+      fi
+      ;;
+  esac
+  return 1
 }
 
 # Classify requested version option into "<kind> <value>":
@@ -433,9 +491,22 @@ main() {
 
   case "$kind" in
     next-latest)
-      releases_json=$(curl_github_api "${GITHUB_API_RELEASES}?per_page=50") ||
-        fail "Failed to query GitHub releases for 'next'."
-      tag=$(printf '%s\n' "$releases_json" | resolve_tag_from_releases_json "next")
+      tag=""
+      if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
+        if releases_json=$(curl_github_api "${GITHUB_API_RELEASES}?per_page=50" 2>/dev/null); then
+          tag=$(printf '%s\n' "$releases_json" | resolve_tag_from_releases_json "next")
+        fi
+      fi
+      if [ -z "$tag" ]; then
+        if atom_xml=$(curl_https "$GITHUB_RELEASES_ATOM" 2>/dev/null); then
+          tag=$(printf '%s\n' "$atom_xml" | resolve_tag_from_releases_atom "next")
+        fi
+      fi
+      if [ -z "$tag" ]; then
+        releases_json=$(curl_github_api "${GITHUB_API_RELEASES}?per_page=50") ||
+          fail "Failed to query GitHub releases for 'next'."
+        tag=$(printf '%s\n' "$releases_json" | resolve_tag_from_releases_json "next")
+      fi
       [ -n "$tag" ] || fail "No published v5 prerelease tag found."
       install_prerelease "$tag" "$arch" "$scratch" "$install_bin" "$install_lib"
       ;;
@@ -443,16 +514,35 @@ main() {
       install_prerelease "$arg" "$arch" "$scratch" "$install_bin" "$install_lib"
       ;;
     stable-latest)
-      latest_json=$(curl_github_api "${GITHUB_API_RELEASES}/latest") ||
-        fail "Failed to query latest GitHub release."
-      tag=$(printf '%s\n' "$latest_json" | resolve_tag_from_releases_json "latest")
+      tag=""
+      if effective_url=$(curl_https -o /dev/null -w '%{url_effective}' "$GITHUB_RELEASES_LATEST" 2>/dev/null); then
+        tag=$(extract_tag_from_release_url "$effective_url" || true)
+      fi
+      if [ -z "$tag" ]; then
+        latest_json=$(curl_github_api "${GITHUB_API_RELEASES}/latest") ||
+          fail "Failed to query latest GitHub release."
+        tag=$(printf '%s\n' "$latest_json" | resolve_tag_from_releases_json "latest")
+      fi
       [ -n "$tag" ] || fail "Could not resolve latest stable release tag."
       install_stable "$tag" "$arch" "$scratch" "$install_bin" "$install_assets"
       ;;
     stable-prefix)
-      releases_json=$(curl_github_api "${GITHUB_API_RELEASES}?per_page=100") ||
+      tag=""
+      if releases_json=$(curl_github_api "${GITHUB_API_RELEASES}?per_page=100" 2>/dev/null); then
+        tag=$(printf '%s\n' "$releases_json" | resolve_tag_from_releases_json "prefix:${arg}")
+      elif atom_xml=$(curl_https "$GITHUB_RELEASES_ATOM" 2>/dev/null); then
+        tag=$(printf '%s\n' "$atom_xml" | resolve_tag_from_releases_atom "prefix:${arg}")
+      else
         fail "Failed to query GitHub releases for ${requested_version}."
-      tag=$(printf '%s\n' "$releases_json" | resolve_tag_from_releases_json "prefix:${arg}")
+      fi
+      if [ -z "$tag" ]; then
+        if effective_url=$(curl_https -o /dev/null -w '%{url_effective}' "$GITHUB_RELEASES_LATEST" 2>/dev/null); then
+          latest_tag=$(extract_tag_from_release_url "$effective_url" || true)
+          if [ -n "$latest_tag" ]; then
+            tag=$(printf '<link href="https://github.com/%s/releases/tag/%s"/>\n' "$REPO" "$latest_tag" | resolve_tag_from_releases_atom "prefix:${arg}")
+          fi
+        fi
+      fi
       [ -n "$tag" ] || fail "No published stable release matching ${requested_version} found (if v5.0.0 has not shipped yet, use version \"next\")."
       install_stable "$tag" "$arch" "$scratch" "$install_bin" "$install_assets"
       ;;

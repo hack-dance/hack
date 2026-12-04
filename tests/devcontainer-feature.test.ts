@@ -160,6 +160,58 @@ describe("Dev Container Feature metadata and install script", () => {
     expect(prefix6.stdout.trim()).toBe("");
   });
 
+  test("resolve_tag_from_releases_atom and extract_tag_from_release_url resolve tags without GitHub REST API", async () => {
+    const atomXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<feed xmlns="http://www.w3.org/2005/Atom">',
+      '  <link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases"/>',
+      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/provider-smolvm-1.35.4-hack.1"/></entry>',
+      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v5.0.0-next.36"/></entry>',
+      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v5.0.2"/></entry>',
+      '  <entry><link rel="alternate" type="text/html" href="https://github.com/hack-dance/hack/releases/tag/v4.3.1"/></entry>',
+      "</feed>",
+    ].join("\n");
+
+    const nextResult = await runFeatureHelper(
+      'resolve_tag_from_releases_atom "next"',
+      atomXml
+    );
+    expect(nextResult.exitCode).toBe(0);
+    expect(nextResult.stdout.trim()).toBe("v5.0.0-next.36");
+
+    const latestResult = await runFeatureHelper(
+      'resolve_tag_from_releases_atom "latest"',
+      atomXml
+    );
+    expect(latestResult.exitCode).toBe(0);
+    expect(latestResult.stdout.trim()).toBe("v5.0.2");
+
+    const prefix5 = await runFeatureHelper(
+      'resolve_tag_from_releases_atom "prefix:5"',
+      atomXml
+    );
+    expect(prefix5.exitCode).toBe(0);
+    expect(prefix5.stdout.trim()).toBe("v5.0.2");
+
+    const prefix4 = await runFeatureHelper(
+      'resolve_tag_from_releases_atom "prefix:4.3"',
+      atomXml
+    );
+    expect(prefix4.exitCode).toBe(0);
+    expect(prefix4.stdout.trim()).toBe("v4.3.1");
+
+    const redirectValid = await runFeatureHelper(
+      'extract_tag_from_release_url "https://github.com/hack-dance/hack/releases/tag/v5.0.2"'
+    );
+    expect(redirectValid.exitCode).toBe(0);
+    expect(redirectValid.stdout.trim()).toBe("v5.0.2");
+
+    const redirectPrerelease = await runFeatureHelper(
+      'extract_tag_from_release_url "https://github.com/hack-dance/hack/releases/tag/v5.0.0-next.36"'
+    );
+    expect(redirectPrerelease.exitCode).not.toBe(0);
+  });
+
   test("extract_checksum and verify_bundle_checksums accept valid digests and reject tampering, globs, unlisted files, or path traversal", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "hack-feature-test-"));
     try {

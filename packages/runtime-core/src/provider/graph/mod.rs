@@ -3626,6 +3626,15 @@ pub fn inspect_with_startup_wait(
     run: &str,
     startup_wait: bool,
 ) -> Result<Snapshot, CandidateError> {
+    // HACK-2908: a native-format run keeps its own journal. Name that
+    // plainly, so a caller that holds only a run id (the shared HTTPS owner)
+    // knows to ask `graph native inspect` instead of reading this as absent.
+    if native_journal_exists(candidate, std::ffi::OsStr::new(run)) {
+        return Err(error(
+            "graph_native_run",
+            "This run is a native-format run; inspect it with graph native inspect.",
+        ));
+    }
     #[cfg(target_os = "macos")]
     if unreserved(candidate, run)? {
         return Err(error(

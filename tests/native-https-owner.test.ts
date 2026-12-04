@@ -1169,8 +1169,11 @@ test("HACK-2908: a native-format run is verified through its own inspection, und
       return { phase: "running", process_alive: true, guest_boot_id: bootId };
     }
     if (args[1] === "inspect") {
-      // The Compose-format inspection has no journal for a native-format run.
-      throw new Error("graph_unreserved");
+      // The Compose-format inspection names a native-format run.
+      throw new NativeRuntimeRequestError({
+        message: "graph_native_run",
+        nativeCode: "graph_native_run",
+      });
     }
     if (args[1] === "native") {
       if (native === undefined) {

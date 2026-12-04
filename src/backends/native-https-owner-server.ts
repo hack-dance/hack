@@ -56,7 +56,13 @@ import {
   INSPECT_BUSY_WAIT_MS,
   withNativeProviderBusyWait,
 } from "./native-project-inspect.ts";
-import { invokeNativeRuntime } from "./native-runtime-client.ts";
+import {
+  invokeNativeRuntime,
+  NativeRuntimeRequestError,
+} from "./native-runtime-client.ts";
+
+/** `graph inspect`'s refusal for a run that keeps a native-format journal. */
+const NATIVE_GRAPH_IS_NATIVE_RUN = "graph_native_run";
 
 type ReleaseProgress = { stage: NativeHttpsReleaseStage };
 function markReleaseStage(
@@ -247,11 +253,10 @@ export async function verifyNativeHttpsLeaseGraph(
     }
   };
   // HACK-2908: a native-format run keeps its own journal, which `graph inspect`
-  // does not read. Run ids are unique across the two journals, so a run the
-  // Compose-format inspection cannot answer for is verified through the
-  // native-format inspection, under the same conditions. A Compose-format
-  // run is verified exactly as before; when neither inspection answers, the
-  // original refusal stands.
+  // does not read; it answers `graph_native_run` for one. Run ids are unique
+  // across the two journals, so that run is verified through the native-format
+  // inspection, under the same conditions. A Compose-format run is verified
+  // exactly as before.
   const inspectNative = async () => {
     const value = await call([
       "graph",
@@ -268,11 +273,17 @@ export async function verifyNativeHttpsLeaseGraph(
     try {
       value = await call(["graph", "inspect", "--run-id", lease.run, "--json"]);
     } catch (refusal) {
-      try {
-        await inspectNative();
-      } catch {
+      // Only the runtime's own "this is a native-format run" answer selects
+      // the other inspection; every other refusal stands and is never retried.
+      if (
+        !(
+          refusal instanceof NativeRuntimeRequestError &&
+          refusal.nativeCode === NATIVE_GRAPH_IS_NATIVE_RUN
+        )
+      ) {
         throw refusal;
       }
+      await inspectNative();
       return;
     }
     if (

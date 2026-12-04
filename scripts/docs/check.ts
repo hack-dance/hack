@@ -952,6 +952,41 @@ if (
     "extractMarkdownLinkTargets extracted a link from an indented code block"
   );
 }
+const setextIndentedCodeDoc = "Title\n=====\n    [literal](/docs/v5/install)";
+if (
+  rewriteMarkdownExportLinks(setextIndentedCodeDoc) !== setextIndentedCodeDoc ||
+  extractMarkdownLinkTargets("Title\n=====\n    [literal](#missing)").length !==
+    0
+) {
+  throw new Error(
+    "Indented code immediately after a Setext heading was treated as prose"
+  );
+}
+const blockquotedCommentFenceDoc =
+  "> <!--\n> ```\n> -->\n> [real](/docs/v5/install)";
+if (
+  rewriteMarkdownExportLinks(blockquotedCommentFenceDoc) !==
+    "> <!--\n> ```\n> -->\n> [real](https://hack.foo/docs/v5/install.md)" ||
+  extractMarkdownLinkTargets(blockquotedCommentFenceDoc)[0] !==
+    "/docs/v5/install"
+) {
+  throw new Error(
+    "Fence marker inside a blockquoted HTML comment hid a subsequent link"
+  );
+}
+const htmlBlockSetextDoc =
+  "Intro paragraph.\n<div>\n======\n</div>\n\nAnother paragraph.";
+if (
+  extractLeadingMarkdownH1(htmlBlockSetextDoc) !== null ||
+  stripLeadingMarkdownH1(htmlBlockSetextDoc) !== htmlBlockSetextDoc ||
+  normalizeMarkdownTitle(htmlBlockSetextDoc, "Canonical Title") !==
+    `# Canonical Title\n\n${htmlBlockSetextDoc}` ||
+  extractMarkdownHeadingSlugs(htmlBlockSetextDoc).has("intro-paragraph")
+) {
+  throw new Error(
+    "Setext underline inside an HTML block altered leading prose or headings"
+  );
+}
 const multilineSetextDoc = "First line\nSecond line\n=====\n\nBody text.";
 if (
   extractLeadingMarkdownH1(multilineSetextDoc) !== "First line Second line" ||
@@ -1112,10 +1147,31 @@ const descriptionClaimRules: readonly {
 ];
 
 const descriptionUnsupportedQualifier =
-  /\b(?:unsupported|not supported|unavailable|cannot|can't|retired|removed|deprecated)\b/i;
+  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated|(?:test|check|verify)\s+(?:whether|if)|before\s+(?:trying|running|using)|only\s+(?:if|when|after))\b/i;
 
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function splitDescriptionClauses(description: string): string[] {
+  return description
+    .split(/(?:[.!?;\n]+|,\s+(?:though|although|while|whereas|but)\b)/i)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function isTokenQualifiedInDescription(
+  description: string,
+  token: string
+): boolean {
+  const marker = `\`${token}\``;
+  const clauses = splitDescriptionClauses(description).filter((clause) =>
+    clause.includes(marker)
+  );
+  return (
+    clauses.length > 0 &&
+    clauses.every((clause) => descriptionUnsupportedQualifier.test(clause))
+  );
 }
 
 function isTokenMarkedUnsupportedInPage(
@@ -1151,7 +1207,7 @@ function assertLlmsDescriptionMatchesPage(input: {
     }
     if (
       isTokenMarkedUnsupportedInPage(normalizedPage, token) &&
-      !descriptionUnsupportedQualifier.test(input.description)
+      !isTokenQualifiedInDescription(input.description, token)
     ) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} promotes \`${token}\`, which the page marks as unsupported`
@@ -1410,8 +1466,9 @@ for (const [route, invalidMarkdown, expectedError] of [
   }
 }
 
-// Positive controls: plural "backends" satisfies "runtime backends", and
-// supported optional v5 command `hack mcp install` on Integrations is accepted.
+// Positive controls: plural "backends" satisfies "runtime backends",
+// supported optional v5 command `hack mcp install` on Integrations is accepted,
+// and prerequisite/probe framing around `hack up` on Codex cloud is accepted.
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "core",
@@ -1423,6 +1480,13 @@ assertLlmsDescriptionMatchesPage({
   slug: "integrations",
   description: "Register the stdio MCP server with `hack mcp install`.",
   pageText: markdownContents.get("/docs/v5/integrations.md") ?? "",
+});
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "guides/cloud-codex",
+  description:
+    "Test whether Docker is reachable before trying `hack up` in OpenAI Codex cloud.",
+  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
 });
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
@@ -1476,6 +1540,14 @@ for (const badDesc of [
     version: "v5" as const,
     slug: "guides/cloud-codex",
     description: "Run `hack up` in OpenAI Codex cloud without Docker.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "Run `hack up` in OpenAI Codex cloud without Docker. Legacy environments are unsupported.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

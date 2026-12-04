@@ -44,7 +44,8 @@ export type MarkdownBlockKind =
   | "prose"
   | "fenced"
   | "indented-code"
-  | "html-comment";
+  | "html-comment"
+  | "html-block";
 
 export interface MarkdownBlock {
   readonly text: string;
@@ -52,14 +53,45 @@ export interface MarkdownBlock {
   readonly kind: MarkdownBlockKind;
 }
 
-interface ActiveFence {
+interface BlockContainer {
   readonly quoteDepth: number;
   readonly listContentIndent: number;
+}
+
+interface ActiveFence extends BlockContainer {
   readonly char: "`" | "~";
   readonly length: number;
 }
 
+interface ActiveHtmlBlock extends BlockContainer {
+  readonly kind: "html-comment" | "html-block";
+  readonly endPattern: RegExp | null;
+}
+
+interface LineContainer {
+  readonly quoteDepth: number;
+  readonly afterQuotes: string;
+  readonly listContentIndent: number;
+  readonly content: string;
+}
+
 const listItemPrefixPattern = /^([ \t]*(?:[-*+]|\d+[.)])[ \t]+)/;
+const quotePrefixPattern = /^(?: {0,3}>[ \t]?)+/;
+const htmlBlockType1Start = /^<(?:pre|script|style|textarea)(?:[ \t>]|$)/i;
+const htmlBlockType1End = /<\/(?:pre|script|style|textarea)>/i;
+const htmlBlockType2Start = /^<!--/;
+const htmlBlockType2End = /-->/;
+const htmlBlockType3Start = /^<\?/;
+const htmlBlockType3End = /\?>/;
+const htmlBlockType4Start = /^<![A-Z]/;
+const htmlBlockType4End = />/;
+const htmlBlockType5Start = /^<!\[CDATA\[/;
+const htmlBlockType5End = /\]\]>/;
+const htmlBlockType6Start =
+  /^<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[ \t]|$|\/?>)/i;
+const htmlBlockType7Open =
+  /^<[a-zA-Z][a-zA-Z0-9-]*(?:[ \t]+[a-zA-Z_:][a-zA-Z0-9_.:-]*(?:[ \t]*=[ \t]*(?:[^"'=<>`\s]+|'[^']*'|"[^"]*"))?)*[ \t]*\/?>[ \t]*$/;
+const htmlBlockType7Close = /^<\/[a-zA-Z][a-zA-Z0-9-]*[ \t]*>[ \t]*$/;
 
 function columnWidth(text: string): number {
   let width = 0;
@@ -81,6 +113,27 @@ function leadingIndentWidth(text: string): number {
     }
   }
   return width;
+}
+
+function stripLeadingColumns(text: string, columns: number): string {
+  if (columns <= 0) {
+    return text;
+  }
+  let width = 0;
+  let index = 0;
+  while (index < text.length && width < columns) {
+    const ch = text[index];
+    if (ch === " ") {
+      width += 1;
+      index += 1;
+    } else if (ch === "\t") {
+      width += 4 - (width % 4);
+      index += 1;
+    } else {
+      break;
+    }
+  }
+  return text.slice(index);
 }
 
 function countQuoteDepth(prefix: string): number {
@@ -108,6 +161,46 @@ function stripQuotePrefix(line: string, depth: number): string | null {
     }
   }
   return line.slice(cursor);
+}
+
+function extractLineContainer(
+  line: string,
+  activeListIndent: number
+): LineContainer {
+  const quoteMatch = quotePrefixPattern.exec(line);
+  const quotePrefix = quoteMatch?.[0] ?? "";
+  const quoteDepth = countQuoteDepth(quotePrefix);
+  const afterQuotes = line.slice(quotePrefix.length);
+  const listMatch = listItemPrefixPattern.exec(afterQuotes);
+  if (
+    listMatch?.[1] &&
+    leadingIndentWidth(afterQuotes) < activeListIndent + 4
+  ) {
+    const listPrefix = listMatch[1];
+    return {
+      quoteDepth,
+      afterQuotes,
+      listContentIndent: columnWidth(listPrefix),
+      content: afterQuotes.slice(listPrefix.length),
+    };
+  }
+  if (
+    activeListIndent > 0 &&
+    leadingIndentWidth(afterQuotes) >= activeListIndent
+  ) {
+    return {
+      quoteDepth,
+      afterQuotes,
+      listContentIndent: activeListIndent,
+      content: stripLeadingColumns(afterQuotes, activeListIndent),
+    };
+  }
+  return {
+    quoteDepth,
+    afterQuotes,
+    listContentIndent: 0,
+    content: afterQuotes,
+  };
 }
 
 function matchFenceOpen(
@@ -162,28 +255,91 @@ function isFenceClose(line: string, fence: ActiveFence): boolean {
 }
 
 const nonParagraphProseLinePattern =
-  /^ {0,3}(?:$|#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|\[[^\]\n]+\]:[ \t])/;
+  /^ {0,3}(?:$|#{1,6}(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$)/;
 
-function isHtmlCommentOpen(line: string): boolean {
-  return leadingIndentWidth(line) < 4 && line.trimStart().startsWith("<!--");
+function classifyHtmlBlockStart(
+  trimmed: string,
+  inParagraph: boolean
+): {
+  readonly kind: "html-comment" | "html-block";
+  readonly endPattern: RegExp | null;
+} | null {
+  if (htmlBlockType2Start.test(trimmed)) {
+    return { kind: "html-comment", endPattern: htmlBlockType2End };
+  }
+  if (htmlBlockType1Start.test(trimmed)) {
+    return { kind: "html-block", endPattern: htmlBlockType1End };
+  }
+  if (htmlBlockType3Start.test(trimmed)) {
+    return { kind: "html-block", endPattern: htmlBlockType3End };
+  }
+  if (htmlBlockType4Start.test(trimmed)) {
+    return { kind: "html-block", endPattern: htmlBlockType4End };
+  }
+  if (htmlBlockType5Start.test(trimmed)) {
+    return { kind: "html-block", endPattern: htmlBlockType5End };
+  }
+  if (htmlBlockType6Start.test(trimmed)) {
+    return { kind: "html-block", endPattern: null };
+  }
+  if (
+    !inParagraph &&
+    (htmlBlockType7Open.test(trimmed) || htmlBlockType7Close.test(trimmed))
+  ) {
+    return { kind: "html-block", endPattern: null };
+  }
+  return null;
 }
 
-function didFenceContainerEnd(line: string, fence: ActiveFence): boolean {
-  const remainder = stripQuotePrefix(line, fence.quoteDepth);
-  if (fence.quoteDepth > 0 && remainder === null) {
+function matchHtmlBlockOpen(
+  container: LineContainer,
+  inParagraph: boolean
+): {
+  readonly block: ActiveHtmlBlock;
+  readonly closedOnStartLine: boolean;
+} | null {
+  if (leadingIndentWidth(container.content) >= 4) {
+    return null;
+  }
+  const trimmed = container.content.trimStart();
+  if (!trimmed.startsWith("<")) {
+    return null;
+  }
+  const classified = classifyHtmlBlockStart(trimmed, inParagraph);
+  if (!classified) {
+    return null;
+  }
+  const closedOnStartLine = classified.endPattern?.test(trimmed) ?? false;
+  return {
+    block: {
+      quoteDepth: container.quoteDepth,
+      listContentIndent: container.listContentIndent,
+      kind: classified.kind,
+      endPattern: classified.endPattern,
+    },
+    closedOnStartLine,
+  };
+}
+
+function didBlockContainerEnd(
+  line: string,
+  container: BlockContainer
+): boolean {
+  const remainder = stripQuotePrefix(line, container.quoteDepth);
+  if (container.quoteDepth > 0 && remainder === null) {
     return true;
   }
   return (
-    fence.listContentIndent > 0 &&
+    container.listContentIndent > 0 &&
     remainder !== null &&
     remainder.trim().length > 0 &&
-    leadingIndentWidth(remainder) < fence.listContentIndent
+    leadingIndentWidth(remainder) < container.listContentIndent
   );
 }
 
 function nextActiveListIndent(afterQuotes: string, current: number): number {
   const listMatch = listItemPrefixPattern.exec(afterQuotes);
-  if (listMatch?.[1]) {
+  if (listMatch?.[1] && leadingIndentWidth(afterQuotes) < current + 4) {
     return columnWidth(listMatch[1]);
   }
   if (
@@ -201,7 +357,7 @@ interface BlockScanState {
   buffer: string[];
   bufferKind: MarkdownBlockKind;
   activeFence: ActiveFence | null;
-  inHtmlComment: boolean;
+  activeHtml: ActiveHtmlBlock | null;
   activeListIndent: number;
   inParagraph: boolean;
 }
@@ -221,31 +377,65 @@ function flushBlockState(
   state.bufferKind = "prose";
 }
 
-function consumeActiveBlockLine(state: BlockScanState, line: string): boolean {
-  if (state.activeFence) {
-    if (didFenceContainerEnd(line, state.activeFence)) {
-      flushBlockState(state, "fenced");
-      state.activeFence = null;
-      state.activeListIndent = 0;
+function consumeActiveFenceLine(state: BlockScanState, line: string): boolean {
+  const fence = state.activeFence;
+  if (!fence) {
+    return false;
+  }
+  if (didBlockContainerEnd(line, fence)) {
+    flushBlockState(state, "fenced");
+    state.activeFence = null;
+    state.activeListIndent = 0;
+    state.inParagraph = false;
+    return false;
+  }
+  state.buffer.push(line);
+  if (isFenceClose(line, fence)) {
+    flushBlockState(state, "fenced");
+    state.activeFence = null;
+    state.inParagraph = false;
+  }
+  return true;
+}
+
+function consumeActiveHtmlLine(state: BlockScanState, line: string): boolean {
+  const html = state.activeHtml;
+  if (!html) {
+    return false;
+  }
+  if (didBlockContainerEnd(line, html)) {
+    flushBlockState(state, html.kind);
+    state.activeHtml = null;
+    state.activeListIndent = 0;
+    state.inParagraph = false;
+    return false;
+  }
+  const remainder = stripQuotePrefix(line, html.quoteDepth) ?? line;
+  if (html.endPattern === null) {
+    if (remainder.trim().length === 0) {
+      flushBlockState(state, html.kind);
+      state.activeHtml = null;
       state.inParagraph = false;
       return false;
     }
     state.buffer.push(line);
-    if (isFenceClose(line, state.activeFence)) {
-      flushBlockState(state, "fenced");
-      state.activeFence = null;
-      state.inParagraph = false;
-    }
     return true;
   }
-  if (state.inHtmlComment) {
-    state.buffer.push(line);
-    if (line.includes("-->")) {
-      flushBlockState(state, "html-comment");
-      state.inHtmlComment = false;
-      state.inParagraph = false;
-    }
-    return true;
+  state.buffer.push(line);
+  if (html.endPattern.test(remainder)) {
+    flushBlockState(state, html.kind);
+    state.activeHtml = null;
+    state.inParagraph = false;
+  }
+  return true;
+}
+
+function consumeActiveBlockLine(state: BlockScanState, line: string): boolean {
+  if (state.activeFence) {
+    return consumeActiveFenceLine(state, line);
+  }
+  if (state.activeHtml) {
+    return consumeActiveHtmlLine(state, line);
   }
   return false;
 }
@@ -253,12 +443,12 @@ function consumeActiveBlockLine(state: BlockScanState, line: string): boolean {
 function consumeSpecialBlockStart(
   state: BlockScanState,
   line: string,
-  afterQuotes: string
+  container: LineContainer
 ): boolean {
   const indentedCode =
     !state.inParagraph &&
-    afterQuotes.trim().length > 0 &&
-    leadingIndentWidth(afterQuotes) >= state.activeListIndent + 4;
+    container.content.trim().length > 0 &&
+    leadingIndentWidth(container.content) >= 4;
   if (indentedCode) {
     if (state.bufferKind !== "indented-code") {
       flushBlockState(state);
@@ -270,15 +460,16 @@ function consumeSpecialBlockStart(
   if (state.bufferKind === "indented-code") {
     flushBlockState(state, "indented-code");
   }
-  if (isHtmlCommentOpen(line)) {
+  const htmlMatch = matchHtmlBlockOpen(container, state.inParagraph);
+  if (htmlMatch) {
     flushBlockState(state);
-    state.bufferKind = "html-comment";
+    state.bufferKind = htmlMatch.block.kind;
     state.buffer.push(line);
-    if (line.includes("-->")) {
-      flushBlockState(state, "html-comment");
+    if (htmlMatch.closedOnStartLine) {
+      flushBlockState(state, htmlMatch.block.kind);
       state.inParagraph = false;
     } else {
-      state.inHtmlComment = true;
+      state.activeHtml = htmlMatch.block;
     }
     return true;
   }
@@ -294,9 +485,19 @@ function consumeSpecialBlockStart(
   return false;
 }
 
+function endsParagraphAfterLine(
+  content: string,
+  inParagraph: boolean
+): boolean {
+  if (nonParagraphProseLinePattern.test(content)) {
+    return true;
+  }
+  return inParagraph && setextUnderlinePattern.test(content);
+}
+
 /**
- * Partition Markdown into prose, fenced-code, indented-code, and HTML-comment
- * blocks (including blockquote and list containers).
+ * Partition Markdown into prose, fenced-code, indented-code, HTML-comment, and
+ * HTML blocks (including blockquote and list containers).
  */
 export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
   const state: BlockScanState = {
@@ -304,7 +505,7 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
     buffer: [],
     bufferKind: "prose",
     activeFence: null,
-    inHtmlComment: false,
+    activeHtml: null,
     activeListIndent: 0,
     inParagraph: false,
   };
@@ -313,21 +514,24 @@ export function splitMarkdownBlocks(content: string): MarkdownBlock[] {
     if (consumeActiveBlockLine(state, line)) {
       continue;
     }
-    const afterQuotes = line.replace(/^(?: {0,3}>[ \t]?)+/, "");
-    if (consumeSpecialBlockStart(state, line, afterQuotes)) {
+    const container = extractLineContainer(line, state.activeListIndent);
+    if (consumeSpecialBlockStart(state, line, container)) {
       continue;
     }
     state.activeListIndent = nextActiveListIndent(
-      afterQuotes,
+      container.afterQuotes,
       state.activeListIndent
     );
-    state.inParagraph = !nonParagraphProseLinePattern.test(afterQuotes);
+    state.inParagraph = !endsParagraphAfterLine(
+      container.content,
+      state.inParagraph
+    );
     state.buffer.push(line);
   }
   const finalKind: MarkdownBlockKind = state.activeFence
     ? "fenced"
-    : state.inHtmlComment
-      ? "html-comment"
+    : state.activeHtml
+      ? state.activeHtml.kind
       : state.bufferKind;
   flushBlockState(state, finalKind);
   return state.blocks;

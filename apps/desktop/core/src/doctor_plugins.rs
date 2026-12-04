@@ -643,20 +643,38 @@ pub(crate) fn private_dir(purpose: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// A directory owned by this user that no other account can write (no
-/// group or other write bit, and not a link).
+/// A directory only this user can change, checked on its canonical path:
+/// it is owned by this user with no group or other write bit and no ACL
+/// grant (Doctor's ACL check), and every directory above it is owned by
+/// this user or root and either not writable by others or sticky, with no
+/// ACL grant either (the terminal hand-off's `safe_temp_root` rule). A
+/// sticky shared directory such as `/tmp` is never the parent itself:
+/// there, another account could recreate a removed overlay path.
 fn owner_only(path: &Path) -> bool {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0)
+    let Ok(real) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let own = std::fs::metadata(&real)
+        .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o022 == 0);
+    own && real.ancestors().all(|dir| {
+        std::fs::metadata(dir).is_ok_and(|meta| {
+            let writable_by_others = meta.mode() & 0o022 != 0;
+            let sticky = meta.mode() & 0o1000 != 0;
+            ((meta.uid() == uid && !writable_by_others)
+                || (meta.uid() == 0 && (!writable_by_others || sticky)))
+                && crate::doctor_acl::controlled(dir)
+        })
+    })
 }
 
 fn owner_only_parent() -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     let temp = std::env::temp_dir();
     if owner_only(&temp) {
-        return Ok(temp);
+        return std::fs::canonicalize(&temp)
+            .map_err(|e| format!("Could not check Docker's plugins: {e}"));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -671,7 +689,7 @@ fn owner_only_parent() -> Result<PathBuf, String> {
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&parent);
     }
     if owner_only(&parent) {
-        Ok(parent)
+        std::fs::canonicalize(&parent).map_err(|e| format!("Could not check Docker's plugins: {e}"))
     } else {
         Err(format!(
             "Could not check Docker's plugins: {} isn't a folder only you can write",
@@ -705,6 +723,12 @@ mod tests {
         std::fs::create_dir_all(&shared).unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(!owner_only(&shared));
+        // Owner-only itself, but under a directory others can change: an
+        // ancestor could be swapped, so it isn't private either.
+        let inner = shared.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!owner_only(&inner));
         let _ = std::fs::remove_dir_all(&shared);
     }
 

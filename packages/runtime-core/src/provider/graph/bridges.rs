@@ -312,6 +312,14 @@ fn native_targets(
 ) -> Result<Option<NativeTargets>, CandidateError> {
     #[cfg(feature = "native-config-plan")]
     {
+        // The two journals live in separate directories and nothing makes a run
+        // id unique across them. A run with a Compose journal is always read as
+        // Compose-format, exactly as before; a retained native journal under
+        // the same id never redirects it.
+        let compose = directory(candidate, run)?;
+        if fs::symlink_metadata(&compose).is_ok() {
+            return Ok(None);
+        }
         native::routes::route_targets(candidate, engine, run, services)
     }
     #[cfg(not(feature = "native-config-plan"))]

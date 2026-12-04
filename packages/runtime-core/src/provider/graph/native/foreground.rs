@@ -488,6 +488,8 @@ pub fn serve_with_storage_tool(
     frontend_loss: FrontendLoss,
 ) -> Result<Receipt, CandidateError> {
     prepared.assert_fresh(candidate)?;
+    // The start's own deadline also bounds the route's publication.
+    let start_deadline = prepared.remaining()?;
     let read_pin = prepared.read_pin();
     let review = prepared.input().review().clone();
     let run = review.scope().run.to_owned();
@@ -598,7 +600,7 @@ pub fn serve_with_storage_tool(
             Ok(())
         };
         let mut kept = route.borrow_mut();
-        route::publish(candidate, &receipt, &check, &mut kept)
+        route::publish(candidate, &receipt, start_deadline, &check, &mut kept)
     };
     if let Err(error) = publishing {
         if clean().is_ok() {
@@ -627,6 +629,24 @@ pub fn serve_with_storage_tool(
     }
     let mut ended_seen = false;
     loop {
+        // HACK-2908: a ready run whose route publisher exited no longer serves
+        // its host. Checked on every turn of the loop, so control requests
+        // cannot postpone it. The run stops with data retained and says why,
+        // instead of staying up with a host that never answers.
+        let route_lost = match route.borrow().as_ref() {
+            Some(published) => published.exited()?,
+            None => false,
+        };
+        if route_lost {
+            clean()?;
+            // As after a signal: with the frontend gone, the publication stays
+            // as the evidence the dead-owner recovery selects.
+            if signals::frontend_lost() {
+                return Err(frontend_lost());
+            }
+            publication.finish()?;
+            return Err(route::lost());
+        }
         match signals.wait_until(Some(Instant::now() + POOL_BOOT_CHECK))? {
             Wake::Signal | Wake::FrontendExit => {
                 let receipt = clean()?;
@@ -642,18 +662,6 @@ pub fn serve_with_storage_tool(
                 return Ok(receipt);
             }
             Wake::Timeout => {
-                // HACK-2908: a ready run whose route publisher exited no longer
-                // serves its host. Stop it with data retained and say why,
-                // instead of keeping a run up whose host never answers.
-                let route_lost = match route.borrow().as_ref() {
-                    Some(published) => published.exited()?,
-                    None => false,
-                };
-                if route_lost {
-                    clean()?;
-                    publication.finish()?;
-                    return Err(route::lost());
-                }
                 // HACK-2715 review round 2 (seen on a real VM): a native-authored owner
                 // outlived `runtime down --force` and kept its publication until host
                 // reboot. Like a Compose owner, it now notices from the pool record that

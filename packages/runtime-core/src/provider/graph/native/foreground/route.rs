@@ -12,7 +12,8 @@ use crate::provider::graph::foreground::publishers::{Frontend, command, matches_
 use crate::provider::{graph::bridges, publication};
 
 /// From the ready run to an observed publication: one lease for the
-/// reservation, one for the relay, and the child's own lease.
+/// reservation, one for the relay, and the child's own lease. It never
+/// extends the start's own deadline.
 const PUBLISH_BUDGET: Duration = Duration::from_secs(60);
 const PUBLISHED_POLL: Duration = Duration::from_millis(10);
 /// After cleanup retired the publication, the child exits on its own.
@@ -50,6 +51,7 @@ pub(super) struct Published {
 pub(super) fn publish(
     candidate: &Candidate,
     receipt: &Receipt,
+    start_deadline: Instant,
     check: &dyn Fn() -> Result<(), CandidateError>,
     kept: &mut Option<Published>,
 ) -> Result<(), CandidateError> {
@@ -62,7 +64,13 @@ pub(super) fn publish(
         return Ok(());
     };
     let run = receipt.review.scope().run;
-    let deadline = Instant::now() + PUBLISH_BUDGET;
+    let deadline = start_deadline.min(Instant::now() + PUBLISH_BUDGET);
+    let in_time = || {
+        if Instant::now() >= deadline {
+            return Err(unpublished());
+        }
+        check()
+    };
     let reserved = bridges::reserve_native_route(candidate, run, service, deadline, check)?;
     let reservation = reserved.assignment.reservation.as_str();
     bridges::start_bridges(
@@ -72,7 +80,7 @@ pub(super) fn publish(
         deadline,
         check,
     )?;
-    check()?;
+    in_time()?;
     let executable = std::env::current_exe().map_err(|_| refused())?;
     let child = crate::provider::process::spawn_child(&mut command(
         &executable,
@@ -91,15 +99,17 @@ pub(super) fn publish(
         exit: None,
     });
     loop {
-        check()?;
+        // The deadline and the publisher are checked before an observation is
+        // accepted: ready is never reported late or for a publisher that is gone.
+        in_time()?;
+        if published.exited()? {
+            return Err(unpublished());
+        }
         if route.hostnames.iter().all(|hostname| {
             publication::lookup_hostname(candidate, hostname)
                 .is_ok_and(|value| matches_publication(&value, hostname, run, reservation))
         }) {
             return Ok(());
-        }
-        if published.exited()? || Instant::now() >= deadline {
-            return Err(unpublished());
         }
         std::thread::sleep(PUBLISHED_POLL);
     }

@@ -2549,6 +2549,9 @@ Outside the model: the bridge slot store shared with other runs (see
 `bridge-slots`), the publisher's own journal and exit proofs (see
 `publication` and `native-publisher-stop`), the HTTPS lease the frontend takes
 after ready, a pool boot ending under the run, more than one route, and every
-interleaving inside `Release`, which the model treats as one step. A dead
+interleaving inside `Release`, which the model treats as one step. `Launch`
+makes the child and its claim appear together, so the window in which a spawned
+publisher has not yet written its entry is not modelled; there the implementation
+relies on the publisher's own fence, which refuses once the slot is released. A dead
 owner's recovery proves an orphaned publisher gone by its recorded process
 identity, which the model does not represent. Nothing here ran on a real VM.

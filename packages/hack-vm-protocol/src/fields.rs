@@ -141,6 +141,17 @@ fn is_valid_domain(s: &str) -> bool {
 fn is_valid_relative_path(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('/') && !s.contains('\0') && s.split('/').all(|seg| seg != "..")
 }
+fn is_valid_block_device(s: &str) -> bool {
+    s.len() > 5
+        && s.starts_with("/dev/")
+        && !s.bytes().any(|b| b.is_ascii_control())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        && s.split('/').all(|seg| seg != "..")
+}
+fn is_valid_fs_type(s: &str) -> bool {
+    matches!(s, "erofs" | "ext4" | "xfs" | "squashfs" | "iso9660")
+}
 
 checked!(Uuid, Text<36>, |s: &str| s.len() == 36
     && s.bytes().enumerate().all(|(i, b)| {
@@ -154,6 +165,8 @@ checked!(Id, Text<32>, |s: &str| s.len() == 32 && s.bytes().all(hex));
 checked!(Directory, Text<4096>, |s: &str| s.starts_with('/'));
 checked!(Name, Text<255>, |s: &str| !s.is_empty() && !s.contains('='));
 checked!(MountTag, Text<64>, is_valid_mount_tag);
+checked!(BlockDevice, Text<128>, is_valid_block_device);
+checked!(FsType, Text<32>, is_valid_fs_type);
 checked!(BinfmtPath, Directory, |s: &str| !s.contains(':')
     && !s.bytes().any(|b| b.is_ascii_control())
     && s.split('/').all(|seg| seg != ".."));

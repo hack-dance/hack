@@ -1,7 +1,7 @@
-//! Run under guest supervision with a socket in a private runtime directory.
+//! Run as guest PID 1 (`/init`) over `AF_VSOCK` or under supervision over a private Unix socket.
 fn main() {
-    if hack_vm_agent::run().is_err() {
-        eprintln!("guest agent startup or listener failure");
+    if let Err(err) = hack_vm_agent::run() {
+        eprintln!("hack-vm-agent startup or listener failure: {err}");
         std::process::exit(1);
     }
 }

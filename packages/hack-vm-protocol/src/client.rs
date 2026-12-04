@@ -372,6 +372,28 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Mount a virtio-blk disk device (e.g. `/dev/vda`) with `fstype` (e.g. `"erofs"`) at
+    /// `guest_path` (`CAP_BOOTSTRAP`).
+    /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
+    /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
+    pub fn mount_disk(
+        &mut self,
+        device: impl Into<String>,
+        guest_path: impl Into<String>,
+        fstype: impl Into<String>,
+        readonly: bool,
+    ) -> Result<String, Error> {
+        match self.execute(&Request::MountDisk {
+            device: device.into(),
+            guest_path: guest_path.into(),
+            fstype: fstype.into(),
+            readonly,
+        })? {
+            Response::BootstrapOk { detail } => Ok(detail),
+            _ => Err(Error::Invalid),
+        }
+    }
+
     /// Configure guest network MTU (`576..=65535`) and `/etc/resolv.conf` (`CAP_BOOTSTRAP`).
     /// Returns the short bootstrap status detail on success, or `Error::Invalid` before
     /// sending if `CAP_BOOTSTRAP` was not negotiated or any field is invalid.
@@ -545,6 +567,7 @@ impl GuestClient for Session<'_> {
             | Request::Shutdown { .. }
             | Request::SyncClock { .. }
             | Request::ConfigureMount { .. }
+            | Request::MountDisk { .. }
             | Request::ConfigureNetwork { .. }
             | Request::EnableRosetta { .. }
             | Request::VerifyOwner { .. }

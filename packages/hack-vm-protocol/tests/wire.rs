@@ -1006,3 +1006,54 @@ fn v2_control_plane_rejects_malformed_and_boundary_inputs() {
     inv[len - 1] = b'.';
     assert_eq!(read_frame::<Request>(&inv[..]), Err(Error::Invalid));
 }
+
+#[test]
+fn mount_disk_wire_roundtrip_and_refusals() {
+    for fstype in ["erofs", "ext4", "xfs", "squashfs", "iso9660"] {
+        let req = Request::MountDisk {
+            device: "/dev/vda".into(),
+            guest_path: "/mnt/layer".into(),
+            fstype: fstype.into(),
+            readonly: true,
+        };
+        assert_eq!(req.required_capability(), CAP_BOOTSTRAP);
+        check(req);
+    }
+
+    for bad_dev in ["", "vda", "/dev/", "/etc/passwd", "/dev/../vda", "/dev/vda\0"] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                1,
+                true,
+                &Request::MountDisk {
+                    device: bad_dev.into(),
+                    guest_path: "/mnt/layer".into(),
+                    fstype: "erofs".into(),
+                    readonly: true,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+    }
+
+    for bad_fs in ["", "proc", "tmpfs", "virtiofs", "overlay", "erofs\0"] {
+        let mut out = Vec::new();
+        assert_eq!(
+            write_frame(
+                &mut out,
+                1,
+                true,
+                &Request::MountDisk {
+                    device: "/dev/vda".into(),
+                    guest_path: "/mnt/layer".into(),
+                    fstype: bad_fs.into(),
+                    readonly: true,
+                }
+            ),
+            Err(Error::Invalid)
+        );
+    }
+}
+

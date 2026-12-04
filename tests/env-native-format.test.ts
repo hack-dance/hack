@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
+import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
 // HACK-2904: `hack env` works in a native-format project with the same
 // layers, scopes and key handling as a Compose-format project. Service names
@@ -18,6 +19,7 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 // `.hack/.env` or keychain path, which the native engine does not read.
 const ENTRY = resolve(import.meta.dir, "../index.ts");
 const IMAGE = `sha256:${"a".repeat(64)}`;
+const COMPILER = requireTestConfigCompiler();
 const CLI_TEST_TIMEOUT_MS = 240_000;
 const roots: string[] = [];
 afterEach(async () => {
@@ -27,7 +29,8 @@ afterEach(async () => {
 });
 
 async function nativeProject(
-  file: "hack.config.json" | "hack.project.json" = "hack.config.json"
+  file: "hack.config.json" | "hack.project.json" = "hack.config.json",
+  extra: Record<string, unknown> = {}
 ): Promise<string> {
   const parent = await realpath(
     await mkdtemp(join(tmpdir(), "hack-env-native-"))
@@ -43,21 +46,50 @@ async function nativeProject(
       name: "acme-web",
       services: { web: { image: IMAGE }, api: { image: IMAGE } },
       jobs: { migrate: { image: IMAGE } },
+      ...extra,
     })
   );
   return root;
 }
 
+async function git(cwd: string, argv: readonly string[]): Promise<void> {
+  const child = Bun.spawn(["git", ...argv], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: cwd,
+      GIT_AUTHOR_NAME: "fixture",
+      GIT_AUTHOR_EMAIL: "fixture@example.test",
+      GIT_COMMITTER_NAME: "fixture",
+      GIT_COMMITTER_EMAIL: "fixture@example.test",
+    },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  if ((await child.exited) !== 0) {
+    throw new Error(
+      `git ${argv[0]} failed: ${await new Response(child.stderr).text()}`
+    );
+  }
+}
+
 async function hack(
   root: string,
   argv: readonly string[],
-  stdin?: string
+  stdin?: string,
+  extraEnv: Readonly<Record<string, string>> = {}
 ): Promise<{ exit: number; stdout: string; stderr: string }> {
   const child = Bun.spawn([process.execPath, "--no-env-file", ENTRY, ...argv], {
     cwd: root,
     env: privateCliEnv({
       root,
-      env: { HACK_NO_INTERACTIVE: "1", HACK_DAEMON_AUTOSTART_DISABLE: "1" },
+      env: {
+        HACK_NO_INTERACTIVE: "1",
+        HACK_DAEMON_AUTOSTART_DISABLE: "1",
+        HACK_CONFIG_COMPILER_BINARY: COMPILER,
+        HACK_HOME: join(root, "..", "hack-home"),
+        ...extraEnv,
+      },
     }),
     stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
     stdout: "pipe",
@@ -257,6 +289,141 @@ test(
   async () => {
     const root = await nativeProject();
     expectOk(await hack(root, ["env", "backend", "status"]));
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "with no layer yet, reads are empty: no legacy .env or keychain fallback, and no file is written",
+  async () => {
+    const root = await nativeProject();
+    // A retained legacy contract and .env the native engine never reads.
+    await writeFile(join(root, ".hack/.env"), "LEGACY_ONLY=from-dotenv\n");
+    await writeFile(
+      join(root, ".hack/hack.env.json"),
+      JSON.stringify({
+        version: 1,
+        vars: [{ key: "LEGACY_ONLY", source: "plain_env" }],
+      })
+    );
+    const before = (await readdir(join(root, ".hack"))).sort();
+    const got = await hack(root, ["env", "get", "LEGACY_ONLY"]);
+    expect(got.exit).not.toBe(0);
+    expect(got.stdout).not.toContain("from-dotenv");
+    const listed = await hack(root, ["env", "list", "--json"]);
+    expectOk(listed);
+    // The layered listing: no value comes from the retained .env
+    // (`materialized_keys` only reports that compatibility file).
+    const data = JSON.parse(listed.stdout) as {
+      format: string;
+      vars: unknown[];
+    };
+    expect(data.format).toBe("project_env_config_v1");
+    expect(data.vars).toEqual([]);
+    const ran = await hack(root, [
+      "env",
+      "exec",
+      "--",
+      "printenv",
+      "LEGACY_ONLY",
+    ]);
+    expect(ran.stdout).not.toContain("from-dotenv");
+    expect((await readdir(join(root, ".hack"))).sort()).toEqual(before);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "the default overlay is the start's: a checkout hack.local.json overrides the project's",
+  async () => {
+    const root = await nativeProject("hack.config.json", {
+      environment: { default_overlay: "qa" },
+    });
+    expectOk(await hack(root, ["env", "set", "V", "qa-value", "--env", "qa"]));
+    expectOk(
+      await hack(root, ["env", "set", "V", "dev-value", "--env", "dev"])
+    );
+    expect((await hack(root, ["env", "get", "V"])).stdout).toBe("qa-value");
+    await writeFile(
+      join(root, ".hack/hack.local.json"),
+      JSON.stringify({
+        schema_version: 1,
+        environment: { default_overlay: "dev" },
+      })
+    );
+    expect((await hack(root, ["env", "get", "V"])).stdout).toBe("dev-value");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "a linked worktree reads its layers and inherits the primary's local values, as the start does",
+  async () => {
+    const root = await nativeProject();
+    await writeFile(
+      join(root, ".gitignore"),
+      ".hack/hack.env.local.yaml\n.hack/.hack.secret.key\n.hack.secret.key\n"
+    );
+    await git(root, ["init", "-q", "-b", "main"]);
+    await git(root, ["add", "."]);
+    await git(root, ["commit", "-q", "-m", "fixture"]);
+    expectOk(await hack(root, ["env", "set", "SHARED", "s1"]));
+    expectOk(
+      await hack(root, ["env", "set", "PRIMARY_LOCAL", "p1", "--local"])
+    );
+    await git(root, ["add", "."]);
+    await git(root, ["commit", "-q", "-m", "layers"]);
+    const linked = join(root, "..", "linked");
+    await git(root, ["worktree", "add", "-q", linked, "-b", "feature"]);
+    await chmod(linked, 0o700);
+    expect((await hack(linked, ["env", "get", "SHARED"])).stdout).toBe("s1");
+    const inherited = await hack(linked, ["env", "get", "PRIMARY_LOCAL"]);
+    expectOk(inherited);
+    expect(inherited.stdout).toBe("p1");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "--project selects a registered native-format project",
+  async () => {
+    const root = await nativeProject();
+    const home = join(root, "..", "hack-home");
+    await mkdir(home, { recursive: true, mode: 0o700 });
+    await writeFile(
+      join(home, "projects.json"),
+      `${JSON.stringify(
+        {
+          version: 1,
+          projects: [
+            {
+              id: "acme-web-identity",
+              name: "acme-web",
+              repoRoot: root,
+              projectDir: join(root, ".hack"),
+              projectDirName: ".hack",
+              createdAt: "2026-01-01T00:00:00Z",
+            },
+          ],
+        },
+        null,
+        2
+      )}\n`,
+      { mode: 0o600 }
+    );
+    const elsewhere = join(root, "..");
+    expectOk(await hack(root, ["env", "set", "REG", "r1"]));
+    const read = await hack(
+      elsewhere,
+      ["env", "get", "REG", "--project", "acme-web"],
+      undefined,
+      { HACK_HOME: home }
+    );
+    if (read.exit !== 0) {
+      throw new Error(`--project read failed: ${read.stdout}${read.stderr}`);
+    }
+    expectOk(read);
+    expect(read.stdout).toBe("r1");
   },
   CLI_TEST_TIMEOUT_MS
 );

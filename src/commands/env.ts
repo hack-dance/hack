@@ -22,7 +22,10 @@ import {
 } from "../cli/env-arguments.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
 import { optEnv, optJson, optPath, optProject } from "../cli/options.ts";
-import { resolveRegisteredProjectOption } from "../cli/project-selector.ts";
+import {
+  parseProjectSelectorOption,
+  resolveRegisteredProjectOption,
+} from "../cli/project-selector.ts";
 import { PROJECT_ENV_CONFIG_DEFAULT_FILENAME } from "../constants.ts";
 import { readControlPlaneConfig } from "../control-plane/sdk/config.ts";
 import { emitCliResult, HackCliError } from "../lib/cli-result.ts";
@@ -131,7 +134,14 @@ import {
   runWithProjectEnvKeyOverride,
 } from "../lib/project-env-key-override.ts";
 import { assertProjectEnvLayerPath } from "../lib/project-env-layer-path.ts";
-import { discoverProjectInputs } from "../lib/project-input-selection.ts";
+import {
+  discoverProjectInputs,
+  inspectProjectInputsAtRoot,
+} from "../lib/project-input-selection.ts";
+import {
+  readProjectsRegistry,
+  selectRegisteredProjectByName,
+} from "../lib/projects-registry.ts";
 import {
   formatSecretStoreDescriptor,
   provisionEncryptedFileKey,
@@ -799,9 +809,11 @@ async function resolveProjectForEnv(opts: {
   }
 
   if (opts.projectOpt !== undefined) {
-    const registered = await resolveRegisteredProjectOption({
-      projectOpt: opts.projectOpt,
-    });
+    const registered =
+      (await registeredNativeFormatEnvProject(opts.projectOpt)) ??
+      (await resolveRegisteredProjectOption({
+        projectOpt: opts.projectOpt,
+      }));
     await assertEnvMigrationFinished(registered);
     return registered;
   }
@@ -829,16 +841,38 @@ const nativeEnvProjects = new WeakMap<
   { readonly nativeFile: string }
 >();
 
+/** `--project <name>`: a registered exact root that is native-format. */
+async function registeredNativeFormatEnvProject(
+  projectOpt: string
+): Promise<ProjectContext | null> {
+  const selector = parseProjectSelectorOption({ projectOpt });
+  const match = selectRegisteredProjectByName({
+    projects: (await readProjectsRegistry()).projects,
+    name: selector.name,
+  });
+  if (!match) {
+    return null;
+  }
+  const selected = await inspectProjectInputsAtRoot({
+    projectRoot: match.repoRoot,
+  });
+  return selected.kind === "native" ? nativeEnvProject(selected) : null;
+}
+
+function nativeEnvProject(selected: {
+  readonly projectRoot: string;
+  readonly nativeFile: string;
+}): ProjectContext {
+  const project = buildProjectContext(selected.projectRoot, ".hack");
+  nativeEnvProjects.set(project, { nativeFile: selected.nativeFile });
+  return project;
+}
+
 async function nativeFormatEnvProject(
   startDir: string
 ): Promise<ProjectContext | null> {
   const selected = await discoverProjectInputs({ startDir });
-  if (selected?.kind !== "native") {
-    return null;
-  }
-  const project = buildProjectContext(selected.projectRoot, ".hack");
-  nativeEnvProjects.set(project, { nativeFile: selected.nativeFile });
-  return project;
+  return selected?.kind === "native" ? nativeEnvProject(selected) : null;
 }
 
 async function resolveProjectName(project: ProjectContext): Promise<string> {
@@ -1147,6 +1181,10 @@ async function maybeMigrateLegacyProjectEnv(input: {
   readonly projectName: string;
   readonly reason: "mutation" | "runtime";
 }): Promise<boolean> {
+  // A native-format project's env is its layers; there is nothing to migrate.
+  if (nativeEnvProjects.has(input.project)) {
+    return false;
+  }
   await assertEnvMigrationFinished(input.project);
   if (
     await projectEnvConfigExists({

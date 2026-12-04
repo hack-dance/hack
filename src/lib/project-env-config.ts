@@ -143,6 +143,7 @@ import {
   assertEnvLayerProjectInputFamily,
   assertLegacyProjectDirectory,
   assertLegacyProjectInputFamily,
+  inspectProjectInputsAtRoot,
   ProjectInputSelectionError,
 } from "./project-input-selection.ts";
 import {
@@ -1770,6 +1771,21 @@ export async function resolveProjectEnvSelection(opts: {
 }
 
 /** Read the same ordered layers for injection and requested-key disclosure. */
+/**
+ * No layer exists and the caller may fall back to the legacy format. A
+ * native-format project has no legacy env: with no layer yet its env is
+ * empty, as its start resolves it (HACK-2904).
+ */
+async function noProjectEnvLayers(
+  reads: readonly ({ readonly exists?: boolean } | null)[],
+  projectRoot: string
+): Promise<boolean> {
+  return (
+    !reads.some((read) => read?.exists) &&
+    (await inspectProjectInputsAtRoot({ projectRoot })).kind !== "native"
+  );
+}
+
 async function readProjectEnvLayers(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
@@ -1875,7 +1891,7 @@ async function readProjectEnvLayers(opts: {
     localDefaultRead,
     localOverlayRead,
   ];
-  if (!reads.some((read) => read?.exists)) {
+  if (await noProjectEnvLayers(reads, opts.projectRoot)) {
     return null;
   }
   for (const read of reads) {

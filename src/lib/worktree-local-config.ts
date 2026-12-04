@@ -624,7 +624,18 @@ export async function resolvePrimaryLocalProjectDir(opts: {
   if (!marker?.isFile()) {
     return null;
   }
-  if (opts.inheritLocal === undefined) {
+  // A native-format project's inheritance is its start's (HACK-2904).
+  const { nativeEnvLocalSelection } = await import(
+    "./native-env-local-selection.ts"
+  );
+  const native =
+    opts.inheritLocal === undefined
+      ? await nativeEnvLocalSelection(opts.projectRoot)
+      : null;
+  if (native && !native.inheritLocal) {
+    return null;
+  }
+  if (opts.inheritLocal === undefined && !native) {
     const cfg = await readProjectConfig({
       ...opts,
       projectDirName: name,

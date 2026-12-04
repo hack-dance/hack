@@ -262,26 +262,16 @@ export function defaultProjectDevHost(projectRoot: string): string {
 export async function readProjectDefaultEnvConfig(opts: {
   readonly projectDir: string;
 }): Promise<string | null> {
-  // A native-format project names its default overlay in the native file,
-  // the same setting the native engine reads (HACK-2904).
-  const selected = await inspectProjectInputsAtRoot({
-    projectRoot: dirname(resolve(opts.projectDir)),
-  });
-  if (selected.kind === "native") {
-    const text = await readTextFile(selected.nativeFile);
-    let document: unknown = null;
-    try {
-      document = text === null ? null : JSON.parse(text);
-    } catch {
-      document = null;
-    }
-    const overlay =
-      isRecord(document) && isRecord(document.environment)
-        ? document.environment.default_overlay
-        : undefined;
-    return typeof overlay === "string"
-      ? (parseEnvConfigSelection(overlay) ?? null)
-      : null;
+  // A native-format project selects its overlay as its start does: the
+  // compiler's local resolution, including hack.local.json (HACK-2904).
+  const { nativeEnvLocalSelection } = await import(
+    "./native-env-local-selection.ts"
+  );
+  const native = await nativeEnvLocalSelection(
+    dirname(resolve(opts.projectDir))
+  );
+  if (native) {
+    return native.overlay;
   }
   const config = await readProjectConfig({
     projectRoot: opts.projectDir,

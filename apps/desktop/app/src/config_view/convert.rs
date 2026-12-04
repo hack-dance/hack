@@ -159,16 +159,20 @@ impl HackApp {
                     cx,
                 );
                 app.refresh_now_async(cx);
-                if app.config.selection != selection {
+                // The project's pane, even if Global config is open now; a
+                // parked pane reads its files again when it comes back.
+                let shown = !app.config.global;
+                let pane = app.project_pane();
+                if pane.selection != selection {
                     return;
                 }
-                app.config.convert = match (ok, undo) {
+                pane.convert = match (ok, undo) {
                     (true, false) => Flow::Done {
                         at: SystemTime::now(),
                     },
                     (true, true) => Flow::Closed,
                     (false, _) => {
-                        app.config.error = Some(if undo {
+                        pane.error = Some(if undo {
                             "Undo didn't finish. The terminal shows which step failed.".into()
                         } else {
                             "Convert didn't finish. The terminal shows which step failed; nothing was switched unless it says so.".into()
@@ -177,9 +181,12 @@ impl HackApp {
                     }
                 };
                 // The files changed on disk: read them again.
-                app.config.editor = None;
-                app.config.load = super::Load::Loading;
-                app.open_config(cx);
+                pane.editor = None;
+                pane.load = super::Load::Loading;
+                pane.load_task = None;
+                if shown {
+                    app.open_config(cx);
+                }
                 cx.notify();
             },
             window,

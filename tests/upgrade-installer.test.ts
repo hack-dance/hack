@@ -122,6 +122,8 @@ for (const fault of ["checksum", "version"] as const) {
     const result = await downloadAndExtractRelease({
       url: official,
       version: "4.3.1",
+      // The outer digest matches: this exercises the inner payload inventory.
+      sha256: sha(f.bytes),
       request: transport.request,
       tempParent,
     });

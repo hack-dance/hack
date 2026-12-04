@@ -46,7 +46,12 @@ export async function displayNativePs(
     });
     return;
   }
-  if (result.status === "not_started") {
+  if (result.status === "runtime_not_set_up") {
+    logger.info({
+      message:
+        "The native runtime is not set up yet. Run hack native setup, then hack up.",
+    });
+  } else if (result.status === "not_started") {
     logger.info({ message: "Native project has not been started." });
   } else if (result.status === "runtime_not_running") {
     logger.info({

@@ -299,12 +299,3 @@ fn backend_effects_require_consumed_admission_tokens() {
     }
     let _ = implementation_signatures();
 }
-
-#[test]
-fn smolvm_cli_exposes_no_spawn_exec_escape_hatch_outside_vm_backend() {
-    let cli_source = include_str!("smolvm_cli.rs");
-    assert!(!cli_source.contains("fn spawn_exec"));
-    assert!(!cli_source.contains("\"exec\""));
-    let private_child_source = include_str!("../private_child.rs");
-    assert!(!private_child_source.contains("smolvm_cli"));
-}

@@ -85,6 +85,9 @@ test(
     expect(output).not.toMatch(/\n\s*(│\s*)?at /);
     expect(output.split(DOCKER_STEPS_SKIPPED_MESSAGE)).toHaveLength(2);
     expect(result.exitCode).toBe(0);
+    expect(
+      await Bun.file(join(root, "home/.hack/caddy/docker-compose.yml")).exists()
+    ).toBe(false);
   },
   CLI_TEST_TIMEOUT_MS
 );

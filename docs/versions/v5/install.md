@@ -143,7 +143,7 @@ hack native setup                             # prepare the VM runtime once
 hack status
 ```
 
-Native projects do not need Docker. Without a `docker` executable,
+Native projects do not need Docker. Without a `docker` executable on the current `PATH`,
 `hack global install` skips its Docker steps (networks, proxy, DNS and logging
 containers) in one line and still succeeds. Until `hack native setup` has run,
 `hack status` and `hack doctor` say the native runtime is not set up yet.

@@ -583,7 +583,9 @@ export function renderInstallScript(
     "if has_cmd docker; then",
     "  :",
     "else",
-    '  echo "Docker not found. Install Docker before running hack."',
+    opts.nativeBundle
+      ? '  echo "Docker not found. Compose projects need Docker; native projects (Apple Silicon) do not: run hack native setup."'
+      : '  echo "Docker not found. Install Docker to run Compose projects with hack."',
     "fi",
     "",
     'ensure_brew_pkg "chafa" "used for hack the planet" "y"',
@@ -623,7 +625,9 @@ export function renderInstallScript(
     '  export HACK_ASSETS_DIR="$INSTALL_ASSETS"',
     "fi",
     'if prompt_confirm "Run \'hack global install\' now?" "y"; then',
-    '  "$INSTALL_BIN/hack" global install || true',
+    '  if ! "$INSTALL_BIN/hack" global install; then',
+    '    echo "hack global install did not finish. Fix the problem above, then rerun: hack global install"',
+    "  fi",
     "else",
     '  echo "Next: hack global install"',
     "fi",

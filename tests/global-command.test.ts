@@ -607,7 +607,7 @@ test(
 );
 
 test(
-  "global install writes compose files and starts stacks",
+  "global install writes compose files and starts stacks with injected Docker only",
   async () => {
     const gumPath = join(tempDir!, GLOBAL_HACK_DIR_NAME, "bin", "gum");
     const mutagenPath = join(tempDir!, GLOBAL_HACK_DIR_NAME, "bin", "mutagen");
@@ -623,8 +623,16 @@ test(
     await writeFile(mutagenAgentBundlePath, "stub");
     await enableLogging();
     const { runCli } = await import("../src/cli/run.ts");
-    const code = await runCli(["global", "install"]);
-    expect(code).toBe(0);
+    // Only the shell mock can provide Docker, even on hosts that have it installed.
+    const which = Bun.which;
+    const hostLookup = spyOn(Bun, "which").mockImplementation((name, opts) =>
+      name === "docker" ? null : which(name, opts)
+    );
+    try {
+      expect(await runCli(["global", "install"])).toBe(0);
+    } finally {
+      hostLookup.mockRestore();
+    }
 
     const caddyCompose = join(
       tempDir!,

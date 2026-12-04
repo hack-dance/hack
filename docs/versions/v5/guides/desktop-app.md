@@ -44,6 +44,7 @@ in the Stats charts while the app is open.
 | Files panel | The selected instance's checkout as a tree: Hack's own files open in **Config**, other files in your editor, and Hack's generated files are read-only. Or pick a service to browse a running Compose service's directories, preview files, copy container paths and open worktree files in an editor. | `hack files ls --json`, `hack files cat --json` |
 | Env tab | Variable names and values per overlay and scope. See below. | `hack env list`, `get`, `add` |
 | Instances tab | The project's copies that run side by side (the main checkout, branch instances and worktrees), one row each with state, backend, path and URL, and Open, Stop and Logs. | `hack ps --copies --json` |
+| Config tab | The selected instance's `.hack/hack.config.json`, by section, as a form or as source text. Overview shows what runs on `hack up` and `hack down` and the instance's routes. Lifecycle lists the steps of each stage and edits them in place; Add step adds a hook, a long-running process or a shared helper. Both edit one draft. Save writes the file in place, keeps its formatting, and refuses if the file changed since it was read; you then pick Reload, Keep mine or Merge. Env values stay on the Env tab. | The app reads and writes the file itself. `hack config validate --json` only checks it. |
 | Add a service | Pick a catalog service, review the diff, then save it to the project. | `hack service add <id> --json --dry-run`, then `--expect-revision` |
 | Configuration | A small form for a few project and global settings. | `hack config get`, `set` (`--global`) |
 | Changes | Which Hack files in the checkout are modified or untracked. | `git status` on `.hack/` |
@@ -95,7 +96,19 @@ Your choice is saved in the app's settings file
 
 When the app cannot check `hackd`, use **Check again** in Setup. The routing
 card shows how many DNS pieces are set up, such as **5 of 8**. Open **DNS
-details** to see each check's result and diagnostic.
+details** to see each check's result and diagnostic. A project's own domain,
+which Doctor does not check yet, is listed as **Not checked**; it does not
+change the count or block the step. When a piece is missing, the step offers
+`hack global install` in the terminal panel, where you type your password, and
+checks again when it ends.
+
+Doctor runs only tools in directories that no other user can change. A
+directory that only you and the macOS `admin` group can write, as Homebrew
+sets up `/opt/homebrew/bin`, is accepted. A directory that anyone can write,
+that another group can write, or that another user owns is refused, and the
+check names that directory and the permission. A script tool's `#!` line may
+pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
+`#!/bin/bash -pu`); any other argument is refused and named.
 
 ## The Files panel
 
@@ -162,13 +175,17 @@ The project pane shows the highest-priority follow-up. Dismiss it until the
 check changes or the app relaunches. Open **Doctor** to see machine and project
 checks, or **Check again** to refresh the results.
 
-Setup shows the selected CLI, its version and the backend. The Docker step
+Setup shows the selected CLI, its version and, when the CLI reports it, the
+engine. The Docker step
 names the installed engine and offers **Skip — I only use native projects**.
 If Desktop refuses a Compose plugin, the Compose row names the path, reason
 and remedy. Docker engine, DNS and certificate rows show the selected CLI's
 results for their own checks.
 
-In a build with the terminal panel, **Run** opens that panel. **Fix all** runs
+In a build with the terminal panel, **Run** opens that panel, including
+**Start at login** (`hack daemon install`), which first checks that this Hack
+home owns the login service. When a step's command cannot run, **Run** is
+disabled and the reason is shown under it. **Fix all** runs
 available repairs one at a time and checks each result before continuing. It
 stops when a repair fails, a check cannot confirm it, or you choose **Stop**.
 Enter a password only at the system prompt in the terminal. Use **Review** for

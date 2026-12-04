@@ -411,18 +411,43 @@ pub fn read(root: &Node, kind: DocKind) -> Vec<Step> {
     steps
 }
 
-/// A character that changes or hides how a command reads: controls, and the
-/// format characters that reorder or vanish (bidi embeddings, overrides and
-/// isolates, LRM/RLM/ALM, zero-width spaces and joiners, BOM).
+/// A character that changes or hides how a command reads: controls, every
+/// Unicode format character (Cf: bidi embeddings, overrides and isolates,
+/// LRM/RLM/ALM, zero-width spaces and joiners, soft hyphen, BOM, tags),
+/// line and paragraph separators, and the invisible fillers and selectors
+/// that render as nothing.
 fn hidden(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
-            '\u{061C}'
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
                 | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
         )
 }
 
@@ -1459,6 +1484,11 @@ mod tests {
         );
         assert!(bidi[0].read_only.is_some());
         assert!(bidi[0].command.shown().contains("\\u{2067}"));
+        // So are line separators, soft hyphens and tag characters.
+        for ch in ['\u{2028}', '\u{00AD}', '\u{E0041}', '\u{FE0F}'] {
+            assert!(Command::Shell(format!("a{ch}b")).has_control(), "{ch:?}");
+        }
+        assert!(!Command::Shell("café ü → ok".into()).has_control());
     }
 
     #[test]

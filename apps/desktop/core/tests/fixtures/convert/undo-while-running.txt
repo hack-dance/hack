@@ -1,0 +1,2 @@
+│
+■  E_CONFIG_INVALID: Legacy adoption conversion is unsupported or compiler admission refused; values omitted.

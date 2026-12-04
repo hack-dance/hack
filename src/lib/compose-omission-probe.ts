@@ -1,10 +1,10 @@
 import { dirname, join } from "node:path";
+import { YAML } from "bun";
 import { readTextFile } from "./fs.ts";
 import { isRecord } from "./guards.ts";
 import { exec } from "./shell.ts";
 
 const VARIABLES_BYTES = 1024 * 1024;
-const INCLUDE_KEY = /^include\s*:/m;
 const PROBE_TIMEOUT_MS = 20_000;
 
 /**
@@ -39,7 +39,7 @@ export async function composeModelUsesOmittedValues(opts: {
   if (opts.omitted.some((name) => mentions(text, name))) {
     return "uses";
   }
-  if (INCLUDE_KEY.test(compose ?? "")) {
+  if (includesOtherProjects(compose ?? "")) {
     return "unknown";
   }
   const variables = await modelVariables({ ...opts, cwd });
@@ -47,6 +47,23 @@ export async function composeModelUsesOmittedValues(opts: {
     return "unknown";
   }
   return opts.omitted.some((name) => variables.has(name)) ? "uses" : "clean";
+}
+
+/**
+ * Whether the Compose document has a top-level `include`, read by parsing it
+ * (quoted keys and JSON-form files included). A document that does not parse
+ * counts as including, so the caller refuses.
+ */
+function includesOtherProjects(text: string): boolean {
+  if (text.trim() === "") {
+    return false;
+  }
+  try {
+    const parsed: unknown = YAML.parse(text);
+    return !isRecord(parsed) || Object.hasOwn(parsed, "include");
+  } catch {
+    return true;
+  }
 }
 
 /**

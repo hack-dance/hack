@@ -74,6 +74,21 @@ test("values that cancel out through a dotenv chain are caught", async () => {
   expect(await probe(composeFile, "B")).toBe("uses");
 });
 
+test.each([
+  [
+    "a quoted key",
+    '"include":\n  - other/compose.yml\nservices:\n  web:\n    image: alpine:3.22\n',
+  ],
+  [
+    "a JSON-form file",
+    '{"include": ["other/compose.yml"], "services": {"web": {"image": "alpine:3.22"}}}\n',
+  ],
+  ["a file that does not parse", "services: [\n"],
+])("an include written as %s is not clean", async (_label, text) => {
+  const composeFile = await project({ "docker-compose.yml": text });
+  expect(await probe(composeFile, "API_TOKEN")).toBe("unknown");
+});
+
 test("an include is not followed, so it is not clean", async () => {
   const composeFile = await project({
     "docker-compose.yml":

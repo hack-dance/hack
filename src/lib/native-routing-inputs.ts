@@ -81,6 +81,25 @@ async function optionalStat(
   });
 }
 
+/** System errors that mean a path just observed is no longer what it was. */
+const VANISHED = ["ELOOP", "ENOENT", "ENOTDIR"];
+
+/**
+ * The canonical form of a path that was just observed to exist. Its absence
+ * now is a change during the read, not a permission problem.
+ */
+async function observedRealpath(
+  path: string,
+  configured: string
+): Promise<string> {
+  return await realpath(path).catch((error: unknown) => {
+    if (VANISHED.includes(String(errorCode(error)))) {
+      throw invalidPolicy(configured, "changed");
+    }
+    throw error;
+  });
+}
+
 /**
  * Resolve the directory part of the configured path once, so a home or Hack
  * directory reached through a symbolic link works (HACK-2932). Directories
@@ -129,7 +148,7 @@ async function directories(
     if (info && !info.isDirectory()) {
       throw invalidPolicy(configured, "file");
     }
-    if (info && (await realpath(current)) !== current) {
+    if (info && (await observedRealpath(current, configured)) !== current) {
       throw invalidPolicy(configured, "changed");
     }
     result.push({ path: current, info });
@@ -152,7 +171,7 @@ async function recheckDirectories(
         : !now?.isDirectory() ||
           now.dev !== entry.info.dev ||
           now.ino !== entry.info.ino ||
-          (await realpath(entry.path)) !== entry.path
+          (await observedRealpath(entry.path, configured)) !== entry.path
     ) {
       throw invalidPolicy(configured, "changed");
     }
@@ -196,7 +215,7 @@ async function readPolicyDomain(
   ) {
     throw invalidPolicy(configured, "file");
   }
-  if ((await realpath(path)) !== path) {
+  if ((await observedRealpath(path, configured)) !== path) {
     throw invalidPolicy(configured, "changed");
   }
   const file = await open(
@@ -204,7 +223,7 @@ async function readPolicyDomain(
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
   ).catch((error: unknown) => {
     // The regular file just observed was replaced by a link, or removed.
-    if (["ELOOP", "ENOENT", "ENOTDIR"].includes(String(errorCode(error)))) {
+    if (VANISHED.includes(String(errorCode(error)))) {
       throw invalidPolicy(configured, "changed");
     }
     throw error;
@@ -231,7 +250,7 @@ async function readPolicyDomain(
       !current?.isFile() ||
       !same(before, after) ||
       !same(before, current) ||
-      (await realpath(path)) !== path
+      (await observedRealpath(path, configured)) !== path
     ) {
       throw invalidPolicy(configured, "changed");
     }

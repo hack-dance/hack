@@ -23,16 +23,31 @@ import {
 } from "./helpers/scoped-module-mock.ts";
 
 const realOpen = await readUnmockedFsPromisesExport("open");
+const realRealpath = await readUnmockedFsPromisesExport("realpath");
 let path: string;
 let root: string;
 let savedPath: string | undefined;
-let mode: "replace" | "rewrite" | "parent" | "link" | "denied" | "cancel";
+let mode:
+  | "replace"
+  | "rewrite"
+  | "parent"
+  | "link"
+  | "vanish"
+  | "denied"
+  | "cancel";
 let closed = 0;
 let controller = new AbortController();
 const scoped = await registerScopedModuleMock({
   importerPath: import.meta.path,
   specifier: "node:fs/promises",
   overrides: {
+    realpath: async (...args: Parameters<typeof realRealpath>) => {
+      if (mode === "vanish" && args[0] === path) {
+        // The observed regular file disappears before it is checked again.
+        await rm(path, { force: true });
+      }
+      return await realRealpath(...args);
+    },
     open: async (...args: Parameters<typeof realOpen>) => {
       if (args[0] !== path) {
         return await realOpen(...args);
@@ -113,6 +128,7 @@ for (const mutation of [
   "rewrite",
   "parent",
   "link",
+  "vanish",
   "denied",
   "cancel",
 ] as const) {
@@ -136,6 +152,8 @@ for (const mutation of [
         }`
       );
     }
-    expect(closed).toBe(mutation === "denied" || mutation === "link" ? 0 : 1);
+    expect(closed).toBe(
+      ["denied", "link", "vanish"].includes(mutation) ? 0 : 1
+    );
   });
 }

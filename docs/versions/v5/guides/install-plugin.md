@@ -1,7 +1,7 @@
 # Install the Hack plugin
 
 Install Hack first (see [Install](../install.md)) so the intended `hack`
-executable is on your agent's `PATH`. The v5 `hack` plugin ships eight skills
+executable is on your agent's `PATH`. The v5 `hack` plugin ships ten skills
 and no hooks, rules, or MCP server.
 
 > While v5 lives on the `next` branch, pin `next` in the commands below so the

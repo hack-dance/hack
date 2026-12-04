@@ -51,6 +51,13 @@ the archive. It is, in order:
 2. the digest written into the installer for the release it was published with;
 3. the `hack-<version>-SHA256SUMS` file of that release, fetched from GitHub.
 
+Which release it installs: a version you pass as its argument
+(`bash hack-install.sh 5.0.0`, or `curl ... | bash -s -- 5.0.0`), else
+`HACK_INSTALL_TAG` or `HACK_INSTALL_VERSION`, else the release the installer
+was downloaded from. So an installer fetched from one release's download URL
+installs that release; only the `releases/latest` copy follows the latest
+release. The same holds for `hack-codex-install.sh`.
+
 `HACK_RELEASE_BASE_URL` points the archive download at a mirror. It does not
 change where the digest comes from, so a mirror cannot swap the archive. This
 protects against a changed archive; it still trusts the GitHub release itself.

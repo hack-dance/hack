@@ -126,6 +126,25 @@ pub fn check(text: &str) -> Vec<Issue> {
     }
 }
 
+/// The fast checks for the global `hack.config.json`: it parses, it is an
+/// object, and the options Global config knows hold values the CLI takes.
+/// The project checks (lifecycle, services) don't apply to it.
+pub fn check_global(text: &str) -> Vec<Issue> {
+    let root = match json::parse(text) {
+        Ok(root) if matches!(root.kind, Kind::Object(_)) => root,
+        _ => return check(text),
+    };
+    let mut checker = Checker {
+        lines: Lines::new(text),
+        root: &root,
+        issues: Vec::new(),
+        kept: [0, 0],
+        unlisted: [0, 0],
+    };
+    checker.catalog(super::settings::GLOBAL_FIELDS);
+    checker.issues
+}
+
 /// `migrate-db`: lowercase letters, digits and single hyphens.
 pub fn canonical_name(name: &str) -> bool {
     !name.is_empty()
@@ -506,8 +525,12 @@ impl Checker<'_> {
     /// formats use the same keys). A value the form can't show (a wrong
     /// type) is left to the CLI, which names the expected type.
     fn settings(&mut self) {
+        self.catalog(super::settings::FIELDS);
+    }
+
+    fn catalog(&mut self, fields: &[super::settings::Field]) {
         let root = self.root;
-        for field in super::settings::FIELDS {
+        for field in fields {
             let path = field.path();
             let Some(node) = root.get(&path) else {
                 continue;
@@ -806,6 +829,19 @@ pub fn startup_process_names(root: &Node) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_checks_use_the_global_catalog_only() {
+        let issues = check_global(
+            r#"{ "default_domain": "localhost", "controlPlane": { "gateway": { "port": "x" } },
+                "lifecycle": { "up": [""] } }"#,
+        );
+        let messages: Vec<&str> = issues.iter().map(|issue| issue.message.as_str()).collect();
+        assert_eq!(issues.len(), 2, "{messages:?}");
+        assert!(issues.iter().all(|issue| issue.severity == Severity::Error));
+        assert!(check_global(r#"{ "sessions": { "mux": "tmux" } }"#).is_empty());
+        assert_eq!(check_global("[1]").len(), 1);
+    }
 
     #[test]
     fn checks_run_from_the_folder_with_only_the_flags_they_pass() {

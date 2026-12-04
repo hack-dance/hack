@@ -476,6 +476,12 @@ pub trait Source: Send + Sync {
         Err("The Hack CLI is unavailable.".into())
     }
 
+    /// The global config file the selected CLI reads and writes, by the
+    /// CLI's own rule; `None` when the environment can't say.
+    fn global_config_path(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Check a native config draft with `hack config validate --file` before
     /// it is saved. The CLI only checks; it never writes the file.
     fn config_check_draft(
@@ -2984,6 +2990,12 @@ impl Source for LiveSource {
             self.runner_for(false)
                 .run_json_to_completion(&args, Some(&root))?,
         ))
+    }
+
+    fn global_config_path(&self) -> Option<PathBuf> {
+        crate::execution::ExecutionContext::capture(&self.runner_for(false))
+            .ok()
+            .map(|context| context.global_config_path())
     }
 
     fn config_init_command(&self) -> Result<crate::terminal::CommandSpec, String> {

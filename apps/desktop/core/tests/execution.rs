@@ -184,3 +184,33 @@ fn checked_runner_refuses_a_cli_whose_location_became_writable_after_the_check()
     ));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_global_config_path_follows_the_cli_rule() {
+    let path = |values: &[(&str, &str)]| {
+        let values: Vec<(String, String)> = values
+            .iter()
+            .map(|(k, v)| ((*k).into(), (*v).into()))
+            .collect();
+        ExecutionContext::from_values(&values)
+            .unwrap()
+            .global_config_path()
+    };
+    let home = ("HOME", "/work/user");
+    assert_eq!(
+        path(&[home]),
+        std::path::Path::new("/work/user/.hack/hack.config.json")
+    );
+    assert_eq!(
+        path(&[home, ("HACK_HOME", "/work/alt")]),
+        std::path::Path::new("/work/alt/hack.config.json")
+    );
+    assert_eq!(
+        path(&[
+            home,
+            ("HACK_HOME", "/work/alt"),
+            ("HACK_GLOBAL_CONFIG_PATH", "/work/g/global.json")
+        ]),
+        std::path::Path::new("/work/g/global.json")
+    );
+}

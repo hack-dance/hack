@@ -200,6 +200,20 @@ impl ExecutionContext {
         }
         Self::from_values(&values)
     }
+    /// The global config file the CLI reads and writes
+    /// (`resolveGlobalConfigPath`): `HACK_GLOBAL_CONFIG_PATH` as given, else
+    /// `hack.config.json` in the Hack home (`HACK_HOME`, else `~/.hack`).
+    /// Both overrides were checked absolute when the context was built.
+    pub fn global_config_path(&self) -> PathBuf {
+        if let Some(path) = self.value("HACK_GLOBAL_CONFIG_PATH") {
+            return PathBuf::from(path);
+        }
+        let home = self.value("HACK_HOME").map_or_else(
+            || Path::new(self.value("HOME").unwrap_or("/")).join(".hack"),
+            PathBuf::from,
+        );
+        home.join("hack.config.json")
+    }
     pub fn value(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()

@@ -172,6 +172,66 @@ export function classifyNativeAlreadyRunning(
 }
 
 /**
+ * Classify a graph immediately after `graph wake` unpauses its containers.
+ *
+ * Docker's periodic `HEALTHCHECK` timer continues ticking while a container's
+ * cgroup is frozen, so a healthy service (e.g. Postgres or Redis) commonly
+ * reports stale `health: "unhealthy"` or `"starting"` immediately after thaw
+ * until the next healthcheck interval fires. Because `wakeNativeProjectRun`
+ * already proved every live owned container is running and unpaused, any
+ * `state === "running"` service whose healthcheck has not refreshed yet is
+ * reported as `warming` rather than `down`; genuinely stopped/dead/absent
+ * containers still classify as `partial`/`down`.
+ */
+export function classifyPostWake(
+  result: NativeProjectPsResult
+): NativeAlreadyRunning {
+  if (
+    result.status !== "observed" ||
+    !(
+      result.phase === "ready-observed" || result.phase === "started-observed"
+    ) ||
+    result.items.length === 0
+  ) {
+    return { kind: "launch" };
+  }
+  const by = { started: [], completed: [], warming: [], down: [] } as Record<
+    "started" | "completed" | "warming" | "down",
+    string[]
+  >;
+  let resumable = result.phase === "ready-observed";
+  for (const item of result.items) {
+    let status: "started" | "completed" | "warming" | "down";
+    if (startedItem(item)) {
+      status = "started";
+    } else if (item.state === "running" && item.readiness !== "completed") {
+      status = "warming";
+    } else if (
+      item.readiness === "completed" &&
+      item.state === "exited" &&
+      item.exitCode === 0
+    ) {
+      status = "completed";
+    } else {
+      status = "down";
+    }
+    by[status].push(item.service);
+    if (status === "down" && item.state !== "exited") {
+      resumable = false;
+    }
+  }
+  return by.down.length > 0
+    ? { kind: "partial", down: by.down.sort(byCodePoint), resumable }
+    : {
+        kind: "running",
+        started: by.started.sort(byCodePoint),
+        completed: by.completed.sort(byCodePoint),
+        warming: by.warming.sort(byCodePoint),
+        readiness: by.warming.length > 0 ? "warming" : "ready",
+      };
+}
+
+/**
  * A running service with an unmet goal cannot be resumed in place.
  *
  * The JSON message keeps its inline restart command. Text output shows the
@@ -542,7 +602,7 @@ export async function answerNativeAlreadyRunning(opts: {
       scope: observed.scope,
       includeReadiness: true,
     });
-    const postState = classifyNativeAlreadyRunning(afterWake);
+    const postState = classifyPostWake(afterWake);
     if (postState.kind === "partial") {
       if (postState.resumable) {
         return null;

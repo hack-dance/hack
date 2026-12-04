@@ -25,6 +25,7 @@ import {
 import {
   answerNativeAlreadyRunning,
   classifyNativeAlreadyRunning,
+  classifyPostWake,
 } from "../src/commands/native-up-already-running.ts";
 import type { ProjectContext } from "../src/lib/project.ts";
 import { expectClosedRefusal } from "./helpers/closed-refusal.ts";
@@ -579,4 +580,90 @@ test("startNativeProject foreground path wakes a sleeping run when retained pref
     ["graph", "inspect", "--run-id", run.run, "--json"],
     ["graph", "wake", "--run-id", run.run, "--json"],
   ]);
+});
+
+test("classifyPostWake treats running services with stale pause-window healthchecks as warming and fails genuinely stopped/paused services", () => {
+  const afterStaleHealth = classifyPostWake({
+    backend: "native",
+    status: "observed",
+    run: run.run,
+    phase: "ready-observed",
+    items: [
+      {
+        service: "web",
+        container: containerId,
+        phase: "started",
+        state: "running",
+        health: "healthy",
+        exitCode: null,
+        readiness: "started",
+      },
+      {
+        service: "db",
+        container: "1".repeat(64),
+        phase: "started",
+        state: "running",
+        health: "unhealthy",
+        exitCode: null,
+        readiness: "healthy",
+      },
+      {
+        service: "cache",
+        container: "2".repeat(64),
+        phase: "started",
+        state: "running",
+        health: "starting",
+        exitCode: null,
+        readiness: "healthy",
+      },
+      {
+        service: "migrate",
+        container: "3".repeat(64),
+        phase: "started",
+        state: "exited",
+        health: null,
+        exitCode: 0,
+        readiness: "completed",
+      },
+    ],
+  });
+  expect(afterStaleHealth).toEqual({
+    kind: "running",
+    started: ["web"],
+    completed: ["migrate"],
+    warming: ["cache", "db"],
+    readiness: "warming",
+  });
+
+  const stillPaused = classifyPostWake({
+    backend: "native",
+    status: "observed",
+    run: run.run,
+    phase: "ready-observed",
+    items: [
+      {
+        service: "web",
+        container: containerId,
+        phase: "started",
+        state: "running",
+        health: null,
+        exitCode: null,
+        readiness: "started",
+      },
+      {
+        service: "db",
+        container: "1".repeat(64),
+        phase: "started",
+        state: "paused",
+        health: "unhealthy",
+        exitCode: null,
+        readiness: "healthy",
+      },
+    ],
+  });
+  expect(stillPaused).toEqual({
+    kind: "partial",
+    down: ["db"],
+    resumable: false,
+  });
 });

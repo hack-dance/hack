@@ -49,8 +49,12 @@ pub(in crate::provider) use stop::with_test_stop_socket;
 
 const MAX_BODY: u64 = 4 * 1024 * 1024;
 const ENGINE_CACHE_CAPACITY: usize = 8;
-const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 8;
-const ENGINE_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Disable HTTP keep-alive socket reuse across cached requests: `Client` uses
+/// `retry::never()` so a half-closed UDS connection dropped by `dockerd` or
+/// the VM relay would fail the next request instead of reconnecting. Caching
+/// `Client` still reuses its Tokio runtime and skips `GET /version` via
+/// cached `EngineInfo`, while dialing a fresh local AF_UNIX socket costs ~30 µs.
+const ENGINE_POOL_MAX_IDLE_PER_HOST: usize = 0;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct EngineCacheKey {
@@ -168,7 +172,6 @@ fn build_uds_client(socket: &Path, timeout: Duration) -> Result<Client, Candidat
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(3))
         .pool_max_idle_per_host(ENGINE_POOL_MAX_IDLE_PER_HOST)
-        .pool_idle_timeout(ENGINE_POOL_IDLE_TIMEOUT)
         .build()
         .map_err(|_| failure("Cannot initialize the private engine transport."))
 }

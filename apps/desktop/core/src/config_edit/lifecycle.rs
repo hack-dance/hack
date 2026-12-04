@@ -908,7 +908,10 @@ pub fn move_to(
             map.remove(key);
         }
     }
-    if doc == DocKind::Legacy && target == Stage::KeepsRunning {
+    // `persistent` only means anything in `up.before`: elsewhere the CLI
+    // waits for the command to exit. Moving there makes it run once, and
+    // the row says so; legacy processes don't take the key at all.
+    if doc == DocKind::Legacy && target != Stage::BeforeStart {
         map.remove("persistent");
     }
     let remove = delete(step)?;
@@ -1397,6 +1400,24 @@ mod tests {
         // A native bare string isn't a native step: Source only.
         let native = r#"{"schema_version": 1, "host": {"up": {"before": ["echo hi"]}}}"#;
         assert!(read(&root(native), DocKind::Native)[0].read_only.is_some());
+    }
+
+    #[test]
+    fn a_persistent_hook_moved_out_of_before_start_runs_once() {
+        let text = r#"{"lifecycle": {"up": {"before": [{"name": "queue", "command": "bun run queue", "persistent": true}]}}}"#;
+        let tree = root(text);
+        let steps = read(&tree, DocKind::Legacy);
+        assert!(steps[0].keeps_running);
+        let (ops, _) = move_to(&tree, &steps[0], Stage::AfterStart, DocKind::Legacy, &[]).unwrap();
+        let moved = json::parse(&apply(text, &ops)).unwrap();
+        let after = read(&moved, DocKind::Legacy);
+        assert_eq!(after[0].stage, Stage::AfterStart);
+        assert!(!after[0].keeps_running);
+        assert!(
+            moved.to_value()["lifecycle"]["up"]["after"][0]
+                .get("persistent")
+                .is_none()
+        );
     }
 
     #[test]

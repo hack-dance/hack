@@ -65,6 +65,20 @@ impl Configuration {
 }
 
 impl HackApp {
+    /// Machine › Global config, on its first option (`sessions.mux`): the
+    /// link from a project setting that overrides it.
+    pub(crate) fn open_global_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.configuration.global = true;
+        self.configuration.field = 0;
+        self.pane = Pane::Configuration;
+        self.user_navigated();
+        self.load_configuration(window, cx);
+    }
+
     pub(crate) fn open_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Configuration;
         self.user_navigated();

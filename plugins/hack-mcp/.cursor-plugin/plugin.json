@@ -5,7 +5,7 @@
   "author": {
     "name": "Hack Dance LLC"
   },
-  "homepage": "https://github.com/hack-dance/hack",
+  "homepage": "https://hack.foo",
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "developer-tools", "agents", "mcp"],

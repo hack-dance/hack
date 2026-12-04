@@ -6,7 +6,7 @@
     "name": "Hack Dance LLC",
     "url": "https://github.com/hack-dance"
   },
-  "homepage": "https://github.com/hack-dance/hack",
+  "homepage": "https://hack.foo",
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "developer-tools", "agents", "mcp"],
@@ -17,9 +17,14 @@
     "developerName": "Hack Dance LLC",
     "category": "Developer Tools",
     "capabilities": ["MCP tools"],
-    "websiteURL": "https://github.com/hack-dance/hack",
+    "websiteURL": "https://hack.foo",
     "defaultPrompt": ["List my Hack projects and their status."],
-    "brandColor": "#FF5C35"
+    "brandColor": "#111111",
+    "brandColorDark": "#F4F4F4",
+    "composerIcon": "./assets/logo.svg",
+    "composerIconDark": "./assets/logo-dark.svg",
+    "logo": "./assets/logo.svg",
+    "logoDark": "./assets/logo-dark.svg"
   },
   "mcpServers": "./.mcp.json"
 }

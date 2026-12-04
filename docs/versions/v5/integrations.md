@@ -29,23 +29,27 @@ server.
 | hack-remote | Prepare a project on another host or in a cloud environment |
 | hack-feedback | Report a Hack problem with redacted evidence |
 
-Install it from this repository's marketplace:
+Install it from this repository's marketplace (pin `next` while v5 lives on the
+`next` branch):
 
 ```sh
 # Codex
-codex plugin marketplace add hack-dance/hack
+codex plugin marketplace add hack-dance/hack --ref next
 codex plugin add hack@hack-dance
 
 # Claude Code
-claude plugin marketplace add hack-dance/hack --sparse .claude-plugin plugins/hack plugins/hack-mcp
+claude plugin marketplace add hack-dance/hack#next --sparse .claude-plugin plugins/hack plugins/hack-mcp
 claude plugin install hack@hack-dance
 ```
 
-In Cursor, install Hack from Customize. The plugin runs whichever `hack` is on
-the client's PATH; installing it does not switch to `hack-next`. The
+In Cursor, install Hack from Customize or register the marketplace with
+`cursor-agent plugin marketplace add https://github.com/hack-dance/hack --git-ref next`.
+The plugin runs whichever `hack` is on the client's PATH; installing it does not
+switch to `hack-next`. See [Install the Hack plugin](guides/install-plugin.md)
+for copy-paste per-client install commands and the
 [plugin README](https://github.com/hack-dance/hack/blob/4e51bc3f8119e154f49e040e606b6ed7f727d6d3/plugins/hack/README.md)
-has per-client notes. A plugin registered in a client is not proof that it loaded;
-check the client's plugin list.
+for package layout notes. A plugin registered in a client is not proof that it
+loaded; check the client's plugin list.
 
 ## The separate `hack-mcp` plugin
 

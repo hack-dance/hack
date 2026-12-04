@@ -1,9 +1,17 @@
 # What works and known limits
 
+## Commands on native
+
 See the [native command table](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#commands-on-native)
-for supported commands, refusal codes and the Compose capabilities that remain
-unavailable on native. `hack config adopt` requires Compose even with
-`--dry-run`. On native it refuses with `E_NATIVE_PROJECT_UNSUPPORTED`.
+for supported commands and refusal codes. `hack config adopt` requires Compose
+even with `--dry-run`. On native it refuses with `E_NATIVE_PROJECT_UNSUPPORTED`.
+
+## Compose features that stay on Compose
+
+See the [Compose feature limits](https://github.com/hack-dance/hack/blob/next/docs/native/limits.md#compose-features-that-stay-on-compose)
+in the full table for the Compose capabilities that remain unavailable on native.
+
+## Other limits
 
 Projects the pool was started with can run together. If a running pool does
 not share a project root, `hack up` restarts the pool to add it when nothing uses

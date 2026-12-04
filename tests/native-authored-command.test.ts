@@ -1,5 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
@@ -18,6 +25,7 @@ import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
   nativeAuthoredCommandFailure,
+  nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
 } from "../src/lib/native-authored-command.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
@@ -1059,6 +1067,46 @@ macTest(
   }
 );
 
+macTest(
+  "native.startTimeoutSeconds is the start budget unless HACK_COMPOSE_STARTUP_TIMEOUT_MS is set, and over 300 s refuses before the owner",
+  async () => {
+    const budget = async (
+      seconds: number,
+      env: Readonly<Record<string, string | undefined>>
+    ) => {
+      const selected = await fixture();
+      await writeFile(
+        join(selected.root, ".hack/hack.project.json"),
+        JSON.stringify({
+          schema_version: 1,
+          name: "fixture",
+          native: { startTimeoutSeconds: seconds },
+          services: { web: { image: `sha256:${"a".repeat(64)}` } },
+        })
+      );
+      let observed: number | undefined;
+      await tryNativeAuthoredCommand({
+        ...selected,
+        env: { ...selected.env, ...env },
+        serve: (startup) => {
+          observed = startup.startupTimeoutMs;
+          return Promise.resolve(0);
+        },
+      });
+      return observed;
+    };
+    expect(
+      await budget(120, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: undefined })
+    ).toBe(120_000);
+    expect(await budget(450, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: "1500" })).toBe(
+      1500
+    );
+    await expect(
+      budget(450, { HACK_COMPOSE_STARTUP_TIMEOUT_MS: undefined })
+    ).rejects.toThrow("supports at most 300 seconds");
+  }
+);
+
 macTest("unscoped command does not infer a Git branch", async () => {
   const selected = await fixture();
   expect(
@@ -1903,5 +1951,22 @@ test("HACK-2823: a stop refused over an interrupted recovery names down --recove
     } else {
       process.env.HACK_CANDIDATE_ENTRYPOINT = previous;
     }
+  }
+});
+
+test("HACK-2909: only a start that started and reserved nothing is a detached pre-VM refusal", () => {
+  const started = (outcome: NativeAuthoredProjectStartError["outcome"]) =>
+    nativeAuthoredStartStartedNothing(
+      new NativeAuthoredProjectStartError({
+        outcome,
+        canceled: false,
+        stage: "native-plan",
+        nativeCode: "native_graph_subset",
+      })
+    );
+  expect(started("not-started")).toBe(true);
+  // Unknown or retained outcomes keep "startup was not confirmed".
+  for (const outcome of ["retained", "removed", "unreserved"] as const) {
+    expect(started(outcome)).toBe(false);
   }
 });

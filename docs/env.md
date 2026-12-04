@@ -209,6 +209,32 @@ values:
 
 Plaintext values are written as scalars. Secret values are written as `{ secure: ... }`.
 
+A layer that holds secrets written under a v2 project key has `version: 2` and an
+`id`:
+
+```yaml
+version: 2
+environment: default
+secretsprovider: project_key
+id: 3q2-7wAAAAAAAAAAAAAAAA
+values:
+  api:
+    SERVICE_TOKEN:
+      secure: v2:...
+```
+
+- Hack adds `version: 2` and a random `id` in the same write that stores the
+  layer's first v2 secret. Keep both lines; each v2 secret in the file is bound to
+  that `id`. A layer that has never held a v2 secret stays `version: 1`; one that
+  has keeps `version: 2` and its `id` after its last secret is removed.
+- A v2 secret opens only where it was written: the same layer file (by file name),
+  scope and variable name. Copy it to another variable, scope or layer, in this
+  project or another, and it does not open. Copying a whole layer file into a
+  project that uses the same key and the same file name is not prevented. Renaming a layer file has the same effect; rename it back,
+  or set the secrets again.
+- Hack v4 does not read `version: 2` layers. Everyone who shares the project
+  needs this version. See [Keys and formats](#keys-and-formats).
+
 ## Merge rules
 
 Hack resolves env in this order:
@@ -576,7 +602,7 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack host exec` | `--env`, `--scope`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
 | `hack host shell` | `--env`, `--scope`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
 | `hack config show` | `--env` | Reads the selected Compose checkout's layers and winning values. Secrets are shown as markers. | Rerun to read current files. | Compose projects. Requires `--json`. No runtime required. |
-| `hack config validate` | `--env` | Checks a Compose patch on stdin against the selected layers without decrypting env secrets. Patch mode requires `--json` and omits `--file`, `--profile` and `--domain`. | Not needed. | Native validation with `--env` resolves the selection without reading managed env documents. It requires an authored project and cannot be combined with `--file`. |
+| `hack config validate` | `--env` | Checks a Compose patch on stdin against the selected layers without decrypting env secrets. Patch mode requires `--stdin` and `--json` and omits `--file`, `--profile` and `--domain`. | Not needed. | Native validation with `--env` resolves the selection without reading managed env documents. It requires an authored project and cannot be combined with `--file`. |
 | `hack config apply` | `--env` | Checks and writes the Compose patch against the selected layers. | Env edits take effect the next time services start. | Compose projects. Requires `--json` and a patch on stdin. Does not restart services. |
 | `hack config plan` | `--env` | Per invocation; metadata only (names, scopes, secret flags), never decrypted. | Not needed. | Authored native projects only. |
 | `hack project target` | `--env`, `--service` | Per invocation, read-only; reports the overlay selection (explicit, project default or base) without reading env files or values. | Not needed. | Selection only: overlay existence is not checked; no runtime required. |
@@ -1228,6 +1254,29 @@ Secret values in the YAML files are encrypted with the project key.
 The [env and secrets threat model](security/env-secrets-threat-model.md) lists what
 this protects against and the gaps that are still open.
 
+### Keys and formats
+
+A project is on one key, and the key's format decides the format of its secrets.
+
+| Key text | Secrets | Layers with secrets |
+| --- | --- | --- |
+| `hack-env-key-v2:` followed by 43 base64url characters | `v2:` values, each bound to its layer file, scope and variable name | `version: 2` with an `id` |
+| anything else (a legacy key) | `v1:` values, not bound to where they live | `version: 1` |
+
+- The first key Hack creates for a project is a v2 key. `hack doctor` reports the
+  format of the key in use.
+- An existing project keeps its legacy key and its `v1:` values. Nothing converts
+  them yet; a `hack env rotate` command that moves a project to a v2 key is
+  planned.
+- The two do not mix. A v2 key does not open `v1:` values and a legacy key does
+  not open `v2:` values, so swapping one key for the other makes every secret
+  fail with the same error as a wrong key.
+- The v4 env migration still creates a legacy key, so a project it converts stays
+  readable by the v4 CLIs of the people who share it.
+- With a v2 key, each secret is encrypted under its own one-use key, derived with
+  HKDF-SHA-512 from the project key and a fresh random salt. See the
+  [env security decision](security/env-secrets.md).
+
 Default behavior:
 
 - generate `.hack.secret.key` the first time you add a secret
@@ -1325,6 +1374,7 @@ it cannot spell portably as `<unprintable-path>/.hack.secret.key`.
 | `env-key-wrong-owner` | warn | the file is not owned by the current user |
 | `env-key-wrong-length` | warn | shorter than the 43-character base64url form of a 256-bit key, or empty |
 | `env-key-low-entropy` | warn | long enough but repetitive (estimated under 128 bits) |
+| `env-key-malformed-v2` | error | the text starts with `hack-env-key-v2:` but is not a complete v2 key; restore the key file |
 | `env-key-unignored` | warn | the checkout-local key is not ignored by git, so `git status` offers it for commit (for example after `git init` in a directory whose root `.gitignore` entry was removed); suggests adding it to the root `.gitignore` |
 | `env-key-symlink` | error | the key path is a symlink; Hack refuses symlinked keys |
 | `env-key-not-regular` | error | the key path is a directory or another non-file entry |
@@ -1332,8 +1382,14 @@ it cannot spell portably as `<unprintable-path>/.hack.secret.key`.
 | `env-key-tracked` | error | a file named `.hack.secret.key` is tracked by git at any depth |
 | `env-key-public-path` | error | a key copy sits directly in `public/`, `static/`, `dist/`, `build/`, `out/`, `www/`, `_site/`, `.next/` or `.output/`, at the project root or in a nested package such as `apps/web/public/` |
 
-Hack derives the AES-256-GCM key by hashing the key text with SHA-256, so key
-strength is the entropy of that text. Generated keys are 32 random bytes in base64url.
+The check also reports the key format: `v2`, `legacy`, or `legacy text` for any
+other text. The length and entropy codes apply to legacy keys only.
+The format describes the text; it is not a measure of how random the key is.
+
+For a legacy key, Hack derives the AES-256-GCM key by hashing the key text with
+SHA-256, so key strength is the entropy of that text. Legacy generated keys are 32
+random bytes in base64url. A v2 key is 32 random bytes behind the `hack-env-key-v2:`
+prefix and is used only to derive one-use keys.
 For a weak, tracked or published key, rotation is required. Preserve a private,
 recoverable copy of the old key and encrypted inputs before changing either.
 Recover each selected secret with the old key, then re-add it with the new key
@@ -1349,8 +1405,9 @@ That makes this model usable in CI and portable container images without committ
 
 Published container paths:
 
-- slim managed-container base: `hackdance/hack:slim` — the supported CI / managed-container story
-- `hackdance/hack:latest` is the image for the unsupported remote surface; do not use it
+- v5 runtime base (Hack + Docker CLI + Compose v2, plain image with no daemon or gateway entrypoint): `ghcr.io/hack-dance/hack:next` / `hackdance/hack:next` during v5 prereleases (moves to `:latest` when v5.0.0 ships; until then `:latest` still points to the legacy v4 remote image — do not use v4 `:latest` for v5)
+- v5 slim managed-container base (env and host commands without Docker): `ghcr.io/hack-dance/hack:next-slim` / `hackdance/hack:next-slim` during v5 prereleases (`:slim` on stable)
+- Dev Container Feature (for existing dev container base images): `ghcr.io/hack-dance/hack/features/hack:1`
 
 Inject `HACK_ENV_SECRET_KEY` from the runtime or secret manager instead of copying
 `.hack.secret.key` into the image.
@@ -1801,7 +1858,9 @@ Some older surfaces are still compatibility-oriented:
   transaction. Keep the previous key until recovery has been verified. The v1 store
   envelope and legacy `v1:` values authenticate no associated data: they are not
   bound to a path, project or variable name beyond the scoped key inside the
-  encrypted store plaintext
+  encrypted store plaintext. Project env values written under a v2 key are bound
+  to their layer file, scope and variable name (see
+  [Keys and formats](#keys-and-formats))
 - the daemon env GET response identifies the format. For YAML projects it returns names, scopes, encryption flags and availability without decrypting or presenting legacy state. Legacy projects keep the dotenv-shaped metadata response. Legacy set/unset mutations refuse YAML projects until those endpoints use canonical YAML mutation helpers; use the CLI instead.
 - legacy daemon unset reports HTTP 500 with `secret_delete_unconfirmed` and `secretDeleted: null` if backend deletion throws, including an unknown outcome. It preserves `dotenvChanged` for the completed dotenv update; this operation is not atomic across both stores. A failure does not confirm that a backend value is absent.
 

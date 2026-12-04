@@ -87,6 +87,8 @@ pub enum Glyph {
     /// The Files panel toggle (a right-hand panel).
     Sidebar,
     Filter,
+    /// Machine: Global config.
+    Sliders,
     Wrap,
     Braces,
     ListFilter,
@@ -160,6 +162,7 @@ impl Glyph {
             Self::Server => "icons/server.svg",
             Self::Ellipsis => "icons/ellipsis.svg",
             Self::Info => "icons/info.svg",
+            Self::Sliders => "icons/sliders-horizontal.svg",
         }
     }
 }
@@ -221,6 +224,7 @@ icon_assets!(
         FileText,
         Server,
         Info,
+        SlidersHorizontal,
     ]
 );
 
@@ -283,6 +287,7 @@ mod tests {
             Glyph::Folder,
             Glyph::CircleAlert,
             Glyph::Info,
+            Glyph::Sliders,
             Glyph::WifiOff,
             Glyph::Minus,
             Glyph::Power,

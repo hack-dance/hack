@@ -961,6 +961,7 @@ fn details(app: &HackApp, step: Step, ui: &Ui, cx: &mut Context<HackApp>) -> Div
             );
             for check in &card.checks {
                 let state = match check.status {
+                    _ if check.not_checked => "Not checked",
                     Status::Passed => "Passed",
                     Status::NeedsAttention => "Needs attention",
                     Status::Unknown => "Couldn't check",

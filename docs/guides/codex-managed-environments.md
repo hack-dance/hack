@@ -90,10 +90,13 @@ Resolve lockfile failures instead of silently running an unlocked install. Keep
 the same rule in maintenance scripts and when a new branch changes dependencies.
 
 Container systems that accept a custom base image can use a reviewed, pinned digest
-of `hackdance/hack:slim` or `ghcr.io/hack-dance/hack:slim`, then add project-specific
-tools. Do not assume that an arbitrary managed cloud environment accepts a custom
-image. The slim image includes Hack and Bun; it does not provide every language or
-application dependency.
+of `ghcr.io/hack-dance/hack:next-slim` or `hackdance/hack:next-slim` during v5
+prereleases (`:slim` once v5.0.0 ships), then add project-specific tools. Do not
+assume that an arbitrary managed cloud environment accepts a custom image. The
+slim image includes Hack and Bun without Docker; it does not provide every
+language or application dependency. If the environment does provide a reachable
+Docker Engine, use the plain v5 runtime image (`ghcr.io/hack-dance/hack:next` /
+`hackdance/hack:next`, `:latest` at v5.0.0) instead.
 
 ## Inject the project key for the correct lifetime
 

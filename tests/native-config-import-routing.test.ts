@@ -10,7 +10,10 @@ import {
   mapLegacyNativeRetainedSourceBind,
   mapLegacyNativeStorageAdoption,
 } from "../src/lib/native-config-import-plan.ts";
-import { mapLegacyComposeRouting } from "../src/lib/native-config-import-routing.ts";
+import {
+  legacyFoldedRoutingCandidate,
+  mapLegacyComposeRouting,
+} from "../src/lib/native-config-import-routing.ts";
 
 const CANARY = "private-route-source-canary";
 function fixture() {
@@ -125,10 +128,9 @@ test("v14 preserves the literal legacy host, existing alias, open preference and
   const planned = planLegacyComposeRetainedRoutingAdoption(source);
   expect(mapped.report.complete).toBe(true);
   expect(mapped.candidate).toMatchObject({
+    dev_host: "original.hack.local",
+    oauth: { enabled: true, tld: "gy" },
     routes: {
-      origin: "https://original.hack.local",
-      aliases: { oauth: { origin: "https://original.hack.gy" } },
-      oauth_alias: "oauth",
       http: { web: { service: "web", port: 3000, hostname: "project" } },
     },
     open: { prefer: "alias" },
@@ -165,8 +167,8 @@ test("custom existing hosts keep their exact primary origin without inventing an
   const mapped = mapLegacyComposeRouting({ config: selected, compose });
   expect(mapped?.intent.aliasHost).toBeNull();
   expect(mapped?.intent.openOrigin).toBe("https://app.example.test");
+  expect(mapped?.candidate.dev_host).toBe("app.example.test");
   expect(mapped?.candidate.routes).toEqual({
-    origin: "https://app.example.test",
     http: { web: { service: "web", port: 3000, hostname: "project" } },
   });
   expect(
@@ -349,4 +351,75 @@ test("private non-enumerable preparation bytes reach the exact routing mapper", 
   expect(
     planLegacyComposeRetainedRoutingAdoption(privateSource).intent
   ).toEqual(planLegacyComposeRetainedRoutingAdoption(source).intent);
+});
+
+// Bytes the retained-routing mapper produced before HACK-2854, as saved in a
+// prepared generation's candidate.json. The fold must reproduce them exactly
+// so a generation prepared by an earlier CLI keeps matching.
+const SAVED_BEFORE_HACK_2854 = [
+  '{"schema_version":1,"name":"fixture","worktree":{"auto_branch":false,"inherit_local":false},"services":{"db":{"image":"db:1","mounts":[{"storage":"data","target":"/data","access":"read-write"}]},"web":{"image":"web:1"}},"routes":{"origin":"https://original.hack.local","aliases":{"oauth":{"origin":"https://original.hack.gy"}},"oauth_alias":"oauth","http":{"web":{"service":"web","port":3000,"hostname":"project"}}},"open":{"prefer":"alias"},"storage":{"data":{"kind":"persistent","scope":"worktree"}}}',
+  '{"schema_version":1,"name":"fixture","worktree":{"auto_branch":false},"services":{"db":{"image":"db:1","mounts":[{"storage":"data","target":"/data","access":"read-write"}]},"web":{"image":"web:1"}},"routes":{"origin":"https://original.hack","http":{"web":{"service":"web","port":3000,"hostname":"project"}}},"open":{"prefer":"auto"},"storage":{"data":{"kind":"persistent","scope":"worktree"}}}',
+  '{"schema_version":1,"name":"fixture","services":{"db":{"image":"db:1","mounts":[{"storage":"data","target":"/data","access":"read-write"}]},"web":{"image":"web:1"}},"routes":{"origin":"https://app.example.test","http":{"web":{"service":"web","port":3000,"hostname":"project"}}},"open":{"prefer":"dev"},"storage":{"data":{"kind":"persistent","scope":"worktree"}}}',
+];
+test("the folded shape reproduces candidates saved before dev_host and oauth kept their own keys", () => {
+  const cases = [
+    [
+      {
+        name: "fixture",
+        dev_host: "original.hack.local",
+        oauth: { enabled: true },
+        open: { prefer: "alias" },
+        worktree: { auto_branch: false, inherit_local: false },
+      },
+      "original.hack.local,original.hack.gy",
+    ],
+    [
+      {
+        name: "fixture",
+        dev_host: "original.hack",
+        oauth: { enabled: false, tld: "dev" },
+        worktree: { auto_branch: false },
+      },
+      "original.hack",
+    ],
+    [
+      {
+        name: "fixture",
+        dev_host: "app.example.test",
+        open: { prefer: "dev" },
+      },
+      "app.example.test",
+    ],
+  ] as const;
+  cases.forEach(([config, caddy], index) => {
+    const compose = {
+      name: "fixture",
+      networks: { "hack-dev": { external: true } },
+      services: {
+        db: { image: "db:1", volumes: ["data:/data"] },
+        web: {
+          image: "web:1",
+          networks: ["default", "hack-dev"],
+          labels: {
+            caddy,
+            "caddy.reverse_proxy": "{{upstreams 3000}}",
+            "caddy.tls": "internal",
+          },
+        },
+      },
+      volumes: { data: {} },
+    };
+    const candidate = mapLegacyNativeRetainedRouting(
+      inputs(config, compose)
+    ).candidate;
+    const saved = SAVED_BEFORE_HACK_2854[index];
+    if (!(candidate && saved)) {
+      throw new Error("expected a retained-routing candidate");
+    }
+    expect(JSON.stringify(legacyFoldedRoutingCandidate(candidate))).toBe(saved);
+    expect(JSON.stringify(candidate)).not.toBe(saved);
+  });
+  expect(
+    legacyFoldedRoutingCandidate({ routes: { origin: "https://a.hack" } })
+  ).toBeUndefined();
 });

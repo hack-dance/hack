@@ -200,6 +200,24 @@ impl ExecutionContext {
         }
         Self::from_values(&values)
     }
+    /// The global config file the CLI reads and writes
+    /// (`resolveGlobalConfigPath`): `HACK_GLOBAL_CONFIG_PATH` as given, else
+    /// `hack.config.json` in the Hack home (`HACK_HOME`, else `~/.hack`).
+    /// Both overrides were checked absolute when the context was built.
+    pub fn global_config_path(&self) -> PathBuf {
+        if let Some(path) = self.value("HACK_GLOBAL_CONFIG_PATH") {
+            return PathBuf::from(path);
+        }
+        self.hack_home().join("hack.config.json")
+    }
+    /// The Hack home the CLI uses with this context: `HACK_HOME`, else
+    /// `~/.hack`.
+    pub fn hack_home(&self) -> PathBuf {
+        self.value("HACK_HOME").map_or_else(
+            || Path::new(self.value("HOME").unwrap_or("/")).join(".hack"),
+            PathBuf::from,
+        )
+    }
     pub fn value(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
@@ -249,6 +267,34 @@ impl ExecutionContext {
             runner = runner.with_env(k, v);
         }
         Ok(runner)
+    }
+}
+/// The global config file of the CLI that reported `socket` (its
+/// `hack daemon status --json` `socket_path`, `<home>/daemon/hackd.sock`).
+/// When that home is the one `context` gives, the context's rule applies
+/// (including `HACK_GLOBAL_CONFIG_PATH`). When the CLI's launcher chose
+/// another home, it also dropped that override (`scripts/installer/
+/// channel.ts`), so the file is the one in that home. A socket that isn't
+/// `<home>/daemon/hackd.sock` names no home: `None`.
+pub fn global_config_path_for(
+    context: &ExecutionContext,
+    socket: Option<&Path>,
+) -> Option<PathBuf> {
+    let Some(socket) = socket else {
+        return Some(context.global_config_path());
+    };
+    let daemon = socket.parent()?;
+    if !socket.is_absolute()
+        || socket.file_name()? != "hackd.sock"
+        || daemon.file_name()? != "daemon"
+    {
+        return None;
+    }
+    let home = normalized(daemon.parent()?);
+    if home == context.hack_home() {
+        Some(context.global_config_path())
+    } else {
+        Some(home.join("hack.config.json"))
     }
 }
 fn normalized(path: &Path) -> PathBuf {

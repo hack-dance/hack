@@ -34,6 +34,7 @@ import {
   NativeRuntimeRequestError,
   type NativeRuntimeSelection,
 } from "./native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "./native-runtime-setup-state.ts";
 
 const SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const CONTAINER = /^[a-f0-9]{64}$/;
@@ -78,6 +79,8 @@ function runtimeNotRunning(): HackCliError {
  */
 export type NativeProjectPsStatus =
   | "not_started"
+  /** `hack native setup` has not run for this Hack home (HACK-2883). */
+  | "runtime_not_set_up"
   | "pending"
   | "runtime_not_running"
   | "runtime_busy"
@@ -442,6 +445,28 @@ function ownerJournalChanged(owner: unknown): boolean {
   );
 }
 
+/** Before hack native setup nothing can have run (HACK-2883). */
+async function nativeRuntimeNotSetUpPs(
+  opts: Options
+): Promise<NativeProjectPsResult | null> {
+  if (
+    !(await nativeRuntimeFirstRun({
+      home: opts.scope.nativeHome,
+      projectRoot: opts.scope.projectRoot,
+      projectDir: opts.scope.projectDir,
+    }))
+  ) {
+    return null;
+  }
+  return {
+    backend: "native",
+    status: "runtime_not_set_up",
+    run: null,
+    phase: null,
+    items: [],
+  };
+}
+
 export async function nativeProjectPs(
   opts: Options
 ): Promise<NativeProjectPsResult> {
@@ -539,6 +564,10 @@ function liveReadiness(phase: string): "warming" | "ready" | undefined {
 export async function nativeStartupProjectPs(
   opts: Options
 ): Promise<NativeProjectPsResult | null> {
+  const notSetUp = await nativeRuntimeNotSetUpPs(opts);
+  if (notSetUp) {
+    return notSetUp;
+  }
   const startup = await loadNativeStartupRun(opts.scope);
   if (!startup) {
     return null;

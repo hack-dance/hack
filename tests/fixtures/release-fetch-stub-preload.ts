@@ -32,6 +32,8 @@ const stubFetch = async (input: unknown): Promise<Response> => {
       {
         name: `hack-${VERSION}-${targetSuffix()}.tar.gz`,
         browser_download_url: "https://release-fetch-stub.invalid/hack.tar.gz",
+        // A real release record carries the digest; update refuses without one.
+        digest: `sha256:${"0".repeat(64)}`,
       },
     ],
   });

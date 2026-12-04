@@ -121,7 +121,8 @@ test("resolveProjectMeta downgrades malformed modern env config to metadata pars
   );
   await writeFile(
     resolve(projectDir, "hack.env.default.yaml"),
-    "version: 2\nenvironment: default\nsecretsprovider: project_key\nvalues: {}\n"
+    // Version 2 is a real layer format; 3 is the unknown one.
+    "version: 3\nenvironment: default\nsecretsprovider: project_key\nvalues: {}\n"
   );
 
   const meta = await resolveProjectMeta({
@@ -134,7 +135,7 @@ test("resolveProjectMeta downgrades malformed modern env config to metadata pars
   expect(meta.env.contractExists).toBe(true);
   expect(meta.env.contractPath).toEndWith(".hack/hack.env.default.yaml");
   expect(meta.env.contractParseError).toContain(
-    "Env config version must be 1."
+    "Env config version must be 1 or 2."
   );
   expect(meta.env.vars).toEqual([]);
   expect(meta.env.missingRequired).toEqual([]);

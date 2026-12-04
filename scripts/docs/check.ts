@@ -2,12 +2,22 @@ import { resolve } from "node:path";
 import { agentCompatibilityCommands, curateCliReference } from "./curate-cli";
 import { assertPinnedInstallers } from "./installer-pin";
 import {
+  documentMarkdownRoute,
+  documentMarkdownUrl,
+  extractHackFooUrls,
+  extractMarkdownHeadingSlugs,
+  extractMarkdownLinkTargets,
+  rewriteMarkdownExportLinks,
+  rewriteMarkdownExportTarget,
+} from "./llms";
+import {
   pinnedBootstrapText,
   prepare,
   publishedTerminology,
   repositoryRoot,
   resolveEditorialSource,
   resolvePublicSource,
+  rewriteLinks,
   rewriteTarget,
 } from "./prepare";
 import { readmeDiagrams } from "./readme-diagrams";
@@ -676,3 +686,360 @@ for (const file of [
   );
 }
 console.log("Python/next.1 recipe negative controls and full exports passed.");
+
+// Raw Markdown export link rewriting: end-to-end across both prepare.ts and
+// llms.ts passes, covering query strings, relative source links with queries,
+// angle-bracket destinations, autolinks, multiline destinations, single/multiline
+// inline code spans, top-level and blockquoted code fences, and wrapped links.
+for (const [input, expected] of [
+  ["/docs/v5", "https://hack.foo/docs/v5.md"],
+  ["/docs/v5/core#commands", "https://hack.foo/docs/v5/core.md#commands"],
+  [
+    "/docs/v5/install?source=agent#setup",
+    "https://hack.foo/docs/v5/install.md?source=agent#setup",
+  ],
+  [
+    "https://hack.foo/docs/v5/native/start#prepare-the-runtime",
+    "https://hack.foo/docs/v5/native/start.md#prepare-the-runtime",
+  ],
+  ["/docs/v5/install.md", "https://hack.foo/docs/v5/install.md"],
+  ["/v5/llms.txt", "https://hack.foo/v5/llms.txt"],
+  ["/v5/llms-full.txt", "https://hack.foo/v5/llms-full.txt"],
+  ["https://github.com/hack-dance/hack", "https://github.com/hack-dance/hack"],
+  ["#local-section", "#local-section"],
+] as const) {
+  if (rewriteMarkdownExportTarget(input) !== expected) {
+    throw new Error(`Markdown export link rewrite failed: ${input}`);
+  }
+}
+const linkRewriteFixture = [
+  "See [Install](/docs/v5/install), [`hack up`](/docs/v5/getting-started),",
+  "[Docs root md](/docs/v5.md?source=agent),",
+  "[Install md](/docs/v5/install.md?source=agent),",
+  "[Install md slash](/docs/v5/install.md/?source=agent),",
+  "[Install slash](/docs/v5/install/#setup),",
+  "[core query](core.md?source=agent#commands),",
+  "[angle](</docs/v5/install?source=agent#setup>), <https://hack.foo/docs/v5/core>,",
+  "[Multiline](",
+  "  /docs/v5/install),",
+  "> [Quoted multiline](",
+  ">   /docs/v5/install),",
+  "[example](",
+  "",
+  "not-a-doc-page)",
+  "inline code `[literal](/docs/v5/install)` stays untouched,",
+  "multiline code `spans",
+  "[literal2](/docs/v5/install)` stay untouched, and [wrapped",
+  "guide](/docs/v5/guides/cloud-environments#linux).",
+  "[ref]: </docs/v5/upgrade>",
+  "```md",
+  "Keep [fenced](/docs/v5/install) untouched inside code fences.",
+  "```",
+  "> ```md",
+  "> Keep [quoted-fenced](/docs/v5/install) untouched inside blockquoted fences.",
+  "> ```",
+  "- ```md",
+  "  Keep [list-fenced](/docs/v5/install) untouched inside list fences.",
+  "  ```",
+  "- [After list fence](/docs/v5/install)",
+  "- ```md",
+  "  Keep [unclosed-list-fenced](/docs/v5/install) untouched.",
+  "",
+  "Outside [After unclosed list fence](/docs/v5/install)",
+  "- List paragraph",
+  "  continuation line",
+  "",
+  "  ```md",
+  "  Keep [list-para-unclosed](/docs/v5/install) untouched.",
+  "",
+  "Outside [After list para unclosed](/docs/v5/install)",
+].join("\n");
+const rewrittenFirstPass = rewriteLinks(linkRewriteFixture, source);
+const rewrittenFixture = rewriteMarkdownExportLinks(rewrittenFirstPass);
+for (const expectedSnippet of [
+  "[Install](https://hack.foo/docs/v5/install.md)",
+  "[`hack up`](https://hack.foo/docs/v5/getting-started.md)",
+  "[Docs root md](https://hack.foo/docs/v5.md?source=agent)",
+  "[Install md](https://hack.foo/docs/v5/install.md?source=agent)",
+  "[Install md slash](https://hack.foo/docs/v5/install.md?source=agent)",
+  "[Install slash](https://hack.foo/docs/v5/install.md#setup)",
+  "[core query](https://hack.foo/docs/v4/core.md?source=agent#commands)",
+  "[angle](<https://hack.foo/docs/v5/install.md?source=agent#setup>)",
+  "<https://hack.foo/docs/v5/core.md>",
+  "[Multiline](\n  https://hack.foo/docs/v5/install.md)",
+  "> [Quoted multiline](\n>   https://hack.foo/docs/v5/install.md)",
+  "[example](\n\nnot-a-doc-page)",
+  "inline code `[literal](/docs/v5/install)` stays untouched",
+  "multiline code `spans\n[literal2](/docs/v5/install)` stay untouched",
+  "guide](https://hack.foo/docs/v5/guides/cloud-environments.md#linux)",
+  "[ref]: <https://hack.foo/docs/v5/upgrade.md>",
+  "Keep [fenced](/docs/v5/install) untouched",
+  "> Keep [quoted-fenced](/docs/v5/install) untouched",
+  "  Keep [list-fenced](/docs/v5/install) untouched",
+  "- [After list fence](https://hack.foo/docs/v5/install.md)",
+  "  Keep [unclosed-list-fenced](/docs/v5/install) untouched.",
+  "Outside [After unclosed list fence](https://hack.foo/docs/v5/install.md)",
+  "  Keep [list-para-unclosed](/docs/v5/install) untouched.",
+  "Outside [After list para unclosed](https://hack.foo/docs/v5/install.md)",
+]) {
+  if (!rewrittenFixture.includes(expectedSnippet)) {
+    throw new Error(
+      `Markdown export link control failed; missing: ${expectedSnippet}`
+    );
+  }
+}
+
+// Heading slugger controls: underscore preservation, HTML entities, code inside
+// links, Setext headings, duplicate-with-numeric-suffix collisions, and custom [#id].
+const headingFixtureSlugs = extractMarkdownHeadingSlugs(
+  [
+    "# Top Title",
+    "",
+    "## A_B",
+    "",
+    "## A &amp; B",
+    "",
+    "## [`hack up`](/docs/v5/install)",
+    "",
+    "Setext Heading",
+    "===",
+    "",
+    "Setext Subheading",
+    "---",
+    "",
+    "---",
+    "",
+    "## Foo",
+    "## Foo 1",
+    "## Foo",
+    "## Bar",
+    "## Bar [#bar-1]",
+    "## Bar",
+    "## Custom Heading [#custom-anchor]",
+  ].join("\n")
+);
+for (const expectedSlug of [
+  "top-title",
+  "a_b",
+  "a--b",
+  "hack-up",
+  "setext-heading",
+  "setext-subheading",
+  "foo",
+  "foo-1",
+  "foo-2",
+  "bar",
+  "bar-1",
+  "custom-anchor",
+]) {
+  if (!headingFixtureSlugs.has(expectedSlug)) {
+    throw new Error(`Heading slugger control failed; missing: ${expectedSlug}`);
+  }
+}
+for (const forbiddenSlug of ["a-amp-b", "bar-2", "hack-updocsv5install"]) {
+  if (headingFixtureSlugs.has(forbiddenSlug)) {
+    throw new Error(
+      `Heading slugger control failed; unexpected slug emitted: ${forbiddenSlug}`
+    );
+  }
+}
+
+const publicRoot = resolve(repositoryRoot, "site/public");
+
+async function assertValidLlmsIndex(input: {
+  readonly version: "v4" | "v5";
+  readonly text: string;
+  readonly slugs: readonly string[];
+}): Promise<void> {
+  if (Buffer.byteLength(input.text, "utf8") > 25_000) {
+    throw new Error(`llms.txt too large for single fetch: ${input.version}`);
+  }
+  const requiredGroups =
+    input.version === "v5"
+      ? [
+          "Start here",
+          "Guides",
+          "Cloud environments",
+          "Recipes",
+          "Native",
+          "Reference",
+        ]
+      : ["Start here", "Guides", "Cloud environments", "Reference"];
+  for (const group of requiredGroups) {
+    if (!input.text.includes(`## ${group}\n`)) {
+      throw new Error(`Missing llms.txt group (${input.version}): ${group}`);
+    }
+  }
+  const urls = extractHackFooUrls(input.text);
+  if (urls.length === 0) {
+    throw new Error(`llms.txt has no URLs: ${input.version}`);
+  }
+  for (const rawUrl of urls) {
+    const pathname = new URL(rawUrl).pathname;
+    const diskPath = resolve(publicRoot, pathname.slice(1));
+    if (!(await Bun.file(diskPath).exists())) {
+      throw new Error(`Dead link in ${input.version}/llms.txt: ${rawUrl}`);
+    }
+  }
+  const listedDocUrls = new Set<string>();
+  for (const match of input.text.matchAll(
+    /^- \[[^\]]+\]\((https:\/\/hack\.foo\/docs\/[^)]+)\): (.+)$/gm
+  )) {
+    const url = match[1] ?? "";
+    const description = (match[2] ?? "").trim();
+    if (!description) {
+      throw new Error(`Empty llms.txt description for ${url}`);
+    }
+    if (listedDocUrls.has(url)) {
+      throw new Error(`Duplicate llms.txt entry: ${url}`);
+    }
+    listedDocUrls.add(url);
+  }
+  for (const slug of input.slugs) {
+    const expectedUrl = documentMarkdownUrl(input.version, slug);
+    if (!listedDocUrls.has(expectedUrl)) {
+      throw new Error(
+        `Page missing from ${input.version}/llms.txt: ${expectedUrl}`
+      );
+    }
+  }
+  if (listedDocUrls.size !== input.slugs.length) {
+    throw new Error(
+      `${input.version}/llms.txt listed ${listedDocUrls.size} doc URLs, expected ${input.slugs.length}`
+    );
+  }
+}
+
+const markdownContents = new Map<string, string>();
+const markdownHeadings = new Map<string, Set<string>>();
+let markdownTwinsChecked = 0;
+for (const version of ["v4", "v5"] as const) {
+  const manifest = versions[version];
+  const slugs = [
+    ...manifest.entries
+      .filter(
+        (entry) => !manifest.editorial.some((page) => page.slug === entry.slug)
+      )
+      .map((entry) => entry.slug),
+    ...manifest.editorial.map((page) => page.slug),
+  ];
+  for (const slug of slugs) {
+    const route = documentMarkdownRoute(version, slug);
+    const file = Bun.file(resolve(publicRoot, route.slice(1)));
+    if (!(await file.exists())) {
+      throw new Error(`Missing raw Markdown twin: ${route}`);
+    }
+    const text = await file.text();
+    if (!/^#\s+.+$/m.test(text)) {
+      throw new Error(`Raw Markdown twin missing H1 heading: ${route}`);
+    }
+    if (publishedTerminology(text) !== text) {
+      throw new Error(`Obsolete terminology in raw Markdown twin: ${route}`);
+    }
+    if (version === "v5") {
+      assertExplicitAgentContent(text);
+      assertNoObsoleteInstallRecipe(text);
+      assertPinnedInstallers({
+        text,
+        tag: installerTag,
+        source: `Raw Markdown twin ${route}`,
+      });
+    }
+    markdownContents.set(route, text);
+    markdownHeadings.set(route, extractMarkdownHeadingSlugs(text));
+    markdownTwinsChecked += 1;
+  }
+  const indexText = await Bun.file(
+    resolve(publicRoot, `${version}/llms.txt`)
+  ).text();
+  await assertValidLlmsIndex({ version, text: indexText, slugs });
+}
+
+function assertValidMarkdownInternalLinks(route: string, text: string): number {
+  let checkedLinks = 0;
+  for (const target of extractMarkdownLinkTargets(text)) {
+    if (/^\/docs\/(?:v4|v5)(?:\.md|\/|\?|#|$)/.test(target)) {
+      throw new Error(`Unrewritten relative docs link in ${route}: ${target}`);
+    }
+    if (!target.startsWith("https://hack.foo/docs/")) {
+      continue;
+    }
+    const parsed = new URL(target);
+    if (!/^\/docs\/(?:v4|v5)(?:\/|$|\.)/.test(parsed.pathname)) {
+      continue;
+    }
+    if (!parsed.pathname.endsWith(".md")) {
+      throw new Error(`Non-.md internal docs link in ${route}: ${target}`);
+    }
+    const targetHeadings = markdownHeadings.get(parsed.pathname);
+    if (!targetHeadings) {
+      throw new Error(`Dead internal .md link in ${route}: ${target}`);
+    }
+    if (parsed.hash) {
+      const anchor = decodeURIComponent(parsed.hash.slice(1));
+      if (!targetHeadings.has(anchor)) {
+        throw new Error(`Broken internal .md fragment in ${route}: ${target}`);
+      }
+    }
+    checkedLinks += 1;
+  }
+  return checkedLinks;
+}
+
+let internalMarkdownLinksChecked = 0;
+for (const [route, text] of markdownContents) {
+  internalMarkdownLinksChecked += assertValidMarkdownInternalLinks(route, text);
+}
+
+// Negative controls: relative version-root .md links and broken fragments must fail.
+for (const invalidMarkdown of [
+  "See [relative root](/docs/v5.md?source=agent).",
+  "See [broken](https://hack.foo/docs/v5/install.md#not-a-real-heading).",
+]) {
+  let rejected = false;
+  try {
+    assertValidMarkdownInternalLinks("/docs/v5/test.md", invalidMarkdown);
+  } catch {
+    rejected = true;
+  }
+  if (!rejected) {
+    throw new Error(
+      `Invalid internal .md link negative control was accepted: ${invalidMarkdown}`
+    );
+  }
+}
+
+// Negative control: dead link in llms.txt must fail validation.
+let deadLinkRejected = false;
+try {
+  await assertValidLlmsIndex({
+    version: "v5",
+    text: [
+      "# Hack v5",
+      "",
+      "## Start here",
+      "",
+      "- [Missing](https://hack.foo/docs/v5/does-not-exist.md): Missing page.",
+      "",
+      "## Guides",
+      "",
+      "## Cloud environments",
+      "",
+      "## Recipes",
+      "",
+      "## Native",
+      "",
+      "## Reference",
+      "",
+    ].join("\n"),
+    slugs: ["does-not-exist"],
+  });
+} catch {
+  deadLinkRejected = true;
+}
+if (!deadLinkRejected) {
+  throw new Error("llms.txt dead-link negative control was accepted");
+}
+console.log(
+  `Per-page raw Markdown twins (${markdownTwinsChecked} pages, ${internalMarkdownLinksChecked} internal links/fragments) and grouped llms.txt link checks passed.`
+);

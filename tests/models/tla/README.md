@@ -2510,3 +2510,45 @@ last-tag deletion behavior.
 dependencies under the existing owner. TLC checks 1,229 distinct states and
 three negative controls. They drop create ownership, replace a running service,
 and report confirmed cancellation without an owner reply.
+
+## One route of a native-format run
+
+`native-route-publication/RoutePublication.tla` (HACK-2908) bounds one
+native-format run with one HTTP route, its foreground owner, one publisher
+child and the run's cleanup. `GraphReady` is the committed `ReadyObserved`
+receipt of `runtime::run_guarded`. `Reserve` is `bridges::reserve_native_route`,
+which admits only a ready run; `Relay` is `bridges::start_bridges`; `Launch` is
+the owner spawning the same `graph publish-bridge` child a Compose-format owner
+spawns; `Observe` is `publication::lookup_hostname` naming this run and
+reservation. `Report` is the owner's ready line in
+`native/foreground.rs` `serve_with_storage_tool`, which runs only after
+`native/foreground/route.rs` `publish` returns. `PublisherExit` is the child
+exiting on its own; `OwnerLost` is the owner process being killed.
+
+`BeginCleanup` is the start of the run's cleanup, by the owner (signal, refused
+publication, lost route) or by the dead-owner recovery; a live owner first binds
+an already-observed exit to the publication journal (`Published::before_cleanup`,
+`publication::reap_child`). `Release` is `bridges::release_run_id` inside
+`runtime::cleanup_inner`, under the cleanup's provider lease: the host
+publication retires, then the relay stops and the slot is dropped.
+`StopContainers` is `cleanup_using_guarded`. `Reap` is `Published::reap`, after
+the cleanup returned; the owner never signals the publisher.
+
+The positive configuration explores 83 states and checks `TypeOK`,
+`NoReadyWithoutRoute` (the ready line follows an observed publication),
+`NoStopBeforeRelease` (no container stops while the run holds a slot or a host
+publication) and `NoUnboundExit` (a live owner's cleanup never passes a
+publisher that exited on its own without its bound exit). `negative.cfg` drops
+the publish-before-ready guard and must violate `NoReadyWithoutRoute` at
+`Report`. `stop-before-release.cfg` lets containers stop first and must violate
+`NoStopBeforeRelease` at `StopContainers`. `unbound-exit.cfg` drops the bind and
+must violate `NoUnboundExit` at `Release`. `retirement-reachable.cfg` must reach
+a complete retirement, so the guards do not block it.
+
+Outside the model: the bridge slot store shared with other runs (see
+`bridge-slots`), the publisher's own journal and exit proofs (see
+`publication` and `native-publisher-stop`), the HTTPS lease the frontend takes
+after ready, a pool boot ending under the run, more than one route, and every
+interleaving inside `Release`, which the model treats as one step. A dead
+owner's recovery proves an orphaned publisher gone by its recorded process
+identity, which the model does not represent. Nothing here ran on a real VM.

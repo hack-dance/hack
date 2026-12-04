@@ -36,8 +36,23 @@ publish first into the Compose-format `RoutingPlan` (hostnames and port): exactl
 service, on an HTTPS origin with the default port. More than one route, another
 hostname, any alias (including the one derived from `oauth`), `open`, a branch
 instance and an HTTPS upstream refuse with `native_graph_subset`. It is intent only:
-`compile` and `review` still refuse every project that sets `routes` until a native
-graph owner publishes the route, so `hack up` does not start a host that never answers.
+`compile` and `review` still refuse every project that sets `routes`.
+
+Only a publishing owner admits that route. A native graph source with
+`"publish_route": true` (ordinary sources only, never with frontend hooks) makes
+`graph native plan` review it and `graph native serve` own it: the routed service's
+resource carries the `RoutingPlan` in the native journal, and after the run is ready the
+owner reserves a bridge slot, starts the guest relay, launches the same
+`graph publish-bridge` child a Compose-format owner launches and waits until the host
+publication is observed. It reports ready only then. The run's cleanup retires the
+publication, the relay and the slot before any container stops, for the owner and for the
+dead-owner recovery alike. A publisher that exits under a ready run stops the run with
+`native_graph_route_lost`. `graph bridges --run-id` reads a native run through its own
+journal. The route is admitted while the service meets its own readiness (started, or its
+exec readiness healthy); there is no separate HTTP route probe yet. The CLI does not set
+`publish_route` yet, so `hack up` still refuses a routed native-format project. The
+checked model is `tests/models/tla/native-route-publication`
+([chart](../../docs/reference/state-charts/native-route-publication.svg)).
 
 `project::native::review` validates the same subset without acquiring private values.
 Its hash-only identity includes the authored semantic hash, local-resolution hash,

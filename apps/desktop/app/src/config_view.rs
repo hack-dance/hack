@@ -357,10 +357,17 @@ fn save_blocked_by_discovery(root: &Path, open: &Path) -> Option<String> {
     if let Some(conflict) = native_conflict(root) {
         return Some(format!("{conflict} Nothing was saved."));
     }
-    let active = candidates(root)
-        .into_iter()
-        .map(|(file, _)| file)
-        .find(|file| file.is_file())?;
+    let files: Vec<PathBuf> = candidates(root).into_iter().map(|(file, _)| file).collect();
+    // With nothing on disk, the open file may be recreated only if it is
+    // still where discovery looks (the project folder can have moved).
+    let active = match files.iter().find(|file| file.is_file()) {
+        Some(active) => active.clone(),
+        None if files.iter().any(|file| file == open) => return None,
+        None => files
+            .iter()
+            .find(|file| file.ends_with(CONFIG_FILE))?
+            .clone(),
+    };
     (active != open).then(|| {
         let name = |path: &Path| {
             path.strip_prefix(root)
@@ -368,12 +375,20 @@ fn save_blocked_by_discovery(root: &Path, open: &Path) -> Option<String> {
                 .display()
                 .to_string()
         };
-        format!(
-            "{} now comes first, so Hack reads it instead of {}. Nothing was saved; your edits are kept. Reopen Config to edit {}.",
-            name(&active),
-            name(open),
-            name(&active)
-        )
+        if active.is_file() {
+            format!(
+                "{} now comes first, so Hack reads it instead of {}. Nothing was saved; your edits are kept. Reopen Config to edit {}.",
+                name(&active),
+                name(open),
+                name(&active)
+            )
+        } else {
+            format!(
+                "Hack now looks for {} instead of {}. Nothing was saved; your edits are kept. Reopen Config to create it.",
+                name(&active),
+                name(open)
+            )
+        }
     })
 }
 
@@ -2714,6 +2729,18 @@ mod tests {
         std::fs::remove_file(root.join(".hack/hack.config.json")).unwrap();
         std::fs::remove_file(&toml).unwrap();
         assert_eq!(save_blocked_by_discovery(&root, &toml), None);
+        // The project folder moved: .dev's config isn't where the CLI looks.
+        std::fs::create_dir_all(root.join(".dev")).unwrap();
+        let dev = root.join(".dev/hack.config.json");
+        std::fs::write(&dev, "{}\n").unwrap();
+        std::fs::write(root.join(".dev/docker-compose.yml"), "services: {}\n").unwrap();
+        assert_eq!(save_blocked_by_discovery(&root, &dev), None);
+        std::fs::write(root.join(".hack/docker-compose.yml"), "services: {}\n").unwrap();
+        let why = save_blocked_by_discovery(&root, &dev).unwrap();
+        assert!(
+            why.starts_with("Hack now looks for .hack/hack.config.json"),
+            "{why}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

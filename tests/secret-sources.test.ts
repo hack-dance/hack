@@ -713,10 +713,12 @@ test("the session enforces the deadline itself and refuses a late result", async
     ok: false,
     failure: { reference: "fake:ok/slow", code: "timeout" },
   });
-  // Not waited for: the answer comes at the deadline, not after 400 ms.
-  expect(performance.now() - started).toBeLessThan(300);
+  // The answer is decided at the deadline. The session then waits for the
+  // provider to finish, for a bounded time, so the late success below was
+  // seen and refused rather than never looked at.
+  expect(performance.now() - started).toBeGreaterThanOrEqual(390);
+  expect(performance.now() - started).toBeLessThan(2000);
   // And the session is over, so the late value is never handed out.
-  await Bun.sleep(450);
   expect((await session.resolve(["fake:ok/slow"])).ok).toBe(false);
 
   const total = createSecretSourceSession({
@@ -728,6 +730,33 @@ test("the session enforces the deadline itself and refuses a late result", async
     ok: false,
     failure: { reference: "fake:ok/slow", code: "timeout" },
   });
+});
+
+test("when a session reports a timeout, the program it started is already gone", async () => {
+  const pidFile = join(root, "resistant.pid");
+  // Ignores the polite signal, so only the kill after the grace ends it.
+  await fakeOp(`trap "" TERM; echo $$ > "${pidFile}"; sleep 30`);
+  const session = createSecretSourceSession({
+    forbiddenRoots: [project],
+    env: env(),
+    limits: { maxReferences: 8, perReferenceMs: 300, totalMs: 10_000 },
+  });
+  const result = await session.resolve([REFERENCE]);
+  expect(result).toEqual({
+    ok: false,
+    failure: { reference: REFERENCE, code: "timeout" },
+  });
+  // No wait after `resolve` returned: cleanup was part of the call.
+  expect(alive(await pidFrom(pidFile))).toBe(false);
+});
+
+test("a program that cannot be started is a failure with no text", async () => {
+  const result = await runSecretSourceProgram({
+    program: join(root, "does-not-exist"),
+    args: [],
+    deadline: performance.now() + 5000,
+  });
+  expect(result).toEqual({ ok: false, code: "failed" });
 });
 
 test("a provider is told to stop at the deadline", async () => {
@@ -756,7 +785,11 @@ test("a provider is told to stop at the deadline", async () => {
 
 test("a provider that throws, in its check or while resolving, gives a code and none of its text", async () => {
   const sentinel = "synthetic-exception-text-must-not-appear";
-  for (const where of ["validate", "resolve"] as const) {
+  for (const where of [
+    "validate",
+    "resolve",
+    "resolve-before-promise",
+  ] as const) {
     const log: string[] = [];
     const good = countingProvider({ log });
     const throwing: SecretSourceProvider = {
@@ -767,7 +800,13 @@ test("a provider that throws, in its check or while resolving, gives a code and 
         }
         return null;
       },
-      resolve: () => Promise.reject(new Error(sentinel)),
+      resolve: () => {
+        if (where === "resolve-before-promise") {
+          // Not an async function: this throws before any promise exists.
+          throw new Error(sentinel);
+        }
+        return Promise.reject(new Error(sentinel));
+      },
     };
     const session = createSecretSourceSession({
       forbiddenRoots: [],

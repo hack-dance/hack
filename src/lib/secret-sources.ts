@@ -34,11 +34,11 @@
  *   descendant that starts its own session or group is not found and not
  *   signalled. If it keeps the output pipe open, the call fails rather than
  *   wait for it.
- * - The group is signalled by number. While the program itself has not been
- *   seen to exit, that number is ours. After it has exited, the group is
- *   signalled only if it is still seen to have live members, which keeps the
- *   number from being reused. The gap between that look and the signal is
- *   not closed; no portable way to close it exists here.
+ * - The group is signalled by number, and only while its leader, a small
+ *   supervisor Hack starts and ends itself, has not exited. A live leader
+ *   keeps the number from being given to anything else. If the supervisor is
+ *   ended by something other than Hack, nothing more is signalled, and
+ *   members still running then are reported as a failure, not chased.
  * - The program found by the lookup is the path that is run. A user who can
  *   replace files under their own account between the lookup and the start
  *   is outside what this checks.
@@ -115,6 +115,44 @@ const SETTLEMENT_TIMEOUT_MS = 2000;
  * else inherited it.
  */
 const DRAIN_GRACE_MS = 250;
+/**
+ * After a deadline, how long the session waits for a provider to finish
+ * ending its program: the grace, the drain and both settlement waits, with
+ * room to spare.
+ */
+const CLEANUP_WAIT_MS =
+  TERMINATE_GRACE_MS + DRAIN_GRACE_MS + 2 * SETTLEMENT_TIMEOUT_MS + 250;
+
+/**
+ * Every provider program runs under this supervisor, which leads the process
+ * group and stays alive until Hack sends the last signal. That is what keeps
+ * the group number from being given to anything else while Hack may still
+ * signal it.
+ *
+ * It is a shell used as a process supervisor only. The script is this fixed
+ * text. The program and its arguments arrive as positional parameters and
+ * are run with `"$@"`, so the shell never parses a reference.
+ *
+ * What it does: runs the program with stdin from `/dev/null` and stderr
+ * discarded; when the program has exited it closes its own copy of stdout,
+ * so the pipe closes once nothing else holds it; writes the exit status to
+ * stderr, which only the supervisor can write to; then waits on its own
+ * stdin, which Hack holds open. The `trap` keeps a polite signal to the
+ * group from ending the supervisor; a handler, unlike an ignored signal, is
+ * not passed on to the program.
+ */
+const SUPERVISOR_PROGRAM = "/bin/sh";
+const SUPERVISOR_SCRIPT = [
+  "trap : TERM INT HUP",
+  '"$@" </dev/null 2>/dev/null',
+  "code=$?",
+  "exec 1>&-",
+  'echo "$code" >&2',
+  "read -r _",
+].join("\n");
+const SUPERVISOR_STATUS_LIMIT_BYTES = 4096;
+/** The last complete line, when it is a number and nothing else. */
+const SUPERVISOR_STATUS_LINE = /(?:^|\n)(\d{1,3})\n$/;
 /** A directory that is never the project. */
 const NEUTRAL_WORKING_DIRECTORY = "/";
 
@@ -295,25 +333,46 @@ export async function runSecretSourceProgram(opts: {
     return { ok: false, code: "timeout" };
   }
   const limit = opts.maxOutputBytes ?? SECRET_SOURCE_OUTPUT_LIMIT_BYTES;
-  let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
+  let child: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
-    child = Bun.spawn([opts.program, ...opts.args], {
-      cwd: NEUTRAL_WORKING_DIRECTORY,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "ignore",
-      detached: true,
-      env: childEnvironment(opts.env ?? process.env),
-    });
+    // The supervisor is the group leader. The program and its arguments are
+    // its positional parameters: the shell runs them, it never parses them.
+    child = Bun.spawn(
+      [
+        SUPERVISOR_PROGRAM,
+        "-c",
+        SUPERVISOR_SCRIPT,
+        "hack-secret-source",
+        opts.program,
+        ...opts.args,
+      ],
+      {
+        cwd: NEUTRAL_WORKING_DIRECTORY,
+        // Held open and never written: the supervisor waits on it.
+        stdin: "pipe",
+        stdout: "pipe",
+        // The supervisor's own channel; the program's stderr is discarded.
+        stderr: "pipe",
+        detached: true,
+        env: childEnvironment(opts.env ?? process.env),
+      }
+    );
   } catch {
-    return { ok: false, code: "not_installed" };
+    return { ok: false, code: "failed" };
   }
   const group = child.pid;
   let stopped: "timeout" | "cancelled" | "too_large" | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
-  // Until the program itself is seen to exit, the group number is ours.
-  let programExited = false;
+  // The group number is ours for as long as the supervisor, its leader, has
+  // not exited. Nothing is signalled once it has.
+  let supervisorExited = false;
+  const supervisorGone = child.exited.then(() => {
+    supervisorExited = true;
+  });
   const signalGroup = (signal: "SIGTERM" | "SIGKILL"): void => {
+    if (supervisorExited) {
+      return;
+    }
     try {
       process.kill(-group, signal);
     } catch {
@@ -325,15 +384,8 @@ export async function runSecretSourceProgram(opts: {
       return;
     }
     stopped = reason;
-    if (programExited) {
-      return;
-    }
     signalGroup("SIGTERM");
-    killTimer = setTimeout(() => {
-      if (!programExited) {
-        signalGroup("SIGKILL");
-      }
-    }, TERMINATE_GRACE_MS);
+    killTimer = setTimeout(() => signalGroup("SIGKILL"), TERMINATE_GRACE_MS);
   };
   const onAbort = (): void => stop("cancelled");
   opts.signal?.addEventListener("abort", onAbort, { once: true });
@@ -350,8 +402,10 @@ export async function runSecretSourceProgram(opts: {
     return null;
   });
   try {
-    await child.exited;
-    programExited = true;
+    // The program's exit status, or `null` when the supervisor was ended
+    // first. Either way the program is no longer running in the group, or is
+    // about to be killed below.
+    const status = await readSupervisorStatus(child.stderr);
     clearTimeout(killTimer);
     const pipeHeld = Symbol("pipe held");
     const read = await Promise.race([
@@ -364,7 +418,20 @@ export async function runSecretSourceProgram(opts: {
       drain.abort();
       await reading;
     }
-    const settled = await endRemainingGroupMembers(group);
+    // The last signal, sent while the supervisor still leads the group, so
+    // the number cannot belong to anything else. It ends the supervisor and
+    // whatever the program left in the group, in one step.
+    signalGroup("SIGKILL");
+    const supervisorEnded = await Promise.race([
+      supervisorGone.then(() => true),
+      Bun.sleep(SETTLEMENT_TIMEOUT_MS).then(() => false),
+    ]);
+    const settled =
+      supervisorEnded &&
+      (await waitForOwnedProcessGroupSettlement({
+        processGroupId: group,
+        timeoutMs: SETTLEMENT_TIMEOUT_MS,
+      }));
     if (stopped === "timeout") {
       return { ok: false, code: "timeout" };
     }
@@ -375,8 +442,7 @@ export async function runSecretSourceProgram(opts: {
       stopped === "cancelled" ||
       output === null ||
       !settled ||
-      child.exitCode !== 0 ||
-      child.signalCode
+      status !== 0
     ) {
       return { ok: false, code: "failed" };
     }
@@ -386,33 +452,46 @@ export async function runSecretSourceProgram(opts: {
     clearTimeout(killTimer);
     opts.signal?.removeEventListener("abort", onAbort);
     drain.abort();
+    try {
+      // Lets a supervisor that somehow survived leave by itself.
+      child.stdin.end();
+    } catch {
+      // Already closed.
+    }
   }
 }
 
 /**
- * After the program has exited: end whatever it left running in its group,
- * and say whether the group is gone. The group is signalled only when it is
- * seen to still have live members, because a number with live members cannot
- * have been given to another group. See the limits at the top of this file.
+ * Read the one line the supervisor writes when the program has exited: its
+ * exit status in decimal. Anything the shell itself printed before it (for
+ * example that the program could not be started) is skipped and never kept.
+ * `null` when the stream ends first or holds more than a status should.
  */
-async function endRemainingGroupMembers(group: number): Promise<boolean> {
-  if (
-    await waitForOwnedProcessGroupSettlement({
-      processGroupId: group,
-      timeoutMs: 1,
-    })
-  ) {
-    return true;
-  }
+async function readSupervisorStatus(
+  stream: ReadableStream<Uint8Array>
+): Promise<number | null> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder("latin1");
+  let text = "";
   try {
-    process.kill(-group, "SIGKILL");
+    while (text.length <= SUPERVISOR_STATUS_LIMIT_BYTES) {
+      const next = await reader.read();
+      if (next.done) {
+        return null;
+      }
+      text += decoder.decode(next.value, { stream: true });
+      const match = SUPERVISOR_STATUS_LINE.exec(text);
+      if (match?.[1] !== undefined) {
+        return Number(match[1]);
+      }
+    }
+    return null;
   } catch {
-    // Gone between the look and the signal.
+    return null;
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
-  return await waitForOwnedProcessGroupSettlement({
-    processGroupId: group,
-    timeoutMs: SETTLEMENT_TIMEOUT_MS,
-  });
 }
 
 /**
@@ -607,25 +686,34 @@ export function createSecretSourceSession(opts: {
     const onCancel = (): void => giveUp.abort();
     opts.signal?.addEventListener("abort", onCancel, { once: true });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
     const expired = new Promise<SecretSourceResolved>((settle) => {
       timer = setTimeout(() => {
+        timedOut = true;
         giveUp.abort();
         settle({ ok: false, code: "timeout" });
       }, allowed);
     });
+    // Inside an async function, so a provider that throws before it returns
+    // a promise is caught the same way as one whose promise rejects.
+    const attempt = (async () =>
+      await provider.resolve(reference, {
+        deadline,
+        signal: giveUp.signal,
+        forbiddenRoots: opts.forbiddenRoots,
+        env: opts.env,
+      }))()
+      // A provider's exception text is never kept.
+      .catch((): SecretSourceResolved => ({ ok: false, code: "failed" }));
     try {
-      const resolved = await Promise.race([
-        provider
-          .resolve(reference, {
-            deadline,
-            signal: giveUp.signal,
-            forbiddenRoots: opts.forbiddenRoots,
-            env: opts.env,
-          })
-          // A provider's exception text is never kept.
-          .catch((): SecretSourceResolved => ({ ok: false, code: "failed" })),
-        expired,
-      ]);
+      const resolved = await Promise.race([attempt, expired]);
+      if (timedOut) {
+        // The answer is already decided. Still wait, for a bounded time, for
+        // the provider to finish ending its program, so the command cannot
+        // carry on or exit while that program is alive.
+        await Promise.race([attempt, Bun.sleep(CLEANUP_WAIT_MS)]);
+        return { ok: false, code: "timeout" };
+      }
       if (opts.signal?.aborted) {
         return { ok: false, code: "failed" };
       }

@@ -144,8 +144,8 @@ impl HackApp {
         }
         let selection = self.config.selection.clone();
         let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
-        let spec = match source.config_convert_command(&selection.root, undo) {
-            Ok(spec) => spec,
+        let handoff = match source.config_convert_command(&selection.root, undo) {
+            Ok(handoff) => handoff,
             Err(message) => {
                 self.config.error = Some(message);
                 cx.notify();
@@ -153,6 +153,10 @@ impl HackApp {
             }
         };
         self.config.error = None;
+        // The checked Docker plugin overlay the command runs with; removed
+        // once the command has finished (or if it never starts).
+        let cleanup = handoff.cleanup.clone();
+        let done_cleanup = cleanup.clone();
         let previous = std::mem::replace(&mut self.config.convert, Flow::Running { undo });
         let started = self.run_drawer_command(
             CommandControl {
@@ -168,12 +172,15 @@ impl HackApp {
                 }
                 .into(),
                 title: "Terminal".into(),
-                availability: CommandAvailability::Ready(spec),
+                availability: CommandAvailability::Ready(handoff.spec),
                 size: CommandControlSize::Standard,
                 cwd: Some(selection.root.clone()),
                 expects_password: false,
             },
             move |app, completion, cx| {
+                if let Some(dir) = &done_cleanup {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
                 let ok = completion.exit == CommandExit::Code(0);
                 app.command_checked(
                     completion.run,
@@ -221,6 +228,9 @@ impl HackApp {
             cx,
         );
         if !started {
+            if let Some(dir) = &cleanup {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             self.config.convert = previous;
             self.config.error =
                 Some("Another command is running. Try again when it finishes.".into());

@@ -186,6 +186,17 @@ impl ExecutionContext {
         values.push(("HACK_RUNTIME_BACKEND".into(), backend.into()));
         Self::from_values(&values)
     }
+    /// The same context with `key` set to `value` (an allowed key, checked
+    /// like any other).
+    ///
+    /// # Errors
+    /// The key isn't allowed or the value fails its check.
+    pub fn with_value(&self, key: &str, value: &str) -> Result<Self, String> {
+        let mut values = self.entries.clone();
+        values.retain(|(k, _)| k != key);
+        values.push((key.to_owned(), value.to_owned()));
+        Self::from_values(&values)
+    }
     /// The context `hack config adopt` runs in from the app: the Compose
     /// backend the converter needs, and only controlled `PATH` directories,
     /// so a directory another account can write never chooses the `docker`

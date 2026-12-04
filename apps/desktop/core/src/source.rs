@@ -1214,52 +1214,118 @@ fn check_tool_path_with(
 /// PATH, so `#!/usr/bin/env <name>` resolves to a checked tool. Callers whose
 /// children use an ordinary PATH must pass false, which refuses the env form.
 pub(crate) fn trusted_interpreter(real: &Path, uid: u32, depth: u8, wrapper_path: bool) -> bool {
+    check_interpreter(real, uid, depth, wrapper_path).is_ok()
+}
+
+/// The shells whose own short options a `#!` line may pass (by real path).
+const OPTION_SHELLS: [&str; 6] = [
+    "/bin/bash",
+    "/bin/sh",
+    "/bin/dash",
+    "/usr/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/dash",
+];
+
+/// `-p`, `-u`, `-e` and their combinations (`-pu`, as in Homebrew's
+/// `#!/bin/bash -pu`). They only change error and environment handling:
+/// `-p` keeps bash from reading `BASH_ENV` and startup files, `-u` and `-e`
+/// stop on unset variables and errors. No accepted option takes an argument
+/// or reads code from elsewhere.
+fn shell_safe_options(token: &[u8]) -> bool {
+    token.len() > 1
+        && token[0] == b'-'
+        && token[1..].iter().all(|b| matches!(b, b'p' | b'u' | b'e'))
+}
+
+/// Why a script's `#!` line is refused, for the user; `Ok` when its
+/// interpreter and arguments are accepted ([trusted_interpreter]).
+pub(crate) fn check_interpreter(
+    real: &Path,
+    uid: u32,
+    depth: u8,
+    wrapper_path: bool,
+) -> Result<(), String> {
     use std::io::Read;
     use std::os::unix::ffi::OsStrExt;
-    let mut file = match std::fs::File::open(real) {
-        Ok(file) => file,
-        Err(_) => return false,
-    };
+    let unreadable = || "its first line could not be read".to_owned();
+    let mut file = std::fs::File::open(real).map_err(|_| unreadable())?;
     let mut head = [0_u8; 512];
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
+    let read = file.read(&mut head).map_err(|_| unreadable())?;
     let Some(line) = head[..read].strip_prefix(b"#!") else {
-        return true;
+        return Ok(());
     };
     let Some(end) = line.iter().position(|b| *b == b'\n') else {
-        return false;
+        return Err("its #! line is too long to check".into());
     };
+    let shown = format!("#!{}", String::from_utf8_lossy(&line[..end]).trim());
     let tokens: Vec<&[u8]> = line[..end]
         .split(|b| *b == b' ' || *b == b'\t')
         .filter(|token| !token.is_empty())
         .collect();
     let Some((interpreter, args)) = tokens.split_first() else {
-        return false;
+        return Err("its #! line is empty".into());
     };
     let interpreter = Path::new(std::ffi::OsStr::from_bytes(interpreter));
-    if depth == 0 || !interpreter.is_absolute() {
-        return false;
+    if depth == 0 {
+        return Err(format!(
+            "its #! line ({shown}) nests interpreters too deeply"
+        ));
     }
-    let Some(real_interpreter) = trusted_tool_path(interpreter, uid, false) else {
-        return false;
-    };
-    // Only two forms are accepted; anything else (options, file or path
+    if !interpreter.is_absolute() {
+        return Err(format!(
+            "its #! line ({shown}) names a relative interpreter"
+        ));
+    }
+    let real_interpreter =
+        check_tool_path_with(interpreter, uid, false, |_, _| false).map_err(|why| {
+            format!("the interpreter on its #! line ({shown}) is not owner-controlled: {why}")
+        })?;
+    // Three forms are accepted; anything else (other options, file or path
     // arguments, variables, assignments) fails closed as Unknown:
     // - `#!<trusted interpreter>` with no arguments;
+    // - `#!<bash, sh or dash> -<p|u|e…>`: one token of the shell's own
+    //   short options from [shell_safe_options] (Homebrew's `brew` is
+    //   `#!/bin/bash -pu`; older releases `-p`). `-c`, `-o`, `-O`, `-s`,
+    //   `-i`, `-l`, long options and `+` forms are refused;
     // - exactly `#!/usr/bin/env <name>` (env identified by real path), whose
     //   name resolves only through Doctor's private wrapper PATH.
+    let nested = |interpreter: &Path| {
+        check_interpreter(interpreter, uid, depth - 1, wrapper_path)
+            .map_err(|why| format!("its interpreter {}: {why}", interpreter.display()))
+    };
+    let refused = || {
+        Err(format!(
+            "its #! line ({shown}) passes an argument to the interpreter that Doctor does not accept"
+        ))
+    };
     match args {
-        [] => trusted_interpreter(&real_interpreter, uid, depth - 1, wrapper_path),
-        [name] => {
-            wrapper_path
-                && real_interpreter == Path::new("/usr/bin/env")
-                && !name.starts_with(b"-")
+        [] => nested(&real_interpreter),
+        [flags]
+            if shell_safe_options(flags)
+                && OPTION_SHELLS
+                    .iter()
+                    .any(|shell| real_interpreter == Path::new(shell)) =>
+        {
+            nested(&real_interpreter)
+        }
+        [name] if real_interpreter == Path::new("/usr/bin/env") => {
+            if !wrapper_path {
+                return Err(format!(
+                    "its #! line ({shown}) looks up a name through env, which Doctor allows only through its private PATH"
+                ));
+            }
+            if !name.starts_with(b"-")
                 && name
                     .iter()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            {
+                Ok(())
+            } else {
+                refused()
+            }
         }
-        _ => false,
+        _ => refused(),
     }
 }
 
@@ -1414,6 +1480,11 @@ pub(crate) fn scan_probe_path(
             if names.contains(&name) {
                 continue;
             }
+            // On a case-insensitive disk (the macOS default) a `Docker` wrapper
+            // would also answer `docker` without the pinning below.
+            if name != "docker" && name.eq_ignore_ascii_case("docker") {
+                continue;
+            }
             if name == "docker"
                 && let Some(result) = pin_docker(&p.join(&name), uid, &tools.dir)
             {
@@ -1437,12 +1508,20 @@ pub(crate) fn scan_probe_path(
                             "its executable or link target is not owner-controlled: {}",
                             tool_path_refusal(&entry.path(), uid, false)
                         ),
-                        Some(_) => {
-                            "the interpreter on its #! line is not owner-controlled".to_owned()
-                        }
+                        Some(real) => check_interpreter(&real, uid, 4, true)
+                            .err()
+                            .unwrap_or_else(|| "its #! line could not be checked".to_owned()),
                     };
                     tools.refused(tool, &p.join(&name), &why);
                 }
+                continue;
+            }
+            // The scratch directory is on a case-insensitive disk on macOS. A
+            // name that differs only by case from an earlier one (`obsidian`
+            // from Homebrew, `Obsidian` from an app bundle) is already there;
+            // the earlier PATH entry wins, as a lookup on that disk would. The
+            // directory is private and new, so only this scan wrote it.
+            if std::fs::symlink_metadata(tools.dir.join(&name)).is_ok() {
                 continue;
             }
             write_wrapper(&tools.dir, &name, &entry.path())?;
@@ -1460,7 +1539,9 @@ pub(crate) fn scan_probe_path(
                     .is_some_and(|real| trusted_interpreter(&real, uid, 4, true))
             })
     {
-        write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        if std::fs::symlink_metadata(tools.dir.join("dirname")).is_err() {
+            write_wrapper(&tools.dir, std::ffi::OsStr::new("dirname"), found)?;
+        }
         names.insert("dirname".into());
     }
     if tools.coverage.is_some() {
@@ -4968,6 +5049,84 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Two PATH directories can hold names that differ only by case. On a
+    /// case-insensitive disk (the macOS default) the second wrapper cannot be
+    /// created; the scan keeps the first and goes on instead of failing the
+    /// whole read. On a case-sensitive disk both wrappers are made.
+    #[test]
+    fn names_that_differ_only_by_case_do_not_fail_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let hack = fake_hack("doctor-case-collision", "echo '{}'");
+        let root = std::fs::canonicalize(hack.parent().unwrap()).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        for (dir, name) in [(&first, "obsidian"), (&second, "Obsidian")] {
+            std::fs::create_dir(dir).unwrap();
+            let tool = dir.join(name);
+            std::fs::copy(&hack, &tool).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let tools = trusted_probe_path(&path).expect("a case collision must not fail the scan");
+        let kept = std::fs::read_to_string(tools.dir.join("obsidian")).unwrap();
+        assert!(
+            kept.contains(&first.join("obsidian").display().to_string()),
+            "the earlier PATH entry wins: {kept}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Homebrew's `brew` starts `#!/bin/bash -pu` (older: `-p`). A shell's
+    /// own `-p`, `-u` and `-e` are accepted; options that take an argument,
+    /// read code or change startup, and anything past one token, are not,
+    /// and the refusal names the `#!` line.
+    #[test]
+    fn a_shell_may_take_its_safe_short_options_on_the_hashbang_line() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: getuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let dir = std::env::temp_dir().join(format!("hack-hashbang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shell = ["/bin/bash", "/bin/sh"]
+            .into_iter()
+            .find(|s| trusted_tool_path(Path::new(s), uid, false).is_some())
+            .expect("a trusted system shell");
+        let script = |line: &str| {
+            let path = dir.join("tool");
+            std::fs::write(&path, format!("#!{line}\necho ok\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            check_interpreter(&path, uid, 4, true)
+        };
+        for ok in ["-p", "-pu", "-e", "-eu"] {
+            assert_eq!(script(&format!("{shell} {ok}")), Ok(()), "{shell} {ok}");
+        }
+        assert_eq!(script(shell), Ok(()));
+        for refused in [
+            "-c true",
+            "-o posix",
+            "-O extglob",
+            "-s",
+            "-i",
+            "-l",
+            "--login",
+            "+e",
+            "-p -u",
+            "-pc",
+            "-",
+            "/tmp/other",
+        ] {
+            let why = script(&format!("{shell} {refused}")).expect_err(refused);
+            assert_eq!(
+                why,
+                format!(
+                    "its #! line (#!{shell} {refused}) passes an argument to the interpreter that Doctor does not accept"
+                ),
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn private_path_always_offers_dirname_for_candidate_launchers() {
         use std::os::unix::fs::PermissionsExt;
@@ -5026,7 +5185,11 @@ echo '{"ok":true,"data":{"checks":[{"id":"docker","status":"ok","detail":""}]}}'
             ("/usr/bin/env -P bin sh", false),
             ("/usr/bin/env -- sh", false),
             (renamed_env.as_str(), false),
-            ("/bin/sh -eu", false),
+            // The shell's own -p/-u/-e are accepted (Homebrew's brew is
+            // `#!/bin/bash -pu`); options that take an argument are not.
+            ("/bin/sh -eu", true),
+            ("/bin/sh -c true", false),
+            ("/bin/sh -o posix", false),
             // A plain argument can be a script file the shell would run.
             ("/bin/sh payload", false),
             ("/usr/bin/env sh extra", false),

@@ -105,7 +105,9 @@ Doctor runs only tools in directories that no other user can change. A
 directory that only you and the macOS `admin` group can write, as Homebrew
 sets up `/opt/homebrew/bin`, is accepted. A directory that anyone can write,
 that another group can write, or that another user owns is refused, and the
-check names that directory and the permission.
+check names that directory and the permission. A script tool's `#!` line may
+pass bash, sh or dash only `-p`, `-u` and `-e` (as `brew` does with
+`#!/bin/bash -pu`); any other argument is refused and named.
 
 ## The Files panel
 

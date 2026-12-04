@@ -60,6 +60,44 @@ fn owned_args(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
+/// Drive: press the current step's Run, through the same path as a click.
+/// Errors say why nothing started; a refusal after the click (a blocked
+/// login install, a refused preflight) is the step's own line.
+#[cfg(hack_terminal)]
+pub(crate) fn press_run(
+    app: &mut HackApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<HackApp>,
+) -> Result<(), String> {
+    let step = app.setup_flow.step().ok_or("Setup is not on a step")?;
+    let remedy = step
+        .remedy_card(&app.setup.report)
+        .map(|card| card.remedy.clone())
+        .ok_or("this step offers no command")?;
+    let control =
+        for_step(step, &app.setup.report, &remedy).ok_or("this step offers no command")?;
+    if remedy == Remedy::Run(SafeAction::InstallDaemon) {
+        app.run_install_daemon_in_drawer(control, window, cx);
+        return Ok(());
+    }
+    if let CommandAvailability::Blocked(why) | CommandAvailability::VersionMismatch(why) =
+        &control.availability
+    {
+        return Err(why.clone());
+    }
+    let epoch = app.setup.source_epoch();
+    if app.run_drawer_command(
+        control,
+        move |app, completion, cx| app.setup_drawer_finished(epoch, step, completion, cx),
+        window,
+        cx,
+    ) {
+        Ok(())
+    } else {
+        Err("the terminal drawer did not start".into())
+    }
+}
+
 pub(super) fn control_id(step: Step) -> String {
     format!("{CONTROL_PREFIX}{}", step.id())
 }

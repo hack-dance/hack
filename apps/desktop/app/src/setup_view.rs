@@ -1146,6 +1146,26 @@ mod gate_tests {
         assert_eq!(run(&mut cx).as_deref(), Some("Fixture: no action executed"));
     }
 
+    /// The drive's `setup run` presses Run on the login step through the
+    /// same path as a click: blocked here, so the step shows the reason.
+    #[cfg(hack_terminal)]
+    #[test]
+    fn setup_run_from_a_drive_takes_the_click_path() {
+        let (mut cx, window, app) = login_offered();
+        cx.update(|cx| app.update(cx, |a, _| a.setup.loading = true));
+        let pressed = cx
+            .update_window(window, |_, window, cx| {
+                app.update(cx, |a, cx| crate::setup_command::press_run(a, window, cx))
+            })
+            .unwrap();
+        assert_eq!(pressed, Ok(()));
+        assert_eq!(
+            cx.update(|cx| app.read(cx).setup_flow.terminal_notice.clone())
+                .as_deref(),
+            Some("Setup is checking again. Run is available when it finishes.")
+        );
+    }
+
     /// A control the drawer cannot start, for paths that must stop first.
     #[cfg(hack_terminal)]
     fn blocked_control() -> hack_desktop_core::terminal::CommandControl {

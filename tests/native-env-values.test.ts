@@ -16,6 +16,11 @@ import {
   selectProjectEnvValuesForNativeExecutionTarget,
   setProjectEnvValue,
 } from "../src/lib/project-env-config.ts";
+import {
+  encryptProjectEnvValueV2,
+  generateProjectEnvLayerId,
+  generateProjectEnvV2KeyText,
+} from "../src/lib/project-env-envelope.ts";
 import { restoreEnv } from "./helpers/env.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 
@@ -1212,4 +1217,99 @@ test("private env revision ignores layers outside explicit selection", async () 
   await layer(p, "hack.env.qa.yaml", { global: { VALUE: SENTINEL } });
   await acquired.assertFresh(opts);
   expect((await acquired.resolveValues()).globalEnv).toEqual({});
+});
+
+// HACK-2878: v2 secrets are bound to their layer, scope and name. The native
+// reader has to pass each winning entry's own layer, including local layers
+// and the ones a linked worktree inherits from its primary checkout. The env
+// writer refuses a native project, so the layers are sealed here directly.
+test("v2 secrets open through native acquisition from shared, local and inherited layers, and a moved one is refused", async () => {
+  const { primary, checkout } = await linked();
+  const keyText = generateProjectEnvV2KeyText();
+  await fs.writeFile(join(primary, PROJECT_ENV_KEY_FILENAME), `${keyText}\n`, {
+    mode: 0o600,
+  });
+  const v2Layer = async (opts: {
+    readonly projectRoot: string;
+    readonly filename: string;
+    /** The label the reader must derive for this file and placement. */
+    readonly label: string;
+    readonly scope: string;
+    readonly name: string;
+    readonly plaintext: string;
+    /** Store the value under this name instead (a moved value). */
+    readonly storedAs?: string;
+  }) => {
+    const id = generateProjectEnvLayerId();
+    const secure = encryptProjectEnvValueV2({
+      plaintext: opts.plaintext,
+      keyText,
+      context: {
+        layerId: id,
+        layer: opts.label,
+        scope: opts.scope,
+        name: opts.name,
+      },
+    });
+    await fs.writeFile(
+      join(opts.projectRoot, ".hack", opts.filename),
+      YAML.stringify(
+        {
+          version: 2,
+          environment: "default",
+          secretsprovider: "project_key",
+          id,
+          values: {
+            [opts.scope]: { [opts.storedAs ?? opts.name]: { secure } },
+          },
+        },
+        null,
+        2
+      )
+    );
+  };
+  const shared = {
+    projectRoot: checkout,
+    filename: "hack.env.default.yaml",
+    label: "default",
+    scope: "global",
+    name: "SHARED",
+    plaintext: SENTINEL,
+  };
+  await v2Layer(shared);
+  // The machine-local base layer, in the primary (inherited) and the checkout.
+  await v2Layer({
+    projectRoot: primary,
+    filename: "hack.env.local.yaml",
+    label: "default.local",
+    scope: "web",
+    name: "PRIMARY_LOCAL",
+    plaintext: `${SENTINEL}-primary-local`,
+  });
+  await v2Layer({
+    projectRoot: checkout,
+    filename: "hack.env.local.yaml",
+    label: "default.local",
+    scope: "web",
+    name: "CHECKOUT_LOCAL",
+    plaintext: `${SENTINEL}-checkout-local`,
+  });
+
+  const result = await values(checkout);
+  expect(result.globalEnv.SHARED).toBe(SENTINEL);
+  expect(result.workloadEnv.web?.PRIMARY_LOCAL).toBe(
+    `${SENTINEL}-primary-local`
+  );
+  expect(result.workloadEnv.web?.CHECKOUT_LOCAL).toBe(
+    `${SENTINEL}-checkout-local`
+  );
+
+  // The same shared value stored under another name does not open.
+  await v2Layer({ ...shared, storedAs: "MOVED" });
+  await refuses(() => values(checkout));
+  // Nor does one sealed for another layer's label.
+  await v2Layer({ ...shared, label: "staging" });
+  await refuses(() => values(checkout));
+  await v2Layer(shared);
+  expect((await values(checkout)).globalEnv.SHARED).toBe(SENTINEL);
 });

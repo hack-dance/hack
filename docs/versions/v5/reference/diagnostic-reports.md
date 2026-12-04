@@ -197,6 +197,7 @@ Source: `src/lib/doctor-env-key.ts` (EnvKeyInspection).
 | --- | --- | --- |
 | `status` | `EnvKeyFindingStatus` | required |
 | `findings` | `EnvKeyFinding[]` | required |
+| `keyFormat` | `EnvKeyFormat \| null` | required; the format of the first readable key, `null` when none is readable or valid |
 
 
 ### EnvKeyFinding
@@ -856,7 +857,8 @@ Source: `packages/config-compiler/generated/native-config.ts` (HostEnvTargets).
 | `CheckStatus` | `"ok" \| "warn" \| "error"` | `src/commands/doctor.ts (CheckStatus)` |
 | `HackLocalRouteReport` | `HackLocalRouteReport.current \| HackLocalRouteReport.repairable \| HackLocalRouteReport.refused (serializer variants)` | `src/lib/native-hack-local-route.ts (reportHackLocalRoute)` |
 | `HackLocalRouteRefusal` | `\| "invalid-receipt" \| "pending-receipt" \| "relay-not-verified" \| "dnsmasq-config-missing" \| "unreadable-config" \| "uninspected-config-source" \| "no-managed-line" \| "unmanaged-line" \| "foreign-target" \| "foreign-resolver" \| "old-target-live" \| "non-interactive" \| "declined" \| "authorization-failed" \| "busy" \| "restart-unavailable" \| "inputs-changed" \| "no-receipt"` | `src/lib/native-hack-local-route.ts (HackLocalRouteRefusal)` |
-| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy"` | `src/lib/doctor-env-key.ts (EnvKeyDiagnosticCode)` |
+| `EnvKeyDiagnosticCode` | `\| "env-key-ok" \| "env-key-absent" \| "env-key-symlink" \| "env-key-not-regular" \| "env-key-unreadable" \| "env-key-weak-permissions" \| "env-key-wrong-owner" \| "env-key-tracked" \| "env-key-public-path" \| "env-key-wrong-length" \| "env-key-low-entropy" \| "env-key-malformed-v2"` | `src/lib/doctor-env-key.ts (EnvKeyDiagnosticCode)` |
+| `EnvKeyFormat` | `"v2" \| "legacy" \| "legacy-typed"` | `src/lib/doctor-env-key.ts (EnvKeyFormat)` |
 | `EnvKeyFindingStatus` | `"ok" \| "warn" \| "error"` | `src/lib/doctor-env-key.ts (EnvKeyFindingStatus)` |
 | `NativeConfigDocumentRole` | `\| "project" \| "primary_local" \| "checkout_local" \| "request"` | `src/lib/native-config-compiler.ts (NativeConfigDocumentRole)` |
 | `ImportDocument` | `\| "config" \| "compose" \| "primary_local" \| "checkout_local"` | `src/lib/native-config-import-parser.ts (ImportDocument)` |

@@ -375,7 +375,10 @@ function environmentInputReason(opts: {
   if (!isRecord(layer) || layer.secretsprovider !== "project_key") {
     return "command_provider_requires_manual_start";
   }
-  if (layer.version !== 1 || !isRecord(layer.values)) {
+  // Format 2 is a layer with v2 secrets; its values have the same shapes.
+  if (
+    !((layer.version === 1 || layer.version === 2) && isRecord(layer.values))
+  ) {
     return "compose_inputs_require_manual_start";
   }
   if (

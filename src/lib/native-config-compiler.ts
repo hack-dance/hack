@@ -1172,6 +1172,17 @@ function assertDevHostApplied(opts: {
       "Native configuration compiler does not apply dev_host. Install the matching compiler bundle."
     );
   }
+  // Likewise oauth (HACK-2854): an authored oauth must reach the plan.
+  if (
+    isRecord(authored) &&
+    isRecord(authored.oauth) &&
+    !isRecord(opts.plan.oauth)
+  ) {
+    throw failure(
+      "E_COMPILER_RESPONSE",
+      "Native configuration compiler does not apply oauth. Install the matching compiler bundle."
+    );
+  }
 }
 
 function parseCompileValue(opts: {

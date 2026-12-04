@@ -318,10 +318,22 @@ either, the origin is generated from `name` and the domain. As legacy branch hos
 under `dev_host` a route hostname that already ends in `.<branch>` is not qualified
 again. `dev_host` alone does not add routing: without `routes` or `open` nothing is
 served, though it still sets `HACK_DEV_HOST`. Case is folded; `dev_host` must be a
-domain with no trailing dot (`invalid_domain` at `/dev_host`). Unlike legacy, it
-does not derive an OAuth alias host; declare aliases under `routes`. The report
-fields `project_origin_source` and `overridden_dev_host` appear only when `dev_host`
-is set. An alias selects exactly
+domain with no trailing dot (`invalid_domain` at `/dev_host`). The report fields
+`project_origin_source` and `overridden_dev_host` appear only when `dev_host` is set.
+As in v4, an enabled `oauth` derives the alias `oauth`: a `<p>.hack` or
+`<p>.hack.local` host (the `dev_host`; `<name>.hack` when `dev_host` is unset,
+whatever the routing domain; or the host of a `routes.origin` without a port) maps to
+`https://<p>.hack.<tld>` (`tld` trimmed as JavaScript trims and Unicode-lowercased;
+`gy` by default or when it is not one label; no alias when the branch-qualified
+result is not a valid host). When the alias equals the project origin (a routing
+domain of `hack.gy`), one host serves both: it is still reported as
+`derived_oauth_alias` and used as the OAuth origin, but adds no second alias or route. It is
+branch-qualified like other hosts, with the same `.<branch>` suffix rule as routes
+under `dev_host` (a pinned `routes.origin` keeps its alias pinned), becomes
+`oauth_alias`, and is reported as `derived_oauth_alias`. Other hosts get no alias. A
+declared `routes.oauth_alias` wins and nothing is derived; a declared alias named
+`oauth` is selected as `oauth_alias` in place of the derived one; a declared alias with
+the same origin collides (`route_collision` at `/oauth`). An alias selects exactly
 one `domain` or `origin`; generated domain aliases follow the same branch namespace,
 while explicit origins remain pinned. Origins normalize scheme/host case and
 default ports. Credentials, paths (including `/`), queries, fragments, wildcards,

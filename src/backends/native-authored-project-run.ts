@@ -70,6 +70,10 @@ import {
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
 import {
+  isNativeHttpsLeaseIdentity,
+  type NativeHttpsLeaseIdentity,
+} from "./native-https-owner-protocol.ts";
+import {
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
 } from "./native-runtime-client.ts";
@@ -189,11 +193,73 @@ export type NativeAuthoredProjectAdmission = {
     readonly expectedStart: NativeAuthoredProjectStartSelection;
     readonly refusal: unknown;
   }) => Promise<void>;
+  /**
+   * The run's shared HTTPS lease identity (HACK-2908), recorded before the
+   * lease request is delivered and cleared only after its release is
+   * confirmed, so a recovery after a lost frontend can release it by
+   * identity. Recording the same identity again is accepted.
+   */
+  readonly httpsLease: {
+    readonly record: (
+      run: string,
+      identity: NativeHttpsLeaseIdentity
+    ) => Promise<void>;
+    readonly clear: (run: string) => Promise<void>;
+  };
 };
 function refused(): never {
   throw new Error(
     "Native authored run artifact is unsafe, changed, or owned by another run; inspect native state before retrying. Values omitted."
   );
+}
+/** The per-run record of a shared HTTPS lease identity, beside the run's other records. */
+function httpsLeasePath(root: string, run: string): string {
+  if (!HEX32.test(run)) {
+    return refused();
+  }
+  return join(root, `${run}.https-lease.json`);
+}
+function httpsLeaseText(
+  run: string,
+  identity: NativeHttpsLeaseIdentity
+): string {
+  if (!isNativeHttpsLeaseIdentity(identity) || identity.run !== run) {
+    return refused();
+  }
+  return JSON.stringify({
+    version: 1,
+    kind: "native-authored-https-lease",
+    identity,
+  });
+}
+/** The recorded identity, `null` when the run recorded none; anything else refuses. */
+async function readHttpsLease(
+  path: string,
+  run: string
+): Promise<NativeHttpsLeaseIdentity | null> {
+  let text: string;
+  try {
+    text = (await readPrivate(path, 4096)).text;
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) {
+      return null;
+    }
+    throw error;
+  }
+  const value: unknown = JSON.parse(text);
+  if (
+    !(
+      isRecord(value) &&
+      keys(value, "identity,kind,version") &&
+      value.version === 1 &&
+      value.kind === "native-authored-https-lease" &&
+      isNativeHttpsLeaseIdentity(value.identity) &&
+      value.identity.run === run
+    )
+  ) {
+    return refused();
+  }
+  return value.identity;
 }
 function selected(value: unknown): NativeAuthoredProjectRun {
   if (
@@ -655,6 +721,11 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
      * only a run that carries it may resume a takeover from its removed
      * receipt, never one whose owner kept its publication.
      */
+    /** The lost run's recorded HTTPS lease identity, if it held one (HACK-2908). */
+    readonly httpsLease: {
+      readonly read: (run: string) => Promise<NativeHttpsLeaseIdentity | null>;
+      readonly remove: (run: string) => Promise<void>;
+    };
     readonly takeoverMark: {
       readonly write: (run: string) => Promise<void>;
       readonly present: (run: string) => Promise<boolean>;
@@ -744,6 +815,28 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
           run,
           assertFresh: store.check,
         }),
+      httpsLease: {
+        read: async (run) => {
+          const identity = await readHttpsLease(
+            httpsLeasePath(store.root.path, run),
+            run
+          );
+          await store.check();
+          return identity;
+        },
+        remove: async (run) => {
+          await store.check();
+          try {
+            await unlink(httpsLeasePath(store.root.path, run));
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              return;
+            }
+            throw error;
+          }
+          await synchronizeDirectories(store.held);
+        },
+      },
       takeoverMark: {
         write: async (run) => {
           const path = takeoverMarkPath(run);
@@ -1419,6 +1512,39 @@ export async function withNativeAuthoredProjectAdmission<T>(
               });
             },
           });
+        },
+        httpsLease: {
+          record: async (run, identity) => {
+            const path = httpsLeasePath(store.root.path, run);
+            const text = httpsLeaseText(run, identity);
+            await withMutation(async (check) => {
+              const current = await readHttpsLease(path, run);
+              if (current !== null) {
+                if (httpsLeaseText(run, current) !== text) {
+                  return refused();
+                }
+                return;
+              }
+              await check();
+              await writeExclusive(path, text);
+              await check();
+              await synchronizeDirectories(store.held);
+            });
+          },
+          clear: async (run) => {
+            await withMutation(async (check) => {
+              await check();
+              try {
+                await unlink(httpsLeasePath(store.root.path, run));
+              } catch (error) {
+                if (hasCode(error, "ENOENT")) {
+                  return;
+                }
+                throw error;
+              }
+              await synchronizeDirectories(store.held);
+            });
+          },
         },
         async reserve(input) {
           const record = started({

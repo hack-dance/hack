@@ -68,17 +68,46 @@ pub(super) fn stop_selected(
     // Stop wins against engine restarts: disarm every admitted policy and
     // confirm it with a fresh observation before the first stop request. A
     // restart already pending in the engine is cancelled by the stop itself.
-    if disarm {
-        disarm_owned(engine, receipt)?;
-    }
-    let mut selected = Vec::new();
-    for resource in receipt
+    let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
-    {
-        if let Some(value) = inspect_resource(engine, receipt, resource)? {
-            selected.push((resource, prepare(resource, &value)?));
+        .collect();
+    let prepare_one = |resource: &Resource| -> Result<Option<Prepared>, CandidateError> {
+        let value = if disarm {
+            disarm_and_inspect_one(engine, receipt, resource)?
+        } else {
+            inspect_resource(engine, receipt, resource)?
+        };
+        value.map(|value| prepare(resource, &value)).transpose()
+    };
+    let mut selected = Vec::new();
+    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let inspected: Vec<Result<Option<Prepared>, CandidateError>> = if chunk.len() == 1 {
+            vec![prepare_one(chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|resource| scope.spawn(|| prepare_one(resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_shutdown_refused",
+                                "Shutdown pre-stop worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for (&resource, result) in chunk.iter().zip(inspected) {
+            if let Some(prepared) = result? {
+                selected.push((resource, prepared));
+            }
         }
     }
     let stops = selected
@@ -98,14 +127,42 @@ pub(super) fn stop_selected(
         })?;
     // No container deletion is authorized until every selected instance has a
     // fresh matching terminal observation and that evidence is durable.
+    let observe_terminal =
+        |(resource, prepared): &(&Resource, Prepared)| -> Result<(String, Terminal), CandidateError> {
+            let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
+            let terminal = terminal(resource, &value, prepared.running)?;
+            if terminal.id != prepared.id {
+                return Err(refused());
+            }
+            Ok((format!("container:{}", resource.key), terminal))
+        };
     let mut observed = BTreeMap::new();
-    for (resource, prepared) in selected {
-        let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
-        let terminal = terminal(resource, &value, prepared.running)?;
-        if terminal.id != prepared.id {
-            return Err(refused());
+    for chunk in selected.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(String, Terminal), CandidateError>> = if chunk.len() == 1 {
+            vec![observe_terminal(&chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|entry| scope.spawn(|| observe_terminal(entry)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_shutdown_refused",
+                                "Shutdown post-stop worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for result in results {
+            let (key, terminal) = result?;
+            observed.insert(key, terminal);
         }
-        observed.insert(format!("container:{}", resource.key), terminal);
     }
     Ok(observed)
 }
@@ -515,36 +572,74 @@ pub fn recover_rebase(
 /// Disarm the engine restart policy of every owned container that still has one.
 /// Each target is ownership-verified by inspection before and after the update.
 /// Idempotent: an already disarmed or absent container needs no effect.
+#[cfg(any(target_os = "macos", test))]
 pub(super) fn disarm_owned(engine: &Engine<'_>, receipt: &Receipt) -> Result<(), CandidateError> {
-    for resource in receipt
+    let containers: Vec<&Resource> = receipt
         .resources
         .values()
         .filter(|r| r.kind == Kind::Container)
-    {
-        disarm_one(engine, receipt, resource)?;
+        .collect();
+    for chunk in containers.chunks(crate::project::execution::MAX_WAVE_CONCURRENCY) {
+        let results: Vec<Result<(), CandidateError>> = if chunk.len() == 1 {
+            vec![disarm_one(engine, receipt, chunk[0])]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|resource| scope.spawn(|| disarm_one(engine, receipt, resource)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(error(
+                                "graph_shutdown_refused",
+                                "Shutdown disarm worker terminated unexpectedly.",
+                            ))
+                        })
+                    })
+                    .collect()
+            })
+        };
+        for result in results {
+            result?;
+        }
     }
     Ok(())
 }
 
-/// Disarm one owned container. The receipt-admitted policy is the authority;
-/// an engine policy the receipt never admitted refuses without any effect.
-pub(super) fn disarm_one(
+/// Disarm one owned container and return its fresh verified inspect value if present.
+/// The receipt-admitted policy is the authority; an engine policy the receipt never
+/// admitted refuses without any effect.
+fn disarm_and_inspect_one(
     engine: &Engine<'_>,
     receipt: &Receipt,
     resource: &Resource,
-) -> Result<(), CandidateError> {
+) -> Result<Option<Value>, CandidateError> {
     let Some(value) = inspect_resource(engine, receipt, resource)? else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(id) = super::restart_policy::disarm_target(resource, &value)? else {
-        return Ok(());
+        return Ok(Some(value));
     };
     engine.disarm_restart_policy(&id)?;
     let value = inspect_resource(engine, receipt, resource)?.ok_or_else(refused)?;
     if value["Id"].as_str() != Some(id.as_str()) {
         return Err(refused());
     }
-    super::restart_policy::verify_disarmed(&value)
+    super::restart_policy::verify_disarmed(&value)?;
+    Ok(Some(value))
+}
+
+/// Disarm one owned container. The receipt-admitted policy is the authority;
+/// an engine policy the receipt never admitted refuses without any effect.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn disarm_one(
+    engine: &Engine<'_>,
+    receipt: &Receipt,
+    resource: &Resource,
+) -> Result<(), CandidateError> {
+    disarm_and_inspect_one(engine, receipt, resource).map(|_| ())
 }
 
 pub(super) fn stop_error(

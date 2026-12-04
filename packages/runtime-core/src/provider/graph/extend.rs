@@ -553,10 +553,7 @@ pub(super) fn run(
                 .resume_publications(&session.receipt, &resuming);
         }
         let mut created = BTreeSet::new();
-        for key in new_storage {
-            session.check_cancelled()?;
-            session.create_storage_resource(&key, false, &mut created)?;
-        }
+        session.create_storage_resources(&new_storage, false, &mut created)?;
         session.apply_created_volume_cadence(&created);
         // Jobs use the admitted template before private attachments.
         let templates = session.configs.clone();
@@ -684,15 +681,14 @@ fn rollback(
     // added and resumed containers that the CLI's rollback wait counts.
     shutdown::stop_selected(engine, &rollback_stops(&current, before), false)?;
     for kind in [Kind::Container, Kind::Network, Kind::Volume] {
-        for resource in added
+        let resources: Vec<&Resource> = added
             .resources
             .values()
-            .filter(|resource| resource.kind == kind)
-        {
-            if resource.cache.is_none() && resource.phase != "reserved" {
-                remove_owned_resource(engine, &added, resource, || Ok(()))?;
-            }
-        }
+            .filter(|resource| {
+                resource.kind == kind && resource.cache.is_none() && resource.phase != "reserved"
+            })
+            .collect();
+        remove_owned_resources_parallel(engine, &added, &resources, &|| Ok(()))?;
     }
     probes::cleanup(engine, &mut added)?;
     if has_new_environment {

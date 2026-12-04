@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "hack-vm-agent"
+version = "0.1.0"
+dependencies = [
+ "hack-vm-protocol",
+ "libc",
+]
+
+[[package]]
 name = "hack-vm-protocol"
 version = "0.1.0"
 dependencies = [
@@ -13,6 +21,7 @@ dependencies = [
 name = "hack-vmm"
 version = "0.1.0"
 dependencies = [
+ "hack-vm-agent",
  "hack-vm-protocol",
  "libc",
  "serde",

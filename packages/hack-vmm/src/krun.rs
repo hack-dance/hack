@@ -49,6 +49,45 @@ impl KernelFormat {
     }
 }
 
+/// Flag bit for `krun_set_live_resize`: enable live vCPU hotplug growth (up to 16 vCPUs).
+///
+/// Exported by Hack's patched `smol-machines/libkrun` (`int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags)`).
+/// Supported on non-TEE macOS aarch64 and Linux x86_64.
+pub const KRUN_LIVE_RESIZE_CPU: u32 = 1 << 0;
+
+/// Flag bit for `krun_set_live_resize`: enable live guest RAM growth via `virtio-mem`.
+///
+/// Exported by Hack's patched `smol-machines/libkrun`. Supported on non-TEE
+/// macOS and Linux (aarch64 and x86_64).
+pub const KRUN_LIVE_RESIZE_MEMORY: u32 = 1 << 1;
+
+/// Upper bound on guest RAM regions accepted from `krun_get_guest_ram` to keep
+/// host allocations strictly bounded.
+const MAX_GUEST_RAM_REGIONS: usize = 256;
+
+/// Default `krun_set_live_resize` flag bitmask supported by the current target.
+///
+/// On macOS aarch64 and Linux x86_64, both CPU and memory growth are enabled
+/// (`KRUN_LIVE_RESIZE_CPU | KRUN_LIVE_RESIZE_MEMORY`). On other targets (such
+/// as Linux aarch64, where CPU growth returns `-ENOTSUP`), only memory growth
+/// (`KRUN_LIVE_RESIZE_MEMORY`) is requested.
+pub const fn default_live_resize_flags() -> u32 {
+    #[cfg(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    ))]
+    {
+        KRUN_LIVE_RESIZE_CPU | KRUN_LIVE_RESIZE_MEMORY
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        KRUN_LIVE_RESIZE_MEMORY
+    }
+}
+
 /// Core `libkrun` symbols required to configure and enter a Hack-managed microVM.
 ///
 /// Every symbol here is exported by both upstream `libkrun` and Hack's patched
@@ -214,6 +253,78 @@ pub trait KrunApi: Send + Sync {
 
     /// Set the global `libkrun` logging verbosity level (`0..=5`).
     fn krun_set_log_level(&self, level: u32) -> Result<(), VmmError>;
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_control_socket`.
+    fn supports_control_socket(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_live_resize`.
+    fn supports_live_resize(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_get_guest_ram`.
+    fn supports_guest_ram(&self) -> bool {
+        false
+    }
+
+    /// Return true when the loaded `libkrun` library exports `krun_set_snapshot`.
+    fn supports_snapshot(&self) -> bool {
+        false
+    }
+
+    /// Configure a Unix stream control socket for a running microVM
+    /// (`krun_set_control_socket`, supporting `PAUSE`/`RESUME`/`STATUS`).
+    ///
+    /// Returns [`VmmError::UnsupportedSymbol`] when the loaded library does not
+    /// export `krun_set_control_socket`.
+    fn set_control_socket(&self, _ctx_id: u32, _socket_path: &Path) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_control_socket",
+        })
+    }
+
+    /// Enable or disable fresh-boot live CPU/RAM resize (`krun_set_live_resize`).
+    ///
+    /// Hack's patched `smol-machines/libkrun` exports:
+    /// `int32_t krun_set_live_resize(uint32_t ctx_id, uint32_t flags);`
+    /// where `flags = 0` disables resize and `flags = default_live_resize_flags()`
+    /// enables target-supported CPU (`1 << 0`) and memory (`1 << 1`) live growth.
+    ///
+    /// Returns [`VmmError::UnsupportedSymbol`] when the loaded library does not
+    /// export `krun_set_live_resize`.
+    fn set_live_resize(&self, _ctx_id: u32, _enabled: bool) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_live_resize",
+        })
+    }
+
+    /// Query the total published guest RAM size in MiB (`krun_get_guest_ram`).
+    ///
+    /// Hack's patched `smol-machines/libkrun` exports:
+    /// `int32_t krun_get_guest_ram(uint32_t ctx_id, uint64_t *regions, uint32_t max_regions, uint64_t *count);`
+    /// where each region is a `(gpa_start, host_va, len_bytes)` triple.
+    ///
+    /// Returns `Ok(None)` when `krun_get_guest_ram` reports `-ENOENT` (no guest
+    /// RAM mapping has been published for `ctx_id` yet, e.g. before
+    /// `krun_start_enter`), `Ok(Some(ram_mib))` once published, and
+    /// [`VmmError::UnsupportedSymbol`] when the symbol is absent.
+    fn get_guest_ram_mib(&self, _ctx_id: u32) -> Result<Option<u64>, VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_get_guest_ram",
+        })
+    }
+
+    /// Configure a snapshot directory for fork/restore boot (`krun_set_snapshot`).
+    ///
+    /// Returns [`VmmError::UnsupportedSymbol`] when the loaded library does not
+    /// export `krun_set_snapshot`.
+    fn set_snapshot(&self, _ctx_id: u32, _snapshot_dir: &Path) -> Result<(), VmmError> {
+        Err(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_snapshot",
+        })
+    }
 }
 
 /// Convert a Rust string slice into a NUL-free [`CString`] with contextual error.
@@ -396,6 +507,20 @@ type KrunSetPortMapFn = unsafe extern "C" fn(u32, *const *const c_char) -> i32;
 type KrunSetRlimitsFn = unsafe extern "C" fn(u32, *const *const c_char) -> i32;
 type KrunStartEnterFn = unsafe extern "C" fn(u32) -> i32;
 type KrunSetLogLevelFn = unsafe extern "C" fn(u32) -> i32;
+type KrunSetControlSocketFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
+type KrunSetLiveResizeFn = unsafe extern "C" fn(u32, u32) -> i32;
+type KrunGetGuestRamFn = unsafe extern "C" fn(u32, *mut u64, u32, *mut u64) -> i32;
+type KrunSetSnapshotFn = unsafe extern "C" fn(u32, *const c_char) -> i32;
+
+fn path_to_c_string(field: &'static str, path: &Path) -> Result<CString, VmmError> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| VmmError::invalid_input(field, "path must be valid UTF-8"))?;
+    if path_str.trim().is_empty() {
+        return Err(VmmError::invalid_input(field, "path must not be empty"));
+    }
+    to_c_string(field, path_str)
+}
 
 /// Resolve a typed C function pointer from `handle` using `dlsym`.
 ///
@@ -435,8 +560,11 @@ unsafe fn resolve_optional<F: Copy>(
 
 /// Dynamically loaded `libkrun` C ABI implementation backed by `libc::dlopen`.
 ///
-/// All required symbols are validated at [`Self::load`] time. The underlying
-/// library handle is closed automatically when this struct is dropped.
+/// All required symbols are validated at [`Self::load`] time. Optional
+/// elastic/control/snapshot symbols (`krun_set_control_socket`,
+/// `krun_set_live_resize`, `krun_get_guest_ram`, `krun_set_snapshot`) are
+/// resolved via `dlsym` when present. The underlying library handle is closed
+/// automatically when this struct is dropped.
 pub struct DlopenKrunApi {
     _handle: DlHandle,
     library_path: PathBuf,
@@ -456,6 +584,10 @@ pub struct DlopenKrunApi {
     f_set_rlimits: KrunSetRlimitsFn,
     f_start_enter: KrunStartEnterFn,
     f_set_log_level: KrunSetLogLevelFn,
+    f_set_control_socket: Option<KrunSetControlSocketFn>,
+    f_set_live_resize: Option<KrunSetLiveResizeFn>,
+    f_get_guest_ram: Option<KrunGetGuestRamFn>,
+    f_set_snapshot: Option<KrunSetSnapshotFn>,
 }
 
 impl DlopenKrunApi {
@@ -467,7 +599,7 @@ impl DlopenKrunApi {
         let inspection = handle.inspect(path)?;
 
         // SAFETY: Every signature below matches the exact C prototype in
-        // upstream `libkrun.h` and Hack's patched `libkrun.dylib`.
+        // upstream `libkrun.h` and Hack's patched `smol-machines/libkrun`.
         let (
             f_create_ctx,
             f_free_ctx,
@@ -484,6 +616,10 @@ impl DlopenKrunApi {
             f_set_rlimits,
             f_start_enter,
             f_set_log_level,
+            f_set_control_socket,
+            f_set_live_resize,
+            f_get_guest_ram,
+            f_set_snapshot,
         ) = unsafe {
             (
                 resolve_required::<KrunCreateCtxFn>(&handle, "krun_create_ctx")?,
@@ -501,6 +637,10 @@ impl DlopenKrunApi {
                 resolve_required::<KrunSetRlimitsFn>(&handle, "krun_set_rlimits")?,
                 resolve_required::<KrunStartEnterFn>(&handle, "krun_start_enter")?,
                 resolve_required::<KrunSetLogLevelFn>(&handle, "krun_set_log_level")?,
+                resolve_optional::<KrunSetControlSocketFn>(&handle, "krun_set_control_socket")?,
+                resolve_optional::<KrunSetLiveResizeFn>(&handle, "krun_set_live_resize")?,
+                resolve_optional::<KrunGetGuestRamFn>(&handle, "krun_get_guest_ram")?,
+                resolve_optional::<KrunSetSnapshotFn>(&handle, "krun_set_snapshot")?,
             )
         };
 
@@ -523,6 +663,10 @@ impl DlopenKrunApi {
             f_set_rlimits,
             f_start_enter,
             f_set_log_level,
+            f_set_control_socket,
+            f_set_live_resize,
+            f_get_guest_ram,
+            f_set_snapshot,
         })
     }
 
@@ -722,6 +866,137 @@ impl KrunApi for DlopenKrunApi {
         let rc = unsafe { (self.f_set_log_level)(level) };
         check_krun_rc("krun_set_log_level", rc)
     }
+
+    fn supports_control_socket(&self) -> bool {
+        self.f_set_control_socket.is_some()
+    }
+
+    fn supports_live_resize(&self) -> bool {
+        self.f_set_live_resize.is_some()
+    }
+
+    fn supports_guest_ram(&self) -> bool {
+        self.f_get_guest_ram.is_some()
+    }
+
+    fn supports_snapshot(&self) -> bool {
+        self.f_set_snapshot.is_some()
+    }
+
+    fn set_control_socket(&self, ctx_id: u32, socket_path: &Path) -> Result<(), VmmError> {
+        let f = self
+            .f_set_control_socket
+            .ok_or(VmmError::UnsupportedSymbol {
+                symbol: "krun_set_control_socket",
+            })?;
+        let c_path = path_to_c_string("control_socket", socket_path)?;
+        // SAFETY: `f` matches `int32_t krun_set_control_socket(uint32_t, const char *)`
+        // and `c_path` is a valid NUL-terminated string living across the call.
+        let rc = unsafe { f(ctx_id, c_path.as_ptr()) };
+        check_krun_rc("krun_set_control_socket", rc)
+    }
+
+    fn set_live_resize(&self, ctx_id: u32, enabled: bool) -> Result<(), VmmError> {
+        let f = self.f_set_live_resize.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_live_resize",
+        })?;
+        let flags = if enabled {
+            default_live_resize_flags()
+        } else {
+            0
+        };
+        // SAFETY: `f` matches `int32_t krun_set_live_resize(uint32_t, uint32_t)`.
+        let rc = unsafe { f(ctx_id, flags) };
+        check_krun_rc("krun_set_live_resize", rc)
+    }
+
+    fn get_guest_ram_mib(&self, ctx_id: u32) -> Result<Option<u64>, VmmError> {
+        let f = self.f_get_guest_ram.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_get_guest_ram",
+        })?;
+        const INLINE_REGIONS: usize = 16;
+        let mut inline_buf = [0u64; INLINE_REGIONS * 3];
+        let mut count: u64 = 0;
+
+        // SAFETY: `f` matches `int32_t krun_get_guest_ram(uint32_t, uint64_t *, uint32_t, uint64_t *)`.
+        // `inline_buf` provides writable storage for `INLINE_REGIONS * 3` `u64` elements and
+        // `count` is a valid writable `u64`.
+        let rc = unsafe {
+            f(
+                ctx_id,
+                inline_buf.as_mut_ptr(),
+                INLINE_REGIONS as u32,
+                &mut count,
+            )
+        };
+        if rc == -libc::ENOENT {
+            return Ok(None);
+        }
+        check_krun_rc("krun_get_guest_ram", rc)?;
+
+        let total_regions = usize::try_from(count).map_err(|_| {
+            VmmError::invalid_input(
+                "krun_get_guest_ram",
+                format!("guest RAM region count {count} exceeds host addressable range"),
+            )
+        })?;
+        if total_regions > MAX_GUEST_RAM_REGIONS {
+            return Err(VmmError::invalid_input(
+                "krun_get_guest_ram",
+                format!(
+                    "guest RAM region count {total_regions} exceeds maximum of {MAX_GUEST_RAM_REGIONS}"
+                ),
+            ));
+        }
+
+        let total_bytes = if total_regions <= INLINE_REGIONS {
+            sum_guest_ram_region_lengths(&inline_buf, total_regions)
+        } else {
+            let mut heap_buf = vec![0u64; total_regions * 3];
+            let mut retry_count: u64 = 0;
+            // SAFETY: `heap_buf` has `total_regions * 3` writable `u64` elements and
+            // `retry_count` is a valid writable `u64`.
+            let retry_rc = unsafe {
+                f(
+                    ctx_id,
+                    heap_buf.as_mut_ptr(),
+                    total_regions as u32,
+                    &mut retry_count,
+                )
+            };
+            if retry_rc == -libc::ENOENT {
+                return Ok(None);
+            }
+            check_krun_rc("krun_get_guest_ram", retry_rc)?;
+            let filled = usize::try_from(retry_count)
+                .unwrap_or(total_regions)
+                .min(total_regions);
+            sum_guest_ram_region_lengths(&heap_buf, filled)
+        };
+
+        Ok(Some(total_bytes / (1024 * 1024)))
+    }
+
+    fn set_snapshot(&self, ctx_id: u32, snapshot_dir: &Path) -> Result<(), VmmError> {
+        let f = self.f_set_snapshot.ok_or(VmmError::UnsupportedSymbol {
+            symbol: "krun_set_snapshot",
+        })?;
+        let c_dir = path_to_c_string("snapshot_dir", snapshot_dir)?;
+        // SAFETY: `f` matches `int32_t krun_set_snapshot(uint32_t, const char *)`
+        // and `c_dir` is a valid NUL-terminated string living across the call.
+        let rc = unsafe { f(ctx_id, c_dir.as_ptr()) };
+        check_krun_rc("krun_set_snapshot", rc)
+    }
+}
+
+fn sum_guest_ram_region_lengths(regions: &[u64], count: usize) -> u64 {
+    let mut total_bytes = 0u64;
+    for i in 0..count {
+        if let Some(&len) = regions.get(i * 3 + 2) {
+            total_bytes = total_bytes.saturating_add(len);
+        }
+    }
+    total_bytes
 }
 
 /// Recorded invocation made against [`MockKrunApi`].
@@ -794,6 +1069,22 @@ pub enum KrunCallRecord {
     SetLogLevel {
         level: u32,
     },
+    SetControlSocket {
+        ctx_id: u32,
+        socket_path: PathBuf,
+    },
+    SetLiveResize {
+        ctx_id: u32,
+        enabled: bool,
+        flags: u32,
+    },
+    GetGuestRam {
+        ctx_id: u32,
+    },
+    SetSnapshot {
+        ctx_id: u32,
+        snapshot_dir: PathBuf,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -802,20 +1093,24 @@ struct MockState {
     live_contexts: BTreeSet<u32>,
     calls: Vec<KrunCallRecord>,
     injected_errors: BTreeMap<&'static str, i32>,
+    unsupported_symbols: BTreeSet<&'static str>,
+    configured_ram_mib: BTreeMap<u32, u32>,
+    guest_ram_mib: BTreeMap<u32, u64>,
 }
 
 /// Deterministic in-memory mock implementing [`KrunApi`] for host unit tests.
 ///
 /// Records every call, tracks live context IDs to verify zero context leaks,
 /// enforces the same NUL-free string boundary as [`DlopenKrunApi`], and allows
-/// injecting negative `libkrun` return codes per symbol.
+/// injecting negative `libkrun` return codes or absent optional symbols.
 #[derive(Debug, Default)]
 pub struct MockKrunApi {
     state: Mutex<MockState>,
 }
 
 impl MockKrunApi {
-    /// Create a fresh mock with no calls and no injected errors.
+    /// Create a fresh mock with no calls, no injected errors, and all optional
+    /// extension symbols enabled.
     pub fn new() -> Self {
         Self::default()
     }
@@ -838,6 +1133,42 @@ impl MockKrunApi {
         state.injected_errors.remove(symbol);
     }
 
+    /// Mark an optional `krun_*` symbol as absent so capability probes return
+    /// `false` and direct invocations return [`VmmError::UnsupportedSymbol`].
+    pub fn disable_optional_symbol(&self, symbol: &'static str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.unsupported_symbols.insert(symbol);
+    }
+
+    /// Re-enable a previously disabled optional `krun_*` symbol.
+    pub fn enable_optional_symbol(&self, symbol: &'static str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.unsupported_symbols.remove(symbol);
+    }
+
+    /// Override the published guest RAM in MiB returned by
+    /// [`KrunApi::get_guest_ram_mib`] for `ctx_id`.
+    pub fn set_mock_guest_ram_mib(&self, ctx_id: u32, ram_mib: Option<u64>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match ram_mib {
+            Some(mib) => {
+                state.guest_ram_mib.insert(ctx_id, mib);
+            }
+            None => {
+                state.guest_ram_mib.remove(&ctx_id);
+            }
+        }
+    }
+
     /// Return a snapshot of every recorded call in invocation order.
     pub fn calls(&self) -> Vec<KrunCallRecord> {
         let state = self
@@ -854,6 +1185,21 @@ impl MockKrunApi {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.live_contexts.iter().copied().collect()
+    }
+
+    fn is_symbol_supported(&self, symbol: &'static str) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !state.unsupported_symbols.contains(symbol)
+    }
+
+    fn check_supported(state: &MockState, symbol: &'static str) -> Result<(), VmmError> {
+        if state.unsupported_symbols.contains(symbol) {
+            return Err(VmmError::UnsupportedSymbol { symbol });
+        }
+        Ok(())
     }
 
     fn check_injected(state: &MockState, symbol: &'static str) -> Result<(), VmmError> {
@@ -900,6 +1246,8 @@ impl KrunApi for MockKrunApi {
         Self::check_injected(&state, "krun_free_ctx")?;
         Self::require_live_ctx(&state, "krun_free_ctx", ctx_id)?;
         state.live_contexts.remove(&ctx_id);
+        state.configured_ram_mib.remove(&ctx_id);
+        state.guest_ram_mib.remove(&ctx_id);
         state.calls.push(KrunCallRecord::FreeCtx { ctx_id });
         Ok(())
     }
@@ -911,6 +1259,7 @@ impl KrunApi for MockKrunApi {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::check_injected(&state, "krun_set_vm_config")?;
         Self::require_live_ctx(&state, "krun_set_vm_config", ctx_id)?;
+        state.configured_ram_mib.insert(ctx_id, ram_mib);
         state.calls.push(KrunCallRecord::SetVmConfig {
             ctx_id,
             num_vcpus,
@@ -1121,6 +1470,12 @@ impl KrunApi for MockKrunApi {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::check_injected(&state, "krun_start_enter")?;
         Self::require_live_ctx(&state, "krun_start_enter", ctx_id)?;
+        if let Some(&ram_mib) = state.configured_ram_mib.get(&ctx_id) {
+            state
+                .guest_ram_mib
+                .entry(ctx_id)
+                .or_insert_with(|| u64::from(ram_mib));
+        }
         state.calls.push(KrunCallRecord::StartEnter { ctx_id });
         Ok(())
     }
@@ -1132,6 +1487,87 @@ impl KrunApi for MockKrunApi {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self::check_injected(&state, "krun_set_log_level")?;
         state.calls.push(KrunCallRecord::SetLogLevel { level });
+        Ok(())
+    }
+
+    fn supports_control_socket(&self) -> bool {
+        self.is_symbol_supported("krun_set_control_socket")
+    }
+
+    fn supports_live_resize(&self) -> bool {
+        self.is_symbol_supported("krun_set_live_resize")
+    }
+
+    fn supports_guest_ram(&self) -> bool {
+        self.is_symbol_supported("krun_get_guest_ram")
+    }
+
+    fn supports_snapshot(&self) -> bool {
+        self.is_symbol_supported("krun_set_snapshot")
+    }
+
+    fn set_control_socket(&self, ctx_id: u32, socket_path: &Path) -> Result<(), VmmError> {
+        let _ = path_to_c_string("control_socket", socket_path)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_control_socket")?;
+        Self::check_injected(&state, "krun_set_control_socket")?;
+        Self::require_live_ctx(&state, "krun_set_control_socket", ctx_id)?;
+        state.calls.push(KrunCallRecord::SetControlSocket {
+            ctx_id,
+            socket_path: socket_path.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn set_live_resize(&self, ctx_id: u32, enabled: bool) -> Result<(), VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_live_resize")?;
+        Self::check_injected(&state, "krun_set_live_resize")?;
+        Self::require_live_ctx(&state, "krun_set_live_resize", ctx_id)?;
+        let flags = if enabled {
+            default_live_resize_flags()
+        } else {
+            0
+        };
+        state.calls.push(KrunCallRecord::SetLiveResize {
+            ctx_id,
+            enabled,
+            flags,
+        });
+        Ok(())
+    }
+
+    fn get_guest_ram_mib(&self, ctx_id: u32) -> Result<Option<u64>, VmmError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_get_guest_ram")?;
+        Self::check_injected(&state, "krun_get_guest_ram")?;
+        Self::require_live_ctx(&state, "krun_get_guest_ram", ctx_id)?;
+        state.calls.push(KrunCallRecord::GetGuestRam { ctx_id });
+        Ok(state.guest_ram_mib.get(&ctx_id).copied())
+    }
+
+    fn set_snapshot(&self, ctx_id: u32, snapshot_dir: &Path) -> Result<(), VmmError> {
+        let _ = path_to_c_string("snapshot_dir", snapshot_dir)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::check_supported(&state, "krun_set_snapshot")?;
+        Self::check_injected(&state, "krun_set_snapshot")?;
+        Self::require_live_ctx(&state, "krun_set_snapshot", ctx_id)?;
+        state.calls.push(KrunCallRecord::SetSnapshot {
+            ctx_id,
+            snapshot_dir: snapshot_dir.to_path_buf(),
+        });
         Ok(())
     }
 }
@@ -1170,6 +1606,107 @@ mod tests {
     }
 
     #[test]
+    fn mock_krun_optional_elastic_control_and_snapshot_symbols() {
+        let mock = MockKrunApi::new();
+        assert!(mock.supports_control_socket());
+        assert!(mock.supports_live_resize());
+        assert!(mock.supports_guest_ram());
+        assert!(mock.supports_snapshot());
+
+        let ctx = mock.krun_create_ctx().unwrap();
+        mock.krun_set_vm_config(ctx, 2, 2048).unwrap();
+        mock.set_control_socket(ctx, Path::new("/tmp/hack-ctrl.sock"))
+            .unwrap();
+        mock.set_live_resize(ctx, true).unwrap();
+        mock.set_snapshot(ctx, Path::new("/tmp/hack-snap")).unwrap();
+
+        // Before krun_start_enter, guest RAM mapping is not yet published.
+        assert_eq!(mock.get_guest_ram_mib(ctx).unwrap(), None);
+
+        // Once entered, guest RAM mapping publishes configured RAM size.
+        mock.krun_start_enter(ctx).unwrap();
+        assert_eq!(mock.get_guest_ram_mib(ctx).unwrap(), Some(2048));
+
+        // Disabling an optional symbol surfaces UnsupportedSymbol cleanly.
+        mock.disable_optional_symbol("krun_set_live_resize");
+        assert!(!mock.supports_live_resize());
+        let err = mock.set_live_resize(ctx, false).unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::UnsupportedSymbol {
+                symbol: "krun_set_live_resize"
+            }
+        ));
+
+        mock.disable_optional_symbol("krun_set_control_socket");
+        assert!(!mock.supports_control_socket());
+        let err = mock
+            .set_control_socket(ctx, Path::new("/tmp/ctrl2.sock"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::UnsupportedSymbol {
+                symbol: "krun_set_control_socket"
+            }
+        ));
+
+        mock.disable_optional_symbol("krun_get_guest_ram");
+        assert!(!mock.supports_guest_ram());
+        let err = mock.get_guest_ram_mib(ctx).unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::UnsupportedSymbol {
+                symbol: "krun_get_guest_ram"
+            }
+        ));
+
+        mock.disable_optional_symbol("krun_set_snapshot");
+        assert!(!mock.supports_snapshot());
+        let err = mock.set_snapshot(ctx, Path::new("/tmp/snap2")).unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::UnsupportedSymbol {
+                symbol: "krun_set_snapshot"
+            }
+        ));
+
+        let calls = mock.calls();
+        assert!(calls.contains(&KrunCallRecord::SetControlSocket {
+            ctx_id: ctx,
+            socket_path: PathBuf::from("/tmp/hack-ctrl.sock"),
+        }));
+        assert!(calls.contains(&KrunCallRecord::SetLiveResize {
+            ctx_id: ctx,
+            enabled: true,
+            flags: default_live_resize_flags(),
+        }));
+        assert!(calls.contains(&KrunCallRecord::SetSnapshot {
+            ctx_id: ctx,
+            snapshot_dir: PathBuf::from("/tmp/hack-snap"),
+        }));
+        assert!(calls.contains(&KrunCallRecord::GetGuestRam { ctx_id: ctx }));
+
+        mock.krun_free_ctx(ctx).unwrap();
+    }
+
+    #[test]
+    fn guest_ram_region_summation_handles_split_regions() {
+        let two_gib = 2u64 * 1024 * 1024 * 1024;
+        let one_gib = 1024u64 * 1024 * 1024;
+        // Two triples: (gpa_start, host_va, len)
+        let regions = [
+            0x8000_0000,
+            0x1_0000_0000,
+            two_gib,
+            0x1_0000_0000,
+            0x2_0000_0000,
+            one_gib,
+        ];
+        let total = sum_guest_ram_region_lengths(&regions, 2);
+        assert_eq!(total / (1024 * 1024), 3072);
+    }
+
+    #[test]
     fn mock_krun_rejects_interior_nul_bytes() {
         let mock = MockKrunApi::new();
         let ctx = mock.krun_create_ctx().unwrap();
@@ -1181,6 +1718,15 @@ mod tests {
             .krun_set_exec(ctx, "/sbin/init", &["a\0b".to_owned()], &[])
             .unwrap_err();
         assert!(matches!(err, VmmError::InteriorNul { field: "argv" }));
+        let err = mock
+            .set_control_socket(ctx, Path::new("/tmp/bad\0ctrl.sock"))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            VmmError::InteriorNul {
+                field: "control_socket"
+            }
+        ));
     }
 
     #[test]

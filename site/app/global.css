@@ -8,6 +8,18 @@ body {
   margin: 0;
   font-family: var(--font-sans);
 }
+/* The Hack symbol, on the home page and in the docs nav. It is a mask over the
+   current text colour, so it follows the theme and needs no tile behind it.
+   The file is the desktop app's mark (see `lib/brand.ts`). */
+.hack-mark {
+  display: inline-block;
+  flex: none;
+  width: 22px;
+  height: 20px;
+  background: currentColor;
+  -webkit-mask: url("/brand/hack-mark.svg") center / contain no-repeat;
+  mask: url("/brand/hack-mark.svg") center / contain no-repeat;
+}
 /* The home page. Every rule is scoped under `.home`; its colours are variables
    set here for the light theme and under `.dark` for the dark one. The two
    canvas figures read the same variables, so they follow the theme. */
@@ -131,6 +143,9 @@ body {
   border-bottom: 1px solid var(--line);
 }
 .home .logo {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
   font-weight: 600;
   font-size: 16px;
   letter-spacing: -0.01em;

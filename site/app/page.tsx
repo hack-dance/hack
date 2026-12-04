@@ -166,6 +166,7 @@ export default function Home() {
 
       <header className="wrap top">
         <Link className="logo" href="/">
+          <span aria-hidden="true" className="hack-mark" />
           hack
         </Link>
         <nav aria-label="Site">

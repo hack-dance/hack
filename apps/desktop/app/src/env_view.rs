@@ -823,7 +823,7 @@ impl HackApp {
                     key_row = key_row.child(needs_cli(
                         id,
                         label,
-                        "Needs the CLI: choosing the key source for a run (R26)",
+                        "Needs the CLI: choosing the key source for a run",
                     ));
                 }
             }

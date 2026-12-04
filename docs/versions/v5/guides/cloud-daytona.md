@@ -78,6 +78,11 @@ case "$code" in 000|502|503|504) echo "hack: https://$host did not answer (HTTP 
 echo "hack: https://$host answers (HTTP $code)"
 ```
 
+## Cloud credentials
+
+Not documented in the Daytona pages read for this guide. Daytona *Secrets*
+give processes a placeholder; use `envVars` for values a program must read.
+
 ## Check it
 
 The script's output ends with `hack: https://<project host> answers (HTTP <code>)`.

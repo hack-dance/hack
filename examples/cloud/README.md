@@ -11,7 +11,7 @@ which says where the files go, what was run and where.
 | `dev-containers/` | Dev containers and Codespaces | `.devcontainer/` |
 | `cursor/` | Cursor cloud agents | `.cursor/` |
 | `claude-code/` | Claude Code on the web | `.claude/` (merge `settings.json` into yours) |
-| `codex/` | OpenAI Codex cloud (env only) | `hack-setup.sh`, as the environment's setup script |
+| `codex/` | OpenAI Codex cloud | `hack-setup.sh` as the Install script, `start-skill.md` as the Start skill |
 | `daytona/` | Daytona | `Dockerfile` for the snapshot, `hack-start.sh` after each start |
 
 Until Hack 5.0 is stable, every script installs the v5 prerelease

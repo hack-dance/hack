@@ -38,6 +38,36 @@ script can run again safely, installs `hack-next` when it is missing, and ends
 with a one-line health check: `hack: https://<project host> answers (HTTP <code>)`
 once the project answers through Hack's proxy, or an error and exit status 1.
 
+## Network hosts and release archives
+
+A pinned `hack-next` install needs HTTPS to `github.com`,
+`release-assets.githubusercontent.com` (release downloads redirect there) and
+`api.github.com` (the installer's manager looks up the release). In a run
+behind a proxy that allowed only `registry.npmjs.org`, the install got 403;
+without `api.github.com` it stopped with
+`hack-next: Network unavailable or interrupted; installation unchanged.`
+`global install` also pulls the proxy images from Docker Hub
+(`registry-1.docker.io`, `auth.docker.io`, and `production.cloudfront.docker.com`
+for the layers), and tries to download mutagen from `github.com/mutagen-io`,
+which may fail with only a warning.
+
+What each release publishes for Linux:
+
+| Release | Linux archives | Checksums |
+| --- | --- | --- |
+| `4.3.1` (current `latest`) | `hack-4.3.1-linux-x86_64.tar.gz` only | none outside the archive |
+| `5.0.0-next.34`, `5.0.0-next.35` | `hack-<version>-linux-x86_64-compose.tar.gz` and `-linux-arm64-compose.tar.gz`, through `hack-next-install.sh` | `SHA256SUMS-linux`, `INSTALLER-SHA256SUMS` |
+
+## Agent guidance in cloud sessions
+
+A Hack plugin or skill installed on your own machine is not there in a cloud
+session: Codex says personal skills are not synced, and Claude Code loads only
+the repository's `CLAUDE.md`, `.claude/` skills and settings. Commit the
+guidance with the code: `hack-next setup codex` writes Hack's Codex skills into
+the repository (`.codex/skills/`), and each page below gives the session hook,
+start script or Start skill to commit or paste. Whether each service loads
+those skills was not tested.
+
 ## Pick your environment
 
 Each page says at the top what was run, when, with which version, and where:
@@ -51,7 +81,7 @@ environment as its provider documents it.
 | GitHub Codespaces | Not run in the service | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Cursor cloud agents](cloud-cursor.md) |
-| OpenAI Codex cloud | Env-only use run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; no Docker there | [Codex cloud](cloud-codex.md) |
+| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; no Docker there; not run in the service | [Codex cloud](cloud-codex.md) |
 | boat.dev | Not run; page checked against the provider's documentation | [boat.dev](cloud-boat.md) |
 | Daytona | Not run; page checked against the provider's documentation | [Daytona](cloud-daytona.md) |
 

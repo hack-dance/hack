@@ -110,6 +110,17 @@ installed through the proxy). The documented Bun proxy problem affects
 `bun install` in your project, not Hack. `dockerd`, started by the hook,
 inherits the session's proxy settings for image pulls.
 
+## Cloud credentials
+
+A browser sign-in cannot run here: Claude Code's documentation lists
+"Interactive auth like AWS SSO" as not supported in cloud sessions. For API
+keys and tokens it documents *network secrets*, which its proxy attaches to
+requests for the hosts you list, so the key stays outside the VM. It documents
+no OIDC or workload-identity federation; for private networks it points to
+self-hosted environments. See
+[cloud environments](https://code.claude.com/docs/en/cloud-environments).
+Not tested here.
+
 ## Check it
 
 The hook's output ends with `hack: https://<project host> answers (HTTP <code>)`.

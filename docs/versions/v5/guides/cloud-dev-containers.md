@@ -149,6 +149,11 @@ stdin rather than `--remote-env`, which puts it in the process list, or use an
 editor terminal, which gets the container's environment. In Codespaces the
 secret is in every terminal.
 
+## Cloud credentials
+
+Not covered: the Codespaces documentation on cloud-provider access was not
+read for this page. Codespaces secrets arrive as environment variables.
+
 ## What is different from a laptop
 
 - **Addresses.** The container has no DNS for Hack's names. Use

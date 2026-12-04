@@ -62,6 +62,11 @@ if the restored home directory has a new device or inode, `hack-next` refuses
 the channel and the script's installer stops. Start from a snapshot taken
 before Hack was installed if that happens.
 
+## Cloud credentials
+
+Not documented in the boat.dev pages read for this guide; environment secrets
+arrive as environment variables and secret files.
+
 ## Check it
 
 From your machine, `boat exec <sandbox> --cwd <repo> '<command>'` runs a command

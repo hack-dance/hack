@@ -126,6 +126,17 @@ the repository and set its **environment.json location** to that repository. A
 new environment defaults to **None (skip environment.json)**, which ignores the
 files above. Builds use the files from the default branch.
 
+## Cloud credentials
+
+Cursor's
+[security and network](https://docs.grok.com/build/agents-window/cloud-agent/security-network)
+page says to prefer short-lived OIDC tokens over long-lived keys, and that a
+cloud agent can mint a signed JWT from a local socket to present to AWS, GCP,
+Azure or Vault. It gives no setup steps for the provider side. For private
+resources it names Tailscale userspace networking or Cloudflare Tunnel.
+*Runtime Secrets* are redacted from the agent's output; *Build Secrets* reach
+only the Docker build. Not tested here.
+
 ## Check it
 
 The start output ends with `hack: https://<project host> answers (HTTP <code>)`.

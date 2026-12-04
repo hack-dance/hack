@@ -280,7 +280,13 @@ read, that prompt is 1Password's own.
   `PATH`. Relative and empty `PATH` entries are skipped. An `op` that lies
   inside the project, or inside any checkout of its repository, is never run,
   directly or through a link: a repository must not be able to supply the
-  program that reads your vault.
+  program that reads your vault. "Any checkout" means the checkout the project
+  is in, even when the project is a subdirectory of it, the repository's main
+  checkout and each of its linked worktrees. Hack reads that from the
+  repository's own files and does not run `git` for it. If a repository is
+  there but its layout cannot be read, Hack runs no provider program and says
+  so. A separate clone of the same repository somewhere else on disk is not
+  covered.
 - When it fails, Hack says which variable and gives one of a few fixed
   reasons: the program was not found, it did not answer in time, or it did not
   return the value. 1Password's own message is never shown, logged or stored,

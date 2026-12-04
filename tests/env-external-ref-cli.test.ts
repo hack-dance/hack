@@ -248,6 +248,10 @@ test(
       ["--ref", `API_TOKEN=op://${VAULT_WORD}/item`],
       ["--ref", `API_TOKEN=op://${VAULT_WORD}/item/field?attribute=password`],
       ["--ref", `not a key=${REFERENCE}`],
+      // A trailing line feed is refused, not quietly dropped, in both spellings.
+      ["--ref", `API_TOKEN=${REFERENCE}\n`],
+      ["--ref", "API_TOKEN", `${REFERENCE}\n`],
+      ["--ref", "API_TOKEN", ` ${REFERENCE}`],
     ]) {
       const result = await runHack(project, ["env", "set", ...args]);
       expect(result.exitCode).not.toBe(0);
@@ -259,6 +263,71 @@ test(
         "utf8"
       )
     ).toBe(before);
+    expect(await opCalls(project)).toEqual([]);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "env set --ref keeps the reference exactly as typed",
+  async () => {
+    const project = await createProject();
+    await fakeOp(project, `printf 'got:%s' "$4"`);
+    // A field name can end in a space. It is part of the reference.
+    const spaced = "op://synthetic-vault/synthetic-item/field ";
+    for (const args of [
+      ["--ref", `FIRST=${spaced}`],
+      ["--ref", "SECOND", spaced],
+    ]) {
+      expect((await runHack(project, ["env", "set", ...args])).exitCode).toBe(
+        0
+      );
+    }
+    const values = await layer(project);
+    expect(values.global?.FIRST).toEqual({ ref: spaced });
+    expect(values.global?.SECOND).toEqual({ ref: spaced });
+    // And it reaches the provider unchanged, as one argument.
+    expect(await runHack(project, ["env", "get", "FIRST"])).toMatchObject({
+      exitCode: 0,
+      stdout: `got:${spaced}`,
+    });
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "env set --ref does not move a legacy project to env layers as a side effect",
+  async () => {
+    const project = await createProject();
+    await fakeOp(project, `printf '%s' '${VALUE}'`);
+    // A project still on the legacy contract, with a secret entry whose
+    // migration would read the secret backend and create a project key.
+    await rm(resolve(project.projectDir, "hack.env.default.yaml"));
+    const contract = resolve(project.projectDir, "hack.env.json");
+    const contractText = `${JSON.stringify({
+      version: 1,
+      vars: [{ key: "LEGACY_SECRET", source: "keychain", required: false }],
+    })}\n`;
+    await writeFile(contract, contractText);
+
+    const result = await runHack(project, [
+      "env",
+      "set",
+      "--ref",
+      `API_TOKEN=${REFERENCE}`,
+    ]);
+    expect(result.exitCode).not.toBe(0);
+    const output = `${result.stdout}${result.stderr}`;
+    expect(output).toContain("hack doctor --migrate-env-config");
+    expect(output).not.toContain(VAULT_WORD);
+    // Nothing moved, nothing created.
+    expect(await readFile(contract, "utf8")).toBe(contractText);
+    expect(
+      await Bun.file(
+        resolve(project.projectDir, "hack.env.default.yaml")
+      ).exists()
+    ).toBe(false);
+    expect(await keyExists(project)).toBe(false);
     expect(await opCalls(project)).toEqual([]);
   },
   CLI_TEST_TIMEOUT_MS

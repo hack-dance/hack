@@ -7,9 +7,10 @@
  * knows nothing about projects. This module is the only place that joins it
  * to a command.
  */
-import { realpath } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { HackCliError } from "./cli-result.ts";
-import { listGitWorktrees } from "./git-worktree.ts";
+import { isRecord } from "./guards.ts";
 import {
   createSecretSourceSession,
   type SecretSourceSessionFailure,
@@ -21,9 +22,14 @@ export type ExternalEnvReference = {
   readonly reference: string;
 };
 
-const FAILURE_TEXT: Readonly<
-  Record<SecretSourceSessionFailure["code"], string>
-> = {
+/** Why a command could not get a value; the provider's codes and one of ours. */
+export type ExternalEnvFailure =
+  | SecretSourceSessionFailure["code"]
+  | "repository_unknown";
+
+const FAILURE_TEXT: Readonly<Record<ExternalEnvFailure, string>> = {
+  repository_unknown:
+    "Hack could not read the layout of the git repository this project is in, so it cannot rule out a provider program that the repository supplies. No provider program was run",
   not_installed:
     "its program was not found. For 1Password, install the `op` command line tool, or set HACK_OP_PATH to its absolute path",
   timeout:
@@ -42,12 +48,12 @@ const FAILURE_TEXT: Readonly<
  * a vault or an item, or anything the provider printed.
  */
 export class ProjectEnvSourceFailedError extends HackCliError {
-  readonly failure: SecretSourceSessionFailure["code"];
+  readonly failure: ExternalEnvFailure;
 
   constructor(opts: {
     readonly keys: readonly string[];
     readonly provider: string;
-    readonly failure: SecretSourceSessionFailure["code"];
+    readonly failure: ExternalEnvFailure;
   }) {
     const names = [...opts.keys].sort((left, right) =>
       left.localeCompare(right)
@@ -62,32 +68,150 @@ export class ProjectEnvSourceFailedError extends HackCliError {
   }
 }
 
+const GIT_ENTRY = ".git";
+const GIT_FILE_PREFIX = "gitdir: ";
+/** Larger than any path a git pointer file holds. */
+const GIT_POINTER_LIMIT_BYTES = 16 * 1024;
+
+function isMissing(error: unknown): boolean {
+  return (
+    isRecord(error) && (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
+}
+
 /**
- * The canonical directories a provider program must not live in: the project
- * and every checkout of its repository. When the project is not a git
- * checkout, or git cannot list its checkouts, that is the project alone.
+ * The path a git pointer file holds: its text without the one line feed git
+ * ends it with. Nothing else is removed, because a directory name may end in
+ * a space. `null` when the file is not there.
+ */
+async function readGitPointer(path: string): Promise<string | null> {
+  let text: string;
+  try {
+    const file = Bun.file(path);
+    if (file.size > GIT_POINTER_LIMIT_BYTES) {
+      throw new Error("git pointer file too large");
+    }
+    text = await file.text();
+  } catch (error: unknown) {
+    if (isMissing(error)) {
+      return null;
+    }
+    throw error;
+  }
+  return text.endsWith("\n") ? text.slice(0, -1) : text;
+}
+
+/** The git directory of the checkout whose `.git` entry is in `directory`. */
+async function gitDirectoryAt(directory: string): Promise<string | null> {
+  const entry = join(directory, GIT_ENTRY);
+  let kind: Awaited<ReturnType<typeof stat>>;
+  try {
+    kind = await stat(entry);
+  } catch (error: unknown) {
+    if (isMissing(error)) {
+      return null;
+    }
+    throw error;
+  }
+  if (kind.isDirectory()) {
+    return await realpath(entry);
+  }
+  const pointer = await readGitPointer(entry);
+  if (!pointer?.startsWith(GIT_FILE_PREFIX)) {
+    throw new Error("unreadable git pointer file");
+  }
+  return await realpath(
+    resolve(directory, pointer.slice(GIT_FILE_PREFIX.length))
+  );
+}
+
+/**
+ * The canonical directories a provider program must not live in: the project,
+ * the checkout it is in, and every other checkout of the same repository (the
+ * main one and each linked worktree).
+ *
+ * This is read from the repository's own files, not by running `git`: the
+ * answer decides which program may read the user's vault, and a `git` found
+ * on `PATH` is a program a repository could supply. It returns `unknown`
+ * when a repository is there but its layout cannot be read, and the caller
+ * then refuses. Only a project with no `.git` entry in it or above it counts
+ * as outside any repository. A separate clone of the same repository
+ * elsewhere on disk is not part of this.
  */
 export async function secretSourceForbiddenRoots(opts: {
   readonly projectRoot: string;
-}): Promise<readonly string[]> {
-  const candidates = [
-    opts.projectRoot,
-    ...((
-      await listGitWorktrees({ repoRoot: opts.projectRoot, timeoutMs: 5000 })
-    )
-      ?.map((entry) => entry.path)
-      .filter((path) => path !== "") ?? []),
-  ];
-  const roots = new Set<string>();
-  for (const candidate of candidates) {
-    roots.add(candidate);
-    try {
-      roots.add(await realpath(candidate));
-    } catch {
-      // A checkout that is listed but gone holds no program.
+}): Promise<readonly string[] | "unknown"> {
+  try {
+    const project = await realpath(opts.projectRoot);
+    const roots = new Set<string>([opts.projectRoot, project]);
+    let checkout: string | null = null;
+    let gitDirectory: string | null = null;
+    for (let directory = project; ; directory = dirname(directory)) {
+      gitDirectory = await gitDirectoryAt(directory);
+      if (gitDirectory !== null) {
+        checkout = directory;
+        break;
+      }
+      if (dirname(directory) === directory) {
+        break;
+      }
+    }
+    if (checkout === null || gitDirectory === null) {
+      return [...roots];
+    }
+    roots.add(checkout);
+    // A linked worktree's git directory names the shared one in `commondir`.
+    const common = await readGitPointer(join(gitDirectory, "commondir"));
+    const commonDirectory =
+      common === null
+        ? gitDirectory
+        : await realpath(resolve(gitDirectory, common));
+    if (basename(commonDirectory) === GIT_ENTRY) {
+      roots.add(dirname(commonDirectory));
+    }
+    for (const worktree of await linkedWorktreeRoots(commonDirectory)) {
+      roots.add(worktree);
+    }
+    return [...roots];
+  } catch {
+    return "unknown";
+  }
+}
+
+/**
+ * The linked worktrees a repository records, each as written and, when it
+ * still exists, as its canonical path. Throws when an entry cannot be read.
+ */
+async function linkedWorktreeRoots(commonDirectory: string): Promise<string[]> {
+  const registry = join(commonDirectory, "worktrees");
+  let names: string[] = [];
+  try {
+    names = await readdir(registry);
+  } catch (error: unknown) {
+    if (!isMissing(error)) {
+      throw error;
     }
   }
-  return [...roots];
+  const roots: string[] = [];
+  for (const name of names) {
+    // Each entry records where that worktree's `.git` file is.
+    const pointer = await readGitPointer(join(registry, name, "gitdir"));
+    if (pointer === null || pointer === "") {
+      throw new Error("unreadable worktree entry");
+    }
+    const worktree = dirname(resolve(join(registry, name), pointer));
+    roots.push(worktree);
+    try {
+      roots.push(await realpath(worktree));
+    } catch (error: unknown) {
+      // A worktree that was removed without `git worktree prune` holds no
+      // program; anything else is not known.
+      if (!isMissing(error)) {
+        throw error;
+      }
+    }
+  }
+  return roots;
 }
 
 /**
@@ -108,6 +232,13 @@ export async function resolveExternalEnvReferences(opts: {
     return new Map();
   }
   const forbiddenRoots = await secretSourceForbiddenRoots(opts);
+  if (forbiddenRoots === "unknown") {
+    throw new ProjectEnvSourceFailedError({
+      keys: opts.references.map((entry) => entry.key),
+      provider: opts.references[0]?.provider ?? "",
+      failure: "repository_unknown",
+    });
+  }
   const cancel = new AbortController();
   let received: "SIGINT" | "SIGTERM" | undefined;
   const onInterrupt = (): void => {

@@ -2504,11 +2504,18 @@ async function setEnvReference(input: {
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
   });
-  await maybeMigrateLegacyProjectEnv({
-    project,
-    projectName: await resolveProjectName(project),
-    reason: "mutation",
-  });
+  // Storing a reference never moves a project off the legacy env files as a
+  // side effect: that move reads the project's existing secrets and can
+  // create a project key. The owner makes it first, on purpose.
+  await assertEnvMigrationFinished(project);
+  if (
+    !(await projectEnvConfigExists({ projectDir: project.projectDir })) &&
+    (await readHackEnvContract({ projectDir: project.projectDir })).exists
+  ) {
+    throw new ClosedCliError(
+      "Refusing to store this reference: this project still uses the legacy env files, and a reference lives in the env layer files. Move the project first with `hack doctor --migrate-env-config`, then run this again. Nothing was written."
+    );
+  }
   const result = await setProjectEnvReference({
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -2542,10 +2549,19 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
   );
   const valueFromStdin = args.options.valueStdin === true;
   if (args.options.ref === true) {
+    // The reference is taken exactly as typed: nothing is trimmed, so a
+    // trailing space that belongs to a field name is kept and a trailing
+    // line feed is refused instead of quietly dropped.
+    const typed = args.positionals.key ?? "";
+    const equals = typed.indexOf("=");
+    const [key, reference] =
+      rawValue !== undefined || equals === -1
+        ? [typed.trim(), rawValue ?? null]
+        : [typed.slice(0, equals).trim(), typed.slice(equals + 1)];
     return await setEnvReference({
       ctx,
-      key: keyFromSpec,
-      reference: valueFromSpec,
+      key,
+      reference,
       options: args.options,
     });
   }

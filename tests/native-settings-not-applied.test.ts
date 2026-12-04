@@ -11,8 +11,9 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
 // HACK-2854: a setting is either applied or reported, never silently ignored.
-// Native-format projects do not apply internal, logs or
-// native.startTimeoutSeconds yet, so up, restart and config validate say so.
+// Native-format projects do not apply internal or logs yet, and the Compose
+// backend does not apply native.startTimeoutSeconds (the native engine does),
+// so up, restart and config validate say so.
 const CLI_TEST_TIMEOUT_MS = 240_000;
 const COMPILER = requireTestConfigCompiler();
 const IMAGE = `sha256:${"a".repeat(64)}`;
@@ -69,7 +70,10 @@ async function project(
 function run(
   root: string,
   argv: readonly string[],
-  opts: { readonly backend?: string | null } = {}
+  opts: {
+    readonly backend?: string | null;
+    readonly env?: Readonly<Record<string, string>>;
+  } = {}
 ) {
   const cli = resolve(import.meta.dir, "../index.ts");
   const result = spawnSyncBounded([process.execPath, cli, ...argv], {
@@ -84,6 +88,7 @@ function run(
           ? {}
           : { HACK_RUNTIME_BACKEND: opts.backend ?? "compose" }),
         HACK_CONFIG_COMPILER_BINARY: COMPILER,
+        ...opts.env,
       },
     }),
   });
@@ -208,10 +213,12 @@ test("the launcher's report names the native engine once per setting, and is sil
     projectRoot: native,
     backend: "native",
     warn: (line) => lines.push(line),
+    env: {},
   });
+  // The native engine applies native.startTimeoutSeconds.
   expect(lines).toEqual(
-    LINES.map((line) =>
-      line.replace("the Compose backend", "the native engine")
+    LINES.filter((line) => !line.startsWith("native.startTimeoutSeconds")).map(
+      (line) => line.replace("the Compose backend", "the native engine")
     )
   );
   const legacy: string[] = [];
@@ -232,6 +239,49 @@ test(
     const validate = run(root, ["config", "validate"]);
     expect(validate.exit).toBe(0);
     expect(validate.stdout).not.toContain("oauth is set, not applied");
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "on the native engine native.startTimeoutSeconds is applied: validate names the env override and the 300 s cap",
+  async () => {
+    const validate = async (
+      seconds: number,
+      env: Readonly<Record<string, string>> = {}
+    ) =>
+      run(
+        await project("hack.project.json", {
+          native: { startTimeoutSeconds: seconds },
+          runtime: { engine: "native" },
+        }),
+        ["config", "validate"],
+        { backend: null, env }
+      );
+    const applied = await validate(120);
+    expect(applied.exit).toBe(0);
+    expect(applied.stdout).not.toContain("native.startTimeoutSeconds");
+    const overridden = await validate(120, {
+      HACK_COMPOSE_STARTUP_TIMEOUT_MS: "60000",
+    });
+    expect(overridden.stdout).toContain(
+      "native.startTimeoutSeconds is set, but HACK_COMPOSE_STARTUP_TIMEOUT_MS wins for this invocation."
+    );
+    const capped = await validate(450);
+    expect(capped.exit).toBe(0);
+    expect(capped.stdout).toContain(
+      "native.startTimeoutSeconds is 450 seconds; a native-format project on the native engine supports at most 300 seconds. hack up refuses it."
+    );
+    // The Compose backend still reports it as not applied.
+    const compose = run(
+      await project("hack.project.json", {
+        native: { startTimeoutSeconds: 120 },
+      }),
+      ["config", "validate"]
+    );
+    expect(compose.stdout).toContain(
+      "native.startTimeoutSeconds is set, not applied by the Compose backend for a native-format project yet."
+    );
   },
   CLI_TEST_TIMEOUT_MS
 );

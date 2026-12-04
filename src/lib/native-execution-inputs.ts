@@ -3,6 +3,7 @@ import {
   type NativeAuthoredRuntimeMetadataSelection,
   nativeAuthoredRuntimeMetadata,
 } from "./native-authored-runtime-metadata.ts";
+import { nativeStartTimeoutSecondsFromInput } from "./native-authored-start-timeout.ts";
 import { assertNativeComposeFileSubset } from "./native-compose-file-subset.ts";
 import { NativeConfigCompilerError } from "./native-config-compiler.ts";
 import { environmentNameRefusal } from "./native-environment-name-error.ts";
@@ -274,6 +275,8 @@ async function acquireInputs(input: {
         readonly result: typeof planned;
         readonly metadata: typeof metadata;
         readonly inputRevision: string;
+        /** `native.startTimeoutSeconds` in the exact bytes compiled. */
+        readonly startTimeoutSeconds: number | undefined;
         readonly assertFresh: typeof assertFresh;
         readonly resolveManagedValues: typeof resolveManagedValues;
         readonly resolveHostValues: typeof resolveHostValues;
@@ -281,6 +284,9 @@ async function acquireInputs(input: {
       {
         metadata: { value: metadata },
         inputRevision: { value: revision },
+        startTimeoutSeconds: {
+          value: nativeStartTimeoutSecondsFromInput(prepared.input),
+        },
         assertFresh: { value: assertFresh },
         resolveManagedValues: { value: resolveManagedValues },
         resolveHostValues: { value: resolveHostValues },

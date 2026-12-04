@@ -105,13 +105,37 @@ $HACK_STATE_ROOT/shared/erofs/
 
 ---
 
-## 4. `hack-image-store` CLI (`src/main.rs`)
+## 4. 4× Parallel OCI Manifest Ingestion (`src/oci_manifest.rs`)
 
-Zero-extra-dependency CLI binary for host-side layer ingestion, verification, store inspection, and GC:
+`ingest_oci_layout(&ErofsLayerStore, &Path, OciIngestOptions)` reads a standard OCI Image Layout (`index.json` + `blobs/sha256/<digest>`) supporting both OCI Image Manifest v1 (`application/vnd.oci.image.manifest.v1+json`) and Docker V2 Schema 2 (`application/vnd.docker.distribution.manifest.v2+json`), plus OCI Image Config JSON:
+
+- **Strict validation**: Verifies manifest and config SHA-256 digests and sizes, layer count ceilings (`MAX_OCI_LAYERS = 32`), and every layer's compressed digest and uncompressed `rootfs.diff_ids` entry fail-closed.
+- **4× parallel worker pool (`MAX_LAYER_CONCURRENCY = 4`)**: Parallelizes gzip/zstd/plain decompression, dual-stream hashing, and 4 KiB / 16 KiB EROFS blob staging across up to 4 threads while serializing only the final atomic blob rename and `index.json` commit—preserving exact deterministic OCI base-to-top layer order.
+- **Extracted container defaults**: Returns `IngestedOciImage` containing `PreparedImage`, `ImageLayerSpec`, and `OciImageDefaults` (`env`, `cmd`, `entrypoint`, `working_dir`, `user`, `exposed_ports`, `labels`).
+
+---
+
+## 5. `ContainerdErofsRuntime` & `GuestRuntimeTransport` (`src/containerd_runtime.rs`)
+
+`ContainerdErofsRuntime<T: GuestRuntimeTransport>` implements `ContainerRuntime` (`RuntimeKind::ContainerdErofs`), bridging `ErofsLayerStore` + `ContainerdErofsPlan` + an injectable `GuestRuntimeTransport` (`mount_erofs_layers`, `setup_overlay`, `create_crun_container`, `start_crun_container`, `stop_crun_container`, `remove_crun_container`, `inspect_crun_container`, `exec_crun_container`, `stats_crun_container`, `teardown_overlay`, `run_buildkit`) so Wave 4b can plug in `hack-vm-agent` v2 or `containerd 2.2+` gRPC directly:
+
+- `prepare_image`: verifies every on-disk EROFS layer header against `plan_options.guest_page_size` (rejecting 16 KiB blobs on 4 KiB guests) and pins store references.
+- `create_container`: pins per-container refs, builds a verified `ContainerdErofsPlan`, and submits mounts, overlayfs setup, and `crun create` with automatic rollback on transport error.
+- `remove_container` & `release_image`: tears down `crun` + `overlayfs` and releases store references cleanly so `ErofsLayerStore::gc_unreferenced()` reclaims unused blobs.
+- Ships with deterministic `InMemoryGuestTransport` for contract and lifecycle testing.
+
+---
+
+## 6. `hack-image-store` CLI (`src/main.rs`)
+
+Zero-extra-dependency CLI binary for host-side layer ingestion, parallel OCI layout ingestion, verification, store inspection, and GC:
 
 ```bash
-# Ingest a gzip/zstd/plain OCI layer tar as a 4 KiB or 16 KiB EROFS blob
+# Ingest a single gzip/zstd/plain OCI layer tar as a 4 KiB or 16 KiB EROFS blob
 hack-image-store ingest --tar layer.tar.gz --store ~/.hack/shared/erofs --block-size 4k --ref img:demo --json
+
+# Ingest a multi-layer OCI image layout in parallel (4x workers) into the EROFS store
+hack-image-store ingest-oci --layout ./oci-layout --store ~/.hack/shared/erofs --block-size 16k --ref img:app --json
 
 # Full structural verification (header CRC32C, block alignment, tree, dirents, xattrs, inodes)
 hack-image-store verify --image ~/.hack/shared/erofs/blobs/sha256/<hex>.4k.erofs --json
@@ -124,6 +148,12 @@ hack-image-store gc --store ~/.hack/shared/erofs --json
 ```
 
 Exit codes: `0` on success, `1` on runtime/store/verification error, `2` on CLI usage error.
+
+---
+
+## Guest Kernel Requirements
+
+See [`KERNEL_REQUIREMENTS.md`](./KERNEL_REQUIREMENTS.md) for the verified Linux 6.18+ ARM64 16 KiB guest kernel configuration (`CONFIG_ARM64_16K_PAGES=y`, `CONFIG_EROFS_FS=y`, `CONFIG_EROFS_FS_XATTR=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_VIRTIO_BALLOON=y`, `CONFIG_PAGE_REPORTING=y`, `CONFIG_PSI=y`, `CONFIG_VIRTIO_FS=y`, `CONFIG_VIRTIO_VSOCKETS=y`, `CONFIG_BINFMT_MISC=y`) and real-VM mount proof findings.
 
 ---
 

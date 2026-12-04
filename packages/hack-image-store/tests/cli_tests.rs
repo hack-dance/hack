@@ -1,7 +1,13 @@
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use hack_image_store::{ErofsBlockSize, ErofsLayerStore, LAYER_INDEX_SCHEMA_VERSION};
-use serde_json::Value;
+use hack_image_store::{
+    ErofsBlockSize, ErofsLayerStore, LAYER_INDEX_SCHEMA_VERSION, OCI_IMAGE_CONFIG_MEDIA_TYPE,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE, OCI_LAYER_TAR_GZIP_MEDIA_TYPE,
+    OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, format_sha256_digest,
+};
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -316,4 +322,174 @@ fn cli_inspect_is_readonly_and_usage_errors_return_exit_code_2() {
     assert_eq!(ver_json["name"], "hack-image-store");
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_ingest_oci_parallel_multi_layer_and_dedup() {
+    let root = temp_cli_dir("ingest-oci");
+    let layout_dir = root.join("oci-layout");
+    let blobs_dir = layout_dir.join("blobs").join("sha256");
+    let store_dir = root.join("store");
+    fs::create_dir_all(&blobs_dir).unwrap();
+
+    let sha = |b: &[u8]| format_sha256_digest(&Sha256::digest(b));
+    let hex = |d: &str| d.strip_prefix("sha256:").unwrap().to_owned();
+
+    let tar0 = build_tar_fixture_cli(&[("etc/base.txt", b"base-layer\n")]);
+    let tar1 = build_tar_fixture_cli(&[("app/main.js", b"console.log('hi');\n")]);
+    let tar2 = build_tar_fixture_cli(&[("app/config.json", b"{\"ok\":true}\n")]);
+
+    let diff0 = sha(&tar0);
+    let diff1 = sha(&tar1);
+    let diff2 = sha(&tar2);
+
+    let gz0 = gzip_bytes(&tar0);
+    let zst1 = compress_to_vec(tar1.as_slice(), CompressionLevel::Fastest);
+    let gz2 = gzip_bytes(&tar2);
+
+    let comp0 = sha(&gz0);
+    let comp1 = sha(&zst1);
+    let comp2 = sha(&gz2);
+
+    fs::write(blobs_dir.join(hex(&comp0)), &gz0).unwrap();
+    fs::write(blobs_dir.join(hex(&comp1)), &zst1).unwrap();
+    fs::write(blobs_dir.join(hex(&comp2)), &gz2).unwrap();
+
+    let cfg_bytes = serde_json::to_vec_pretty(&json!({
+        "architecture": "arm64",
+        "os": "linux",
+        "config": {
+            "Env": ["MODE=cli"],
+            "Entrypoint": ["/usr/bin/node"],
+            "Cmd": ["/app/main.js"],
+            "WorkingDir": "/app",
+            "User": "1000:1000"
+        },
+        "rootfs": {
+            "type": "layers",
+            "diff_ids": [diff0, diff1, diff2]
+        }
+    }))
+    .unwrap();
+    let cfg_digest = sha(&cfg_bytes);
+    fs::write(blobs_dir.join(hex(&cfg_digest)), &cfg_bytes).unwrap();
+
+    let manifest_bytes = serde_json::to_vec_pretty(&json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+        "config": {
+            "mediaType": OCI_IMAGE_CONFIG_MEDIA_TYPE,
+            "digest": cfg_digest,
+            "size": cfg_bytes.len()
+        },
+        "layers": [
+            { "mediaType": OCI_LAYER_TAR_GZIP_MEDIA_TYPE, "digest": comp0, "size": gz0.len() },
+            { "mediaType": OCI_LAYER_TAR_ZSTD_MEDIA_TYPE, "digest": comp1, "size": zst1.len() },
+            { "mediaType": OCI_LAYER_TAR_GZIP_MEDIA_TYPE, "digest": comp2, "size": gz2.len() }
+        ]
+    }))
+    .unwrap();
+    let manifest_digest = sha(&manifest_bytes);
+    fs::write(blobs_dir.join(hex(&manifest_digest)), &manifest_bytes).unwrap();
+
+    fs::write(
+        layout_dir.join("oci-layout"),
+        serde_json::to_vec_pretty(&json!({ "imageLayoutVersion": "1.0.0" })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        layout_dir.join("index.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_IMAGE_INDEX_MEDIA_TYPE,
+            "manifests": [{
+                "mediaType": OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                "digest": manifest_digest,
+                "size": manifest_bytes.len(),
+                "annotations": {
+                    "org.opencontainers.image.ref.name": "ghcr.io/hack/cli-oci:v1"
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. Run `hack-image-store ingest-oci` with 4k block size and --json.
+    let out = Command::new(cli_bin())
+        .args([
+            "ingest-oci",
+            "--layout",
+            layout_dir.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--block-size",
+            "4k",
+            "--ref",
+            "img:cli-oci",
+            "--json",
+        ])
+        .output()
+        .expect("run ingest-oci");
+    assert!(
+        out.status.success(),
+        "ingest-oci failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("parse ingest-oci JSON");
+    assert_eq!(parsed["image_ref"], "ghcr.io/hack/cli-oci:v1");
+    assert_eq!(parsed["manifest_digest"], manifest_digest);
+    assert_eq!(parsed["platform"], "linux/arm64");
+    assert_eq!(parsed["block_size"], "4k");
+    assert_eq!(parsed["block_size_bytes"], 4096);
+    assert_eq!(parsed["layer_count"], 3);
+    assert_eq!(parsed["deduplicated_layers"], 0);
+    assert_eq!(parsed["defaults"]["working_dir"], "/app");
+    assert_eq!(parsed["defaults"]["user"], "1000:1000");
+    assert_eq!(parsed["defaults"]["env"]["MODE"], "cli");
+    assert_eq!(parsed["layers"][0]["diff_id"], diff0);
+    assert_eq!(parsed["layers"][1]["diff_id"], diff1);
+    assert_eq!(parsed["layers"][2]["diff_id"], diff2);
+
+    // 2. Verify each emitted EROFS image via `hack-image-store verify`.
+    for layer_path in parsed["erofs_layers"].as_array().unwrap() {
+        let ver = Command::new(cli_bin())
+            .args(["verify", "--image", layer_path.as_str().unwrap(), "--json"])
+            .output()
+            .expect("verify oci layer");
+        assert!(ver.status.success());
+        let ver_json: Value = serde_json::from_slice(&ver.stdout).unwrap();
+        assert_eq!(ver_json["valid"], true);
+        assert_eq!(ver_json["block_size"], "4k");
+    }
+
+    // 3. Re-run `ingest-oci` in human mode with a second ref -> all 3 layers deduplicate.
+    let out_dup = Command::new(cli_bin())
+        .args([
+            "ingest-oci",
+            "--layout",
+            layout_dir.to_str().unwrap(),
+            "--store",
+            store_dir.to_str().unwrap(),
+            "--block-size=4k",
+            "--ref=img:cli-oci-2",
+        ])
+        .output()
+        .expect("run ingest-oci dedup");
+    assert!(out_dup.status.success());
+    let human = String::from_utf8_lossy(&out_dup.stdout);
+    assert!(human.contains("layers=3 deduplicated=3"), "stdout: {human}");
+
+    // 4. Missing required `--layout` returns usage exit code 2.
+    let bad = Command::new(cli_bin())
+        .args(["ingest-oci", "--store", store_dir.to_str().unwrap()])
+        .output()
+        .expect("run ingest-oci missing layout");
+    assert_eq!(bad.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn build_tar_fixture_cli(files: &[(&str, &[u8])]) -> Vec<u8> {
+    build_fixture_tar(files)
 }

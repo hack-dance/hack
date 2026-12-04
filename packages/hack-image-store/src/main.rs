@@ -3,7 +3,8 @@
 
 use hack_image_store::{
     ErofsBlockSize, ErofsLayerStore, ErofsSummary, GcReport, IngestLayerRequest, IngestLayerResult,
-    StoreInspection, format_erofs_uuid, verify_erofs_image,
+    IngestedOciImage, OciImageDefaults, OciIngestOptions, StoreInspection, format_erofs_uuid,
+    ingest_oci_layout, verify_erofs_image,
 };
 use serde::Serialize;
 use std::env;
@@ -24,6 +25,15 @@ enum Command {
         store: PathBuf,
         block_size: ErofsBlockSize,
         owner_ref: String,
+        json: bool,
+    },
+    IngestOci {
+        layout: PathBuf,
+        store: PathBuf,
+        block_size: ErofsBlockSize,
+        owner_ref: String,
+        platform: Option<String>,
+        manifest_digest: Option<String>,
         json: bool,
     },
     Verify {
@@ -59,6 +69,36 @@ struct IngestOutput {
     entry_count: u64,
     deduplicated: bool,
     refs: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct IngestOciLayerOutput {
+    layer_index: usize,
+    diff_id: String,
+    compressed_digest: String,
+    media_type: String,
+    erofs_path: String,
+    erofs_sha256: String,
+    erofs_bytes: u64,
+    unpacked_bytes: u64,
+    entry_count: u64,
+    deduplicated: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct IngestOciOutput {
+    image_ref: String,
+    manifest_digest: String,
+    config_digest: String,
+    platform: String,
+    snapshot_key: String,
+    block_size: ErofsBlockSize,
+    block_size_bytes: usize,
+    layer_count: usize,
+    deduplicated_layers: usize,
+    erofs_layers: Vec<String>,
+    layers: Vec<IngestOciLayerOutput>,
+    defaults: OciImageDefaults,
 }
 
 #[derive(Debug, Serialize)]
@@ -176,6 +216,66 @@ where
                 json,
             })
         }
+        "ingest-oci" => {
+            let mut layout: Option<PathBuf> = None;
+            let mut store: Option<PathBuf> = None;
+            let mut block_size = ErofsBlockSize::Kib16;
+            let mut owner_ref = DEFAULT_OWNER_REF.to_owned();
+            let mut platform: Option<String> = None;
+            let mut manifest_digest: Option<String> = None;
+            let mut json = false;
+
+            while let Some(arg) = iter.next() {
+                let (flag, inline) = split_flag(&arg);
+                match flag {
+                    "-h" | "--help" => return Ok(Command::Help),
+                    "--layout" => {
+                        let val = next_flag_value(&mut iter, "--layout", inline)?;
+                        layout = Some(PathBuf::from(val));
+                    }
+                    "--store" => {
+                        let val = next_flag_value(&mut iter, "--store", inline)?;
+                        store = Some(PathBuf::from(val));
+                    }
+                    "--block-size" => {
+                        let val = next_flag_value(&mut iter, "--block-size", inline)?;
+                        block_size = val
+                            .parse::<ErofsBlockSize>()
+                            .map_err(|e| format!("invalid '--block-size': {e}"))?;
+                    }
+                    "--ref" => {
+                        owner_ref = next_flag_value(&mut iter, "--ref", inline)?;
+                    }
+                    "--platform" => {
+                        platform = Some(next_flag_value(&mut iter, "--platform", inline)?);
+                    }
+                    "--manifest" => {
+                        manifest_digest = Some(next_flag_value(&mut iter, "--manifest", inline)?);
+                    }
+                    "--json" => {
+                        if inline.is_some() {
+                            return Err("flag '--json' does not accept a value".to_owned());
+                        }
+                        json = true;
+                    }
+                    other => return Err(format!("unknown flag for 'ingest-oci': {other}")),
+                }
+            }
+
+            let layout = layout
+                .ok_or_else(|| "required flag '--layout <dir>' was not provided".to_owned())?;
+            let store =
+                store.ok_or_else(|| "required flag '--store <dir>' was not provided".to_owned())?;
+            Ok(Command::IngestOci {
+                layout,
+                store,
+                block_size,
+                owner_ref,
+                platform,
+                manifest_digest,
+                json,
+            })
+        }
         "verify" => {
             let mut image: Option<PathBuf> = None;
             let mut json = false;
@@ -266,6 +366,7 @@ Shared host OCI + dual 4 KiB / 16 KiB EROFS layer store CLI
 
 USAGE:
   hack-image-store ingest --tar <path> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--json]
+  hack-image-store ingest-oci --layout <dir> --store <dir> [--block-size 4k|16k] [--ref <owner>] [--platform <os/arch>] [--manifest <digest>] [--json]
   hack-image-store verify --image <path> [--json]
   hack-image-store inspect --store <dir> [--json]
   hack-image-store gc --store <dir> [--json]
@@ -273,8 +374,10 @@ USAGE:
   hack-image-store --help
 
 OPTIONS:
-  --block-size <4k|16k>   Target EROFS block size for ingest (default: 16k)
-  --ref <owner>           Owner reference pinned on ingested layer (default: {default_ref})
+  --block-size <4k|16k>   Target EROFS block size for ingest/ingest-oci (default: 16k)
+  --ref <owner>           Owner reference pinned on ingested layers (default: {default_ref})
+  --platform <os/arch>    Optional platform selector for multi-arch OCI layouts
+  --manifest <digest>     Optional manifest digest selector for OCI layouts
   --json                  Emit machine-readable JSON output",
         version = env!("CARGO_PKG_VERSION"),
         default_ref = DEFAULT_OWNER_REF,
@@ -332,6 +435,89 @@ fn run_ingest(
             result.record.entry_count,
             result.blob_path.display()
         );
+    }
+    Ok(())
+}
+
+fn run_ingest_oci(
+    layout_dir: &Path,
+    store_dir: &Path,
+    block_size: ErofsBlockSize,
+    owner_ref: String,
+    platform: Option<String>,
+    manifest_digest: Option<String>,
+    json: bool,
+) -> Result<(), String> {
+    let store = ErofsLayerStore::open(store_dir).map_err(|e| e.to_string())?;
+    let mut options = OciIngestOptions::with_block_size(owner_ref, block_size);
+    options.platform = platform;
+    options.manifest_digest = manifest_digest;
+
+    let ingested: IngestedOciImage =
+        ingest_oci_layout(&store, layout_dir, options).map_err(|e| e.to_string())?;
+
+    if json {
+        let output = IngestOciOutput {
+            image_ref: ingested.prepared.image_ref.clone(),
+            manifest_digest: ingested.manifest_digest.clone(),
+            config_digest: ingested.config_digest.clone(),
+            platform: ingested.platform.clone(),
+            snapshot_key: ingested.prepared.snapshot_key.clone(),
+            block_size: ingested.block_size,
+            block_size_bytes: ingested.block_size.bytes(),
+            layer_count: ingested.layers.len(),
+            deduplicated_layers: ingested.deduplicated_layers,
+            erofs_layers: ingested
+                .prepared
+                .erofs_layers
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect(),
+            layers: ingested
+                .layers
+                .iter()
+                .map(|l| IngestOciLayerOutput {
+                    layer_index: l.layer_index,
+                    diff_id: l.diff_id.clone(),
+                    compressed_digest: l.compressed_digest.clone(),
+                    media_type: l.media_type.clone(),
+                    erofs_path: l.erofs_path.display().to_string(),
+                    erofs_sha256: l.erofs_sha256.clone(),
+                    erofs_bytes: l.erofs_bytes,
+                    unpacked_bytes: l.unpacked_bytes,
+                    entry_count: l.entry_count,
+                    deduplicated: l.deduplicated,
+                })
+                .collect(),
+            defaults: ingested.defaults,
+        };
+        emit_json(&output)?;
+    } else {
+        println!(
+            "status=ingested_oci image_ref={} manifest={} platform={} block_size={} layers={} deduplicated={} snapshot_key={}",
+            ingested.prepared.image_ref,
+            ingested.manifest_digest,
+            ingested.platform,
+            ingested.block_size.label(),
+            ingested.layers.len(),
+            ingested.deduplicated_layers,
+            ingested.prepared.snapshot_key,
+        );
+        for layer in &ingested.layers {
+            println!(
+                "  layer[{}] status={} diff_id={} erofs_bytes={} inodes={} path={}",
+                layer.layer_index,
+                if layer.deduplicated {
+                    "deduplicated"
+                } else {
+                    "ingested"
+                },
+                layer.diff_id,
+                layer.erofs_bytes,
+                layer.entry_count,
+                layer.erofs_path.display(),
+            );
+        }
     }
     Ok(())
 }
@@ -472,6 +658,23 @@ fn main() -> ExitCode {
             owner_ref,
             json,
         } => run_ingest(&tar, &store, block_size, owner_ref, json),
+        Command::IngestOci {
+            layout,
+            store,
+            block_size,
+            owner_ref,
+            platform,
+            manifest_digest,
+            json,
+        } => run_ingest_oci(
+            &layout,
+            &store,
+            block_size,
+            owner_ref,
+            platform,
+            manifest_digest,
+            json,
+        ),
         Command::Verify { image, json } => run_verify(&image, json),
         Command::Inspect { store, json } => run_inspect(&store, json),
         Command::Gc { store, json } => run_gc(&store, json),
@@ -534,6 +737,59 @@ mod tests {
                 json: true,
             }
         );
+    }
+
+    #[test]
+    fn parse_ingest_oci_defaults_and_overrides() {
+        let cmd = parse_args(vec_s(&[
+            "ingest-oci",
+            "--layout",
+            "/tmp/oci",
+            "--store",
+            "/tmp/store",
+        ]))
+        .expect("parse ingest-oci defaults");
+        assert_eq!(
+            cmd,
+            Command::IngestOci {
+                layout: PathBuf::from("/tmp/oci"),
+                store: PathBuf::from("/tmp/store"),
+                block_size: ErofsBlockSize::Kib16,
+                owner_ref: "cli".to_owned(),
+                platform: None,
+                manifest_digest: None,
+                json: false,
+            }
+        );
+
+        let cmd_full = parse_args(vec_s(&[
+            "ingest-oci",
+            "--layout=/oci/app",
+            "--store=/var/store",
+            "--block-size=4k",
+            "--ref=img:oci-app",
+            "--platform=linux/arm64",
+            "--manifest=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--json",
+        ]))
+        .expect("parse ingest-oci full");
+        assert_eq!(
+            cmd_full,
+            Command::IngestOci {
+                layout: PathBuf::from("/oci/app"),
+                store: PathBuf::from("/var/store"),
+                block_size: ErofsBlockSize::Kib4,
+                owner_ref: "img:oci-app".to_owned(),
+                platform: Some("linux/arm64".to_owned()),
+                manifest_digest: Some(
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_owned()
+                ),
+                json: true,
+            }
+        );
+        assert!(parse_args(vec_s(&["ingest-oci", "--store", "/s"])).is_err());
+        assert!(parse_args(vec_s(&["ingest-oci", "--layout", "/l"])).is_err());
     }
 
     #[test]

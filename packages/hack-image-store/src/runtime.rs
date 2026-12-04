@@ -383,8 +383,6 @@ impl ContainerRuntime for MockContainerRuntime {
             });
         }
 
-        let mut chain_hasher = Sha256::new();
-        chain_hasher.update(spec.platform.as_bytes());
         let mut erofs_layers = Vec::with_capacity(spec.layers.len());
 
         for layer in &spec.layers {
@@ -395,7 +393,7 @@ impl ContainerRuntime for MockContainerRuntime {
                 detail: format!("invalid layer erofs_sha256: {e}"),
             })?;
 
-            // Validate the real 16 KiB EROFS header on disk at the runtime boundary.
+            // Validate the real EROFS header on disk at the runtime boundary.
             let header = verify_erofs_header(&layer.erofs_path).map_err(|source| {
                 RuntimeError::InvalidLayer {
                     path: layer.erofs_path.clone(),
@@ -411,13 +409,10 @@ impl ContainerRuntime for MockContainerRuntime {
                 });
             }
 
-            chain_hasher.update(layer.diff_id.as_bytes());
-            chain_hasher.update(layer.erofs_sha256.as_bytes());
             erofs_layers.push(layer.erofs_path.clone());
         }
 
-        let chain_digest = chain_hasher.finalize();
-        let snapshot_key = format!("erofs-snap-{}", &format_sha256_digest(&chain_digest)[7..23]);
+        let snapshot_key = compute_snapshot_key(&spec.platform, &spec.layers);
 
         let prepared = PreparedImage {
             image_digest: spec.image_digest.clone(),
@@ -679,4 +674,17 @@ impl ContainerRuntime for MockContainerRuntime {
         guard.operations.push(format!("build_image:{digest}"));
         Ok(digest)
     }
+}
+
+/// Derive a deterministic EROFS snapshot chain identifier from `(platform, ordered layers)`.
+pub(crate) fn compute_snapshot_key(platform: &str, layers: &[ErofsLayerInput]) -> String {
+    let mut chain_hasher = Sha256::new();
+    chain_hasher.update(platform.as_bytes());
+    for layer in layers {
+        chain_hasher.update(layer.diff_id.as_bytes());
+        chain_hasher.update(layer.erofs_sha256.as_bytes());
+    }
+    let formatted = format_sha256_digest(&chain_hasher.finalize());
+    let short_hex = formatted.get(7..23).unwrap_or(formatted.as_str());
+    format!("erofs-snap-{short_hex}")
 }

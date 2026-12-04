@@ -1,0 +1,13 @@
+{
+  "name": "hack project",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {}
+  },
+  "remoteUser": "vscode",
+  "containerEnv": {
+    "HACK_NO_INTERACTIVE": "1"
+  },
+  "onCreateCommand": "sh .devcontainer/install-hack.sh",
+  "postStartCommand": "sh .devcontainer/hack-up.sh"
+}

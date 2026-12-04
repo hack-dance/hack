@@ -22,7 +22,12 @@ import {
   PLUGIN_BRAND_INTERFACE,
   renderPluginBrandAssets,
 } from "../src/agents/plugin-brand.ts";
+import {
+  PLUGIN_ICON_PNG_PATH,
+  renderPluginIconPng,
+} from "../src/agents/plugin-icon-png.ts";
 import { renderHackRemoteSkill } from "../src/agents/remote-bootstrap-skill.ts";
+import { renderPluginSkillOpenAiYamls } from "../src/agents/skill-openai-yaml.ts";
 import {
   type PluginSkillName,
   referencesForSkill,
@@ -78,6 +83,7 @@ export async function generateAgentPlugins({
     await Bun.write(skill.path, skill.content);
   }
   await writeSkillReferences({ pluginRoot });
+  await writeSkillOpenAiYamls({ pluginRoot });
 
   for (const relative of SKILLS_PACKAGE_MANIFESTS) {
     const manifestPath = resolve(pluginRoot, relative);
@@ -115,7 +121,22 @@ export async function generateAgentPlugins({
   await writeBrandAssets({ pluginRoot: mcpPluginRoot });
 }
 
-/** Write the listing images into one plugin's `assets/` folder. */
+/** Write OpenAI/Codex skill UI metadata (`agents/openai.yaml`) for every skill. */
+async function writeSkillOpenAiYamls({
+  pluginRoot,
+}: {
+  readonly pluginRoot: string;
+}): Promise<void> {
+  for (const [relative, content] of renderPluginSkillOpenAiYamls(
+    PLUGIN_SKILLS
+  )) {
+    const path = resolve(pluginRoot, relative);
+    await Bun.$`mkdir -p ${dirname(path)}`;
+    await Bun.write(path, content);
+  }
+}
+
+/** Write the listing images (SVG logos and 512x512 PNG icon) into `assets/`. */
 async function writeBrandAssets({
   pluginRoot,
 }: {
@@ -126,6 +147,9 @@ async function writeBrandAssets({
     await Bun.$`mkdir -p ${dirname(path)}`;
     await Bun.write(path, content);
   }
+  const iconPath = resolve(pluginRoot, PLUGIN_ICON_PNG_PATH);
+  await Bun.$`mkdir -p ${dirname(iconPath)}`;
+  await Bun.write(iconPath, renderPluginIconPng());
 }
 
 /** Default plugin: explicitly invoked skills; no MCP. */
@@ -167,6 +191,7 @@ export const HACK_MCP_PLUGIN_FILES = [
   ".cursor-plugin/plugin.json",
   ".mcp.json",
   "README.md",
+  PLUGIN_ICON_PNG_PATH,
   PLUGIN_BRAND_ASSETS.logoDark,
   PLUGIN_BRAND_ASSETS.logo,
   "mcp.json",
@@ -182,10 +207,14 @@ const HACK_MCP_KEYWORDS = [
   "mcp",
 ] as const;
 const HACK_HOMEPAGE = "https://hack.foo";
+const HACK_DOCS_URL = "https://hack.foo/docs/v5";
 const HACK_REPOSITORY = "https://github.com/hack-dance/hack";
 const HACK_AUTHOR = {
   name: "Hack Dance LLC",
   url: "https://github.com/hack-dance",
+} as const;
+const CLAUDE_CODE_ENGINES = {
+  "claude-code": ">=2.1.275",
 } as const;
 const MCP_DECLARATION = "./.mcp.json";
 
@@ -234,10 +263,18 @@ export function renderMcpPluginManifests({
       },
       mcpServers: MCP_DECLARATION,
     },
-    claude: { ...identity, mcpServers: MCP_DECLARATION },
+    claude: {
+      ...identity,
+      displayName: "Hack MCP",
+      icon: `./${PLUGIN_ICON_PNG_PATH}`,
+      documentationUrl: HACK_DOCS_URL,
+      engines: { ...CLAUDE_CODE_ENGINES },
+      mcpServers: MCP_DECLARATION,
+    },
     cursor: {
       ...identity,
       author: { name: HACK_AUTHOR.name },
+      logo: PLUGIN_BRAND_ASSETS.logo,
       mcpServers: MCP_DECLARATION,
     },
   };
@@ -257,6 +294,14 @@ Hack CLI cover the same workflows without a server process. Install the \`hack\`
 executable first; the server resolves \`hack\` from the client's PATH. Keep one
 Hack MCP registration per client: do not add this plugin next to an existing
 \`hack mcp install\` entry for the same client and scope.
+
+## Claude Code installation
+
+In Claude Code 2.1.275 or later:
+
+\`\`\`text
+/plugin install hack-mcp --marketplace hack-dance/hack
+\`\`\`
 
 Portable clients read \`plugin.json\` and \`mcp.json\`; other clients read their
 \`.<client>-plugin/plugin.json\` and \`.mcp.json\`. Verify in a fresh session that
@@ -305,6 +350,31 @@ async function writeFormattedJson({
   await Bun.$`${process.execPath} x --no-install biome format --write ${path}`.quiet();
 }
 
+function splitPluginExtensions(existingExtensions: unknown): {
+  readonly existingOpenAi: Record<string, unknown>;
+  readonly otherExtensions: Record<string, unknown>;
+} {
+  if (existingExtensions === undefined) {
+    return { existingOpenAi: {}, otherExtensions: {} };
+  }
+  if (!isRecord(existingExtensions)) {
+    throw new Error("Plugin extensions must be an object");
+  }
+  const otherExtensions: Record<string, unknown> = {};
+  let existingOpenAi: Record<string, unknown> = {};
+  for (const [namespace, value] of Object.entries(existingExtensions)) {
+    if (namespace === "com.openai") {
+      if (!isRecord(value)) {
+        throw new Error("Plugin extensions.com.openai must be an object");
+      }
+      existingOpenAi = value;
+    } else {
+      otherExtensions[namespace] = value;
+    }
+  }
+  return { existingOpenAi, otherExtensions };
+}
+
 /** Preserve effective OpenAI settings: an inline extension replaces the overlay. */
 export function portablePluginManifest(
   manifest: unknown
@@ -318,6 +388,8 @@ export function portablePluginManifest(
     interface: presentation,
     apps,
     hooks,
+    requires_local_executor: requiresLocalExecutor,
+    extensions: existingExtensions,
     ...identity
   } = manifest;
   if (
@@ -327,11 +399,24 @@ export function portablePluginManifest(
   ) {
     throw new Error("Plugin shortDescription must be at most 30 characters");
   }
+  if (
+    requiresLocalExecutor !== undefined &&
+    typeof requiresLocalExecutor !== "boolean"
+  ) {
+    throw new Error("Plugin requires_local_executor must be a boolean");
+  }
+  const { existingOpenAi, otherExtensions } =
+    splitPluginExtensions(existingExtensions);
   return {
     $schema: "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
     ...identity,
     extensions: {
+      ...otherExtensions,
       "com.openai": {
+        ...(requiresLocalExecutor === undefined
+          ? {}
+          : { requires_local_executor: requiresLocalExecutor }),
+        ...existingOpenAi,
         interface: presentation,
         ...(apps === undefined ? {} : { apps }),
         ...(hooks === undefined ? {} : { hooks }),

@@ -32,6 +32,14 @@ Earlier releases of this plugin bundled `hack mcp serve`. Updating removes that
 server. Add `hack-mcp` if you relied on it. A client setting that disabled the old
 bundled server has nothing left to disable and can be removed.
 
+## Claude Code installation
+
+In Claude Code 2.1.275 or later:
+
+```text
+/plugin install hack --marketplace hack-dance/hack
+```
+
 ## Private Codex installation
 
 From a reviewed checkout:

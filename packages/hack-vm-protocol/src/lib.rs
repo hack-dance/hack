@@ -6,6 +6,8 @@ use std::io::{Read, Write};
 
 /// Maximum payload, excluding the four-byte network-order length.
 pub const MAX_FRAME: usize = 65536;
+/// Maximum combined UTF-8 bytes carried by `ContainerRunResult` stdout/stderr fields.
+pub const MAX_CONTAINER_OUTPUT_BYTES: usize = 61_440;
 /// Highest implemented command schema.
 pub const VERSION: u16 = 2;
 
@@ -21,9 +23,16 @@ pub const CAP_MEMORY: u64 = 1 << 3;
 pub const CAP_POWER: u64 = 1 << 4;
 /// Host filesystem event notifications to guest invalidation.
 pub const CAP_FS_NOTIFY: u64 = 1 << 5;
+/// Direct OCI container execution inside the guest on EROFS + OverlayFS (`ContainerRun`).
+pub const CAP_CONTAINER: u64 = 1 << 6;
 /// Bitmask of all implemented v2 capabilities.
-pub const ALL_CAPABILITIES: u64 =
-    CAP_BOOTSTRAP | CAP_DAEMON | CAP_SOCKETS | CAP_MEMORY | CAP_POWER | CAP_FS_NOTIFY;
+pub const ALL_CAPABILITIES: u64 = CAP_BOOTSTRAP
+    | CAP_DAEMON
+    | CAP_SOCKETS
+    | CAP_MEMORY
+    | CAP_POWER
+    | CAP_FS_NOTIFY
+    | CAP_CONTAINER;
 
 /// Choose the highest version implemented by both peers, without assuming
 /// that either endpoint has the newest implementation.
@@ -363,6 +372,60 @@ macro_rules! field_doc {
     (fstype) => {
         "Allowlisted block filesystem type (erofs, ext4, xfs, squashfs, iso9660)."
     };
+    (id) => {
+        "Bounded container execution identifier ([a-zA-Z0-9_-]{1,64})."
+    };
+    (erofs_devices) => {
+        "Ordered list of guest virtio-blk EROFS devices (/dev/vd[a-z])."
+    };
+    (workdir) => {
+        "Absolute container working directory inside the merged rootfs."
+    };
+    (memory_max_bytes) => {
+        "Optional cgroup v2 memory.max limit in bytes."
+    };
+    (max_output_bytes) => {
+        "Maximum captured bytes per stdout/stderr stream."
+    };
+    (exit_code) => {
+        "Observed container process exit code."
+    };
+    (stdout) => {
+        "Bounded captured UTF-8 container standard output."
+    };
+    (stderr) => {
+        "Bounded captured UTF-8 container standard error."
+    };
+    (erofs_mount_us) => {
+        "Elapsed microseconds spent mounting EROFS block layers."
+    };
+    (overlay_mount_us) => {
+        "Elapsed microseconds spent mounting tmpfs/OverlayFS rootfs."
+    };
+    (exec_us) => {
+        "Elapsed microseconds spent running the isolated container process."
+    };
+    (total_us) => {
+        "Total elapsed microseconds for the container run including cleanup."
+    };
+    (compact_memory) => {
+        "Trigger Linux vm.compact_memory after dropping caches."
+    };
+    (before_available_kb) => {
+        "Guest MemAvailable in KiB before trimming."
+    };
+    (after_available_kb) => {
+        "Guest MemAvailable in KiB after trimming."
+    };
+    (before_cached_kb) => {
+        "Guest Cached memory in KiB before trimming."
+    };
+    (after_cached_kb) => {
+        "Guest Cached memory in KiB after trimming."
+    };
+    (elapsed_us) => {
+        "Elapsed microseconds spent performing the memory trim."
+    };
 }
 macro_rules! messages {
     ($name:ident, $family:literal; $( $(#[$doc:meta])* $tag:literal => $variant:ident { $( $field:ident : $codec:ty ),* } ),+ $(,)?) => {
@@ -438,7 +501,11 @@ messages!(Request,1;
     /// Revalidate/invalidate guest dentries for changed paths under a mount (v2, requires `CAP_FS_NOTIFY`).
     23=>InvalidatePaths{mount_tag:MountTag,paths:PathList},
     /// Mount a virtio-blk disk device at `guest_path` with `fstype` (v2, requires `CAP_BOOTSTRAP`).
-    24=>MountDisk{device:BlockDevice,guest_path:Directory,fstype:FsType,readonly:Flag}
+    24=>MountDisk{device:BlockDevice,guest_path:Directory,fstype:FsType,readonly:Flag},
+    /// Execute an isolated OCI container directly inside the guest on EROFS + OverlayFS (v2, requires `CAP_CONTAINER`).
+    25=>ContainerRun{id:ContainerId,erofs_devices:ErofsDeviceList,argv:Arguments,env:ContainerEnv,workdir:ContainerWorkdir,memory_max_bytes:OptU64,timeout_ms:ContainerTimeoutMs,max_output_bytes:MaxOutputBytes},
+    /// Trim guest page cache and compact memory, reporting before/after memory stats and elapsed microseconds (v2, requires `CAP_MEMORY`).
+    26=>MemoryTrim{drop_caches:Flag,compact_memory:Flag}
 );
 messages!(Response,2;
     /// Selected version and identities for this connection.
@@ -486,7 +553,11 @@ messages!(Response,2;
     /// Guest Unix socket bridge is active with exact validated mode (v2, `CAP_SOCKETS`).
     22=>SocketReady{guest_path:Directory,mode:FileMode},
     /// Guest dentry invalidation count (v2, `CAP_FS_NOTIFY`).
-    23=>Invalidated{count:U32}
+    23=>Invalidated{count:U32},
+    /// Direct container execution outcome with granular stage timings (v2, `CAP_CONTAINER`).
+    24=>ContainerRunResult{id:ContainerId,exit_code:ContainerExitCode,stdout:ContainerOutput,stderr:ContainerOutput,erofs_mount_us:U64,overlay_mount_us:U64,exec_us:U64,total_us:U64},
+    /// Guest memory trim outcome with before/after memory stats and elapsed time (v2, `CAP_MEMORY`).
+    25=>MemoryTrimResult{before_available_kb:U64,after_available_kb:U64,before_cached_kb:U64,after_cached_kb:U64,elapsed_us:U64}
 );
 
 impl Request {
@@ -501,7 +572,9 @@ impl Request {
             | Self::Output { .. }
             | Self::Release { .. }
             | Self::List {} => 0,
-            Self::MemoryStats {} | Self::MemoryReclaim { .. } => CAP_MEMORY,
+            Self::MemoryStats {} | Self::MemoryReclaim { .. } | Self::MemoryTrim { .. } => {
+                CAP_MEMORY
+            }
             Self::Shutdown { .. } | Self::SyncClock { .. } => CAP_POWER,
             Self::ConfigureMount { .. }
             | Self::MountDisk { .. }
@@ -515,6 +588,7 @@ impl Request {
             | Self::MountUnixSocket { .. }
             | Self::RemoveSocket { .. } => CAP_SOCKETS,
             Self::InvalidatePaths { .. } => CAP_FS_NOTIFY,
+            Self::ContainerRun { .. } => CAP_CONTAINER,
         }
     }
 }

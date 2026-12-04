@@ -210,6 +210,42 @@ pub fn reclaim_memory(
     }
 }
 
+/// Drop page cache and/or trigger kernel memory compaction, reporting before/after
+/// `MemAvailable` and `Cached` KiB plus elapsed microseconds (`CAP_MEMORY`).
+pub fn trim_memory(
+    system: &dyn SystemOps,
+    drop_caches: bool,
+    compact_memory: bool,
+) -> Response {
+    let started = std::time::Instant::now();
+    let Ok(before) = read_meminfo(system.proc_root()) else {
+        return Response::Unknown {};
+    };
+    if drop_caches && system.write_sysctl("sys/vm/drop_caches", "1\n").is_err() {
+        return Response::Unknown {};
+    }
+    if compact_memory {
+        match system.write_sysctl("sys/vm/compact_memory", "1\n") {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                // Ignore ENOENT when the guest kernel was built without CONFIG_COMPACTION.
+            }
+            Err(_) => return Response::Unknown {},
+        }
+    }
+    let Ok(after) = read_meminfo(system.proc_root()) else {
+        return Response::Unknown {};
+    };
+    let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    Response::MemoryTrimResult {
+        before_available_kb: before.available_kib,
+        after_available_kb: after.available_kib,
+        before_cached_kb: before.cached_kib,
+        after_cached_kb: after.cached_kib,
+        elapsed_us,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,5 +451,55 @@ full avg10=0.45 avg60=0.12 avg300=0.03 total=12345
         );
         assert_eq!(mock.sync_calls.load(Ordering::SeqCst), 1);
         assert_eq!(reclaim_memory(&mock, false, 4, false), Response::Invalid {});
+    }
+
+    #[test]
+    fn trim_memory_writes_sysctls_and_ignores_missing_compact_memory() {
+        let mock = MockProc::new("trim");
+        *mock.after_meminfo.lock().unwrap() = Some(
+            SAMPLE_MEMINFO
+                .replace("MemAvailable:   10240000 kB", "MemAvailable:   12288000 kB")
+                .replace("Cached:          5120000 kB", "Cached:          3072000 kB"),
+        );
+
+        let reply = trim_memory(&mock, true, true);
+        match reply {
+            Response::MemoryTrimResult {
+                before_available_kb,
+                after_available_kb,
+                before_cached_kb,
+                after_cached_kb,
+                ..
+            } => {
+                assert_eq!(before_available_kb, 10_240_000);
+                assert_eq!(after_available_kb, 12_288_000);
+                assert_eq!(before_cached_kb, 5_120_000);
+                assert_eq!(after_cached_kb, 3_072_000);
+            }
+            other => panic!("unexpected trim_memory response: {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(mock.root.join("sys/vm/drop_caches")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(mock.root.join("sys/vm/compact_memory")).unwrap(),
+            "1\n"
+        );
+
+        // Removing compact_memory (simulating ENOENT on kernels without CONFIG_COMPACTION)
+        // must still succeed even when drop_caches is false.
+        fs::remove_file(mock.root.join("sys/vm/compact_memory")).unwrap();
+        let reply_no_compact = trim_memory(&mock, false, true);
+        assert!(matches!(
+            reply_no_compact,
+            Response::MemoryTrimResult {
+                before_available_kb: 12_288_000,
+                after_available_kb: 12_288_000,
+                before_cached_kb: 3_072_000,
+                after_cached_kb: 3_072_000,
+                ..
+            }
+        ));
     }
 }

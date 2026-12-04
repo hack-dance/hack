@@ -8,8 +8,9 @@ use hack_vmm::{
     initramfs::{AgentInitramfsSpec, build_agent_initramfs},
     krun::DlopenKrunApi,
     live_boot::{
-        DEFAULT_BOOT_TIMEOUT, DEFAULT_EROFS_DEVICE, DEFAULT_SHUTDOWN_TIMEOUT, ErofsVerifySpec,
-        LiveBootOptions, LiveBootRunner, run_vmm_worker, stage_minimal_rootfs,
+        DEFAULT_BOOT_TIMEOUT, DEFAULT_CONTAINER_MAX_OUTPUT_BYTES, DEFAULT_CONTAINER_WORKDIR,
+        DEFAULT_EROFS_DEVICE, DEFAULT_SHUTDOWN_TIMEOUT, ErofsVerifySpec, LiveBootOptions,
+        LiveBootRunner, LiveContainerOptions, run_vmm_worker, stage_minimal_rootfs,
     },
 };
 use serde::Serialize;
@@ -58,6 +59,21 @@ enum Command {
         verify_erofs: Option<ErofsVerifySpec>,
         console_log: Option<PathBuf>,
         timeout_ms: Option<u64>,
+        json: bool,
+    },
+    RunContainer {
+        config: PathBuf,
+        libkrun: PathBuf,
+        erofs_devices: Vec<String>,
+        argv: Vec<String>,
+        env: Vec<String>,
+        workdir: String,
+        memory_max_bytes: Option<u64>,
+        warm_repeat: u32,
+        trim_memory: bool,
+        console_log: Option<PathBuf>,
+        timeout_ms: Option<u64>,
+        max_output_bytes: u32,
         json: bool,
     },
     InternalVmmWorker {
@@ -332,6 +348,7 @@ where
         }
         "boot" => parse_boot_flags("boot", false, iter),
         "probe-boot" => parse_boot_flags("probe-boot", true, iter),
+        "run-container" => parse_run_container_flags(iter),
         "--internal-vmm-worker" => {
             let mut config: Option<PathBuf> = None;
             let mut libkrun: Option<PathBuf> = None;
@@ -375,6 +392,150 @@ where
     }
 }
 
+fn parse_run_container_flags<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut config: Option<PathBuf> = None;
+    let mut libkrun: Option<PathBuf> = None;
+    let mut erofs_devices: Vec<String> = Vec::new();
+    let mut env: Vec<String> = Vec::new();
+    let mut workdir = DEFAULT_CONTAINER_WORKDIR.to_owned();
+    let mut memory_max_bytes: Option<u64> = None;
+    let mut warm_repeat: u32 = 0;
+    let mut trim_memory = false;
+    let mut console_log: Option<PathBuf> = None;
+    let mut timeout_ms: Option<u64> = None;
+    let mut max_output_bytes: u32 = DEFAULT_CONTAINER_MAX_OUTPUT_BYTES;
+    let mut json = false;
+    let mut argv: Vec<String> = Vec::new();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--" => {
+                argv.extend(iter);
+                break;
+            }
+            "--config" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--config'".to_owned())?;
+                config = Some(PathBuf::from(val));
+            }
+            "--libkrun" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--libkrun'".to_owned())?;
+                libkrun = Some(PathBuf::from(val));
+            }
+            "--erofs-device" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing device path after '--erofs-device'".to_owned())?;
+                erofs_devices.push(val);
+            }
+            "--workdir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing directory after '--workdir'".to_owned())?;
+                workdir = val;
+            }
+            "--env" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing KEY=VALUE after '--env'".to_owned())?;
+                env.push(val);
+            }
+            "--memory-max-mib" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing MiB count after '--memory-max-mib'".to_owned())?;
+                let mib = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid '--memory-max-mib' value: '{val}'"))?;
+                if mib == 0 {
+                    return Err("'--memory-max-mib' must be greater than zero".to_owned());
+                }
+                let bytes = mib
+                    .checked_mul(1024 * 1024)
+                    .ok_or_else(|| format!("'--memory-max-mib' value overflows bytes: '{val}'"))?;
+                memory_max_bytes = Some(bytes);
+            }
+            "--warm-repeat" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing count after '--warm-repeat'".to_owned())?;
+                warm_repeat = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--warm-repeat' value: '{val}'"))?;
+            }
+            "--trim-memory" => trim_memory = true,
+            "--console-log" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing path after '--console-log'".to_owned())?;
+                console_log = Some(PathBuf::from(val));
+            }
+            "--timeout-ms" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing milliseconds after '--timeout-ms'".to_owned())?;
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid '--timeout-ms' value: '{val}'"))?;
+                if parsed == 0 || parsed > 600_000 {
+                    return Err("'--timeout-ms' must be in 1..=600000".to_owned());
+                }
+                timeout_ms = Some(parsed);
+            }
+            "--max-output-bytes" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "missing byte count after '--max-output-bytes'".to_owned())?;
+                let parsed = val
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid '--max-output-bytes' value: '{val}'"))?;
+                if parsed as usize > hack_vm_protocol::MAX_FRAME {
+                    return Err(format!(
+                        "'--max-output-bytes' must be <= {}",
+                        hack_vm_protocol::MAX_FRAME
+                    ));
+                }
+                max_output_bytes = parsed;
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown flag for 'run-container': {other}")),
+        }
+    }
+
+    let config =
+        config.ok_or_else(|| "required flag '--config <path>' was not provided".to_owned())?;
+    let libkrun =
+        libkrun.ok_or_else(|| "required flag '--libkrun <path>' was not provided".to_owned())?;
+    if erofs_devices.is_empty() {
+        return Err("at least one '--erofs-device <dev>' is required for 'run-container'".to_owned());
+    }
+    if argv.is_empty() {
+        return Err("missing container command after '--'".to_owned());
+    }
+
+    Ok(Command::RunContainer {
+        config,
+        libkrun,
+        erofs_devices,
+        argv,
+        env,
+        workdir,
+        memory_max_bytes,
+        warm_repeat,
+        trim_memory,
+        console_log,
+        timeout_ms,
+        max_output_bytes,
+        json,
+    })
+}
+
 fn read_bounded_file(path: &Path) -> Result<String, VmmError> {
     let file = File::open(path).map_err(|source| VmmError::Io {
         context: "opening config file",
@@ -416,7 +577,8 @@ fn usage() -> &'static str {
      \x20 hack-vmm build-initramfs --agent <path> --out <path> [--gzip] [--owner-token <tok>] [--json]\n\
      \x20 hack-vmm stage-rootfs --agent <path> --out-dir <dir> [--owner-token <tok>] [--json]\n\
      \x20 hack-vmm boot --config <path> --libkrun <path> [--dry-run] [--probe-and-exit] [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
-     \x20 hack-vmm probe-boot --config <path> --libkrun <path> [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n"
+     \x20 hack-vmm probe-boot --config <path> --libkrun <path> [--verify-erofs <mount> <rel>] [--erofs-device <dev>] [--console-log <path>] [--timeout-ms <ms>] [--json]\n\
+     \x20 hack-vmm run-container --config <path> --libkrun <path> --erofs-device <dev>... [--workdir <path>] [--env <K=V>...] [--memory-max-mib <N>] [--warm-repeat <N>] [--trim-memory] [--console-log <path>] [--timeout-ms <ms>] [--max-output-bytes <N>] [--json] -- <cmd...>\n"
 }
 
 fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
@@ -620,6 +782,103 @@ fn run_command(cmd: Command) -> Result<(String, ExitCode), VmmError> {
 
             run_vmm_worker(&config, &libkrun, console_log.as_deref())?;
             Ok((String::new(), ExitCode::SUCCESS))
+        }
+        Command::RunContainer {
+            config,
+            libkrun,
+            erofs_devices,
+            argv,
+            env,
+            workdir,
+            memory_max_bytes,
+            warm_repeat,
+            trim_memory,
+            console_log,
+            timeout_ms,
+            max_output_bytes,
+            json,
+        } => {
+            let options = LiveContainerOptions {
+                config_path: config,
+                libkrun_path: libkrun,
+                erofs_devices,
+                argv,
+                env,
+                workdir,
+                memory_max_bytes,
+                warm_repeat,
+                trim_memory,
+                console_log,
+                timeout: timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_BOOT_TIMEOUT),
+                shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+                max_output_bytes,
+            };
+            let report = LiveBootRunner::new().run_container(&options)?;
+            if json {
+                let text =
+                    serde_json::to_string_pretty(&report).map_err(|err| VmmError::Json {
+                        context: "serializing live container report",
+                        reason: err.to_string(),
+                    })?;
+                return Ok((format!("{text}\n"), ExitCode::SUCCESS));
+            }
+            let warm_line = report
+                .warm_summary
+                .as_ref()
+                .map(|w| {
+                    format!(
+                        " warm(n={},median={}us,rtt={:.1}ms)",
+                        w.count, w.median_total_us, w.median_host_roundtrip_ms
+                    )
+                })
+                .unwrap_or_default();
+            let trim_line = report
+                .memory_trim
+                .as_ref()
+                .map(|t| {
+                    format!(
+                        " trim(reclaimed={}KiB,{}us)",
+                        t.reclaimed_available_kb, t.elapsed_us
+                    )
+                })
+                .unwrap_or_default();
+            let footprint_line = report
+                .host_footprint_after_trim
+                .or(report.host_footprint_after_run)
+                .map(|fp| {
+                    format!(
+                        " host_rss={}KiB host_phys={}KiB",
+                        fp.rss_kib, fp.phys_footprint_kib
+                    )
+                })
+                .unwrap_or_default();
+            let mut out = format!(
+                "exit={} ready={:.1}ms cold_total={:.1}ms erofs={}us overlay={}us exec={}us{}{}{}\n",
+                report.cold_run.exit_code,
+                report.spawn_to_ready_ms,
+                report.cold_vm_plus_container_ms,
+                report.cold_run.erofs_mount_us,
+                report.cold_run.overlay_mount_us,
+                report.cold_run.exec_us,
+                warm_line,
+                trim_line,
+                footprint_line,
+            );
+            if !report.cold_run.stdout.is_empty() {
+                out.push_str(&report.cold_run.stdout);
+                if !report.cold_run.stdout.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            if !report.cold_run.stderr.is_empty() {
+                out.push_str(&report.cold_run.stderr);
+                if !report.cold_run.stderr.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            Ok((out, ExitCode::SUCCESS))
         }
         Command::InternalVmmWorker {
             config,
@@ -846,6 +1105,123 @@ mod tests {
             .is_err()
         );
         assert!(parse_args(["bogus".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn parses_run_container_cli_flags_and_rejects_invalid_invocations() {
+        assert_eq!(
+            parse_args([
+                "run-container".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vdb".to_owned(),
+                "--workdir".to_owned(),
+                "/app".to_owned(),
+                "--env".to_owned(),
+                "FOO=bar".to_owned(),
+                "--memory-max-mib".to_owned(),
+                "128".to_owned(),
+                "--warm-repeat".to_owned(),
+                "3".to_owned(),
+                "--trim-memory".to_owned(),
+                "--console-log".to_owned(),
+                "/tmp/console.log".to_owned(),
+                "--timeout-ms".to_owned(),
+                "12000".to_owned(),
+                "--max-output-bytes".to_owned(),
+                "16384".to_owned(),
+                "--json".to_owned(),
+                "--".to_owned(),
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "echo ok".to_owned(),
+            ]),
+            Ok(Command::RunContainer {
+                config: PathBuf::from("/tmp/vm.json"),
+                libkrun: PathBuf::from("/tmp/libkrun.dylib"),
+                erofs_devices: vec!["/dev/vda".to_owned(), "/dev/vdb".to_owned()],
+                argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo ok".to_owned()],
+                env: vec!["FOO=bar".to_owned()],
+                workdir: "/app".to_owned(),
+                memory_max_bytes: Some(128 * 1024 * 1024),
+                warm_repeat: 3,
+                trim_memory: true,
+                console_log: Some(PathBuf::from("/tmp/console.log")),
+                timeout_ms: Some(12_000),
+                max_output_bytes: 16_384,
+                json: true,
+            })
+        );
+
+        // Missing --erofs-device must fail.
+        assert!(
+            parse_args([
+                "run-container".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Missing command after `--` must fail.
+        assert!(
+            parse_args([
+                "run-container".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Zero --memory-max-mib must fail.
+        assert!(
+            parse_args([
+                "run-container".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--memory-max-mib".to_owned(),
+                "0".to_owned(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ])
+            .is_err()
+        );
+
+        // Out-of-bounds --timeout-ms must fail.
+        assert!(
+            parse_args([
+                "run-container".to_owned(),
+                "--config".to_owned(),
+                "/tmp/vm.json".to_owned(),
+                "--libkrun".to_owned(),
+                "/tmp/libkrun.dylib".to_owned(),
+                "--erofs-device".to_owned(),
+                "/dev/vda".to_owned(),
+                "--timeout-ms".to_owned(),
+                "999999".to_owned(),
+                "--".to_owned(),
+                "/bin/true".to_owned(),
+            ])
+            .is_err()
+        );
     }
 
     #[test]

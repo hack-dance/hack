@@ -152,6 +152,26 @@ fn is_valid_block_device(s: &str) -> bool {
 fn is_valid_fs_type(s: &str) -> bool {
     matches!(s, "erofs" | "ext4" | "xfs" | "squashfs" | "iso9660")
 }
+fn is_valid_container_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+fn is_valid_erofs_device(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 8 && &bytes[..7] == b"/dev/vd" && bytes[7].is_ascii_lowercase()
+}
+fn is_valid_container_env_entry(s: &str) -> bool {
+    let Some((key, _val)) = s.split_once('=') else {
+        return false;
+    };
+    !key.is_empty() && key.len() <= 255
+}
+fn is_valid_container_workdir(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.bytes().any(|b| b.is_ascii_control())
+        && s.split('/').all(|seg| seg != "..")
+}
 
 checked!(Uuid, Text<36>, |s: &str| s.len() == 36
     && s.bytes().enumerate().all(|(i, b)| {
@@ -167,6 +187,10 @@ checked!(Name, Text<255>, |s: &str| !s.is_empty() && !s.contains('='));
 checked!(MountTag, Text<64>, is_valid_mount_tag);
 checked!(BlockDevice, Text<128>, is_valid_block_device);
 checked!(FsType, Text<32>, is_valid_fs_type);
+checked!(ContainerId, Text<64>, is_valid_container_id);
+checked!(ErofsDevice, Text<32>, is_valid_erofs_device);
+checked!(ContainerEnvEntry, Text<4096>, is_valid_container_env_entry);
+checked!(ContainerWorkdir, Text<4096>, is_valid_container_workdir);
 checked!(BinfmtPath, Directory, |s: &str| !s.contains(':')
     && !s.bytes().any(|b| b.is_ascii_control())
     && s.split('/').all(|seg| seg != ".."));
@@ -214,9 +238,33 @@ pub type Nameservers = List<IpAddress, 8>;
 pub type SearchDomains = List<DomainName, 8>;
 pub type DaemonArgs = List<Text<4096>, 128>;
 pub type PathList = List<RelativePath, 128>;
+pub type ContainerEnv = List<ContainerEnvEntry, 128>;
+pub type ContainerOutput = Text<{ super::MAX_CONTAINER_OUTPUT_BYTES }>;
+checked!(ErofsDeviceList, List<ErofsDevice, 32>, |v: &Vec<String>| !v.is_empty());
 checked!(Arguments, List<Text<4096>, 128>, |v: &Vec<String>| v
     .first()
     .is_some_and(|s| !s.is_empty()));
+
+pub struct OptU64;
+impl Field for OptU64 {
+    type Value = Option<u64>;
+    fn read(r: &mut &[u8]) -> Result<Self::Value, Error> {
+        match take(r, 1)?[0] {
+            0 => Ok(None),
+            1 => Ok(Some(U64::read(r)?)),
+            _ => Err(Error::Invalid),
+        }
+    }
+    fn write(w: &mut Vec<u8>, v: &Self::Value) -> Result<(), Error> {
+        match v {
+            None => put(w, &[0]),
+            Some(n) => {
+                put(w, &[1])?;
+                U64::write(w, n)
+            }
+        }
+    }
+}
 
 pub struct EnvPair;
 impl Field for EnvPair {
@@ -250,6 +298,7 @@ choice!(DaemonKindCode,DaemonKind;1=>DaemonKind::Dockerd,2=>DaemonKind::Containe
 choice!(DaemonLifecycleCode,DaemonLifecycle;1=>DaemonLifecycle::Stopped,2=>DaemonLifecycle::Starting,3=>DaemonLifecycle::Running,4=>DaemonLifecycle::Quiescing);
 
 checked!(ExitCode, I32, |n: &i32| (0..=255).contains(n));
+checked!(ContainerExitCode, I32, |n: &i32| (-128..=255).contains(n));
 checked!(SignalNumber, I32, |n: &i32| (1..=64).contains(n));
 checked!(Jobs, U16, |n: &u16| (1..=super::MAX_JOBS).contains(n));
 checked!(FrameSize, U32, |n: &u32| (128..=super::MAX_FRAME as u32)
@@ -262,3 +311,5 @@ checked!(Mtu, U16, |n: &u16| (576..=65535).contains(n));
 checked!(VsockPort, U32, |n: &u32| *n > 0 && *n < u32::MAX);
 checked!(FileMode, U32, |n: &u32| (*n & 0o600) == 0o600
     && (*n & !0o770) == 0);
+checked!(ContainerTimeoutMs, U32, |n: &u32| (1..=600_000).contains(n));
+checked!(MaxOutputBytes, U32, |n: &u32| *n <= super::MAX_FRAME as u32);

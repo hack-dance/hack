@@ -33,8 +33,9 @@ use crate::{
     krun::{DlopenKrunApi, KrunApi},
 };
 use hack_vm_protocol::{
-    CAP_BOOTSTRAP, CAP_MEMORY, CAP_POWER, Error as ProtoError, Handle, Request, Response, Stream,
-    client::{GuestClient, Session},
+    CAP_BOOTSTRAP, CAP_CONTAINER, CAP_MEMORY, CAP_POWER, Error as ProtoError, Handle, Request,
+    Response, Stream,
+    client::{ContainerRunSpec, GuestClient, Session},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -67,6 +68,10 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub const DEFAULT_EROFS_DEVICE: &str = "/dev/vda";
 /// Default filesystem type for EROFS block verification.
 pub const DEFAULT_EROFS_FSTYPE: &str = "erofs";
+/// Default working directory inside a container executed via `run-container`.
+pub const DEFAULT_CONTAINER_WORKDIR: &str = "/";
+/// Default maximum output bytes captured per stream for `ContainerRun`.
+pub const DEFAULT_CONTAINER_MAX_OUTPUT_BYTES: u32 = 32_768;
 
 /// Maximum `hack-vm-agent` binary size accepted when staging a minimal rootfs (64 MiB).
 const MAX_STAGE_AGENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -1279,12 +1284,782 @@ impl LiveBootRunner {
             erofs_verify: probe_outcome.erofs_verify,
         })
     }
+
+    /// Boot a live microVM, execute an isolated OCI container directly on EROFS + OverlayFS
+    /// via `CAP_CONTAINER`, optionally execute `options.warm_repeat` warm repeats in the same
+    /// VM and `MemoryTrim`, sample host RSS / `phys_footprint` before and after, and shut down
+    /// cleanly.
+    pub fn run_container(
+        &self,
+        options: &LiveContainerOptions,
+    ) -> Result<LiveContainerReport, VmmError> {
+        options.validate()?;
+        let cfg = read_bounded_config(&options.config_path)?;
+        let bridge = cfg.vsock_bridges.first().ok_or_else(|| {
+            VmmError::invalid_input(
+                "vsock_bridges",
+                "at least one vsock bridge is required for live container execution",
+            )
+        })?;
+
+        let exe = env::current_exe().map_err(|source| VmmError::Io {
+            context: "resolving current hack-vmm executable",
+            source,
+        })?;
+
+        let mut cmd = Command::new(exe);
+        cmd.arg("--internal-vmm-worker")
+            .arg("--config")
+            .arg(&options.config_path)
+            .arg("--libkrun")
+            .arg(&options.libkrun_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        if let Some(console_log) = &options.console_log {
+            cmd.arg("--console-log").arg(console_log);
+        }
+        let env_key = library_path_env_var();
+        let existing_env = env::var_os(env_key);
+        if let Some(lib_path_val) =
+            build_library_search_path(&options.libkrun_path, existing_env.as_ref())
+        {
+            cmd.env(env_key, lib_path_val);
+        }
+
+        let spawn_started = Instant::now();
+        let mut raw_child = cmd.spawn().map_err(|source| VmmError::Io {
+            context: "spawning --internal-vmm-worker subprocess",
+            source,
+        })?;
+        let (stderr_buf, stderr_thread) = spawn_bounded_stderr_drain(raw_child.stderr.take());
+        let mut child = ChildGuard::new(raw_child);
+        let worker_pid = child.pid();
+
+        let deadline = spawn_started + options.timeout;
+        let mut attempts: u32 = 0;
+
+        let (
+            protocol_version,
+            negotiated_capabilities,
+            spawn_to_hello_ms,
+            spawn_to_ready_ms,
+            cold_vm_plus_container_ms,
+            facts,
+            outcome,
+        ) = loop {
+            if let Some(status) = child.try_wait().map_err(|source| VmmError::Io {
+                context: "checking VMM worker exit status",
+                source,
+            })? {
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
+                }
+                let detail = read_captured_stderr(&stderr_buf);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                };
+                return Err(VmmError::supervisor(
+                    "run_container",
+                    format!(
+                        "VMM worker exited early ({status}) before guest agent became ready{suffix}"
+                    ),
+                ));
+            }
+
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                drop(child);
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
+                }
+                let detail = read_captured_stderr(&stderr_buf);
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (worker stderr: {detail})")
+                };
+                return Err(VmmError::supervisor(
+                    "run_container",
+                    format!(
+                        "timed out after {}ms waiting for guest agent on '{}' (attempts={attempts}){suffix}",
+                        options.timeout.as_millis(),
+                        bridge.host_socket_path.display()
+                    ),
+                ));
+            };
+
+            attempts = attempts.saturating_add(1);
+            let stream = match UnixStream::connect(&bridge.host_socket_path) {
+                Ok(stream) => stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+                    continue;
+                }
+                Err(source) => {
+                    return Err(VmmError::Io {
+                        context: "connecting to bridged vsock Unix socket",
+                        source,
+                    });
+                }
+            };
+
+            let attempt_timeout = remaining.min(Duration::from_secs(1));
+            let mut session = match Session::negotiate(&stream, attempt_timeout) {
+                Ok(session) => session,
+                Err(
+                    ProtoError::Closed
+                    | ProtoError::Refused
+                    | ProtoError::Truncated
+                    | ProtoError::Io
+                    | ProtoError::Deadline,
+                ) => {
+                    drop(stream);
+                    thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+                    continue;
+                }
+                Err(source) => {
+                    return Err(VmmError::Protocol {
+                        context: "negotiating hack-vm-protocol session",
+                        source,
+                    });
+                }
+            };
+            let hello_ms = duration_ms(spawn_started.elapsed());
+
+            let facts_resp = match session.execute(&Request::Facts {}) {
+                Ok(resp) => resp,
+                Err(
+                    ProtoError::Closed
+                    | ProtoError::Refused
+                    | ProtoError::Truncated
+                    | ProtoError::Io,
+                ) => {
+                    drop(stream);
+                    thread::sleep(DEFAULT_POLL_INTERVAL.min(remaining));
+                    continue;
+                }
+                Err(source) => {
+                    return Err(VmmError::Protocol {
+                        context: "fetching guest Facts",
+                        source,
+                    });
+                }
+            };
+            let ready_ms = duration_ms(spawn_started.elapsed());
+
+            let facts = match facts_resp {
+                Response::Facts {
+                    arch,
+                    kernel,
+                    agent_version,
+                    unix_ms,
+                    boot,
+                    incarnation,
+                } if boot == session.boot && incarnation == session.incarnation => {
+                    GuestFactsSummary {
+                        arch,
+                        kernel,
+                        agent_version,
+                        unix_ms,
+                        boot,
+                        incarnation,
+                    }
+                }
+                other => {
+                    return Err(VmmError::supervisor(
+                        "run_container",
+                        format!("unexpected or mismatched Facts response: {other:?}"),
+                    ));
+                }
+            };
+
+            // Give ContainerRun RPCs the full configured timeout plus transport headroom.
+            session.set_timeout(options.timeout.saturating_add(Duration::from_secs(5)));
+
+            let mut cold_done_ms = None;
+            let outcome = run_container_session_inner(
+                &mut session,
+                options,
+                Some(worker_pid),
+                true,
+                Some(&mut || {
+                    cold_done_ms = Some(duration_ms(spawn_started.elapsed()));
+                }),
+            )?;
+            let cold_total_ms = cold_done_ms.unwrap_or_else(|| duration_ms(spawn_started.elapsed()));
+
+            let proto_ver = session.version;
+            let proto_caps = session.capabilities;
+            drop(stream);
+            break (
+                proto_ver,
+                proto_caps,
+                hello_ms,
+                ready_ms,
+                cold_total_ms,
+                facts,
+                outcome,
+            );
+        };
+
+        let shutdown_t0 = Instant::now();
+        let status = child
+            .wait_graceful(options.shutdown_timeout)
+            .map_err(|source| VmmError::Io {
+                context: "waiting for VMM worker exit after shutdown",
+                source,
+            })?;
+        let shutdown_to_exit_ms = Some(duration_ms(shutdown_t0.elapsed()));
+
+        if let Some(handle) = stderr_thread {
+            let _ = handle.join();
+        }
+
+        Ok(LiveContainerReport {
+            ready: true,
+            config_path: options.config_path.display().to_string(),
+            libkrun_path: options.libkrun_path.display().to_string(),
+            vsock_socket_path: bridge.host_socket_path.display().to_string(),
+            vsock_port: bridge.port,
+            protocol_version,
+            negotiated_capabilities,
+            connect_attempts: attempts,
+            spawn_to_hello_ms,
+            spawn_to_ready_ms,
+            cold_vm_plus_container_ms,
+            total_ms: duration_ms(spawn_started.elapsed()),
+            shutdown_to_exit_ms,
+            worker_exit_code: status.code(),
+            facts,
+            cold_run: outcome.cold_run,
+            warm_runs: outcome.warm_runs,
+            warm_summary: outcome.warm_summary,
+            memory_stats_before: outcome.memory_stats_before,
+            memory_stats_after_run: outcome.memory_stats_after_run,
+            memory_stats_after_trim: outcome.memory_stats_after_trim,
+            memory_trim: outcome.memory_trim,
+            host_footprint_before: outcome.host_footprint_before,
+            host_footprint_after_run: outcome.host_footprint_after_run,
+            host_footprint_after_trim: outcome.host_footprint_after_trim,
+        })
+    }
+}
+
+/// Host-side process resident and physical memory footprint sample (in KiB).
+///
+/// On macOS, collected directly via `proc_pid_rusage(pid, RUSAGE_INFO_V4)` with zero
+/// subprocess overhead; on Linux, parsed from `/proc/<pid>/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostFootprintSample {
+    /// Sampled host OS process identifier.
+    pub pid: u32,
+    /// Resident set size in KiB (`ri_resident_size / 1024` on macOS, `VmRSS` on Linux).
+    pub rss_kib: u64,
+    /// Physical memory footprint in KiB (`ri_phys_footprint / 1024` on macOS, `VmRSS` on Linux).
+    pub phys_footprint_kib: u64,
+    /// Lifetime peak physical footprint in KiB (`ri_lifetime_max_phys_footprint / 1024` on macOS).
+    pub max_phys_footprint_kib: u64,
+}
+
+/// Sample host memory footprint (`rss_kib`, `phys_footprint_kib`, `max_phys_footprint_kib`)
+/// for `pid` without spawning any subprocesses.
+#[cfg(target_os = "macos")]
+pub fn sample_process_footprint(pid: u32) -> Option<HostFootprintSample> {
+    let raw_pid = i32::try_from(pid).ok()?;
+    if raw_pid <= 0 {
+        return None;
+    }
+    // SAFETY: `libc::rusage_info_v4` is a C POD struct valid when zero-initialized.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid writable `rusage_info_v4` buffer matching `RUSAGE_INFO_V4`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            raw_pid,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(HostFootprintSample {
+        pid,
+        rss_kib: info.ri_resident_size / 1024,
+        phys_footprint_kib: info.ri_phys_footprint / 1024,
+        max_phys_footprint_kib: info.ri_lifetime_max_phys_footprint / 1024,
+    })
+}
+
+/// Sample host memory footprint from `/proc/<pid>/status` on Linux hosts.
+#[cfg(target_os = "linux")]
+pub fn sample_process_footprint(pid: u32) -> Option<HostFootprintSample> {
+    if pid == 0 {
+        return None;
+    }
+    let content = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut rss_kib = None;
+    let mut hwm_kib = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss_kib = rest.split_ascii_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm_kib = rest.split_ascii_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    let rss = rss_kib?;
+    Some(HostFootprintSample {
+        pid,
+        rss_kib: rss,
+        phys_footprint_kib: rss,
+        max_phys_footprint_kib: hwm_kib.unwrap_or(rss),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn sample_process_footprint(_pid: u32) -> Option<HostFootprintSample> {
+    None
+}
+
+/// Options controlling [`LiveBootRunner::run_container`] and [`run_container_session`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveContainerOptions {
+    /// Path to the validated [`VmConfig`] JSON file.
+    pub config_path: PathBuf,
+    /// Path to `libkrun.dylib` / `libkrun.so`.
+    pub libkrun_path: PathBuf,
+    /// Ordered guest virtio-blk EROFS device paths (`/dev/vd[a-z]`).
+    pub erofs_devices: Vec<String>,
+    /// Container command and arguments (`argv[0]` required).
+    pub argv: Vec<String>,
+    /// Optional container environment entries in `KEY=VALUE` format.
+    pub env: Vec<String>,
+    /// Absolute working directory inside the merged container rootfs.
+    pub workdir: String,
+    /// Optional cgroup v2 `memory.max` byte limit.
+    pub memory_max_bytes: Option<u64>,
+    /// Number of additional warm container executions inside the same live microVM.
+    pub warm_repeat: u32,
+    /// When true, invoke `MemoryTrim` (`drop_caches=true, compact_memory=true`) after runs.
+    pub trim_memory: bool,
+    /// Optional guest console log file path override.
+    pub console_log: Option<PathBuf>,
+    /// Timeout for VM boot readiness and per-container execution.
+    pub timeout: Duration,
+    /// Graceful shutdown wait budget for worker exit.
+    pub shutdown_timeout: Duration,
+    /// Maximum captured bytes per stdout/stderr stream.
+    pub max_output_bytes: u32,
+}
+
+impl LiveContainerOptions {
+    /// Validate container options before spawning a VMM worker or sending protocol frames.
+    pub fn validate(&self) -> Result<(), VmmError> {
+        if self.erofs_devices.is_empty() || self.erofs_devices.len() > 32 {
+            return Err(VmmError::invalid_input(
+                "erofs_devices",
+                "at least 1 and at most 32 --erofs-device entries are required",
+            ));
+        }
+        for dev in &self.erofs_devices {
+            let bytes = dev.as_bytes();
+            if !(bytes.len() == 8 && &bytes[..7] == b"/dev/vd" && bytes[7].is_ascii_lowercase()) {
+                return Err(VmmError::invalid_input(
+                    "erofs_devices",
+                    format!("invalid EROFS block device '{dev}': expected /dev/vd[a-z]"),
+                ));
+            }
+        }
+        if self.argv.is_empty() || self.argv[0].is_empty() {
+            return Err(VmmError::invalid_input(
+                "argv",
+                "container command after '--' must be non-empty",
+            ));
+        }
+        if self.argv.len() > 128 || self.argv.iter().any(|a| a.contains('\0')) {
+            return Err(VmmError::invalid_input(
+                "argv",
+                "container argv must have 1..=128 NUL-free entries",
+            ));
+        }
+        if self.env.len() > 128 {
+            return Err(VmmError::invalid_input(
+                "env",
+                "container env must contain at most 128 entries",
+            ));
+        }
+        for entry in &self.env {
+            let Some((key, _)) = entry.split_once('=') else {
+                return Err(VmmError::invalid_input(
+                    "env",
+                    format!("invalid env entry '{entry}': expected KEY=VALUE"),
+                ));
+            };
+            if key.is_empty() || key.len() > 255 || entry.contains('\0') {
+                return Err(VmmError::invalid_input(
+                    "env",
+                    format!("invalid env key in '{entry}'"),
+                ));
+            }
+        }
+        if !self.workdir.starts_with('/')
+            || self.workdir.contains('\0')
+            || self.workdir.bytes().any(|b| b.is_ascii_control())
+            || self.workdir.split('/').any(|seg| seg == "..")
+        {
+            return Err(VmmError::invalid_input(
+                "workdir",
+                "workdir must be an absolute path without '..' or control characters",
+            ));
+        }
+        if self.memory_max_bytes == Some(0) {
+            return Err(VmmError::invalid_input(
+                "memory_max_bytes",
+                "memory_max_bytes must be greater than zero",
+            ));
+        }
+        let timeout_ms = self.timeout.as_millis();
+        if timeout_ms == 0 || timeout_ms > 600_000 {
+            return Err(VmmError::invalid_input(
+                "timeout_ms",
+                "timeout must be in 1..=600000 ms",
+            ));
+        }
+        if self.max_output_bytes > hack_vm_protocol::MAX_FRAME as u32 {
+            return Err(VmmError::invalid_input(
+                "max_output_bytes",
+                format!(
+                    "max_output_bytes must be <= {}",
+                    hack_vm_protocol::MAX_FRAME
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build a validated protocol [`ContainerRunSpec`] for a specific container `id`.
+    pub fn build_container_spec(
+        &self,
+        id: impl Into<String>,
+    ) -> Result<ContainerRunSpec, VmmError> {
+        self.validate()?;
+        let id = id.into();
+        if id.is_empty()
+            || id.len() > 64
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(VmmError::invalid_input(
+                "id",
+                "container id must match [a-zA-Z0-9_-]{1,64}",
+            ));
+        }
+        let timeout_ms = self
+            .timeout
+            .as_millis()
+            .clamp(1, 600_000) as u32;
+        Ok(ContainerRunSpec {
+            id,
+            erofs_devices: self.erofs_devices.clone(),
+            argv: self.argv.clone(),
+            env: self.env.clone(),
+            workdir: self.workdir.clone(),
+            memory_max_bytes: self.memory_max_bytes,
+            timeout_ms,
+            max_output_bytes: self.max_output_bytes,
+        })
+    }
+}
+
+/// Serializable report for one isolated `ContainerRun` execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContainerRunReport {
+    pub id: String,
+    pub warm: bool,
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub erofs_mount_us: u64,
+    pub overlay_mount_us: u64,
+    pub exec_us: u64,
+    pub total_us: u64,
+    pub host_roundtrip_ms: f64,
+}
+
+/// Aggregate timing summary across `--warm-repeat` executions in the same live VM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarmRepeatSummary {
+    pub count: usize,
+    pub min_total_us: u64,
+    pub median_total_us: u64,
+    pub max_total_us: u64,
+    pub min_host_roundtrip_ms: f64,
+    pub median_host_roundtrip_ms: f64,
+    pub max_host_roundtrip_ms: f64,
+}
+
+/// Serializable report for one `MemoryTrim` RPC.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MemoryTrimReport {
+    pub drop_caches: bool,
+    pub compact_memory: bool,
+    pub before_available_kb: u64,
+    pub after_available_kb: u64,
+    pub before_cached_kb: u64,
+    pub after_cached_kb: u64,
+    pub reclaimed_available_kb: u64,
+    pub elapsed_us: u64,
+    pub host_roundtrip_ms: f64,
+}
+
+/// Outcome of running a container (plus optional warm repeats, trim, and shutdown) over
+/// an already-negotiated `hack-vm-protocol` [`Session`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContainerSessionOutcome {
+    pub memory_stats_before: Option<MemoryStatsSummary>,
+    pub memory_stats_after_run: Option<MemoryStatsSummary>,
+    pub memory_stats_after_trim: Option<MemoryStatsSummary>,
+    pub cold_run: ContainerRunReport,
+    pub warm_runs: Vec<ContainerRunReport>,
+    pub warm_summary: Option<WarmRepeatSummary>,
+    pub memory_trim: Option<MemoryTrimReport>,
+    pub host_footprint_before: Option<HostFootprintSample>,
+    pub host_footprint_after_run: Option<HostFootprintSample>,
+    pub host_footprint_after_trim: Option<HostFootprintSample>,
+    pub shutdown_requested: bool,
+}
+
+/// Full structured report emitted by `hack-vmm run-container --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveContainerReport {
+    pub ready: bool,
+    pub config_path: String,
+    pub libkrun_path: String,
+    pub vsock_socket_path: String,
+    pub vsock_port: u32,
+    pub protocol_version: u16,
+    pub negotiated_capabilities: u64,
+    pub connect_attempts: u32,
+    pub spawn_to_hello_ms: f64,
+    pub spawn_to_ready_ms: f64,
+    pub cold_vm_plus_container_ms: f64,
+    pub total_ms: f64,
+    pub shutdown_to_exit_ms: Option<f64>,
+    pub worker_exit_code: Option<i32>,
+    pub facts: GuestFactsSummary,
+    pub cold_run: ContainerRunReport,
+    pub warm_runs: Vec<ContainerRunReport>,
+    pub warm_summary: Option<WarmRepeatSummary>,
+    pub memory_stats_before: Option<MemoryStatsSummary>,
+    pub memory_stats_after_run: Option<MemoryStatsSummary>,
+    pub memory_stats_after_trim: Option<MemoryStatsSummary>,
+    pub memory_trim: Option<MemoryTrimReport>,
+    pub host_footprint_before: Option<HostFootprintSample>,
+    pub host_footprint_after_run: Option<HostFootprintSample>,
+    pub host_footprint_after_trim: Option<HostFootprintSample>,
+}
+
+fn query_memory_stats_opt(session: &mut Session<'_>) -> Result<Option<MemoryStatsSummary>, VmmError> {
+    if !session.has_capability(CAP_MEMORY) {
+        return Ok(None);
+    }
+    let stats = session.memory_stats().map_err(|source| VmmError::Protocol {
+        context: "querying guest MemoryStats",
+        source,
+    })?;
+    Ok(Some(MemoryStatsSummary {
+        total_kib: stats.total_kib,
+        available_kib: stats.available_kib,
+        free_kib: stats.free_kib,
+        buffers_kib: stats.buffers_kib,
+        cached_kib: stats.cached_kib,
+        reclaimable_kib: stats.reclaimable_kib,
+        psi_some_avg10_x100: stats.psi_some_avg10_x100,
+        psi_full_avg10_x100: stats.psi_full_avg10_x100,
+    }))
+}
+
+/// Execute a single `ContainerRun` RPC over an active `hack-vm-protocol` [`Session`].
+pub fn run_container_rpc(
+    session: &mut Session<'_>,
+    spec: ContainerRunSpec,
+    warm: bool,
+) -> Result<ContainerRunReport, VmmError> {
+    if !session.has_capability(CAP_CONTAINER) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_CONTAINER,
+            negotiated: session.capabilities,
+        });
+    }
+    let t0 = Instant::now();
+    let res = session
+        .container_run(spec)
+        .map_err(|source| VmmError::Protocol {
+            context: "executing ContainerRun in guest",
+            source,
+        })?;
+    let host_roundtrip_ms = duration_ms(t0.elapsed());
+    Ok(ContainerRunReport {
+        id: res.id,
+        warm,
+        exit_code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        erofs_mount_us: res.erofs_mount_us,
+        overlay_mount_us: res.overlay_mount_us,
+        exec_us: res.exec_us,
+        total_us: res.total_us,
+        host_roundtrip_ms,
+    })
+}
+
+/// Execute a single `MemoryTrim` RPC over an active `hack-vm-protocol` [`Session`].
+pub fn run_memory_trim_rpc(
+    session: &mut Session<'_>,
+    drop_caches: bool,
+    compact_memory: bool,
+) -> Result<MemoryTrimReport, VmmError> {
+    if !session.has_capability(CAP_MEMORY) {
+        return Err(VmmError::MissingCapability {
+            required: CAP_MEMORY,
+            negotiated: session.capabilities,
+        });
+    }
+    let t0 = Instant::now();
+    let res = session
+        .memory_trim(drop_caches, compact_memory)
+        .map_err(|source| VmmError::Protocol {
+            context: "executing MemoryTrim in guest",
+            source,
+        })?;
+    let host_roundtrip_ms = duration_ms(t0.elapsed());
+    Ok(MemoryTrimReport {
+        drop_caches,
+        compact_memory,
+        before_available_kb: res.before_available_kb,
+        after_available_kb: res.after_available_kb,
+        before_cached_kb: res.before_cached_kb,
+        after_cached_kb: res.after_cached_kb,
+        reclaimed_available_kb: res
+            .after_available_kb
+            .saturating_sub(res.before_available_kb),
+        elapsed_us: res.elapsed_us,
+        host_roundtrip_ms,
+    })
+}
+
+fn summarize_warm_runs(warm_runs: &[ContainerRunReport]) -> Option<WarmRepeatSummary> {
+    if warm_runs.is_empty() {
+        return None;
+    }
+    let mut totals: Vec<u64> = warm_runs.iter().map(|r| r.total_us).collect();
+    totals.sort_unstable();
+    let mut rtts: Vec<f64> = warm_runs.iter().map(|r| r.host_roundtrip_ms).collect();
+    rtts.sort_by(|a, b| a.total_cmp(b));
+    let mid = warm_runs.len() / 2;
+    Some(WarmRepeatSummary {
+        count: warm_runs.len(),
+        min_total_us: totals[0],
+        median_total_us: totals[mid],
+        max_total_us: totals[totals.len() - 1],
+        min_host_roundtrip_ms: rtts[0],
+        median_host_roundtrip_ms: rtts[mid],
+        max_host_roundtrip_ms: rtts[rtts.len() - 1],
+    })
+}
+
+/// Run an isolated container (plus optional `--warm-repeat`, `--trim-memory`, host footprint
+/// sampling, and graceful `Shutdown`) over an already-negotiated `hack-vm-protocol` [`Session`].
+pub fn run_container_session(
+    session: &mut Session<'_>,
+    options: &LiveContainerOptions,
+    worker_pid: Option<u32>,
+    request_shutdown: bool,
+) -> Result<ContainerSessionOutcome, VmmError> {
+    run_container_session_inner(session, options, worker_pid, request_shutdown, None)
+}
+
+fn run_container_session_inner(
+    session: &mut Session<'_>,
+    options: &LiveContainerOptions,
+    worker_pid: Option<u32>,
+    request_shutdown: bool,
+    mut on_cold_complete: Option<&mut dyn FnMut()>,
+) -> Result<ContainerSessionOutcome, VmmError> {
+    options.validate()?;
+    let host_footprint_before = worker_pid.and_then(sample_process_footprint);
+    let memory_stats_before = query_memory_stats_opt(session)?;
+
+    let cold_spec = options.build_container_spec("ctr-0")?;
+    let cold_run = run_container_rpc(session, cold_spec, false)?;
+    if let Some(cb) = on_cold_complete.as_mut() {
+        cb();
+    }
+
+    let mut warm_runs = Vec::with_capacity(options.warm_repeat as usize);
+    for idx in 1..=options.warm_repeat {
+        let warm_spec = options.build_container_spec(format!("ctr-{idx}"))?;
+        warm_runs.push(run_container_rpc(session, warm_spec, true)?);
+    }
+    let warm_summary = summarize_warm_runs(&warm_runs);
+
+    let host_footprint_after_run = worker_pid.and_then(sample_process_footprint);
+    let memory_stats_after_run = query_memory_stats_opt(session)?;
+
+    let (memory_trim, host_footprint_after_trim, memory_stats_after_trim) = if options.trim_memory {
+        let trim = run_memory_trim_rpc(session, true, true)?;
+        let fp = worker_pid.and_then(sample_process_footprint);
+        let mem = query_memory_stats_opt(session)?;
+        (Some(trim), fp, mem)
+    } else {
+        (None, None, None)
+    };
+
+    let shutdown_requested = if request_shutdown && session.has_capability(CAP_POWER) {
+        session.shutdown(true).map_err(|source| VmmError::Protocol {
+            context: "requesting graceful guest shutdown",
+            source,
+        })?;
+        true
+    } else {
+        false
+    };
+
+    Ok(ContainerSessionOutcome {
+        memory_stats_before,
+        memory_stats_after_run,
+        memory_stats_after_trim,
+        cold_run,
+        warm_runs,
+        warm_summary,
+        memory_trim,
+        host_footprint_before,
+        host_footprint_after_run,
+        host_footprint_after_trim,
+        shutdown_requested,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hack_vm_agent::{Agent, bootstrap::BootstrapOps, serve_listener, system::SystemOps};
+    use hack_vm_agent::{
+        Agent,
+        bootstrap::BootstrapOps,
+        container::{ContainerOps, ContainerRunInput, ContainerRunOutcome},
+        serve_listener,
+        system::SystemOps,
+    };
     use std::os::unix::net::UnixListener;
 
     fn temp_test_dir(prefix: &str) -> PathBuf {
@@ -1304,6 +2079,7 @@ mod tests {
         fn new(dir: &Path) -> Self {
             let proc_root = dir.join("proc");
             fs::create_dir_all(proc_root.join("pressure")).unwrap();
+            fs::create_dir_all(proc_root.join("sys/vm")).unwrap();
             fs::write(
                 proc_root.join("meminfo"),
                 "MemTotal:        2097152 kB\n\
@@ -1320,6 +2096,8 @@ mod tests {
                  full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
             )
             .unwrap();
+            fs::write(proc_root.join("sys/vm/drop_caches"), "").unwrap();
+            fs::write(proc_root.join("sys/vm/compact_memory"), "").unwrap();
             Self { proc_root }
         }
     }
@@ -1384,6 +2162,36 @@ mod tests {
 
         fn read_owner_token(&self) -> io::Result<String> {
             Ok("test-owner".to_owned())
+        }
+    }
+
+    #[derive(Debug)]
+    struct MockContainerRuntime {
+        calls: Mutex<Vec<ContainerRunInput>>,
+    }
+
+    impl MockContainerRuntime {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ContainerOps for MockContainerRuntime {
+        fn run_container(&self, input: &ContainerRunInput) -> io::Result<ContainerRunOutcome> {
+            let mut calls = self.calls.lock().unwrap();
+            let seq = calls.len() as u64;
+            calls.push(input.clone());
+            Ok(ContainerRunOutcome {
+                exit_code: 0,
+                stdout: format!("ok:{}:{}\n", input.id, input.argv.join(" ")).into_bytes(),
+                stderr: Vec::new(),
+                erofs_mount_us: 120 + seq * 10,
+                overlay_mount_us: 80 + seq * 5,
+                exec_us: 450 + seq * 20,
+                total_us: 650 + seq * 35,
+            })
         }
     }
 
@@ -1586,6 +2394,181 @@ mod tests {
                 true
             )]
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_process_footprint_returns_metrics_for_self_and_none_for_pid_zero() {
+        assert_eq!(sample_process_footprint(0), None);
+        let pid = std::process::id();
+        let sample = sample_process_footprint(pid)
+            .expect("current process footprint must be readable on macOS/Linux");
+        assert_eq!(sample.pid, pid);
+        assert!(sample.rss_kib > 0, "expected non-zero RSS");
+        assert!(
+            sample.phys_footprint_kib > 0,
+            "expected non-zero phys_footprint"
+        );
+        assert!(sample.max_phys_footprint_kib >= sample.phys_footprint_kib);
+    }
+
+    #[test]
+    fn live_container_options_validate_and_build_spec() {
+        let base = LiveContainerOptions {
+            config_path: PathBuf::from("/tmp/vm.json"),
+            libkrun_path: PathBuf::from("/tmp/libkrun.dylib"),
+            erofs_devices: vec!["/dev/vda".to_owned(), "/dev/vdb".to_owned()],
+            argv: vec!["/bin/echo".to_owned(), "hello".to_owned()],
+            env: vec!["FOO=bar".to_owned()],
+            workdir: "/app".to_owned(),
+            memory_max_bytes: Some(128 * 1024 * 1024),
+            warm_repeat: 2,
+            trim_memory: true,
+            console_log: None,
+            timeout: Duration::from_secs(10),
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            max_output_bytes: DEFAULT_CONTAINER_MAX_OUTPUT_BYTES,
+        };
+        let spec = base.build_container_spec("ctr-0").expect("valid spec");
+        assert_eq!(spec.id, "ctr-0");
+        assert_eq!(spec.erofs_devices, vec!["/dev/vda", "/dev/vdb"]);
+        assert_eq!(spec.timeout_ms, 10_000);
+        assert_eq!(spec.memory_max_bytes, Some(128 * 1024 * 1024));
+
+        // Reject invalid erofs device.
+        let mut bad = base.clone();
+        bad.erofs_devices = vec!["/dev/sda".to_owned()];
+        assert!(bad.validate().is_err());
+
+        // Reject empty argv.
+        let mut bad = base.clone();
+        bad.argv.clear();
+        assert!(bad.validate().is_err());
+
+        // Reject relative / traversal workdir.
+        let mut bad = base.clone();
+        bad.workdir = "/app/../etc".to_owned();
+        assert!(bad.validate().is_err());
+
+        // Reject zero memory limit.
+        let mut bad = base.clone();
+        bad.memory_max_bytes = Some(0);
+        assert!(bad.validate().is_err());
+
+        // Reject malformed env entry.
+        let mut bad = base.clone();
+        bad.env = vec!["MISSING_EQUALS".to_owned()];
+        assert!(bad.validate().is_err());
+
+        // Reject bad container id.
+        assert!(base.build_container_spec("bad/id").is_err());
+    }
+
+    #[test]
+    fn run_container_session_exercises_cold_warm_trim_footprint_and_shutdown_over_local_uds() {
+        let dir = temp_test_dir("hack-vmm-container-session");
+        let sock_path = dir.join("agent.sock");
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let mock_containers = Arc::new(MockContainerRuntime::new());
+        let mock_containers_ref = Arc::clone(&mock_containers);
+        let fake_sys = Arc::new(FakeProcSystem::new(&dir));
+        let proc_root = fake_sys.proc_root.clone();
+
+        let server_thread = thread::spawn(move || {
+            let agent = Arc::new(
+                Agent::new(
+                    "00000000-0000-4000-8000-000000000010".to_owned(),
+                    "00000000-0000-4000-8000-000000000020".to_owned(),
+                    "6.18.60".to_owned(),
+                    fake_sys,
+                )
+                .with_containers(mock_containers_ref),
+            );
+            serve_listener(listener, agent)
+        });
+
+        let options = LiveContainerOptions {
+            config_path: dir.join("vm.json"),
+            libkrun_path: dir.join("libkrun.dylib"),
+            erofs_devices: vec!["/dev/vda".to_owned(), "/dev/vdb".to_owned()],
+            argv: vec!["/bin/sh".to_owned(), "-c".to_owned(), "echo hi".to_owned()],
+            env: vec!["HACK_ENV=test".to_owned()],
+            workdir: "/".to_owned(),
+            memory_max_bytes: Some(64 * 1024 * 1024),
+            warm_repeat: 2,
+            trim_memory: true,
+            console_log: None,
+            timeout: Duration::from_secs(5),
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            max_output_bytes: DEFAULT_CONTAINER_MAX_OUTPUT_BYTES,
+        };
+
+        let stream = UnixStream::connect(&sock_path).unwrap();
+        let mut session = Session::ready(&stream, Duration::from_secs(5)).unwrap();
+        let outcome = run_container_session(&mut session, &options, Some(std::process::id()), true)
+            .expect("run_container_session must succeed");
+        drop(stream);
+
+        server_thread.join().unwrap().expect("agent exits cleanly");
+
+        assert!(outcome.shutdown_requested);
+        assert_eq!(outcome.cold_run.id, "ctr-0");
+        assert!(!outcome.cold_run.warm);
+        assert_eq!(outcome.cold_run.exit_code, 0);
+        assert_eq!(outcome.cold_run.stdout, "ok:ctr-0:/bin/sh -c echo hi\n");
+        assert_eq!(outcome.warm_runs.len(), 2);
+        assert_eq!(outcome.warm_runs[0].id, "ctr-1");
+        assert!(outcome.warm_runs[0].warm);
+        assert_eq!(outcome.warm_runs[1].id, "ctr-2");
+        assert!(outcome.warm_runs[1].warm);
+
+        let summary = outcome.warm_summary.expect("warm summary present");
+        assert_eq!(summary.count, 2);
+        assert!(summary.min_total_us <= summary.median_total_us);
+        assert!(summary.median_total_us <= summary.max_total_us);
+
+        let trim = outcome.memory_trim.expect("memory trim present");
+        assert!(trim.drop_caches);
+        assert!(trim.compact_memory);
+        assert_eq!(trim.before_available_kb, 1_900_000);
+        assert_eq!(trim.after_available_kb, 1_900_000);
+        assert_eq!(trim.before_cached_kb, 88_000);
+        assert_eq!(
+            fs::read_to_string(proc_root.join("sys/vm/drop_caches")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(proc_root.join("sys/vm/compact_memory")).unwrap(),
+            "1\n"
+        );
+
+        let fp_before = outcome
+            .host_footprint_before
+            .expect("footprint before present");
+        let fp_after = outcome
+            .host_footprint_after_run
+            .expect("footprint after run present");
+        let fp_trim = outcome
+            .host_footprint_after_trim
+            .expect("footprint after trim present");
+        assert!(fp_before.phys_footprint_kib > 0);
+        assert!(fp_after.phys_footprint_kib > 0);
+        assert!(fp_trim.phys_footprint_kib > 0);
+
+        // Verify mock container runtime saw cold + 2 warm invocations with exact options.
+        let calls = mock_containers.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].id, "ctr-0");
+        assert_eq!(calls[1].id, "ctr-1");
+        assert_eq!(calls[2].id, "ctr-2");
+        assert_eq!(calls[0].erofs_devices, vec!["/dev/vda", "/dev/vdb"]);
+        assert_eq!(calls[0].memory_max_bytes, Some(64 * 1024 * 1024));
+
+        // Ensure MemoryTrimReport and ContainerRunReport serialize cleanly to JSON.
+        let json = serde_json::to_string(&trim).expect("trim json");
+        assert!(json.contains("\"drop_caches\":true"));
 
         let _ = fs::remove_dir_all(&dir);
     }

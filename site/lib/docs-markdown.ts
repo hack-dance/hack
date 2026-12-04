@@ -94,6 +94,39 @@ function stripWeakEtagPrefix(tag: string): string {
   return tag.startsWith("W/") ? tag.slice(2) : tag;
 }
 
+function skipOws(headerValue: string, start: number): number {
+  let cursor = start;
+  while (
+    cursor < headerValue.length &&
+    (headerValue[cursor] === " " || headerValue[cursor] === "\t")
+  ) {
+    cursor += 1;
+  }
+  return cursor;
+}
+
+function readEntityTag(
+  headerValue: string,
+  start: number
+): { readonly tag: string; readonly nextCursor: number } | null {
+  let cursor = headerValue.startsWith("W/", start) ? start + 2 : start;
+  if (headerValue[cursor] !== '"') {
+    return null;
+  }
+  cursor += 1;
+  while (cursor < headerValue.length && headerValue[cursor] !== '"') {
+    const code = headerValue.charCodeAt(cursor);
+    if (code < 0x21 || code === 0x7f) {
+      return null;
+    }
+    cursor += 1;
+  }
+  if (cursor >= headerValue.length) {
+    return null;
+  }
+  return { tag: headerValue.slice(start, cursor + 1), nextCursor: cursor + 1 };
+}
+
 /**
  * Parse a comma-separated RFC 9110 `If-None-Match` entity-tag list without
  * splitting inside quoted opaque-tags (e.g. `"x,*,y"`). Returns `null` if the
@@ -102,44 +135,23 @@ function stripWeakEtagPrefix(tag: string): string {
 function parseEntityTagList(headerValue: string): string[] | null {
   const tags: string[] = [];
   let cursor = 0;
-  const len = headerValue.length;
 
-  const skipOws = () => {
-    while (
-      cursor < len &&
-      (headerValue[cursor] === " " || headerValue[cursor] === "\t")
-    ) {
-      cursor += 1;
-    }
-  };
-
-  while (cursor < len) {
-    skipOws();
-    if (cursor >= len) {
+  while (cursor < headerValue.length) {
+    cursor = skipOws(headerValue, cursor);
+    if (cursor >= headerValue.length) {
       break;
     }
     if (headerValue[cursor] === ",") {
       cursor += 1;
       continue;
     }
-    const start = cursor;
-    if (headerValue.startsWith("W/", cursor)) {
-      cursor += 2;
-    }
-    if (headerValue[cursor] !== '"') {
+    const parsed = readEntityTag(headerValue, cursor);
+    if (!parsed) {
       return null;
     }
-    cursor += 1;
-    while (cursor < len && headerValue[cursor] !== '"') {
-      cursor += 1;
-    }
-    if (cursor >= len) {
-      return null;
-    }
-    cursor += 1;
-    tags.push(headerValue.slice(start, cursor));
-    skipOws();
-    if (cursor < len) {
+    tags.push(parsed.tag);
+    cursor = skipOws(headerValue, parsed.nextCursor);
+    if (cursor < headerValue.length) {
       if (headerValue[cursor] !== ",") {
         return null;
       }

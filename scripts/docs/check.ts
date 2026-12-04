@@ -916,6 +916,42 @@ if (
 ) {
   throw new Error("Leading HTML comment H1 normalization control failed");
 }
+const commentedSetextDoc =
+  "Intro paragraph.\n<!-- editorial notes\n======\n-->\n\nAnother paragraph.";
+if (
+  extractLeadingMarkdownH1(commentedSetextDoc) !== null ||
+  stripLeadingMarkdownH1(commentedSetextDoc) !== commentedSetextDoc ||
+  normalizeMarkdownTitle(commentedSetextDoc, "Canonical Title") !==
+    `# Canonical Title\n\n${commentedSetextDoc}`
+) {
+  throw new Error(
+    "HTML comment containing Setext underline altered leading prose"
+  );
+}
+const commentedFenceDoc = "<!-- comment\n```\n-->\n\n# Old Title\n\nBody.";
+if (
+  extractLeadingMarkdownH1(commentedFenceDoc) !== "Old Title" ||
+  normalizeMarkdownTitle(commentedFenceDoc, "Canonical Title") !==
+    "<!-- comment\n```\n-->\n\n# Canonical Title\n\nBody."
+) {
+  throw new Error(
+    "Fence marker inside leading HTML comment hid the real H1 from normalization"
+  );
+}
+const commentedHeadingDoc = "<!--\n## Hidden\n-->\n\n[Jump](#hidden)";
+if (extractMarkdownHeadingSlugs(commentedHeadingDoc).has("hidden")) {
+  throw new Error(
+    "extractMarkdownHeadingSlugs extracted a heading from inside an HTML comment"
+  );
+}
+if (
+  extractMarkdownLinkTargets("# Title\n\n    [example](#missing)\n").length !==
+  0
+) {
+  throw new Error(
+    "extractMarkdownLinkTargets extracted a link from an indented code block"
+  );
+}
 const multilineSetextDoc = "First line\nSecond line\n=====\n\nBody text.";
 if (
   extractLeadingMarkdownH1(multilineSetextDoc) !== "First line Second line" ||
@@ -1075,6 +1111,26 @@ const descriptionClaimRules: readonly {
   },
 ];
 
+const descriptionUnsupportedQualifier =
+  /\b(?:unsupported|not supported|unavailable|cannot|can't|retired|removed|deprecated)\b/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isTokenMarkedUnsupportedInPage(
+  normalizedPage: string,
+  token: string
+): boolean {
+  const escaped = escapeRegExp(`\`${token}\``);
+  return (
+    new RegExp(`\\bunsupported\\b[^.!?]*${escaped}`, "i").test(
+      normalizedPage
+    ) ||
+    new RegExp(`${escaped}[^.!?]*\\bunsupported\\b`, "i").test(normalizedPage)
+  );
+}
+
 function assertLlmsDescriptionMatchesPage(input: {
   readonly version: DocsVersion;
   readonly slug: string;
@@ -1082,23 +1138,23 @@ function assertLlmsDescriptionMatchesPage(input: {
   readonly pageText: string;
 }): void {
   const normalizedPage = input.pageText.replace(/\s+/g, " ");
-  if (input.version === "v5") {
-    for (const retired of agentCompatibilityCommands) {
-      const pattern = new RegExp(
-        `\\bhack\\s+${retired.replace(/\s+/g, "\\s+")}\\b`,
-        "i"
-      );
-      if (pattern.test(input.description)) {
-        throw new Error(
-          `llms.txt description for v5/${input.slug} names retired v4 command \`hack ${retired}\``
-        );
-      }
-    }
+  if (input.version === "v5" && retiredAutomation.test(input.description)) {
+    throw new Error(
+      `llms.txt description for v5/${input.slug} names retired v4 command`
+    );
   }
   for (const token of extractBacktickCodeTokens(input.description)) {
     if (!normalizedPage.includes(token)) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} names \`${token}\`, which does not appear in the page`
+      );
+    }
+    if (
+      isTokenMarkedUnsupportedInPage(normalizedPage, token) &&
+      !descriptionUnsupportedQualifier.test(input.description)
+    ) {
+      throw new Error(
+        `llms.txt description for ${input.version}/${input.slug} promotes \`${token}\`, which the page marks as unsupported`
       );
     }
   }
@@ -1354,12 +1410,19 @@ for (const [route, invalidMarkdown, expectedError] of [
   }
 }
 
-// Positive control: plural "backends" in page satisfies "runtime backends" description.
+// Positive controls: plural "backends" satisfies "runtime backends", and
+// supported optional v5 command `hack mcp install` on Integrations is accepted.
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "core",
   description: "Compare runtime backends.",
   pageText: "# Core concepts\n\nThis page compares available backends.\n",
+});
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "integrations",
+  description: "Register the stdio MCP server with `hack mcp install`.",
+  pageText: markdownContents.get("/docs/v5/integrations.md") ?? "",
 });
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
@@ -1407,7 +1470,14 @@ for (const badDesc of [
     slug: "integrations",
     description: "Enable instruction injection with `hack setup sync`.",
     route: "/docs/v5/integrations.md",
-    expectedError: /names retired v4 command `hack setup sync`/,
+    expectedError: /names retired v4 command/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "Run `hack up` in OpenAI Codex cloud without Docker.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },
 ]) {
   const pageText = markdownContents.get(badDesc.route);

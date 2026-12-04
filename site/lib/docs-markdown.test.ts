@@ -102,6 +102,7 @@ test("returns 304 with Vary on RFC 9110 If-None-Match matches and 200 on non-mat
     '"stale-etag"',
     '"x,*,y"',
     '"other", *',
+    `"bad tag", ${weakEtag}`,
     "not-a-quoted-tag",
   ]) {
     const mismatch = await GET(

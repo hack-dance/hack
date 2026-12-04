@@ -45,6 +45,9 @@ quiet_ticks=$((window_seconds * 15))
 idle_watch_seconds=60
 # Same 15% of one CPU threshold scaled to idle_watch_seconds (900 ticks over 60 s).
 rearm_ticks=$((idle_watch_seconds * 15))
+# Quiet grace period after a post-down trigger before dropping page cache and compacting,
+# so `hack restart` or `hack down && hack up` never evicts hot binaries or stalls on compaction.
+trigger_grace_seconds=15
 # 0 runs across activity->quiet cycles until the guest stops.
 max_cycles=0
 
@@ -155,9 +158,28 @@ run_triggered_reclaim() {
   if test -e "$trigger_file"; then
     rm -f "$trigger_file" 2>/dev/null
   fi
+  if test "$trigger_grace_seconds" -gt 0; then
+    read_busy_ticks
+    grace_before=$busy
+    sleep "$trigger_grace_seconds"
+    read_busy_ticks
+    grace_after=$busy
+    for ticks in "$grace_before" "$grace_after"; do
+      case "$ticks" in
+        '' | *[!0-9]*) return 2 ;;
+      esac
+    done
+    grace_limit=$((trigger_grace_seconds * 15))
+    if test $((grace_after - grace_before)) -ge "$grace_limit"; then
+      # Workload resumed during grace (e.g. `hack restart` or `hack down && hack up`):
+      # keep the hot page cache warm and skip compaction.
+      return 2
+    fi
+  fi
   sync 2>/dev/null
   if test -w "$drop_caches_file"; then
-    if (printf '3\n' > "$drop_caches_file") 2>/dev/null; then
+    # Drop clean file page cache only (1), preserving small dentry/inode slabs for fast next `up`.
+    if (printf '1\n' > "$drop_caches_file") 2>/dev/null; then
       :
     fi
   fi
@@ -185,21 +207,34 @@ while :; do
   triggered=0
   consume_trigger
   if test "$reclaim_requested" -ne 0; then
-    run_triggered_reclaim || exit 0
-    compacted=1
-    triggered=1
+    run_triggered_reclaim
+    reclaim_status=$?
+    if test "$reclaim_status" -eq 0; then
+      compacted=1
+      triggered=1
+    elif test "$reclaim_status" -eq 1; then
+      exit 0
+    fi
     read_busy_ticks
     previous=$busy
   fi
   while test "$triggered" -eq 0 && test "$windows" -lt "$max_windows"; do
     wait_interval "$window_seconds"
     if test "$reclaim_requested" -ne 0; then
-      run_triggered_reclaim || exit 0
-      compacted=1
-      triggered=1
+      run_triggered_reclaim
+      reclaim_status=$?
+      if test "$reclaim_status" -eq 0; then
+        compacted=1
+        triggered=1
+        read_busy_ticks
+        previous=$busy
+        break
+      elif test "$reclaim_status" -eq 1; then
+        exit 0
+      fi
       read_busy_ticks
       previous=$busy
-      break
+      continue
     fi
     windows=$((windows + 1))
     read_busy_ticks

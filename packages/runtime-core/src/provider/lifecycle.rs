@@ -6084,7 +6084,7 @@ printf 'status=%s%s\n' "$status" "$left"
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let make_fixture = |name: &str, window_seconds: &str| {
+        let make_fixture = |name: &str, window_seconds: &str, grace_seconds: &str| {
             let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
                 "hack-mem-trigger-{name}-{}-{}",
                 std::process::id(),
@@ -6158,6 +6158,10 @@ printf 'status=%s%s\n' "$status" "$left"
                     format!("window_seconds={window_seconds}"),
                 ),
                 ("max_cycles=0", "max_cycles=1".into()),
+                (
+                    "trigger_grace_seconds=15",
+                    format!("trigger_grace_seconds={grace_seconds}"),
+                ),
             ] {
                 assert_eq!(script.matches(from).count(), 1, "missing {from}");
                 script = script.replacen(from, &to, 1);
@@ -6179,10 +6183,11 @@ printf 'status=%s%s\n' "$status" "$left"
                 trigger,
                 owner,
                 boot,
+                stat,
             )
         };
 
-        // 1. Pre-existing trigger file triggers sync + drop_caches=3 + compact_memory=1 without sleeping.
+        // 1. Pre-existing trigger file triggers sync + drop_caches=1 + compact_memory=1 when grace=0.
         {
             let (
                 _cleanup,
@@ -6196,7 +6201,8 @@ printf 'status=%s%s\n' "$status" "$left"
                 trigger,
                 owner,
                 boot,
-            ) = make_fixture("file", "60");
+                _stat,
+            ) = make_fixture("file", "60", "0");
             // Verify MEMORY_RETURN_TRIGGER_SCRIPT enforces owner and boot identity.
             let trigger_script = MEMORY_RETURN_TRIGGER_SCRIPT
                 .replace("/storage/.hack-local-owner", &owner.display().to_string())
@@ -6249,7 +6255,7 @@ printf 'status=%s%s\n' "$status" "$left"
                 "memory-return-v1 order=2 compaction=triggered windows=0\n"
             );
             assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
-            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "1\n");
             assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
             assert_eq!(
                 fs::read_to_string(&status).unwrap(),
@@ -6262,7 +6268,7 @@ printf 'status=%s%s\n' "$status" "$left"
             assert!(parts[0].parse::<u32>().unwrap() > 1);
         }
 
-        // 2. Live SIGUSR1 interrupts a 60s sleep immediately and runs sync + drop_caches + compact.
+        // 2. Live SIGUSR1 interrupts a 60s sleep immediately and runs sync + drop_caches=1 + compact.
         {
             let (
                 _cleanup,
@@ -6276,7 +6282,8 @@ printf 'status=%s%s\n' "$status" "$left"
                 _trigger,
                 _owner,
                 _boot,
-            ) = make_fixture("sigusr1", "60");
+                _stat,
+            ) = make_fixture("sigusr1", "60", "0");
             let started = Instant::now();
             let child = std::process::Command::new("/bin/sh")
                 .env("PATH", &path_env)
@@ -6319,11 +6326,60 @@ printf 'status=%s%s\n' "$status" "$left"
                 "memory-return-v1 order=2 compaction=triggered windows=0\n"
             );
             assert_eq!(fs::read_to_string(&sync_log).unwrap(), "sync\n");
-            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "3\n");
+            assert_eq!(fs::read_to_string(&drop_caches).unwrap(), "1\n");
             assert_eq!(fs::read_to_string(&compact).unwrap(), "1\n");
             assert_eq!(
                 fs::read_to_string(&status).unwrap(),
                 "memory-return-v1 order=2 compaction=triggered windows=0\n"
+            );
+        }
+
+        // 3. Guest activity during the post-down grace window cancels reclaim to keep hot page cache warm.
+        {
+            let (
+                _cleanup,
+                mut script,
+                path_env,
+                sync_log,
+                drop_caches,
+                compact,
+                _status,
+                _marker,
+                trigger,
+                _owner,
+                _boot,
+                stat,
+            ) = make_fixture("busy-grace", "0", "1");
+            script = script.replacen("max_windows=60", "max_windows=0", 1);
+            fs::write(&trigger, "").unwrap();
+            let child = std::process::Command::new("/bin/sh")
+                .env("PATH", &path_env)
+                .args([
+                    "-c",
+                    &script,
+                    "guest-memory-return",
+                    "owner-token",
+                    "boot-id",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Simulate a workload starting during the 1s grace window (+200 busy ticks >= 15).
+            std::thread::sleep(Duration::from_millis(200));
+            fs::write(&stat, "cpu  300 0 100 100000 0 0 0 0 0 0\n").unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            assert!(!sync_log.exists(), "busy grace must not run sync");
+            assert_eq!(
+                fs::read_to_string(&drop_caches).unwrap(),
+                "",
+                "busy grace must not drop page cache"
+            );
+            assert_eq!(
+                fs::read_to_string(&compact).unwrap(),
+                "",
+                "busy grace must not compact memory"
             );
         }
     }

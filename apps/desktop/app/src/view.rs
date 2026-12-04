@@ -1954,9 +1954,16 @@ impl HackApp {
                         let p = ui.p;
                         row.cursor_pointer()
                             .hover(move |d| d.bg(p.surface_1))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.select_service(key.clone(), service.clone(), window, cx);
-                            }))
+                            .on_click(cx.listener(
+                                move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                                    this.select_service(key.clone(), service.clone(), window, cx);
+                                    // A double click is Edit service, as on a
+                                    // sidebar row.
+                                    if event.click_count() >= 2 {
+                                        this.edit_service_in_config(service.clone(), false, cx);
+                                    }
+                                },
+                            ))
                     })
                 })
                 .children(self.finished_row(&finished, d, ui, cx))

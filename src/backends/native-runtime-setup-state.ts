@@ -69,7 +69,9 @@ export async function nativeRuntimeFirstRun(opts: {
       return false;
     }
     const entries = await readdir(internal);
-    return !entries.some((name) => name.startsWith("native"));
+    // Case-insensitive: on a case-insensitive file system (APFS default) the
+    // readers' lowercase paths also resolve a mixed-case entry.
+    return !entries.some((name) => name.toLowerCase().startsWith("native"));
   } catch (error: unknown) {
     return missing(error);
   }

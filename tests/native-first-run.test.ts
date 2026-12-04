@@ -6,7 +6,10 @@ import { renderInstallScript } from "../scripts/build-release.ts";
 import { nativeAuthoredProjectPs } from "../src/backends/native-authored-project-observe.ts";
 import { nativeProjectPs } from "../src/backends/native-project-observe.ts";
 import { loadNativeProjectRun } from "../src/backends/native-project-run.ts";
-import { NATIVE_RUNTIME_NOT_SET_UP_MESSAGE } from "../src/backends/native-runtime-setup-state.ts";
+import {
+  NATIVE_RUNTIME_NOT_SET_UP_MESSAGE,
+  nativeRuntimeFirstRun,
+} from "../src/backends/native-runtime-setup-state.ts";
 import { DOCKER_STEPS_SKIPPED_MESSAGE } from "../src/commands/global.ts";
 import { checkNativeSourceSize } from "../src/lib/doctor-native-source.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
@@ -155,6 +158,20 @@ test("saved native state under a missing home is not a first run: the earlier re
     recursive: true,
     mode: 0o700,
   });
+  // Any case counts: on a case-insensitive file system the readers' lowercase
+  // paths resolve a mixed-case entry too.
+  const mixed = await notSetUpScope();
+  await mkdir(join(mixed.scope.projectDir, ".internal/Native-Runs"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  expect(
+    await nativeRuntimeFirstRun({
+      home: mixed.scope.nativeHome,
+      projectRoot: mixed.scope.projectRoot,
+      projectDir: mixed.scope.projectDir,
+    })
+  ).toBe(false);
   const error = await loadNativeProjectRun(scope).catch((caught) => caught);
   expect(error).toBeInstanceOf(Error);
   expect((error as Error).message).not.toBe(NATIVE_RUNTIME_NOT_SET_UP_MESSAGE);

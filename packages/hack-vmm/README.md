@@ -1,0 +1,48 @@
+# `hack-vmm`
+
+Hack-owned VMM crate for Hack v5.1 (`libkrun` FFI loader, typed VM configuration, elastic live memory return controller, and idle freeze/thaw power controller).
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `src/krun.rs` | `KrunApi` trait wrapping the core `libkrun` C ABI, `DlopenKrunApi` dynamic loader using `libc::dlopen`/`dlsym`/`dlclose`, ABI symbol inspector, and deterministic `MockKrunApi` for host unit tests. |
+| `src/config.rs` | Typed `VmConfig`, `VmmBuilder`, strict boundary validation, `UmaskGuard` (`0o077`), and `VmmLauncher::configure` with RAII context cleanup (`krun_free_ctx` on any error). |
+| `src/memory_controller.rs` | Pure deterministic `MemoryController` state machine consuming `hack-vm-protocol` v2 `CAP_MEMORY` telemetry + host memory pressure (with macOS Mach `host_statistics64` / `vm_statistics64` sampler). |
+| `src/power.rs` | Pure deterministic `PowerController` managing `Running -> Quiescing -> Frozen -> Thawing { sync_clock_ns } -> Running` with `CAP_POWER` `SyncClock` on wake. |
+| `src/main.rs` | `hack-vmm` CLI (`version`, `inspect-abi --libkrun <path>`, `validate-config --config <path>`). |
+
+## Key Invariants
+
+### 1. Safe `libkrun` FFI & Dynamic Loading
+- Every string passed across the C ABI is validated NUL-free (`CString::new`) before calling into `libkrun`.
+- String pointer arrays (`argv`, `envp`, `port_map`, `rlimits`) hold owned `CString` buffers and a trailing `NULL` pointer for the entire FFI call.
+- `DlopenKrunApi` owns its `dlopen` handle in an RAII `DlHandle` guard (`dlclose` on drop) and validates all 13 required core `krun_*` symbols at load time. Legacy/variant symbols (`krun_set_root`, `krun_set_root_disk`, `krun_set_live_resize`, etc.) are probed and surfaced via `inspect_symbols(&self)`.
+- `VmmLauncher::configure` validates `VmConfig` before allocating a context, and wraps the allocated `ctx_id` in an RAII `CtxGuard` that frees `ctx_id` automatically if any subsequent configuration call fails.
+
+### 2. Elastic Small-Start Config & Zero Pre-Boot Tree Walk
+- Defaults: `initial_vcpus = 2`, `max_vcpus = 4`, `initial_memory_mib = 2048`, `max_memory_mib = 6144`, `share_umask = 0o077`, PID 1 `/sbin/hack-vm-agent`.
+- Strict boundary validation rejects empty tags/paths/IDs, `initial_memory_mib > max_memory_mib`, `initial_vcpus > max_vcpus`, duplicate disk IDs / share tags / vsock ports, reserved vsock port `0`, and Unix socket paths exceeding macOS's `103`-byte `sockaddr_un.sun_path` limit.
+- `VmmLauncher::configure` never walks VirtioFS host directories before boot; shares are validated as strings and registered directly with `krun_add_virtiofs`.
+
+### 3. Live Memory Return & 15-Second Quiet-Grace Debounce
+- After `active_workloads` drops to `0` under `HostMemoryPressure::Normal`, `MemoryController` enforces a 15-second (`15_000 ms`) quiet-grace debounce so immediate warm restarts keep the guest's hot page cache intact. Returning `active_workloads > 0` before 15s cancels the grace window cleanly.
+- Once quiet grace expires under `Normal` host pressure: emits page-cache-only `Reclaim { sync_first: false, drop_caches: 1, compact: true }` and inflates the virtio-balloon toward the `256 MiB` active idle floor.
+- Under `Warn` or `Critical` host pressure: immediately bypasses quiet grace and escalates to `Reclaim { sync_first: true, drop_caches: 3, compact: true }` plus aggressive balloon inflation.
+- Under active workload pressure (`psi_some_avg10_x100 >= 500`, `psi_full_avg10_x100 > 0`, or `available_kib` below watermark): immediately deflates the balloon in `512 MiB` steps up to `max_memory_mib` and scales online vCPUs up to `max_vcpus`.
+
+### 4. Freeze / Thaw & Post-Thaw Clock Sync
+- After continuous `0` active workloads for `idle_freeze_delay_ms` (default `60_000 ms`), `PowerController` transitions `Running -> Quiescing -> Frozen`.
+- Incoming socket activity (`on_socket_activity`) while `Frozen` transitions immediately to `Thawing { sync_clock_ns }` and emits `ThawVcpus` followed by `SyncClock { host_unix_ns }` (`hack-vm-protocol` v2 `CAP_POWER`).
+
+## Verification
+
+Tests never spawn a real VM or hypervisor process:
+
+```bash
+cd packages/hack-vmm
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo run -- version
+cargo run -- inspect-abi --libkrun /path/to/libkrun.dylib
+```

@@ -1,0 +1,1038 @@
+//! Typed elastic small-start VM configuration, strict validation, and RAII
+//! context configuration launcher.
+//!
+//! # Invariants
+//!
+//! - Validation runs completely before any `libkrun` context is allocated.
+//! - [`VmmLauncher::configure`] performs **zero** pre-boot filesystem tree
+//!   walks on VirtioFS share paths: it validates path strings and registers
+//!   each share directly via `krun_add_virtiofs`.
+//! - If any `krun_*` configuration call fails after `krun_create_ctx`, an
+//!   internal RAII guard immediately calls `krun_free_ctx` before returning
+//!   the error so no context ID leaks.
+
+use crate::{
+    VmmError,
+    krun::{KernelFormat, KrunApi, to_c_string},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+/// Default small-start vCPU count.
+pub const DEFAULT_INITIAL_VCPUS: u8 = 2;
+/// Default maximum elastic vCPU ceiling.
+pub const DEFAULT_MAX_VCPUS: u8 = 4;
+/// Default small-start guest memory allocation in MiB.
+pub const DEFAULT_INITIAL_MEMORY_MIB: u32 = 2048;
+/// Default maximum elastic guest memory ceiling in MiB.
+pub const DEFAULT_MAX_MEMORY_MIB: u32 = 6144;
+/// Minimum allowed guest memory in MiB.
+pub const MIN_MEMORY_MIB: u32 = 128;
+/// Default clean process umask applied for VirtioFS and socket creation (`0o077`).
+pub const DEFAULT_SHARE_UMASK: u32 = 0o077;
+/// Maximum byte length of a Unix domain socket path on macOS
+/// (`sizeof(sockaddr_un.sun_path) - 1 == 103`).
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+/// Default PID 1 guest agent path inside the microVM.
+pub const DEFAULT_AGENT_EXEC_PATH: &str = "/sbin/hack-vm-agent";
+/// Default guest working directory.
+pub const DEFAULT_GUEST_WORKDIR: &str = "/";
+/// Recommended kernel command line fragment for arm64 16 KiB page kernels.
+pub const ARM64_16K_DEFAULT_CMDLINE: &str =
+    "console=hvc0 reboot=k panic=1 quiet init=/sbin/hack-vm-agent";
+
+/// Hard upper bounds on untrusted config collections to keep allocation bounded.
+pub const MAX_DISKS: usize = 32;
+pub const MAX_SHARES: usize = 64;
+pub const MAX_VSOCK_BRIDGES: usize = 64;
+pub const MAX_PORT_MAPS: usize = 256;
+pub const MAX_AGENT_ARGS: usize = 128;
+pub const MAX_AGENT_ENV: usize = 256;
+pub const MAX_RLIMITS: usize = 32;
+pub const MAX_CMDLINE_BYTES: usize = 4096;
+pub const MAX_KRUN_LOG_LEVEL: u32 = 5;
+
+fn default_initial_vcpus() -> u8 {
+    DEFAULT_INITIAL_VCPUS
+}
+
+fn default_max_vcpus() -> u8 {
+    DEFAULT_MAX_VCPUS
+}
+
+fn default_initial_memory_mib() -> u32 {
+    DEFAULT_INITIAL_MEMORY_MIB
+}
+
+fn default_max_memory_mib() -> u32 {
+    DEFAULT_MAX_MEMORY_MIB
+}
+
+fn default_share_umask() -> u32 {
+    DEFAULT_SHARE_UMASK
+}
+
+fn default_kernel_format() -> KernelFormat {
+    KernelFormat::Raw
+}
+
+fn default_agent_exec_path() -> String {
+    DEFAULT_AGENT_EXEC_PATH.to_owned()
+}
+
+fn default_guest_workdir() -> String {
+    DEFAULT_GUEST_WORKDIR.to_owned()
+}
+
+/// External Linux kernel, initramfs, and command line specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelSpec {
+    /// Host path to the Linux kernel image (e.g. 16 KiB arm64 `Image`).
+    pub path: PathBuf,
+    /// Binary format passed to `krun_set_kernel`.
+    #[serde(default = "default_kernel_format")]
+    pub format: KernelFormat,
+    /// Optional host path to an initramfs archive.
+    #[serde(default)]
+    pub initramfs: Option<PathBuf>,
+    /// Optional kernel command line string.
+    #[serde(default)]
+    pub cmdline: Option<String>,
+}
+
+impl KernelSpec {
+    /// Construct a raw 16 KiB arm64 kernel specification with sensible defaults.
+    pub fn arm64_16k(
+        path: impl Into<PathBuf>,
+        initramfs: Option<PathBuf>,
+        cmdline: Option<String>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            format: KernelFormat::Raw,
+            initramfs,
+            cmdline: cmdline.or_else(|| Some(ARM64_16K_DEFAULT_CMDLINE.to_owned())),
+        }
+    }
+}
+
+/// Virtio-blk disk image attachment specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskSpec {
+    /// Unique block device identifier (e.g. `"root"`, `"data"`).
+    pub id: String,
+    /// Host path to the raw disk image.
+    pub path: PathBuf,
+    /// Mount disk read-only when true.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// VirtioFS host directory share specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareSpec {
+    /// Unique VirtioFS mount tag exposed inside the guest.
+    pub tag: String,
+    /// Host directory path exposed via VirtioFS (never walked before boot).
+    pub host_path: PathBuf,
+}
+
+/// Guest vsock port bridged to a host Unix domain socket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VsockBridge {
+    /// Guest vsock port number (must be non-zero).
+    pub port: u32,
+    /// Host Unix socket path (must be `<= 103` bytes for macOS `sockaddr_un`).
+    pub host_socket_path: PathBuf,
+    /// True when `libkrun` binds and listens on `host_socket_path`; false when
+    /// it connects to an already-listening host socket.
+    #[serde(default = "default_true")]
+    pub listen: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// PID 1 `hack-vm-agent` launch specification inside the microVM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentLaunchSpec {
+    /// Absolute path to `hack-vm-agent` inside the guest rootfs.
+    #[serde(default = "default_agent_exec_path")]
+    pub exec_path: String,
+    /// Command-line arguments passed after `exec_path`.
+    #[serde(default)]
+    pub argv: Vec<String>,
+    /// Explicit environment entries (`"KEY=VALUE"`).
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Working directory inside the guest (must be absolute).
+    #[serde(default = "default_guest_workdir")]
+    pub workdir: String,
+    /// Optional guest `rlimits` entries (`"RESOURCE=SOFT:HARD"`).
+    #[serde(default)]
+    pub rlimits: Vec<String>,
+}
+
+impl Default for AgentLaunchSpec {
+    fn default() -> Self {
+        Self {
+            exec_path: default_agent_exec_path(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            workdir: default_guest_workdir(),
+            rlimits: Vec::new(),
+        }
+    }
+}
+
+/// Complete typed configuration for a Hack-owned `libkrun` microVM.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmConfig {
+    /// Initial small-start vCPU count configured at boot.
+    #[serde(default = "default_initial_vcpus")]
+    pub initial_vcpus: u8,
+    /// Maximum elastic vCPU ceiling allowed during burst scaling.
+    #[serde(default = "default_max_vcpus")]
+    pub max_vcpus: u8,
+    /// Initial small-start guest memory in MiB (default `2048`).
+    #[serde(default = "default_initial_memory_mib")]
+    pub initial_memory_mib: u32,
+    /// Maximum elastic guest memory in MiB (default `6144`).
+    #[serde(default = "default_max_memory_mib")]
+    pub max_memory_mib: u32,
+    /// Optional `libkrun` log level (`0..=5`).
+    #[serde(default)]
+    pub log_level: Option<u32>,
+    /// Optional host rootfs directory (mutually exclusive with `root_disk`).
+    #[serde(default)]
+    pub root_dir: Option<PathBuf>,
+    /// Optional deprecated single root disk path (mutually exclusive with `root_dir`).
+    #[serde(default)]
+    pub root_disk: Option<PathBuf>,
+    /// Optional external kernel, initramfs, and command line.
+    #[serde(default)]
+    pub kernel: Option<KernelSpec>,
+    /// Virtio-blk disks attached to the microVM.
+    #[serde(default)]
+    pub disks: Vec<DiskSpec>,
+    /// VirtioFS host directory shares exposed to the microVM.
+    #[serde(default)]
+    pub shares: Vec<ShareSpec>,
+    /// Process umask applied for VirtioFS shares and vsock sockets (default `0o077`).
+    #[serde(default = "default_share_umask")]
+    pub share_umask: u32,
+    /// Guest vsock ports bridged to host Unix sockets.
+    #[serde(default)]
+    pub vsock_bridges: Vec<VsockBridge>,
+    /// Optional host-to-guest TCP port mappings (`"host:guest"`).
+    #[serde(default)]
+    pub port_map: Vec<String>,
+    /// PID 1 `hack-vm-agent` launch specification.
+    #[serde(default)]
+    pub agent_launch: AgentLaunchSpec,
+}
+
+impl Default for VmConfig {
+    fn default() -> Self {
+        Self {
+            initial_vcpus: DEFAULT_INITIAL_VCPUS,
+            max_vcpus: DEFAULT_MAX_VCPUS,
+            initial_memory_mib: DEFAULT_INITIAL_MEMORY_MIB,
+            max_memory_mib: DEFAULT_MAX_MEMORY_MIB,
+            log_level: None,
+            root_dir: None,
+            root_disk: None,
+            kernel: None,
+            disks: Vec::new(),
+            shares: Vec::new(),
+            share_umask: DEFAULT_SHARE_UMASK,
+            vsock_bridges: Vec::new(),
+            port_map: Vec::new(),
+            agent_launch: AgentLaunchSpec::default(),
+        }
+    }
+}
+
+impl VmConfig {
+    /// Start a fluent [`VmmBuilder`] initialized with elastic small-start defaults.
+    pub fn builder() -> VmmBuilder {
+        VmmBuilder::new()
+    }
+
+    /// Validate all structural, numeric, path-length, uniqueness, and C-ABI
+    /// NUL-safety invariants.
+    pub fn validate(&self) -> Result<(), VmmError> {
+        if self.initial_vcpus == 0 {
+            return Err(VmmError::invalid_input(
+                "initial_vcpus",
+                "must be at least 1",
+            ));
+        }
+        if self.max_vcpus == 0 {
+            return Err(VmmError::invalid_input("max_vcpus", "must be at least 1"));
+        }
+        if self.initial_vcpus > self.max_vcpus {
+            return Err(VmmError::invalid_input(
+                "initial_vcpus",
+                format!(
+                    "initial_vcpus ({}) must be <= max_vcpus ({})",
+                    self.initial_vcpus, self.max_vcpus
+                ),
+            ));
+        }
+
+        if self.initial_memory_mib < MIN_MEMORY_MIB {
+            return Err(VmmError::invalid_input(
+                "initial_memory_mib",
+                format!("must be at least {MIN_MEMORY_MIB} MiB"),
+            ));
+        }
+        if self.initial_memory_mib > self.max_memory_mib {
+            return Err(VmmError::invalid_input(
+                "initial_memory_mib",
+                format!(
+                    "initial_memory_mib ({}) must be <= max_memory_mib ({})",
+                    self.initial_memory_mib, self.max_memory_mib
+                ),
+            ));
+        }
+
+        if let Some(level) = self.log_level
+            && level > MAX_KRUN_LOG_LEVEL
+        {
+            return Err(VmmError::invalid_input(
+                "log_level",
+                format!("must be <= {MAX_KRUN_LOG_LEVEL}"),
+            ));
+        }
+
+        if self.share_umask > 0o777 {
+            return Err(VmmError::invalid_input(
+                "share_umask",
+                "must be a valid 9-bit POSIX permission mask (<= 0o777)",
+            ));
+        }
+
+        if self.root_dir.is_some() && self.root_disk.is_some() {
+            return Err(VmmError::invalid_input(
+                "root_dir",
+                "root_dir and root_disk are mutually exclusive",
+            ));
+        }
+        if let Some(root_dir) = &self.root_dir {
+            validate_non_empty_path("root_dir", root_dir)?;
+        }
+        if let Some(root_disk) = &self.root_disk {
+            validate_non_empty_path("root_disk", root_disk)?;
+        }
+
+        if let Some(kernel) = &self.kernel {
+            validate_non_empty_path("kernel.path", &kernel.path)?;
+            if let Some(initramfs) = &kernel.initramfs {
+                validate_non_empty_path("kernel.initramfs", initramfs)?;
+            }
+            if let Some(cmdline) = &kernel.cmdline {
+                if cmdline.len() > MAX_CMDLINE_BYTES {
+                    return Err(VmmError::invalid_input(
+                        "kernel.cmdline",
+                        format!("exceeds maximum length of {MAX_CMDLINE_BYTES} bytes"),
+                    ));
+                }
+                let _ = to_c_string("kernel.cmdline", cmdline)?;
+            }
+        }
+
+        if self.disks.len() > MAX_DISKS {
+            return Err(VmmError::invalid_input(
+                "disks",
+                format!("exceeds maximum of {MAX_DISKS} disks"),
+            ));
+        }
+        let mut disk_ids = BTreeSet::new();
+        for disk in &self.disks {
+            validate_non_empty_str("disks.id", &disk.id)?;
+            validate_non_empty_path("disks.path", &disk.path)?;
+            if !disk_ids.insert(disk.id.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "disks.id",
+                    format!("duplicate disk id '{}'", disk.id),
+                ));
+            }
+        }
+
+        if self.shares.len() > MAX_SHARES {
+            return Err(VmmError::invalid_input(
+                "shares",
+                format!("exceeds maximum of {MAX_SHARES} shares"),
+            ));
+        }
+        let mut share_tags = BTreeSet::new();
+        for share in &self.shares {
+            validate_non_empty_str("shares.tag", &share.tag)?;
+            validate_non_empty_path("shares.host_path", &share.host_path)?;
+            if !share_tags.insert(share.tag.as_str()) {
+                return Err(VmmError::invalid_input(
+                    "shares.tag",
+                    format!("duplicate share tag '{}'", share.tag),
+                ));
+            }
+        }
+
+        if self.vsock_bridges.len() > MAX_VSOCK_BRIDGES {
+            return Err(VmmError::invalid_input(
+                "vsock_bridges",
+                format!("exceeds maximum of {MAX_VSOCK_BRIDGES} vsock bridges"),
+            ));
+        }
+        let mut vsock_ports = BTreeSet::new();
+        for bridge in &self.vsock_bridges {
+            if bridge.port == 0 {
+                return Err(VmmError::invalid_input(
+                    "vsock_bridges.port",
+                    "vsock port 0 is reserved",
+                ));
+            }
+            if !vsock_ports.insert(bridge.port) {
+                return Err(VmmError::invalid_input(
+                    "vsock_bridges.port",
+                    format!("duplicate vsock port {}", bridge.port),
+                ));
+            }
+            let sock_str = validate_non_empty_path(
+                "vsock_bridges.host_socket_path",
+                &bridge.host_socket_path,
+            )?;
+            if sock_str.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+                return Err(VmmError::invalid_input(
+                    "vsock_bridges.host_socket_path",
+                    format!(
+                        "Unix socket path length {} exceeds macOS limit of {} bytes",
+                        sock_str.len(),
+                        MAX_UNIX_SOCKET_PATH_BYTES
+                    ),
+                ));
+            }
+        }
+
+        if self.port_map.len() > MAX_PORT_MAPS {
+            return Err(VmmError::invalid_input(
+                "port_map",
+                format!("exceeds maximum of {MAX_PORT_MAPS} port mappings"),
+            ));
+        }
+        for entry in &self.port_map {
+            validate_non_empty_str("port_map", entry)?;
+        }
+
+        validate_non_empty_str("agent_launch.exec_path", &self.agent_launch.exec_path)?;
+        if !self.agent_launch.exec_path.starts_with('/') {
+            return Err(VmmError::invalid_input(
+                "agent_launch.exec_path",
+                "must be an absolute guest path starting with '/'",
+            ));
+        }
+        validate_non_empty_str("agent_launch.workdir", &self.agent_launch.workdir)?;
+        if !self.agent_launch.workdir.starts_with('/') {
+            return Err(VmmError::invalid_input(
+                "agent_launch.workdir",
+                "must be an absolute guest path starting with '/'",
+            ));
+        }
+        if self.agent_launch.argv.len() > MAX_AGENT_ARGS {
+            return Err(VmmError::invalid_input(
+                "agent_launch.argv",
+                format!("exceeds maximum of {MAX_AGENT_ARGS} arguments"),
+            ));
+        }
+        for arg in &self.agent_launch.argv {
+            let _ = to_c_string("agent_launch.argv", arg)?;
+        }
+        if self.agent_launch.env.len() > MAX_AGENT_ENV {
+            return Err(VmmError::invalid_input(
+                "agent_launch.env",
+                format!("exceeds maximum of {MAX_AGENT_ENV} environment entries"),
+            ));
+        }
+        for env_entry in &self.agent_launch.env {
+            validate_non_empty_str("agent_launch.env", env_entry)?;
+        }
+        if self.agent_launch.rlimits.len() > MAX_RLIMITS {
+            return Err(VmmError::invalid_input(
+                "agent_launch.rlimits",
+                format!("exceeds maximum of {MAX_RLIMITS} rlimit entries"),
+            ));
+        }
+        for rlimit in &self.agent_launch.rlimits {
+            validate_non_empty_str("agent_launch.rlimits", rlimit)?;
+        }
+
+        Ok(())
+    }
+}
+
+fn validate_non_empty_str(field: &'static str, value: &str) -> Result<(), VmmError> {
+    if value.trim().is_empty() {
+        return Err(VmmError::invalid_input(field, "must not be empty"));
+    }
+    let _ = to_c_string(field, value)?;
+    Ok(())
+}
+
+fn validate_non_empty_path<'a>(field: &'static str, path: &'a Path) -> Result<&'a str, VmmError> {
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| VmmError::invalid_input(field, "path must be valid UTF-8"))?;
+    if path_str.trim().is_empty() {
+        return Err(VmmError::invalid_input(field, "path must not be empty"));
+    }
+    let _ = to_c_string(field, path_str)?;
+    Ok(path_str)
+}
+
+/// Fluent builder producing a validated [`VmConfig`].
+#[derive(Debug, Clone)]
+pub struct VmmBuilder {
+    config: VmConfig,
+}
+
+impl Default for VmmBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VmmBuilder {
+    /// Create a new builder with Hack v5.1 elastic small-start defaults.
+    pub fn new() -> Self {
+        Self {
+            config: VmConfig::default(),
+        }
+    }
+
+    /// Set the initial small-start vCPU count.
+    pub fn initial_vcpus(mut self, vcpus: u8) -> Self {
+        self.config.initial_vcpus = vcpus;
+        self
+    }
+
+    /// Set the maximum elastic vCPU ceiling.
+    pub fn max_vcpus(mut self, vcpus: u8) -> Self {
+        self.config.max_vcpus = vcpus;
+        self
+    }
+
+    /// Set the initial small-start guest memory in MiB.
+    pub fn initial_memory_mib(mut self, mib: u32) -> Self {
+        self.config.initial_memory_mib = mib;
+        self
+    }
+
+    /// Set the maximum elastic guest memory ceiling in MiB.
+    pub fn max_memory_mib(mut self, mib: u32) -> Self {
+        self.config.max_memory_mib = mib;
+        self
+    }
+
+    /// Set an optional `libkrun` log verbosity level (`0..=5`).
+    pub fn log_level(mut self, level: u32) -> Self {
+        self.config.log_level = Some(level);
+        self
+    }
+
+    /// Set a host directory root filesystem (`krun_set_root`).
+    pub fn root_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.root_dir = Some(path.into());
+        self
+    }
+
+    /// Set a legacy root disk image (`krun_set_root_disk`).
+    pub fn root_disk(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.root_disk = Some(path.into());
+        self
+    }
+
+    /// Configure an external kernel, initramfs, and command line.
+    pub fn kernel(mut self, kernel: KernelSpec) -> Self {
+        self.config.kernel = Some(kernel);
+        self
+    }
+
+    /// Attach a virtio-blk disk image.
+    pub fn add_disk(
+        mut self,
+        id: impl Into<String>,
+        path: impl Into<PathBuf>,
+        read_only: bool,
+    ) -> Self {
+        self.config.disks.push(DiskSpec {
+            id: id.into(),
+            path: path.into(),
+            read_only,
+        });
+        self
+    }
+
+    /// Attach a VirtioFS host directory share (never walked before boot).
+    pub fn add_share(mut self, tag: impl Into<String>, host_path: impl Into<PathBuf>) -> Self {
+        self.config.shares.push(ShareSpec {
+            tag: tag.into(),
+            host_path: host_path.into(),
+        });
+        self
+    }
+
+    /// Override the share/socket process umask policy (default `0o077`).
+    pub fn share_umask(mut self, mask: u32) -> Self {
+        self.config.share_umask = mask;
+        self
+    }
+
+    /// Attach a guest vsock port bridged to a host Unix socket.
+    pub fn add_vsock_bridge(
+        mut self,
+        port: u32,
+        host_socket_path: impl Into<PathBuf>,
+        listen: bool,
+    ) -> Self {
+        self.config.vsock_bridges.push(VsockBridge {
+            port,
+            host_socket_path: host_socket_path.into(),
+            listen,
+        });
+        self
+    }
+
+    /// Add a host-to-guest TCP port mapping (`"host:guest"`).
+    pub fn add_port_map(mut self, mapping: impl Into<String>) -> Self {
+        self.config.port_map.push(mapping.into());
+        self
+    }
+
+    /// Configure the PID 1 `hack-vm-agent` launch specification.
+    pub fn agent_launch(mut self, launch: AgentLaunchSpec) -> Self {
+        self.config.agent_launch = launch;
+        self
+    }
+
+    /// Validate and return the constructed [`VmConfig`].
+    pub fn build(self) -> Result<VmConfig, VmmError> {
+        self.config.validate()?;
+        Ok(self.config)
+    }
+}
+
+/// RAII guard for a `libkrun` context ID during multi-step configuration.
+///
+/// Frees the context via `krun_free_ctx` if dropped before [`Self::disarm`].
+struct CtxGuard<'a> {
+    api: &'a dyn KrunApi,
+    ctx_id: u32,
+    armed: bool,
+}
+
+impl<'a> CtxGuard<'a> {
+    fn new(api: &'a dyn KrunApi, ctx_id: u32) -> Self {
+        Self {
+            api,
+            ctx_id,
+            armed: true,
+        }
+    }
+
+    fn ctx_id(&self) -> u32 {
+        self.ctx_id
+    }
+
+    fn disarm(mut self) -> u32 {
+        self.armed = false;
+        self.ctx_id
+    }
+}
+
+impl Drop for CtxGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.api.krun_free_ctx(self.ctx_id);
+        }
+    }
+}
+
+/// RAII guard applying a restricted POSIX process umask (e.g. `0o077`) in a
+/// dedicated single-threaded VM launcher process and restoring the prior mask
+/// on drop.
+///
+/// Because `umask(2)` is process-wide, callers must only use this guard in a
+/// dedicated VMM process before entering `krun_start_enter`, never concurrently
+/// across unrelated threads.
+#[derive(Debug)]
+pub struct UmaskGuard {
+    previous: libc::mode_t,
+}
+
+impl UmaskGuard {
+    /// Apply `mask` (masked to the low 9 permission bits) and capture the
+    /// previous process umask for restoration on drop.
+    pub fn apply(mask: u32) -> Self {
+        let masked = (mask & 0o777) as libc::mode_t;
+        // SAFETY: `umask(2)` is an async-signal-safe POSIX syscall taking a
+        // scalar permission mask with no pointer arguments.
+        let previous = unsafe { libc::umask(masked) };
+        Self { previous }
+    }
+
+    /// Return the previous umask that will be restored when this guard drops.
+    pub fn previous_mask(&self) -> u32 {
+        u32::from(self.previous)
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the exact scalar mask previously returned by `umask(2)`.
+        unsafe {
+            let _ = libc::umask(self.previous);
+        }
+    }
+}
+
+/// Applies a validated [`VmConfig`] onto any [`KrunApi`] implementation.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VmmLauncher;
+
+impl VmmLauncher {
+    /// Create a new stateless [`VmmLauncher`].
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Validate `cfg`, create a `libkrun` context, and apply all configuration
+    /// calls in deterministic order.
+    ///
+    /// On any error after `krun_create_ctx`, the newly created context is
+    /// automatically freed via RAII before the error is returned.
+    ///
+    /// Note: VirtioFS shares are registered directly with `krun_add_virtiofs`
+    /// without traversing or touching host directories before boot.
+    pub fn configure(&self, api: &dyn KrunApi, cfg: &VmConfig) -> Result<u32, VmmError> {
+        cfg.validate()?;
+
+        if let Some(level) = cfg.log_level {
+            api.krun_set_log_level(level)?;
+        }
+
+        let ctx_id = api.krun_create_ctx()?;
+        let guard = CtxGuard::new(api, ctx_id);
+
+        api.krun_set_vm_config(guard.ctx_id(), cfg.initial_vcpus, cfg.initial_memory_mib)?;
+
+        if let Some(root_dir) = &cfg.root_dir {
+            let root_str = validate_non_empty_path("root_dir", root_dir)?;
+            api.krun_set_root(guard.ctx_id(), root_str)?;
+        }
+
+        if let Some(root_disk) = &cfg.root_disk {
+            let disk_str = validate_non_empty_path("root_disk", root_disk)?;
+            api.krun_set_root_disk(guard.ctx_id(), disk_str)?;
+        }
+
+        if let Some(kernel) = &cfg.kernel {
+            let kernel_str = validate_non_empty_path("kernel.path", &kernel.path)?;
+            let initramfs_str = match &kernel.initramfs {
+                Some(path) => Some(validate_non_empty_path("kernel.initramfs", path)?),
+                None => None,
+            };
+            api.krun_set_kernel(
+                guard.ctx_id(),
+                kernel_str,
+                kernel.format,
+                initramfs_str,
+                kernel.cmdline.as_deref(),
+            )?;
+        }
+
+        for disk in &cfg.disks {
+            let disk_str = validate_non_empty_path("disks.path", &disk.path)?;
+            api.krun_add_disk(guard.ctx_id(), &disk.id, disk_str, disk.read_only)?;
+        }
+
+        for share in &cfg.shares {
+            let share_str = validate_non_empty_path("shares.host_path", &share.host_path)?;
+            api.krun_add_virtiofs(guard.ctx_id(), &share.tag, share_str)?;
+        }
+
+        for bridge in &cfg.vsock_bridges {
+            let sock_str = validate_non_empty_path(
+                "vsock_bridges.host_socket_path",
+                &bridge.host_socket_path,
+            )?;
+            api.krun_add_vsock_port2(guard.ctx_id(), bridge.port, sock_str, bridge.listen)?;
+        }
+
+        if !cfg.port_map.is_empty() {
+            api.krun_set_port_map(guard.ctx_id(), &cfg.port_map)?;
+        }
+
+        if !cfg.agent_launch.rlimits.is_empty() {
+            api.krun_set_rlimits(guard.ctx_id(), &cfg.agent_launch.rlimits)?;
+        }
+
+        api.krun_set_workdir(guard.ctx_id(), &cfg.agent_launch.workdir)?;
+        api.krun_set_exec(
+            guard.ctx_id(),
+            &cfg.agent_launch.exec_path,
+            &cfg.agent_launch.argv,
+            &cfg.agent_launch.env,
+        )?;
+
+        Ok(guard.disarm())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::krun::{KrunCallRecord, MockKrunApi};
+
+    fn sample_valid_config() -> VmConfig {
+        VmmBuilder::new()
+            .initial_vcpus(2)
+            .max_vcpus(6)
+            .initial_memory_mib(2048)
+            .max_memory_mib(6144)
+            .log_level(2)
+            .kernel(KernelSpec::arm64_16k(
+                "/opt/hack/Image-16k",
+                Some(PathBuf::from("/opt/hack/initramfs.cpio.zst")),
+                None,
+            ))
+            .add_disk("root", "/var/lib/hack/root.img", true)
+            .add_disk("state", "/var/lib/hack/state.img", false)
+            .add_share("workspace", "/nonexistent/unwalked/workspace")
+            .add_vsock_bridge(5000, "/tmp/hack-agent.sock", true)
+            .add_port_map("8080:80")
+            .agent_launch(AgentLaunchSpec {
+                exec_path: "/sbin/hack-vm-agent".to_owned(),
+                argv: vec!["--vsock-port".to_owned(), "5000".to_owned()],
+                env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".to_owned()],
+                workdir: "/".to_owned(),
+                rlimits: vec!["RLIMIT_NOFILE=65536:65536".to_owned()],
+            })
+            .build()
+            .expect("sample config should be valid")
+    }
+
+    #[test]
+    fn defaults_match_elastic_small_start_contract() {
+        let cfg = VmConfig::default();
+        assert_eq!(cfg.initial_memory_mib, 2048);
+        assert_eq!(cfg.max_memory_mib, 6144);
+        assert_eq!(cfg.share_umask, 0o077);
+        assert_eq!(cfg.agent_launch.exec_path, "/sbin/hack-vm-agent");
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn configure_applies_all_settings_without_walking_shares() {
+        let cfg = sample_valid_config();
+        let mock = MockKrunApi::new();
+        let launcher = VmmLauncher::new();
+
+        let ctx_id = launcher.configure(&mock, &cfg).expect("configure succeeds");
+        assert_eq!(ctx_id, 1);
+        assert_eq!(mock.live_contexts(), vec![1]);
+
+        let calls = mock.calls();
+        assert_eq!(calls[0], KrunCallRecord::SetLogLevel { level: 2 });
+        assert_eq!(calls[1], KrunCallRecord::CreateCtx { ctx_id: 1 });
+        assert_eq!(
+            calls[2],
+            KrunCallRecord::SetVmConfig {
+                ctx_id: 1,
+                num_vcpus: 2,
+                ram_mib: 2048,
+            }
+        );
+        assert!(matches!(
+            &calls[3],
+            KrunCallRecord::SetKernel {
+                ctx_id: 1,
+                kernel_path,
+                kernel_format: KernelFormat::Raw,
+                initramfs: Some(_),
+                cmdline: Some(_),
+            } if kernel_path == "/opt/hack/Image-16k"
+        ));
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            KrunCallRecord::AddVirtiofs { tag, path, .. }
+                if tag == "workspace" && path == "/nonexistent/unwalked/workspace"
+        )));
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            KrunCallRecord::AddVsockPort2 {
+                port: 5000,
+                listen: true,
+                ..
+            }
+        )));
+        assert!(calls.iter().any(|c| matches!(
+            c,
+            KrunCallRecord::SetExec { exec_path, .. } if exec_path == "/sbin/hack-vm-agent"
+        )));
+    }
+
+    #[test]
+    fn configure_frees_context_via_raii_on_any_krun_error() {
+        let cfg = sample_valid_config();
+        let launcher = VmmLauncher::new();
+
+        for failing_symbol in [
+            "krun_set_vm_config",
+            "krun_set_kernel",
+            "krun_add_disk",
+            "krun_add_virtiofs",
+            "krun_add_vsock_port2",
+            "krun_set_port_map",
+            "krun_set_rlimits",
+            "krun_set_workdir",
+            "krun_set_exec",
+        ] {
+            let mock = MockKrunApi::new();
+            mock.inject_error(failing_symbol, -libc::EIO);
+
+            let err = launcher
+                .configure(&mock, &cfg)
+                .expect_err("injected error must fail configure");
+            assert!(
+                matches!(err, VmmError::KrunCall { symbol, .. } if symbol == failing_symbol),
+                "unexpected error for {failing_symbol}: {err:?}"
+            );
+            assert!(
+                mock.live_contexts().is_empty(),
+                "context leaked when {failing_symbol} failed"
+            );
+            assert!(
+                matches!(
+                    mock.calls().last(),
+                    Some(KrunCallRecord::FreeCtx { ctx_id: 1 })
+                ),
+                "expected trailing FreeCtx when {failing_symbol} failed"
+            );
+        }
+    }
+
+    #[test]
+    fn validation_rejects_invalid_bounds_duplicates_and_long_socket_paths() {
+        let bad_mem = VmmBuilder::new()
+            .initial_memory_mib(8192)
+            .max_memory_mib(4096)
+            .build();
+        assert!(matches!(
+            bad_mem,
+            Err(VmmError::InvalidInput {
+                field: "initial_memory_mib",
+                ..
+            })
+        ));
+
+        let bad_cpu = VmmBuilder::new().initial_vcpus(8).max_vcpus(4).build();
+        assert!(matches!(
+            bad_cpu,
+            Err(VmmError::InvalidInput {
+                field: "initial_vcpus",
+                ..
+            })
+        ));
+
+        let dup_disk = VmmBuilder::new()
+            .add_disk("root", "/a.img", false)
+            .add_disk("root", "/b.img", false)
+            .build();
+        assert!(matches!(
+            dup_disk,
+            Err(VmmError::InvalidInput {
+                field: "disks.id",
+                ..
+            })
+        ));
+
+        let dup_share = VmmBuilder::new()
+            .add_share("work", "/tmp/a")
+            .add_share("work", "/tmp/b")
+            .build();
+        assert!(matches!(
+            dup_share,
+            Err(VmmError::InvalidInput {
+                field: "shares.tag",
+                ..
+            })
+        ));
+
+        let empty_tag = VmmBuilder::new().add_share("", "/tmp/a").build();
+        assert!(matches!(
+            empty_tag,
+            Err(VmmError::InvalidInput {
+                field: "shares.tag",
+                ..
+            })
+        ));
+
+        let dup_port = VmmBuilder::new()
+            .add_vsock_bridge(5000, "/tmp/a.sock", true)
+            .add_vsock_bridge(5000, "/tmp/b.sock", true)
+            .build();
+        assert!(matches!(
+            dup_port,
+            Err(VmmError::InvalidInput {
+                field: "vsock_bridges.port",
+                ..
+            })
+        ));
+
+        let exact_103 = format!("/{}", "a".repeat(102));
+        assert_eq!(exact_103.len(), 103);
+        assert!(
+            VmmBuilder::new()
+                .add_vsock_bridge(5000, &exact_103, true)
+                .build()
+                .is_ok()
+        );
+
+        let too_long_104 = format!("/{}", "a".repeat(103));
+        assert_eq!(too_long_104.len(), 104);
+        let err = VmmBuilder::new()
+            .add_vsock_bridge(5000, &too_long_104, true)
+            .build();
+        assert!(matches!(
+            err,
+            Err(VmmError::InvalidInput {
+                field: "vsock_bridges.host_socket_path",
+                ..
+            })
+        ));
+
+        let mock = MockKrunApi::new();
+        let invalid = VmConfig {
+            initial_vcpus: 0,
+            ..VmConfig::default()
+        };
+        assert!(VmmLauncher::new().configure(&mock, &invalid).is_err());
+        assert!(
+            mock.calls().is_empty(),
+            "validation failure must not touch libkrun"
+        );
+    }
+
+    #[test]
+    fn json_round_trip_preserves_validated_config() {
+        let cfg = sample_valid_config();
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        let parsed: VmConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+        assert!(parsed.validate().is_ok());
+    }
+}

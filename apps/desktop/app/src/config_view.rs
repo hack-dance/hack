@@ -1117,6 +1117,9 @@ impl HackApp {
             return;
         }
         self.config.selection = selection;
+        // A preview (or one being asked for) describes the checkout it was
+        // made for; Convert must never run it against another.
+        self.config.convert = convert::Flow::Closed;
         self.config.viewing = None;
         self.config.editor = None;
         self.config.saved_at = None;

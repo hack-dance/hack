@@ -1217,19 +1217,15 @@ const descriptionClaimRules: readonly {
   },
 ];
 
-const descriptionUnsupportedQualifier =
-  /\b(?:unsupported|not supported|unavailable|cannot|can't|won't|does not support|doesn't support|not expected to work|refuses?|retired|removed|deprecated)\b/i;
 const descriptionPrerequisiteRequirement =
   /(?<!\b(?:no|not|never|without|doesn't|does not|don't|do not)\s+)\b(?:requires?|needs?)\s+([^.!?;,]+)/i;
 const descriptionPrerequisiteProbe =
-  /\b(?:test|check|verify|confirm)\s+(?:(?:whether|if)\s+)?([^.!?;,]+)/i;
+  /\b(?:test|check|verify|confirm|ensure)\s+(?:(?:whether|if|that)\s+)?([^.!?;,]+)/i;
+const probeComplementPattern = /\b(?:whether|if|that)\b/i;
 const pagePrerequisiteClausePattern =
   /(?<!\b(?:no|not|never|doesn't|does not|don't|do not)\s+)\b(?:needs?|requires?)\s+([^.!?;,]+)/gi;
-const negatedPrerequisiteValuePattern =
-  /\b(?:no|none|zero|not|never|without|remov(?:e|ed|ing)|disabl(?:e|ed|ing)|uninstall(?:ed|ing)?|absent|missing)\b/i;
-const prerequisiteContradictionPattern = /\b(?:unless|except|instead of)\b/i;
-const withoutPrerequisitePattern =
-  /\bwithout\s+(?:a\s+|an\s+|the\s+)?([a-z0-9][a-z0-9._-]*)/gi;
+const clausePrerequisiteNegationPattern =
+  /\b(?:no|none|zero|not|never|without|remov(?:e|ed|ing)|disabl(?:e|ed|ing)|uninstall(?:ed|ing)?|absent|missing|un(?:available|supported|reachable|installed|usable)|stopped|broken|optional(?:ly)?|unless|except|instead of|lack(?:s|ing)?|skip(?:s|ping)?|only\s+(?:in|on|when|if|during|after|for))\b/i;
 const wordTokenPattern = /[a-z0-9][a-z0-9._-]*/g;
 const sentenceSplitPattern = /(?<=[.!?])\s+/;
 const clauseSplitPattern =
@@ -1256,6 +1252,7 @@ const prerequisiteStopWords = new Set([
   "can",
   "check",
   "confirm",
+  "ensure",
   "for",
   "from",
   "has",
@@ -1334,6 +1331,44 @@ function isTokenMarkedUnsupportedInPage(
   );
 }
 
+function hasImperativeTokenPromotion(clause: string, token: string): boolean {
+  const escapedMarker = escapeRegExp(`\`${token}\``);
+  return new RegExp(
+    `(?<!\\b(?:do not|don't|cannot|can't|never|won't|not|to|before|when|while)\\s+)\\b(?:run|use|start|launch|execute)\\s+${escapedMarker}`,
+    "i"
+  ).test(clause);
+}
+
+function isTokenDirectlyUnsupportedInClause(
+  clause: string,
+  token: string
+): boolean {
+  const escapedMarker = escapeRegExp(`\`${token}\``);
+  return (
+    new RegExp(
+      `${escapedMarker}(?:\\s+(?:is|are|remains?|stays?))?(?:\\s+(?:currently|still|treated\\s+as|marked\\s+as|considered))?\\s+(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated|refused)`,
+      "i"
+    ).test(clause) ||
+    new RegExp(
+      `${escapedMarker}\\s+(?:cannot|can't|won't|does\\s+not|doesn't|refuses?)\\b`,
+      "i"
+    ).test(clause) ||
+    new RegExp(
+      `\\b(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated)\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
+      "i"
+    ).test(clause) ||
+    new RegExp(
+      `\\b(?:unsupported|retired|removed|deprecated)\\s+(?:command\\s+|flag\\s+|field\\s+|option\\s+)?${escapedMarker}`,
+      "i"
+    ).test(clause) ||
+    new RegExp(
+      `\\b(?:cannot|can't|won't|does\\s+not|doesn't|do\\s+not|don't|never|refuses?\\s+to|unable\\s+to)\\s+(?:support|run|use|execute|start|launch|work\\s+with)\\s+${escapedMarker}`,
+      "i"
+    ).test(clause) ||
+    new RegExp(`\\bavoid(?:s|ing)?\\s+${escapedMarker}`, "i").test(clause)
+  );
+}
+
 function extractPagePrerequisiteTerms(
   normalizedPage: string,
   token: string
@@ -1376,22 +1411,6 @@ function trimPrerequisitePhrase(rawPhrase: string, token: string): string {
     .trim();
 }
 
-function clauseNegatesPagePrerequisite(
-  clause: string,
-  pagePrereqTerms: ReadonlySet<string>
-): boolean {
-  if (prerequisiteContradictionPattern.test(clause)) {
-    return true;
-  }
-  for (const match of clause.matchAll(withoutPrerequisitePattern)) {
-    const term = (match[1] ?? "").toLowerCase();
-    if (pagePrereqTerms.has(term)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function isPrerequisitePhraseGrounded(input: {
   readonly rawPhrase: string;
   readonly token: string;
@@ -1399,7 +1418,7 @@ function isPrerequisitePhraseGrounded(input: {
   readonly pageWords: ReadonlySet<string>;
 }): boolean {
   const trimmed = trimPrerequisitePhrase(input.rawPhrase, input.token);
-  if (!trimmed || negatedPrerequisiteValuePattern.test(trimmed)) {
+  if (!trimmed) {
     return false;
   }
   const branches = trimmed
@@ -1425,12 +1444,15 @@ function isClauseQualifiedForToken(input: {
   readonly pagePrereqTerms: ReadonlySet<string>;
   readonly pageWords: ReadonlySet<string>;
 }): boolean {
-  if (descriptionUnsupportedQualifier.test(input.clause)) {
+  if (hasImperativeTokenPromotion(input.clause, input.token)) {
+    return false;
+  }
+  if (isTokenDirectlyUnsupportedInClause(input.clause, input.token)) {
     return true;
   }
   if (
     input.pagePrereqTerms.size === 0 ||
-    clauseNegatesPagePrerequisite(input.clause, input.pagePrereqTerms)
+    clausePrerequisiteNegationPattern.test(input.clause)
   ) {
     return false;
   }
@@ -1454,7 +1476,7 @@ function isClauseQualifiedForToken(input: {
     probeMatch?.[1] &&
     tokenIndex !== -1 &&
     probeMatch.index < tokenIndex &&
-    (/\b(?:whether|if)\b/i.test(probeMatch[0]) ||
+    (probeComplementPattern.test(probeMatch[0]) ||
       new RegExp(
         `\\bbefore\\s+(?:trying|running|using)\\s+${escapeRegExp(`\`${input.token}\``)}`,
         "i"
@@ -1809,6 +1831,13 @@ assertLlmsDescriptionMatchesPage({
   description: "OpenAI Codex cloud requires Docker for `hack up`.",
   pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
 });
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "guides/cloud-codex",
+  description:
+    "Verify that a Docker daemon is reachable before running `hack up` in OpenAI Codex cloud.",
+  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+});
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
 for (const badDesc of [
@@ -1922,7 +1951,39 @@ for (const badDesc of [
     version: "v5" as const,
     slug: "guides/cloud-codex",
     description:
+      "OpenAI Codex cloud requires Docker for `hack up` with no reachable daemon.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "Run `hack up` in OpenAI Codex cloud when Docker is unavailable.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "OpenAI Codex cloud requires Docker only in legacy environments for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
       "Test whether Bun is installed before trying `hack up` in OpenAI Codex cloud.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description:
+      "Test whether Docker is reachable, then run `hack up` in OpenAI Codex cloud.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

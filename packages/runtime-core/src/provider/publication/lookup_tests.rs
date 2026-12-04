@@ -326,7 +326,10 @@ fn clean_stopped_owner_pending_write_during_observation_refuses_with_missing_hom
 
     // A pending owner write appears during publisher observation while owner.json
     // and state.json remain unchanged: the final owner check MUST reload and refuse.
-    let pending_path = fixture.candidate.state_root.join("run/smolvm/owner.pending");
+    let pending_path = fixture
+        .candidate
+        .state_root
+        .join("run/smolvm/owner.pending");
     let rechecks_before = cache.post_observation_rechecks;
     let err = fixture
         .lookup_with_cache(name, &mut cache, |_| {
@@ -440,7 +443,11 @@ fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
         reaped: None,
     };
     entry.process.executable = directory(&entry).join("publisher");
-    save(&candidate, &BTreeMap::from([(entry.reservation.clone(), entry.clone())])).unwrap();
+    save(
+        &candidate,
+        &BTreeMap::from([(entry.reservation.clone(), entry.clone())]),
+    )
+    .unwrap();
 
     // Warm both owner and registry caches past the racy window.
     let mut cache = PublicationLookupCache::new();

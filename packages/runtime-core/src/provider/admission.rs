@@ -295,7 +295,11 @@ fn observe_host_probes_with(
         || run(&mut commands.vm_stat, timeout),
         || run(&mut commands.pressure, timeout),
         || run(&mut commands.thermal, timeout),
-        |scope, name, task| std::thread::Builder::new().name(name.into()).spawn_scoped(scope, task),
+        |scope, name, task| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, task)
+        },
     )?;
     let vm = VmSnapshot::parse_vm_stat(&vm_text, include_cache_headroom)?;
     let memory_pressure = MemoryPressure::parse(&pressure_text);
@@ -307,7 +311,9 @@ fn observe_host_probes_with(
     })
 }
 
-fn observe_host_probes(include_cache_headroom: bool) -> Result<HostProbeObservation, CandidateError> {
+fn observe_host_probes(
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
     observe_host_probes_with(
         HostProbeCommands::apple_platform(),
         ADMISSION_PROBE_TIMEOUT,
@@ -1160,13 +1166,8 @@ mod tests {
 
         // 15.5 GiB printed free + 1 GiB speculative => raw Mach free_count is 16.5 GiB.
         // Research MUST still refuse because printed "Pages free" is 15.5 GiB < 16 GiB.
-        let research_below = format_apple_vm_stat(
-            PAGE,
-            (16 * GIB_PAGES) + (GIB_PAGES / 2),
-            GIB_PAGES,
-            0,
-            7,
-        );
+        let research_below =
+            format_apple_vm_stat(PAGE, (16 * GIB_PAGES) + (GIB_PAGES / 2), GIB_PAGES, 0, 7);
         let research_snap = VmSnapshot::parse_vm_stat(&research_below, false).unwrap();
         assert_eq!(
             research_snap.free_memory_bytes,
@@ -1347,9 +1348,7 @@ mod tests {
                 thermal_ran.store(true, Ordering::SeqCst);
                 Ok("thermal".to_string())
             },
-            |_scope, _name, _task| {
-                Err(std::io::Error::from_raw_os_error(libc::EAGAIN))
-            },
+            |_scope, _name, _task| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
         )
         .unwrap_err();
         assert_eq!(err.code, "admission_unavailable");

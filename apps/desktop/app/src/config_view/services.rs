@@ -67,8 +67,25 @@ impl HackApp {
         cx: &mut Context<Self>,
     ) {
         self.set_tab(super::TAB, cx);
+        // The row belongs to the selected instance: edit that checkout's
+        // config even if Viewing as last chose another.
+        if let Some((root, _)) = self.selected_root()
+            && self.config_root().as_ref() != Some(&root)
+            && let Some((_, choice)) = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == root)
+                .cloned()
+        {
+            self.select_config_target(choice, cx);
+        }
+        // A file opened read-only from Files gives way to the config Hack
+        // reads, opened again (not just un-flagged).
+        if self.config.viewing.is_some() {
+            self.close_viewed(cx);
+        }
         let pane = &mut self.config;
-        pane.viewing = None;
         pane.convert = super::convert::Flow::Closed;
         pane.section = super::Section::Services;
         pane.mode = super::Mode::Form;

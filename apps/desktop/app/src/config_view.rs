@@ -650,6 +650,9 @@ impl HackApp {
             self.config.editor = None;
             self.refresh_checkout_trust();
             self.config.refresh_issues();
+            // The CLI answer was reset with the issues; ask again, or a
+            // restored native draft could never be saved.
+            self.queue_config_check(cx);
             self.check_config_disk(cx);
             self.read_config_changes(cx);
             return;
@@ -957,6 +960,7 @@ impl HackApp {
                 // Another writer raced the save, or the file couldn't be read
                 // back. The draft keeps the edits; the dock says what's next.
                 self.config.refresh_issues();
+                self.queue_config_check(cx);
                 if self
                     .config
                     .buffer()
@@ -979,7 +983,10 @@ impl HackApp {
                     self.queue_config_check(cx);
                 }
             }
-            Ok(Saved::Unchanged) => self.config.refresh_issues(),
+            Ok(Saved::Unchanged) => {
+                self.config.refresh_issues();
+                self.queue_config_check(cx);
+            }
             Err(SaveError::Conflict | SaveError::Deleted) => {}
             Err(SaveError::ReadOnly) => {
                 self.config.error = Some("This checkout is read-only. Nothing was saved.".into());

@@ -234,9 +234,14 @@ values:
   variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
   `hack env get`, `hack env exec`, `hack env materialize` and host commands.
   It stops before it reads the project key or hands any value to a process.
-  `up`, `restart`, `run` and `exec` check for this first, before they prepare
-  anything, so a refusal leaves the project's files as they were. Unattended
-  start does not start such a project. The message names each variable and its
+  That is the whole guarantee in this version. In addition, on the Compose
+  engine, `up`, `restart`, `run` and `exec` check for a reference as soon as
+  they know which env they will use, before they write generated Compose files,
+  update the git exclude file or start anything. Steps that come before that
+  point still happen: prerequisite checks, and for a `--branch` instance the
+  record of when the branch was last used. The native engine, `down`, `logs`
+  and host commands have no early check. Unattended start does not start such
+  a project. The message names each variable and its
   provider, never the reference. To run now, give the variable a value on this
   machine with `hack env set --local KEY`; the machine-local value wins and the
   shared reference stays in the file.

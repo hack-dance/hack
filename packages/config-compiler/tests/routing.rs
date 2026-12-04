@@ -646,3 +646,48 @@ fn oauth_follows_v4_for_domains_tlds_branch_suffixes_and_a_declared_oauth_alias(
         "https://login.example.test"
     );
 }
+#[test]
+fn oauth_round_two_edges_same_host_js_trim_and_branch_length() {
+    let mut p = project();
+    p["oauth"] = json!({"enabled": true});
+    p["routes"] = json!({"http":{"web":route("web","project")}});
+    // An alias equal to the project origin is the same host: no collision.
+    let mut r = request(&p);
+    r["explicit_domain"] = json!("hack.gy");
+    let out = result(&r);
+    assert_eq!(
+        out["routing_resolution"]["project_origin"],
+        "https://example.hack.gy"
+    );
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none()
+    );
+    // ECMAScript trim: U+FEFF is trimmed, U+0085 is not (so it falls back).
+    for (tld, alias) in [
+        ("\u{FEFF}dev", "https://example.hack.dev"),
+        ("\u{85}dev", "https://example.hack.gy"),
+    ] {
+        let mut t = p.clone();
+        t["oauth"]["tld"] = json!(tld);
+        assert_eq!(
+            result(&request(&t))["routing_resolution"]["derived_oauth_alias"],
+            alias
+        );
+    }
+    // A dev_host whose branch-qualified alias is too long gives no alias.
+    let mut long = p.clone();
+    let host = format!("{0}.{0}.{0}.{1}.hack", "a".repeat(63), "b".repeat(50));
+    assert_eq!(host.len(), 247);
+    long["dev_host"] = json!(host);
+    let mut lr = request(&long);
+    lr["branch"] = json!("abcde");
+    let out = result(&lr);
+    assert!(
+        out["routing_resolution"]
+            .get("derived_oauth_alias")
+            .is_none(),
+        "{out}"
+    );
+}

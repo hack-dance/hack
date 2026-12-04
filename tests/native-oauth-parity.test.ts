@@ -310,3 +310,51 @@ process.exit(code);
   expect(error).toBeInstanceOf(NativeConfigCompilerError);
   expect((error as Error).message).toContain("does not apply oauth");
 });
+
+test("the TS cross-check agrees with the compiler on the same-host, trim and branch-length edges", async () => {
+  const sameHost = await resolveNativeConfig({
+    input: new TextEncoder().encode(
+      JSON.stringify({
+        schema_version: 1,
+        name: "acme-web",
+        oauth: { enabled: true },
+        services: { web: { image: IMAGE } },
+        routes: ROUTES,
+      })
+    ),
+    binary: COMPILER,
+    explicitDomain: "hack.gy",
+    requireRoutingPlanning: true,
+  });
+  if (!(sameHost.ok && sameHost.declared_workloads)) {
+    throw new Error("fixture did not resolve");
+  }
+  expect(sameHost.routing_resolution?.derived_oauth_alias).toBeUndefined();
+  expect(
+    nativeRoutingSelectionMatches({
+      plan: sameHost.plan as Record<string, unknown>,
+      declared: sameHost.declared_workloads,
+      resolution:
+        parseNativeRoutingResolution(sameHost.routing_resolution) ?? undefined,
+      explicitDomain: "hack.gy",
+    })
+  ).toBe(true);
+  for (const [tld, alias] of [
+    ["\uFEFFdev", "https://acme-web.hack.dev"],
+    ["\u0085dev", "https://acme-web.hack.gy"],
+  ] as const) {
+    const result = await resolved({
+      oauth: { enabled: true, tld },
+      routes: ROUTES,
+    });
+    expect(result.routing_resolution?.derived_oauth_alias).toBe(alias);
+    expect(matches(result, result.routing_resolution)).toBe(true);
+  }
+  const host = `${"a".repeat(63)}.${"a".repeat(63)}.${"a".repeat(63)}.${"b".repeat(50)}.hack`;
+  const long = await resolved(
+    { dev_host: host, oauth: { enabled: true }, routes: ROUTES },
+    "abcde"
+  );
+  expect(long.routing_resolution?.derived_oauth_alias).toBeUndefined();
+  expect(matches(long, long.routing_resolution, "abcde")).toBe(true);
+});

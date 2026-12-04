@@ -323,8 +323,9 @@ domain with no trailing dot (`invalid_domain` at `/dev_host`). The report fields
 As in v4, an enabled `oauth` derives the alias `oauth`: a `<p>.hack` or
 `<p>.hack.local` host (the `dev_host`; `<name>.hack` when `dev_host` is unset,
 whatever the routing domain; or the host of a `routes.origin` without a port) maps to
-`https://<p>.hack.<tld>` (`tld` trimmed and Unicode-lowercased; `gy` by default or
-when it is not one label; no alias when the result is not a valid host). It is
+`https://<p>.hack.<tld>` (`tld` trimmed as JavaScript trims and Unicode-lowercased;
+`gy` by default or when it is not one label; no alias when the branch-qualified
+result is not a valid host, or when it equals the project origin). It is
 branch-qualified like other hosts, with the same `.<branch>` suffix rule as routes
 under `dev_host` (a pinned `routes.origin` keeps its alias pinned), becomes
 `oauth_alias`, and is reported as `derived_oauth_alias`. Other hosts get no alias. A

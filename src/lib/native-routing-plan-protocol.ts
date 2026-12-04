@@ -716,13 +716,17 @@ export function oauthAliasHost(host: string, tld: string): string | null {
   }
   // As the compiler: a label v4 accepts but that cannot form an origin (a
   // trailing hyphen, an all-numeric last label) gives no alias.
-  const labels = alias?.split(".") ?? [];
-  return alias !== null &&
-    alias.length <= 253 &&
+  return alias !== null && aliasHostIsValid(alias) ? alias : null;
+}
+
+/** The compiler's host checks for a derived alias, branch prefix included. */
+export function aliasHostIsValid(host: string): boolean {
+  const labels = host.split(".");
+  return (
+    host.length <= 253 &&
     labels.every((label) => DNS_LABEL.test(label)) &&
     !NUMERIC_LABEL.test(labels.at(-1) ?? "")
-    ? alias
-    : null;
+  );
 }
 
 /** The OAuth tld as v4 reads it; anything but one label falls back to `gy`. */
@@ -757,7 +761,13 @@ function derivedOauthAlias(opts: {
   }
   const branch =
     !pinned && resolution.branch !== undefined ? `${resolution.branch}.` : "";
-  return `https://${branch}${alias}`;
+  const host = `${branch}${alias}`;
+  const value = `https://${host}`;
+  // As the compiler: the final host must be valid, and an alias equal to the
+  // project origin is the same host, so nothing is derived.
+  return aliasHostIsValid(host) && value !== resolution.project_origin
+    ? value
+    : undefined;
 }
 
 function oauthBaseHost(opts: {

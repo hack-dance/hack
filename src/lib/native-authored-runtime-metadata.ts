@@ -2,7 +2,11 @@ import { DEFAULT_NEW_PROJECT_TLD } from "../constants.ts";
 import { isRecord } from "./guards.ts";
 import type { NativeDeclaredWorkloads } from "./native-env-plan-protocol.ts";
 import type { NativeRoutingResolution } from "./native-routing-plan-protocol.ts";
-import { oauthAliasHost, oauthTld } from "./native-routing-plan-protocol.ts";
+import {
+  aliasHostIsValid,
+  oauthAliasHost,
+  oauthTld,
+} from "./native-routing-plan-protocol.ts";
 import {
   buildEffectiveRuntimeHostMetadataEnvironments,
   RUNTIME_HOST_METADATA_KEY_NAMES,
@@ -116,9 +120,11 @@ function unroutedOauthAliasHost(opts: {
     return null;
   }
   const alias = oauthAliasHost(opts.host, oauthTld(opts.oauth.tld));
-  return alias === null
-    ? null
-    : [opts.branch, alias].filter((part) => part !== null).join(".");
+  if (alias === null) {
+    return null;
+  }
+  const host = [opts.branch, alias].filter((part) => part !== null).join(".");
+  return aliasHostIsValid(host) ? host : null;
 }
 
 export function nativeAuthoredRuntimeMetadata(opts: {

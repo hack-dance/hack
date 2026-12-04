@@ -341,7 +341,13 @@ pub fn oauth_alias_host(host: &str, tld: &str) -> Option<String> {
 /// a single label falls back to the default.
 fn oauth_tld(raw: Option<&str>) -> String {
     // Unicode lowercasing, as v4's toLowerCase (for example U+212A becomes k).
-    let label = raw.unwrap_or_default().trim().to_lowercase();
+    // Trimmed as ECMAScript's String.prototype.trim (v4 and the CLI): Unicode
+    // White_Space plus U+FEFF, without U+0085.
+    let js_space = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{FEFF}';
+    let label = raw
+        .unwrap_or_default()
+        .trim_matches(js_space)
+        .to_lowercase();
     let valid = label
         .bytes()
         .next()
@@ -728,6 +734,9 @@ pub(crate) fn resolve(
         project_origin: &project_origin,
         branch: ctx.request.branch.as_deref(),
     });
+    // An alias equal to the project origin (for example a routing domain of
+    // hack.gy) is the same host: nothing to derive.
+    let derived_oauth = derived_oauth.filter(|derived| derived.origin != project_origin);
     let derived_oauth_alias = derived_oauth.as_ref().map(|derived| derived.origin.clone());
     if let Some(value) = &derived_oauth_alias {
         if !bases.insert(value.clone()) {

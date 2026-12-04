@@ -41,6 +41,9 @@ pub(super) struct Published {
     run: String,
     reservation: String,
     exit: Option<publication::ChildExit>,
+    /// The child was reaped. Kept apart from `exit`: a reap finds no journal
+    /// entry to bind when the publication was already retired.
+    settled: bool,
 }
 
 /// Reserve, relay and launch the publisher of the receipt's routed service, if
@@ -97,6 +100,7 @@ pub(super) fn publish(
         run: run.to_owned(),
         reservation: reservation.to_owned(),
         exit: None,
+        settled: false,
     });
     loop {
         // The deadline and the publisher are checked before an observation is
@@ -121,9 +125,8 @@ impl Published {
     /// Whether the publisher has exited. Observes only; the zombie keeps its
     /// PID until [`Self::before_cleanup`] binds the exit to its journal entry.
     pub(super) fn exited(&self) -> Result<bool, CandidateError> {
-        // A child whose exit is already bound was reaped; asking the kernel
-        // about it again would fail.
-        if self.exit.is_some() {
+        // A reaped child is gone for the kernel; asking about it again would fail.
+        if self.settled || self.exit.is_some() {
             return Ok(true);
         }
         publication::child_exit_pending(&self.child)
@@ -133,22 +136,33 @@ impl Published {
     /// live publisher is left alone; the cleanup stops it through its own
     /// authenticated control channel.
     pub(super) fn before_cleanup(&mut self, candidate: &Candidate) -> Result<(), CandidateError> {
-        publication::reap_child(
+        if self.settled {
+            return Ok(());
+        }
+        if publication::reap_child(
             candidate,
             &self.owner,
             &self.run,
             &self.reservation,
             &mut self.child,
             &mut self.exit,
-        )
-        .map(|_| ())
+        )?
+        .is_some()
+        {
+            self.settled = true;
+        }
+        Ok(())
     }
     /// After the run's cleanup retired the publication: wait for the child.
     /// Never kills it, and never treats its absence as proof of retirement.
     pub(super) fn reap(&mut self) -> Result<(), CandidateError> {
+        if self.settled {
+            return Ok(());
+        }
         let deadline = Instant::now() + REAP_BUDGET;
         loop {
             if self.child.try_wait().map_err(|_| refused())?.is_some() {
+                self.settled = true;
                 return Ok(());
             }
             if Instant::now() >= deadline {

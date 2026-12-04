@@ -110,7 +110,7 @@ BeginCleanup ==
                 THEN TRUE ELSE proof
     /\ UNCHANGED <<graph, slot, claim, child, earlyExit, reported, owner, unsafeReady>>
 
-\* bridges::release_run_id under the cleanup's provider lease: the publication
+\* bridges::release_native_route under the cleanup's provider lease: the publication
 \* retires (stopping a live publisher through its control channel), then the
 \* relay stops and the slot is dropped.
 Release ==

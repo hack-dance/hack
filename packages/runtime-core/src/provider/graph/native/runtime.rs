@@ -1684,17 +1684,23 @@ fn cleanup_inner(
     // HACK-2908: a routed run retires its host publication, then its guest
     // relay and bridge slot, before any of its containers stop, in the order
     // the Compose-format graph uses. Under this same provider lease, for the
-    // run's own owner and for the dead-owner recovery alike; a run that
-    // holds no slot is a no-op.
-    // Never for an id that also names a Compose-format run: its slots are that
-    // run's, and this run could not have reserved one (see `native_targets`).
-    if receipt
-        .resources
-        .values()
-        .any(|resource| resource.routing.is_some())
-        && !super::super::compose_journal_exists(candidate, run)
-    {
-        super::super::bridges::release_run_id(candidate, &backend.engine, run)?;
+    // run's own owner and for the dead-owner recovery alike. Only the slot
+    // that names this run's routed service and its recorded container is
+    // released; a routed service that never got a container holds none.
+    if let Some((service, container)) = receipt.resources.values().find_map(|resource| {
+        resource
+            .routing
+            .as_ref()
+            .and(resource.id.as_deref())
+            .map(|id| (resource.key.as_str(), id))
+    }) {
+        super::super::bridges::release_native_route(
+            candidate,
+            &backend.engine,
+            run,
+            service,
+            container,
+        )?;
         check_startup(guard)?;
     }
     cleanup_using_guarded(&backend, &mut receipt, &root, guard)?;

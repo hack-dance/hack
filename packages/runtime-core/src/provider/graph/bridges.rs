@@ -1787,22 +1787,47 @@ pub(super) fn release_run(
     engine: &Engine<'_>,
     receipt: &Receipt,
 ) -> Result<(), CandidateError> {
-    release_run_id(candidate, engine, &receipt.run)
-}
-
-/// [`release_run`] by run id, for a run without a Compose receipt. The caller
-/// holds the provider lease and has authenticated the run's own journal.
-pub(super) fn release_run_id(
-    candidate: &Candidate,
-    engine: &Engine<'_>,
-    run: &str,
-) -> Result<(), CandidateError> {
     let mut store = load_store(candidate, engine, false)?;
     release_selected(
         candidate,
         &LeasedRelease { candidate, engine },
         &mut store,
+        &receipt.run,
+    )
+}
+
+/// Release the route bridge of a native-format run: only an assignment of
+/// this run id that names the routed service and that exact owned container.
+/// Ownership is read from the assignment itself, never from which journal
+/// exists, so a slot another graph holds under the same id is left alone.
+/// The caller holds the provider lease and has authenticated the native
+/// journal the service and container id come from.
+#[cfg(feature = "native-config-plan")]
+pub(super) fn release_native_route(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    service: &str,
+    container_id: &str,
+) -> Result<(), CandidateError> {
+    let mut store = load_store(candidate, engine, false)?;
+    let selected = store
+        .slots
+        .iter()
+        .filter(|(_, assignment)| {
+            assignment.run == run
+                && assignment.service == service
+                && assignment.container_id == container_id
+                && assignment.loopback_port.is_none()
+        })
+        .map(|(slot, _)| *slot)
+        .collect();
+    release_slots(
+        candidate,
+        &LeasedRelease { candidate, engine },
+        &mut store,
         run,
+        selected,
     )
 }
 

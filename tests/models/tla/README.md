@@ -2528,7 +2528,7 @@ exiting on its own; `OwnerLost` is the owner process being killed.
 `BeginCleanup` is the start of the run's cleanup, by the owner (signal, refused
 publication, lost route) or by the dead-owner recovery; a live owner first binds
 an already-observed exit to the publication journal (`Published::before_cleanup`,
-`publication::reap_child`). `Release` is `bridges::release_run_id` inside
+`publication::reap_child`). `Release` is `bridges::release_native_route` inside
 `runtime::cleanup_inner`, under the cleanup's provider lease: the host
 publication retires, then the relay stops and the slot is dropped.
 `StopContainers` is `cleanup_using_guarded`. `Reap` is `Published::reap`, after

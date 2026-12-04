@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 16] = [
+const FRAMES: [&str; 17] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -108,6 +108,7 @@ const FRAMES: [&str; 16] = [
     "config-read-only",
     "config-viewed-compose",
     "config-not-committed",
+    "config-not-committed-no-config",
 ];
 
 /// A Compose file a legacy project still has, opened from Files.
@@ -267,6 +268,13 @@ fn setup(
             // The Config tab's tag opens this section; the list is the
             // shared Git status read the tag counts.
             install(app, buffer(NATIVE));
+            app.show_changes_fixture("changes-dirty");
+            app.tab = TAB;
+            app.config.section = Section::NotCommitted;
+        }
+        "config-not-committed-no-config" => {
+            // No config yet, but Hack files changed: the list still shows.
+            app.config.load = Load::Missing;
             app.show_changes_fixture("changes-dirty");
             app.tab = TAB;
             app.config.section = Section::NotCommitted;

@@ -835,7 +835,9 @@ impl HackApp {
         let viewing = viewed_instead(root, rel);
         self.config.mode = Mode::Source;
         self.config.viewing_reads = reads_now(root);
-        if self.config.viewing != viewing {
+        // Reopen when the role changes, or when the clicked file isn't the
+        // one shown (say hack.config.json appeared while hack.toml was open).
+        if self.config.viewing != viewing || self.config.file != root.join(rel) {
             self.config.viewing = viewing;
             self.config.editor = None;
             self.open_config(cx);
@@ -930,7 +932,21 @@ impl HackApp {
 
     /// The Config tab's tag: open Config › Not committed.
     pub(crate) fn show_not_committed(&mut self, cx: &mut Context<Self>) {
+        // The count is for the checkout the window is about; show that one,
+        // even if Config last showed another.
+        let counted = self.changes_root();
         self.set_tab(TAB, cx);
+        if let Some(counted) = counted
+            && self.config_root().as_ref() != Some(&counted)
+            && let Some((_, choice)) = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == counted)
+                .cloned()
+        {
+            self.select_config_target(choice, cx);
+        }
         self.config.section = Section::NotCommitted;
         if self.config.mode == Mode::Source {
             self.config.mode = Mode::Form;
@@ -1276,7 +1292,20 @@ impl HackApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Not committed is Git status, not the config: it shows even when
+        // there is no config yet, it can't be read, or it conflicts.
+        let changes_only = self.config.section == Section::NotCommitted
+            && !matches!(self.config.load, Load::Ready | Load::Loading);
         let body = match self.config.load.clone() {
+            _ if changes_only => div()
+                .id("config-not-committed")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(space::S7)
+                .pt(space::S7)
+                .child(self.config_changes(ui, cx))
+                .into_any_element(),
             Load::Loading => config_loading(&self.instance_label(), ui),
             Load::Missing => self.config_missing(ui, cx),
             Load::Conflict(message) => {

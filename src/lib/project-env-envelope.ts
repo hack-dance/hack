@@ -40,6 +40,9 @@ const LAYER_ID_BYTES = 16;
 /** Canonical unpadded base64url lengths of 32 and 16 bytes. */
 const MASTER_TEXT_LENGTH = 43;
 const LAYER_ID_TEXT_LENGTH = 22;
+/** Padded standard base64 lengths of a 32-byte salt and a 16-byte tag. */
+const SALT_TEXT_LENGTH = 44;
+const TAG_TEXT_LENGTH = 24;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
@@ -106,10 +109,12 @@ export function projectEnvKeyFormat(keyText: string): ProjectEnvKeyFormat {
 }
 
 function v2MasterKey(keyText: string): Buffer {
-  const master = decodeCanonicalBase64Url(
-    keyText.slice(PROJECT_ENV_V2_KEY_PREFIX.length),
-    MASTER_BYTES
-  );
+  const master = keyText.startsWith(PROJECT_ENV_V2_KEY_PREFIX)
+    ? decodeCanonicalBase64Url(
+        keyText.slice(PROJECT_ENV_V2_KEY_PREFIX.length),
+        MASTER_BYTES
+      )
+    : null;
   if (master === null) {
     throw new ProjectEnvKeyFormatError();
   }
@@ -223,8 +228,12 @@ export function decryptProjectEnvValueV2(opts: {
     throw invalidValue();
   }
   const [, saltText = "", tagText = "", bodyText = ""] = parts;
-  // Bound the text before decoding it.
-  if (bodyText.length > Math.ceil(opts.maxCiphertextBytes / 3) * 4) {
+  // Bound every field's text before decoding it.
+  if (
+    saltText.length !== SALT_TEXT_LENGTH ||
+    tagText.length !== TAG_TEXT_LENGTH ||
+    bodyText.length > Math.ceil(opts.maxCiphertextBytes / 3) * 4
+  ) {
     throw invalidValue();
   }
   const salt = decodeCanonicalBase64(saltText);

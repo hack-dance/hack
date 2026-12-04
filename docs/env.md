@@ -225,10 +225,12 @@ values:
 
 - Hack adds `version: 2` and a random `id` in the same write that stores the
   layer's first v2 secret. Keep both lines; each v2 secret in the file is bound to
-  that `id`. A layer with only plain values stays `version: 1`.
+  that `id`. A layer that has never held a v2 secret stays `version: 1`; one that
+  has keeps `version: 2` and its `id` after its last secret is removed.
 - A v2 secret opens only where it was written: the same layer file (by file name),
-  scope and variable name. Copy it to another variable, scope, overlay or project
-  and it does not open. Renaming a layer file has the same effect; rename it back,
+  scope and variable name. Copy it to another variable, scope or layer, in this
+  project or another, and it does not open. Copying a whole layer file into a
+  project that uses the same key and the same file name is not prevented. Renaming a layer file has the same effect; rename it back,
   or set the secrets again.
 - Hack v4 does not read `version: 2` layers. Everyone who shares the project
   needs this version. See [Keys and formats](#keys-and-formats).
@@ -1380,8 +1382,8 @@ it cannot spell portably as `<unprintable-path>/.hack.secret.key`.
 | `env-key-tracked` | error | a file named `.hack.secret.key` is tracked by git at any depth |
 | `env-key-public-path` | error | a key copy sits directly in `public/`, `static/`, `dist/`, `build/`, `out/`, `www/`, `_site/`, `.next/` or `.output/`, at the project root or in a nested package such as `apps/web/public/` |
 
-The check also reports the key format: `v2`, `legacy`, or `legacy, not a generated
-key` for any other text. The length and entropy codes apply to legacy keys only.
+The check also reports the key format: `v2`, `legacy`, or `legacy text` for any
+other text. The length and entropy codes apply to legacy keys only.
 The format describes the text; it is not a measure of how random the key is.
 
 For a legacy key, Hack derives the AES-256-GCM key by hashing the key text with

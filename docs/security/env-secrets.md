@@ -45,14 +45,21 @@ AES-256-GCM(key, nonce, plaintext, associated data = context)
 - AES-256-GCM is kept. The project key is only HKDF input; each value has its own
   one-use key and nonce, so no key carries a growing number of random nonces.
 - `encode` length-prefixes each field. The layer id is 16 random bytes stored as
-  `id` in the layer file. The label is the file name between `hack.env.` and
-  `.yaml`, taken from the name of the file Hack read, never from text inside it.
+  `id` in the layer file. The label is the layer's role as Hack selected it: the
+  file name between `hack.env.` and `.yaml`, except that `hack.env.local.yaml`
+  is `default.local` as the machine-local base layer and `local` as the shared
+  overlay of that name. A file whose role changes stops opening.
 - The context is in both the derivation and the associated data. A value moved to
   another variable, scope, layer file or project does not open.
 - A layer with v2 values is `version: 2`, which Hack v4 refuses to parse, so a v4
   CLI cannot rewrite it and drop the `id`.
 - The generations do not mix: a v2 key opens only v2 values and a legacy key only
   v1 values. Inside a project there is no v2-to-v1 downgrade to accept.
+  A format-2 layer holds v2 values only; a legacy key neither reads nor writes
+  secrets in one.
+- Hack creates a key only when the project has none and no layer holds
+  ciphertext. With ciphertext present and no key, it refuses instead of leaving
+  the project's secrets under two keys.
 - Only `node:crypto` is used. There is no new dependency, no public-key step and
   no post-quantum label; none applies to symmetric encryption under a 256-bit key.
 

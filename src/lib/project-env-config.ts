@@ -233,13 +233,25 @@ export type ProjectEnvConfig = {
 };
 
 /**
- * The file-name label of a layer read from disk (`default`, `staging.local`),
- * bound into its v2 values. It is derived from the file name, never from text
- * inside the file, and is never serialized.
+ * The label of a layer read from disk (`default`, `staging`,
+ * `staging.local`), bound into its v2 values and never serialized.
+ *
+ * It is the layer's role as Hack selected it: the file name between
+ * `hack.env.` and `.yaml`, except for `hack.env.local.yaml`. That one name is
+ * the machine-local base layer in most projects and a shared overlay named
+ * `local` in a few (a tracked file, or one whose own text says so). The
+ * reader says which it selected: the local base is `default.local`, the same
+ * label as `hack.env.default.local.yaml`, and the overlay is `local`. A file
+ * that is reclassified therefore stops opening instead of delivering its
+ * values under another role. With no role given, that file gets no label.
  */
 const projectEnvLayerLabels = new WeakMap<ProjectEnvConfig, string>();
+const PROJECT_ENV_LOCAL_BASE_LABEL = `default.${PROJECT_ENV_LOCAL_SEGMENT}`;
 
-function projectEnvLayerLabelFromPath(path: string): string | null {
+function projectEnvLayerLabelFromPath(
+  path: string,
+  local: boolean | undefined
+): string | null {
   const name = basename(path);
   if (
     !(
@@ -253,14 +265,28 @@ function projectEnvLayerLabelFromPath(path: string): string | null {
     PROJECT_ENV_CONFIG_FILENAME_PREFIX.length,
     -PROJECT_ENV_CONFIG_FILENAME_SUFFIX.length
   );
-  return label.length > 0 ? label : null;
+  if (label.length === 0) {
+    return null;
+  }
+  if (label !== PROJECT_ENV_LOCAL_SEGMENT) {
+    return label;
+  }
+  if (local === undefined) {
+    return null;
+  }
+  return local ? PROJECT_ENV_LOCAL_BASE_LABEL : label;
 }
 
+/**
+ * `local` is the selected placement: true for a machine-local layer, false
+ * for a shared one. It only matters for `hack.env.local.yaml`.
+ */
 function labelProjectEnvLayer<T extends ProjectEnvConfig>(
   config: T,
-  path: string
+  path: string,
+  local?: boolean
 ): T {
-  const label = projectEnvLayerLabelFromPath(path);
+  const label = projectEnvLayerLabelFromPath(path, local);
   if (label !== null) {
     projectEnvLayerLabels.set(config, label);
   }
@@ -318,6 +344,43 @@ function projectEnvLayerForSecretWrite(
     version: PROJECT_ENV_CONFIG_VERSION_2,
     id: generateProjectEnvLayerId(),
   });
+}
+
+/**
+ * Whether any env layer file in this checkout holds an encrypted value. It
+ * reads the files as they are and opens nothing; a layer that cannot be read
+ * or parsed counts as holding none.
+ */
+async function projectHoldsEnvCiphertext(opts: {
+  readonly projectRoot: string;
+}): Promise<boolean> {
+  for (const directory of [HACK_PROJECT_DIR_PRIMARY, HACK_PROJECT_DIR_LEGACY]) {
+    const projectDir = resolve(opts.projectRoot, directory);
+    const names = await readdir(projectDir).catch(() => []);
+    for (const name of names) {
+      if (
+        !(
+          name.startsWith(PROJECT_ENV_CONFIG_FILENAME_PREFIX) &&
+          name.endsWith(PROJECT_ENV_CONFIG_FILENAME_SUFFIX)
+        )
+      ) {
+        continue;
+      }
+      const path = resolve(projectDir, name);
+      const text = await Bun.file(path)
+        .text()
+        .catch(() => null);
+      const read = parseProjectEnvConfigText({
+        path,
+        environment: "default",
+        text,
+      });
+      if (!read.parseError && hasSecretEntries({ config: read.config })) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /** Every secret in a layer with the context its v2 form is bound to. */
@@ -1384,6 +1447,8 @@ async function readProjectEnvConfigFile(opts: {
   readonly projectRoot: string;
   readonly path: string;
   readonly environment: string;
+  /** The placement this layer is selected with. */
+  readonly local: boolean;
   readonly strictRead?: boolean;
   /** Inherited layers replace the normal read with their fail-closed one. */
   readonly readText?: (path: string) => Promise<string | null>;
@@ -1395,6 +1460,7 @@ async function readProjectEnvConfigFile(opts: {
     path: opts.path,
     environment: opts.environment,
     text,
+    local: opts.local,
   });
 }
 
@@ -1402,6 +1468,12 @@ export function parseProjectEnvConfigText(opts: {
   readonly path: string;
   readonly environment: string;
   readonly text: string | null;
+  /**
+   * The placement this layer was selected with: true for machine-local,
+   * false for shared. Readers that open or write v2 secrets pass it; it
+   * decides the role of `hack.env.local.yaml`.
+   */
+  readonly local?: boolean;
 }): ProjectEnvConfigReadResult {
   const text = opts.text;
   if (text === null) {
@@ -1410,7 +1482,8 @@ export function parseProjectEnvConfigText(opts: {
       exists: false,
       config: labelProjectEnvLayer(
         defaultProjectEnvConfig({ environment: opts.environment }),
-        opts.path
+        opts.path,
+        opts.local
       ),
     };
   }
@@ -1443,7 +1516,7 @@ export function parseProjectEnvConfigText(opts: {
   return {
     path: opts.path,
     exists: true,
-    config: labelProjectEnvLayer(parsedConfig.config, opts.path),
+    config: labelProjectEnvLayer(parsedConfig.config, opts.path, opts.local),
   };
 }
 
@@ -1652,6 +1725,7 @@ async function readProjectEnvLayers(opts: {
     strictRead: opts.strictRead,
     path: selection.defaultPath,
     environment: "default",
+    local: false,
   });
   const overlayRead =
     selection.overlayPath === null
@@ -1661,12 +1735,14 @@ async function readProjectEnvLayers(opts: {
           strictRead: opts.strictRead,
           path: selection.overlayPath,
           environment: selection.effectiveEnv ?? "default",
+          local: false,
         });
   const localDefaultRead = await readProjectEnvConfigFile({
     projectRoot: opts.projectRoot,
     strictRead: opts.strictRead,
     path: selection.localDefaultPath,
     environment: "default",
+    local: true,
   });
   const localOverlayRead =
     selection.localOverlayPath === null
@@ -1676,6 +1752,7 @@ async function readProjectEnvLayers(opts: {
           strictRead: opts.strictRead,
           path: selection.localOverlayPath,
           environment: selection.effectiveEnv ?? "default",
+          local: true,
         });
 
   const primaryDir = await resolvePrimaryLocalProjectDir(opts);
@@ -1698,6 +1775,7 @@ async function readProjectEnvLayers(opts: {
         readText: readPrimaryLocalFile,
         path: primaryDefaultPath,
         environment: "default",
+        local: true,
       })
     );
     if (selection.effectiveEnv !== null) {
@@ -1716,6 +1794,7 @@ async function readProjectEnvLayers(opts: {
           readText: readPrimaryLocalFile,
           path: primaryOverlayPath,
           environment: selection.effectiveEnv,
+          local: true,
         })
       );
     }
@@ -2474,6 +2553,8 @@ async function readNativeEnvLayer(opts: {
   readonly projectRoot: string;
   readonly filename: string;
   readonly environment: string;
+  /** The placement this layer is selected with. */
+  readonly local: boolean;
   readonly signal?: AbortSignal;
   readonly onAcquired?: NativeEnvAcquisitionObserver;
   readonly inputOwner?: ExplicitManagedEnvInputOwner;
@@ -2490,10 +2571,11 @@ async function readNativeEnvLayer(opts: {
   if (bytes === undefined) {
     return null;
   }
-  // The file name is the layer's label; v2 values are bound to it.
+  // v2 values are bound to the layer's label: its file name and placement.
   return labelProjectEnvLayer(
     parseNativeEnvLayer({ bytes, environment: opts.environment }),
-    opts.filename
+    opts.filename,
+    opts.local
   );
 }
 
@@ -2545,13 +2627,16 @@ async function readNativeLocalBase(opts: {
       ? null
       : labelProjectEnvLayer(
           parseNativeEnvLayer({ bytes, environment: "default" }),
-          "hack.env.local.yaml"
+          "hack.env.local.yaml",
+          // Returned only as the machine-local base layer.
+          true
         );
   if (tracked ?? local?.environment === "local") {
     return await readNativeEnvLayer({
       ...opts,
       filename: "hack.env.default.local.yaml",
       environment: "default",
+      local: true,
     });
   }
   return local;
@@ -2613,6 +2698,7 @@ async function readNativeProjectEnvSelection(
           : resolveProjectEnvConfigPath({ projectDir, envName })
       ),
       environment: envName ?? "default",
+      local,
       signal: opts.signal,
       onAcquired,
       inputOwner,
@@ -3541,6 +3627,8 @@ async function readProjectEnvLayerForMutation(opts: {
   readonly projectRoot: string;
   readonly path: string;
   readonly environment: string;
+  /** The placement the layer is being written with. */
+  readonly local?: boolean;
   readonly noFollow?: boolean;
   readonly maxBytes?: number;
 }): Promise<{
@@ -3563,6 +3651,7 @@ async function readProjectEnvLayerForMutation(opts: {
     path: opts.path,
     environment: opts.environment,
     text,
+    local: opts.local,
   });
   if (read.parseError) {
     throw new ClosedCliError(
@@ -3684,6 +3773,7 @@ async function protectionKey(
       projectRoot: opts.projectRoot,
       path: layer.filePath,
       environment: layer.environment ?? "default",
+      local: layer.local,
     });
     ciphertexts.push(...projectEnvLayerSecrets(read.config));
     for (const [scope, entries] of Object.entries(read.config.values)) {
@@ -3762,6 +3852,7 @@ export async function protectProjectEnvEntries(
           projectRoot: opts.projectRoot,
           path: layer.filePath,
           environment: layer.environment ?? "default",
+          local: layer.local,
         });
         const selected = plaintextEntries({
           config: read.config,
@@ -3853,6 +3944,10 @@ export function projectEnvLayerFits(opts: {
   // The caller reports parse errors from the original layer.
   if (parseError) {
     return true;
+  }
+  // The label is not written to the file, so any label gives the same size.
+  if (!projectEnvLayerLabels.has(config)) {
+    projectEnvLayerLabels.set(config, PROJECT_ENV_LOCAL_BASE_LABEL);
   }
   // AES-GCM ciphertext and its YAML representation depend on length, not
   // the project key. The temporary key only exists in memory for this check.
@@ -3974,6 +4069,7 @@ async function mutateLockedProjectEnvLayer(
     projectRoot: opts.projectRoot,
     path: filePath,
     environment: opts.envName ?? "default",
+    local: opts.local === true,
     noFollow: opts.expected !== undefined,
     maxBytes: opts.maxBytes,
   });
@@ -4423,6 +4519,8 @@ async function readProjectEnvHydrationLayer(opts: {
     path: opts.filePath,
     environment: opts.environment,
     text,
+    // Hydration only writes machine-local layers.
+    local: true,
   });
   if (read.parseError !== undefined) {
     throw opts.refuse("unreadable_layer");
@@ -4975,6 +5073,7 @@ function projectEnvLayerKeyReport(opts: {
     path: opts.path,
     environment: "default",
     text: opts.text,
+    local: opts.local,
   });
   if (read.parseError !== undefined) {
     return "unparsed";
@@ -6540,6 +6639,12 @@ async function ensureProjectEnvSecretKeyUnlocked(opts: {
     };
   }
 
+  // A new key cannot open what another key encrypted. With ciphertext already
+  // in a layer, the project has a key somewhere; creating a second one would
+  // leave its secrets under two keys.
+  if (await projectHoldsEnvCiphertext({ projectRoot: opts.projectRoot })) {
+    throw new ProjectEnvKeyMissingError(missingProjectEnvKeyHint());
+  }
   // The first key of a project is a v2 key. Its layers become format 2 as
   // they receive secrets, and v4 CLIs refuse those layers.
   const keyText =
@@ -6822,6 +6927,12 @@ function encryptProjectEnvValue(opts: {
       context: opts.context,
     });
   }
+  if (opts.context !== null) {
+    // A context exists only for a format-2 layer, which holds v2 values only.
+    throw new ClosedCliError(
+      `Refusing to store a secret: this env layer is format 2 (it has an "id"), which needs a v2 project env key, and the key in use is a legacy key. Restore the project's v2 ${PROJECT_ENV_KEY_FILENAME} and retry; nothing was written.`
+    );
+  }
   const iv = randomBytes(PROJECT_ENV_IV_BYTES);
   const key = deriveProjectEnvKey({ keyText: opts.keyText });
   const cipher = createCipheriv(PROJECT_ENV_ALGORITHM, key, iv, {
@@ -6870,6 +6981,10 @@ function decryptProjectEnvValue(opts: {
       context: opts.context,
       maxCiphertextBytes: PROJECT_ENV_CIPHERTEXT_LIMIT,
     });
+  }
+  if (opts.context !== null) {
+    // A format-2 layer never holds v1 values, whatever their ciphertext says.
+    throw invalidSecureEnvValueError();
   }
   const parts = opts.ciphertext.split(":");
   const [prefix, ivText, tagText, ciphertextText] = parts;
@@ -11965,9 +12080,11 @@ function migratedSecretLayer(opts: {
   readonly environment: string;
   readonly keyText: string | null;
 }): ProjectEnvConfig {
+  // Migrated secrets go to shared layers.
   const layer = labelProjectEnvLayer(
     defaultProjectEnvConfig({ environment: opts.environment }),
-    opts.path
+    opts.path,
+    false
   );
   return opts.keyText === null
     ? layer

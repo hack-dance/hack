@@ -112,7 +112,7 @@ describe("env key doctor diagnostic", () => {
       [
         "a typed passphrase that is long enough to pass the length check",
         "legacy-typed",
-        "key format: legacy, not a generated key",
+        "key format: legacy text",
       ],
     ] as const) {
       const root = await tempProject();
@@ -127,6 +127,40 @@ describe("env key doctor diagnostic", () => {
     const root = await tempProject();
     await writeKey({ path: join(root, KEY_FILE), text: v2, mode: 0o600 });
     expect(codes(await inspect(root))).toEqual(["env-key-ok"]);
+  });
+
+  test("the reported format follows key discovery: an empty file is skipped, a refused one stops it", async () => {
+    const root = await tempProject();
+    const shared = join(root, "shared.key");
+    const v2 = `hack-env-key-v2:${generatedKey()}`;
+    await writeKey({ path: shared, text: v2, mode: 0o600 });
+    const candidates = [
+      localCandidate(root),
+      { role: "shared" as const, path: shared },
+    ];
+    // An empty checkout key is skipped, so the shared key is the one in use.
+    await writeKey({ path: join(root, KEY_FILE), text: "\n", mode: 0o600 });
+    expect((await inspect(root, { candidates })).keyFormat).toBe("v2");
+    // A symlinked checkout key is refused, and discovery does not fall
+    // through to the shared key.
+    await rm(join(root, KEY_FILE));
+    await symlink(shared, join(root, KEY_FILE));
+    expect((await inspect(root, { candidates })).keyFormat).toBeNull();
+    // A usable checkout key wins over the shared one and over the variable.
+    await rm(join(root, KEY_FILE));
+    await writeKey({
+      path: join(root, KEY_FILE),
+      text: generatedKey(),
+      mode: 0o600,
+    });
+    expect(
+      (
+        await inspect(root, {
+          candidates,
+          env: { HACK_ENV_SECRET_KEY: v2 },
+        })
+      ).keyFormat
+    ).toBe("legacy");
   });
 
   test("a malformed v2 key is an error and reports no format", async () => {

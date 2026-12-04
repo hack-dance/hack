@@ -298,7 +298,11 @@ async function inspectCandidate(opts: {
 }): Promise<{
   readonly present: boolean;
   readonly findings: readonly EnvKeyFinding[];
-  /** Set only when the key text was read. */
+  /**
+   * What key discovery does at this candidate: undefined when it moves on
+   * (absent or empty file), null when it stops without a usable key (a
+   * refused, unreadable or malformed file), else the format of the key it uses.
+   */
   readonly keyFormat?: EnvKeyFormat | null;
 }> {
   const { role, path } = opts.candidate;
@@ -313,7 +317,7 @@ async function inspectCandidate(opts: {
   try {
     stats = await lstatOrNull(path);
   } catch {
-    return { present: true, findings: [unreadable] };
+    return { present: true, findings: [unreadable], keyFormat: null };
   }
   if (!stats) {
     return { present: false, findings: [] };
@@ -321,6 +325,7 @@ async function inspectCandidate(opts: {
   if (stats.isSymbolicLink()) {
     return {
       present: true,
+      keyFormat: null,
       findings: [
         {
           code: "env-key-symlink",
@@ -338,6 +343,7 @@ async function inspectCandidate(opts: {
   if (!stats.isFile()) {
     return {
       present: true,
+      keyFormat: null,
       findings: [
         {
           code: "env-key-not-regular",
@@ -378,7 +384,7 @@ async function inspectCandidate(opts: {
     });
   } catch {
     findings.push(unreadable);
-    return { present: true, findings };
+    return { present: true, findings, keyFormat: null };
   }
   // Empty or whitespace-only files are skipped by key resolution.
   const strength =
@@ -405,7 +411,8 @@ async function inspectCandidate(opts: {
   return {
     present: true,
     findings,
-    keyFormat: keyText === null ? null : envKeyFormat(keyText),
+    // An empty file is skipped by key discovery, like an absent one.
+    ...(keyText === null ? {} : { keyFormat: envKeyFormat(keyText) }),
   };
 }
 
@@ -658,11 +665,17 @@ export async function inspectProjectEnvKey(
     ...(await inspectPublicArtifactCopies({ projectRoot: opts.projectRoot }))
   );
 
+  // The variable is the last key source, used when no file supplied a key.
+  if (keyFormat === undefined) {
+    const envKey = opts.env[ENV_KEY_ENV_NAME]?.trim() ?? "";
+    if (envKey.length > 0) {
+      keyFormat = envKeyFormat(envKey);
+    }
+  }
   if (!anyPresent) {
     const envKey = opts.env[ENV_KEY_ENV_NAME]?.trim() ?? "";
     if (envKey.length > 0) {
       anyPresent = true;
-      keyFormat = envKeyFormat(envKey);
       const strength = classifyEnvKeyText(envKey);
       if (strength) {
         findings.push({
@@ -804,7 +817,7 @@ const KEY_FORMAT_SUMMARY: Record<EnvKeyFormat, string> = {
   legacy:
     "key format: legacy (secrets use the v1 envelope, which is not bound to where a value lives)",
   "legacy-typed":
-    "key format: legacy, not a generated key (secrets use the v1 envelope; the key is only as strong as its text)",
+    "key format: legacy text (secrets use the v1 envelope; the key is only as strong as its text)",
 };
 
 /** Value-free human summary of an inspection; Doctor never applies the suggestions. */

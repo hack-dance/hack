@@ -877,3 +877,151 @@ test("the v4 migration can ask for a legacy key; every other first key is v2", a
   });
   expect(projectEnvKeyFormat(v2.keyText)).toBe("v2");
 });
+
+// --- Review regressions ---------------------------------------------------
+
+test("the exported v2 functions refuse a key without the exact prefix, and overlong salt or tag text", () => {
+  const keyText = generateProjectEnvV2KeyText();
+  const sealed = encryptProjectEnvValueV2({
+    plaintext: FIRST_VALUE,
+    keyText,
+    context: context(),
+  });
+  const payload = keyText.slice(PROJECT_ENV_V2_KEY_PREFIX.length);
+  for (const wrongPrefix of [
+    `${"x".repeat(PROJECT_ENV_V2_KEY_PREFIX.length)}${payload}`,
+    `hack-env-key-v3:${payload}`,
+    payload,
+  ]) {
+    expect(() =>
+      encryptProjectEnvValueV2({
+        plaintext: FIRST_VALUE,
+        keyText: wrongPrefix,
+        context: context(),
+      })
+    ).toThrow(ProjectEnvKeyFormatError);
+    expect(() =>
+      decryptProjectEnvValueV2({
+        ciphertext: sealed,
+        keyText: wrongPrefix,
+        context: context(),
+        maxCiphertextBytes: LIMIT,
+      })
+    ).toThrow(ProjectEnvKeyFormatError);
+  }
+  const [prefix = "", salt = "", tag = "", body = ""] = sealed.split(":");
+  const long = Buffer.alloc(3 * 1024 * 1024, 1).toString("base64");
+  for (const broken of [
+    `${prefix}:${long}:${tag}:${body}`,
+    `${prefix}:${salt}:${long}:${body}`,
+  ]) {
+    expect(opens(broken, keyText, context())).toBeNull();
+  }
+});
+
+test("hack.env.local.yaml is bound to the role it was selected with", async () => {
+  // Outside git, this file is the machine-local base layer unless its own
+  // text names the overlay `local`. Changing that text must not move its
+  // secrets to the other role.
+  const project = await createProject();
+  // A shared base layer, so both selections below have something to resolve.
+  await setSecret(project, { key: "PLAIN", value: "visible", secret: false });
+  await hydrateProjectEnvLocalLayer({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    scope: "global",
+    entries: new Map([["DB_PASS", FIRST_VALUE]]),
+    secret: true,
+  });
+  const localPath = resolveProjectEnvLocalConfigPath({
+    projectDir: project.projectDir,
+    envName: null,
+  });
+  expect(localPath.endsWith("hack.env.local.yaml")).toBe(true);
+  expect((await resolved(project)).globalEnv.DB_PASS).toBe(FIRST_VALUE);
+  const original = await readFile(localPath, "utf8");
+  const layer = await readLayer(localPath);
+  expect(layer.environment).toBe("default");
+
+  await writeFile(
+    localPath,
+    YAML.stringify({ ...layer, environment: "local" }, null, 2)
+  );
+  // Now the shared overlay `local`: the value is not delivered to the base
+  // selection, and selecting the overlay does not open it.
+  expect((await resolved(project)).globalEnv.DB_PASS).toBeUndefined();
+  await expect(resolved(project, "local")).rejects.toThrow(INVALID);
+
+  await writeFile(localPath, original);
+  expect((await resolved(project)).globalEnv.DB_PASS).toBe(FIRST_VALUE);
+});
+
+test("layer format and key format must agree in both directions", async () => {
+  const v2Key = generateProjectEnvV2KeyText();
+  const project = await createProject(v2Key);
+  await setSecret(project, { key: "API_TOKEN", value: FIRST_VALUE });
+  await setSecret(project, { key: "PLAIN", value: "visible", secret: false });
+  await unsetProjectEnvValue({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: null,
+    scope: "global",
+    key: "API_TOKEN",
+  });
+  const path = basePath(project);
+  const emptied = await readLayer(path);
+  expect(emptied.version).toBe(2);
+
+  // A legacy key cannot write a v1 value into the format-2 layer.
+  const legacyKey = randomBytes(32).toString("base64url");
+  await writeFile(project.keyFile, `${legacyKey}\n`, { mode: 0o600 });
+  const bytes = await readFile(path);
+  let message = "";
+  try {
+    await setSecret(project, { key: "SECOND", value: OTHER });
+  } catch (error) {
+    message = (error as Error).message;
+  }
+  expect(message).toContain("this env layer is format 2");
+  expect(message).not.toContain(legacyKey);
+  expect((await readFile(path)).equals(bytes)).toBe(true);
+
+  // An authentic v1 value planted in the format-2 layer does not open under
+  // the legacy key that sealed it.
+  emptied.values.global = {
+    ...emptied.values.global,
+    PLANTED: { secure: sealV1(legacyKey, OTHER) },
+  };
+  await writeFile(path, YAML.stringify(emptied, null, 2));
+  await expect(resolved(project)).rejects.toThrow(INVALID);
+});
+
+test("no key is created while a layer already holds ciphertext", async () => {
+  const project = await createProject();
+  await setSecret(project, {
+    key: "STAGING_TOKEN",
+    value: FIRST_VALUE,
+    envName: "staging",
+  });
+  const stagingBytes = await readFile(basePath(project, "staging"));
+  // The key is lost; the staging layer still holds its ciphertext.
+  await rm(project.keyFile);
+  let caught: unknown;
+  try {
+    // Another, empty layer: the target itself gives no reason to refuse.
+    await setSecret(project, { key: "API_TOKEN", value: OTHER });
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(Error);
+  expect((caught as { code?: string }).code).toBe("E_ENV_KEY_MISSING");
+  expect(await Bun.file(project.keyFile).exists()).toBe(false);
+  expect(await Bun.file(basePath(project)).exists()).toBe(false);
+  expect(
+    (await readFile(basePath(project, "staging"))).equals(stagingBytes)
+  ).toBe(true);
+  await expect(
+    ensureProjectEnvSecretKey({ projectRoot: project.projectRoot })
+  ).rejects.toThrow("already has encrypted env values");
+});

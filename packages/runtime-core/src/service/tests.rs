@@ -1363,3 +1363,199 @@ fn runtime_admit_images_rpc_evaluates_batches_and_bounds() {
         assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
     });
 }
+
+#[test]
+fn retire_best_effort_retires_live_service_and_is_noop_when_absent() {
+    within(move || {
+        let root = Root::new();
+        // Absent service: no-op and creates no directory.
+        retire_best_effort(&root.0, Duration::from_millis(200));
+        assert!(!paths(&root.0).dir.exists());
+
+        // Live service: cleanly retired and socket removed.
+        let (handle, _) = spawn(&root.0, Duration::from_secs(30));
+        assert!(paths(&root.0).socket.exists());
+        retire_best_effort(&root.0, Duration::from_millis(500));
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+        assert!(!paths(&root.0).socket.exists());
+    });
+}
+
+#[test]
+fn expanded_read_only_control_plane_ops_execute_with_candidate_and_enforce_bounds() {
+    within(move || {
+        let home = Root::new();
+        let project = Root::new();
+        let compose_dir = project.0.join(".hack");
+        std::fs::create_dir_all(&compose_dir).unwrap();
+        let compose_body = "services:\n  web:\n    image: alpine:3.20\n";
+        std::fs::write(compose_dir.join("docker-compose.yml"), compose_body).unwrap();
+
+        let candidate = crate::Candidate::discover(&home.0).unwrap();
+        let state_root = candidate.state_root.clone();
+        let (reader, writer) = pipe();
+        let options = Options {
+            idle: Duration::from_secs(30),
+            drain: DEFAULT_DRAIN,
+            signals: false,
+            hold_idle: None,
+            release_wait: None,
+            retrying: None,
+        };
+        let handle = std::thread::spawn(move || serve_candidate(candidate, options, Some(writer)));
+        let mut line = String::new();
+        std::io::BufReader::new(reader)
+            .read_line(&mut line)
+            .unwrap();
+        let ready: Value = serde_json::from_str(&line).unwrap();
+        assert!(ready.get("listening").is_some(), "{ready}");
+
+        // 1. runtime.setup_inspect
+        let setup = call(&state_root, "runtime.setup_inspect", json!({})).unwrap();
+        assert_eq!(setup["ok"], true, "{setup}");
+        assert!(setup["value"]["installation_state"].is_string());
+
+        // 2. runtime.managed_hostname_authority (uninitialized home reports provider_state)
+        let authority = call(&state_root, "runtime.managed_hostname_authority", json!({})).unwrap();
+        assert_eq!(authority["ok"], false, "{authority}");
+        assert_eq!(authority["error"]["code"], "provider_state", "{authority}");
+
+        // 3. runtime.check_project_share
+        let share = call(
+            &state_root,
+            "runtime.check_project_share",
+            json!({
+                "project_share": project.0.to_str().unwrap(),
+                "unfiltered_source": true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(share["ok"], true, "{share}");
+
+        // 4. project.source_size
+        let size = call(
+            &state_root,
+            "project.source_size",
+            json!({
+                "project": project.0.to_str().unwrap(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(size["ok"], true, "{size}");
+        assert!(size["value"]["total_bytes"].as_u64().is_some());
+
+        // 5. project.plan (plain and normalized)
+        let planned = call(
+            &state_root,
+            "project.plan",
+            json!({
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+            }),
+        )
+        .unwrap();
+        assert_eq!(planned["ok"], true, "{planned}");
+        let original_sha = planned["value"]["plan"]["compose_sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let namespace = planned["value"]["plan"]["namespace"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let normalized_path = project.0.join("normalized.json");
+        std::fs::write(&normalized_path, compose_body).unwrap();
+        let planned_norm = call(
+            &state_root,
+            "project.plan",
+            json!({
+                "project": project.0.to_str().unwrap(),
+                "file": ".hack/docker-compose.yml",
+                "normalized_file": normalized_path.to_str().unwrap(),
+                "expect_original": original_sha,
+                "expect_namespace": namespace,
+            }),
+        )
+        .unwrap();
+        assert_eq!(planned_norm["ok"], true, "{planned_norm}");
+        assert_eq!(
+            planned_norm["value"]["plan"]["namespace"],
+            planned["value"]["plan"]["namespace"]
+        );
+
+        // 6. graph.inspect and 7. graph.foreground_owner on an unreserved run id
+        let run_id = "a".repeat(32);
+        let inspected = call(&state_root, "graph.inspect", json!({ "run_id": run_id })).unwrap();
+        assert!(inspected["ok"].is_boolean(), "{inspected}");
+        #[cfg(target_os = "macos")]
+        {
+            let owner = call(
+                &state_root,
+                "graph.foreground_owner",
+                json!({ "run_id": run_id }),
+            )
+            .unwrap();
+            assert!(owner["ok"].is_boolean(), "{owner}");
+        }
+
+        // Reuse a single session across multiple calls and verify strict protocol bounds.
+        let mut stream = connect(&state_root);
+        let greeting = hello(&mut stream);
+        let op_names: Vec<&str> = greeting["result"]["ops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["name"].as_str())
+            .collect();
+        for expected in [
+            "runtime.setup_inspect",
+            "runtime.check_project_share",
+            "runtime.managed_hostname_authority",
+            "graph.inspect",
+            "graph.foreground_owner",
+            "project.plan",
+            "project.source_size",
+        ] {
+            assert!(op_names.contains(&expected), "missing op {expected}");
+        }
+        for (op, args) in [
+            ("runtime.setup_inspect", json!({ "quiescence": true })),
+            ("runtime.setup_inspect", json!({ "unknown": true })),
+            (
+                "runtime.check_project_share",
+                json!({ "project_share": "relative/path", "unfiltered_source": true }),
+            ),
+            (
+                "runtime.check_project_share",
+                json!({ "project_share": project.0.to_str().unwrap(), "unfiltered_source": false }),
+            ),
+            ("runtime.managed_hostname_authority", json!({ "extra": 1 })),
+            (
+                "project.plan",
+                json!({ "project": "relative/path", "file": "docker-compose.yml" }),
+            ),
+            (
+                "project.plan",
+                json!({
+                    "project": project.0.to_str().unwrap(),
+                    "file": ".hack/docker-compose.yml",
+                    "normalized_file": normalized_path.to_str().unwrap()
+                }),
+            ),
+            ("project.source_size", json!({ "project": "relative/path" })),
+            ("graph.inspect", json!({ "run_id": "invalid" })),
+            ("graph.foreground_owner", json!({ "run_id": "invalid" })),
+        ] {
+            let reply = ask(
+                &mut stream,
+                json!({ "v": 1, "id": "bound", "op": op, "args": args }),
+            );
+            assert_eq!(code(&reply), "E_BAD_REQUEST", "{op} with {args}: {reply}");
+        }
+
+        drop(stream);
+        call(&state_root, "service.retire", json!({})).unwrap();
+        assert_eq!(handle.join().unwrap().unwrap(), Outcome::Retired);
+    });
+}

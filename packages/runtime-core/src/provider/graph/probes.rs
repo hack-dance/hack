@@ -517,7 +517,10 @@ mod observation_clock_tests {
         probe.start_interval_argv = true;
         let current = probe.launch_arguments().unwrap();
         assert_eq!(current.len(), 10);
-        assert_eq!(current[8], "250");
+        assert_eq!(
+            current[8],
+            crate::provider::http_probe::DEFAULT_START_INTERVAL_MS.to_string()
+        );
         assert_eq!(current[9], "route");
         // An earlier binary cannot be given a declared start interval.
         probe.start_interval_argv = false;

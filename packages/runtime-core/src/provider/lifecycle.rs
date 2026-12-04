@@ -3161,6 +3161,9 @@ pub fn down(candidate: &Candidate, on_live: LiveRuns) -> Result<RuntimeStatus, C
             INTERRUPTED_OWNER_WAIT,
         );
     }
+    if result.is_ok() {
+        crate::service::retire_best_effort(&candidate.state_root, Duration::from_millis(500));
+    }
     result
 }
 

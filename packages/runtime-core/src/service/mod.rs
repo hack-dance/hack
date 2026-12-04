@@ -2,8 +2,11 @@
 //! clients. The design model is `tests/models/tla/runtime-service`; this module
 //! implements its `TakeLock`, `LoseRace`, `Bind`, `IdleExit`, `Retire` and
 //! `ExitDrained` actions. It serves `hello`, `service.status`, `service.retire`,
-//! and read-only/pure runtime and graph queries (`runtime.status`,
-//! `runtime.admit_images`, `graph.status`, `graph.observe`, `graph.owner_status`).
+//! and read-only/pure runtime, graph, and project queries (`runtime.status`,
+//! `runtime.admit_images`, `runtime.setup_inspect`, `runtime.check_project_share`,
+//! `runtime.managed_hostname_authority`, `graph.status`, `graph.observe`,
+//! `graph.owner_status`, `graph.inspect`, `graph.foreground_owner`,
+//! `project.plan`, `project.source_size`).
 //!
 //! Ownership: the process holding both exclusive `flock`s, on the private
 //! directory `run/service/` and on `service.lock` (see `Ownership`), is the only
@@ -93,6 +96,13 @@ const OPS: &[&str] = &[
     "graph.status",
     "graph.observe",
     "graph.owner_status",
+    "runtime.setup_inspect",
+    "runtime.check_project_share",
+    "runtime.managed_hostname_authority",
+    "graph.inspect",
+    "graph.foreground_owner",
+    "project.plan",
+    "project.source_size",
 ];
 /// With the test-only hooks: `test.hold` keeps a request in progress (to make a
 /// drain run out of time) and `test.env` names the service's environment.
@@ -106,6 +116,13 @@ const OPS: &[&str] = &[
     "graph.status",
     "graph.observe",
     "graph.owner_status",
+    "runtime.setup_inspect",
+    "runtime.check_project_share",
+    "runtime.managed_hostname_authority",
+    "graph.inspect",
+    "graph.foreground_owner",
+    "project.plan",
+    "project.source_size",
     "test.hold",
     "test.env",
 ];
@@ -133,6 +150,20 @@ pub fn paths(state_root: &Path) -> Paths {
         record: dir.join("service.json"),
         dir,
     }
+}
+
+/// Best-effort retire of any live runtime service serving `state_root`.
+/// Never creates state and ignores absence, timeout, or transport errors.
+pub fn retire_best_effort(state_root: &Path, timeout: Duration) {
+    let paths = paths(state_root);
+    if !paths
+        .socket
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_socket())
+    {
+        return;
+    }
+    let _ = client::call_within(state_root, "service.retire", json!({}), timeout);
 }
 
 pub struct Options {
@@ -1408,6 +1439,37 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
                 Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
             }
         }
+        "runtime.setup_inspect" => setup_inspect_rpc(shared, &request.args),
+        "runtime.check_project_share" => check_project_share_rpc(shared, &request.args),
+        "runtime.managed_hostname_authority" => {
+            parse_empty_args(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            encode_result(crate::provider::hostname_authority::managed::inspect(
+                candidate,
+            ))
+        }
+        "graph.inspect" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            encode_result(crate::provider::graph::inspect_with_startup_wait(
+                candidate, run_id, false,
+            ))
+        }
+        "graph.foreground_owner" => {
+            let run_id = parse_run_id(&request.args)?;
+            let candidate = require_candidate(shared)?;
+            #[cfg(target_os = "macos")]
+            {
+                encode_result(crate::provider::graph::foreground_owner(candidate, run_id))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (candidate, run_id);
+                Err(("E_UNSUPPORTED_HOST", "This graph operation requires macOS."))
+            }
+        }
+        "project.plan" => project_plan_rpc(shared, &request.args),
+        "project.source_size" => project_source_size_rpc(shared, &request.args),
         #[cfg(feature = "service-test-hooks")]
         "test.hold" => {
             std::thread::sleep(TEST_HOLD);
@@ -1428,6 +1490,298 @@ fn answer(shared: &Shared, greeted: &mut bool, request: &Request) -> Result<Valu
         }
         _ => Err(("E_UNKNOWN_OP", "Unknown operation.")),
     }
+}
+
+const RPC_PATH_LIMIT: usize = 4096;
+const RPC_BRIDGE_DEMAND_LIMIT: usize = 16 * 1024;
+const RPC_NORMALIZED_FILE_LIMIT: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+fn parse_empty_args(args: &Value) -> Result<(), Refusal> {
+    if args.is_null() {
+        return Ok(());
+    }
+    serde_json::from_value::<EmptyArgs>(args.clone())
+        .map(|_| ())
+        .map_err(|_| ("E_BAD_REQUEST", "Operation accepts no arguments."))
+}
+
+fn validate_path_arg(value: &str, require_absolute: bool) -> Result<&Path, Refusal> {
+    if value.is_empty() || value.len() > RPC_PATH_LIMIT || value.as_bytes().contains(&0) {
+        return Err(("E_BAD_REQUEST", "Path argument is empty or out of bounds."));
+    }
+    let path = Path::new(value);
+    if require_absolute && !path.is_absolute() {
+        return Err(("E_BAD_REQUEST", "Path argument must be absolute."));
+    }
+    Ok(path)
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupInspectArgs {
+    #[serde(default)]
+    quiescence: bool,
+}
+
+fn setup_inspect_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed = if args.is_null() {
+        SetupInspectArgs { quiescence: false }
+    } else {
+        serde_json::from_value::<SetupInspectArgs>(args.clone()).map_err(|_| {
+            (
+                "E_BAD_REQUEST",
+                "runtime.setup_inspect accepts only an optional boolean quiescence flag.",
+            )
+        })?
+    };
+    let candidate = require_candidate(shared)?;
+    if candidate.channel == "installed-candidate" {
+        if parsed.quiescence {
+            encode_result(crate::provider::setup::inspect_home_quiescence(
+                &candidate.checkout,
+            ))
+        } else {
+            encode_result(crate::provider::setup::inspect_home(&candidate.checkout))
+        }
+    } else if parsed.quiescence {
+        Err((
+            "E_BAD_REQUEST",
+            "runtime.setup_inspect quiescence requires an installed candidate.",
+        ))
+    } else {
+        encode_result(crate::provider::setup::inspect_candidate(candidate))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckProjectShareArgs {
+    project_share: String,
+    unfiltered_source: bool,
+    #[serde(default)]
+    bridge_demand: Option<Value>,
+}
+
+fn check_project_share_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: CheckProjectShareArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "runtime.check_project_share requires project_share, unfiltered_source, and optional bridge_demand.",
+        )
+    })?;
+    if !parsed.unfiltered_source {
+        return Err((
+            "E_BAD_REQUEST",
+            "runtime.check_project_share requires unfiltered_source=true.",
+        ));
+    }
+    let project = validate_path_arg(&parsed.project_share, true)?;
+    let bridges = match parsed.bridge_demand {
+        None => None,
+        Some(value) => {
+            let encoded = serde_json::to_string(&value).map_err(|_| {
+                (
+                    "E_BAD_REQUEST",
+                    "runtime.check_project_share bridge_demand could not be encoded.",
+                )
+            })?;
+            if encoded.len() > RPC_BRIDGE_DEMAND_LIMIT {
+                return Err((
+                    "E_BAD_REQUEST",
+                    "runtime.check_project_share bridge_demand exceeds its input bound.",
+                ));
+            }
+            match serde_json::from_value::<crate::provider::graph::BridgeDemand>(value) {
+                Ok(demand) => Some(demand),
+                Err(_) => {
+                    return encode_result::<()>(Err(CandidateError::new(
+                        "invalid_arguments",
+                        "Invalid project bridge demand.",
+                    )));
+                }
+            }
+        }
+    };
+    let candidate = require_candidate(shared)?;
+    let share = match crate::provider::ProjectShareIntent::approve(project, true) {
+        Ok(share) => share,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::provider::check_project_share_with_bridges(
+        candidate,
+        &share,
+        bridges.as_ref(),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectPlanArgs {
+    project: String,
+    file: String,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    profiles: Vec<String>,
+    #[serde(default)]
+    start_managed_services: Vec<String>,
+    #[serde(default)]
+    normalized_file: Option<String>,
+    #[serde(default)]
+    expect_original: Option<String>,
+    #[serde(default)]
+    expect_namespace: Option<String>,
+}
+
+fn load_normalized_file(path: &Path) -> Result<Vec<u8>, CandidateError> {
+    let invalid = || {
+        CandidateError::new(
+            "normalized_cli_input",
+            "Normalized input requires --normalized-file, --expect-original and --expect-namespace together; only project plan/capture/publish-source/verify-source and fresh graph run/serve support it. Public input must be a bounded, unchanged regular file; values omitted.",
+        )
+    };
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let before = file.metadata().map_err(|_| invalid())?;
+    if !before.is_file()
+        || before.nlink() != 1
+        || before.len() == 0
+        || before.len() > RPC_NORMALIZED_FILE_LIMIT as u64
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take((RPC_NORMALIZED_FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid())?;
+    let after = file.metadata().map_err(|_| invalid())?;
+    if bytes.len() as u64 != before.len()
+        || after.len() != before.len()
+        || after.mtime() != before.mtime()
+        || after.mtime_nsec() != before.mtime_nsec()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
+fn project_plan_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: ProjectPlanArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "project.plan requires project and file with optional bounded review fields.",
+        )
+    })?;
+    let project = validate_path_arg(&parsed.project, true)?;
+    let compose_file = validate_path_arg(&parsed.file, false)?;
+    if parsed.profiles.len() > 64
+        || parsed.start_managed_services.len() > crate::project::MAX_COMPOSE_SERVICES
+    {
+        return Err((
+            "E_BAD_REQUEST",
+            "project.plan arguments exceed input bounds.",
+        ));
+    }
+    let normalized = match (
+        parsed.normalized_file.as_deref(),
+        parsed.expect_original.as_deref(),
+        parsed.expect_namespace.as_deref(),
+    ) {
+        (None, None, None) => None,
+        (Some(file), Some(original), Some(namespace))
+            if is_sha256_hex(original) && is_sha256_hex(namespace) =>
+        {
+            Some((validate_path_arg(file, true)?, original, namespace))
+        }
+        _ => {
+            return Err((
+                "E_BAD_REQUEST",
+                "project.plan requires normalized_file, expect_original, and expect_namespace together.",
+            ));
+        }
+    };
+    let candidate = require_candidate(shared)?;
+    if let Some(branch) = parsed.branch.as_deref()
+        && let Err(error) = crate::validate_branch(branch)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    let options = crate::project::PlanOptions {
+        branch: parsed.branch.as_deref(),
+        project,
+        compose_file,
+        profiles: &parsed.profiles,
+    };
+    let report = match normalized {
+        Some((file, original, namespace)) => {
+            let bytes = match load_normalized_file(file) {
+                Ok(bytes) => bytes,
+                Err(error) => return encode_result::<()>(Err(error)),
+            };
+            crate::project::plan_normalized(
+                candidate,
+                crate::project::NormalizedComposeOptions {
+                    branch: options.branch,
+                    project: options.project,
+                    compose_file: options.compose_file,
+                    profiles: options.profiles,
+                    expected_namespace: namespace,
+                    expected_compose_sha256: original,
+                    compose_bytes: &bytes,
+                },
+            )
+        }
+        None => crate::project::plan(candidate, options),
+    };
+    let mut report = match report {
+        Ok(report) => report,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    if let Err(error) =
+        crate::project::review_start_delivery(&mut report, &parsed.start_managed_services)
+    {
+        return encode_result::<()>(Err(error));
+    }
+    encode_result(Ok(report))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectSourceSizeArgs {
+    project: String,
+}
+
+fn project_source_size_rpc(shared: &Shared, args: &Value) -> Result<Value, Refusal> {
+    let parsed: ProjectSourceSizeArgs = serde_json::from_value(args.clone()).map_err(|_| {
+        (
+            "E_BAD_REQUEST",
+            "project.source_size requires an absolute project path.",
+        )
+    })?;
+    let project = validate_path_arg(&parsed.project, true)?;
+    let candidate = require_candidate(shared)?;
+    let preview = match candidate.plan(project) {
+        Ok(preview) => preview,
+        Err(error) => return encode_result::<()>(Err(error)),
+    };
+    encode_result(crate::project::source_budget::report(&preview.source))
 }
 
 #[derive(Deserialize)]

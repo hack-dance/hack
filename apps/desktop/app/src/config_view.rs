@@ -287,6 +287,12 @@ impl ConfigPane {
                 .step_inputs
                 .as_ref()
                 .is_none_or(|inputs| inputs.invalid.is_none())
+            // A settings field holding text the draft can't take (not a
+            // whole number) keeps Save off until it's fixed or left.
+            && self
+                .setting_inputs
+                .values()
+                .all(|input| input.invalid.is_none())
             && self.cli_settled()
     }
 

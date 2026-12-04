@@ -22,7 +22,7 @@ export function VersionedLayout({
         title: (
           <>
             <span aria-hidden="true" className="hack-mark" />
-            hack.foo
+            <span className="sr-only">Hack</span>
           </>
         ),
         url: "/",

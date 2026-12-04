@@ -32,6 +32,7 @@ import {
   resolveProjectEnvLocalConfigPath,
   setProjectEnvValue,
 } from "../src/lib/project-env-config.ts";
+import { generateProjectEnvV2KeyText } from "../src/lib/project-env-envelope.ts";
 import { fixtureGitEnv } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
@@ -229,10 +230,12 @@ test("an entry that no longer opens under the current key is re-encrypted", asyn
   const sealedUnderOldKey = storedCiphertext(
     await readFile(repo.envFile, "utf8")
   );
-  // Synthetic replacement key: the stored entry cannot open under it.
+  // A replacement key of the same format: the stored entry cannot open
+  // under it. (A legacy key is refused for this format-2 layer; see
+  // tests/project-env-envelope-v2.test.ts.)
   await writeFile(
     resolve(repo.projectRoot, PROJECT_ENV_KEY_FILENAME),
-    "synthetic-replacement-key-material-0123456789\n"
+    `${generateProjectEnvV2KeyText()}\n`
   );
 
   const result = await setSecret(repo, FIRST);

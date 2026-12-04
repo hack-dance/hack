@@ -410,6 +410,14 @@ async function directoryHoldsEnvCiphertext(opts: {
       continue;
     }
     const path = resolve(opts.projectDir, name);
+    // A dangling link has no content, so no ciphertext; the writer replaces
+    // it with a regular file.
+    const target = await stat(path).catch((error: unknown) =>
+      isRecord(error) && error.code === "ENOENT" ? null : error
+    );
+    if (target === null) {
+      continue;
+    }
     let text: string | null;
     try {
       // The canonical layer read: contained in the project, a regular file.

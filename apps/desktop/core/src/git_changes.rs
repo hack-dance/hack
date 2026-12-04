@@ -115,6 +115,8 @@ impl Changes {
             "--",
             ".hack/",
             ".dev/docker-compose.yml",
+            ".dev/hack.config.json",
+            ".dev/hack.toml",
         ]);
         let (out, _, code) = runner
             .run_raw(&args, None, Duration::from_secs(5))

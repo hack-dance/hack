@@ -1,3 +1,8 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
 use gpui_kit::{Context, Task, div, prelude::*};
 use hack_desktop_core::git_changes::{ChangedFile, Changes, REFUSED};
 use hack_desktop_ui::{
@@ -8,10 +13,21 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+/// Git status of one checkout's Hack files, read once and shared by
+/// everything that shows it: the Config tab's tag, Config › Not committed,
+/// the file header and the Files panel's "edited" marks.
 #[derive(Default)]
 pub(crate) struct ChangesPane {
+    /// The checkout `result` describes.
+    root: Option<PathBuf>,
     result: Option<Result<Changes, &'static str>>,
+    /// The last result for each other checkout read in this window, so
+    /// going back to one shows it while it is read again.
+    earlier: HashMap<PathBuf, Result<Changes, &'static str>>,
     pending: Option<Task<()>>,
+    /// Another read was asked for while one ran (after a save, or for
+    /// another checkout); it runs when this one ends.
+    again: bool,
 }
 
 impl HackApp {
@@ -20,44 +36,95 @@ impl HackApp {
         self.read_changes(cx);
     }
 
+    /// The checkout whose Hack files the window is about: on the Config tab
+    /// the one Config edits (it can be a worktree picked there), otherwise
+    /// the selected instance's.
+    pub(crate) fn changes_root(&self) -> Option<PathBuf> {
+        if self.tab == crate::config_view::TAB
+            && let Some(root) = self.config_root()
+        {
+            return Some(root);
+        }
+        self.selected_root().map(|(root, _)| root)
+    }
+
+    /// Read Git status for [`Self::changes_root`]. A read asked for while
+    /// one runs happens right after it, so a save is never missed; the last
+    /// result for the same checkout stays shown meanwhile.
     pub(crate) fn read_changes(&mut self, cx: &mut Context<Self>) {
-        let Some((root, _)) = self.selected_root() else {
+        let Some(root) = self.changes_root() else {
             return;
         };
-        if !self.live || self.changes.pending.is_some() {
+        if !self.live {
             return;
         }
-        self.changes.result = None;
+        if self.changes.pending.is_some() {
+            self.changes.again = true;
+            return;
+        }
+        if self.changes.root.as_ref() != Some(&root) {
+            if let (Some(old), Some(result)) =
+                (self.changes.root.take(), self.changes.result.take())
+            {
+                self.changes.earlier.insert(old, result);
+            }
+            self.changes.result = self.changes.earlier.remove(&root);
+            self.changes.root = Some(root.clone());
+        }
         self.changes.pending = Some(cx.spawn(async move |this, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { Changes::read(&root) })
+                .spawn({
+                    let root = root.clone();
+                    async move { Changes::read(&root) }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.changes.pending = None;
-                this.changes.result = Some(status);
+                if this.changes.root.as_ref() == Some(&root) {
+                    this.changes.result = Some(status);
+                }
+                // Asked again meanwhile, or the window moved to another
+                // checkout: this result may be stale or for the wrong one.
+                let again = std::mem::take(&mut this.changes.again);
+                if again || this.changes_root().as_ref() != Some(&root) {
+                    this.read_changes(cx);
+                }
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    /// Paths of Hack files with uncommitted changes, relative to the checkout.
+    /// Git status for `root`, if the shared read is for that checkout and
+    /// has finished.
+    pub(crate) fn changes_for(&self, root: &Path) -> Option<&Result<Changes, &'static str>> {
+        if self.changes.root.as_deref() == Some(root) {
+            self.changes.result.as_ref()
+        } else {
+            self.changes.earlier.get(root)
+        }
+    }
+
+    /// A read of the shared Git status is running.
+    pub(crate) fn changes_reading(&self) -> bool {
+        self.changes.pending.is_some()
+    }
+
+    /// Paths of Hack files with uncommitted changes in the selected
+    /// instance's checkout, relative to it.
     pub(crate) fn changes_files(&self) -> Vec<String> {
-        self.changes
-            .result
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
+        self.selected_root()
+            .and_then(|(root, _)| self.changes_for(&root).and_then(|r| r.as_ref().ok()))
             .map(|report| report.files.iter().map(|f| f.path.clone()).collect())
             .unwrap_or_default()
     }
 
-    /// Hack files with uncommitted changes, once Git status was read.
+    /// Hack files with uncommitted changes in [`Self::changes_root`], once
+    /// Git status was read.
     pub(crate) fn changes_count(&self) -> usize {
-        self.changes
-            .result
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
+        self.changes_root()
+            .and_then(|root| self.changes_for(&root).and_then(|r| r.as_ref().ok()))
             .map_or(0, |report| report.files.len())
     }
 
@@ -140,6 +207,8 @@ impl HackApp {
 
     pub(crate) fn show_changes_fixture(&mut self, name: &str) {
         self.tab = 6;
+        // The fixture describes the selected instance's checkout.
+        self.changes.root = self.selected_root().map(|(root, _)| root);
         self.changes.result = match name {
             "changes-loading" => None,
             "changes-error" => Some(Err(REFUSED)),

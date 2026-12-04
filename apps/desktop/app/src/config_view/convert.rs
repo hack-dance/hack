@@ -1,0 +1,624 @@
+//! Convert to Hack config, for a legacy project (settings in
+//! `hack.config.json`, services and routes in `docker-compose.yml`).
+//!
+//! Preview first, nothing written: `hack config import --dry-run` maps the
+//! files and `hack config adopt --dry-run` checks the exact conversion.
+//! Convert runs `hack config adopt --stop` in the terminal drawer, where the
+//! user sees each step; Undo runs `hack config adopt --rollback`. The app
+//! never writes either file itself, and never offers a partial conversion:
+//! Convert stays off while anything is refused.
+
+use std::time::SystemTime;
+
+use gpui_kit::{
+    AnyElement, Context, ParentElement as _, SharedString, Styled as _, Task, div, prelude::*, px,
+};
+use hack_desktop_core::config_edit::{
+    clock::short_time,
+    convert::{self, Document, Preview, Row, Status},
+    validate::DocKind,
+};
+use hack_desktop_ui::{
+    components::{StyledExt as _, Ui, action_button, primary_button},
+    icons::Glyph,
+    tokens::{space, text},
+};
+
+use super::{
+    COMPOSE_FILE, Mode, PAIRED_W, Section, error_line, muted, project_dir, strong, text_link,
+};
+use crate::view::HackApp;
+
+/// Where Convert is.
+#[derive(Default)]
+pub(super) enum Flow {
+    #[default]
+    Closed,
+    /// The CLI is previewing.
+    Checking(#[allow(dead_code)] Task<()>),
+    Preview(Preview),
+    /// Convert (or Undo) is running in the terminal drawer. Only a build
+    /// with the terminal runs it.
+    #[cfg_attr(not(hack_terminal), allow(dead_code))]
+    Running {
+        undo: bool,
+    },
+    #[cfg_attr(not(any(hack_terminal, feature = "screenshots")), allow(dead_code))]
+    Done {
+        at: SystemTime,
+    },
+}
+
+impl Flow {
+    pub(super) fn is_open(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+}
+
+/// c22's "Today and after".
+const TODAY_AND_AFTER: [(&str, &str, &str); 4] = [
+    (
+        "Files you edit",
+        "hack.config.json and docker-compose.yml",
+        "hack.config.json",
+    ),
+    (
+        "Services and routes",
+        "docker-compose.yml",
+        "hack.config.json",
+    ),
+    ("Lifecycle", "hack.config.json", "hack.config.json"),
+    ("New services", "docker-compose.yml", "hack.config.json"),
+];
+
+impl HackApp {
+    fn legacy_project(&self) -> bool {
+        !self.config.global
+            && self.config.buffer().is_some()
+            && self.config.kind() == DocKind::Legacy
+    }
+
+    /// Run the preview: nothing is written.
+    pub(super) fn preview_convert(&mut self, cx: &mut Context<Self>) {
+        let root = self.config.selection.root.clone();
+        let selection = self.config.selection.clone();
+        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        self.config.error = None;
+        self.config.mode = Mode::Form;
+        self.config.convert = Flow::Checking(cx.spawn(async move |this, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(async move { source.config_convert_preview(&root) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.config.selection != selection
+                    || !matches!(app.config.convert, Flow::Checking(_))
+                {
+                    return;
+                }
+                app.config.convert = Flow::Preview(preview);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn close_convert(&mut self, cx: &mut Context<Self>) {
+        self.config.convert = Flow::Closed;
+        cx.notify();
+    }
+
+    /// Convert (`adopt --stop`) or Undo (`adopt --rollback`) in the drawer.
+    #[cfg(hack_terminal)]
+    fn run_convert(&mut self, undo: bool, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        use hack_desktop_core::terminal::{
+            CommandAvailability, CommandControl, CommandControlSize, CommandExit,
+        };
+        let selection = self.config.selection.clone();
+        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        let spec = match source.config_convert_command(&selection.root, undo) {
+            Ok(spec) => spec,
+            Err(message) => {
+                self.config.error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        self.config.error = None;
+        let previous = std::mem::replace(&mut self.config.convert, Flow::Running { undo });
+        let started = self.run_drawer_command(
+            CommandControl {
+                id: format!(
+                    "config-{}:{}",
+                    if undo { "undo-convert" } else { "convert" },
+                    selection.root.display()
+                ),
+                label: if undo {
+                    "hack config adopt --rollback"
+                } else {
+                    "hack config adopt --stop"
+                }
+                .into(),
+                title: "Terminal".into(),
+                availability: CommandAvailability::Ready(spec),
+                size: CommandControlSize::Standard,
+                cwd: Some(selection.root.clone()),
+                expects_password: false,
+            },
+            move |app, completion, cx| {
+                let ok = completion.exit == CommandExit::Code(0);
+                app.command_checked(
+                    completion.run,
+                    if ok {
+                        Ok(())
+                    } else if undo {
+                        Err("Undo didn't finish. Nothing else was changed.".into())
+                    } else {
+                        Err("Convert didn't finish. The CLI keeps the originals.".into())
+                    },
+                    cx,
+                );
+                app.refresh_now_async(cx);
+                if app.config.selection != selection {
+                    return;
+                }
+                app.config.convert = match (ok, undo) {
+                    (true, false) => Flow::Done {
+                        at: SystemTime::now(),
+                    },
+                    (true, true) => Flow::Closed,
+                    (false, _) => {
+                        app.config.error = Some(if undo {
+                            "Undo didn't finish. The terminal shows which step failed.".into()
+                        } else {
+                            "Convert didn't finish. The terminal shows which step failed; nothing was switched unless it says so.".into()
+                        });
+                        Flow::Closed
+                    }
+                };
+                // The files changed on disk: read them again.
+                app.config.editor = None;
+                app.config.load = super::Load::Loading;
+                app.open_config(cx);
+                cx.notify();
+            },
+            window,
+            cx,
+        );
+        if !started {
+            self.config.convert = previous;
+            self.config.error =
+                Some("Another command is running. Try again when it finishes.".into());
+        }
+        cx.notify();
+    }
+
+    /// The one-line notice above a legacy project's content. It never goes
+    /// away until the project converts, and has no close button.
+    pub(super) fn convert_strip(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // A file opened read-only from Files has its own note instead.
+        if !self.legacy_project() || self.config.convert.is_open() || self.config.viewing.is_some()
+        {
+            return None;
+        }
+        Some(
+            div()
+                .mb(space::S4)
+                .px(space::S6)
+                .py(space::S4)
+                .rounded(px(4.))
+                .bg(ui.p.surface_1)
+                .flex()
+                .items_center()
+                .gap(space::S4)
+                .child(
+                    muted(
+                        "This project still uses docker-compose.yml for services and routes. Convert to Hack config to keep everything in one file.",
+                        ui,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .truncate(),
+                )
+                .child(
+                    text_link("config-convert-strip", "Convert…", ui)
+                        .on_click(cx.listener(|app, _, _, cx| app.preview_convert(cx))),
+                )
+                .child(
+                    text_link("config-convert-what-changes", "What changes", ui).on_click(
+                        cx.listener(|app, _, _, cx| {
+                            app.config.convert_dismissed = false;
+                            app.config.section = Section::Overview;
+                            app.config.mode = Mode::Form;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Overview's Convert to Hack config panel (c22). Not now folds it to
+    /// the strip.
+    pub(super) fn convert_panel(&self, ui: &Ui, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.legacy_project() || self.config.convert_dismissed {
+            return None;
+        }
+        let cell = |label: &str, ui: &Ui| muted(label.to_owned(), ui).flex_1().min_w_0();
+        let mut table = div().flex().flex_col().child(
+            div()
+                .flex()
+                .gap(space::S6)
+                .pb(space::S2)
+                .hairline_b(ui.p.border)
+                .child(div().w(px(180.)).child(strong("", ui)))
+                .child(cell("Today", ui))
+                .child(cell("After", ui)),
+        );
+        for (what, today, after) in TODAY_AND_AFTER {
+            table = table.child(
+                div()
+                    .flex()
+                    .gap(space::S6)
+                    .py(space::S2)
+                    .hairline_b(ui.p.border)
+                    .child(div().w(px(180.)).child(strong(what, ui)))
+                    .child(cell(today, ui))
+                    .child(cell(after, ui)),
+            );
+        }
+        Some(
+            div()
+                .p(space::S6)
+                .rounded(px(4.))
+                .hairline(ui.p.border_strong)
+                .flex()
+                .flex_col()
+                .gap(space::S6)
+                .child(
+                    div()
+                        .type_step(text::HEADLINE)
+                        .text_color(ui.p.text_primary)
+                        .child("Convert to Hack config"),
+                )
+                .child(muted(
+                    "Keep services, routes, lifecycle and settings in one file. Preview first: nothing changes until you convert.",
+                    ui,
+                ))
+                .child(table)
+                .child(
+                    div()
+                        .flex()
+                        .gap(space::S4)
+                        .child(
+                            primary_button("config-convert-preview", Glyph::Play, "Preview conversion", ui)
+                                .w(px(200.))
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| app.preview_convert(cx))),
+                        )
+                        .child(
+                            action_button("config-convert-not-now", Glyph::Clock, "Not now", true, ui)
+                                .w(px(200.))
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.config.convert_dismissed = true;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The preview, the run and the result, in place of the form.
+    pub(super) fn convert_view(&self, ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        let instance = self.instance_label();
+        let head = |title: &str, ui: &Ui| {
+            div()
+                .type_step(text::HEADLINE)
+                .text_color(ui.p.text_primary)
+                .child(title.to_owned())
+        };
+        let mut body = div()
+            .id("config-convert")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(space::S6)
+            .pb(space::S7);
+        match &self.config.convert {
+            Flow::Closed => {}
+            Flow::Checking(_) => {
+                body = body
+                    .child(head("Convert to Hack config", ui))
+                    .child(muted("Checking what converts… Nothing is written.", ui));
+            }
+            Flow::Running { undo } => {
+                body = body.child(head("Convert to Hack config", ui)).child(muted(
+                    if *undo {
+                        "Putting the original files back. The terminal shows each step."
+                    } else {
+                        "Converting. The terminal shows each step."
+                    },
+                    ui,
+                ));
+            }
+            Flow::Done { at } => {
+                body = body
+                    .child(head(&format!("Converted {}", short_time(*at)), ui))
+                    .child(muted(
+                        "hack.config.json now holds services and routes too. Edit them in Config or Source.",
+                        ui,
+                    ))
+                    .child(muted(
+                        "Hack keeps the original files, so Undo can put them back.",
+                        ui,
+                    ))
+                    .child(muted(
+                        format!("{instance} was stopped to convert. Start it again from the header."),
+                        ui,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(space::S4)
+                            .child(
+                                action_button("config-convert-undo", Glyph::Restart, "Undo conversion", true, ui)
+                                    .w(px(200.))
+                                    .justify_center()
+                                    .on_click(cx.listener(|_app, _, _window, _cx| {
+                                        #[cfg(hack_terminal)]
+                                        _app.run_convert(true, _window, _cx);
+                                    })),
+                            )
+                            .child(
+                                primary_button("config-convert-done", Glyph::Check, "Done", ui)
+                                    .w(px(200.))
+                                    .justify_center()
+                                    .on_click(cx.listener(|app, _, _, cx| app.close_convert(cx))),
+                            ),
+                    )
+                    .child(muted(
+                        "Undo puts the original files back. Edits made to hack.config.json since converting aren't kept, so copy any you want first.",
+                        ui,
+                    ));
+            }
+            Flow::Preview(preview) => {
+                body = body
+                    .child(head("Convert to Hack config", ui))
+                    .child(muted("Preview: nothing has been written.", ui));
+                body = match &preview.mapping {
+                    Err(message) => body.child(error_line(message.clone(), ui)),
+                    Ok(report) => body.child(self.mapping_table(&convert::rows(report), ui, cx)),
+                };
+                let blockers = blocker_lines(preview);
+                if !blockers.is_empty() {
+                    let mut panel = div()
+                        .p(space::S6)
+                        .rounded(px(4.))
+                        .bg(ui.p.surface_1)
+                        .flex()
+                        .flex_col()
+                        .gap(space::S4)
+                        .child(strong("What's in the way", ui));
+                    for line in blockers {
+                        panel = panel.child(muted(line, ui));
+                    }
+                    body = body.child(panel.child(muted(
+                        "Hack converts the whole project or nothing, so Convert waits until these are fixed.",
+                        ui,
+                    )));
+                }
+                if let Some(Err(message)) = &preview.conversion {
+                    body = body.child(error_line(message.clone(), ui));
+                }
+                let ready = preview.ready();
+                body = body.child(
+                    div()
+                        .pt(space::S4)
+                        .flex()
+                        .items_center()
+                        .gap(space::S4)
+                        .child(
+                            muted(
+                                if ready {
+                                    format!(
+                                        "Hack stops {instance}, switches the files and keeps the originals. You start it again after."
+                                    )
+                                } else {
+                                    "Nothing was changed.".to_owned()
+                                },
+                                ui,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        )
+                        .when(!ready, |row| {
+                            row.child(
+                                action_button("config-convert-check", Glyph::Restart, "Check again", true, ui)
+                                    .w(PAIRED_W)
+                                    .justify_center()
+                                    .on_click(cx.listener(|app, _, _, cx| app.preview_convert(cx))),
+                            )
+                        })
+                        .child(
+                            action_button("config-convert-cancel", Glyph::Close, "Cancel", true, ui)
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .on_click(cx.listener(|app, _, _, cx| app.close_convert(cx))),
+                        )
+                        // Convert runs in the terminal drawer, which every
+                        // macOS build has; screenshots show that build.
+                        .child(if ready && (cfg!(hack_terminal) || cfg!(feature = "screenshots")) {
+                            primary_button("config-convert-run", Glyph::Check, "Convert", ui)
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .on_click(cx.listener(|_app, _, _window, _cx| {
+                                    #[cfg(hack_terminal)]
+                                    _app.run_convert(false, _window, _cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            action_button("config-convert-run", Glyph::Check, "Convert", false, ui)
+                                .w(PAIRED_W)
+                                .justify_center()
+                                .into_any_element()
+                        }),
+                );
+            }
+        }
+        body.children(self.config.error.clone().map(|error| error_line(error, ui)))
+            .into_any_element()
+    }
+
+    /// "What maps where": Today, where it goes in hack.config.json, and
+    /// whether it converts, with a link to the line of anything refused.
+    fn mapping_table(&self, rows: &[Row], ui: &Ui, cx: &mut Context<Self>) -> AnyElement {
+        let mut table = div().flex().flex_col().child(
+            div()
+                .flex()
+                .gap(space::S6)
+                .pb(space::S2)
+                .hairline_b(ui.p.border)
+                .child(muted("Today", ui).flex_1().min_w_0())
+                .child(muted("Becomes in hack.config.json", ui).flex_1().min_w_0())
+                .child(muted("Status", ui).w(px(220.))),
+        );
+        if rows.is_empty() {
+            table = table.child(muted("The CLI listed nothing to convert.", ui).py(space::S4));
+        }
+        for (index, row) in rows.iter().enumerate() {
+            let (label, color) = match row.status {
+                Status::Exact => ("Converts", ui.p.text_secondary),
+                Status::Normalized => ("Converts, rewritten", ui.p.text_secondary),
+                Status::Refused => ("Can't convert yet", ui.p.states.failed.fg),
+            };
+            let mut status = div().w(px(220.)).flex().flex_col().gap(space::S2).child(
+                div()
+                    .type_step(text::SMALL_STRONG)
+                    .text_color(color)
+                    .child(label),
+            );
+            if let Some(blocker) = &row.blocker {
+                let document = blocker.document;
+                let line = blocker.line;
+                status = status.child(
+                    text_link(
+                        SharedString::from(format!("config-convert-line-{index}")),
+                        format!("{} line {line}", document.file()),
+                        ui,
+                    )
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.open_convert_line(document, line, cx);
+                    })),
+                );
+            }
+            table = table.child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(space::S6)
+                    .py(space::S4)
+                    .hairline_b(ui.p.border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(strong(row.label.clone(), ui))
+                            .child(muted(row.document.file(), ui)),
+                    )
+                    .child(
+                        super::mono(row.target.clone().unwrap_or_else(|| "—".into()), ui)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(status),
+            );
+        }
+        table.into_any_element()
+    }
+
+    /// A refused line: the config opens in Source at it; docker-compose.yml
+    /// opens read-only in Source at it. The preview closes; Check again
+    /// reopens it after a fix.
+    fn open_convert_line(&mut self, document: Document, line: usize, cx: &mut Context<Self>) {
+        self.config.convert = Flow::Closed;
+        match document {
+            Document::Compose => {
+                let root = self.config.selection.root.clone();
+                let rel = project_dir(&root)
+                    .join(COMPOSE_FILE)
+                    .strip_prefix(&root)
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| COMPOSE_FILE.to_owned());
+                self.open_hack_file(&root, &rel, cx);
+                self.config.pending_line = Some(line);
+            }
+            _ => self.open_config_source_at(Some(line), cx),
+        }
+        cx.notify();
+    }
+}
+
+/// Each distinct cause once, with where it is: "docker-compose.yml line 7:
+/// Hack config has no place for this yet…".
+fn blocker_lines(preview: &Preview) -> Vec<String> {
+    let mut fields: Vec<convert::Field> = match &preview.mapping {
+        Ok(report) => report
+            .fields
+            .iter()
+            .filter(|field| field.status == Status::Refused)
+            .cloned()
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    fields.extend(preview.conversion_blockers());
+    let mut seen: Vec<&str> = Vec::new();
+    let mut lines = Vec::new();
+    for field in &fields {
+        if seen.contains(&field.code.as_str()) {
+            continue;
+        }
+        seen.push(&field.code);
+        lines.push(format!(
+            "{} line {}: {}",
+            field.document.file(),
+            field.line,
+            convert::blocker_message(&field.code)
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hack_desktop_core::config_edit::convert::parse;
+
+    #[test]
+    fn each_cause_is_listed_once_with_where_it_is() {
+        let report = parse(
+            r#"{ "report_version": 1, "complete": false, "fields": [
+                { "document": "compose", "pointer": "/services/api/ports/0", "line": 7, "column": 9, "status": "refused", "code": "unsupported_field" },
+                { "document": "compose", "pointer": "/services/web/ports/0", "line": 14, "column": 9, "status": "refused", "code": "unsupported_field" },
+                { "document": "compose", "pointer": "/services/web/image", "line": 12, "column": 5, "status": "exact", "code": "exact" } ] }"#,
+        )
+        .unwrap();
+        let preview = Preview {
+            mapping: Ok(report),
+            conversion: None,
+        };
+        assert!(!preview.ready());
+        assert_eq!(
+            blocker_lines(&preview),
+            [
+                "docker-compose.yml line 7: Hack config has no place for this yet. Remove it, or keep the project on docker-compose.yml for now."
+            ]
+        );
+    }
+}

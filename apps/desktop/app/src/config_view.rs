@@ -42,6 +42,7 @@ use hack_desktop_ui::{
 
 use crate::view::HackApp;
 
+mod convert;
 mod global;
 mod lifecycle;
 mod overview;
@@ -194,6 +195,10 @@ pub(crate) struct ConfigPane {
     settings_scroll: gpui_kit::ScrollHandle,
     /// The global `sessions.mux`, for "Overrides global".
     global_mux: settings::GlobalMux,
+    /// Convert to Hack config, for a legacy project.
+    convert: convert::Flow,
+    /// Not now: Overview's Convert panel is folded to the strip.
+    convert_dismissed: bool,
     /// The service row expanded in Services and routes, by name.
     expanded_service: Option<String>,
     service_inputs: Option<services::ServiceInputs>,
@@ -242,6 +247,10 @@ impl ConfigPane {
         self.copies_task = None;
         if matches!(self.global_mux, settings::GlobalMux::Reading(_)) {
             self.global_mux = settings::GlobalMux::Unread;
+        }
+        // A preview's answer would land on the other pane: ask again.
+        if matches!(self.convert, convert::Flow::Checking(_)) {
+            self.convert = convert::Flow::Closed;
         }
     }
 
@@ -1677,11 +1686,14 @@ impl HackApp {
     fn config_ready(&mut self, ui: &Ui, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bar = self.config_bar(ui, cx);
         let read_only = self.config.buffer().is_some_and(Buffer::read_only);
-        let body = if self.config.mode == Mode::Source {
+        let body = if self.config.convert.is_open() {
+            self.convert_view(ui, cx)
+        } else if self.config.mode == Mode::Source {
             self.config_source(ui, window, cx)
         } else {
             self.config_form(ui, window, cx)
         };
+        let strip = self.convert_strip(ui, cx);
         div()
             .flex()
             .flex_col()
@@ -1690,6 +1702,7 @@ impl HackApp {
             .px(space::S7)
             .child(bar)
             .when(self.config.global, |d| d.child(self.global_path_line(ui)))
+            .children(strip)
             .when_some(self.viewed_note(ui, cx), |d, note| d.child(note))
             .when(read_only && self.config.viewing.is_none(), |d| {
                 let reason = self

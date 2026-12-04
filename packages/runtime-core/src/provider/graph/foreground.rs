@@ -1236,51 +1236,86 @@ mod restart_poll_tests {
     #[test]
     fn idle_https_only_restart_resets_backoff_through_probe_recovery_and_rebind() {
         use crate::provider::engine::ConnectionMode;
+        use std::net::Ipv4Addr;
 
         // An HTTPS-only graph has no loopback TCP ports, so port_status() stays
         // empty across both probe recovery and route rebind.
-        let publishers = publishers::Publishers::default();
-        assert!(publishers.port_status().is_empty());
+        let run = "a".repeat(32);
+        let reservation = "b".repeat(32);
+        let mut publishers = publishers::Publishers::default();
+        publishers.push_https_child_for_test(&run, &reservation, "web", vec!["web.hack".into()]);
+        struct Cleanup<'a>(&'a mut publishers::Publishers);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                self.0.cleanup_test_children();
+            }
+        }
+        let guard = Cleanup(&mut publishers);
+        assert!(guard.0.port_status().is_empty());
 
         let mut now = Instant::now();
         let mut poll = RestartPollBackoff::new(now);
-        let mut generations = BTreeMap::from([("web".to_string(), "gen-1".to_string())]);
-        let excluded = BTreeSet::new();
 
-        // Advance steady ticks to the 15s idle cap.
+        // Advance steady ticks to the 15s idle cap through production supervise_restarts_with.
         for _ in 0..6 {
             now = poll.deadline();
-            let probe_activity = super::super::bridges::probe_tick(
-                false,
-                &mut generations,
-                &excluded,
-                |_| Ok(()),
-                |_| Ok(BTreeMap::from([("web".into(), "gen-1".into())])),
-                |_, _, _| panic!("steady tick must not rearm"),
-            )
-            .unwrap();
-            assert!(!probe_activity);
-            poll.record_tick(now, probe_activity);
+            let active = guard
+                .0
+                .supervise_restarts_with(
+                    &run,
+                    |_| Ok(()),
+                    |generations, excluded| {
+                        generations
+                            .entry("web".to_string())
+                            .or_insert_with(|| "gen-1".to_string());
+                        super::super::bridges::probe_tick(
+                            false,
+                            generations,
+                            excluded,
+                            |_| Ok(()),
+                            |_| Ok(BTreeMap::from([("web".into(), "gen-1".into())])),
+                            |_, _, _| panic!("steady tick must not rearm"),
+                        )
+                    },
+                    || Ok((Vec::new(), false)),
+                    |_, _, _| panic!("steady tick must not rebind"),
+                )
+                .unwrap();
+            assert!(!active);
+            assert!(guard.0.port_status().is_empty());
+            poll.record_tick(now, active);
         }
         assert_eq!(poll.deadline() - now, RESTART_POLL_MAX);
 
         // Container restarts to gen-2 while allocation lease is briefly busy:
-        // probe_tick defers without effect but reports activity, resetting to 1s.
+        // supervise_restarts_with reports deferral activity and resets to 1s.
         now = poll.deadline();
-        let deferred_activity = super::super::bridges::probe_tick(
-            false,
-            &mut generations,
-            &excluded,
-            |mode| match mode {
-                ConnectionMode::Cleanup => Ok(()),
-                ConnectionMode::Allocation => Err(CandidateError::new("provider_busy", "busy")),
-            },
-            |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
-            |_, _, _| panic!("busy allocation must not rearm"),
-        )
-        .unwrap();
+        let deferred_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |mode| match mode {
+                            ConnectionMode::Cleanup => Ok(()),
+                            ConnectionMode::Allocation => {
+                                Err(CandidateError::new("provider_busy", "busy"))
+                            }
+                        },
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("busy allocation must not rearm"),
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("deferred tick must not rebind"),
+            )
+            .unwrap();
         assert!(deferred_activity);
-        assert!(publishers.port_status().is_empty());
+        assert!(guard.0.port_status().is_empty());
         poll.record_tick(now, deferred_activity);
         assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
 
@@ -1289,46 +1324,116 @@ mod restart_poll_tests {
         // HTTPS-only rebind runs on the next 1s tick instead of at the 15s cap.
         now = poll.deadline();
         let mut rearmed = Vec::new();
-        let probe_activity = super::super::bridges::probe_tick(
-            false,
-            &mut generations,
-            &excluded,
-            |_| Ok(()),
-            |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
-            |_, service, expected| {
-                rearmed.push((service.to_string(), expected.to_string()));
-                Ok(true)
-            },
-        )
-        .unwrap();
+        let probe_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, service, expected| {
+                            rearmed.push((service.to_string(), expected.to_string()));
+                            Ok(true)
+                        },
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("probe tick has no changed publication yet"),
+            )
+            .unwrap();
         assert!(probe_activity);
         assert_eq!(rearmed, vec![("web".into(), "gen-2".into())]);
-        assert!(publishers.port_status().is_empty());
+        assert!(guard.0.port_status().is_empty());
         poll.record_tick(now, probe_activity);
         assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
 
-        // Next 1s tick sees no further probe change, then rebinds the HTTPS-only
-        // route (port = None, so port_status() stays empty): rebind activity
-        // still keeps the poll at 1s before steady ticks back off again.
+        // Next 1s tick sees no further probe change, then observes a changed
+        // HTTPS-only route assignment (loopback_port: None, so port_status()
+        // stays empty): production supervise_restarts_with itself reports
+        // activity = true and invokes the rebind path, keeping the poll at 1s.
         now = poll.deadline();
-        let steady_probe = super::super::bridges::probe_tick(
-            false,
-            &mut generations,
-            &excluded,
-            |_| Ok(()),
-            |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
-            |_, _, _| panic!("already rearmed"),
-        )
-        .unwrap();
-        assert!(!steady_probe);
-        let https_rebind_activity = true;
-        assert!(publishers.port_status().is_empty());
-        poll.record_tick(now, steady_probe || https_rebind_activity);
+        let https_rebind = super::super::bridges::Rebind {
+            slot: 0,
+            previous: super::super::bridges::Assignment {
+                reservation: reservation.clone(),
+                run: run.clone(),
+                service: "web".into(),
+                generation: "gen-1".into(),
+                container_id: "c".repeat(64),
+                network_id: "d".repeat(64),
+                boot_id: "boot-1".into(),
+                phase: "running".into(),
+                relay: None,
+                loopback_port: None,
+            },
+            endpoint: super::super::endpoints::GuestEndpoint {
+                generation: "gen-2".into(),
+                container_id: "c".repeat(64),
+                network_id: "d".repeat(64),
+                address: Ipv4Addr::new(10, 88, 0, 2),
+                port: 3000,
+                scope: "guest-network",
+                reachability: "guest-bridge",
+            },
+        };
+        let mut rebound_reservations = Vec::new();
+        let rebind_activity = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("already rearmed"),
+                    )
+                },
+                || Ok((vec![https_rebind.clone()], false)),
+                |_, index, selected| {
+                    assert_eq!(index, 0);
+                    rebound_reservations.push(selected.previous.reservation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(rebind_activity);
+        assert_eq!(rebound_reservations, vec![reservation]);
+        assert!(guard.0.port_status().is_empty());
+        poll.record_tick(now, rebind_activity);
         assert_eq!(poll.deadline() - now, RESTART_POLL_MIN);
 
-        // Steady ticks after rebind return to backoff.
+        // Steady ticks after rebind return false and resume backoff.
         now = poll.deadline();
-        poll.record_tick(now, false);
+        let steady_after = guard
+            .0
+            .supervise_restarts_with(
+                &run,
+                |_| Ok(()),
+                |generations, excluded| {
+                    super::super::bridges::probe_tick(
+                        false,
+                        generations,
+                        excluded,
+                        |_| Ok(()),
+                        |_| Ok(BTreeMap::from([("web".into(), "gen-2".into())])),
+                        |_, _, _| panic!("steady after rebind"),
+                    )
+                },
+                || Ok((Vec::new(), false)),
+                |_, _, _| panic!("no rebind when steady"),
+            )
+            .unwrap();
+        assert!(!steady_after);
+        poll.record_tick(now, steady_after);
         assert_eq!(poll.deadline() - now, Duration::from_secs(1));
         now = poll.deadline();
         poll.record_tick(now, false);

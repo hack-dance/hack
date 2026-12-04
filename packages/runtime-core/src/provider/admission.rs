@@ -53,7 +53,6 @@ impl MemoryPressure {
     }
 }
 
-#[cfg(test)]
 fn thermal_normal(text: &str) -> bool {
     text.contains("No thermal warning level has been recorded")
         && text.contains("No performance warning level has been recorded")
@@ -193,101 +192,85 @@ impl VmSnapshot {
     }
 }
 
-/// Observe host VM counters through Apple's `/usr/bin/vm_stat` platform binary.
+struct HostProbeCommands {
+    vm_stat: std::process::Command,
+    pressure: std::process::Command,
+    thermal: std::process::Command,
+}
+
+impl HostProbeCommands {
+    fn apple_platform() -> Self {
+        let vm_stat = clean_command(Path::new("/usr/bin/vm_stat"));
+        let mut pressure = clean_command(Path::new("/usr/sbin/sysctl"));
+        pressure.args(["-n", "kern.memorystatus_vm_pressure_level"]);
+        let mut thermal = clean_command(Path::new("/usr/bin/pmset"));
+        thermal.args(["-g", "therm"]);
+        Self {
+            vm_stat,
+            pressure,
+            thermal,
+        }
+    }
+}
+
+struct HostProbeObservation {
+    vm: VmSnapshot,
+    memory_pressure: MemoryPressure,
+    thermal_normal: bool,
+}
+
+/// Observe host VM counters, memory pressure, and thermal status concurrently
+/// through Apple's bounded platform subprocesses.
 ///
-/// XNU exempts Apple platform binaries from `host_statistics64`'s per-flavor
-/// 1-second shared cache, preserving fresh allocation-boundary and warm-recheck
-/// samples while also matching `vm_stat`'s `free_count - speculative_count`
-/// budgeting semantics and 3-second wall-clock bound.
-fn observe_vm_snapshot(include_cache_headroom: bool) -> Result<VmSnapshot, CandidateError> {
-    let text = run(
-        &mut clean_command(Path::new("/usr/bin/vm_stat")),
-        ADMISSION_PROBE_TIMEOUT,
-    )?;
-    VmSnapshot::parse_vm_stat(&text, include_cache_headroom)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn run_bounded<T: Send + 'static>(
+/// Running all three probes in `std::thread::scope` via [`run`] keeps total
+/// wall-clock latency to the slowest single probe (~15 ms steady state, strictly
+/// capped at `timeout`) while guaranteeing every overdue child is killed and
+/// reaped and every scoped worker joins before returning.
+fn observe_host_probes_with(
+    mut commands: HostProbeCommands,
     timeout: Duration,
-    probe: impl FnOnce() -> T + Send + 'static,
-    timeout_message: &'static str,
-) -> Result<T, CandidateError> {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("hack-admission-probe".into())
-        .spawn(move || {
-            let _ = tx.send(probe());
-        })
-        .map_err(|_| CandidateError::new("admission_unavailable", timeout_message))?;
-    rx.recv_timeout(timeout)
-        .map_err(|_| CandidateError::new("admission_unavailable", timeout_message))
+    include_cache_headroom: bool,
+) -> Result<HostProbeObservation, CandidateError> {
+    let (vm_text, pressure_text, thermal_text) = std::thread::scope(|scope| {
+        let vm_handle = scope.spawn(|| run(&mut commands.vm_stat, timeout));
+        let pressure_handle = scope.spawn(|| run(&mut commands.pressure, timeout));
+        let thermal_handle = scope.spawn(|| run(&mut commands.thermal, timeout));
+        let vm_res = vm_handle.join().unwrap_or_else(|_| {
+            Err(CandidateError::new(
+                "admission_unavailable",
+                "Host VM probe worker terminated unexpectedly.",
+            ))
+        });
+        let pressure_res = pressure_handle.join().unwrap_or_else(|_| {
+            Err(CandidateError::new(
+                "admission_unavailable",
+                "Host memory-pressure probe worker terminated unexpectedly.",
+            ))
+        });
+        let thermal_res = thermal_handle.join().unwrap_or_else(|_| {
+            Err(CandidateError::new(
+                "admission_unavailable",
+                "Host thermal probe worker terminated unexpectedly.",
+            ))
+        });
+        (vm_res, pressure_res, thermal_res)
+    });
+    let vm = VmSnapshot::parse_vm_stat(&vm_text?, include_cache_headroom)?;
+    let memory_pressure = MemoryPressure::parse(&pressure_text?);
+    let thermal_ok = thermal_normal(&thermal_text?);
+    Ok(HostProbeObservation {
+        vm,
+        memory_pressure,
+        thermal_normal: thermal_ok,
+    })
 }
 
-#[cfg(target_os = "macos")]
-fn observe_memory_pressure() -> MemoryPressure {
-    let mut level: i32 = 0;
-    let mut len = std::mem::size_of::<i32>();
-    // SAFETY: read-only sysctl writes at most `len` bytes into `level`; `len` is live,
-    // the new-value pointer is null, and no pointer is retained after the call returns.
-    let rc = unsafe {
-        libc::sysctlbyname(
-            c"kern.memorystatus_vm_pressure_level".as_ptr(),
-            (&raw mut level).cast(),
-            &raw mut len,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || len != std::mem::size_of::<i32>() {
-        return MemoryPressure::from_level(None);
-    }
-    MemoryPressure::from_level(u32::try_from(level).ok())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn observe_memory_pressure() -> MemoryPressure {
-    MemoryPressure::from_level(None)
-}
-
-#[cfg(target_os = "macos")]
-fn observe_thermal_normal_raw() -> bool {
-    // `IOReturn.h`: err_iokit | err_sub(0) | 0x2f0 (`kIOReturnNotFound`).
-    // Matches `pmset -g therm` reporting "No thermal/performance warning level
-    // has been recorded" only when both IOKit queries return `kIOReturnNotFound`.
-    const K_IO_RETURN_NOT_FOUND: i32 = 0xe000_02f0_u32 as i32;
-
-    #[link(name = "IOKit", kind = "framework")]
-    unsafe extern "C" {
-        fn IOPMGetThermalWarningLevel(thermal_level: *mut u32) -> i32;
-        fn IOPMGetPerformanceWarningLevel(perf_level: *mut u32) -> i32;
-    }
-
-    let mut thermal_level: u32 = 0;
-    let mut perf_level: u32 = 0;
-    // SAFETY: each IOKit call writes at most one u32 into the valid stack pointer
-    // and retains no pointer after returning.
-    let (thermal_rc, perf_rc) = unsafe {
-        (
-            IOPMGetThermalWarningLevel(&raw mut thermal_level),
-            IOPMGetPerformanceWarningLevel(&raw mut perf_level),
-        )
-    };
-    thermal_rc == K_IO_RETURN_NOT_FOUND && perf_rc == K_IO_RETURN_NOT_FOUND
-}
-
-#[cfg(target_os = "macos")]
-fn observe_thermal_normal() -> Result<bool, CandidateError> {
-    run_bounded(
+fn observe_host_probes(include_cache_headroom: bool) -> Result<HostProbeObservation, CandidateError> {
+    observe_host_probes_with(
+        HostProbeCommands::apple_platform(),
         ADMISSION_PROBE_TIMEOUT,
-        observe_thermal_normal_raw,
-        "Timed out observing thermal/performance status.",
+        include_cache_headroom,
     )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn observe_thermal_normal() -> Result<bool, CandidateError> {
-    Ok(false)
 }
 
 #[derive(Debug, Serialize)]
@@ -300,9 +283,13 @@ pub struct OperatingSample {
     pub swapouts: u64,
 }
 
-pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
-    let vm = observe_vm_snapshot(true)?;
-    let free_plus_file_cache_estimate_bytes = vm
+fn operating_sample_with(
+    commands: HostProbeCommands,
+    timeout: Duration,
+) -> Result<OperatingSample, CandidateError> {
+    let observed = observe_host_probes_with(commands, timeout, true)?;
+    let free_plus_file_cache_estimate_bytes = observed
+        .vm
         .free_plus_file_cache_estimate_bytes
         .ok_or_else(|| {
             CandidateError::new(
@@ -311,12 +298,16 @@ pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
             )
         })?;
     Ok(OperatingSample {
-        free_memory_bytes: vm.free_memory_bytes,
+        free_memory_bytes: observed.vm.free_memory_bytes,
         free_plus_file_cache_estimate_bytes,
-        memory_pressure: observe_memory_pressure(),
-        thermal_normal: observe_thermal_normal()?,
-        swapouts: vm.swapouts,
+        memory_pressure: observed.memory_pressure,
+        thermal_normal: observed.thermal_normal,
+        swapouts: observed.vm.swapouts,
     })
+}
+
+pub fn operating_sample() -> Result<OperatingSample, CandidateError> {
+    operating_sample_with(HostProbeCommands::apple_platform(), ADMISSION_PROBE_TIMEOUT)
 }
 
 pub fn validate_operating(
@@ -478,9 +469,10 @@ fn probe_with_disk_budget(
             .push("WU02 provider requires Apple Silicon macOS.".into());
         return Ok(result);
     }
-    let vm = observe_vm_snapshot(profile == Profile::Development)?;
+    let observed = observe_host_probes(profile == Profile::Development)?;
+    let vm = observed.vm;
     result.free_memory_bytes = Some(vm.free_memory_bytes);
-    result.memory_pressure = observe_memory_pressure();
+    result.memory_pressure = observed.memory_pressure;
     result.memory_pressure_normal =
         result.memory_pressure.memory_pressure_state == MemoryPressureState::Normal;
     let budget_memory = if profile == Profile::Development {
@@ -544,7 +536,7 @@ fn probe_with_disk_budget(
     if let Some(reason) = disk_shortfall(profile, owned, available) {
         result.reasons.push(reason.into());
     }
-    result.thermal_normal = observe_thermal_normal()?;
+    result.thermal_normal = observed.thermal_normal;
     if !result.thermal_normal {
         result
             .reasons
@@ -1199,52 +1191,126 @@ mod tests {
         }
     }
 
+    fn sh_command(script: &str) -> std::process::Command {
+        let mut cmd = clean_command(Path::new("/bin/sh"));
+        cmd.args(["-c", script]);
+        cmd
+    }
+
     #[test]
-    fn bounded_observation_enforces_wall_clock_timeout_and_parses_thermal_text() {
+    fn operating_sample_bounds_and_reaps_hanging_pressure_and_thermal_probes() {
         assert!(thermal_normal(
             "No thermal warning level has been recorded\nNo performance warning level has been recorded\n"
         ));
         assert!(!thermal_normal("CPU_Speed_Limit = 80\n"));
 
-        assert_eq!(
-            run_bounded(Duration::from_secs(1), || 42u32, "timed out").unwrap(),
-            42
-        );
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let err = run_bounded(
-            Duration::from_millis(25),
-            move || {
-                let _ = rx.recv_timeout(Duration::from_secs(2));
-                true
+        let valid_vm_stat = format_apple_vm_stat(16_384, 1_000, 100, 500, 3);
+        let vm_cmd = || sh_command(&format!("printf '%s' '{valid_vm_stat}'"));
+        let pressure_ok = || sh_command("printf '1\\n'");
+        let thermal_ok = || {
+            sh_command(
+                "printf 'No thermal warning level has been recorded\\nNo performance warning level has been recorded\\n'",
+            )
+        };
+
+        // Production operating_sample_with path succeeds when all three probes return promptly.
+        let sample = operating_sample_with(
+            HostProbeCommands {
+                vm_stat: vm_cmd(),
+                pressure: pressure_ok(),
+                thermal: thermal_ok(),
             },
-            "Timed out observing thermal/performance status.",
+            Duration::from_secs(2),
         )
-        .unwrap_err();
-        let _ = tx.send(());
-        assert_eq!(err.code, "admission_unavailable");
+        .unwrap();
+        assert_eq!(sample.free_memory_bytes, 900 * 16_384);
+        assert_eq!(sample.free_plus_file_cache_estimate_bytes, 1_300 * 16_384);
+        assert_eq!(sample.memory_pressure.memory_pressure_level, Some(1));
+        assert!(sample.thermal_normal);
+        assert_eq!(sample.swapouts, 3);
+
+        // Both pressure and thermal timeouts must bound caller latency AND kill + reap
+        // the overdue subprocess before returning to the caller.
+        let dir = crate::private_test_root(&std::env::temp_dir(), "hack-admission-timeout");
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        for (label, hang_pressure) in [("pressure", true), ("thermal", false)] {
+            let pid_file = dir.join(format!("{label}.pid"));
+            let mut hanging = clean_command(Path::new("/bin/sh"));
+            hanging.args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30",
+                "sh",
+                pid_file.to_str().unwrap(),
+            ]);
+            let commands = if hang_pressure {
+                HostProbeCommands {
+                    vm_stat: vm_cmd(),
+                    pressure: hanging,
+                    thermal: thermal_ok(),
+                }
+            } else {
+                HostProbeCommands {
+                    vm_stat: vm_cmd(),
+                    pressure: pressure_ok(),
+                    thermal: hanging,
+                }
+            };
+            let started = std::time::Instant::now();
+            let err = operating_sample_with(commands, Duration::from_millis(250)).unwrap_err();
+            assert_eq!(
+                err.code, "provider_timeout_uncertain",
+                "{label} timeout must report provider_timeout_uncertain"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{label} timeout exceeded bounded wall clock: {:?}",
+                started.elapsed()
+            );
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            {
+                // SAFETY: signal 0 only probes whether the PID still exists.
+                let alive = unsafe { libc::kill(pid, 0) };
+                assert_eq!(
+                    alive, -1,
+                    "{label} probe child {pid} must be killed and reaped before returning"
+                );
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::ESRCH),
+                    "{label} probe child {pid} must not remain live or zombie"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn native_macos_observation_matches_platform_tools_and_probe() {
-        let vm = observe_vm_snapshot(true).unwrap();
-        assert!(vm.free_plus_file_cache_estimate_bytes.unwrap() > 0);
+        let observed = observe_host_probes(true).unwrap();
+        assert!(observed.vm.free_plus_file_cache_estimate_bytes.unwrap() > 0);
         let pmset = run(
             clean_command(Path::new("/usr/bin/pmset")).args(["-g", "therm"]),
             ADMISSION_PROBE_TIMEOUT,
         )
         .unwrap();
-        assert_eq!(observe_thermal_normal().unwrap(), thermal_normal(&pmset));
+        assert_eq!(observed.thermal_normal, thermal_normal(&pmset));
         let sysctl = run(
             clean_command(Path::new("/usr/sbin/sysctl"))
                 .args(["-n", "kern.memorystatus_vm_pressure_level"]),
             ADMISSION_PROBE_TIMEOUT,
         )
         .unwrap();
-        let pressure = observe_memory_pressure();
-        assert!(pressure.memory_pressure_level.is_some());
+        assert!(observed.memory_pressure.memory_pressure_level.is_some());
         assert_eq!(
-            pressure.memory_pressure_state,
+            observed.memory_pressure.memory_pressure_state,
             MemoryPressure::parse(&sysctl).memory_pressure_state
         );
         let op = operating_sample().unwrap();

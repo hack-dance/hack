@@ -8,7 +8,8 @@ mod restart_rebind;
 pub(super) use restart_rebind::probe_tick;
 #[cfg(target_os = "macos")]
 pub(super) use restart_rebind::{
-    changed_publications, reserve_rebind, retire_rebind, supervise_probes, supervised_service,
+    Rebind, changed_publications, reserve_rebind, retire_rebind, supervise_probes,
+    supervised_service,
 };
 
 #[cfg(target_os = "macos")]

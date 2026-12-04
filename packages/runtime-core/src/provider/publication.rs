@@ -1638,6 +1638,35 @@ fn check_socket_cached(
     Ok(())
 }
 
+fn verify_cached_owner(
+    c: &Candidate,
+    cached: &CachedOwner,
+    now: Option<i128>,
+    uid: u32,
+) -> Result<bool, CandidateError> {
+    if cached.checkout != c.checkout || cached.state_root != c.state_root {
+        return Ok(false);
+    }
+    let run_dir = c.state_root.join("run");
+    let smolvm_dir = run_dir.join("smolvm");
+    let owner_path = smolvm_dir.join("owner.json");
+    let home_dir = smolvm_dir.join("home");
+    // Always revalidate the entire ancestor chain and private home directory on
+    // warm hits so a symlinked ancestor above state_root is refused immediately.
+    state::check_private_directory(&home_dir)?;
+    if let Some(parent) = cached.short_home.parent() {
+        crate::reject_aliased_state(parent)?;
+    }
+    Ok(now.is_some_and(|t| cached.owner_fp.settled_before(t))
+        && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+        && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+        && stat_private_dir_fingerprint(&smolvm_dir, uid) == Some(cached.smolvm_dir_fp)
+        && stat_private_regular_fingerprint(&owner_path, uid) == Some(cached.owner_fp)
+        && stat_private_dir_fingerprint(&home_dir, uid) == Some(cached.home_dir_fp)
+        && stat_symlink_fingerprint(&cached.short_home, uid) == Some(cached.short_home_fp)
+        && fs::read_link(&cached.short_home).ok().as_deref() == Some(home_dir.as_path()))
+}
+
 fn load_owner_token_cached(
     c: &Candidate,
     cache: &mut PublicationLookupCache,
@@ -1649,38 +1678,22 @@ fn load_owner_token_cached(
     let owner_path = smolvm_dir.join("owner.json");
     let home_dir = smolvm_dir.join("home");
     let now = cache.now_nanos();
-    if let Some(cached) = &cache.owner
-        && cached.checkout == c.checkout
-        && cached.state_root == c.state_root
-    {
-        // Always revalidate the entire ancestor chain and private home directory on
-        // warm hits so a symlinked ancestor above state_root is refused immediately.
-        if let Err(err) = state::check_private_directory(&home_dir) {
-            cache.owner = None;
-            return Err(err);
-        }
-        if let Some(parent) = cached.short_home.parent()
-            && let Err(err) = crate::reject_aliased_state(parent)
-        {
-            cache.owner = None;
-            return Err(err);
-        }
-        if now.is_some_and(|t| cached.owner_fp.settled_before(t))
-            && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
-            && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
-            && stat_private_dir_fingerprint(&smolvm_dir, uid) == Some(cached.smolvm_dir_fp)
-            && stat_private_regular_fingerprint(&owner_path, uid) == Some(cached.owner_fp)
-            && stat_private_dir_fingerprint(&home_dir, uid) == Some(cached.home_dir_fp)
-            && stat_symlink_fingerprint(&cached.short_home, uid) == Some(cached.short_home_fp)
-            && fs::read_link(&cached.short_home).ok().as_deref() == Some(home_dir.as_path())
-        {
-            let token = cached.token.clone();
-            let owner_fp = cached.owner_fp;
-            #[cfg(test)]
-            {
-                cache.owner_hits += 1;
+    if let Some(cached) = &cache.owner {
+        match verify_cached_owner(c, cached, now, uid) {
+            Ok(true) => {
+                let token = cached.token.clone();
+                let owner_fp = cached.owner_fp;
+                #[cfg(test)]
+                {
+                    cache.owner_hits += 1;
+                }
+                return Ok((token, Some(owner_fp)));
             }
-            return Ok((token, Some(owner_fp)));
+            Ok(false) => {}
+            Err(err) => {
+                cache.owner = None;
+                return Err(err);
+            }
         }
     }
     cache.owner = None;
@@ -1692,11 +1705,14 @@ fn load_owner_token_cached(
     let before_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
     let owner = state::Owner::load_for_hostname_lookup(c)?;
     let after_owner_fp = stat_private_regular_fingerprint(&owner_path, uid);
+    // Only cache and allow a post-observation fast path when the live HOME alias
+    // symlink itself is present and verified. Clean-stopped owners with an absent
+    // alias always reload via `Owner::load_for_hostname_lookup` so a newly created
+    // `owner.pending` file is never missed.
     if let Some(owner_fp) = after_owner_fp
         && before_owner_fp == Some(owner_fp)
         && read_started.is_some_and(|t| owner_fp.settled_before(t))
-    {
-        if let (
+        && let (
             Some(state_root_fp),
             Some(run_dir_fp),
             Some(smolvm_dir_fp),
@@ -1708,20 +1724,21 @@ fn load_owner_token_cached(
             stat_private_dir_fingerprint(&smolvm_dir, uid),
             stat_private_dir_fingerprint(&home_dir, uid),
             stat_symlink_fingerprint(&owner.short_home, uid),
-        ) {
-            cache.owner = Some(CachedOwner {
-                checkout: c.checkout.clone(),
-                state_root: c.state_root.clone(),
-                state_root_fp,
-                run_dir_fp,
-                smolvm_dir_fp,
-                owner_fp,
-                home_dir_fp,
-                short_home: owner.short_home,
-                short_home_fp,
-                token: owner.token.clone(),
-            });
-        }
+        )
+        && fs::read_link(&owner.short_home).ok().as_deref() == Some(home_dir.as_path())
+    {
+        cache.owner = Some(CachedOwner {
+            checkout: c.checkout.clone(),
+            state_root: c.state_root.clone(),
+            state_root_fp,
+            run_dir_fp,
+            smolvm_dir_fp,
+            owner_fp,
+            home_dir_fp,
+            short_home: owner.short_home,
+            short_home_fp,
+            token: owner.token.clone(),
+        });
         return Ok((owner.token, Some(owner_fp)));
     }
     Ok((owner.token, None))
@@ -1969,15 +1986,26 @@ fn lookup_hostname_cached_inner(
     let uid = unsafe { libc::geteuid() };
     let now = cache.now_nanos();
     let owner_unchanged = owner_fp_before.is_some_and(|before| {
-        now.is_some_and(|t| before.settled_before(t))
-            && state::check_private_directory(&c.state_root.join("run/smolvm/home")).is_ok()
-            && stat_private_regular_fingerprint(&c.state_root.join("run/smolvm/owner.json"), uid)
-                == Some(before)
+        cache.owner.as_ref().is_some_and(|cached| {
+            cached.owner_fp == before
+                && verify_cached_owner(c, cached, now, uid).ok() == Some(true)
+        })
     });
     let state_unchanged = state_fp_before.is_some_and(|before| {
-        now.is_some_and(|t| before.settled_before(t))
-            && state::check_private_directory(&root(c)).is_ok()
-            && stat_private_regular_fingerprint(&root(c).join("state.json"), uid) == Some(before)
+        cache.registry.as_ref().is_some_and(|cached| {
+            let run_dir = c.state_root.join("run");
+            let pub_root = root(c);
+            cached.state_root == c.state_root
+                && cached.owner == owner
+                && cached.state_fp == before
+                && now.is_some_and(|t| before.settled_before(t))
+                && state::check_private_directory(&pub_root).is_ok()
+                && stat_dir_fingerprint(&c.state_root) == Some(cached.state_root_fp)
+                && stat_dir_fingerprint(&run_dir) == Some(cached.run_dir_fp)
+                && stat_private_dir_fingerprint(&pub_root, uid) == Some(cached.pub_root_fp)
+                && stat_private_regular_fingerprint(&pub_root.join("state.json"), uid)
+                    == Some(before)
+        })
     });
     if !(owner_unchanged && state_unchanged) {
         if !owner_unchanged {

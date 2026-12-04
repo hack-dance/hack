@@ -249,14 +249,28 @@ fn racy_same_tick_files_are_never_cached_or_trusted_to_skip_recheck() {
     fixture
         .lookup_with_cache(name, &mut cache, |_| Ok(()))
         .unwrap();
-    assert_eq!(cache.registry_hits, 1);
+    // Lookup 1 populates state.json and re-hits it on the post-observation check
+    // (because the clean-stopped absent-alias owner is never cached); lookup 2 hits
+    // state.json on both initial and post-observation checks.
+    assert_eq!(cache.registry_hits, 3);
+    assert_eq!(cache.owner_hits, 0);
     assert_eq!(cache.registry_misses, misses_after_populate);
-    // owner.json is uncached here (no live short_home symlink in this portable
-    // fixture), so state_fp stayed cached while owner rechecked cleanly.
-    assert!(cache.post_observation_rechecks >= rechecks_after_populate);
+    assert!(cache.post_observation_rechecks > rechecks_after_populate);
+}
 
-    // Same-tick staged binary must also stay out of verified_binaries until settled.
+#[cfg(target_os = "macos")]
+#[test]
+fn coarse_clock_staged_binary_never_uses_stale_cache() {
+    let fixture = Fixture::new();
+    let mut cache = PublicationLookupCache::new();
+
+    // Same-tick staged binary must stay out of verified_binaries until settled.
     let mut binary_entry = fixture.live.clone();
+    binary_entry.reservation = format!(
+        "{:016x}{:016x}",
+        u64::from(std::process::id()),
+        system_now_nanos().unwrap_or(1) as u64
+    );
     let payload = b"coarse-clock-staged-binary";
     binary_entry.digest = format!("{:x}", crate::Hex(Sha256::digest(payload)));
     let (bin_path, stage) = ensure_cached_binary(
@@ -268,6 +282,13 @@ fn racy_same_tick_files_are_never_cached_or_trusted_to_skip_recheck() {
     .unwrap();
     let pub_dir = directory(&binary_entry);
     fs::DirBuilder::new().mode(0o700).create(&pub_dir).unwrap();
+    struct RemoveDirOnDrop(PathBuf);
+    impl Drop for RemoveDirOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = RemoveDirOnDrop(pub_dir.clone());
     let pub_meta = fs::symlink_metadata(&pub_dir).unwrap();
     binary_entry.process.executable = bin_path.clone();
     binary_entry.directory = Some((pub_meta.dev(), pub_meta.ino()));
@@ -286,7 +307,148 @@ fn racy_same_tick_files_are_never_cached_or_trusted_to_skip_recheck() {
     verify_staged_binary_with_cache(&binary_entry, Some(&mut cache)).unwrap();
     verify_staged_binary_with_cache(&binary_entry, Some(&mut cache)).unwrap();
     assert_eq!(cache.binary_hash_hits, 1);
-    let _ = fs::remove_dir_all(&pub_dir);
+}
+
+#[test]
+fn clean_stopped_owner_pending_write_during_observation_refuses_with_missing_home() {
+    let fixture = Fixture::new();
+    let name = &fixture.live.hostnames[0];
+    let mut cache = PublicationLookupCache::new();
+    cache.advance_clock_past_racy_window();
+
+    // Baseline succeeds with a settled clean-stopped owner and absent HOME alias,
+    // and never caches the owner token because the alias exception must be
+    // revalidated at the final boundary.
+    fixture
+        .lookup_with_cache(name, &mut cache, |_| Ok(()))
+        .unwrap();
+    assert_eq!(cache.owner_hits, 0);
+
+    // A pending owner write appears during publisher observation while owner.json
+    // and state.json remain unchanged: the final owner check MUST reload and refuse.
+    let pending_path = fixture.candidate.state_root.join("run/smolvm/owner.pending");
+    let rechecks_before = cache.post_observation_rechecks;
+    let err = fixture
+        .lookup_with_cache(name, &mut cache, |_| {
+            fs::write(&pending_path, b"pending").unwrap();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "provider_home_missing");
+    assert!(cache.post_observation_rechecks > rechecks_before);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_owner_alias_removed_during_observation_refuses_with_missing_home() {
+    let base = crate::private_test_root(&std::env::temp_dir(), "hack-pub-live-alias");
+    let candidate = Candidate::discover(&base).unwrap();
+    let unique = format!(
+        "{:08x}{:04x}",
+        std::process::id(),
+        (system_now_nanos().unwrap_or(1) as u16) ^ 0x5a5a
+    );
+    let owner_token = format!("{unique}{}", "b".repeat(20));
+    let smolvm_dir = candidate.state_root.join("run/smolvm");
+    let home_dir = smolvm_dir.join("home");
+    state::private_directory(&smolvm_dir).unwrap();
+    state::private_directory(&home_dir).unwrap();
+    let short_home = PathBuf::from(format!("/private/tmp/hkl-{unique}"));
+    let _ = fs::remove_file(&short_home);
+    symlink(&home_dir, &short_home).unwrap();
+    struct Cleanup {
+        base: PathBuf,
+        short_home: PathBuf,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.short_home);
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+    let _cleanup = Cleanup {
+        base,
+        short_home: short_home.clone(),
+    };
+    let owner_json = serde_json::json!({
+        "version": 1,
+        "checkout": candidate.checkout,
+        "token": owner_token,
+        "machine": format!("hack-{}", &owner_token[..12]),
+        "short_home": short_home,
+        "created": true,
+        "phase": "running",
+        "process": null,
+        "storage": null,
+        "overlay": null,
+        "guest_boot_id": "boot-1",
+        "daemon_pid": 1,
+        "daemon_start": 1,
+        "rootfs_digest": null,
+        "clean_stop": null,
+    });
+    state::write(&smolvm_dir.join("owner.json"), &owner_json).unwrap();
+    let mut entry = Entry {
+        owner: owner_token,
+        run: "b".repeat(32),
+        reservation: "c".repeat(32),
+        slot: 0,
+        port: 0,
+        unix: true,
+        hostnames: vec!["live-alias.example.test".into()],
+        token: "d".repeat(32),
+        process: identity::ProcessIdentity {
+            pid: 4242,
+            start_micros: 1,
+            // SAFETY: geteuid has no preconditions.
+            uid: unsafe { libc::geteuid() },
+            executable: PathBuf::new(),
+        },
+        digest: "e".repeat(64),
+        directory: Some((1, 2)),
+        binary: Some(BinaryStage {
+            device: 1,
+            inode: 3,
+            ready: true,
+        }),
+        reaped: None,
+    };
+    entry.process.executable = directory(&entry).join("publisher");
+    save(&candidate, &BTreeMap::from([(entry.reservation.clone(), entry.clone())])).unwrap();
+
+    // Warm both owner and registry caches past the racy window.
+    let mut cache = PublicationLookupCache::new();
+    cache.advance_clock_past_racy_window();
+    for _ in 0..2 {
+        lookup_hostname_cached_inner(
+            &candidate,
+            "live-alias.example.test",
+            &mut cache,
+            |_, _| Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+    }
+    assert_eq!(cache.owner_hits, 1);
+    assert_eq!(cache.registry_hits, 1);
+
+    // Removing the live owner's HOME alias during observation while owner.json and
+    // state.json remain unchanged MUST fail the post-observation check with
+    // provider_home_missing instead of serving the cached route.
+    let rechecks_before = cache.post_observation_rechecks;
+    let err = lookup_hostname_cached_inner(
+        &candidate,
+        "live-alias.example.test",
+        &mut cache,
+        |_, _| {
+            fs::remove_file(&short_home).unwrap();
+            Ok(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "provider_home_missing");
+    assert!(cache.post_observation_rechecks > rechecks_before);
 }
 
 #[test]
@@ -307,7 +469,7 @@ fn warm_cached_lookup_refuses_aliased_ancestor_above_state_root() {
     fixture
         .lookup_with_cache(name, &mut cache, |_| Ok(()))
         .unwrap();
-    assert_eq!(cache.registry_hits, 1);
+    assert_eq!(cache.registry_hits, 3);
 
     // Rename an ancestor above state_root and replace it with a symlink to the
     // moved directory: every file inode and timestamp below state_root is unchanged,

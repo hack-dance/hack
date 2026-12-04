@@ -312,6 +312,13 @@ test("the usage path comes from the command words in argv", () => {
     usagePathFromArgv(CLI_SPEC, ["--no-interactive", "env", "exec", "-x"])
   ).toEqual(["env", "exec"]);
   expect(usagePathFromArgv(CLI_SPEC, ["--bogus"])).toEqual([]);
+  // Option values are never read as command words (review finding).
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["host", "--scope", "shell", "exec", "--bogus"])
+  ).toEqual(["host", "exec"]);
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["--path", "/tmp/example", "logs", "--bogus"])
+  ).toEqual(["logs"]);
   expect(usagePathFromArgv(CLI_SPEC, ["nosuchcommand", "--x"])).toEqual([]);
 });
 

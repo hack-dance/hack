@@ -7,8 +7,12 @@ import {
   HackCliError,
 } from "../lib/cli-result.ts";
 import { beginComposeBuildWarnings } from "../lib/compose-build-privacy.ts";
-import { setNoInteractiveFlag } from "../lib/interactivity.ts";
+import {
+  isExplicitlyNonInteractive,
+  setNoInteractiveFlag,
+} from "../lib/interactivity.ts";
 import { closeLifecycleProgress } from "../lib/lifecycle-progress.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { reserveStdoutForMachineOutput } from "../lib/machine-stdout.ts";
 import {
   MissingProjectContextError,
@@ -38,6 +42,7 @@ import {
   parseOptionsForCommand,
   parsePositionalsForCommand,
   resolveCommand,
+  scannedCommandPath,
 } from "./command.ts";
 import { resolveRequestedEnvName } from "./env-selection.ts";
 import { printHelpForPath } from "./help.ts";
@@ -254,17 +259,32 @@ async function resolveInvocationEngine(input: {
   return undefined;
 }
 
-function isFollowLogs(argv: readonly string[]): boolean {
+export function isFollowLogs(argv: readonly string[]): boolean {
   try {
     const parsed = parseCliArgv(CLI_SPEC, argv, { allowUnknownOptions: true });
+    // The same decision `hack logs` makes (HACK-2938).
     return (
       resolveCommand(CLI_SPEC, parsed.positionals).command?.name === "logs" &&
-      parsed.values["no-follow"] !== true
+      resolveLogsFollow({
+        follow: parsed.values.follow === true,
+        noFollow: parsed.values["no-follow"] === true,
+        explicitlyNonInteractive:
+          parsed.values["no-interactive"] === true ||
+          isExplicitlyNonInteractive(),
+      })
     );
   } catch {
     // A missing option value can defeat even permissive parsing. The direct
     // command spelling is still unambiguous; do not infer it from option values.
-    return argv[0] === "logs" && !argv.includes("--no-follow");
+    return (
+      argv[0] === "logs" &&
+      resolveLogsFollow({
+        follow: argv.includes("--follow") || argv.includes("-f"),
+        noFollow: argv.includes("--no-follow"),
+        explicitlyNonInteractive:
+          argv.includes("--no-interactive") || isExplicitlyNonInteractive(),
+      })
+    );
   }
 }
 
@@ -513,24 +533,14 @@ function selectedProjectBlocker(
 
 /** One-line pointer to a command's help, printed after a handler refusal. */
 /**
- * The command path that the leading words of `argv` name, ignoring options
- * and stopping at `--`. Used only to choose which help to print after a
- * parse error; an option value read as a word just ends the match early.
+ * The command path argv names, for the help shown after a parse error. It
+ * uses the parser's own scan, so an option value is never read as a command.
  */
 export function usagePathFromArgv(
   cli: typeof CLI_SPEC,
   argv: readonly string[]
 ): readonly string[] {
-  const words: string[] = [];
-  for (const token of argv) {
-    if (token === "--") {
-      break;
-    }
-    if (!token.startsWith("-")) {
-      words.push(token);
-    }
-  }
-  return resolveCommand(cli, words).path.map((command) => command.name);
+  return scannedCommandPath(cli, argv);
 }
 
 export function usageHint(path: readonly string[]): string {

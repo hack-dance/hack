@@ -136,6 +136,8 @@ Environment overrides:
 - `HACK_INSTALL_VERSION`: override version (top-level installer)
 - `HACK_RELEASE_BASE_URL`: override the archive download base URL (top-level installer).
   The digest never comes from this URL.
+- `TMPDIR`: where the top-level installer keeps its download and extraction scratch
+  (`/tmp` when unset), on Linux and macOS alike. The scratch is removed on exit.
 - `HACK_INSTALL_SHA256`: the expected archive SHA-256 (top-level installer); overrides
   the digest written into the installer.
 

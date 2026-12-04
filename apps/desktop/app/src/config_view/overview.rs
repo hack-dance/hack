@@ -50,10 +50,11 @@ impl HackApp {
                 .iter()
                 .filter(|step: &&Step| step.stage == stage)
                 .map(|step| {
-                    if step.name.is_empty() {
+                    // A blank name runs unnamed: show what runs instead.
+                    if step.name.trim().is_empty() {
                         step.command.shown()
                     } else {
-                        step.name.clone()
+                        lifecycle::shown(&step.name)
                     }
                 })
                 .collect()

@@ -459,10 +459,10 @@ impl HackApp {
         let path = step.path.clone();
         let id = SharedString::from(format!("config-step-{}", step.path));
         let error = rows.errors.get(&step.path).cloned();
-        let name = if step.name.is_empty() {
+        let name = if step.name.trim().is_empty() {
             "unnamed".to_owned()
         } else {
-            step.name.clone()
+            lifecycle::shown(&step.name)
         };
         let mut row = div()
             .id(id)
@@ -487,7 +487,7 @@ impl HackApp {
                         div()
                             .truncate()
                             .type_step(text::BODY_STRONG)
-                            .text_color(if step.name.is_empty() {
+                            .text_color(if step.name.trim().is_empty() {
                                 ui.p.text_muted
                             } else {
                                 ui.p.text_primary

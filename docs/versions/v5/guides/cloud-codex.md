@@ -10,10 +10,17 @@
 > that allowed only listed hosts. The provider's documentation was read on
 > 2026-12-04
 > ([cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments)).
+>
+> **Reported from a real environment, Dec 4 2026** (a user's Codex Cloud
+> session, not run by us): `docker info` reported Docker server 29.9.2; with
+> restricted internet and the Package managers preset, a pinned Hack release
+> download worked through `github.com` and `release-assets.githubusercontent.com`,
+> and Bun installed from `registry.npmjs.org`; `HACK_ENV_SECRET_KEY` as an
+> Environment variable reached tasks.
 
-Codex documents no Docker engine in cloud tasks, and in the reproduced
-environment none could run (see [What happens with Docker](#what-happens-with-docker)).
-So the honest shape has two tiers:
+Whether Docker runs depends on the environment: check `docker info`. A real
+Codex Cloud environment reported a working Docker server; the reproduced
+container had none (see [Docker](#docker)). So the honest shape has two tiers:
 
 1. **Env-only, always:** Hack resolves the project's values, including
    encrypted ones, and gives them to one command at a time: tests, type
@@ -49,10 +56,15 @@ From Codex's documentation:
   `api.github.com` under additional domains. With only the preset's hosts, the
   install stopped with `hack-next: Network unavailable or interrupted;
   installation unchanged.`; with only `registry.npmjs.org`, the first download
-  got 403. Docker Hub hosts are not in the preset either.
-- **Install script:** paste
-  [`examples/cloud/codex/hack-setup.sh`](https://github.com/hack-dance/hack/blob/next/examples/cloud/codex/hack-setup.sh).
-  It installs into `/workspace/.<repo>-tools`, beside the checkout, because the
+  got 403. Docker Hub hosts are not in the preset either. Add your project's
+  private registry and any other binary download host as custom domains too.
+  (The real-environment report above downloaded a stable release archive,
+  which needs no `api.github.com`; the `hack-next` installer does.)
+- **Install script:** commit
+  [`examples/cloud/codex/hack-setup.sh`](https://github.com/hack-dance/hack/blob/next/examples/cloud/codex/hack-setup.sh)
+  to the repository (for example as `scripts/hack-setup.sh`) and make the
+  form's Install script only call it: `sh scripts/hack-setup.sh`. The script
+  then changes with the code it sets up. It installs into `/workspace/.<repo>-tools`, beside the checkout, because the
   published filesystem is what persists, and it does not edit shell profiles.
   It skips the install when the pinned version is already there, checks the
   installer against the release's `INSTALLER-SHA256SUMS`, asserts the version,
@@ -113,19 +125,22 @@ from reading `.env` itself. If you need a Bun version other than the image's,
 install it from the npm registry (`@oven/bun-linux-<arch>`), which the preset
 allows, rather than from `bun.sh`, which it does not.
 
-- **Start skill:** paste the template below, with your repository name,
-  services and health check filled in. It is addressed to the agent. Tier 1
-  and the tier 2 preflight ran in the reproduced environment; tier 2 itself
-  did not, as there was no Docker.
+- **Start skill:** keep the startup instructions in the repository's
+  `AGENTS.md`, and make the form's Start skill one line: "Follow the Cloud
+  environment section of AGENTS.md." Add the section below to `AGENTS.md`,
+  with your repository name, services and health check filled in. It is
+  addressed to the agent. Tier 1 and the tier 2 preflight ran in the reproduced
+  environment; tier 2 ran on a Linux machine with Docker, not in Codex.
 
-<!-- include: examples/cloud/codex/start-skill.md -->
+<!-- include: examples/cloud/codex/agents-md-section.md -->
 ````markdown
-# Start this project
+## Cloud environment
 
+For agents in a cloud environment (the environment's Start skill points here).
 Work from the existing checkout. Each cloud task is already isolated; make a
 git worktree only when asked.
 
-## Activate the tools in each shell
+### Activate the tools in each shell
 
 ```sh
 cd /workspace/<repo>
@@ -134,14 +149,14 @@ export HACK_NO_INTERACTIVE=1
 hack-next --version
 ```
 
-## Secrets
+### Secrets
 
 The environment provides `HACK_ENV_SECRET_KEY`. Use Hack to give tokens to the
 one command that needs them (`hack-next env exec` or `hack-next host exec`);
 never print them or write them to a shell profile, log or file. If the Install
 script stopped, fix that before type checks or tests.
 
-## Tier 1: always available, no services
+### Tier 1: always available, no services
 
 Run commands that need the project's env through Hack:
 
@@ -150,7 +165,7 @@ hack-next env exec --service <service> -- <test or type-check command>
 hack-next env explain <KEY> --service <service>
 ```
 
-## Tier 2: the full stack, only when the preflight passes
+### Tier 2: the full stack, only when the preflight passes
 
 ```sh
 docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1
@@ -191,8 +206,8 @@ cloud tasks. Personal skills from your local computer aren't synced to cloud
 environments." A Hack plugin or skill installed on your own machine does not
 exist in a cloud task. Put the guidance in the repository instead:
 `hack-next setup codex` (project scope by default) writes Hack's Codex skills
-into the checkout under `.codex/skills/`, and the Start skill above carries the
-environment-specific steps. Commit both. Whether Codex cloud tasks load
+into the checkout under `.codex/skills/`, and the `AGENTS.md` section above
+carries the environment-specific steps. Commit both. Whether Codex cloud tasks load
 `.codex/skills/` was not tested.
 
 ## Cloud credentials
@@ -202,7 +217,12 @@ workload-identity route under **Advanced → OIDC**: add a connection (or create
 one for a supported provider), configure trust in the provider with the
 **Issuer**, **Audience** and **Subject** that Codex shows, confirm the alias,
 save and republish, then test one allowed and one denied call in a new task.
-The provider's endpoints must also be allowed in the network policy. The
+The provider's endpoints must also be allowed in the network policy.
+Reported from a real environment, Dec 4 2026: the environment shows no
+Issuer, Audience or Subject until a workspace admin creates the identity
+connection, so the order is: the workspace admin creates the connection and
+reads its claims, then the cloud provider's admin creates the role that trusts
+them. The
 alternatives it documents are a Tailscale VPN (reusable, ephemeral auth key)
 and HTTP secrets that the proxy substitutes for allowed HTTPS hosts. See
 [cloud environments](https://learn.chatgpt.com/docs/environments/cloud-environments).
@@ -218,9 +238,13 @@ the agent phase had no network to reinstall. Whether a real Codex publish keeps
 the identity is not known. If tasks show that refusal, republish so the
 Install script runs again, and report it.
 
-## What happens with Docker
+## Docker
 
-In the reproduced agent phase:
+Reported from a real environment, Dec 4 2026: `docker info` reported server
+29.9.2, so the `AGENTS.md` section's tier 2 (`hack-next up`) is possible
+there. Not run by us in the service. Check `docker info` in yours.
+
+In the reproduced container (no Docker in the image, unprivileged):
 
 - `hack-next up` with no Docker installed stops with `E_DOCKER_UNAVAILABLE`:
   "This machine has no `docker` command…".
@@ -229,7 +253,5 @@ In the reproduced agent phase:
   With `--iptables=false --bridge=none` it starts, but cannot unpack any image:
   `failed to mount ... operation not permitted`.
 
-A community thread reports the same kind of failure in Codex
-(`unshare: operation not permitted`). If your Codex environment does run
-`docker info` and `docker compose version` successfully, the Start skill's
-tier 2 applies; record the result here.
+Those failures describe an unprivileged container without Docker, not the
+Codex Cloud VM.

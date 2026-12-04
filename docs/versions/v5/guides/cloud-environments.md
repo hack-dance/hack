@@ -65,7 +65,8 @@ session: Codex says personal skills are not synced, and Claude Code loads only
 the repository's `CLAUDE.md`, `.claude/` skills and settings. Commit the
 guidance with the code: `hack-next setup codex` writes Hack's Codex skills into
 the repository (`.codex/skills/`), and each page below gives the session hook,
-start script or Start skill to commit or paste. Whether each service loads
+start script or `AGENTS.md` section to commit. Keep setup scripts in the
+repository too, and have the environment's form only call them. Whether each service loads
 those skills was not tested.
 
 ## Pick your environment
@@ -81,7 +82,7 @@ environment as its provider documents it.
 | GitHub Codespaces | Not run in the service | [Codespaces and dev containers](cloud-dev-containers.md) |
 | Claude Code on the web | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Claude Code on the web](cloud-claude-code.md) |
 | Cursor cloud agents | Run 2026-12-04 with `5.0.0-next.34`, in a local container reproducing the documented environment; not run in the service | [Cursor cloud agents](cloud-cursor.md) |
-| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; no Docker there; not run in the service | [Codex cloud](cloud-codex.md) |
+| OpenAI Codex cloud | Install script and env-only tier run 2026-12-04 with `5.0.0-next.34`, in the `codex-universal` image; Docker reported working in a real environment (Dec 4 2026); not run in the service by us | [Codex cloud](cloud-codex.md) |
 | boat.dev | Not run; page checked against the provider's documentation | [boat.dev](cloud-boat.md) |
 | Daytona | Not run; page checked against the provider's documentation | [Daytona](cloud-daytona.md) |
 

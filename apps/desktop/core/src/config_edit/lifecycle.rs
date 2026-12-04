@@ -570,7 +570,12 @@ fn step(
                     .collect()
             })
             .unwrap_or_default();
-        let conflict = text(singleton, "/on_conflict").or_else(|| text(singleton, "/onConflict"));
+        // Each runtime reads only its own spelling; show what it reads.
+        let key = match kind {
+            DocKind::Native => "/on_conflict",
+            DocKind::Legacy => "/onConflict",
+        };
+        let conflict = text(singleton, key);
         step.reuse = conflict.as_deref() == Some("adopt");
     }
     step.keeps_running = node
@@ -1564,6 +1569,24 @@ mod tests {
             json!({ "command": { "shell": "z" }, "name": "tunnel" })
         );
         assert!(value["host"]["processes"].get("tunnel").is_none());
+    }
+
+    #[test]
+    fn each_format_shows_the_conflict_key_its_runtime_reads() {
+        let legacy = read(
+            &root(
+                r#"{"lifecycle": {"up": {"before": [{"command": "serve", "persistent": true, "singleton": {"ports": [4010], "on_conflict": "fail", "onConflict": "adopt"}}]}}}"#,
+            ),
+            DocKind::Legacy,
+        );
+        assert!(legacy[0].reuse);
+        let native = read(
+            &root(
+                r#"{"schema_version": 1, "host": {"processes": {"p": {"command": {"shell": "x"}, "singleton": {"ports": [1], "on_conflict": "fail", "onConflict": "adopt"}}}}}"#,
+            ),
+            DocKind::Native,
+        );
+        assert!(!native[0].reuse);
     }
 
     #[test]

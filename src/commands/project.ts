@@ -454,6 +454,20 @@ import {
   selectHackEnvValues,
   upsertDotEnvValue,
 } from "../lib/hack-env.ts";
+import {
+  composeServiceEnvironmentKeys,
+  HOST_CA_BUNDLE_CONTAINER_PATH,
+  HOST_CA_BUNDLE_FLAG,
+  HOST_CA_BUNDLE_NATIVE_REASON,
+  HOST_CA_VARIABLES,
+  type HostCaBundleMount,
+  hostCaBundleEnvironment,
+  hostCaBundleNativeNotice,
+  parseHostCaBundleSetting,
+  prepareHostCaBundleMount,
+  resolveHostCaBundleSource,
+  withHostCaBundleRequest,
+} from "../lib/host-ca-bundle.ts";
 import { initProjectExistsError } from "../lib/init-existing-project.ts";
 import { canPrompt, requireInteractive } from "../lib/interactivity.ts";
 import { resolveInternalExtraHosts } from "../lib/internal-extra-hosts.ts";
@@ -873,6 +887,14 @@ const optWait = defineOption({
   description:
     "Native: return once every service is ready and every route answers (default: once every container has started). Compose: passed to docker compose up --wait (needs -d)",
 } as const);
+const optHostCaBundle = defineOption({
+  name: "hostCaBundle",
+  type: "string",
+  long: "--host-ca-bundle",
+  valueHint: "<auto|off|path>",
+  description:
+    "Compose backend: mount the host's CA bundle into every service and point the CA variables at it for this start (auto: SSL_CERT_FILE, else NODE_EXTRA_CA_CERTS); overrides containers.host_ca_bundle",
+} as const);
 const optRestartWait = defineOption({
   name: "wait",
   type: "boolean",
@@ -904,6 +926,7 @@ const upOptions = [
   optRefreshImages,
   optImageOffline,
   optWait,
+  optHostCaBundle,
   defineOption({
     name: "timings",
     type: "boolean",
@@ -4337,7 +4360,14 @@ async function renderInternalComposeOverrideText(opts: {
     ...opts.project,
     staticHosts: internal.extraHosts ?? undefined,
   });
-  if (!shouldBuildInternalOverride({ internal, managedExtraHosts })) {
+  // Off by default: reads one global config value and no bundle file.
+  const hostCaRequested = (await resolveHostCaBundleSource()).source !== null;
+  if (
+    !(
+      hostCaRequested ||
+      shouldBuildInternalOverride({ internal, managedExtraHosts })
+    )
+  ) {
     return null;
   }
 
@@ -4363,7 +4393,20 @@ async function renderInternalComposeOverrideText(opts: {
     caddyHosts: dns.caddyHosts,
     managedExtraHosts,
   });
-  if (!(dns.dnsServer || tls.caPath || Object.keys(extraHosts).length > 0)) {
+  // `containers.host_ca_bundle` (off by default). The copy holds Hack's
+  // local CA too, so pointing the CA variables at it keeps `*.hack` trust.
+  // An unusable bundle refuses here, before anything starts.
+  const hostCa = hostCaRequested
+    ? await prepareHostCaBundleMount({ localCaPath: tls.caPath })
+    : null;
+  if (
+    !(
+      dns.dnsServer ||
+      tls.caPath ||
+      hostCa ||
+      Object.keys(extraHosts).length > 0
+    )
+  ) {
     return null;
   }
   const text = renderInternalOverride({
@@ -4372,6 +4415,7 @@ async function renderInternalComposeOverrideText(opts: {
     extraHosts,
     caPath: tls.caPath,
     trustBundlePath: tls.bundlePath,
+    hostCa,
   });
 
   return text;
@@ -4550,6 +4594,8 @@ export function renderInternalOverride(opts: {
   readonly extraHosts: Record<string, string>;
   readonly caPath: string | null;
   readonly trustBundlePath: string | null;
+  /** `containers.host_ca_bundle`: Hack's copy of the host CA bundle, if on. */
+  readonly hostCa?: Pick<HostCaBundleMount, "hostPath" | "complete"> | null;
 }): string {
   const overrideServices = buildInternalOverrideServices({
     services: opts.services,
@@ -4557,6 +4603,7 @@ export function renderInternalOverride(opts: {
     extraHosts: opts.extraHosts,
     caPath: opts.caPath,
     trustBundlePath: opts.trustBundlePath,
+    hostCa: opts.hostCa ?? null,
   });
   const override = { services: overrideServices };
   const yaml = YAML.stringify(override, null, 2);
@@ -4566,6 +4613,8 @@ export function renderInternalOverride(opts: {
 export interface InternalOverrideService {
   readonly name: string;
   readonly enableInternalDns: boolean;
+  /** Variable names the service sets under `environment` in the project file. */
+  readonly environmentKeys?: readonly string[];
 }
 
 function buildInternalOverrideServices(opts: {
@@ -4574,6 +4623,7 @@ function buildInternalOverrideServices(opts: {
   readonly extraHosts: Record<string, string>;
   readonly caPath: string | null;
   readonly trustBundlePath: string | null;
+  readonly hostCa: Pick<HostCaBundleMount, "hostPath" | "complete"> | null;
 }): Record<string, Record<string, unknown>> {
   const overrideServices: Record<string, Record<string, unknown>> = {};
 
@@ -4598,10 +4648,50 @@ function buildInternalOverrideServices(opts: {
         bundleMounted: opts.trustBundlePath !== null,
       });
     }
+    if (opts.hostCa) {
+      applyHostCaBundle({ entry, service, hostCa: opts.hostCa });
+    }
     overrideServices[service.name] = entry;
   }
 
   return overrideServices;
+}
+
+/**
+ * Adds the host CA bundle to one service's override entry: the read-only
+ * mount, and the CA variables pointing at it in place of the internal trust
+ * values (the mounted copy already holds Hack's local CA). With the setting
+ * on, a CA variable the service sets itself under `environment` is left out
+ * of the override altogether, so the project file's value reaches the
+ * container. With an incomplete bundle the replace-semantics variables keep
+ * their internal trust values.
+ */
+function applyHostCaBundle(opts: {
+  readonly entry: Record<string, unknown>;
+  readonly service: InternalOverrideService;
+  readonly hostCa: Pick<HostCaBundleMount, "hostPath" | "complete">;
+}): void {
+  const serviceKeys = opts.service.environmentKeys ?? [];
+  const environment: Record<string, string> = {
+    ...(isRecord(opts.entry.environment)
+      ? (opts.entry.environment as Record<string, string>)
+      : {}),
+    ...hostCaBundleEnvironment({ complete: opts.hostCa.complete, serviceKeys }),
+  };
+  for (const variable of HOST_CA_VARIABLES) {
+    if (serviceKeys.includes(variable)) {
+      delete environment[variable];
+    }
+  }
+  opts.entry.volumes = [
+    ...(Array.isArray(opts.entry.volumes) ? opts.entry.volumes : []),
+    `${opts.hostCa.hostPath}:${HOST_CA_BUNDLE_CONTAINER_PATH}:ro`,
+  ];
+  if (Object.keys(environment).length > 0) {
+    opts.entry.environment = environment;
+  } else {
+    opts.entry.environment = undefined;
+  }
 }
 
 /**
@@ -4723,6 +4813,7 @@ async function readComposeServicesForInternalOverride(
     out.push({
       name,
       enableInternalDns: networks.includes(DEFAULT_INGRESS_NETWORK),
+      environmentKeys: composeServiceEnvironmentKeys(definition),
     });
   }
   return out;
@@ -8243,6 +8334,51 @@ function nativeImageTagMode(
 }
 
 async function handleUp(
+  input: Parameters<typeof handleUpUnlocked>[0]
+): Promise<number> {
+  const raw = input.args.options.hostCaBundle;
+  if (raw === undefined) {
+    await noteHostCaBundleOnNative({ json: input.args.options.json === true });
+    return await handleUpWithHostCaBundle(input);
+  }
+  if (activeRuntimeEngine().engine === "native") {
+    throw new CliUsageError(
+      `${HOST_CA_BUNDLE_FLAG} requires the Compose backend (${HOST_CA_BUNDLE_NATIVE_REASON}).`
+    );
+  }
+  let setting: ReturnType<typeof parseHostCaBundleSetting>;
+  try {
+    setting = parseHostCaBundleSetting(raw, { cwd: input.ctx.cwd });
+  } catch {
+    throw new CliUsageError(
+      `${HOST_CA_BUNDLE_FLAG} must be auto, off or the path of a CA bundle file.`
+    );
+  }
+  return await withHostCaBundleRequest(setting, () =>
+    handleUpWithHostCaBundle(input)
+  );
+}
+
+/**
+ * A native start does not apply `containers.host_ca_bundle`: say so once, in
+ * the foreground, when the setting would otherwise have changed the services.
+ */
+async function noteHostCaBundleOnNative(opts: {
+  readonly json: boolean;
+}): Promise<void> {
+  if (
+    activeRuntimeEngine().engine !== "native" ||
+    isNativeDetachedOwnerProcess()
+  ) {
+    return;
+  }
+  const { source } = await resolveHostCaBundleSource();
+  if (source !== null) {
+    nativeLocalDirectoriesWarn(opts.json)(hostCaBundleNativeNotice(source));
+  }
+}
+
+async function handleUpWithHostCaBundle(
   input: Parameters<typeof handleUpUnlocked>[0]
 ): Promise<number> {
   validateComposeExpectation(input.args.options);
@@ -13491,6 +13627,7 @@ async function handleRestart({
           use: undefined,
           detach: false,
           always: false,
+          hostCaBundle: undefined,
           refreshImages: false,
           timings: false,
           timingsFile: undefined,

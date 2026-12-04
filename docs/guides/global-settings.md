@@ -56,6 +56,38 @@ Common settings:
   accepts only `true` or `false` here.
   See [the opt-in state chart](../diagrams/global-logging-optin.svg) and the
   model in `tests/models/tla/global-logging-optin`.
+- `containers.host_ca_bundle` (default `off`; `off|auto|<path>`) — whether
+  project containers get this machine's CA bundle. Use it where a proxy
+  re-signs outbound TLS (a corporate gateway, some cloud agent sandboxes) and
+  HTTPS inside containers fails with `SELF_SIGNED_CERT_IN_CHAIN` or
+  `certificate verify failed`. `auto` takes the file `SSL_CERT_FILE` names,
+  else the one `NODE_EXTRA_CA_CERTS` names, and does nothing when neither is
+  set; a file that `hack global trust` itself exported through those variables
+  does not count. A path names the bundle directly: absolute or starting with
+  `~/`, and a whole bundle (public roots and your CA). `hack up`,
+  `hack restart` and `hack run` then copy the bundle, together with Hack's
+  local CA, to `~/.hack/host-ca-bundles/<digest>.pem`, mount the copy
+  read-only at `/etc/hack/ca/host-ca-bundle.pem` in every service through
+  Hack's generated Compose override, and set `SSL_CERT_FILE`,
+  `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` and
+  `GIT_SSL_CAINFO` to that path. A variable a service sets itself under
+  `environment` in the project's Compose file keeps its value. A bundle from
+  `NODE_EXTRA_CA_CERTS` holds only extra CAs, so Hack adds the machine's
+  system bundle first; when it finds none, only `NODE_EXTRA_CA_CERTS` is set.
+  The copy is named by its content: a changed bundle is a new file, and the
+  next `hack up` recreates the services with it. Earlier copies stay in the
+  directory. A bundle that is missing, not a file or without a PEM
+  certificate refuses the start with `E_CONFIG_INVALID` and a reason
+  (`host_ca_bundle_missing`, `host_ca_bundle_not_a_file`,
+  `host_ca_bundle_unreadable`, `host_ca_bundle_too_large`,
+  `host_ca_bundle_not_pem`). `hack up --host-ca-bundle <auto|off|path>`
+  overrides the setting for one start. Not covered: image builds (`build:`
+  steps that download over HTTPS) and the native backend, which prints a
+  notice instead (`host_ca_bundle_native_unsupported`). Cloud markers such as
+  `CLAUDE_CODE_REMOTE` or `CODESPACES` do not turn it on; while it is off and
+  the machine sets one of the two variables, `hack doctor` prints a one-line
+  hint. The setting is global-only.
+  See [HTTPS fails inside containers](../versions/v5/guides/cloud-linux-docker.md#https-fails-inside-containers).
 - `proxy.bind_address` (default unset: Docker's default, every IPv4 and IPv6
   interface, for a new proxy file) — host address the global
   Caddy proxy publishes ports 80 and 443 on. Accepts one IPv4 or IPv6 address,

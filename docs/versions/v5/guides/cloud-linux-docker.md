@@ -113,6 +113,76 @@ took 33 seconds (it pulls images) and `up` took 3 seconds.
 - **Persistence.** Images, volumes and `~/.hack` live with the Docker engine and
   home directory. When the machine is recreated, run steps 2 and 3 again.
 
+## HTTPS fails inside containers
+
+Some machines end outbound TLS at a proxy that re-signs every certificate with
+its own CA: corporate gateways, and some cloud agent sandboxes. The machine
+trusts that CA through `SSL_CERT_FILE` or `NODE_EXTRA_CA_CERTS`. Containers get
+neither the file nor the variables, so every HTTPS download inside one fails:
+
+- Bun and Node: `SELF_SIGNED_CERT_IN_CHAIN`
+- curl, git, Python: `certificate verify failed` or
+  `self-signed certificate in certificate chain`
+
+A service whose start command downloads packages then exits shortly after
+`hack up` reported it started; `hack ps` shows `exited (1)`.
+
+Hack can pass the machine's CA bundle to the containers. The setting is off by
+default, also in cloud sandboxes:
+
+```sh
+hack config set --global containers.host_ca_bundle auto
+hack up --detach --no-interactive --json
+```
+
+| Value | What `hack up`, `hack restart` and `hack run` do |
+| --- | --- |
+| `off` (default) | Nothing. |
+| `auto` | Use the file `SSL_CERT_FILE` names, else the one `NODE_EXTRA_CA_CERTS` names. With neither set, nothing. |
+| a path | Use that file. It must be a whole bundle (public roots and your CA), like `SSL_CERT_FILE`. |
+
+With a bundle, Hack copies it into `~/.hack/host-ca-bundles/`, mounts the copy
+read-only at `/etc/hack/ca/host-ca-bundle.pem` in every service, and sets
+`SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`
+and `GIT_SSL_CAINFO` to that path. The copy also holds Hack's own local CA, so
+containers keep trusting `*.hack` names.
+
+- **The project file wins.** A CA variable a service sets under `environment`
+  in the Compose file keeps its value. Variables from `env_file` are not read
+  and are overridden.
+- **A bundle that cannot be used stops the start.** A missing file, a
+  directory or a file without a PEM certificate fails `hack up` with
+  `E_CONFIG_INVALID` and a reason such as `host_ca_bundle_missing`. It is
+  never skipped silently.
+- **One start only:** `hack up --host-ca-bundle <auto|off|path>` overrides the
+  setting for that command. A later `hack restart` or `hack run` reads the
+  setting again, so use the setting for anything that should last.
+- **Image builds are not covered.** A `build:` step that downloads over HTTPS
+  (`RUN npm install`, `RUN apt-get update` from an HTTPS mirror) runs without
+  the bundle. Give the Dockerfile the CA yourself, for example with a
+  [build secret](https://docs.docker.com/build/building/secrets/), or build
+  the image where no proxy re-signs TLS.
+- **Compose backend only.** The native backend does not apply the setting:
+  `hack up --host-ca-bundle` is refused there, and a start with the setting on
+  prints a notice (`host_ca_bundle_native_unsupported`).
+- **Hint:** while the setting is off and the machine sets one of the two
+  variables, `hack doctor` prints one line that names the setting.
+
+**Hack versions without the setting.** Add this to each service that downloads
+over HTTPS, in the project's `.hack/docker-compose.yml`:
+
+```yaml
+    volumes:
+      - ${SSL_CERT_FILE}:/ca.crt:ro
+    environment:
+      NODE_EXTRA_CA_CERTS: /ca.crt
+      SSL_CERT_FILE: /ca.crt
+```
+
+With these lines a `bun install` of 298 packages passed in a sandbox where it
+had failed for every package. The edit ties the project file to machines that
+set `SSL_CERT_FILE`; remove it once the setting is available.
+
 ## What does not work here
 
 - No DNS for Hack's names without systemd-resolved (use `--resolve`).

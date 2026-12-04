@@ -139,6 +139,7 @@ import {
 } from "../lib/global-stack-state.ts";
 import { getString, isRecord } from "../lib/guards.ts";
 import { resolveHackInvocation } from "../lib/hack-cli.ts";
+import { SYSTEM_CA_BUNDLE_CANDIDATES } from "../lib/host-ca-bundle.ts";
 import {
   canPrompt,
   confirmSafe,
@@ -5651,12 +5652,7 @@ async function writeMacHostTrustBundle(input: {
   return bundlePath;
 }
 
-const LINUX_SYSTEM_BUNDLE_CANDIDATES = [
-  "/etc/ssl/certs/ca-certificates.crt",
-  "/etc/pki/tls/certs/ca-bundle.crt",
-  "/etc/ssl/ca-bundle.pem",
-  "/etc/ssl/cert.pem",
-] as const;
+const LINUX_SYSTEM_BUNDLE_CANDIDATES = SYSTEM_CA_BUNDLE_CANDIDATES;
 
 /**
  * Builds the combined public+local trust bundle on Linux by concatenating the

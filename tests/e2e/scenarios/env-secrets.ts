@@ -21,8 +21,10 @@ const SECRET_VALUE = "s3cret-roundtrip-value";
 
 /**
  * `hack env add <key> <value> --secret` must store the value encrypted in
- * .hack/hack.env.default.yaml (v1: prefix, no plaintext), mask it in
- * `env list --json`, and decrypt it with an explicit `env get` read.
+ * .hack/hack.env.default.yaml (no plaintext), mask it in `env list --json`,
+ * and decrypt it with an explicit `env get` read. `hack env add` creates the
+ * project key here, and a new key is a v2 key, so the value carries the `v2:`
+ * prefix. A project that keeps an older key still writes `v1:`.
  */
 export const envSecretsScenario: Scenario = {
   name: "env-secrets",
@@ -59,9 +61,9 @@ export const envSecretsScenario: Scenario = {
       result: add,
     });
     expect({
-      that: yamlText.includes("v1:"),
+      that: yamlText.includes("v2:") && !yamlText.includes("v1:"),
       message:
-        "secret value should be stored with the v1: encrypted prefix in the env yaml",
+        "a new project key is v2, so the secret value should be stored with the v2: encrypted prefix in the env yaml",
       result: add,
     });
     expect({

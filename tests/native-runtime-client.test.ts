@@ -2611,6 +2611,9 @@ bunTest(
       "graph.restore_selection",
       "graph.source_compatibility",
       "graph.foreground_owner",
+      "graph.sleep",
+      "graph.wake",
+      "graph.cleanup",
       "project.plan",
       "project.source_size",
     ];
@@ -2859,6 +2862,68 @@ bunTest(
           args: ["graph", "foreground-owner", "--run-id", runId, "--json"],
         })
       ).toEqual({ op: "graph.foreground_owner", args: { run_id: runId } });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "sleep", "--run-id", runId, "--json"],
+        })
+      ).toEqual({ op: "graph.sleep", args: { run_id: runId } });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "wake", "--run-id", runId, "--json"],
+        })
+      ).toEqual({ op: "graph.wake", args: { run_id: runId } });
+
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "cleanup", "--run-id", runId, "--json"],
+        })
+      ).toEqual({ op: "graph.cleanup", args: { run_id: runId } });
+
+      // Cleanup variants with extra flags or lease-wait reporting stay on direct CLI.
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "graph",
+            "cleanup",
+            "--run-id",
+            runId,
+            "--remove-data",
+            "--json",
+          ],
+        })
+      ).toEqual({ via: "cli" });
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: [
+            "graph",
+            "cleanup",
+            "--run-id",
+            runId,
+            "--cancel-append",
+            "--json",
+          ],
+        })
+      ).toEqual({ via: "cli" });
+      expect(
+        await invokeNativeRuntime({
+          runtime,
+          cwd: home,
+          args: ["graph", "cleanup", "--run-id", runId, "--json"],
+          onLeaseWait: noopLeaseWait,
+        })
+      ).toEqual({ via: "cli" });
 
       expect(
         await invokeNativeRuntime({

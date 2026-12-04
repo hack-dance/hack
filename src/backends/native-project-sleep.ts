@@ -32,13 +32,27 @@ export interface NativeProjectSleepResult {
   readonly elapsedMs: number;
 }
 
+export interface NativeProjectWakeService {
+  readonly service: string;
+  readonly container: string | null;
+  readonly state: string;
+  readonly health: string | null;
+  readonly exitCode: number | null;
+  readonly readiness?: "started" | "healthy" | "completed";
+}
+
 export interface NativeProjectWakeResult {
   readonly run: string;
   readonly phase: "ready-observed";
   readonly containersUnpaused: number;
   readonly alreadyAwake: boolean;
   readonly elapsedMs: number;
+  readonly services?: readonly NativeProjectWakeService[];
 }
+
+const WAKE_SERVICE_NAME = /^[A-Za-z0-9_.-]{1,128}$/;
+const WAKE_CONTAINER_ID = /^[a-f0-9]{64}$/;
+const WAKE_MAX_SERVICES = 32;
 
 /**
  * Whether opt-in project sleep is enabled via environment (`HACK_NATIVE_SLEEP=1`).
@@ -94,6 +108,78 @@ function parseSleepResult(
   };
 }
 
+function parseWakeReadiness(
+  value: unknown
+): "started" | "healthy" | "completed" | undefined | null {
+  if (value === "started" || value === "healthy" || value === "completed") {
+    return value;
+  }
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  return null;
+}
+
+function parseWakeServiceEntry(
+  entry: unknown
+): NativeProjectWakeService | undefined {
+  if (!isRecord(entry)) {
+    return undefined;
+  }
+  const validService =
+    typeof entry.service === "string" && WAKE_SERVICE_NAME.test(entry.service);
+  const validContainer =
+    entry.container === null ||
+    (typeof entry.container === "string" &&
+      WAKE_CONTAINER_ID.test(entry.container));
+  const validState = typeof entry.state === "string" && entry.state.length > 0;
+  const validHealth = entry.health === null || typeof entry.health === "string";
+  const validExitCode =
+    entry.exit_code === null ||
+    (typeof entry.exit_code === "number" &&
+      Number.isSafeInteger(entry.exit_code));
+  if (
+    !(
+      validService &&
+      validContainer &&
+      validState &&
+      validHealth &&
+      validExitCode
+    )
+  ) {
+    return undefined;
+  }
+  const readiness = parseWakeReadiness(entry.readiness);
+  if (readiness === null) {
+    return undefined;
+  }
+  return {
+    service: entry.service as string,
+    container: entry.container as string | null,
+    state: entry.state as string,
+    health: entry.health as string | null,
+    exitCode: entry.exit_code as number | null,
+    ...(readiness !== undefined ? { readiness } : {}),
+  };
+}
+
+function parseWakeServices(
+  raw: unknown
+): readonly NativeProjectWakeService[] | undefined {
+  if (!Array.isArray(raw) || raw.length > WAKE_MAX_SERVICES) {
+    return undefined;
+  }
+  const parsed: NativeProjectWakeService[] = [];
+  for (const entry of raw) {
+    const item = parseWakeServiceEntry(entry);
+    if (!item) {
+      return undefined;
+    }
+    parsed.push(item);
+  }
+  return parsed;
+}
+
 function parseWakeResult(
   value: unknown,
   expectedRun: string
@@ -112,12 +198,22 @@ function parseWakeResult(
       "Native project wake returned an unconfirmed response; inspect the run with hack ps --json before retrying."
     );
   }
+  let services: readonly NativeProjectWakeService[] | undefined;
+  if (value.services !== undefined) {
+    services = parseWakeServices(value.services);
+    if (services === undefined) {
+      throw new ClosedCliError(
+        "Native project wake returned an unconfirmed response; inspect the run with hack ps --json before retrying."
+      );
+    }
+  }
   return {
     run: value.run,
     phase: "ready-observed",
     containersUnpaused: value.containers_unpaused,
     alreadyAwake: value.already_awake,
     elapsedMs: value.elapsed_ms,
+    ...(services !== undefined ? { services } : {}),
   };
 }
 

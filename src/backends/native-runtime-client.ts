@@ -1802,6 +1802,7 @@ type NativeServiceOp =
   | "graph.source_compatibility"
   | "graph.sleep"
   | "graph.wake"
+  | "graph.cleanup"
   | "project.plan"
   | "project.source_size";
 
@@ -2026,6 +2027,7 @@ function selectGraphServiceRequest(
     "foreground-owner": "graph.foreground_owner",
     sleep: "graph.sleep",
     wake: "graph.wake",
+    cleanup: "graph.cleanup",
   };
   const op = args[1] !== undefined ? graphOps[args[1]] : undefined;
   return op ? { op, args: { run_id: runId }, unwrapSingle: false } : undefined;

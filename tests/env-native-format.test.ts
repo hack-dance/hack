@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resolveProjectEnvConfigForNativeSelection } from "../src/lib/project-env-config.ts";
+import { runFixtureGit } from "./helpers/fixture-git.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
 
@@ -55,23 +56,9 @@ async function nativeProject(
 }
 
 async function git(cwd: string, argv: readonly string[]): Promise<void> {
-  const child = Bun.spawn(["git", ...argv], {
-    cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      HOME: cwd,
-      GIT_AUTHOR_NAME: "fixture",
-      GIT_AUTHOR_EMAIL: "fixture@example.test",
-      GIT_COMMITTER_NAME: "fixture",
-      GIT_COMMITTER_EMAIL: "fixture@example.test",
-    },
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  if ((await child.exited) !== 0) {
-    throw new Error(
-      `git ${argv[0]} failed: ${await new Response(child.stderr).text()}`
-    );
+  const result = await runFixtureGit({ cwd, args: argv });
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${argv[0]} failed: ${result.stderr}`);
   }
 }
 

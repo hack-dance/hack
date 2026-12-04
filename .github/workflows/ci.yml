@@ -202,6 +202,7 @@ jobs:
           test_layout=pooled
           test_focus=
           docs_site=true
+          claude_plugins=true
           draft=$draft
           test_files=
           test_shards=$shards

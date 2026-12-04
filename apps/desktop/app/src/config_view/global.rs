@@ -86,7 +86,13 @@ impl HackApp {
     pub(crate) fn open_configuration(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.pane = Pane::Configuration;
         self.user_navigated();
-        self.settle_config_pane(cx);
+        if self.config.global {
+            // Already open: look again (the selected CLI's home may have
+            // changed, or the last lookup failed).
+            self.open_global_config(cx);
+        } else {
+            self.settle_config_pane(cx);
+        }
         cx.notify();
     }
 
@@ -101,12 +107,37 @@ impl HackApp {
 
     /// Open (or look again at) the global file at the path the selected CLI
     /// uses. A new path or CLI starts a fresh pane; drafts are kept by file.
+    ///
+    /// Finding the path asks the CLI (`hack daemon status --json`), so it
+    /// runs off the UI thread; the pane shows Loading until the first answer.
     pub(crate) fn open_global_config(&mut self, cx: &mut Context<Self>) {
         let cli = self
             .source
             .cli_choice()
             .and_then(|choice| choice.selected.map(|install| install.path));
-        let file = self.source.global_config_path();
+        let source = self.source.pinned().unwrap_or_else(|| self.source.clone());
+        self.config.load_task = Some(cx.spawn(async move |this, cx| {
+            let file = cx
+                .background_executor()
+                .spawn(async move { source.global_config_path() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.config.global {
+                    return;
+                }
+                app.config.load_task = None;
+                app.apply_global_path(cli, file, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn apply_global_path(
+        &mut self,
+        cli: Option<std::path::PathBuf>,
+        file: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let fresh = self.config.selection.cli != cli
             || file.as_ref() != Some(&self.config.file)
             || self.config.selection.root.as_os_str().is_empty();
@@ -133,7 +164,7 @@ impl HackApp {
         }
         if file.is_none() {
             self.config.load = Load::Unreadable(
-                "Hack couldn't tell where the CLI keeps its global config. Check HOME and HACK_HOME."
+                "Hack couldn't tell where the selected CLI keeps its global config. Check that it runs, then open Global config again."
                     .into(),
             );
             cx.notify();

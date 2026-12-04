@@ -214,3 +214,46 @@ fn the_global_config_path_follows_the_cli_rule() {
         std::path::Path::new("/work/g/global.json")
     );
 }
+
+#[test]
+fn the_global_config_path_follows_the_selected_clis_home() {
+    use hack_desktop_core::execution::global_config_path_for;
+    use std::path::Path;
+    let context = ExecutionContext::from_values(&[
+        ("HOME".into(), "/work/user".into()),
+        (
+            "HACK_GLOBAL_CONFIG_PATH".into(),
+            "/work/g/global.json".into(),
+        ),
+    ])
+    .unwrap();
+    // The CLI reports the home the app gave it: the app's rule, override
+    // included.
+    assert_eq!(
+        global_config_path_for(
+            &context,
+            Some(Path::new("/work/user/.hack/daemon/hackd.sock"))
+        ),
+        Some("/work/g/global.json".into())
+    );
+    // An older CLI that names no socket: the same.
+    assert_eq!(
+        global_config_path_for(&context, None),
+        Some("/work/g/global.json".into())
+    );
+    // A launcher chose a private home (and dropped the override).
+    assert_eq!(
+        global_config_path_for(
+            &context,
+            Some(Path::new(
+                "/work/user/.hack-next/versions/v5/cli-home/daemon/hackd.sock"
+            ))
+        ),
+        Some("/work/user/.hack-next/versions/v5/cli-home/hack.config.json".into())
+    );
+    // A socket somewhere else names no home.
+    assert_eq!(
+        global_config_path_for(&context, Some(Path::new("/tmp/hackd.sock"))),
+        None
+    );
+}

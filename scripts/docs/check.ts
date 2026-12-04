@@ -1340,7 +1340,7 @@ function hasImperativeTokenPromotion(clause: string, token: string): boolean {
 }
 
 const doubleNegatedUnsupportedPattern =
-  /\b(?:no\s+longer|not|never|isn't|aren't|doesn't|does\s+not|don't|do\s+not)\s+(?:(?!(?:and|or|but|so|because|since|when|if|while|where|until|unless)\b)[a-z'-]+\s+){0,5}(?:unsupported|not\s+supported|unavailable|retired|removed|deprecated|refused|avoid(?:s|ing)?)\b/i;
+  /\b(?:no\s+longer|not|never|isn't|aren't|doesn't|does\s+not|don't|do\s+not|won't|cannot|can't)\s+(?:(?:be|being|been|to|as|still|yet|even|now|really|actually|strictly|truly|currently|considered|treated|marked|deemed|viewed|regarded|seen|called|consider(?:s|ing)?|treat(?:s|ing)?|mark(?:s|ing)?|deem(?:s|ing)?|view(?:s|ing)?|regard(?:s|ing)?|see(?:s|ing)?|call(?:s|ing)?|remain(?:s|ing)?|stay(?:s|ing)?|seem(?:s|ing)?|appear(?:s|ing)?|`[^`]+`)\s+){0,5}(?:unsupported|not\s+(?:yet\s+|currently\s+|still\s+)?supported|unavailable|not\s+(?:yet\s+|currently\s+|still\s+)?expected\s+to\s+work|retired|removed|deprecated|refus(?:e|es|ed|ing)|avoid(?:s|ed|ing)?|unable|cannot|can't|won't)\b/i;
 
 const optionalClauseAdverbs =
   "(?:\\s+(?:still|yet|even|now|here|there|(?!only\\b)[a-z]+ly))*";
@@ -1353,9 +1353,10 @@ function isTokenDirectlyUnsupportedInClause(
     return false;
   }
   const escapedMarker = escapeRegExp(`\`${token}\``);
+  const unsupportedState = `(?:unsupported|not${optionalClauseAdverbs}\\s+supported|unavailable|not${optionalClauseAdverbs}\\s+expected\\s+to\\s+work|retired|removed|deprecated|refused)`;
   return (
     new RegExp(
-      `${escapedMarker}(?:${optionalClauseAdverbs}\\s+(?:is|are|remains?|stays?))?${optionalClauseAdverbs}(?:\\s+(?:treated\\s+as|marked\\s+as|considered))?${optionalClauseAdverbs}\\s+(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated|refused)`,
+      `${escapedMarker}(?:${optionalClauseAdverbs}\\s+(?:is|are|remains?|stays?))?${optionalClauseAdverbs}(?:\\s+(?:treated\\s+as|marked\\s+as|considered))?${optionalClauseAdverbs}\\s+${unsupportedState}`,
       "i"
     ).test(clause) ||
     new RegExp(
@@ -1363,7 +1364,7 @@ function isTokenDirectlyUnsupportedInClause(
       "i"
     ).test(clause) ||
     new RegExp(
-      `\\b(?:unsupported|not\\s+supported|unavailable|not\\s+expected\\s+to\\s+work|retired|removed|deprecated)\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
+      `\\b${unsupportedState}\\s+(?:for|with|when\\s+running|when\\s+using)\\s+${escapedMarker}`,
       "i"
     ).test(clause) ||
     new RegExp(
@@ -1854,6 +1855,13 @@ assertLlmsDescriptionMatchesPage({
     "In OpenAI Codex cloud, `hack up` cannot currently run without Docker.",
   pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
 });
+assertLlmsDescriptionMatchesPage({
+  version: "v5",
+  slug: "guides/cloud-codex",
+  description:
+    "OpenAI Codex cloud has not been tested with the unsupported command `hack up`.",
+  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+});
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.
 for (const badDesc of [
@@ -2029,6 +2037,20 @@ for (const badDesc of [
     slug: "guides/cloud-codex",
     description:
       "OpenAI Codex cloud is no longer considered unsupported for `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "OpenAI Codex cloud no longer refuses to run `hack up`.",
+    route: "/docs/v5/guides/cloud-codex.md",
+    expectedError: /promotes `hack up`, which the page marks as unsupported/,
+  },
+  {
+    version: "v5" as const,
+    slug: "guides/cloud-codex",
+    description: "OpenAI Codex cloud does not consider `hack up` unsupported.",
     route: "/docs/v5/guides/cloud-codex.md",
     expectedError: /promotes `hack up`, which the page marks as unsupported/,
   },

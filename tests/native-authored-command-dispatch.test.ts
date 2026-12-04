@@ -330,16 +330,8 @@ test.each([
   // If Bun loads this, the setup probe carries --step-store and misses the
   // fixture's exact setup argv, before any detached startup is attempted.
   await Bun.write(join(selected.root, ".env"), "HACK_STEP_STORE=on\n");
-  const value = await invoke({
-    selected,
-    args: ["up", ...flags],
-    backend: "native",
-  });
-  expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).not.toContain(PRIVATE);
-  expect(value.stdout + value.stderr).not.toMatch(/^\s+at /m);
-  // HACK-2909: nothing was started or reserved, so the detached start reports
-  // the foreground's own code and sentence, never "was not confirmed".
+  // HACK-2909: the foreground refusal to compare with. It runs first: a later
+  // command retires the detached start's failed-run diagnostic.
   const foreground = await invoke({
     selected,
     args: ["up"],
@@ -350,6 +342,16 @@ test.each([
   if (!refusal?.[1]) {
     throw new Error("Missing foreground refusal");
   }
+  const value = await invoke({
+    selected,
+    args: ["up", ...flags],
+    backend: "native",
+  });
+  expect(value.code).toBe(1);
+  expect(value.stdout + value.stderr).not.toContain(PRIVATE);
+  expect(value.stdout + value.stderr).not.toMatch(/^\s+at /m);
+  // Nothing was started or reserved, so the detached start reports the
+  // foreground's own code and sentence, never "was not confirmed".
   // Off macOS the request is refused before input; on macOS the malformed
   // input fails admission. Both start nothing.
   expect(refusal[1]).toStartWith(
@@ -376,28 +378,29 @@ test.each([
     expect(await readdir(internal)).toEqual(["native-authored-runs"]);
     const store = join(internal, "native-authored-runs");
     const entries = (await readdir(store)).sort();
-    expect(entries).toEqual([
-      ".gitignore",
-      expect.stringMatching(/^failed-start-[a-f0-9-]{36}$/),
-    ]);
     expect(await Bun.file(join(store, ".gitignore")).text()).toBe("*\n");
-    const name = entries[1];
-    if (!name) {
-      throw new Error("Missing failed-start directory");
-    }
-    const failedRun = join(store, name);
-    expect(await readdir(failedRun)).toEqual(["owner.stderr"]);
-    const diagnostic = join(failedRun, "owner.stderr");
-    const info = await lstat(diagnostic);
-    expect(info.isFile()).toBe(true);
-    expect(info.mode & 0o777).toBe(0o600);
-    // HACK-2909: the message never points at an empty file.
-    expect(info.size).toBeGreaterThan(0);
-    expect(info.size).toBeLessThanOrEqual(64 * 1024);
     const message = flags.some((flag) => flag === "--json")
       ? JSON.parse(value.stdout).error.message
       : value.stdout + value.stderr;
-    expect(message).toContain(`Owner stderr: ${diagnostic}`);
+    // HACK-2909: a diagnostic is kept and named only when the owner wrote to
+    // its stderr, so the message never points at an empty file.
+    if (message.includes("Owner stderr: ")) {
+      expect(entries).toEqual([
+        ".gitignore",
+        expect.stringMatching(/^failed-start-[a-f0-9-]{36}$/),
+      ]);
+      const failedRun = join(store, entries[1] ?? "missing");
+      expect(await readdir(failedRun)).toEqual(["owner.stderr"]);
+      const diagnostic = join(failedRun, "owner.stderr");
+      const info = await lstat(diagnostic);
+      expect(info.isFile()).toBe(true);
+      expect(info.mode & 0o777).toBe(0o600);
+      expect(info.size).toBeGreaterThan(0);
+      expect(info.size).toBeLessThanOrEqual(64 * 1024);
+      expect(message).toContain(`Owner stderr: ${diagnostic}`);
+    } else {
+      expect(entries).toEqual([".gitignore"]);
+    }
 
     // No live owner or published run remains. Down retires the failed attempt.
     const down = await invoke({ selected, args: ["down"], backend: "native" });

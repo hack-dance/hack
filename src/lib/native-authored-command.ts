@@ -346,7 +346,11 @@ function startupFailure(error: unknown): number {
       logger.info({ message: canceledNote });
       return 130;
     }
-    nativeDetachedUpPrestart(nativeAuthoredStartStartedNothing(error));
+    if (!nativeAuthoredStartStartedNothing(error)) {
+      // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
+      // only leaves it, so restart keeps its own unconfirmed-start report.
+      nativeDetachedUpPrestart(false);
+    }
     if (nativeCodesReportRuntimeNotRunning(error)) {
       throw stoppedRuntimeStartup(error);
     }

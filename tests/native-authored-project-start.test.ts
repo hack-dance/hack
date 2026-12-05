@@ -92,6 +92,17 @@ test("HACK-2963: a subset refusal says what the engine does not support, and no 
   }
 });
 
+test("HACK-2962: the troubleshooting page quotes the line hack up prints when its graph owner is lost", async () => {
+  const { NATIVE_AUTHORED_OWNER_LOST_EXIT } = await import(
+    "../src/backends/native-authored-project-start.ts"
+  );
+  const page = await Bun.file(
+    new URL("../docs/versions/v5/troubleshooting.md", import.meta.url)
+  ).text();
+  // The page must show the exact line, so a user can find it by searching.
+  expect(page).toContain(NATIVE_AUTHORED_OWNER_LOST_EXIT);
+});
+
 test("authored startup keeps validated configuration findings and drops malformed batches", () => {
   expect(JSON.stringify(configurationRefusals).length).toBeGreaterThan(8192);
   const error = new NativeAuthoredProjectStartError({

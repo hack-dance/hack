@@ -4911,6 +4911,53 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2905: the adopted project's published candidate is pinned by its
+    // bytes. Up runs only on the published bytes (an identical save is
+    // re-pinned); rollback archives an edit and restores the originals.
+    // `negative` checks identity only, `up-no-check` nothing; `discard-edit`
+    // drops an edited file on rollback. Witnesses are the violating states.
+    name: "adoption-candidate-pin",
+    module: "CandidatePin",
+    states: 120,
+    invariant: "NoRunOnEditedBytes",
+    fields: [
+      'ranBytes = "edited"',
+      'bytes = "edited"',
+      'ident = "pinned"',
+      'lastUp = "ran"',
+      'phase = "active"',
+      'shape = "regular"',
+    ],
+    additionalControls: [
+      {
+        name: "up-no-check",
+        negative: true,
+      },
+      {
+        name: "discard-edit",
+        negative: true,
+        invariant: "NoLostEdit",
+        fields: [
+          'phase = "rolledBack"',
+          'rolledFrom = "edited"',
+          "archive = {}",
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "UpNeverRuns",
+        fields: [
+          'ranBytes = "published"',
+          'lastUp = "ran"',
+          'phase = "active"',
+        ],
+      },
+    ],
+  },
+  {
     name: "native-image-archive-budget",
     module: "ArchiveBudget",
     states: 168,

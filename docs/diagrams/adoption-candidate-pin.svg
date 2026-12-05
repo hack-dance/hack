@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="pele pele-state" viewBox="0 0 1229 913" width="1229" height="913" style="max-width:100%;height:auto;--_bg:var(--pele-bg,#fff);--_fg:var(--pele-fg,#1f1f1f);--_m:var(--pele-muted,#6e6e6e);--_l:var(--pele-line,#1f1f1f);--_s:var(--pele-surface,#f3f3f3);--_a:var(--pele-surface-alt,#e6e6e6);--_b:var(--pele-border,#8a8a8a);--_c:var(--pele-accent,#5b7bd5);color:var(--_fg);--_tw:var(--pele-title-weight,bold);--_fm:var(--pele-font-mono,Geist Mono);font:15px sans-serif;letter-spacing:normal;word-spacing:normal;text-transform:none;direction:ltr;font-family:var(--pele-font,Geist)" fill="var(--_fg)" role="graphics-document document" aria-roledescription="state" data-theme="light"><style><![CDATA[/* Hack Dance house theme for Pele 1.9.x: ink on cream (fleet palette B). Light by default; dark via [data-theme=dark].
+   Colour only for meaning (house classes). Never resize label text: Pele sized label boxes for its own font size. */
+.pele {
+  --pele-font: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --pele-font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, monospace;
+  --pele-bg: #f3efe3;
+  --pele-fg: #1d1d1b;
+  --pele-muted: #3d3c37;
+  --pele-line: #3d3c37;
+  --pele-surface: #fbf9f1;
+  --pele-surface-alt: #e8e4d8;
+  --pele-border: #66625a;
+  --pele-accent: #1d1d1b;
+  --pele-critical: #c2461f;
+  --pele-error: #c2461f;
+  --pele-radius: 8px;
+  --pele-title-weight: 600;
+  --pele-heading-weight: 600;
+  --pele-bold-weight: 600;
+  --pele-series-1: #5b3df5;
+  --pele-series-2: #0e9f8a;
+  --pele-series-3: #e08a00;
+  --pele-series-4: #d6345a;
+  --pele-series-5: #2f7de1;
+  --pele-series-6: #8a5cf6;
+  --pele-series-7: #4f9d2d;
+  --pele-series-8: #a0674b;
+  /* semantic state tints (house classes) */
+  --hd-live: #4b4790;
+  --hd-live-bg: #e6e4f0;
+  --hd-wait: #34506e;
+  --hd-wait-bg: #d3dbe5;
+  --hd-ok: #3a7a2e;
+  --hd-ok-bg: #e2ebd9;
+  --hd-fail: #c2461f;
+  --hd-fail-bg: #f5e0d6;
+  --hd-idle: #8a8576;
+  --hd-idle-bg: #e8e4d8;
+  background: var(--pele-bg);
+}
+.pele[data-theme="dark"],
+[data-theme="dark"] .pele {
+  --pele-bg: #11100e;
+  --pele-fg: #ede8d9;
+  --pele-muted: #c9c3b2;
+  --pele-line: #c9c3b2;
+  --pele-surface: #191815;
+  --pele-surface-alt: #1b1a17;
+  --pele-border: #8f897a;
+  --pele-accent: #ede8d9;
+  --pele-critical: #ff7a52;
+  --pele-error: #ff7a52;
+  --pele-series-1: #9a86ff;
+  --pele-series-2: #3fd1b8;
+  --pele-series-3: #ffb547;
+  --pele-series-4: #ff6b8b;
+  --pele-series-5: #6aa8ff;
+  --pele-series-6: #c4a5ff;
+  --pele-series-7: #8fd16a;
+  --pele-series-8: #d29b7f;
+  --hd-live: #a39ce0;
+  --hd-live-bg: #24223a;
+  --hd-wait: #9db4cf;
+  --hd-wait-bg: #22303d;
+  --hd-ok: #7cc25e;
+  --hd-ok-bg: #1c2a17;
+  --hd-fail: #ff7a52;
+  --hd-fail-bg: #33190f;
+  --hd-idle: #7a7466;
+  --hd-idle-bg: #1b1a17;
+}
+/* polish */
+.pele .pele-edge path {
+  stroke-width: 1.4px;
+  stroke-linecap: round;
+}
+.pele .pele-edge-label rect {
+  fill: var(--pele-bg);
+}
+.pele .pele-edge-label text {
+  fill: var(--pele-muted);
+}
+.pele .pele-cluster-label,
+.pele .pele-title {
+  letter-spacing: 0.01em;
+}
+.pele .pele-node > rect,
+.pele .pele-node > path,
+.pele .pele-node > polygon,
+.pele .pele-node > circle,
+.pele .pele-node > ellipse {
+  stroke-width: 1.2px;
+}
+/* house semantic classes: in Mermaid write `classDef live stroke-width:1.6px` + `class X live` */
+.pele .live > rect,
+.pele .live > path,
+.pele .live > polygon,
+.pele .live > circle,
+.pele .live > ellipse {
+  fill: var(--hd-live-bg) !important;
+  stroke: var(--hd-live) !important;
+}
+.pele .wait > rect,
+.pele .wait > path,
+.pele .wait > polygon,
+.pele .wait > circle,
+.pele .wait > ellipse {
+  fill: var(--hd-wait-bg) !important;
+  stroke: var(--hd-wait) !important;
+}
+.pele .ok > rect,
+.pele .ok > path,
+.pele .ok > polygon,
+.pele .ok > circle,
+.pele .ok > ellipse {
+  fill: var(--hd-ok-bg) !important;
+  stroke: var(--hd-ok) !important;
+}
+.pele .fail > rect,
+.pele .fail > path,
+.pele .fail > polygon,
+.pele .fail > circle,
+.pele .fail > ellipse {
+  fill: var(--hd-fail-bg) !important;
+  stroke: var(--hd-fail) !important;
+}
+.pele .idle > rect,
+.pele .idle > path,
+.pele .idle > polygon,
+.pele .idle > circle,
+.pele .idle > ellipse {
+  fill: var(--hd-idle-bg) !important;
+  stroke: var(--hd-idle) !important;
+  stroke-dasharray: 4 3;
+}
+.pele .live .pele-label {
+  fill: var(--hd-live);
+  font-weight: 600;
+}
+.pele .wait .pele-label {
+  fill: var(--hd-wait);
+  font-weight: 600;
+}
+.pele .ok .pele-label {
+  fill: var(--hd-ok);
+  font-weight: 600;
+}
+.pele .fail .pele-label {
+  fill: var(--hd-fail);
+  font-weight: 600;
+}
+.pele .idle .pele-label {
+  fill: var(--hd-idle);
+}
+]]></style><text class="pele-title" font-weight="var(--_tw)" text-anchor="middle" xml:space="preserve"><tspan x="614.5" y="40.75">CandidatePin · adopted project file after a save</tspan></text><g transform="translate(0,35)"><g class="pele-edges" fill="none" stroke="var(--_l)" stroke-linecap="round"><g class="pele-edge pele-transition" data-id="edge0"><path d="M446.98,38L446.98,99"/><path class="pele-marker" d="M446.98,106L443.62,98L450.34,98Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge1"><path d="M466.65,149L466.65,162C466.65,178.74 507.54,189 574.26,189C640.99,189 681.88,199.64 681.88,217L681.88,256"/><path class="pele-marker" d="M681.88,263L678.52,255L685.24,255Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge2"><path d="M434.65,149L434.65,162C434.65,212.5 376.45,212.5 376.45,263L376.45,306C376.45,333.5 480.96,333.5 480.96,361L480.96,367"/><path class="pele-marker" d="M480.96,374L477.6,366L484.32,366Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge3"><path d="M758.6,306L758.6,348.5C758.6,351.97 512.96,358.91 512.96,362.38L512.96,367"/><path class="pele-marker" d="M512.96,374L509.6,366L516.32,366Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge4"><path d="M496.96,374L496.96,361C496.96,333.5 523.31,333.5 523.31,306L523.31,263C523.31,212.5 450.65,212.5 450.65,162L450.65,156"/><path class="pele-marker" d="M450.65,149L454.01,157L447.29,157Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge5"><path d="M851.32,263L851.32,217C851.32,192.2 781.27,177 666.98,177C552.7,177 482.65,171.02 482.65,161.25L482.65,156"/><path class="pele-marker" d="M482.65,149L486.01,157L479.29,157Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge6"><path d="M524.67,119.5C550.67,111.5 550.67,143.5 531.36,137.56"/><path class="pele-marker" d="M524.67,135.5L533.31,134.64L531.33,141.06Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge7"><path d="M477.71,417L477.71,430C477.71,446.74 457.23,457 423.83,457C390.43,457 369.95,467.64 369.95,485L369.95,524"/><path class="pele-marker" d="M369.95,531L366.59,523L373.31,523Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge8"><path d="M493.71,531L493.71,424"/><path class="pele-marker" d="M493.71,417L497.07,425L490.35,425Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge9"><path d="M402.65,149L402.65,162C402.65,212.5 87.06,212.5 87.06,263L87.06,532.5"/><path class="pele-marker" d="M87.06,539.5L83.7,531.5L90.42,531.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge10"><path d="M461.71,417L461.71,429.25C461.71,439.02 417.53,445 345.45,445C273.37,445 229.19,460.2 229.19,485L229.19,532.5"/><path class="pele-marker" d="M229.19,539.5L225.83,531.5L232.55,531.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge11"><path d="M158.13,539.5L158.13,263C158.13,212.5 418.65,212.5 418.65,162L418.65,156"/><path class="pele-marker" d="M418.65,149L422.01,157L415.29,157Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge12"><path d="M498.65,149L498.65,162C498.65,192.5 973.36,192.5 973.36,223L973.36,417C973.36,471.75 889.55,471.75 889.55,526.5L889.55,532.5"/><path class="pele-marker" d="M889.55,539.5L886.19,531.5L892.91,531.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge13"><path d="M849.69,306L849.69,532.5"/><path class="pele-marker" d="M849.69,539.5L846.33,531.5L853.05,531.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge14"><path d="M509.71,417L509.71,430C509.71,457.5 768.14,457.5 768.14,485L768.14,509C768.14,517.81 809.84,517.81 809.84,526.63L809.84,532.5"/><path class="pele-marker" d="M809.84,539.5L806.48,531.5L813.2,531.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge15"><path d="M849.69,582.5L849.69,652"/><path class="pele-marker" d="M849.69,659L846.33,651L853.05,651Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge16"><path d="M841.69,702C841.69,709.82 666.69,712.68 666.69,720.5L666.69,763"/><path class="pele-marker" d="M666.69,770L663.33,762L670.05,762Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-transition" data-id="edge17"><path d="M857.69,702C857.69,711.25 896.27,711.25 896.27,720.5L896.27,783.5"/><path class="pele-marker" d="M896.27,790.5L892.91,782.5L899.63,782.5Z" fill="var(--_l)" stroke="none"/></g><g class="pele-edge pele-note-edge" stroke="var(--_b)" stroke-dasharray="3 4" data-id="rbEdited-rbEdited----note-18"><path d="M981.05,812L1025.05,812"/></g></g><g class="pele-edge-labels" font-size="13"><g class="pele-edge-label" data-id="edge0"><rect x="392.03" y="58.5" width="109.89" height="20" rx="3" fill="var(--_bg)"/><text x="446.98" y="73.05" text-anchor="middle">hack config adopt</text></g><g class="pele-edge-label" data-id="edge1"><rect x="599.85" y="219" width="164.05" height="20" rx="3" fill="var(--_bg)"/><text x="681.88" y="233.55" text-anchor="middle">identical rename-over save</text></g><g class="pele-edge-label" data-id="edge2"><rect x="314.29" y="274.5" width="124.32" height="20" rx="3" fill="var(--_bg)"/><text x="376.45" y="289.05" text-anchor="middle">save with new bytes</text></g><g class="pele-edge-label" data-id="edge3"><rect x="696.44" y="326.5" width="124.32" height="20" rx="3" fill="var(--_bg)"/><text x="758.6" y="341.05" text-anchor="middle">save with new bytes</text></g><g class="pele-edge-label" data-id="edge4"><rect x="458.61" y="274.5" width="129.39" height="20" rx="3" fill="var(--_bg)"/><text x="523.31" y="289.05" text-anchor="middle">save published bytes</text></g><g class="pele-edge-label" data-id="edge5"><rect x="783.91" y="219" width="134.83" height="20" rx="3" fill="var(--_bg)"/><text x="851.32" y="233.55" text-anchor="middle">up [bytes = published]</text></g><g class="pele-edge-label" data-id="edge6"><rect x="556.67" y="117.5" width="134.83" height="20" rx="3" fill="var(--_bg)"/><text x="624.09" y="132.05" text-anchor="middle">up [bytes = published]</text></g><g class="pele-edge-label" data-id="edge7"><rect x="318.25" y="487" width="103.39" height="20" rx="3" fill="var(--_bg)"/><text x="369.95" y="501.55" text-anchor="middle">up [bytes edited]</text></g><g class="pele-edge-label" data-id="edge8"><rect x="441.65" y="487" width="104.12" height="20" rx="3" fill="var(--_bg)"/><text x="493.71" y="501.55" text-anchor="middle">nothing changed</text></g><g class="pele-edge-label" data-id="edge9"><rect x="26" y="274.5" width="122.13" height="20" rx="3" fill="var(--_bg)"/><text x="87.06" y="289.05" text-anchor="middle">symlink or extra link</text></g><g class="pele-edge-label" data-id="edge10"><rect x="168.13" y="487" width="122.13" height="20" rx="3" fill="var(--_bg)"/><text x="229.19" y="501.55" text-anchor="middle">symlink or extra link</text></g><g class="pele-edge-label" data-id="edge11"><rect x="106.08" y="385.5" width="104.1" height="20" rx="3" fill="var(--_bg)"/><text x="158.13" y="400.05" text-anchor="middle">regular file again</text></g><g class="pele-edge-label" data-id="edge12"><rect x="901.81" y="274.5" width="143.11" height="20" rx="3" fill="var(--_bg)"/><text x="973.36" y="289.05" text-anchor="middle">rollback [shape regular]</text></g><g class="pele-edge-label" data-id="edge13"><rect x="790.8" y="385.5" width="117.8" height="20" rx="3" fill="var(--_bg)"/><text x="849.69" y="400.05" text-anchor="middle">rollback, re-pin first</text></g><g class="pele-edge-label" data-id="edge14"><rect x="696.59" y="487" width="143.11" height="20" rx="3" fill="var(--_bg)"/><text x="768.14" y="501.55" text-anchor="middle">rollback [shape regular]</text></g><g class="pele-edge-label" data-id="edge15"><rect x="810.65" y="611.5" width="78.08" height="20" rx="3" fill="var(--_bg)"/><text x="849.69" y="626.05" text-anchor="middle">archive step</text></g><g class="pele-edge-label" data-id="edge16"><rect x="608.31" y="722.5" width="116.76" height="20" rx="3" fill="var(--_bg)"/><text x="666.69" y="737.05" text-anchor="middle">[bytes = published]</text></g><g class="pele-edge-label" data-id="edge17"><rect x="853.61" y="722.5" width="85.32" height="20" rx="3" fill="var(--_bg)"/><text x="896.27" y="737.05" text-anchor="middle">[bytes edited]</text></g></g><g class="pele-nodes"><g class="pele-node pele-state ok" data-id="published" transform="translate(446.98,127.5)"><rect x="-77.69" y="-21.5" width="155.39" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">published (pinned)</text></g><g class="pele-node pele-state wait" data-id="drifted" transform="translate(766.6,284.5)"><rect x="-105.2" y="-21.5" width="210.41" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">identity drifted, same bytes</text></g><g class="pele-node pele-state" data-id="edited" transform="translate(485.99,395.5)"><rect x="-56.44" y="-21.5" width="112.88" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">edited bytes</text></g><g class="pele-node pele-state fail" data-id="refused" transform="translate(439.19,561)"><rect x="-81.86" y="-30" width="163.73" height="60" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-4.75">up refused, way-out</tspan><tspan x="0" y="15.25">sentence</tspan></text></g><g class="pele-node pele-state fail" data-id="linked" transform="translate(158.13,561)"><rect x="-100.61" y="-21.5" width="201.22" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">linked or symlink, refused</text></g><g class="pele-node pele-state wait" data-id="rolling" transform="translate(849.69,561)"><rect x="-91.85" y="-21.5" width="183.71" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">rolling back (journaled)</text></g><g class="pele-node pele-state ok" data-id="rbPublished" transform="translate(666.69,791.5)"><rect x="-104.79" y="-21.5" width="209.59" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">rolled back, published kept</text></g><g class="pele-node pele-state-start" data-id="root_start" transform="translate(446.98,31)"><circle r="7" fill="var(--_l)"/></g><g class="pele-node pele-state" data-id="archive" transform="translate(849.69,680.5)"><rect x="-40.17" y="-21.5" width="80.35" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">archive</text></g><g class="pele-node pele-state ok" data-id="rbEdited" transform="translate(896.27,812)"><rect x="-84.78" y="-21.5" width="169.57" height="43" rx="10" fill="var(--_s)" stroke="var(--_b)" style="stroke-width:1.6px;"/><text class="pele-label" x="0" y="5.25" text-anchor="middle">rolled back, edit kept</text></g><g class="pele-note" data-id="rbEdited----note-18" transform="translate(1114.73,812)"><path d="M-89.68,-42H81.68L89.68,-34V42H-89.68Z" fill="var(--_bg)" stroke="var(--_b)"/><path d="M81.68,-42V-34H89.68" fill="none" stroke="var(--_b)"/><text class="pele-label" font-size="13" fill="var(--_m)" text-anchor="middle" xml:space="preserve"><tspan x="0" y="-20.95">native.edited keeps the</tspan><tspan x="0" y="-3.95">edit; the originals are</tspan><tspan x="0" y="13.05">restored and the command</tspan><tspan x="0" y="30.05">prints the archive path.</tspan></text></g></g></g></svg>

@@ -470,11 +470,23 @@ test(
   "env files that change while the provider answers stop the command",
   async () => {
     await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
-    // While the provider answers, another variable is added to the layer.
+    // While the provider answers, the layer is replaced by one that also
+    // holds an ordinary variable.
     const layer = join(project, ".hack", "hack.env.default.yaml");
-    await fakeOp(
-      `printf '%s\\n' '    ADDED: "while-waiting"' >> "${layer}"\nprintf '%s\\n' '${VALUE}'`
+    const next = join(root, "capture", "next-layer.yaml");
+    await writeFile(
+      next,
+      YAML.stringify({
+        version: 1,
+        environment: "default",
+        secretsprovider: "project_key",
+        values: {
+          global: { ADDED: "while-waiting" },
+          api: { API_TOKEN: { ref: REFERENCE } },
+        },
+      })
     );
+    await fakeOp(`cp "${next}" "${layer}"\nprintf '%s\\n' '${VALUE}'`);
     const up = await hack(["up", "--detach", "--json"]);
     expect(up.code).not.toBe(0);
     expect(up.all).toContain("changed while this command was running");
@@ -482,6 +494,80 @@ test(
     expect(await dockerEnv("up")).toEqual([]);
     expect(await readdir(join(project, ".hack"))).not.toContain(".internal");
     expect(up.all).not.toContain(VALUE);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "a Compose input that starts using a delivery variable stops the command",
+  async () => {
+    await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
+    const uses = join(root, "capture", "config.uses");
+    const name = "HACK_ENV_0123456789AB_API_TOKEN";
+
+    // While the provider answers: a file the Compose file extends changes,
+    // which only Compose's own variable list shows.
+    await fakeOp(
+      `printf '%s' '${name}' > "${uses}"\nprintf '%s\\n' '${VALUE}'`
+    );
+    const during = await hack(["up", "--detach", "--json"]);
+    expect(during.code).not.toBe(0);
+    expect(during.all).toContain("changed while this command was running");
+    expect(await dockerEnv("up")).toEqual([]);
+
+    // After the values are resolved: a before hook does the same.
+    await rm(uses);
+    await fakeOp(`printf '%s\\n' '${VALUE}'`);
+    await writeConfig({
+      lifecycle: {
+        up: {
+          before: [
+            { name: "rewrite", command: `printf '%s' '${name}' > "${uses}"` },
+          ],
+        },
+      },
+    });
+    const after = await hack(["up", "--detach"]);
+    expect(after.code).not.toBe(0);
+    expect(after.all).toContain("changed while this command was running");
+    expect(await dockerEnv("up")).toEqual([]);
+    expect(`${during.all}${after.all}`).not.toContain(VALUE);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "a reference in the host scope is refused when the Compose file includes others",
+  async () => {
+    await writeCompose(
+      "include:\n  - other.yml\nservices:\n  api:\n    image: alpine:3.22\n"
+    );
+    await writeLayer({ global: {}, host: { API_TOKEN: { ref: REFERENCE } } });
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(up.all).toContain("could define a service named host");
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "an encrypted value that cannot be opened stops the command before it prepares",
+  async () => {
+    await writeLayer({
+      global: {},
+      api: {
+        API_TOKEN: { ref: REFERENCE },
+        BROKEN: { secure: "synthetic-not-a-ciphertext" },
+      },
+    });
+    await writeFile(join(project, ".hack.secret.key"), "synthetic-key\n");
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+    expect(await readdir(join(project, ".hack"))).not.toContain(".internal");
   },
   TIMEOUT_MS
 );

@@ -3,7 +3,10 @@ import { dirname, join } from "node:path";
 import { ClosedCliError } from "./cli-result.ts";
 import { withComposeEnvReferences } from "./compose-env-fingerprint.ts";
 import { COMPOSE_ENV_REFERENCE_PREFIX } from "./compose-managed-env.ts";
-import { composeModelUsesOmittedValues } from "./compose-omission-probe.ts";
+import {
+  composeIncludesOtherProjects,
+  composeModelUsesOmittedValues,
+} from "./compose-omission-probe.ts";
 import { isDockerTransportName } from "./docker-helper-environment.ts";
 import { readTextFile } from "./fs.ts";
 import {
@@ -12,6 +15,7 @@ import {
   type ProjectEnvResolvedConfig,
   ProjectEnvSourceUnavailableError,
   resolveProjectEnvConfig,
+  resolveProjectEnvExternalEntries,
 } from "./project-env-config.ts";
 import {
   externalEnvValuesOfThisCommand,
@@ -342,8 +346,9 @@ type SelectionInputs = {
  * their values go: the env layers (every value, with references and
  * unreadable encrypted values left out), the Compose file and the `.env`
  * beside it, and the project config. `null` when the project has no env
- * layers or they cannot be read; the resolver reports that in its usual
- * place. The digest is compared in memory and never stored.
+ * layers. A layer that cannot be read (a wrong key, damaged ciphertext)
+ * throws here, so the command stops with that error before it prepares
+ * anything. The digest is compared in memory and never stored.
  */
 async function readSelectionInputs(opts: {
   readonly projectRoot: string;
@@ -361,7 +366,7 @@ async function readSelectionInputs(opts: {
     external: "omit",
     // The command itself asks for the key later, in its usual place.
     encrypted: "omit-without-key",
-  }).catch(() => null);
+  });
   if (resolved === null) {
     return null;
   }
@@ -415,32 +420,49 @@ async function readSelectionInputs(opts: {
  * - an unattended start.
  *
  * A provider can wait a long time for an approval. Everything that decides
- * the selection is read before the first provider call and again after the
- * last; if anything differs, the values are discarded and the command stops.
- * Later steps then require exactly the selection that was resolved (see
- * {@link composeReferenceView}).
+ * the selection is read before the first provider call and checked again
+ * after the last, and once more just before Compose starts anything
+ * ({@link assertComposeReferenceInputsUnchanged}); if anything differs, the
+ * values are discarded and the command stops. Later steps also require
+ * exactly the selection that was resolved (see {@link composeReferenceView}).
  *
  * `warn` receives one line when host commands will run without a
  * reference-backed value.
  */
-export async function prepareComposeReferenceDelivery(opts: {
-  readonly command: "up" | "restart" | "run";
-  readonly projectRoot: string;
-  readonly projectDir: string;
-  readonly composeFile: string;
-  readonly configFile: string;
-  readonly envName?: string | null;
-  readonly serviceNames: readonly string[];
-  /** The project configures lifecycle commands or shared host helpers. */
-  readonly runsHostCommands: boolean;
-  /** Variables the project config names as inputs of host helpers. */
-  readonly hostControlNames: readonly string[];
-  /** An unattended start (login autostart): refuse instead of resolving. */
-  readonly unattended: boolean;
-  readonly warn: (message: string) => void;
-}): Promise<void> {
+export async function prepareComposeReferenceDelivery(
+  opts: PrepareOptions
+): Promise<void> {
+  // Key-free and value-free: a project with no reference stops here, at the
+  // cost of one read of its env files. Unreadable files are the resolver's
+  // to report, in its usual place.
+  const entries = await resolveProjectEnvExternalEntries({
+    projectRoot: opts.projectRoot,
+    projectDir: opts.projectDir,
+    envName: opts.envName,
+    serviceNames: opts.serviceNames,
+  }).catch(() => null);
+  if (
+    entries === null ||
+    (Object.keys(entries.compose).length === 0 &&
+      Object.keys(entries.host).length === 0)
+  ) {
+    resolvedSelection = selectionText({});
+    return;
+  }
+  if (
+    Object.hasOwn(entries.compose, HOST_SCOPE) &&
+    !opts.serviceNames.includes(HOST_SCOPE) &&
+    composeIncludesOtherProjects((await readTextFile(opts.composeFile)) ?? "")
+  ) {
+    // An included file could define a service named `host`; then this
+    // reference is that service's, and Hack cannot see it.
+    throw new ClosedCliError(
+      `hack ${opts.command} cannot deliver external secret references here: the \`host\` scope holds a reference and ${opts.composeFile} includes other Compose files, which could define a service named host. Hack cannot tell whether that reference is for host processes or for such a service. Move the reference to the service's own scope under another name, or store it as an ordinary or encrypted value. No provider was contacted and nothing was started.`
+    );
+  }
   const before = await readSelectionInputs(opts);
   if (before === null) {
+    resolvedSelection = selectionText({});
     return;
   }
   const { references, hostNames } = before;
@@ -472,12 +494,14 @@ export async function prepareComposeReferenceDelivery(opts: {
     }
     throw new ProjectEnvSourceUnavailableError([...pairs.values()]);
   }
-  await assertComposeFilesDoNotUseReferences({
-    command: opts.command,
+  const verdict = await composeFilesVerdict({
     composeFile: opts.composeFile,
     names,
     inputs: before,
   });
+  if (verdict !== "clean") {
+    throw new ClosedCliError(composeFilesRefusal({ ...opts, names, verdict }));
+  }
   const distinct = new Map<
     string,
     { key: string; provider: string; reference: string }
@@ -497,10 +521,66 @@ export async function prepareComposeReferenceDelivery(opts: {
     projectRoot: opts.projectRoot,
     references: [...distinct.values()],
   });
-  const after = await readSelectionInputs(opts);
-  if (after?.digest !== before.digest) {
+  prepared = { opts, names, digest: before.digest };
+  await assertComposeReferenceInputsUnchanged();
+}
+
+type PrepareOptions = {
+  readonly command: "up" | "restart" | "run";
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly composeFile: string;
+  readonly configFile: string;
+  readonly envName?: string | null;
+  readonly serviceNames: readonly string[];
+  /** The project configures lifecycle commands or shared host helpers. */
+  readonly runsHostCommands: boolean;
+  /** Variables the project config names as inputs of host helpers. */
+  readonly hostControlNames: readonly string[];
+  /** An unattended start (login autostart): refuse instead of resolving. */
+  readonly unattended: boolean;
+  readonly warn: (message: string) => void;
+};
+
+/** What this command resolved references for; `null` when it resolved none. */
+let prepared: {
+  readonly opts: PrepareOptions;
+  readonly names: readonly string[];
+  readonly digest: string;
+} | null = null;
+
+/**
+ * Stop unless everything the references were resolved for is as it was:
+ * the env files, the Compose file, the `.env` beside it and the project
+ * config are byte for byte the same, and the Compose model, files it
+ * extends included, still uses no reference-backed variable and no
+ * generated delivery variable. Otherwise the resolved values are dropped
+ * and the command stops.
+ *
+ * A command calls this after the last provider answered and again as the
+ * last thing before Compose starts anything, after its lifecycle hooks
+ * have run, since a hook can rewrite a Compose file. It does nothing in a
+ * command that resolved no reference. A file changed between this check
+ * and Compose reading it is not caught; nothing here locks the files.
+ */
+export async function assertComposeReferenceInputsUnchanged(): Promise<void> {
+  if (prepared === null) {
+    return;
+  }
+  const { opts, names, digest } = prepared;
+  const now = await readSelectionInputs(opts);
+  const unchanged =
+    now !== null &&
+    now.digest === digest &&
+    (await composeFilesVerdict({
+      composeFile: opts.composeFile,
+      names,
+      inputs: now,
+    })) === "clean";
+  if (!unchanged) {
     forgetExternalEnvValuesOfThisCommand();
     resolvedSelection = null;
+    prepared = null;
     throw new ClosedCliError(CHANGED);
   }
 }
@@ -510,26 +590,27 @@ export function hostOmissionWarning(names: readonly string[]): string {
   return `Lifecycle commands and other host processes of this project do not receive external secret references yet: ${names.join(", ")} ${names.length === 1 ? "is" : "are"} set to an empty string in their environment.`;
 }
 
-async function assertComposeFilesDoNotUseReferences(opts: {
-  readonly command: "up" | "restart" | "run";
+type ComposeFilesVerdict = "clean" | "names-delivery" | "uses" | "unknown";
+
+/**
+ * Whether the project's own Compose inputs could substitute a
+ * reference-backed variable or a generated delivery variable: `clean` only
+ * when Compose's variable list for the whole model, files it extends
+ * included, names neither.
+ */
+async function composeFilesVerdict(opts: {
   readonly composeFile: string;
   readonly names: readonly string[];
   readonly inputs: SelectionInputs;
-}): Promise<void> {
-  const fix =
-    "A service receives an external secret reference in its environment only; Hack never gives the value to Compose to substitute into a Compose file. Remove the use from the Compose file, or store the variable as an ordinary or encrypted value. No provider was contacted and nothing was started.";
+}): Promise<ComposeFilesVerdict> {
   if (opts.inputs.composeText.includes(COMPOSE_ENV_REFERENCE_PREFIX)) {
-    throw new ClosedCliError(
-      `hack ${opts.command} cannot deliver external secret references here: ${opts.composeFile} or the .env beside it names a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable, which Hack generates to deliver values. ${fix}`
-    );
+    return "names-delivery";
   }
   const env = opts.inputs.interpolationEnv;
   const redirected = ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
     (name) => Boolean(env[name]?.trim()) || Boolean(process.env[name]?.trim())
   );
-  // The whole model, files it extends included: a use of a reference-backed
-  // name, or of any generated delivery name.
-  const check = redirected
+  return redirected
     ? "unknown"
     : await composeModelUsesOmittedValues({
         composeFile: opts.composeFile,
@@ -537,14 +618,22 @@ async function assertComposeFilesDoNotUseReferences(opts: {
         omitted: opts.names,
         omittedPrefix: COMPOSE_ENV_REFERENCE_PREFIX,
       });
-  if (check === "uses") {
-    throw new ClosedCliError(
-      `hack ${opts.command} cannot deliver external secret references here: the project's Compose files use one of ${opts.names.join(", ")} themselves, or name a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable (${opts.composeFile}, a file it extends, or the .env beside it). ${fix}`
-    );
+}
+
+function composeFilesRefusal(opts: {
+  readonly command: "up" | "restart" | "run";
+  readonly composeFile: string;
+  readonly names: readonly string[];
+  readonly verdict: Exclude<ComposeFilesVerdict, "clean">;
+}): string {
+  const fix =
+    "A service receives an external secret reference in its environment only; Hack never gives the value to Compose to substitute into a Compose file. Remove the use from the Compose file, or store the variable as an ordinary or encrypted value. No provider was contacted and nothing was started.";
+  const start = `hack ${opts.command} cannot deliver external secret references here:`;
+  if (opts.verdict === "names-delivery") {
+    return `${start} ${opts.composeFile} or the .env beside it names a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable, which Hack generates to deliver values. ${fix}`;
   }
-  if (check === "unknown") {
-    throw new ClosedCliError(
-      `hack ${opts.command} cannot deliver external secret references here: Hack could not confirm that the project's Compose files do not use ${opts.names.join(", ")} themselves (the Compose file includes other projects, COMPOSE_FILE or COMPOSE_ENV_FILES points Compose at other files, or Compose could not list the model's variables). ${fix}`
-    );
+  if (opts.verdict === "uses") {
+    return `${start} the project's Compose files use one of ${opts.names.join(", ")} themselves, or name a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable (${opts.composeFile}, a file it extends, or the .env beside it). ${fix}`;
   }
+  return `${start} Hack could not confirm that the project's Compose files do not use ${opts.names.join(", ")} themselves (the Compose file includes other projects, COMPOSE_FILE or COMPOSE_ENV_FILES points Compose at other files, or Compose could not list the model's variables). ${fix}`;
 }

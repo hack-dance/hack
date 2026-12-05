@@ -334,6 +334,7 @@ import {
 } from "../lib/compose-env-at-rest.ts";
 import { withComposeServiceEnvFingerprints } from "../lib/compose-env-fingerprint.ts";
 import {
+  assertComposeReferenceInputsUnchanged,
   type ComposeReferenceMode,
   composeReferenceResolveOptions,
   composeReferenceView,
@@ -3363,6 +3364,10 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
         signalCleanup: null,
       };
     }
+    // The before hooks have run, and a hook can rewrite Compose inputs:
+    // check once more that resolved external references still go only
+    // where they were checked to go. No-op without resolved references.
+    await assertComposeReferenceInputsUnchanged();
     if (
       opts.beforeManagedProcesses &&
       (sharedHelperConfigs.length > 0 ||
@@ -3448,6 +3453,8 @@ async function runLifecycleUpBeforeAndProcesses(opts: {
     };
   }
 
+  // As above: after the before hooks, before anything else starts.
+  await assertComposeReferenceInputsUnchanged().catch(abortOnFailure);
   await opts.beforeManagedProcesses?.().catch(abortOnFailure);
 
   const started = await startWithSharedHelpers({

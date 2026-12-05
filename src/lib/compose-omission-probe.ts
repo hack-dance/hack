@@ -44,7 +44,7 @@ export async function composeModelUsesOmittedValues(opts: {
   if (opts.omitted.some((name) => mentions(text, name))) {
     return "uses";
   }
-  if (includesOtherProjects(compose ?? "")) {
+  if (composeIncludesOtherProjects(compose ?? "")) {
     return "unknown";
   }
   const variables = await modelVariables({ ...opts, cwd });
@@ -66,7 +66,7 @@ export async function composeModelUsesOmittedValues(opts: {
  * (quoted keys and JSON-form files included). A document that does not parse
  * counts as including, so the caller refuses.
  */
-function includesOtherProjects(text: string): boolean {
+export function composeIncludesOtherProjects(text: string): boolean {
   if (text.trim() === "") {
     return false;
   }

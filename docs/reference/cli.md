@@ -3720,7 +3720,7 @@ Alias for env add
 hack env set [key] [value] [options]
 ```
 
-Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments.
+Same value rules as `hack env add`: pipe secrets with --value-stdin or use the hidden prompt instead of passing them as arguments. With --ref, `hack env set --ref KEY=<reference>` stores a reference to a secret in an outside secret store instead of a value.
 
 ### Arguments
 
@@ -3737,6 +3737,7 @@ Same value rules as `hack env add`: pipe secrets with --value-stdin or use the h
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--secret` | Store value as an encrypted secure entry |
+| `--ref` | Store the value as a reference to a secret in an outside secret store, such as op://vault/item/field, instead of as a value. Checks the form only; contacts no provider |
 | `--allow-secret-argv` | Unsafe compatibility: allow secret values in process arguments and shell history |
 | `--value-stdin` | Read the value from piped stdin (max 64 KiB, one trailing newline stripped) so it never appears in argv or shell history |
 | `--local` | Write to the worktree-local env override file instead of the shared repo env file |

@@ -292,7 +292,7 @@ Warnings contain kind:overlay_plaintext_ignored_for_secret_contract, key:string,
 
 `hack env apply` is a service restart wrapper. It does not return the env-list report above: it forwards restart, a concrete service, --path and selected env/JSON arguments, then returns the child exit code/output. Service/JSON forms remain subject to that version and backend admission. This is not an atomic multi-service env transaction.
 
-`hack env apply` validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The native preview does not gain subset/JSON restart support from this wrapper.
+`hack env apply` validates the service and env selection before forwarding. A selected base/default form becomes the validated base argument; raw invalid input is not forwarded. The native preview does not gain service-subset restart support from this wrapper.
 
 ## Listing field types
 

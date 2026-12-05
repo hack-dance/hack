@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Env"
+  short_description: "Manage overlays and local env overrides"
+  default_prompt: "Use $hack-env to inspect this project's environment overlays and explain where a variable comes from without exposing secrets."
+
+policy:
+  allow_implicit_invocation: true

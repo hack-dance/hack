@@ -341,7 +341,8 @@ fn foreground_unavailable() -> CandidateError {
 }
 
 /// One parsed `exec` or `one-off` request. `expect_review` is present exactly when
-/// an exec reads its service's fresh values from private stdin (HACK-2944).
+/// the command reads its service's fresh values from private stdin (HACK-2944,
+/// HACK-2948).
 #[derive(Debug, PartialEq, Eq)]
 struct ArgvRequest<'a> {
     run: &'a str,
@@ -352,8 +353,8 @@ struct ArgvRequest<'a> {
 }
 
 /// Close the argument domain before any stdin, pin or owner read. Fresh values
-/// (`--environment-stdin`) are an exec's only, and bind to `--expect-review`.
-fn parse_argv<'a>(args: &[&'a str], one_off: bool) -> Result<ArgvRequest<'a>, CandidateError> {
+/// (`--environment-stdin`) bind to `--expect-review`, for an exec or a one-off.
+fn parse_argv<'a>(args: &[&'a str]) -> Result<ArgvRequest<'a>, CandidateError> {
     let split = args.iter().position(|s| *s == "--").ok_or_else(refused)?;
     let (options, command) = args.split_at(split);
     let mut values = BTreeMap::new();
@@ -366,14 +367,12 @@ fn parse_argv<'a>(args: &[&'a str], one_off: bool) -> Result<ArgvRequest<'a>, Ca
             i += 1;
             continue;
         }
-        if options[i] == "--environment-stdin" && !environment && !one_off {
+        if options[i] == "--environment-stdin" && !environment {
             environment = true;
             i += 1;
             continue;
         }
-        if !["--run-id", "--service", "--workdir"].contains(&options[i])
-            && !(options[i] == "--expect-review" && !one_off)
-        {
+        if !["--run-id", "--service", "--workdir", "--expect-review"].contains(&options[i]) {
             return Err(refused());
         }
         let value = *options.get(i + 1).ok_or_else(refused)?;
@@ -421,14 +420,15 @@ fn parse_argv<'a>(args: &[&'a str], one_off: bool) -> Result<ArgvRequest<'a>, Ca
 
 /// `exec` runs inside the live member; `one-off` runs the same closed argv domain in
 /// a fresh container that the owner creates from the member and reaps afterwards.
-/// An exec with `--environment-stdin` reads one bounded private envelope from stdin,
-/// as the Compose-format `graph exec` does, and forwards only that service's values.
+/// A command with `--environment-stdin` reads one bounded private envelope from
+/// stdin, as the Compose-format `graph exec` does, and forwards only that
+/// service's values (HACK-2944 for exec, HACK-2948 for a one-off).
 fn command_argv(
     candidate: &Candidate,
     args: &[&str],
     one_off: bool,
 ) -> Result<Value, CandidateError> {
-    let request = parse_argv(args, one_off)?;
+    let request = parse_argv(args)?;
     #[cfg(target_os = "macos")]
     {
         let ArgvRequest {
@@ -438,9 +438,6 @@ fn command_argv(
             argv,
             expect_review,
         } = request;
-        if one_off {
-            return native::foreground::one_off(candidate, run, service, &argv, workdir);
-        }
         let managed = expect_review
             .map(|review| {
                 // SAFETY: duplicate checked stdin into an owned descriptor; the bounded
@@ -457,14 +454,12 @@ fn command_argv(
                 .map(|managed| (review, managed))
             })
             .transpose()?;
-        native::foreground::exec(
-            candidate,
-            run,
-            service,
-            &argv,
-            workdir,
-            managed.as_ref().map(|(review, managed)| (*review, managed)),
-        )
+        let managed = managed.as_ref().map(|(review, managed)| (*review, managed));
+        if one_off {
+            native::foreground::one_off(candidate, run, service, &argv, workdir, managed)
+        } else {
+            native::foreground::exec(candidate, run, service, &argv, workdir, managed)
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -480,7 +475,9 @@ mod tests {
     const RUN: &str = "11111111111111111111111111111111";
 
     #[test]
-    fn exec_reads_fresh_values_only_with_an_exact_review_binding() {
+    /// HACK-2944 and HACK-2948: an exec and a one-off share one closed parser, so
+    /// both read fresh values only with an exact review binding.
+    fn commands_read_fresh_values_only_with_an_exact_review_binding() {
         let review = "a".repeat(64);
         let base = ["--run-id", RUN, "--service", "web"];
         let with = |extra: &[&'static str], tail: &[&'static str]| {
@@ -499,23 +496,23 @@ mod tests {
             "--",
         ]);
         fresh.extend(["printenv", "$TOKEN; literal"]);
-        let parsed = parse_argv(&fresh, false).unwrap();
+        let parsed = parse_argv(&fresh).unwrap();
         assert_eq!(parsed.expect_review, Some(review.as_str()));
         assert_eq!(parsed.argv, ["printenv", "$TOKEN; literal"]);
         assert_eq!(parsed.service, "web");
         // Without values, unchanged: no review pin is read or required.
-        let plain = parse_argv(&with(&["--json"], &["true"]), false).unwrap();
+        let plain = parse_argv(&with(&["--json"], &["true"])).unwrap();
         assert_eq!(plain.expect_review, None);
-        // Each half alone, a repeated flag, a short review, or any of it on a one-off refuses.
+        // Each half alone, a repeated flag or a short review refuses.
         let mut stdin_only = base.to_vec();
         stdin_only.extend(["--environment-stdin", "--", "true"]);
-        assert!(parse_argv(&stdin_only, false).is_err());
+        assert!(parse_argv(&stdin_only).is_err());
         let mut review_only = base.to_vec();
         review_only.extend(["--expect-review", &review, "--", "true"]);
-        assert!(parse_argv(&review_only, false).is_err());
+        assert!(parse_argv(&review_only).is_err());
         let mut twice = fresh.clone();
         twice.insert(4, "--environment-stdin");
-        assert!(parse_argv(&twice, false).is_err());
+        assert!(parse_argv(&twice).is_err());
         let short = "a".repeat(63);
         let mut bad = base.to_vec();
         bad.extend([
@@ -525,12 +522,9 @@ mod tests {
             "--",
             "true",
         ]);
-        assert!(parse_argv(&bad, false).is_err());
-        assert!(parse_argv(&fresh, true).is_err());
-        assert!(parse_argv(&stdin_only, true).is_err());
-        assert!(parse_argv(&with(&["--json"], &["true"]), true).is_ok());
+        assert!(parse_argv(&bad).is_err());
         // Flags after the separator stay literal argv, never options.
-        let literal = parse_argv(&with(&[], &["--environment-stdin"]), false).unwrap();
+        let literal = parse_argv(&with(&[], &["--environment-stdin"])).unwrap();
         assert_eq!(literal.argv, ["--environment-stdin"]);
         assert_eq!(literal.expect_review, None);
     }

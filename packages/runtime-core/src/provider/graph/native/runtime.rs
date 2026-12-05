@@ -18,6 +18,8 @@ pub(super) use exec::{OWNER_COMMAND_NOT_STARTED, owner_pre_effect_code};
 #[cfg(any(target_os = "macos", test))]
 mod run;
 #[cfg(target_os = "macos")]
+pub(super) use run::OWNER_RUN_ENVIRONMENT_UNSUPPORTED;
+#[cfg(target_os = "macos")]
 pub(super) use run::RunSelection;
 #[cfg(target_os = "macos")]
 pub(super) use run::ServiceRun;
@@ -56,6 +58,80 @@ pub(super) struct PrivateCommand<'a> {
 /// Engine identity, exit code, bounded stdout/stderr and dropped bytes of one reaped one-off.
 #[cfg(any(target_os = "macos", test))]
 type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, Dropped);
+/// A one-off's fresh values, which its launcher reads from the one-off's own
+/// attached stdin within their delivery deadline (HACK-2948). The values never
+/// enter its create config.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "environment-launcher"), allow(dead_code))]
+pub(super) struct PrivateValues<'a> {
+    pub values: &'a BTreeMap<String, String>,
+    pub deadline: Instant,
+}
+
+/// The process a private-delivery member's launcher wraps (HACK-2948): its
+/// explicit entrypoint and command, as `image_process::apply_private` made them
+/// before `launcher::attach` merged both into one entrypoint. The owner that
+/// started the run keeps them in memory for its one-offs; nothing stores them,
+/// and a one-off requires the live member to match them exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WrappedProcess {
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+}
+/// [`WrappedProcess`] by service, for the services started with private delivery.
+pub(super) type WrappedProcesses = BTreeMap<String, WrappedProcess>;
+impl WrappedProcess {
+    fn of(config: &Value) -> Result<Self, CandidateError> {
+        let strings = |value: &Value| -> Result<Vec<String>, CandidateError> {
+            match value {
+                Value::Null => Ok(Vec::new()),
+                Value::Array(items) => items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned).ok_or_else(refused))
+                    .collect(),
+                _ => Err(refused()),
+            }
+        };
+        Ok(Self {
+            entrypoint: strings(&config["Entrypoint"])?,
+            cmd: strings(&config["Cmd"])?,
+        })
+    }
+    /// The process of each private service's materialized create config, after
+    /// `image_process::apply_private` and before `launcher::attach`.
+    fn of_private(
+        private: &BTreeSet<String>,
+        configs: &BTreeMap<String, Value>,
+    ) -> Result<WrappedProcesses, CandidateError> {
+        private
+            .iter()
+            .map(|name| {
+                Ok((
+                    name.clone(),
+                    Self::of(configs.get(name).ok_or_else(refused)?)?,
+                ))
+            })
+            .collect()
+    }
+    /// Whether the inspected member runs exactly this process behind the
+    /// launcher's start entry, as `launcher::attach` writes it.
+    #[cfg(any(target_os = "macos", test))]
+    fn wraps(&self, observed: &Value) -> bool {
+        let expected: Vec<Value> = run::LAUNCHER_TARGETS
+            .iter()
+            .map(|s| Value::from(*s))
+            .chain(
+                self.entrypoint
+                    .iter()
+                    .chain(&self.cmd)
+                    .map(|s| Value::from(s.as_str())),
+            )
+            .collect();
+        let cmd = &observed["Config"]["Cmd"];
+        observed["Config"]["Entrypoint"].as_array() == Some(&expected)
+            && (cmd.is_null() || cmd.as_array().is_some_and(Vec::is_empty))
+    }
+}
 
 /// Status has no mutation, guest-program or storage-witness capability.
 trait ReadBackend {
@@ -97,6 +173,19 @@ trait Backend {
         &self,
         _name: &str,
         _config: &Value,
+        _deadline: Instant,
+        _fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        Err(refused())
+    }
+    /// [`Backend::one_off`] of a stdin-launcher config whose values go only to
+    /// that one-off's own attached stdin, within their delivery deadline.
+    #[cfg(any(target_os = "macos", test))]
+    fn one_off_private(
+        &self,
+        _name: &str,
+        _config: &Value,
+        _values: &PrivateValues<'_>,
         _deadline: Instant,
         _fresh: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<OneOffCompletion, CandidateError> {
@@ -214,6 +303,26 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         };
         check()?;
         let result = self.backend.one_off(name, config, deadline, &check);
+        check()?;
+        result
+    }
+    #[cfg(any(target_os = "macos", test))]
+    fn one_off_private(
+        &self,
+        name: &str,
+        config: &Value,
+        values: &PrivateValues<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        let check = || {
+            check_startup(self.guard)?;
+            fresh()
+        };
+        check()?;
+        let result = self
+            .backend
+            .one_off_private(name, config, values, deadline, &check);
         check()?;
         result
     }
@@ -368,6 +477,35 @@ impl Backend for OwnedBackend<'_> {
     ) -> Result<OneOffCompletion, CandidateError> {
         self.engine
             .service_one_off_until(name, config, deadline, fresh)
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.container, v.exit_code, v.stdout, v.stderr, dropped)
+            })
+    }
+    #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
+    fn one_off_private(
+        &self,
+        name: &str,
+        config: &Value,
+        values: &PrivateValues<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<OneOffCompletion, CandidateError> {
+        // The selection is checked before each step until the values are released
+        // and, by the guarded caller, after the response.
+        self.engine
+            .service_one_off_private_until(
+                name,
+                config,
+                deadline,
+                values.deadline,
+                values.values,
+                fresh,
+            )
             .map(|v| {
                 let dropped = Dropped {
                     stdout: v.stdout_dropped,
@@ -1113,10 +1251,11 @@ pub fn run_with_storage_tool(
             Some(&|| guard.verify()),
             None,
             storage_tool,
+            None,
         )
     }
     #[cfg(not(target_os = "macos"))]
-    run_guarded(candidate, prepared, None, None, storage_tool)
+    run_guarded(candidate, prepared, None, None, storage_tool, None)
 }
 
 fn check_startup(
@@ -1127,12 +1266,15 @@ fn check_startup(
 
 // The foreground owner retains this guard throughout startup. It fences the exact
 // publication and cancellation, without interrupting or replaying in-flight effects.
+// `wrapped`, when given, receives the process each private-delivery service's
+// launcher wraps, for the owner's later one-offs (HACK-2948); it is never stored.
 pub(super) fn run_guarded(
     candidate: &Candidate,
     prepared: selection::Prepared,
     startup_guard: Option<&dyn Fn() -> Result<(), CandidateError>>,
     admitted: Option<&Cell<bool>>,
     storage_tool: Option<&StorageTool>,
+    wrapped: Option<&std::cell::RefCell<WrappedProcesses>>,
 ) -> Result<Receipt, CandidateError> {
     check_startup(startup_guard)?;
     let (selected, input) = prepared.into_parts(candidate)?;
@@ -1247,6 +1389,10 @@ pub(super) fn run_guarded(
     for name in &private {
         launcher::validate(&config.configs[name])
             .map_err(super::super::process_refusals::Refused::into_error)?;
+    }
+    if let Some(wrapped) = wrapped {
+        // The explicit process `launcher::attach` will merge into one entrypoint.
+        *wrapped.borrow_mut() = WrappedProcess::of_private(&private, &config.configs)?;
     }
     check_startup(startup_guard)?;
     selected.assert_fresh(candidate)?;

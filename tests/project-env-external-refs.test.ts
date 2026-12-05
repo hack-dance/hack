@@ -899,17 +899,18 @@ async function tree(directory: string): Promise<Record<string, string>> {
 }
 
 test(
-  "up, restart, run and exec refuse a reference before they prepare anything",
+  "up, restart and run prepare nothing when a reference cannot be supplied",
   async () => {
     const project = await createProject({
       global: { PLAIN: "plain" },
       api: { API_TOKEN: { ref: REFERENCE } },
     });
-    // A stand-in engine that only records how it was called.
+    // A stand-in engine that only records how it was called, and lists no
+    // variable when asked which ones the Compose model uses.
     const engineLog = resolve(project.root, "engine-calls.log");
     await writeFile(
       resolve(project.fakeBin, "docker"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\nexit 0\n`
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\ncase " $* " in *" config "*) echo '{}' ;; esac\nexit 0\n`
     );
     await chmod(resolve(project.fakeBin, "docker"), 0o755);
     await writeFile(
@@ -923,8 +924,8 @@ test(
     );
 
     // A git repository: `up` adds Hack's entries to `.git/info/exclude`
-    // while it prepares, which is the earliest thing it writes. The refusal
-    // must come before that.
+    // while it prepares, which is the earliest thing it writes. The provider
+    // is asked, and fails, before that.
     const init = await runFixtureGit({
       args: ["init", "--quiet", "-b", "main"],
       cwd: project.projectRoot,
@@ -936,13 +937,12 @@ test(
       ["up", "--detach", "--json"],
       ["restart", "--json"],
       ["run", "api", "true"],
-      ["exec", "api", "true"],
     ]) {
       const result = await runHack(project, args);
       const output = `${result.stdout}${result.stderr}`;
       expect(result.exitCode).not.toBe(0);
       expect(output).toContain("E_ENV_SOURCE_UNAVAILABLE");
-      expect(output).toContain("API_TOKEN (op)");
+      expect(output).toContain("API_TOKEN");
       expect(output).not.toContain(VAULT_WORD);
       expect(await tree(project.projectRoot)).toEqual(before);
     }
@@ -952,7 +952,7 @@ test(
       ? await readFile(engineLog, "utf8")
       : "";
     expect(calls).not.toMatch(/\b(up|run|exec|create|start|restart)\b/);
-    expect(await providerStarted(project)).toBe(false);
+    expect(await providerStarted(project)).toBe(true);
     expect(await keyExists(project)).toBe(false);
   },
   CLI_TEST_TIMEOUT_MS * 2

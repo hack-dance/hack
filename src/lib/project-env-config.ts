@@ -3604,6 +3604,11 @@ function projectEnvScopeProjection(opts: {
  */
 const PROJECT_ENV_CONTROL_NAME = /^(?:DOCKER|COMPOSE|BUILDKIT|BUILDX|HACK)_/;
 
+/** Whether `name` is one of the settings an external reference may not supply. */
+export function isProjectEnvControlName(name: string): boolean {
+  return PROJECT_ENV_CONTROL_NAME.test(name);
+}
+
 /** One variable whose winning entry is an external reference. */
 export type ProjectEnvExternalEntry = {
   readonly key: string;
@@ -3918,40 +3923,6 @@ function deliveredProjectEnvScopeSets(projection: {
 }
 
 /**
- * Early check for a command that delivers env values: refuse an external
- * reference before the command prepares anything, so a refusal leaves the
- * project as it was. It reads the env layers only: no key, no value, no
- * Compose file. The resolver makes the same check again when it runs.
- *
- * Every scope the layers declare is checked, without the Compose service
- * list: a service with no scope of its own receives the `global` map, which
- * is checked, so this refuses whenever the resolver would. Any other problem
- * with the layers is left for the resolver to report in its usual place.
- */
-export async function assertProjectEnvDeliverable(opts: {
-  readonly projectRoot: string;
-  readonly projectDir: string;
-  readonly envName?: string | null;
-}): Promise<void> {
-  try {
-    const layers = await readProjectEnvLayers(opts);
-    if (!layers) {
-      return;
-    }
-    assertNoWinningExternalEntries({
-      layers: layers.envLayers,
-      scopeSets: deliveredProjectEnvScopeSets(
-        projectEnvProjection({ layers, serviceNames: [] })
-      ),
-    });
-  } catch (error: unknown) {
-    if (error instanceof ProjectEnvSourceUnavailableError) {
-      throw error;
-    }
-  }
-}
-
-/**
  * Refuse once when any of these delivered maps has an external reference as
  * a winning entry, naming every variable and provider pair. It reads no key
  * and opens no value, so callers run it before both.
@@ -4172,7 +4143,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\` and \`hack host shell\` do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\`, \`hack host shell\`, and \`hack up\`, \`hack restart\` and \`hack run\` on the Compose engine do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }

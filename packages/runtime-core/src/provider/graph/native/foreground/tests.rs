@@ -1559,8 +1559,10 @@ fn live_read_input_pin_refuses_authored_and_local_replacement_without_new_prepar
     let original = fs::read(&path).unwrap();
     fs::write(&path, b"changed").unwrap();
     assert!(pin.verify(&fixture.candidate).is_err());
+    // HACK-2927: the authored file is pinned by its bytes, so restoring the
+    // original bytes (a new write, new times) is the same selection again.
     fs::write(&path, original).unwrap();
-    assert!(pin.verify(&fixture.candidate).is_err());
+    pin.verify(&fixture.candidate).unwrap();
     let fixture = Fixture::new();
     let pin = fixture.prepared().read_pin();
     fs::write(fixture.project.join(".hack/hack.local.json"), b"{}").unwrap();

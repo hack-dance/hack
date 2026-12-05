@@ -3583,6 +3583,134 @@ function projectEnvScopeProjection(opts: {
   };
 }
 
+/**
+ * Variable names Hack and its engines read as settings. A reference may not
+ * supply one: the value would steer Docker, Compose or Hack itself instead
+ * of being handed to the user's process, and would enter engine identity.
+ */
+const PROJECT_ENV_CONTROL_NAME = /^(?:DOCKER|COMPOSE|BUILDKIT|BUILDX|HACK)_/;
+
+/** One variable whose winning entry is an external reference. */
+export type ProjectEnvExternalEntry = {
+  readonly key: string;
+  readonly provider: string;
+  readonly reference: string;
+};
+
+/**
+ * The environment of one delivery target (`global` or one service, for the
+ * host or for Compose), with its external references resolved.
+ *
+ * Only that target's winning entries count: a reference that another service
+ * holds, or that a later layer replaced or removed for this target, is not
+ * resolved and does not refuse. Everything comes from one read of the
+ * layers, so the values belong to exactly the entries that were selected.
+ *
+ * Order, which callers rely on: the references are found and checked first,
+ * with no key read; then `resolveReferences` is called once with all of
+ * them, and only if there are any; then the key is read, and only if this
+ * target has an encrypted entry. Nothing is returned unless every entry has
+ * its value, so a caller that starts a process after this has started
+ * nothing when it fails.
+ *
+ * `resolveReferences` returns values by variable name and throws to refuse.
+ */
+export async function resolveProjectEnvForTarget(
+  opts: ProjectEnvResolveOptions & {
+    readonly scopeName?: string | null;
+    readonly target: "host" | "compose";
+    readonly resolveReferences: (
+      entries: readonly ProjectEnvExternalEntry[]
+    ) => Promise<ReadonlyMap<string, string>>;
+  }
+): Promise<{
+  readonly env: Record<string, string>;
+  readonly effectiveEnvName: string | null;
+} | null> {
+  const layers = await readProjectEnvLayers(opts);
+  if (!layers) {
+    return null;
+  }
+  const projection = projectEnvProjection({
+    layers,
+    serviceNames: opts.serviceNames,
+  });
+  const scope = normalizeProjectEnvScopeName({ scopeName: opts.scopeName });
+  const service = projection.serviceTargets.find(
+    (candidate) => candidate.serviceName === scope
+  );
+  if (scope !== "global" && !service) {
+    throw new ClosedCliError(
+      unknownProjectEnvScopeMessage({
+        configuredScopes: projection.serviceTargets.map(
+          (candidate) => candidate.serviceName
+        ),
+      })
+    );
+  }
+  const composeScopeNames = service?.composeScopeNames ?? ["global"];
+  const hostScopeNames =
+    service?.hostScopeNames ?? projection.globalHostScopeNames;
+  const entries = resolveEffectiveStoredEntries({
+    layers: layers.envLayers,
+    scopeNames: opts.target === "host" ? hostScopeNames : composeScopeNames,
+  });
+
+  const external: ProjectEnvExternalEntry[] = [];
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isProjectEnvReferenceValue(entry.value)) {
+      external.push({
+        key,
+        provider: projectEnvReferenceProvider(entry.value),
+        reference: entry.value.ref,
+      });
+    }
+  }
+  const control = external
+    .map((entry) => entry.key)
+    .filter((key) => PROJECT_ENV_CONTROL_NAME.test(key))
+    .sort((left, right) => left.localeCompare(right));
+  if (control.length > 0) {
+    throw new ClosedCliError(
+      `Refusing to resolve ${control.join(", ")}: a variable whose name starts with DOCKER_, COMPOSE_, BUILDKIT_, BUILDX_ or HACK_ is a setting for those tools, and an external secret reference may not supply one. Store it as an ordinary value, or give the secret another name. No provider was contacted and nothing was started.`
+    );
+  }
+  const resolved =
+    external.length === 0
+      ? new Map<string, string>()
+      : await opts.resolveReferences(external);
+
+  const needsKey = Object.values(entries).some((entry) =>
+    isProjectEnvSecretValue(entry.value)
+  );
+  const keyText = needsKey
+    ? await resolveProjectEnvKey({
+        projectRoot: opts.projectRoot,
+        required: true,
+      })
+    : null;
+  const env: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    if (isProjectEnvReferenceValue(entry.value)) {
+      const value = resolved.get(key);
+      if (value === undefined) {
+        // The resolver answered without this variable: never start without it.
+        throw new ProjectEnvSourceUnavailableError([
+          { key, provider: projectEnvReferenceProvider(entry.value) },
+        ]);
+      }
+      env[key] = value;
+    } else {
+      env[key] = decryptProjectEnvStoredValue({
+        storedValue: entry.value,
+        keyText,
+        context: projectEnvValueContext(entry.layer, entry.scope, key),
+      });
+    }
+  }
+  return { env, effectiveEnvName: layers.selection.effectiveEnv };
+}
+
 export async function resolveProjectEnvConfig(
   opts: ProjectEnvResolveOptions & {
     /**
@@ -3936,7 +4064,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and in this version only \`hack env get <KEY>\` resolves one; this command does not yet. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\` and \`hack host shell\` do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }

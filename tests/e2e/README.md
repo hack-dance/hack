@@ -594,12 +594,20 @@ when an earlier assertion fails but owned teardown succeeds.
 app's Convert action runs on a routed Compose-format project. With the Compose
 backend and the scenario's own `HACK_HOME`, it runs `global install`, `up`, the
 import preview (which refuses a Caddy route by design, exit 1) and the adoption
-preview with `--stop` (exit 0, `complete: true`). It then converts with
-`config adopt --stop`, runs `up`, and requests the route over HTTPS through the
-published proxy port with `curl --resolve`, verifying TLS against the CA from
-`global ca --print`. After `down` and `config adopt --rollback`, every file
-outside `.git` must be byte-identical to the pre-adoption snapshot apart from
-the adoption record.
+preview with `--stop`. Both previews must leave the tree unchanged, and the
+import preview must match `tests/fixtures/config-adopt-routed/import-preview.json`.
+
+Today the adoption preview refuses this routed project with
+`unsafe_changed_or_unavailable_binding` before mapping any field, even with the
+home's proxy running; it must match `adopt-preview.json` in the same folder, and
+the scenario stops there. If the preview is complete instead, the scenario
+converts with `config adopt --stop`, runs `up`, and requests the route over
+HTTPS through the published proxy port with `curl --resolve`, verifying TLS
+against the CA from `global ca --print`. After `down` and
+`config adopt --rollback`, every file outside `.git` must be byte-identical to
+the pre-adoption snapshot apart from the adoption record. Any other adoption
+preview fails, so a change in either direction shows up; refresh the fixtures
+when the CLI's answer changes on purpose.
 
 It runs on Linux only: `global install` also bootstraps host DNS, which on
 macOS writes Homebrew's dnsmasq config outside `HACK_HOME`, while on Linux

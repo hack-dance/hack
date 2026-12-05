@@ -403,6 +403,34 @@ macTest(
       })
     ).toBe(0);
     expect(order).toEqual([]);
+    // HACK-2959: with nothing else retained, a recorded HTTPS lease of an
+    // earlier run is released here; a refusal keeps it and fails the command.
+    expect(
+      await tryNativeAuthoredCommand({
+        ...selected,
+        options,
+        unreservedSelected: () => Promise.resolve(false),
+        nothingToRecover: () => Promise.resolve(true),
+        leaseRecordsPending: () => Promise.resolve(true),
+        releaseLeaseRecords: () => {
+          order.push("release-leases");
+          return Promise.resolve();
+        },
+      })
+    ).toBe(0);
+    expect(order).toEqual(["release-leases"]);
+    const kept = await tryNativeAuthoredCommand({
+      ...selected,
+      options,
+      unreservedSelected: () => Promise.resolve(false),
+      nothingToRecover: () => Promise.resolve(true),
+      leaseRecordsPending: () => Promise.resolve(true),
+      releaseLeaseRecords: () => Promise.reject(new Error("owner refused")),
+    }).catch((error: unknown) => error);
+    expect(kept).toBeInstanceOf(HackCliError);
+    expect(String((kept as HackCliError).message)).toContain(
+      "could not be released"
+    );
   }
 );
 

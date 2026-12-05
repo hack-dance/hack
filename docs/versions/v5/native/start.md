@@ -169,6 +169,18 @@ and keeps interrupted writes as evidence. After a retaining `down`, `ps` shows
 `stopped-data-retained`. A later `up` selects services from the current Compose
 review and reattaches the named data that those services still use.
 
+A routed native-format project holds a lease on the shared native HTTPS owner
+while it runs. If that lease cannot be released when the run stops, the run is
+still stopped and Hack keeps only a record of the lease. The next `hack up` of
+that project releases the recorded lease before it starts, and refuses if it
+still cannot. `hack down` with nothing else retained releases it too, also after
+the pool boot that held the lease has ended, and reports "Released the native
+HTTPS lease an earlier run of this project left recorded". If the release is
+refused, `hack down` fails with "The native HTTPS lease an earlier run of this
+project left recorded could not be released" and keeps the record. The native
+runtime must be running for the release: check it with `hack doctor`, then run
+`hack down` again.
+
 Older `hack-next` versions cannot read these run receipts. Run `hack down`
 before you roll back.
 

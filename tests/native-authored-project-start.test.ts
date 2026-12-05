@@ -53,6 +53,56 @@ const configurationRefusals = Array.from({ length: 12 }, (_, index) =>
   }))
 ).flat();
 
+test("HACK-2963: a subset refusal says what the engine does not support, and no other refusal does", () => {
+  const reasons = [
+    "its route needs native HTTPS, which is not configured on this machine",
+    "its route cannot be published yet while the project has lifecycle hooks or host processes",
+  ];
+  const refused = new NativeAuthoredProjectStartError({
+    outcome: "not-started",
+    canceled: false,
+    stage: "native-plan",
+    nativeCode: "native_graph_subset",
+    subsetReasons: reasons,
+  });
+  expect(refused.message).toContain(
+    "Native authored startup failed (native_graph_subset); stage native-plan; no native consumer was started."
+  );
+  expect(refused.message).toContain(
+    `This project will not start on the native engine yet: ${reasons[0]}; and ${reasons[1]}.`
+  );
+  // Reasons never ride along with another refusal, and none adds no line.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_admission",
+      subsetReasons: reasons,
+    }),
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_subset",
+      subsetReasons: [],
+    }),
+  ]) {
+    expect(other.message).not.toContain("will not start on the native engine");
+  }
+});
+
+test("HACK-2962: the troubleshooting page quotes the line hack up prints when its graph owner is lost", async () => {
+  const { NATIVE_AUTHORED_OWNER_LOST_EXIT } = await import(
+    "../src/backends/native-authored-project-start.ts"
+  );
+  const page = await Bun.file(
+    new URL("../docs/versions/v5/troubleshooting.md", import.meta.url)
+  ).text();
+  // The page must show the exact line, so a user can find it by searching.
+  expect(page).toContain(NATIVE_AUTHORED_OWNER_LOST_EXIT);
+});
+
 test("authored startup keeps validated configuration findings and drops malformed batches", () => {
   expect(JSON.stringify(configurationRefusals).length).toBeGreaterThan(8192);
   const error = new NativeAuthoredProjectStartError({

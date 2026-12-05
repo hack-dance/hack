@@ -5,7 +5,10 @@ import {
   withComposeServiceEnvFingerprints,
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
-import { nativeAuthoredRoute } from "../lib/native-authored-start-admission.ts";
+import {
+  nativeAuthoredRoute,
+  nativeStartRefusals,
+} from "../lib/native-authored-start-admission.ts";
 import { assertCompiledNativeStartTimeout } from "../lib/native-authored-start-timeout.ts";
 import { NativeComposeHostHookError } from "../lib/native-compose-host-contract.ts";
 import {
@@ -150,6 +153,21 @@ function compilerDiagnostic(error: unknown): string | undefined {
 }
 
 /** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
+/** The extra line of a subset refusal that names what to change (HACK-2963). */
+function subsetReasonText(
+  nativeCode: string | undefined,
+  reasons: readonly string[] | undefined
+): string {
+  if (
+    nativeCode !== "native_graph_subset" ||
+    reasons === undefined ||
+    reasons.length === 0
+  ) {
+    return "";
+  }
+  return `\nThis project will not start on the native engine yet: ${reasons.join("; and ")}. Run hack config validate to check it before hack up.`;
+}
+
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
   readonly canceled: boolean;
@@ -178,6 +196,12 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly configurationRefusals?: unknown;
     /** Only a genuine NativeEnvironmentNameError is used, by its construction-time sentence. */
     readonly environmentName?: unknown;
+    /**
+     * Why the native engine refuses this project (HACK-2963), as this
+     * frontend worked it out from the plan before asking the runtime. Fixed
+     * sentences only; used with `native_graph_subset` and nothing else.
+     */
+    readonly subsetReasons?: readonly string[];
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -232,8 +256,9 @@ export class NativeAuthoredProjectStartError extends Error {
           `${item.service ? `Service ${item.service}, ` : ""}${item.field}: ${item.message} ${item.fix}`
       )
       .join("\n");
+    const reasons = subsetReasonText(nativeCode, opts.subsetReasons);
     super(
-      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
+      `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
     if (environmentName) {
       this.environmentName = {
@@ -293,8 +318,11 @@ type Options = {
   /**
    * How a live-stop owner ends once its pool boot ended under its ready run
    * (HACK-2715 review round 2): as a crash would, keeping its admission lock
-   * and every record for the dead-owner recovery. The CLI exits the process;
-   * tests observe it. Never returns normally.
+   * and every record for the dead-owner recovery. The CLI passes
+   * {@link exitNativeAuthoredPoolEnded}; tests observe it. It never returns
+   * normally. Without it the start goes on to its retirement, which refuses
+   * with "retained": nothing in this module ends the process on its own
+   * account, so a caller that forgets the hook is refused, not ended.
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
@@ -417,11 +445,15 @@ export async function releasePendingRouteLeases(opts: {
     opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
   // Neither wait outlasts the start's budget or its stop; a spent budget
   // refuses the start at this stage with every record kept.
-  const bounded = <T>(work: Promise<T>) =>
-    boundedLeaseWait({ work, ms: opts.remaining(), signal: opts.signal });
+  // The budget is read before the work starts (HACK-2965): a spent budget
+  // throws here, and must not leave started work whose failure nobody handles.
+  const bounded = <T>(work: () => Promise<T>) => {
+    const ms = opts.remaining();
+    return boundedLeaseWait({ work: work(), ms, signal: opts.signal });
+  };
   for (const { run, identity } of await opts.admission.httpsLease.pending()) {
     try {
-      await bounded(
+      await bounded(() =>
         opts.recover({
           runtime: opts.runtime,
           identity,
@@ -430,7 +462,7 @@ export async function releasePendingRouteLeases(opts: {
         })
       );
     } catch (refusal) {
-      if (opts.signal?.aborted || !(await bounded(forgotten(run)))) {
+      if (opts.signal?.aborted || !(await bounded(() => forgotten(run)))) {
         throw refusal;
       }
       process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);
@@ -471,7 +503,11 @@ export function exitNativeAuthoredOwnerLost(): Promise<never> {
   return process.exit(1);
 }
 
-function exitAsCrash(): Promise<never> {
+/**
+ * The command line's `exitOnPoolEnd`: say why, then end the process with no
+ * unwinding. Never the library's default (see `exitOnPoolEnd`).
+ */
+export function exitNativeAuthoredPoolEnded(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
   // No unwinding: the admission lock, the live-stop record and its settlement
   // proof stay exactly as the dead-owner recovery selects them after a crash.
@@ -1067,6 +1103,7 @@ async function runPreparedLifecycle(ctx: {
     );
   }
   if (
+    ctx.options.exitOnPoolEnd !== undefined &&
     (ctx.hookOwner !== undefined || liveStop !== undefined) &&
     ctx.admitted.ready !== undefined &&
     poolEnded
@@ -1090,7 +1127,7 @@ async function runPreparedLifecycle(ctx: {
       // group absent itself (`recoverGraphChild` → `requireAbsentGroup`) before
       // it retires anything.
     }
-    await (ctx.options.exitOnPoolEnd ?? exitAsCrash)();
+    await ctx.options.exitOnPoolEnd();
   }
   ctx.hookOwner?.graphSettled();
   const retirement = {
@@ -1192,6 +1229,7 @@ async function failedAdmission(opts: {
   readonly hookOwner: NativeAuthoredHookOwner | undefined;
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
+  readonly subsetReasons: readonly string[] | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
@@ -1233,6 +1271,7 @@ async function failedAdmission(opts: {
     stage: opts.stage,
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
+    subsetReasons: opts.subsetReasons,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1386,6 +1425,9 @@ export async function serveNativeAuthoredProject(
         let payload: Buffer | undefined;
         let outcome: Outcome = "not-started";
         let nativeCode: string | undefined;
+        // HACK-2963: what this frontend can already say about a subset
+        // refusal, so the user is told which setting to change.
+        let subsetReasons: readonly string[] | undefined;
         let nativeCauseCode: string | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
@@ -1524,6 +1566,14 @@ export async function serveNativeAuthoredProject(
               processes: await hostProcesses?.proof(false),
             }),
           });
+          subsetReasons = nativeStartRefusals(
+            inputs.result.plan,
+            inputs.result.routing_resolution,
+            {
+              https: opts.https !== undefined,
+              hostOwner: hookOwner !== undefined,
+            }
+          ).map((refusal) => refusal.reason);
           stage = "native-plan";
           const planned = await invokeNativeRuntime({
             runtime: opts.runtime,
@@ -1696,6 +1746,7 @@ export async function serveNativeAuthoredProject(
             nativeCode,
             nativeCauseCode,
             hookOwner,
+            subsetReasons,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };

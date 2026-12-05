@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { resolveNativeHttpsSelection } from "../backends/native-project-settings.ts";
 import {
   CliUsageError,
   defineCommand,
@@ -40,7 +41,7 @@ const spec = defineCommand({
   summary: "Validate project configuration without starting workloads",
   group: "Project",
   description:
-    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project whose routes are not the one shape the native engine serves, or that sets open, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
+    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project whose routes are not the one shape the native engine serves, that sets open, or whose route needs native HTTPS that is not configured on this machine, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
   options: [
     defineOption({
       name: "file",
@@ -164,6 +165,10 @@ export const configValidateCommand = withHandler(
         result,
         engine,
         json: args.options.json === true,
+        https:
+          result.ok && engine === "native" && file === undefined
+            ? await nativeHttpsConfigured({ plan: result.plan, startDir })
+            : undefined,
       });
       await reportSettingsNotApplied({
         report: result.ok && file === undefined && !args.options.json,
@@ -302,6 +307,44 @@ async function validateComposeConfiguration(
 }
 
 /**
+ * HACK-2960: whether this machine has native HTTPS configured for the project
+ * (the environment, the machine settings, then the setup Caddy, as `hack up`
+ * selects it). A routed native-format project does not start without it.
+ * Undefined when the project has no name to look settings up by or the
+ * settings cannot be read: an unknown fact is not reported.
+ */
+async function nativeHttpsConfigured(opts: {
+  readonly plan: unknown;
+  readonly startDir: string;
+}): Promise<boolean | undefined> {
+  const name =
+    typeof opts.plan === "object" && opts.plan !== null && "name" in opts.plan
+      ? opts.plan.name
+      : undefined;
+  if (typeof name !== "string") {
+    return;
+  }
+  try {
+    // Machine settings are granted to the project's own root, not to the
+    // directory the command was run in: validate from a subdirectory must
+    // answer as validate from the root, and as `hack up`, does.
+    const project = await discoverProjectInputs({ startDir: opts.startDir });
+    if (project === null) {
+      return;
+    }
+    return (
+      (await resolveNativeHttpsSelection({
+        env: process.env,
+        projectName: name,
+        projectRoot: project.projectRoot,
+      })) !== undefined
+    );
+  } catch {
+    return;
+  }
+}
+
+/**
  * Print the validation result. HACK-2908: with the native engine selected it
  * also says, before `hack up`, that the engine will refuse this valid
  * configuration and why (`native_start` in JSON, one line in text).
@@ -310,6 +353,8 @@ function reportValidation(opts: {
   readonly result: NativeConfigCompileResult | NativeConfigResolveResult;
   readonly engine: string | undefined;
   readonly json: boolean;
+  /** Whether native HTTPS is configured here; undefined when not known. */
+  readonly https: boolean | undefined;
 }): void {
   const nativeStart =
     opts.result.ok && opts.engine === "native"
@@ -317,7 +362,8 @@ function reportValidation(opts: {
           opts.result.plan,
           "routing_resolution" in opts.result
             ? opts.result.routing_resolution
-            : undefined
+            : undefined,
+          opts.https === undefined ? {} : { https: opts.https }
         )
       : undefined;
   renderValidationResult({

@@ -56,7 +56,8 @@ function identity(attempt: string): NativeHttpsLeaseIdentity {
 }
 
 function harness(opts: {
-  readonly statuses?: readonly (number | "throw")[];
+  /** `"unproven"` is a 403 without the upstream proof (the authority's refusal). */
+  readonly statuses?: readonly (number | "throw" | "unproven")[];
   readonly selection?: typeof SELECTION | undefined;
   readonly failAfterIntent?: boolean;
   readonly remainingMs?: () => number;
@@ -72,7 +73,11 @@ function harness(opts: {
       const next = statuses.length > 1 ? statuses.shift() : statuses[0];
       return next === "throw"
         ? Promise.reject(new Error("private upstream detail"))
-        : Promise.resolve({ statusCode: next });
+        : Promise.resolve(
+            typeof next === "number"
+              ? { statusCode: next, upstreamVerified: true }
+              : { statusCode: 403, upstreamVerified: false }
+          );
     },
     releaseAfterCleanup: () => {
       events.push("release");
@@ -145,7 +150,7 @@ test("an owner that exits under the held lease is reported once, and never after
 
 test("a routed run records its intent, takes the lease, sees the host answer, and releases after removal", async () => {
   const { route, events, requested } = harness({
-    statuses: [502, "throw", 200],
+    statuses: [502, "throw", "unproven", 200],
   });
   await route.acquire(receipt(true));
   expect(requested()).toMatchObject({
@@ -159,10 +164,13 @@ test("a routed run records its intent, takes the lease, sees the host answer, an
   expect((requested()?.lease as { attempt: string }).attempt).toMatch(
     /^[a-f0-9]{32}$/
   );
-  // The identity is recorded before the lease exists; a 5xx or no answer waits.
+  // The identity is recorded before the lease exists; a 5xx, no answer, or an
+  // answer without the upstream proof (the hostname authority's own 403) waits.
   expect(events).toEqual([
     `record ${"2".repeat(32)}`,
     "acquired",
+    "verify fixture.hack.local/",
+    "sleep",
     "verify fixture.hack.local/",
     "sleep",
     "verify fixture.hack.local/",

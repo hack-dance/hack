@@ -86,7 +86,11 @@ export function createNativeAuthoredRouteHttps(opts: {
   let releasing = false;
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
 
-  /** Any HTTP answer below 500 proves Caddy, the publisher and the service. */
+  /**
+   * An answer below 500 that carries the upstream proof came from the service
+   * through Caddy and the publisher. Without the proof it may be the hostname
+   * authority's own refusal (a 403), which reached no service.
+   */
   const answers = async (held: NativeHttpsLease, hostname: string) => {
     const deadline =
       performance.now() + Math.min(opts.remaining(), ROUTE_ANSWER_BUDGET_MS);
@@ -96,6 +100,7 @@ export function createNativeAuthoredRouteHttps(opts: {
         .catch(() => undefined);
       if (
         response &&
+        response.upstreamVerified === true &&
         Number.isInteger(response.statusCode) &&
         response.statusCode < 500
       ) {

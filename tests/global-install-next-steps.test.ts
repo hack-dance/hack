@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { globalInstallNextSteps } from "../src/commands/global.ts";
+import {
+  dockerStepsSkippedMessage,
+  globalInstallNextSteps,
+} from "../src/commands/global.ts";
 import { resolveCandidateLauncher } from "../src/lib/candidate-launcher.ts";
 
 test("global install next steps use plain hack for the stable CLI", () => {
@@ -29,4 +32,17 @@ test("global install next steps name the candidate launcher", () => {
   );
   expect(text).toContain("~/.hack-next/bin/hack-next global up --logging");
   expect(text).not.toMatch(/(^|[\s:(])hack (init|up|logs|global)/);
+});
+
+test("the no-Docker global install line names the launcher in its rerun hint", () => {
+  expect(
+    dockerStepsSkippedMessage((args) => ["hack", ...args].join(" "))
+  ).toEndWith("install Docker and rerun hack global install.");
+  expect(
+    dockerStepsSkippedMessage((args) =>
+      ["~/.hack-next/bin/hack-next", ...args].join(" ")
+    )
+  ).toEndWith(
+    "install Docker and rerun ~/.hack-next/bin/hack-next global install."
+  );
 });

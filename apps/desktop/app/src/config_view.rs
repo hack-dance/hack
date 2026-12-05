@@ -3058,10 +3058,18 @@ impl HackApp {
             .map(|buffer| (buffer.draft().to_owned(), buffer.is_dirty()))
     }
 
-    /// Apply `ops` to the project's draft of `file`, opening the file first
-    /// if Config hasn't. Nothing is written to disk. `Err` is a calm
-    /// sentence; the draft is then unchanged.
-    pub(crate) fn patch_config_draft(&mut self, file: &Path, ops: Vec<Op>) -> Result<(), String> {
+    /// Patch the project's draft of `file`, opening the file first if Config
+    /// hasn't. `make` derives the ops from the draft text as it is now, so
+    /// they never rest on an older read. Nothing is written to disk; the
+    /// draft's CLI check is asked again. `Err` is a calm sentence; the
+    /// draft is then unchanged.
+    pub(crate) fn patch_config_draft(
+        &mut self,
+        file: &Path,
+        make: impl FnOnce(&str) -> Result<Vec<Op>, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let shown = !self.config.global;
         let pane = self.project_config();
         if !pane.buffers.contains_key(file) {
             let buffer = Buffer::open(file, Format::Json)
@@ -3079,11 +3087,23 @@ impl HackApp {
         if buffer.syntax_error().is_some() {
             return Err("hack.config.json has a syntax error. Fix it in Config first.".into());
         }
+        let ops = make(buffer.draft())?;
+        if ops.is_empty() {
+            return Ok(());
+        }
         buffer.edit_all(ops).map_err(|_| {
             "Hack couldn't change hack.config.json this way. Nothing changed.".to_owned()
         })?;
         if pane.file == file {
             pane.refresh_issues();
+            if shown {
+                // The edit reset the CLI answer; ask again, or Save would
+                // stay off until another edit.
+                self.queue_config_check(cx);
+            } else {
+                // Parked behind Global config: the check runs on return.
+                pane.recheck = Some(false);
+            }
         }
         Ok(())
     }
@@ -3098,6 +3118,18 @@ impl ConfigPane {
 
     pub(crate) fn drafts(&self) -> &HashMap<PathBuf, Buffer> {
         &self.buffers
+    }
+
+    /// Show `file` as the open config, as opening it would.
+    pub(crate) fn show_file(&mut self, file: &Path) {
+        self.file = file.to_path_buf();
+        self.load = Load::Ready;
+        self.refresh_issues();
+    }
+
+    /// A CLI check of the draft is queued or running.
+    pub(crate) fn check_pending(&self) -> bool {
+        self.check_task.is_some() || matches!(self.cli, CliState::Checking)
     }
 }
 

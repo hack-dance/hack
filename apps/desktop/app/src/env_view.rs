@@ -82,16 +82,32 @@ impl HackApp {
         if !usage.writable() {
             return;
         }
-        let ops = hack_desktop_core::env_usage::declare_ops(&usage, &declare.key, &declare.wanted);
-        if !ops.is_empty() {
-            let file = hack_desktop_core::env_usage::config_file(&root);
-            if let Err(why) = self.patch_config_draft(&file, ops) {
-                if let Some(open) = self.env_declare.as_mut() {
-                    open.error = Some(why);
-                }
-                cx.notify();
-                return;
+        let file = hack_desktop_core::env_usage::config_file(&root);
+        // The ops come from the draft as it is now (the file may have
+        // changed since this list was read), never from the list.
+        let patched = self.patch_config_draft(
+            &file,
+            |text| {
+                let now = hack_desktop_core::env_usage::from_config_draft(&root, text).ok_or_else(
+                    || {
+                        "hack.config.json no longer declares services this way. Nothing changed."
+                            .to_owned()
+                    },
+                )?;
+                Ok(hack_desktop_core::env_usage::declare_ops(
+                    &now,
+                    &declare.key,
+                    &declare.wanted,
+                ))
+            },
+            cx,
+        );
+        if let Err(why) = patched {
+            if let Some(open) = self.env_declare.as_mut() {
+                open.error = Some(why);
             }
+            cx.notify();
+            return;
         }
         self.env_declare = None;
         self.refresh_env_usage(&root);
@@ -1495,6 +1511,47 @@ mod tests {
             draft.contains("\"web\": { \"image\": \"web\", \"environment\": { \"LOG_LEVEL\": { \"env_ref\": \"LOG_LEVEL\" } } }"),
             "{draft}"
         );
+    }
+
+    /// Apply derives its patch from the draft as it is now: a literal that
+    /// arrived after the list was read is left alone. And the open draft's
+    /// CLI check is asked again, so Config's Save isn't left off.
+    #[test]
+    fn apply_uses_the_current_draft_and_asks_the_cli_again() {
+        let (mut cx, _window, app) = app_window();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let (root, _) = a.selected_root().expect("fixture checkout");
+                let file = hack_desktop_core::env_usage::config_file(&root);
+                let before = "{\n  \"schema_version\": 1,\n  \"services\": {\n    \"api\": { \"image\": \"api\" },\n    \"web\": { \"image\": \"web\" }\n  }\n}\n";
+                let now = before.replace(
+                    "\"web\": { \"image\": \"web\" }",
+                    "\"web\": { \"image\": \"web\", \"environment\": { \"LOG_LEVEL\": { \"literal\": \"debug\" } } }",
+                );
+                // The list was read before the literal was added.
+                a.env_usage = hack_desktop_core::env_usage::parse(".hack/hack.config.json", before);
+                a.config
+                    .insert_draft(hack_desktop_core::config_edit::Buffer::from_text(
+                        &file,
+                        hack_desktop_core::config_edit::Format::Json,
+                        &now,
+                    ));
+                a.config.show_file(&file);
+                a.live = true;
+                a.set_declare_open("LOG_LEVEL", true, cx);
+                a.toggle_declare("api", cx);
+                a.toggle_declare("web", cx);
+                a.apply_declare(cx);
+                let draft = a.config.drafts()[&file].draft().to_owned();
+                assert!(draft.contains("\"literal\": \"debug\""), "{draft}");
+                assert!(
+                    draft.contains("\"api\": { \"image\": \"api\", \"environment\": { \"LOG_LEVEL\": { \"env_ref\": \"LOG_LEVEL\" } } }"),
+                    "{draft}"
+                );
+                assert!(a.config.check_pending(), "the CLI check is asked again");
+                a.live = false;
+            });
+        });
     }
 
     /// A converted project's hack.project.json is shown, never changed.

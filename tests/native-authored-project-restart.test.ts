@@ -451,3 +451,14 @@ macTest(
     expect(startup?.expectedStartTimeoutSeconds).toBe(60);
   }
 );
+
+test("HACK-2715: the troubleshooting page quotes the line hack up prints when its pool boot ended", async () => {
+  const { NATIVE_AUTHORED_POOL_ENDED_EXIT } = await import(
+    "../src/backends/native-authored-project-start.ts"
+  );
+  const page = await Bun.file(
+    new URL("../docs/versions/v5/troubleshooting.md", import.meta.url)
+  ).text();
+  // The page must show the exact line, so a user can find it by searching.
+  expect(page).toContain(NATIVE_AUTHORED_POOL_ENDED_EXIT);
+});

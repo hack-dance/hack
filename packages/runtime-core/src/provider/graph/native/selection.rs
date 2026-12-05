@@ -96,6 +96,10 @@ struct SourceInput {
     env_metadata: EnvMetadata,
     #[serde(default)]
     hook_permit: Option<hooks::Pin>,
+    /// The frontend takes an HTTPS lease for the project's one route, so the
+    /// owner may admit and publish it. Ordinary sources only.
+    #[serde(default)]
+    publish_route: bool,
 }
 /// Tagged public native-source selection, with no Compose or private-value fields.
 pub struct Source {
@@ -126,6 +130,7 @@ impl Source {
         } else {
             input.version == 2
         }) || (execution.is_none() && raw.get("hook_permit").is_some())
+            || (execution.is_some() && input.publish_route)
             || !matches!(input.kind, SourceKind::NativeGraphSource)
             || !super::hex(&input.run, 32)
         {
@@ -165,6 +170,7 @@ impl Source {
                 explicit_overlay,
                 metadata: self.input.env_metadata,
                 deadline,
+                publish_route: self.input.publish_route,
             },
             self.hooks,
         )?;
@@ -343,11 +349,15 @@ pub struct Options<'a> {
     pub metadata: EnvMetadata,
     /// Original ingress deadline, before authored selection and private preparation.
     pub deadline: Instant,
+    /// Admit the project's one supported route; the caller's owner publishes it
+    /// before reporting ready. Never with frontend hooks.
+    pub publish_route: bool,
 }
 
 /// Opaque, ephemeral authored selection. No Debug/Serialize or raw request getter.
 pub struct Selected {
     pub(super) project_source: Option<super::source::Selection>,
+    publish_route: bool,
     source: Option<(PathBuf, Document)>,
     hooks: Option<hooks::Permit>,
     candidate_root: PathBuf,
@@ -489,6 +499,8 @@ impl Selected {
         };
         let prepared = if let Some(hooks) = &self.hooks {
             native_input::prepare_frontend(options, &hooks.capability())?
+        } else if self.publish_route {
+            native_input::prepare_routed(options, &native::RoutePermit::publishing_owner())?
         } else {
             native_input::prepare(options)?
         };
@@ -585,8 +597,17 @@ fn select_frontend(
     )
     .map_err(|_| refused())?;
     let inputs = if let Some(hooks) = &hooks {
+        if options.publish_route {
+            return Err(refused());
+        }
         hooks.verify()?;
         native::review_frontend(&writer.0, options.profiles, &hooks.capability())?
+    } else if options.publish_route {
+        native::review_routed(
+            &writer.0,
+            options.profiles,
+            &native::RoutePermit::publishing_owner(),
+        )?
     } else {
         native::review_inputs(&writer.0, options.profiles)?
     };
@@ -612,6 +633,7 @@ fn select_frontend(
     )?;
     let selected = Selected {
         project_source: super::source::Selection::new(root, &inputs)?,
+        publish_route: options.publish_route,
         hooks,
         source: None,
         candidate_root: candidate.state_root.clone(),

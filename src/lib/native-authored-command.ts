@@ -392,6 +392,11 @@ export function nativeAuthoredHttpsOwnerEndedExit(
 }
 
 function startupFailure(error: unknown): number {
+  // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
+  return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
+}
+
+function startupRefusal(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
     const canceledNote = error.canceled
       ? CANCELED_STARTUP_NOTES[error.outcome]
@@ -404,10 +409,6 @@ function startupFailure(error: unknown): number {
       // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
       // only leaves it, so restart keeps its own unconfirmed-start report.
       nativeDetachedUpPrestart(false);
-    }
-    const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedExit(error);
-    if (httpsOwnerEnded !== undefined) {
-      return httpsOwnerEnded;
     }
     if (nativeCodesReportRuntimeNotRunning(error)) {
       throw stoppedRuntimeStartup(error);

@@ -333,6 +333,20 @@ class HttpsOwnerExited extends Error {
   }
 }
 
+/**
+ * The failure of a run whose shared HTTPS owner exited under it (HACK-2972).
+ * The abort in `onLost` forces the graph owner down, so what the serve
+ * reported on its way out is this frontend's own stop and the cause is the
+ * lost HTTPS owner. A pool boot that ended takes the shared owner with it;
+ * a failure reported for that keeps its own report.
+ */
+function httpsOwnerExitedFailure(
+  failure: unknown,
+  poolEnded: boolean
+): unknown {
+  return failure !== undefined && poolEnded ? failure : new HttpsOwnerExited();
+}
+
 type Options = {
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeAuthoredProjectRunScope;
@@ -1143,12 +1157,8 @@ async function runPreparedLifecycle(ctx: {
   } catch (error) {
     failure = error;
   }
-  if (httpsLost && (failure === undefined || !poolEnded)) {
-    // HACK-2972: the abort in `onLost` forces the graph owner down, so what
-    // the serve reported on its way out is this frontend's own stop and the
-    // cause is the lost HTTPS owner. A pool boot that ended takes the shared
-    // owner with it; that case keeps its own report.
-    failure = new HttpsOwnerExited();
+  if (httpsLost) {
+    failure = httpsOwnerExitedFailure(failure, poolEnded);
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.

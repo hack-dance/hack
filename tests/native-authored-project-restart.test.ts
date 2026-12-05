@@ -201,6 +201,15 @@ macTest(
     expect(seams.startups).toHaveLength(1);
     expect(seams.startups[0]?.https).toEqual(https);
     expect(seams.startups[0]?.httpsPort).toBe(18_443);
+    // HACK-2962: the command line's owner-lost exit reaches the start half too.
+    const exit = () => Promise.reject(new Error("never called here"));
+    await restartNativeAuthoredProject(
+      selection({
+        exitOnOwnerLost: exit,
+        dependencies: { stop: seams.stop, serve: seams.serve },
+      })
+    );
+    expect(seams.startups[1]?.exitOnOwnerLost).toBe(exit);
   }
 );
 

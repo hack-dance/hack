@@ -72,12 +72,15 @@ export function nativeAuthoredExecEnvironmentPayload(opts: {
 
 /**
  * The private delivery of resolved values to the exact admitted receipt, or no
- * delivery without values. Values resolved for another run or review refuse.
+ * delivery without values. Values resolved for another run or review refuse
+ * with the command's own refusal. An exec (HACK-2944) and a one-off run
+ * (HACK-2948) share the flags and envelope.
  */
-function authoredExecDelivery(
+export function authoredExecDelivery(
   values: AuthoredExecValues,
   receipt: NativeAuthoredReceipt,
-  service: string
+  service: string,
+  refusal: () => never = refused
 ): { readonly args: readonly string[]; readonly payload?: Buffer } {
   if (!values) {
     return { args: [] };
@@ -86,7 +89,7 @@ function authoredExecDelivery(
     values.run !== receipt.review.provenance.run ||
     values.review !== receipt.review.review_id
   ) {
-    return refused();
+    return refusal();
   }
   return {
     args: ["--expect-review", values.review, "--environment-stdin"],

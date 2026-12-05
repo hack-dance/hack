@@ -74,6 +74,96 @@ fn mounts_unsupported() -> CandidateError {
     )
 }
 
+/// The owner's answer code for a one-off of a service whose member mounts the
+/// env launcher when the one-off cannot be given its values (HACK-2949): none
+/// were sent, the member mounts an older launcher or more than the launcher's
+/// own binds, this owner did not start the member with a known process, or
+/// this owner was built without the launcher. It is decided before any record
+/// or container exists, so nothing ran. It used to be the plain `refused()`,
+/// which the CLI reported as an unconfirmed completion.
+pub(in crate::provider::graph::native) const OWNER_RUN_ENVIRONMENT_UNSUPPORTED: &str =
+    "graph_authored_run_environment_unsupported";
+
+pub(super) fn environment_unsupported() -> CandidateError {
+    CandidateError::new(
+        OWNER_RUN_ENVIRONMENT_UNSUPPORTED,
+        "An authored one-off cannot pass its service's env values: the service or its owner was started by an earlier hack, or the service mounts more than the env launcher; nothing ran.",
+    )
+}
+
+/// The env launcher's binds in a private-delivery member, as `launcher::attach`
+/// adds them: the launcher itself, the values payload and its expiry.
+const LAUNCHER: &str = "/run/hack-environment-launcher";
+pub(super) const LAUNCHER_TARGETS: [&str; 3] = [
+    LAUNCHER,
+    "/run/hack-environment.json",
+    "/run/hack-environment.expires",
+];
+
+/// A one-off's fresh values for its one service (HACK-2948): the launcher reads
+/// them from the one-off's own attached stdin, within their own deadline.
+#[cfg_attr(not(feature = "environment-launcher"), allow(dead_code))]
+pub(super) struct FreshRun<'a> {
+    pub values: &'a BTreeMap<String, String>,
+    pub deadline: Instant,
+    /// The current verified launcher's source, which the member must mount.
+    pub launcher: &'a str,
+    /// The process the member's launcher wraps, from this owner's own start.
+    pub process: Option<&'a WrappedProcess>,
+}
+
+/// The one-off's start entry and its only bind for fresh values: the member's
+/// own current launcher, mounted read-only. The member must mount only the
+/// launcher's three binds and run exactly the started process behind it.
+fn private_entry(
+    observed: &Value,
+    fresh: &FreshRun<'_>,
+) -> Result<(Vec<String>, Value), CandidateError> {
+    let process = fresh.process.ok_or_else(environment_unsupported)?;
+    let mounts = observed["HostConfig"]["Mounts"]
+        .as_array()
+        .ok_or_else(environment_unsupported)?;
+    let launcher_only = mounts.len() == LAUNCHER_TARGETS.len()
+        && LAUNCHER_TARGETS.iter().all(|target| {
+            mounts
+                .iter()
+                .filter(|m| m["Target"] == *target && m["Type"] == "bind" && m["ReadOnly"] == true)
+                .count()
+                == 1
+        })
+        && observed["Mounts"].as_array().is_none_or(|mounts| {
+            mounts.iter().all(|m| {
+                m["Destination"]
+                    .as_str()
+                    .is_some_and(|target| LAUNCHER_TARGETS.contains(&target))
+            })
+        });
+    if !launcher_only || !process.wraps(observed) {
+        return Err(environment_unsupported());
+    }
+    // The member's launcher must be the current verified one (as for exec);
+    // an older one cannot be given values here.
+    let entry = crate::provider::graph::service_exec::fresh_environment_argv(
+        observed,
+        fresh.launcher,
+        &process.entrypoint,
+        crate::provider::graph::service_exec::FreshDelivery::Stdin,
+    )
+    .map_err(|error| {
+        if error.code == "graph_service_exec_launcher" {
+            environment_unsupported()
+        } else {
+            error
+        }
+    })?;
+    let launcher = mounts
+        .iter()
+        .find(|m| m["Target"] == LAUNCHER)
+        .cloned()
+        .ok_or_else(environment_unsupported)?;
+    Ok((entry, launcher))
+}
+
 fn valid_name(run: &str, name: &str) -> bool {
     name.strip_prefix(&format!("hkn-{run}-oneoff-"))
         .is_some_and(|token| hex(token, 32))
@@ -243,26 +333,35 @@ fn one_off_labels_match(receipt: &Receipt, record: &Record, value: &Value) -> bo
 
 /// Derive the one-off create configuration from the exact admitted member: its
 /// image, effective environment, entrypoint, user and working directory, with the
-/// member's network namespace. Mounted, private-delivery and storage members refuse.
+/// member's network namespace. Mounted and storage members refuse. A member with
+/// private delivery runs the one-off behind its own launcher, which reads the
+/// one-off's fresh values from its stdin (HACK-2948); without them it refuses
+/// with [`OWNER_RUN_ENVIRONMENT_UNSUPPORTED`] (HACK-2949). Values never enter
+/// the configuration: `Env` is the member's own public environment.
 fn one_off_config(
     receipt: &Receipt,
     resource: &Resource,
     observed: &Value,
     selected: &RunSelection,
     token: &str,
+    environment: Option<&FreshRun<'_>>,
 ) -> Result<Value, CandidateError> {
     let image = resource.image.as_deref().ok_or_else(refused)?;
     let member = resource.id.as_deref().ok_or_else(refused)?;
     let process = &observed["Config"];
+    let mounted = !observed["HostConfig"]["Mounts"]
+        .as_array()
+        .is_none_or(|mounts| mounts.is_empty())
+        || !observed["Mounts"]
+            .as_array()
+            .is_none_or(|mounts| mounts.is_empty());
+    let launcher = observed["HostConfig"]["Mounts"]
+        .as_array()
+        .is_some_and(|mounts| mounts.iter().any(|m| m["Target"] == LAUNCHER));
     // Mounts the receipt did not record are not a supported shape; they keep the
     // plain refusal (the recorded ones are refused earlier, HACK-2752).
     if observed["Image"] != image
-        || !observed["HostConfig"]["Mounts"]
-            .as_array()
-            .is_none_or(|mounts| mounts.is_empty())
-        || !observed["Mounts"]
-            .as_array()
-            .is_none_or(|mounts| mounts.is_empty())
+        || mounted && !launcher
         || !process["Env"]
             .as_array()
             .is_none_or(|env| env.iter().all(Value::is_string))
@@ -274,13 +373,37 @@ fn one_off_config(
     {
         return Err(refused());
     }
+    let private = match environment {
+        None if launcher => return Err(environment_unsupported()),
+        None => None,
+        // A member without the launcher started without these values: only a
+        // fresh start applies them (HACK-2740), as for exec.
+        Some(_) if !launcher => {
+            return Err(crate::provider::graph::service_exec::environment_changed());
+        }
+        Some(fresh) => Some(private_entry(observed, fresh)?),
+    };
     let mut config =
         config::container_base(image, one_off_labels(receipt, &selected.service, token));
     config["Cmd"] = json!(selected.argv);
-    config["OpenStdin"] = json!(false);
     config["Tty"] = json!(false);
-    if let Some(entry) = process["Entrypoint"].as_array() {
-        config["Entrypoint"] = json!(entry);
+    match private {
+        None => {
+            config["OpenStdin"] = json!(false);
+            if let Some(entry) = process["Entrypoint"].as_array() {
+                config["Entrypoint"] = json!(entry);
+            }
+        }
+        // `Entrypoint ++ Cmd` is the launcher, its stdin mode, the started
+        // entrypoint and the one-off's argv, which replaces only the command, as
+        // Compose `run` does (`image_process::apply_private`).
+        Some((entry, launcher)) => {
+            config["Entrypoint"] = json!(entry);
+            config["OpenStdin"] = json!(true);
+            config["StdinOnce"] = json!(true);
+            config["AttachStdin"] = json!(true);
+            config["HostConfig"]["Mounts"] = json!([launcher]);
+        }
     }
     if let Some(env) = process["Env"].as_array() {
         config["Env"] = json!(env);
@@ -313,22 +436,46 @@ pub(super) fn owner_engine<'a>(
     exec::owner_command_engine(candidate, deadline, guard, exec::OwnerCommand::Run)
 }
 
+/// One one-off through the live owner. `managed` carries the selected service's
+/// fresh values (HACK-2948), decoded against this owner's review and run;
+/// `wrapped` is the process this owner started each private service with.
 #[cfg(target_os = "macos")]
 pub(in crate::provider::graph::native) fn execute(
     candidate: &Candidate,
     expected: &Receipt,
     selected: &RunSelection,
+    managed: Option<&managed_environment::Managed>,
+    wrapped: &WrappedProcesses,
     guard: &dyn Fn() -> Result<(), CandidateError>,
 ) -> Result<ServiceRun, CandidateError> {
     if !selected.valid() {
         return Err(refused());
     }
+    // Only the selected service's own nonempty values, before any lease or engine.
+    let values = managed
+        .map(|managed| {
+            crate::provider::graph::service_exec::selected_fresh_values(managed, &selected.service)
+        })
+        .transpose()?;
+    // An owner built without the launcher cannot deliver them: nothing ran.
+    let launcher = values
+        .map(|_| exec::current_launcher().map_err(|_| environment_unsupported()))
+        .transpose()?;
     let deadline = Instant::now() + Duration::from_secs(30);
+    // The values' delivery deadline also ends the lease wait and every check
+    // until their release, as for the private exec.
+    let guard = || {
+        guard()?;
+        if let Some(managed) = managed {
+            managed_environment::remaining_until(managed.deadline())?;
+        }
+        Ok(())
+    };
     // The owner loop's guard (signals, publication, pin) runs before every lease
     // attempt, and the wait counts against this 30 s budget (HACK-2669). The
     // requester waited out a longer holder before it sent this, and the wait's
     // failures carry pre-effect codes (HACK-2742): no record or container exists yet.
-    let engine = owner_engine(candidate, deadline, guard)?;
+    let engine = owner_engine(candidate, deadline, &guard)?;
     let (receipt, root) = journal::load(
         candidate,
         expected.review.scope().run,
@@ -343,22 +490,47 @@ pub(in crate::provider::graph::native) fn execute(
     };
     let backend = GuardedBackend {
         backend: &owned,
-        guard: Some(guard),
+        guard: Some(&guard),
     };
-    let result = execute_with(&backend, receipt, &root, selected, deadline)?;
+    let fresh = match (values, managed, launcher.as_deref()) {
+        (Some(values), Some(managed), Some(launcher)) => Some(FreshRun {
+            values,
+            deadline: managed.deadline(),
+            launcher,
+            process: wrapped.get(&selected.service),
+        }),
+        (None, None, None) => None,
+        _ => return Err(refused()),
+    };
+    let result =
+        execute_with_environment(&backend, receipt, &root, selected, deadline, fresh.as_ref())?;
     journal::read_control(candidate, &expected.review)?.check_binding(expected)?;
     guard()?;
     managed_environment::remaining_until(deadline)?;
     Ok(result)
 }
-/// A record is published before the create effect and discarded only after the
-/// one-off's proven removal; any interruption retains it for cleanup or recovery.
+/// [`execute_with_environment`] without fresh values.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn execute_with<B: Backend>(
     backend: &B,
     receipt: Receipt,
     root: &Path,
     selected: &RunSelection,
     deadline: Instant,
+) -> Result<ServiceRun, CandidateError> {
+    execute_with_environment(backend, receipt, root, selected, deadline, None)
+}
+/// A record is published before the create effect and discarded only after the
+/// one-off's proven removal; any interruption retains it for cleanup or recovery.
+/// With fresh values the one-off runs behind the member's launcher and receives
+/// them only on its own attached stdin (HACK-2948).
+pub(super) fn execute_with_environment<B: Backend>(
+    backend: &B,
+    receipt: Receipt,
+    root: &Path,
+    selected: &RunSelection,
+    deadline: Instant,
+    environment: Option<&FreshRun<'_>>,
 ) -> Result<ServiceRun, CandidateError> {
     managed_environment::remaining_until(deadline)?;
     if !selected.valid()
@@ -387,7 +559,7 @@ pub(super) fn execute_with<B: Backend>(
     let run = receipt.review.scope().run.to_owned();
     let name = one_off_name(&run, &member);
     let token = token_of(&run, &name).ok_or_else(refused)?;
-    let config = one_off_config(&receipt, resource, &observed, selected, token)?;
+    let config = one_off_config(&receipt, resource, &observed, selected, token, environment)?;
     // Recheck the complete current selection immediately before each create/start
     // transport, and after each response. A failed post-effect proof withholds output.
     // The persistent-data witness of the project's other services is proven once
@@ -403,8 +575,19 @@ pub(super) fn execute_with<B: Backend>(
     };
     fresh()?;
     record(root, &receipt, &selected.service, &member, &name)?;
-    let (container, exit_code, stdout, stderr, dropped) =
-        backend.one_off(&name, &config, deadline, &fresh)?;
+    let (container, exit_code, stdout, stderr, dropped) = match environment {
+        Some(environment) => backend.one_off_private(
+            &name,
+            &config,
+            &PrivateValues {
+                values: environment.values,
+                deadline: environment.deadline,
+            },
+            deadline,
+            &fresh,
+        )?,
+        None => backend.one_off(&name, &config, deadline, &fresh)?,
+    };
     managed_environment::remaining_until(deadline)?;
     snapshot_until(backend, receipt.clone(), Some(deadline))?;
     if exec::member(backend, &receipt, resource)? != generation {

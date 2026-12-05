@@ -33,6 +33,7 @@ import {
   stopNativeAuthoredProject,
 } from "../backends/native-authored-project-run.ts";
 import {
+  exitNativeAuthoredOwnerLost,
   NativeAuthoredProjectStartError,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
@@ -135,9 +136,12 @@ export function nativeAuthoredUnsupportedError(): HackCliError {
   });
 }
 
-function assertLogsOptions(options: NativeComposeCommandOptions): void {
+function assertLogsOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "logs" ||
     !nativeAuthoredLogsOptions(
       options.service,
@@ -246,9 +250,12 @@ async function runAuthoredLogs(input: {
   }
 }
 
-function assertStatusOptions(options: NativeComposeCommandOptions): void {
+function assertStatusOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "ps" ||
     options.detach ||
     options.recover ||
@@ -267,9 +274,12 @@ function assertStatusOptions(options: NativeComposeCommandOptions): void {
   }
 }
 
-function assertRecoveryOptions(options: NativeComposeCommandOptions): void {
+function assertRecoveryOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== "down" ||
     !options.recover ||
     options.detach ||
@@ -289,11 +299,14 @@ function assertRecoveryOptions(options: NativeComposeCommandOptions): void {
   }
 }
 
-function assertForegroundOptions(options: NativeComposeCommandOptions): void {
+function assertForegroundOptions(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): void {
   // Where authored foreground up/restart is supported, a detached start gets
   // the same one-line refusal as an image project, not the generic one.
   if (
-    process.platform === "darwin" &&
+    platform === "darwin" &&
     options.detach &&
     (options.operation === "up" || options.operation === "restart")
   ) {
@@ -302,7 +315,7 @@ function assertForegroundOptions(options: NativeComposeCommandOptions): void {
     });
   }
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     !["up", "down", "restart"].includes(options.operation) ||
     options.detach ||
     // `restart --json` is a detached restart through the launcher (HACK-2927).
@@ -480,25 +493,56 @@ const FOREGROUND_MODES: Readonly<
   down: "stop",
   restart: "restart",
 };
-function commandMode(options: NativeComposeCommandOptions): Mode {
+/**
+ * The form checks: which runner a request reaches, or the closed refusal it
+ * gets before any input, runtime or project-root work. Pure; `platform` is
+ * `process.platform` at dispatch. Off macOS every form refuses as unsupported.
+ */
+function commandMode(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): Mode {
   if (options.operation === "exec" || options.operation === "run") {
-    assertCommandOptions(options, options.operation);
+    assertCommandOptions(options, options.operation, platform);
     return options.operation;
   }
   if (options.operation === "logs") {
-    assertLogsOptions(options);
+    assertLogsOptions(options, platform);
     return "logs";
   }
   if (options.operation === "ps") {
-    assertStatusOptions(options);
+    assertStatusOptions(options, platform);
     return "status";
   }
   if (options.operation === "down" && options.recover === true) {
-    assertRecoveryOptions(options);
+    assertRecoveryOptions(options, platform);
     return "recovery";
   }
-  assertForegroundOptions(options);
+  assertForegroundOptions(options, platform);
   return FOREGROUND_MODES[options.operation] ?? unsupported();
+}
+
+/**
+ * HACK-2950: the refusal authored dispatch's form checks give `options` on
+ * `platform`, or null when the form passes them there and dispatch goes on to
+ * runtime selection and its runner. Off macOS every native-engine form is
+ * refused here with `E_NATIVE_PROJECT_UNSUPPORTED`, so a host-only test cannot
+ * tell a form that macOS refuses from one it supports; tests state the macOS
+ * outcome through this (tests/helpers/native-authored-platform.ts).
+ */
+export function nativeAuthoredFormRefusal(
+  options: NativeComposeCommandOptions,
+  platform: NodeJS.Platform
+): HackCliError | null {
+  try {
+    commandMode(options, platform);
+    return null;
+  } catch (error: unknown) {
+    if (error instanceof HackCliError) {
+      return error;
+    }
+    throw error;
+  }
 }
 
 const STATUS_NOTES: Readonly<
@@ -1196,6 +1240,9 @@ function startupSelection(
     },
     httpsPort: https?.httpsPort ?? null,
     ...(https ? { https } : {}),
+    // HACK-2962: a graph owner killed under a ready run ends this command as
+    // a crash would, so `hack down` can recover the run.
+    exitOnOwnerLost: exitNativeAuthoredOwnerLost,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}
@@ -1541,7 +1588,7 @@ export async function tryNativeAuthoredCommand(
     // prints (see `startupFailure`). Restart keeps its own reports.
     nativeDetachedUpPrestart(true);
   }
-  const mode = commandMode(options);
+  const mode = commandMode(options, process.platform);
   if (mode === "start" || mode === "restart") {
     // Refuse a partial HTTPS selection before any input or runtime work.
     nativeHttpsPort(env);
@@ -1605,10 +1652,11 @@ export async function tryNativeAuthoredCommand(
  */
 function assertCommandOptions(
   options: NativeComposeCommandOptions,
-  operation: "exec" | "run"
+  operation: "exec" | "run",
+  platform: NodeJS.Platform
 ): void {
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     options.operation !== operation ||
     !nativeAuthoredExecOptions(
       options.service,

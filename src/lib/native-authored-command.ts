@@ -36,6 +36,7 @@ import {
 } from "../backends/native-authored-project-run.ts";
 import {
   exitNativeAuthoredOwnerLost,
+  exitNativeAuthoredPoolEnded,
   NativeAuthoredProjectStartError,
   releasePendingRouteLeases,
   serveNativeAuthoredProject,
@@ -1325,6 +1326,8 @@ function startupSelection(
     // HACK-2962: a graph owner killed under a ready run ends this command as
     // a crash would, so `hack down` can recover the run.
     exitOnOwnerLost: exitNativeAuthoredOwnerLost,
+    // HACK-2715: likewise when the pool boot ends under a ready run.
+    exitOnPoolEnd: exitNativeAuthoredPoolEnded,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}

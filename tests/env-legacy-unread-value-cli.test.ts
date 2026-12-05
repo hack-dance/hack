@@ -109,6 +109,25 @@ test(
 );
 
 test(
+  "env unset is not a success when the contract keeps the variable in the keychain",
+  async () => {
+    await writeFile(
+      join(project, ".hack", "hack.env.json"),
+      `${JSON.stringify({
+        version: 1,
+        vars: [{ key: "KEPT_SECRET", source: "keychain", required: false }],
+      })}\n`
+    );
+    const unset = await hack(["env", "unset", "KEPT_SECRET"]);
+    expect(unset.code).toBe(1);
+    expect(unset.all).toContain("Secret store not checked");
+    expect(unset.all).toContain("its secret may still be there");
+    expect(unset.all).not.toContain("    at ");
+  },
+  TIMEOUT_MS
+);
+
+test(
   "env unset cleans the file and reports an unchecked keychain without a stack trace",
   async () => {
     await writeFile(join(project, ".hack", ".env"), `OLD_KEY=${VALUE}\n`);

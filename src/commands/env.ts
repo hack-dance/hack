@@ -2841,6 +2841,11 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
     logger.success({
       message: `Stored secret "${key}" in ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}${envName ? ` (env ${envName})` : ""}`,
     });
+    if (!(await legacyContractDeclares({ project, key }))) {
+      logger.warn({
+        message: `Hack will not read ${key} from the secret store: ${LEGACY_UNDECLARED}`,
+      });
+    }
     return 0;
   }
 
@@ -2875,22 +2880,36 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
       .filter((entry): entry is string => typeof entry === "string")
       .join(" • "),
   });
-  // Hack reads the legacy `.hack/.env` only for variables the legacy
-  // contract (`hack.env.json`) declares. Without that, the write above
-  // succeeds and Hack itself never sees the value (HACK-2961): say so.
-  const contract = await readHackEnvContract({
-    projectDir: project.projectDir,
-  });
-  if (
-    contract.parseError === undefined &&
-    !contract.contract.vars.some((entry) => entry.key === key)
-  ) {
+  if (!(await legacyContractDeclares({ project, key }))) {
     logger.warn({
-      message: `Hack will not read ${key} from ${envFile}: this project has no env layers, and its legacy env contract does not declare ${key}. \`hack env get\`, \`hack env explain\`, \`hack env exec\` and services do not receive it; only Compose's own \${${key}} substitution in the Compose file reads that file. Hack manages and delivers values that live in env layers; \`hack env migrate --json\` shows whether this project can be moved to them and what would change.`,
+      message: `Hack will not read ${key} from ${envFile}: ${LEGACY_UNDECLARED} Compose may still use that file itself, when the Compose file substitutes \${${key}} from it or a service lists it under env_file.`,
     });
   }
   return 0;
 };
+
+/**
+ * Why Hack ignores a legacy value it has just stored (HACK-2961). Hack reads
+ * the legacy `.hack/.env` and secret store only for variables the legacy
+ * contract (`hack.env.json`) declares, so a write for any other variable
+ * succeeds and no Hack command sees it.
+ */
+const LEGACY_UNDECLARED =
+  "this project has no env layers, and its legacy env contract does not declare the variable, so `hack env get`, `hack env explain`, `hack env exec` and the env Hack gives to services leave it out. Hack manages and delivers values that live in env layers; `hack env migrate --json` shows whether this project can be moved to them and what would change.";
+
+/** An unreadable contract is refused before any write and counts as declaring. */
+async function legacyContractDeclares(opts: {
+  readonly project: ProjectContext;
+  readonly key: string;
+}): Promise<boolean> {
+  const contract = await readHackEnvContract({
+    projectDir: opts.project.projectDir,
+  });
+  return (
+    contract.parseError !== undefined ||
+    contract.contract.vars.some((entry) => entry.key === opts.key)
+  );
+}
 
 const handleEnvHydrate: CommandHandlerFor<typeof hydrateSpec> = async ({
   ctx,
@@ -3274,32 +3293,49 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
       envName,
     });
     await assertLegacyDotenvGitPrivate({ project, envFile });
-    // With keychain access switched off the keychain cannot be asked. The
-    // file is still cleaned, and the result says the keychain was not
-    // checked instead of failing with a stack trace (HACK-2961).
+    // With keychain access switched off, the keychain backend cannot be
+    // asked. The file is still cleaned, and the result says the keychain was
+    // not checked instead of failing with a stack trace (HACK-2961). Only
+    // that case is skipped: any other backend is asked, and its failures
+    // are reported as before.
+    const keychainOff =
+      store.descriptor.backend === "keychain" && isKeychainDisabled();
     const [dotenvResult, secretDeleted] = await Promise.all([
       removeDotEnvKey({ envFile, key }),
-      store
-        .delete({ key: resolveEnvSecretKey({ key, envName }) })
-        .catch((error: unknown) => {
-          if (isKeychainDisabled()) {
-            return "unchecked" as const;
-          }
-          throw error;
-        }),
+      keychainOff
+        ? Promise.resolve(false)
+        : store.delete({ key: resolveEnvSecretKey({ key, envName }) }),
     ]);
 
-    let secretOutcome = "No secret entry";
-    if (secretDeleted === "unchecked") {
-      secretOutcome =
+    const fileOutcome = dotenvResult.changed
+      ? `Updated ${envFile}`
+      : `No ${key} in ${envFile}`;
+    if (keychainOff) {
+      const contract = await readHackEnvContract({
+        projectDir: project.projectDir,
+      });
+      const secretBacked = contract.contract.vars.some(
+        (entry) => entry.key === key && entry.source === "keychain"
+      );
+      const unchecked =
         "Secret store not checked: keychain access is disabled by HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK";
-    } else if (secretDeleted) {
-      secretOutcome = `Deleted from ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}`;
+      if (secretBacked) {
+        // The contract says this variable lives in the keychain, so the
+        // secret itself may still be there: not a successful unset.
+        logger.error({
+          message: `${fileOutcome} • ${unchecked}. The env contract stores ${key} in the keychain, so its secret may still be there. Run this again with keychain access enabled.`,
+        });
+        return 1;
+      }
+      logger.success({ message: `${fileOutcome} • ${unchecked}` });
+      return 0;
     }
     logger.success({
       message: [
-        dotenvResult.changed ? `Updated ${envFile}` : `No ${key} in ${envFile}`,
-        secretOutcome,
+        fileOutcome,
+        secretDeleted
+          ? `Deleted from ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}`
+          : "No secret entry",
       ].join(" • "),
     });
     return 0;

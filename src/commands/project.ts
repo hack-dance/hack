@@ -337,6 +337,8 @@ import {
   type ComposeReferenceMode,
   composeReferenceResolveOptions,
   composeReferenceView,
+  emptyDeliveryNames,
+  hostOmissionWarning,
   prepareComposeReferenceDelivery,
 } from "../lib/compose-env-references.ts";
 import {
@@ -614,6 +616,7 @@ import {
   type SharedHelperSessionOwnership,
   type SharedHelperShutdownGeneration,
   SharedHelperSupersededError,
+  sharedHelperEnvNames,
   startProjectSharedHelpers,
   withTerminationAbort,
 } from "../lib/project-shared-helpers.ts";
@@ -2296,9 +2299,11 @@ async function prepareProjectReferenceDelivery(opts: {
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     composeFile: opts.project.composeFile,
+    configFile: opts.cfg.configPath ?? opts.project.configFile,
     envName: opts.envName,
     serviceNames: await readComposeServiceNames(opts.project.composeFile),
     runsHostCommands: Object.keys(opts.cfg.lifecycle ?? {}).length > 0,
+    hostControlNames: sharedHelperEnvNames(opts.cfg.lifecycle?.sharedHelpers),
     unattended: process.env.HACK_AUTOSTART_LOGIN === "1",
     warn: (message) => logger.warn({ message }),
   });
@@ -2404,9 +2409,24 @@ export async function resolveModernComposeEnvOverrides(opts: {
     effectiveScopes: modern.effectiveMetadata,
   });
   // Own names carry no reference-backed value; delivery names do.
-  const composeEnv = override
+  const deliveredEnv = override
     ? { ...view.interpolationEnv, ...override.env }
     : view.interpolationEnv;
+  // A command that reuses the file `up` left sets every delivery name that
+  // file reads, so none is taken from the caller's environment.
+  const composeEnv =
+    opts.references === "omit"
+      ? {
+          ...deliveredEnv,
+          ...emptyDeliveryNames({
+            rendered: undefined,
+            storedOverrideText: await readTextFile(
+              composeEnvOverridePath({ projectDir: opts.project.projectDir })
+            ),
+            env: deliveredEnv,
+          }),
+        }
+      : deliveredEnv;
   // Fail closed before any write or spawn when Compose could not start.
   assertComposeSpawnEnvFits({ env: composeEnv });
   const plainValues = composeEnvPlainValues({
@@ -2428,7 +2448,7 @@ export async function resolveModernComposeEnvOverrides(opts: {
     }
     return {
       composeFiles: [],
-      env: view.interpolationEnv,
+      env: composeEnv,
       lifecycleEnv,
       preflightEnvByService,
       effectiveEnvName: modern.selection.effectiveEnv,
@@ -2507,6 +2527,9 @@ async function encryptedEnvOmissionFor(
   return down?.before?.length || down?.after?.length ? undefined : command;
 }
 
+/** One warning per command about `down` hooks that run without references. */
+let warnedDownHookReferences = false;
+
 export async function resolveProjectExecutionEnv(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectName: string;
@@ -2572,7 +2595,40 @@ export async function resolveProjectExecutionEnv(opts: {
         target: "host",
       }),
     });
-    return { env: view.interpolationEnv, lifecycleEnv: view.hostEnv };
+    if (
+      view.hostOmitted.length > 0 &&
+      omission === undefined &&
+      encryptedEnvOmissionCommand() === "down" &&
+      !warnedDownHookReferences
+    ) {
+      // `down` with lifecycle hooks: they run without these values.
+      warnedDownHookReferences = true;
+      logger.warn({ message: hostOmissionWarning(view.hostOmitted) });
+    }
+    if (!view.hasReferences) {
+      return { env: view.interpolationEnv, lifecycleEnv: view.hostEnv };
+    }
+    // Compose loads the generated file `up` left; set every delivery name
+    // it reads for a reference, so none comes from the caller's environment.
+    const rendered = renderComposeEnvReferenceOverride({
+      targetServices: serviceNames,
+      globalEnv: view.globalEnv,
+      serviceEnv: view.serviceEnv,
+      effectiveScopes: modern.effectiveMetadata,
+    });
+    return {
+      env: {
+        ...view.interpolationEnv,
+        ...emptyDeliveryNames({
+          rendered: rendered?.env,
+          storedOverrideText: await readTextFile(
+            composeEnvOverridePath({ projectDir: opts.project.projectDir })
+          ),
+          env: view.interpolationEnv,
+        }),
+      },
+      lifecycleEnv: view.hostEnv,
+    };
   }
 
   const envResolved = await resolveHackEnv({

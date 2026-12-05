@@ -272,7 +272,8 @@ values:
     as every other managed value (see [Runtime behavior](#runtime-behavior)).
     It is never written to a file.
   - **Your own Compose files cannot use a reference-backed variable.** Hack
-    never exports a resolved reference under its own name, so `${API_TOKEN}`
+    never exports a resolved reference under its own name (the name is set
+    to an empty string for Compose on every command), so `${API_TOKEN}`
     in `docker-compose.yml`, in a file it extends or in the `.env` beside it
     would silently become an empty string. `up`, `restart` and `run` refuse
     instead, before they contact a provider, when the Compose files use such
@@ -282,9 +283,22 @@ values:
     environment; only substitution into the Compose file is unavailable. A
     Compose file that names a `HACK_ENV_*` variable is refused too.
   - **Lifecycle commands and other host processes do not receive references
-    yet.** A reference in the `global` scope is left out of the environment
-    of `lifecycle` hooks, processes and helpers, and the command prints one
-    line that names the variables.
+    yet.** A reference in the `global` scope is set to an empty string in the
+    environment of `lifecycle` hooks and processes (also for `hack down`
+    hooks), and the command prints one line that names the variables. It is
+    empty rather than absent so that a variable of the same name in your
+    shell does not stand in for it. A reference may not supply a variable
+    that a shared host helper reads (`upstreamEnv` or `env` of
+    `lifecycle.sharedHelpers`); `up`, `restart` and `run` refuse that before
+    they contact a provider.
+  - The env files, the Compose file, the `.env` beside it and the project
+    config are read before the first provider call and again after the last.
+    If any of them changed while a provider was answering (an approval can
+    take a while), the values are discarded and the command stops with
+    "changed while this command was running". Run it again.
+  - A reference in a scope that is not a service of the project's Compose
+    file is resolved and checked like any other, because a Compose file can
+    take services from other files.
   - A changed secret in the provider is not noticed. Containers get the new
     value on the next `hack restart`, or the next `hack up` that recreates
     them. The stale-env warning of `hack exec` compares the reference text,

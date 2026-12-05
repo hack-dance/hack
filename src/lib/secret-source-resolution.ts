@@ -463,6 +463,15 @@ export function externalEnvValuesOfThisCommand(): ReadonlyMap<string, string> {
 }
 
 /**
+ * Drop every value this command has resolved. For a command that finds its
+ * inputs changed while a provider was answering: nothing resolved for the
+ * old inputs may be used for the new ones.
+ */
+export function forgetExternalEnvValuesOfThisCommand(): void {
+  resolvedForThisCommand.clear();
+}
+
+/**
  * Resolve these references unless this command already has, and keep the
  * values for the rest of the command. Each distinct reference is read at
  * most once per command, whichever step asks for it and under whichever

@@ -28,6 +28,11 @@ export async function composeModelUsesOmittedValues(opts: {
   readonly env: Readonly<Record<string, string>>;
   /** The names left undecrypted. */
   readonly omitted: readonly string[];
+  /**
+   * Also `uses` when Compose's variable list for the model holds any name
+   * with this prefix (a whole family of names Hack leaves out).
+   */
+  readonly omittedPrefix?: string;
   readonly executeDocker?: typeof exec;
 }): Promise<"clean" | "uses" | "unknown"> {
   const cwd = dirname(opts.composeFile);
@@ -45,6 +50,13 @@ export async function composeModelUsesOmittedValues(opts: {
   const variables = await modelVariables({ ...opts, cwd });
   if (variables === null) {
     return "unknown";
+  }
+  const prefix = opts.omittedPrefix;
+  if (
+    prefix !== undefined &&
+    [...variables].some((name) => name.startsWith(prefix))
+  ) {
+    return "uses";
   }
   return opts.omitted.some((name) => variables.has(name)) ? "uses" : "clean";
 }

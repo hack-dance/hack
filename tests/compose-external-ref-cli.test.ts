@@ -32,6 +32,7 @@ const OTHER_REFERENCE = "op://synthetic-vault/other-item/field";
 const VAULT_WORD = "synthetic-vault";
 const VALUE = "synthetic-resolved-value-91c4";
 const EMPTY_DELIVERY = /^HACK_ENV_[0-9A-Z_]+=$/;
+const INHERITED = "synthetic-value-from-the-callers-shell";
 
 // Records each call's arguments and the variables these tests care about.
 // `compose config --variables` lists the names in capture/config.uses.
@@ -196,6 +197,11 @@ async function everythingAtRest(): Promise<string> {
   return parts.join("\n");
 }
 
+/** The distinct `NAME=...` lines of `name` among recorded variables. */
+function ownName(lines: readonly string[], name: string): string[] {
+  return [...new Set(lines.filter((line) => line.startsWith(`${name}=`)))];
+}
+
 function delivered(calls: readonly string[][]): string[] {
   return calls
     .flat()
@@ -209,16 +215,20 @@ test(
       global: { PLAIN: "plain-value" },
       api: { API_TOKEN: { ref: REFERENCE } },
     });
-    const run = await hack(["run", "api", "--", "true"]);
+    // The caller's shell has a variable of the same name.
+    const run = await hack(["run", "api", "--", "true"], {
+      API_TOKEN: INHERITED,
+    });
     expect({ code: run.code, all: run.all }).toMatchObject({ code: 0 });
     expect(await opCalls()).toBe(1);
     const calls = await dockerEnv("run");
     expect(calls.length).toBeGreaterThan(0);
     expect(delivered(calls).length).toBeGreaterThan(0);
-    // Never under its own name, where the project's Compose files could
-    // substitute it; an ordinary global value still is.
+    // Under its own name, where the project's Compose files could
+    // substitute it, the variable is empty on every Compose call: neither
+    // the resolved value nor the shell's. An ordinary global value is there.
     const all = (await dockerEnv("compose")).flat();
-    expect(all.some((line) => line.startsWith("API_TOKEN="))).toBe(false);
+    expect(ownName(all, "API_TOKEN")).toEqual(["API_TOKEN="]);
     expect(all).toContain("PLAIN=plain-value");
     expect(run.all).not.toContain(VALUE);
     expect(run.all).not.toContain(VAULT_WORD);
@@ -242,8 +252,8 @@ test(
     expect(calls.length).toBeGreaterThan(0);
     expect(delivered(calls).length).toBeGreaterThan(0);
     const all = (await dockerEnv("compose")).flat();
-    expect(all.some((line) => line.startsWith("SHARED_TOKEN="))).toBe(false);
-    expect(all.some((line) => line.startsWith("API_TOKEN="))).toBe(false);
+    expect(ownName(all, "SHARED_TOKEN")).toEqual(["SHARED_TOKEN="]);
+    expect(ownName(all, "API_TOKEN")).toEqual(["API_TOKEN="]);
     expect(up.all).not.toContain(VALUE);
     expect(await everythingAtRest()).not.toContain(VALUE);
 
@@ -389,6 +399,116 @@ test.each(["DOCKER_HOST", "COMPOSE_PROJECT_NAME", "HTTPS_PROXY"])(
     expect(await opCalls()).toBe(0);
     expect(await dockerEnv("up")).toEqual([]);
     expect(await dockerEnv("down")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "a delivery variable named in a file the Compose file extends is refused",
+  async () => {
+    await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
+    // Compose's variable list for the whole model names a generated name.
+    await writeFile(
+      join(root, "capture", "config.uses"),
+      "HACK_ENV_0123456789AB_API_TOKEN"
+    );
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(up.all).toContain("name a HACK_ENV_* variable");
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "a reference of a scope the Compose file does not define is not dropped",
+  async () => {
+    // `worker` would come from an included file; Hack cannot see that file.
+    await writeCompose(
+      "include:\n  - other.yml\nservices:\n  api:\n    image: alpine:3.22\n"
+    );
+    await writeLayer({
+      global: {},
+      included: { API_TOKEN: { ref: REFERENCE } },
+    });
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(up.all).toContain("could not confirm");
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "a reference a shared host helper reads is refused before any provider runs",
+  async () => {
+    await writeLayer({ global: { UPSTREAM_URL: { ref: REFERENCE } } });
+    await writeConfig({
+      lifecycle: {
+        sharedHelpers: [
+          {
+            name: "proxy",
+            command: ["true"],
+            port: 45_999,
+            upstreamEnv: "UPSTREAM_URL",
+          },
+        ],
+      },
+    });
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(up.all).toContain("Refusing to use UPSTREAM_URL");
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "env files that change while the provider answers stop the command",
+  async () => {
+    await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
+    // While the provider answers, another variable is added to the layer.
+    const layer = join(project, ".hack", "hack.env.default.yaml");
+    await fakeOp(
+      `printf '%s\\n' '    ADDED: "while-waiting"' >> "${layer}"\nprintf '%s\\n' '${VALUE}'`
+    );
+    const up = await hack(["up", "--detach", "--json"]);
+    expect(up.code).not.toBe(0);
+    expect(up.all).toContain("changed while this command was running");
+    expect(await opCalls()).toBe(1);
+    expect(await dockerEnv("up")).toEqual([]);
+    expect(await readdir(join(project, ".hack"))).not.toContain(".internal");
+    expect(up.all).not.toContain(VALUE);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "down hooks run without the reference, and down says so",
+  async () => {
+    await writeLayer({ global: { SHARED_TOKEN: { ref: REFERENCE } } });
+    const seen = join(root, "capture", "down-hook-env.log");
+    await writeConfig({
+      lifecycle: {
+        down: {
+          before: [
+            {
+              name: "record",
+              command: `printf '%s\\n' "token=[\${SHARED_TOKEN-unset}]" > "${seen}"`,
+            },
+          ],
+        },
+      },
+    });
+    const down = await hack(["down"], { SHARED_TOKEN: INHERITED });
+    expect({ code: down.code, all: down.all }).toMatchObject({ code: 0 });
+    expect(down.all).toContain("do not receive external secret references yet");
+    // Set, to nothing: not the shell's value of the same name.
+    expect(await readFile(seen, "utf8")).toBe("token=[]\n");
+    expect(await opCalls()).toBe(0);
   },
   TIMEOUT_MS
 );

@@ -210,7 +210,9 @@ hack env get API_TOKEN
     environment only, and these commands refuse when the Compose files use
     one.
   - Lifecycle commands do not receive references yet. The command says which
-    variables it left out.
+    variables it set to an empty string for them.
+  - If the env files or Compose files change while a provider is answering,
+    the command stops; run it again.
   - Containers get a changed secret on the next `hack restart`.
 - `hack exec`, `hack ps`, `hack logs` and `hack down` start no provider, so
   stopping a project never needs a sign-in.

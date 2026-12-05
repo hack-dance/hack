@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { ClosedCliError } from "./cli-result.ts";
 import { withComposeEnvReferences } from "./compose-env-fingerprint.ts";
+import { COMPOSE_ENV_REFERENCE_PREFIX } from "./compose-managed-env.ts";
 import { composeModelUsesOmittedValues } from "./compose-omission-probe.ts";
 import { isDockerTransportName } from "./docker-helper-environment.ts";
 import { readTextFile } from "./fs.ts";
@@ -10,10 +12,10 @@ import {
   type ProjectEnvResolvedConfig,
   ProjectEnvSourceUnavailableError,
   resolveProjectEnvConfig,
-  resolveProjectEnvExternalEntries,
 } from "./project-env-config.ts";
 import {
   externalEnvValuesOfThisCommand,
+  forgetExternalEnvValuesOfThisCommand,
   resolveExternalEnvValuesOnce,
 } from "./secret-source-resolution.ts";
 
@@ -32,41 +34,85 @@ import {
  *   delivered there yet);
  * - every stored digest (see `withComposeEnvReferences`).
  *
+ * Wherever a reference-backed variable is left out it is set to the empty
+ * string, not removed: the command runners add the caller's own environment
+ * underneath, and a variable of the same name in the user's shell must not
+ * stand in for the project's value.
+ *
  * `up`, `restart` and `run` resolve every reference of the whole Compose
  * graph once, in {@link prepareComposeReferenceDelivery}, before they record,
- * write or start anything. Every later step reads those values from memory.
- * Every other Compose command starts no provider.
+ * write or start anything. Every later step reads those values from memory
+ * and refuses if the selection it finds differs from the one that was
+ * resolved. Every other Compose command starts no provider.
  */
 
-/** Variable name to reference text, per `global` and per Compose service. */
-type ReferencesByService = Readonly<
+/** Variable name to reference text, per `global` and per scope. */
+type ReferencesByScope = Readonly<
   Record<string, Readonly<Record<string, string>>>
 >;
 
 /**
- * The references each Compose service would receive: its own map when the
- * env layers give it one, and `global` for the services without one.
+ * The bare `host` scope describes host overrides; it is not a Compose
+ * service unless the Compose file has a service of that name.
+ */
+const HOST_SCOPE = "host";
+
+/**
+ * The references of every map a Compose command could deliver: `global`,
+ * each Compose service, and each other scope the env layers declare. A
+ * scope that is not a service of the project's own Compose file may still
+ * be one Compose starts (a service of an included file), so it is never
+ * dropped here: its references are resolved, checked and required like any
+ * service's.
  */
 function composeReferences(opts: {
   readonly entries: ProjectEnvExternalEntries;
   readonly serviceNames: readonly string[];
-}): ReferencesByService {
+}): ReferencesByScope {
+  const services = new Set(opts.serviceNames);
   const found: Record<string, Readonly<Record<string, string>>> = {};
-  for (const name of ["global", ...opts.serviceNames]) {
-    if (Object.hasOwn(opts.entries.compose, name)) {
-      const references = opts.entries.compose[name];
-      if (references && Object.keys(references).length > 0) {
-        found[name] = references;
-      }
+  for (const name of Object.keys(opts.entries.compose).sort((left, right) =>
+    left.localeCompare(right)
+  )) {
+    if (name === HOST_SCOPE && !services.has(name)) {
+      continue;
+    }
+    const references = opts.entries.compose[name];
+    if (references && Object.keys(references).length > 0) {
+      found[name] = references;
     }
   }
   return found;
 }
 
-function referenceNames(references: ReferencesByService): string[] {
-  return [
-    ...new Set(Object.values(references).flatMap((map) => Object.keys(map))),
-  ].sort((left, right) => left.localeCompare(right));
+function hostReferences(
+  entries: ProjectEnvExternalEntries
+): Readonly<Record<string, string>> {
+  return Object.hasOwn(entries.host, "global")
+    ? (entries.host.global ?? {})
+    : {};
+}
+
+function sorted(names: Iterable<string>): string[] {
+  return [...new Set(names)].sort((left, right) => left.localeCompare(right));
+}
+
+function referenceNames(references: ReferencesByScope): string[] {
+  return sorted(Object.values(references).flatMap((map) => Object.keys(map)));
+}
+
+/** One stable text for a selection of references, to compare two of them. */
+function selectionText(references: ReferencesByScope): string {
+  return JSON.stringify(
+    Object.keys(references)
+      .sort((left, right) => left.localeCompare(right))
+      .map((scope) => [
+        scope,
+        Object.entries(references[scope] ?? {}).sort(([left], [right]) =>
+          left.localeCompare(right)
+        ),
+      ])
+  );
 }
 
 /**
@@ -91,16 +137,16 @@ function providerOf(reference: string): string {
   return separator > 0 ? reference.slice(0, separator) : "unknown";
 }
 
-function without(
+/** `env` with each of `names` set to the empty string. */
+function blanked(
   env: Readonly<Record<string, string>>,
-  names: Readonly<Record<string, string>> | undefined
+  names: Iterable<string>
 ): Readonly<Record<string, string>> {
-  if (names === undefined) {
-    return env;
+  const out: Record<string, string> = { ...env };
+  for (const name of names) {
+    out[name] = "";
   }
-  return Object.fromEntries(
-    Object.entries(env).filter(([name]) => !Object.hasOwn(names, name))
-  );
+  return out;
 }
 
 /** `env` with an empty value for each reference it holds no value for. */
@@ -133,29 +179,42 @@ export function composeReferenceResolveOptions(): {
   readonly externalValues: ReadonlyMap<string, string>;
 } {
   // `omit`, with the values this command resolved: a reference that has a
-  // value is delivered, and composeReferenceView refuses the ones a
-  // delivering command still lacks. References only host processes hold
-  // stay out without refusing the command.
+  // value is delivered, and composeReferenceView refuses a delivering
+  // command whose selection is not the one it resolved. References only
+  // host processes hold stay out without refusing the command.
   return { external: "omit", externalValues: externalEnvValuesOfThisCommand() };
 }
+
+/**
+ * The selection of references this command resolved, as
+ * {@link selectionText}. `null` until a delivering command has prepared;
+ * the text of an empty selection when it prepared and found none.
+ */
+let resolvedSelection: string | null = null;
+
+const CHANGED =
+  "The project's env files or Compose inputs changed while this command was running, so the external secret references it resolved at its start no longer match what it would deliver. Run the command again. No service was started with a missing or misplaced value.";
 
 /**
  * The env sets of one Compose command, split by where they may go.
  *
  * - `interpolationEnv`: `global` values under their own names, for the
- *   project's own Compose files. Never holds a reference-backed variable.
+ *   project's own Compose files. Every reference-backed variable is the
+ *   empty string in it.
  * - `globalEnv`, `serviceEnv`: what the generated override delivers. A
  *   reference without a value (mode `omit`) is present as the empty string,
  *   so the generated file names the same delivery variables on every
  *   command and Compose finds each one set.
  * - `hostEnv`: `global` values for lifecycle commands and other host
- *   processes, without reference-backed variables.
+ *   processes; reference-backed variables are the empty string.
+ * - `hostOmitted`: the names blanked in `hostEnv`.
+ * - `hasReferences`: some delivered map holds a reference.
  * - `fingerprintEnv(service)`: the service's values, marked so its
  *   fingerprint hashes reference text and never a resolved value.
  *
- * Throws when a reference names a setting, and in mode `deliver` when a
- * service's reference has no value: the command did not resolve it, or the
- * env layers changed after it did.
+ * Throws when a reference names a setting, and in mode `deliver` when the
+ * references found now are not exactly the ones the command resolved at its
+ * start: it never prepared, or the env layers changed after it did.
  */
 export function composeReferenceView(opts: {
   readonly resolved: ProjectEnvResolvedConfig;
@@ -169,6 +228,8 @@ export function composeReferenceView(opts: {
     Record<string, Readonly<Record<string, string>>>
   >;
   readonly hostEnv: Readonly<Record<string, string>>;
+  readonly hostOmitted: readonly string[];
+  readonly hasReferences: boolean;
   readonly fingerprintEnv: (
     service: string
   ) => Readonly<Record<string, string>>;
@@ -178,26 +239,16 @@ export function composeReferenceView(opts: {
     entries: resolved.externalEntries,
     serviceNames: opts.serviceNames,
   });
-  const hostReferences = Object.hasOwn(resolved.externalEntries.host, "global")
-    ? resolved.externalEntries.host.global
-    : undefined;
-  assertReferencesAreNotSettings(referenceNames(references));
+  const names = referenceNames(references);
+  assertReferencesAreNotSettings(names);
   if (opts.mode === "deliver") {
     const values = externalEnvValuesOfThisCommand();
-    const missing = new Set<string>();
-    for (const map of Object.values(references)) {
-      for (const [key, reference] of Object.entries(map)) {
-        if (!values.has(reference)) {
-          missing.add(key);
-        }
-      }
-    }
-    if (missing.size > 0) {
-      // Every delivering command resolves first, so this is a reference
-      // that appeared, or changed, after that step. Never start without it.
-      throw new ClosedCliError(
-        `The project's env layers changed while this command was running: ${[...missing].sort((left, right) => left.localeCompare(right)).join(", ")} ${missing.size === 1 ? "is an external secret reference" : "are external secret references"} this command did not resolve at its start. Run the command again. No service was started with a missing value.`
-      );
+    const unresolved = Object.values(references).some((map) =>
+      Object.values(map).some((reference) => !values.has(reference))
+    );
+    const expected = resolvedSelection ?? selectionText({});
+    if (unresolved || selectionText(references) !== expected) {
+      throw new ClosedCliError(CHANGED);
     }
   }
   const globalReferences = Object.hasOwn(references, "global")
@@ -210,11 +261,24 @@ export function composeReferenceView(opts: {
       Object.hasOwn(references, service) ? references[service] : undefined
     );
   }
+  // Own names Compose may substitute: a reference in `global`, and a name
+  // that is a reference for some service and has no ordinary global value.
+  const blankOwnNames = names.filter(
+    (name) =>
+      (globalReferences !== undefined &&
+        Object.hasOwn(globalReferences, name)) ||
+      !Object.hasOwn(resolved.globalEnv, name)
+  );
+  const hostOmitted = sorted(
+    Object.keys(hostReferences(resolved.externalEntries))
+  );
   return {
-    interpolationEnv: without(resolved.globalEnv, globalReferences),
+    interpolationEnv: blanked(resolved.globalEnv, blankOwnNames),
     globalEnv: withPlaceholders(resolved.globalEnv, globalReferences),
     serviceEnv,
-    hostEnv: without(opts.hostEnv, hostReferences),
+    hostEnv: blanked(opts.hostEnv, hostOmitted),
+    hostOmitted,
+    hasReferences: names.length > 0,
     fingerprintEnv: (service) => {
       const own = Object.hasOwn(resolved.serviceEnv, service);
       // A copy, so the mark belongs to this service's set alone.
@@ -228,7 +292,112 @@ export function composeReferenceView(opts: {
   };
 }
 
-const DELIVERY_NAME_IN_COMPOSE = /\$\{?HACK_ENV_/;
+const DELIVERY_REFERENCE = new RegExp(
+  `\\$\\{(${COMPOSE_ENV_REFERENCE_PREFIX}[A-Za-z0-9_]+)\\}`,
+  "g"
+);
+
+/**
+ * Every generated delivery variable a Compose command without values must
+ * set to the empty string: the ones this command's own override names for
+ * a reference (`rendered`, the names with an empty value), and every one a
+ * stored override file names that `env` does not set. A stored file can be
+ * older than the current env layers, and a name left unset would take a
+ * value of that name from the caller's environment.
+ */
+export function emptyDeliveryNames(opts: {
+  readonly rendered: Readonly<Record<string, string>> | undefined;
+  readonly storedOverrideText: string | null | undefined;
+  readonly env: Readonly<Record<string, string>>;
+}): Readonly<Record<string, string>> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(opts.rendered ?? {})) {
+    if (value === "") {
+      out[name] = "";
+    }
+  }
+  for (const match of (opts.storedOverrideText ?? "").matchAll(
+    DELIVERY_REFERENCE
+  )) {
+    const name = match[1];
+    if (name !== undefined && !Object.hasOwn(opts.env, name)) {
+      out[name] = "";
+    }
+  }
+  return out;
+}
+
+type SelectionInputs = {
+  readonly references: ReferencesByScope;
+  readonly hostNames: readonly string[];
+  /** The values Compose is given to read its own files with. */
+  readonly interpolationEnv: Readonly<Record<string, string>>;
+  readonly composeText: string;
+  /** Digest of everything that decides what is selected and delivered. */
+  readonly digest: string;
+};
+
+/**
+ * Read everything that decides which references are selected and where
+ * their values go: the env layers (every value, with references and
+ * unreadable encrypted values left out), the Compose file and the `.env`
+ * beside it, and the project config. `null` when the project has no env
+ * layers or they cannot be read; the resolver reports that in its usual
+ * place. The digest is compared in memory and never stored.
+ */
+async function readSelectionInputs(opts: {
+  readonly projectRoot: string;
+  readonly projectDir: string;
+  readonly composeFile: string;
+  readonly configFile: string;
+  readonly envName?: string | null;
+  readonly serviceNames: readonly string[];
+}): Promise<SelectionInputs | null> {
+  const resolved = await resolveProjectEnvConfig({
+    projectRoot: opts.projectRoot,
+    projectDir: opts.projectDir,
+    envName: opts.envName,
+    serviceNames: opts.serviceNames,
+    external: "omit",
+    // The command itself asks for the key later, in its usual place.
+    encrypted: "omit-without-key",
+  }).catch(() => null);
+  if (resolved === null) {
+    return null;
+  }
+  const [compose, dotenv, config] = await Promise.all([
+    readTextFile(opts.composeFile),
+    readTextFile(join(dirname(opts.composeFile), ".env")),
+    readTextFile(opts.configFile),
+  ]);
+  const references = composeReferences({
+    entries: resolved.externalEntries,
+    serviceNames: opts.serviceNames,
+  });
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        selectionText(references),
+        selectionText(resolved.externalEntries.host),
+        [...opts.serviceNames],
+        resolved.selection,
+        resolved.globalEnv,
+        resolved.serviceEnv,
+        resolved.hostTargetEnv,
+        compose,
+        dotenv,
+        config,
+      ])
+    )
+    .digest("hex");
+  return {
+    references,
+    hostNames: sorted(Object.keys(hostReferences(resolved.externalEntries))),
+    interpolationEnv: blanked(resolved.globalEnv, referenceNames(references)),
+    composeText: `${compose ?? ""}\n${dotenv ?? ""}`,
+    digest,
+  };
+}
 
 /**
  * Resolve every external reference the project's Compose services receive,
@@ -237,14 +406,21 @@ const DELIVERY_NAME_IN_COMPOSE = /\$\{?HACK_ENV_/;
  * {@link composeReferenceResolveOptions}).
  *
  * Before any provider runs it refuses, with nothing changed:
- * - a reference that names a setting;
+ * - a reference that names a setting, or a variable the project config
+ *   names as an input of a host helper (`hostControlNames`);
  * - a reference-backed variable the project's own Compose files use, since
  *   Hack never gives Compose that value to interpolate and the file would
  *   silently get an empty string;
- * - a Compose file that names a generated `HACK_ENV_*` delivery variable.
+ * - a Compose file that names a generated `HACK_ENV_*` delivery variable;
+ * - an unattended start.
  *
- * A project with no reference pays one read of its env layers and nothing
- * else. `warn` receives one line when host commands will run without a
+ * A provider can wait a long time for an approval. Everything that decides
+ * the selection is read before the first provider call and again after the
+ * last; if anything differs, the values are discarded and the command stops.
+ * Later steps then require exactly the selection that was resolved (see
+ * {@link composeReferenceView}).
+ *
+ * `warn` receives one line when host commands will run without a
  * reference-backed value.
  */
 export async function prepareComposeReferenceDelivery(opts: {
@@ -252,41 +428,39 @@ export async function prepareComposeReferenceDelivery(opts: {
   readonly projectRoot: string;
   readonly projectDir: string;
   readonly composeFile: string;
+  readonly configFile: string;
   readonly envName?: string | null;
   readonly serviceNames: readonly string[];
   /** The project configures lifecycle commands or shared host helpers. */
   readonly runsHostCommands: boolean;
+  /** Variables the project config names as inputs of host helpers. */
+  readonly hostControlNames: readonly string[];
   /** An unattended start (login autostart): refuse instead of resolving. */
   readonly unattended: boolean;
   readonly warn: (message: string) => void;
 }): Promise<void> {
-  const entries = await resolveProjectEnvExternalEntries({
-    projectRoot: opts.projectRoot,
-    projectDir: opts.projectDir,
-    envName: opts.envName,
-    serviceNames: opts.serviceNames,
-  }).catch(() => null);
-  if (entries === null) {
-    // No layers, or layers the resolver will report in its usual place.
+  const before = await readSelectionInputs(opts);
+  if (before === null) {
     return;
   }
-  const references = composeReferences({
-    entries,
-    serviceNames: opts.serviceNames,
-  });
+  const { references, hostNames } = before;
   const names = referenceNames(references);
-  const hostNames = Object.keys(
-    Object.hasOwn(entries.host, "global") ? (entries.host.global ?? {}) : {}
-  ).sort((left, right) => left.localeCompare(right));
-  if (opts.runsHostCommands && hostNames.length > 0) {
-    opts.warn(
-      `Lifecycle commands and other host processes of this project do not receive external secret references yet: ${hostNames.join(", ")} ${hostNames.length === 1 ? "is" : "are"} left out of their environment.`
+  assertReferencesAreNotSettings(names);
+  const control = sorted([...names, ...hostNames]).filter((name) =>
+    opts.hostControlNames.includes(name)
+  );
+  if (control.length > 0) {
+    throw new ClosedCliError(
+      `Refusing to use ${control.join(", ")}: the project config names ${control.length === 1 ? "it" : "them"} as an input of a shared host helper (lifecycle.sharedHelpers), and host processes do not receive external secret references. Store ${control.length === 1 ? "it" : "them"} as an ordinary or encrypted value. No provider was contacted and nothing was started.`
     );
   }
+  if (opts.runsHostCommands && hostNames.length > 0) {
+    opts.warn(hostOmissionWarning(hostNames));
+  }
+  resolvedSelection = selectionText(references);
   if (names.length === 0) {
     return;
   }
-  assertReferencesAreNotSettings(names);
   if (opts.unattended) {
     // Nobody is there to approve a provider prompt, so none is started.
     const pairs = new Map<string, { key: string; provider: string }>();
@@ -298,7 +472,12 @@ export async function prepareComposeReferenceDelivery(opts: {
     }
     throw new ProjectEnvSourceUnavailableError([...pairs.values()]);
   }
-  await assertComposeFilesDoNotUseReferences({ ...opts, names });
+  await assertComposeFilesDoNotUseReferences({
+    command: opts.command,
+    composeFile: opts.composeFile,
+    names,
+    inputs: before,
+  });
   const distinct = new Map<
     string,
     { key: string; provider: string; reference: string }
@@ -318,53 +497,49 @@ export async function prepareComposeReferenceDelivery(opts: {
     projectRoot: opts.projectRoot,
     references: [...distinct.values()],
   });
+  const after = await readSelectionInputs(opts);
+  if (after?.digest !== before.digest) {
+    forgetExternalEnvValuesOfThisCommand();
+    resolvedSelection = null;
+    throw new ClosedCliError(CHANGED);
+  }
+}
+
+/** The line a command prints when host commands run without a reference. */
+export function hostOmissionWarning(names: readonly string[]): string {
+  return `Lifecycle commands and other host processes of this project do not receive external secret references yet: ${names.join(", ")} ${names.length === 1 ? "is" : "are"} set to an empty string in their environment.`;
 }
 
 async function assertComposeFilesDoNotUseReferences(opts: {
   readonly command: "up" | "restart" | "run";
-  readonly projectRoot: string;
-  readonly projectDir: string;
   readonly composeFile: string;
-  readonly envName?: string | null;
-  readonly serviceNames: readonly string[];
   readonly names: readonly string[];
+  readonly inputs: SelectionInputs;
 }): Promise<void> {
   const fix =
     "A service receives an external secret reference in its environment only; Hack never gives the value to Compose to substitute into a Compose file. Remove the use from the Compose file, or store the variable as an ordinary or encrypted value. No provider was contacted and nothing was started.";
-  const cwd = dirname(opts.composeFile);
-  const [compose, dotenv] = await Promise.all([
-    readTextFile(opts.composeFile),
-    readTextFile(join(cwd, ".env")),
-  ]);
-  if (DELIVERY_NAME_IN_COMPOSE.test(`${compose ?? ""}\n${dotenv ?? ""}`)) {
+  if (opts.inputs.composeText.includes(COMPOSE_ENV_REFERENCE_PREFIX)) {
     throw new ClosedCliError(
-      `hack ${opts.command} cannot deliver external secret references here: ${opts.composeFile} or the .env beside it names a HACK_ENV_* variable, which Hack generates to deliver values. ${fix}`
+      `hack ${opts.command} cannot deliver external secret references here: ${opts.composeFile} or the .env beside it names a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable, which Hack generates to deliver values. ${fix}`
     );
   }
-  // The values Compose is given to read its files with: no reference, and
-  // no key demanded here (the command itself asks for the key later).
-  const view = await resolveProjectEnvConfig({
-    projectRoot: opts.projectRoot,
-    projectDir: opts.projectDir,
-    envName: opts.envName,
-    serviceNames: opts.serviceNames,
-    external: "omit",
-    encrypted: "omit-without-key",
-  });
-  const env = view?.globalEnv ?? {};
+  const env = opts.inputs.interpolationEnv;
   const redirected = ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
     (name) => Boolean(env[name]?.trim()) || Boolean(process.env[name]?.trim())
   );
+  // The whole model, files it extends included: a use of a reference-backed
+  // name, or of any generated delivery name.
   const check = redirected
     ? "unknown"
     : await composeModelUsesOmittedValues({
         composeFile: opts.composeFile,
         env,
         omitted: opts.names,
+        omittedPrefix: COMPOSE_ENV_REFERENCE_PREFIX,
       });
   if (check === "uses") {
     throw new ClosedCliError(
-      `hack ${opts.command} cannot deliver external secret references here: the project's Compose files use one of ${opts.names.join(", ")} themselves (${opts.composeFile}, a file it extends, or the .env beside it). ${fix}`
+      `hack ${opts.command} cannot deliver external secret references here: the project's Compose files use one of ${opts.names.join(", ")} themselves, or name a ${COMPOSE_ENV_REFERENCE_PREFIX}* variable (${opts.composeFile}, a file it extends, or the .env beside it). ${fix}`
     );
   }
   if (check === "unknown") {

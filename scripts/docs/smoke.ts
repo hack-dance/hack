@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { assertPinnedInstallers } from "./installer-pin";
 import { extractHackFooUrls } from "./llms";
 import { publishedTerminology } from "./prepare";
@@ -21,6 +22,13 @@ async function read(path: string) {
   }
   return response.text();
 }
+function hasAcceptEncodingVary(response: Response): boolean {
+  const vary = response.headers.get("vary") ?? "";
+  return vary
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .includes("accept-encoding");
+}
 async function readMarkdown(path: string) {
   const response = await fetch(new URL(path, base), {
     signal: AbortSignal.timeout(20_000),
@@ -35,11 +43,62 @@ async function readMarkdown(path: string) {
       `${path}: expected text/markdown; charset=utf-8, got ${contentType || "(missing)"}`
     );
   }
+  const etag = response.headers.get("etag") ?? "";
+  if (!/^W\/"[a-f0-9]{64}"$/.test(etag.trim())) {
+    throw new Error(
+      `${path}: expected weak SHA-256 ETag, got ${etag || "(missing)"}`
+    );
+  }
+  if (!hasAcceptEncodingVary(response)) {
+    throw new Error(
+      `${path}: expected Vary: Accept-Encoding, got ${response.headers.get("vary") ?? "(missing)"}`
+    );
+  }
   const text = await response.text();
   if (!/^#\s+.+$/m.test(text) || /^\s*<!doctype|^\s*<html/i.test(text)) {
     throw new Error(`${path}: response is not plain Markdown`);
   }
-  return text;
+  return { text, etag: etag.trim() };
+}
+async function assertMarkdownConditionalGet(path: string, etag: string) {
+  const strongForm = etag.slice(2);
+  for (const header of [etag, strongForm]) {
+    const response = await fetch(new URL(path, base), {
+      headers: { "if-none-match": header },
+      signal: AbortSignal.timeout(20_000),
+      redirect: "error",
+    });
+    if (response.status !== 304) {
+      throw new Error(
+        `Conditional GET ${path} (${header}): expected 304, got HTTP ${response.status}`
+      );
+    }
+    if (response.headers.get("etag")?.trim() !== etag) {
+      throw new Error(
+        `Conditional GET ${path} (${header}): ETag mismatch (${response.headers.get("etag") ?? "(missing)"})`
+      );
+    }
+    if (!hasAcceptEncodingVary(response)) {
+      throw new Error(
+        `Conditional GET ${path} (${header}): 304 missing Vary: Accept-Encoding`
+      );
+    }
+    if ((await response.text()) !== "") {
+      throw new Error(`Conditional GET ${path} (${header}): 304 had body`);
+    }
+  }
+  for (const nonMatchHeader of ['"0000000000000000"', '"x,*,y"']) {
+    const miss = await fetch(new URL(path, base), {
+      headers: { "if-none-match": nonMatchHeader },
+      signal: AbortSignal.timeout(20_000),
+      redirect: "error",
+    });
+    if (miss.status !== 200) {
+      throw new Error(
+        `Conditional GET ${path} (${nonMatchHeader}): expected 200, got HTTP ${miss.status}`
+      );
+    }
+  }
 }
 async function assertMarkdownHead(path: string) {
   const response = await fetch(new URL(path, base), {
@@ -54,6 +113,17 @@ async function assertMarkdownHead(path: string) {
   if (!/^text\/markdown;\s*charset=utf-8$/i.test(contentType.trim())) {
     throw new Error(
       `HEAD ${path}: expected text/markdown; charset=utf-8, got ${contentType || "(missing)"}`
+    );
+  }
+  const etag = response.headers.get("etag") ?? "";
+  if (!/^W\/"[a-f0-9]{64}"$/.test(etag.trim())) {
+    throw new Error(
+      `HEAD ${path}: expected weak SHA-256 ETag, got ${etag || "(missing)"}`
+    );
+  }
+  if (!hasAcceptEncodingVary(response)) {
+    throw new Error(
+      `HEAD ${path}: expected Vary: Accept-Encoding, got ${response.headers.get("vary") ?? "(missing)"}`
     );
   }
 }
@@ -178,7 +248,13 @@ for (const version of ["v4", "v5"] as const) {
     ) {
       throw new Error(`View as Markdown link missing: ${route}`);
     }
-    await readMarkdown(markdownRoute);
+    const { etag } = await readMarkdown(markdownRoute);
+    if (
+      markdownRoute === "/docs/v5/install.md" ||
+      markdownRoute === "/docs/v4.md"
+    ) {
+      await assertMarkdownConditionalGet(markdownRoute, etag);
+    }
     verifiedMarkdownRoutes.add(markdownRoute);
     if (version === "v5") {
       const prerelease = /next\.(\d+)/.exec(m.label)?.[1];
@@ -256,6 +332,12 @@ for (const path of [
   "/docs/constructor.md",
   "/docs/not-a-page.md",
   "/docs/v5/index.md",
+  "/docs/v5/install.MD",
+  "/docs/v5/install.Md",
+  "/docs/v5.MD",
+  "/docs.MD",
+  "/DOCS/v5/install.md",
+  "/DOCS.md",
 ]) {
   await assertMarkdownNotFound(path);
 }
@@ -445,4 +527,42 @@ for (const [old, target] of [
   for (const prefix of ["/docs/v5/", "/docs/"]) {
     await assertRedirect(`${prefix}${old}`, `/docs/v5/${target}`);
   }
+}
+
+// Verify serverless output tracing includes every raw Markdown twin in production builds.
+const repoRoot = resolve(import.meta.dir, "../..");
+const buildIdFile = Bun.file(resolve(repoRoot, "site/.next/BUILD_ID"));
+if (await buildIdFile.exists()) {
+  const tracePath = resolve(
+    repoRoot,
+    "site/.next/server/app/api/docs-markdown/[...slug]/route.js.nft.json"
+  );
+  const traceFile = Bun.file(tracePath);
+  if (!(await traceFile.exists())) {
+    throw new Error(`Missing docs-markdown build trace: ${tracePath}`);
+  }
+  const traceData: unknown = await traceFile.json();
+  const tracedFiles =
+    typeof traceData === "object" &&
+    traceData !== null &&
+    "files" in traceData &&
+    Array.isArray(traceData.files)
+      ? traceData.files.filter(
+          (entry): entry is string => typeof entry === "string"
+        )
+      : [];
+  const tracedSet = new Set(
+    tracedFiles.map((entry) => entry.replaceAll("\\", "/"))
+  );
+  for (const markdownRoute of verifiedMarkdownRoutes) {
+    const suffix = `/public${markdownRoute}`;
+    if (![...tracedSet].some((file) => file.endsWith(suffix))) {
+      throw new Error(
+        `Raw Markdown twin missing from route.js.nft.json trace: ${markdownRoute}`
+      );
+    }
+  }
+  console.log(
+    `Serverless trace smoke passed: ${verifiedMarkdownRoutes.size} raw Markdown twins traced.`
+  );
 }

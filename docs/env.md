@@ -716,8 +716,8 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack env materialize` | `--env`, `--service` | Writes `.hack/.env` once, at invocation. | Rerun `hack env materialize`. | Compatibility output for external tools; runtime injection does not depend on it. |
 | `hack env exec` | `--env`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
 | `hack env shell` | `--env`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
-| `hack host exec` | `--env`, `--scope`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
-| `hack host shell` | `--env`, `--scope`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
+| `hack host exec` | `--env`, `--scope`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
+| `hack host shell` | `--env`, `--scope`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
 | `hack config show` | `--env` | Reads the selected Compose checkout's layers and winning values. Secrets are shown as markers. | Rerun to read current files. | Compose projects. Requires `--json`. No runtime required. |
 | `hack config validate` | `--env` | Checks a Compose patch on stdin against the selected layers without decrypting env secrets. Patch mode requires `--stdin` and `--json` and omits `--file`, `--profile` and `--domain`. | Not needed. | Native validation with `--env` resolves the selection without reading managed env documents. It requires an authored project and cannot be combined with `--file`. |
 | `hack config apply` | `--env` | Checks and writes the Compose patch against the selected layers. | Env edits take effect the next time services start. | Compose projects. Requires `--json` and a patch on stdin. Does not restart services. |
@@ -1408,9 +1408,16 @@ with the original key. Copy `.hack.secret.key` from a machine that has it, or se
 `HACK_ENV_SECRET_KEY` to the same key. Do not run `hack env add --secret` there to
 "generate" a key: a new key cannot decrypt the existing values. When a command needs
 the key and finds none, its error says this instead of suggesting a new key.
+`hack down` and `hack logs` use the key when they find one, and otherwise leave
+encrypted values undecrypted, unless an encrypted global value could select the
+Docker engine or Compose project (Docker connection variables, `COMPOSE_*`), or
+the project's Compose files may use it (it appears in the Compose file or `.env`,
+or in `docker compose config --variables`), or, for `down`, the project has
+`down` lifecycle hooks.
 `hack env add --secret` and `hack env set --secret` refuse, before writing anything,
 when `HACK_ENV_SECRET_KEY` is set but no `.hack.secret.key` exists (a new key file
-would be used instead of that key), and when a secret already in the layer does not
+would be used instead of that key; pass `--key-env HACK_ENV_SECRET_KEY` to use the
+environment's key for that run), and when a secret already in the layer does not
 open under the key readers use (the layer would end up with mixed keys). Replacing
 the one entry being set is allowed. `hack doctor`'s `secret integrity` check reports
 a layer whose secrets do not all open under one key, naming the secrets that do not

@@ -43,6 +43,16 @@ impl Dropped {
 /// Exit code, bounded stdout/stderr and dropped bytes of one service exec.
 #[cfg(any(target_os = "macos", test))]
 type ExecCompletion = (i32, Vec<u8>, Vec<u8>, Dropped);
+/// A finite exec's wrapped command and the fresh values its launcher reads from
+/// that exec's stdin (HACK-2944). Values never enter argv.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(feature = "environment-launcher"), allow(dead_code))]
+pub(super) struct PrivateCommand<'a> {
+    pub argv: &'a [String],
+    pub workdir: Option<&'a str>,
+    pub values: &'a BTreeMap<String, String>,
+    pub values_deadline: Instant,
+}
 /// Engine identity, exit code, bounded stdout/stderr and dropped bytes of one reaped one-off.
 #[cfg(any(target_os = "macos", test))]
 type OneOffCompletion = (String, i32, Vec<u8>, Vec<u8>, Dropped);
@@ -63,6 +73,18 @@ trait Backend {
         &self,
         _id: &str,
         _selected: &ExecSelection,
+        _deadline: Instant,
+        _fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        Err(refused())
+    }
+    /// [`Backend::exec`] of an already wrapped command whose values go only to
+    /// that exec's own stdin, within their delivery deadline.
+    #[cfg(any(target_os = "macos", test))]
+    fn exec_private(
+        &self,
+        _id: &str,
+        _command: &PrivateCommand<'_>,
         _deadline: Instant,
         _fresh: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<ExecCompletion, CandidateError> {
@@ -158,6 +180,23 @@ impl<B: Backend> Backend for GuardedBackend<'_, B> {
         };
         check()?;
         let result = self.backend.exec(id, selected, deadline, &check);
+        check()?;
+        result
+    }
+    #[cfg(any(target_os = "macos", test))]
+    fn exec_private(
+        &self,
+        id: &str,
+        command: &PrivateCommand<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        let check = || {
+            check_startup(self.guard)?;
+            fresh()
+        };
+        check()?;
+        let result = self.backend.exec_private(id, command, deadline, &check);
         check()?;
         result
     }
@@ -279,6 +318,35 @@ impl Backend for OwnedBackend<'_> {
                 &selected.argv,
                 selected.workdir.as_deref(),
                 deadline,
+                fresh,
+            )
+            .map(|v| {
+                let dropped = Dropped {
+                    stdout: v.stdout_dropped,
+                    stderr: v.stderr_dropped,
+                    lost: v.tail_lost,
+                };
+                (v.exit_code, v.stdout, v.stderr, dropped)
+            })
+    }
+    #[cfg(all(target_os = "macos", feature = "environment-launcher"))]
+    fn exec_private(
+        &self,
+        id: &str,
+        command: &PrivateCommand<'_>,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        // The selection is checked before each step until the values are released
+        // and, by the guarded caller, after the response.
+        self.engine
+            .service_exec_private(
+                id,
+                command.argv,
+                command.workdir,
+                deadline,
+                command.values_deadline,
+                command.values,
                 fresh,
             )
             .map(|v| {
@@ -1681,6 +1749,28 @@ fn cleanup_inner(
     }
     #[cfg(not(target_os = "macos"))]
     let _ = inventory;
+    // HACK-2908: a routed run retires its host publication, then its guest
+    // relay and bridge slot, before any of its containers stop, in the order
+    // the Compose-format graph uses. Under this same provider lease, for the
+    // run's own owner and for the dead-owner recovery alike. Only the slot
+    // that names this run's routed service and its recorded container is
+    // released; a routed service that never got a container holds none.
+    if let Some((service, container)) = receipt.resources.values().find_map(|resource| {
+        resource
+            .routing
+            .as_ref()
+            .and(resource.id.as_deref())
+            .map(|id| (resource.key.as_str(), id))
+    }) {
+        super::super::bridges::release_native_route(
+            candidate,
+            &backend.engine,
+            run,
+            service,
+            container,
+        )?;
+        check_startup(guard)?;
+    }
     cleanup_using_guarded(&backend, &mut receipt, &root, guard)?;
     check_startup(guard)?;
     if !environment_retired {

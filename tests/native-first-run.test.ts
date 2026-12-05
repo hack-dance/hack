@@ -10,7 +10,7 @@ import {
   NATIVE_RUNTIME_NOT_SET_UP_MESSAGE,
   nativeRuntimeFirstRun,
 } from "../src/backends/native-runtime-setup-state.ts";
-import { DOCKER_STEPS_SKIPPED_MESSAGE } from "../src/commands/global.ts";
+import { dockerStepsSkippedMessage } from "../src/commands/global.ts";
 import { checkNativeSourceSize } from "../src/lib/doctor-native-source.ts";
 import { spawnSyncBounded } from "./helpers/bounded-spawn-sync.ts";
 
@@ -83,7 +83,7 @@ test(
     const output = result.stdout.toString() + result.stderr.toString();
     expect(output).not.toContain("Executable not found");
     expect(output).not.toMatch(/\n\s*(│\s*)?at /);
-    expect(output.split(DOCKER_STEPS_SKIPPED_MESSAGE)).toHaveLength(2);
+    expect(output.split(dockerStepsSkippedMessage())).toHaveLength(2);
     expect(result.exitCode).toBe(0);
     expect(
       await Bun.file(join(root, "home/.hack/caddy/docker-compose.yml")).exists()

@@ -394,7 +394,8 @@ test("spawning tools force a non-interactive child and echo effective limits", a
   });
   const invocations = await readStubInvocations(fixture.argvLog);
   expect(invocations.map((entry) => entry.args)).toEqual([
-    ["logs", "--project=demo", "--json", "--tail=3"],
+    // The tail tool follows explicitly: its child has no TTY (HACK-2938).
+    ["logs", "--project=demo", "--json", "--follow", "--tail=3"],
     [
       "logs",
       "--project=demo",

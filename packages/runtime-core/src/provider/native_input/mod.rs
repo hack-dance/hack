@@ -214,6 +214,17 @@ pub fn prepare(options: PrepareOptions<'_>) -> Result<Prepared, CandidateError> 
     finish_prepare(options.scope, options.expected_review, deadline, inputs)
 }
 
+/// [`prepare`] for a graph owner that publishes the project's one route.
+pub(crate) fn prepare_routed(
+    options: PrepareOptions<'_>,
+    permit: &native::RoutePermit,
+) -> Result<Prepared, CandidateError> {
+    options.expected_review.validate(options.scope)?;
+    let deadline = Deadline::from_instant(options.deadline)?;
+    let inputs = native::compile_routed(options.compile, permit)?;
+    finish_prepare(options.scope, options.expected_review, deadline, inputs)
+}
+
 pub(crate) fn prepare_frontend(
     options: PrepareOptions<'_>,
     hooks: &native::FrontendHooks,

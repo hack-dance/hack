@@ -5048,6 +5048,103 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2905 finish copy: each adopted volume is copied into a new native
+    // target, verified, then the native receipt commits (the switch). The
+    // negative switches before verification and runs a half copy. A resumed
+    // copy without emptying is caught only by the manifest compare:
+    // `recopy-no-compare` fails and `recopy-compared` stays safe. The others
+    // remove the rollback, original-keeping, abandon and native-start guards.
+    // Witnesses are the violating states; the targets are symmetric.
+    name: "native-finish-copy",
+    module: "FinishCopy",
+    states: 176,
+    invariant: "NoHalfCopiedVolumeUsed",
+    fields: [
+      'phase = "finished"',
+      'runner = "native"',
+      "mounted = [v1 |-> TRUE, v2 |-> TRUE]",
+      "verified = [v1 |-> FALSE, v2 |-> FALSE]",
+    ],
+    additionalControls: [
+      {
+        name: "recopy-no-compare",
+        negative: true,
+        fields: [
+          'phase = "finished"',
+          'runner = "native"',
+          'tgt = [v1 |-> "dirty", v2 |-> "full"]',
+          "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "finished"',
+            'runner = "native"',
+            'tgt = [v1 |-> "full", v2 |-> "dirty"]',
+            "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+          ],
+        ],
+      },
+      { name: "recopy-compared", negative: false, states: 288 },
+      {
+        name: "rollback-after-switch",
+        negative: true,
+        invariant: "NoRollbackAfterSwitching",
+        fields: [
+          'phase = "active"',
+          'rollbackFrom = "switching"',
+          "nativeCurrent = FALSE",
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "active"',
+            'rollbackFrom = "finished"',
+            "nativeCurrent = FALSE",
+          ],
+        ],
+      },
+      {
+        name: "finish-deletes-original",
+        negative: true,
+        invariant: "OriginalsNeverDeletedByFinish",
+        fields: [
+          'phase = "finished"',
+          'orig = [v1 |-> "deleted", v2 |-> "deleted"]',
+        ],
+      },
+      {
+        name: "abandon-mounted",
+        negative: true,
+        invariant: "AbandonOnlyUnused",
+        fields: [
+          "removedMounted = TRUE",
+          'tgt = [v1 |-> "absent", v2 |-> "absent"]',
+          "nativeCurrent = FALSE",
+        ],
+      },
+      {
+        name: "native-before-finished",
+        negative: true,
+        invariant: "OneOwner",
+        fields: [
+          'phase = "switching"',
+          'runner = "native"',
+          "nativeCurrent = TRUE",
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "NeverRunsNative",
+        fields: [
+          'phase = "finished"',
+          'runner = "native"',
+          'tgt = [v1 |-> "full", v2 |-> "full"]',
+          "verified = [v1 |-> TRUE, v2 |-> TRUE]",
+        ],
+      },
+    ],
+  },
+  {
     name: "native-image-archive-budget",
     module: "ArchiveBudget",
     states: 168,

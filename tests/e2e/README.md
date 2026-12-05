@@ -593,9 +593,12 @@ when an earlier assertion fails but owned teardown succeeds.
 `config-adopt-routed` is a `docker-e2e` scenario for the conversion the desktop
 app's Convert action runs on a routed Compose-format project that `hack up`
 started (HACK-2967). With the Compose backend and the scenario's own
-`HACK_HOME`, it runs `global install` and `up`, then checks that both
-containers record the project's Compose file followed by Hack's internal
-override, `compose-overrides/<project>-<digest>/@base.yml` in that home. The
+`HACK_HOME`, it runs `global install`, exports that home's local CA with
+`global ca --print` and places a trust bundle beside it, then runs `up`. It
+checks that both containers record the project's Compose file followed by
+Hack's internal override, `compose-overrides/<project>-<digest>/@base.yml` in
+that home, and that both carry the read-only CA and bundle mounts that
+override adds (HACK-2982). The
 import preview refuses a Caddy route by design (exit 1) and must match
 `tests/fixtures/config-adopt-routed/import-preview.json`; the adoption preview
 with `--stop` must be complete (exit 0). Both previews must leave the tree
@@ -603,8 +606,8 @@ unchanged.
 
 The scenario then converts with `config adopt --stop`, runs `up`, checks that
 the original containers were kept, and requests the route over HTTPS through
-the published proxy port with `curl --resolve`, verifying TLS against the CA
-from `global ca --print`. After `down` it appends one byte to the internal
+the published proxy port with `curl --resolve`, verifying TLS against the
+exported CA. After `down` it appends one byte to the internal
 override: the next `up` must refuse, name
 `compose-overrides/<project>/@base.yml` and point to
 `hack config adopt --rollback`. That rollback must then succeed with the file
@@ -616,11 +619,13 @@ rollback of a routed adoption each run under a fixed 60-second proof clock
 when `hack config adopt` is the caller, so a slow engine shows in those lines
 before it shows as a refusal.
 
-`up` runs before `global ca --print` on purpose. Once the local CA has been
-exported to Hack's home, `hack up` also mounts it into each service through the
-internal override, and adoption still refuses containers with those extra
-mounts. The scenario does not cover that shape, a storage-only project (which
-gets no internal override unless the CA is exported) or a second Hack home.
+The CA is exported before `up` on purpose: a machine where Hack is installed
+has it, `hack up` then mounts it into each service through the internal
+override, and adoption used to refuse containers with those mounts. The
+scenario writes the bundle itself, as a copy of the CA, because
+`hack global trust` would change the host's trust store. It does not cover a
+project started before the CA was exported, a storage-only project or a second
+Hack home.
 
 It runs on Linux only: `global install` also bootstraps host DNS, which on
 macOS writes Homebrew's dnsmasq config outside `HACK_HOME`, while on Linux

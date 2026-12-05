@@ -1284,3 +1284,61 @@ fn a_supported_route_still_refuses_execution_until_a_graph_owner_publishes_it() 
         "native_graph_subset"
     );
 }
+
+#[test]
+fn only_a_publishing_owner_admits_the_supported_route_into_native_inputs() {
+    // HACK-2908: the permit admits exactly the shape `route_intent` lowers.
+    let empty = BTreeMap::new();
+    let permit = RoutePermit::publishing_owner();
+    let project = routed(json!({}));
+    let bytes = request(&project, json!({"web":{}}));
+    let options = || CompileOptions {
+        request: &bytes,
+        profiles: &[],
+        managed_values: &empty,
+    };
+    let inputs = compile_routed(options(), &permit).unwrap();
+    assert_eq!(inputs.route, route(&project).unwrap());
+    assert!(inputs.route.is_some());
+    assert_eq!(
+        review_routed(&bytes, &[], &permit)
+            .unwrap()
+            .review_identity(),
+        inputs.review_identity()
+    );
+    // Without the permit the same project refuses, as before.
+    refusal(compile(options()), "native_graph_subset");
+    // A permit does not widen the shape, and an unrouted project has no route.
+    for extra in [
+        json!({"oauth":{"enabled":true}}),
+        json!({"open":{"prefer":"dev"}}),
+        json!({"routes":{"http":{"web":{"hostname":"web"}}}}),
+    ] {
+        let other = request(&routed(extra), json!({"web":{}}));
+        refusal(
+            compile_routed(
+                CompileOptions {
+                    request: &other,
+                    profiles: &[],
+                    managed_values: &empty,
+                },
+                &permit,
+            ),
+            "native_graph_subset",
+        );
+    }
+    let unrouted = request(&basic(), json!({"web":{}}));
+    assert!(
+        compile_routed(
+            CompileOptions {
+                request: &unrouted,
+                profiles: &[],
+                managed_values: &empty,
+            },
+            &permit,
+        )
+        .unwrap()
+        .route
+        .is_none()
+    );
+}

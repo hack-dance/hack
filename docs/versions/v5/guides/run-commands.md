@@ -14,8 +14,9 @@ hack run web node --version
 hack host exec --scope web -- node --version
 ```
 
-Replace `web` and the command with your project's actual service and tool. The
-three examples report the installed Node version in three execution contexts; they
+Replace `web` and the command with your project's actual service and tool.
+`hack host exec` also accepts `--service web`, the name `hack env` commands use
+for the same scope. The three examples report the installed Node version in three execution contexts; they
 install nothing. The host path needs Node on the host.
 
 Hack options go before the command tail. After the service name or `--`, everything

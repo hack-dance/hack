@@ -124,6 +124,7 @@ import {
   parseEnvConfigSelection,
   readProjectDefaultEnvConfig,
 } from "./project.ts";
+import { ProjectEnvValueDecryptError } from "./project-env-decrypt-error.ts";
 import {
   decryptProjectEnvValueV2,
   encryptProjectEnvValueV2,
@@ -2014,6 +2015,17 @@ export async function resolveProjectEnvValue(opts: {
   readonly serviceNames: readonly string[];
   readonly scope?: string;
   readonly key: string;
+  /**
+   * Called when the winning entry is an external reference, to get its
+   * value. Only this one key's reference is ever passed, so another
+   * variable's unavailable reference cannot block this read. Without it, a
+   * reference is refused by name.
+   */
+  readonly resolveReference?: (entry: {
+    readonly key: string;
+    readonly provider: string;
+    readonly reference: string;
+  }) => Promise<string>;
 }): Promise<{ readonly value: string | null } | null> {
   const layers = await readProjectEnvLayers(opts);
   if (!layers) {
@@ -2045,12 +2057,17 @@ export async function resolveProjectEnvValue(opts: {
     return { value: null };
   }
   if (isProjectEnvReferenceValue(entry.value)) {
-    throw new ProjectEnvSourceUnavailableError([
-      {
+    const provider = projectEnvReferenceProvider(entry.value);
+    if (!opts.resolveReference) {
+      throw new ProjectEnvSourceUnavailableError([{ key: opts.key, provider }]);
+    }
+    return {
+      value: await opts.resolveReference({
         key: opts.key,
-        provider: projectEnvReferenceProvider(entry.value),
-      },
-    ]);
+        provider,
+        reference: entry.value.ref,
+      }),
+    };
   }
   const keyText = isProjectEnvSecretValue(entry.value)
     ? await resolveProjectEnvKey({
@@ -3919,7 +3936,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this version of Hack does not resolve external references yet. To run now, override each with a local value: hack env set --local <KEY>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and in this version only \`hack env get <KEY>\` resolves one; this command does not yet. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }
@@ -4342,7 +4359,17 @@ export type ProjectEnvLayerChange = {
   readonly scope: string;
   readonly key: string;
 } & (
-  | { readonly op: "set"; readonly value: string; readonly secret: boolean }
+  | {
+      readonly op: "set";
+      readonly value: string;
+      readonly secret: boolean;
+      /**
+       * `value` is an external reference to store as `{ ref }`, not a value.
+       * Never together with `secret`: a reference is not encrypted and needs
+       * no key.
+       */
+      readonly reference?: boolean;
+    }
   | { readonly op: "unset" }
 );
 
@@ -4402,6 +4429,45 @@ export async function setProjectEnvValue(
         key: opts.key,
         value: opts.value,
         secret: opts.secret,
+      },
+    ],
+  });
+  return { ...result, scope, local: opts.local === true };
+}
+
+/** Whether `reference` has the stored shape `<provider>:<rest>`. Syntax only. */
+export function isProjectEnvReference(reference: string): boolean {
+  return isProjectEnvReferenceText(reference);
+}
+
+/**
+ * Store an external reference for a variable, replacing whatever the layer
+ * held for it. It checks the stored shape only: no provider is contacted, no
+ * project key is read or created, and the reference is written as given.
+ */
+export async function setProjectEnvReference(
+  opts: ProjectEnvLayerTarget & {
+    readonly scope: string;
+    readonly key: string;
+    readonly reference: string;
+  }
+): Promise<ProjectEnvMutationResult> {
+  if (!isProjectEnvReferenceText(opts.reference)) {
+    throw new ClosedCliError(
+      "Refusing to store this external reference: it must be <provider>:<reference> on one printable line of at most 1,024 bytes. Nothing was written."
+    );
+  }
+  const scope = assertValidProjectEnvScopeName({ scopeName: opts.scope });
+  const result = await mutateProjectEnvLayer({
+    ...opts,
+    changes: [
+      {
+        op: "set",
+        scope,
+        key: opts.key,
+        value: opts.reference,
+        secret: false,
+        reference: true,
       },
     ],
   });
@@ -4634,7 +4700,13 @@ function applyProjectEnvLayerChange(opts: {
 }): boolean {
   const { values, change } = opts;
   const entries = { ...values[change.scope] };
-  if (change.op === "set") {
+  if (change.op === "set" && change.reference === true) {
+    const previous = entries[change.key] ?? null;
+    if (isProjectEnvReferenceValue(previous) && previous.ref === change.value) {
+      return false;
+    }
+    entries[change.key] = { ref: change.value };
+  } else if (change.op === "set") {
     entries[change.key] =
       change.secret && opts.keyText !== null
         ? stableProjectEnvSecretValue({
@@ -5087,7 +5159,7 @@ function projectEnvSetKeyRefusal(
 ): ProjectEnvKeyRefusalError {
   if (reason === "key_env_only") {
     return new ProjectEnvKeyRefusalError(
-      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. Store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry; nothing was written.`
+      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. To use that key for this run, retry with --key-env ${PROJECT_ENV_SECRET_KEY_ENV}; to keep it, store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry. Nothing was written.`
     );
   }
   return new ProjectEnvKeyRefusalError(
@@ -7428,7 +7500,7 @@ function encryptProjectEnvValue(opts: {
 }
 
 function invalidSecureEnvValueError(): Error {
-  return new Error("Invalid secure env value.");
+  return new ProjectEnvValueDecryptError();
 }
 
 /**

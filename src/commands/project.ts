@@ -502,6 +502,7 @@ import {
   resolveUseLoki,
   runLokiSnapshotWithFallback,
 } from "../lib/logs.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
 import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
@@ -1102,13 +1103,19 @@ const optLogTimestamps = defineOption({
   description: "Include Engine timestamps in native followed logs",
 } as const);
 
+const optLogsFollow = defineOption({
+  ...optFollow,
+  description:
+    "Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given",
+} as const);
+
 const logsOptions = [
   optLogTimestamps,
   optPath,
   optProject,
   optBranch,
   optExpectComposeProject,
-  optFollow,
+  optLogsFollow,
   optNoFollow,
   optTail,
   optPretty,
@@ -5893,18 +5900,19 @@ export function initNextSteps(opts: {
   readonly autoCommand: string;
   readonly routing: string;
 } {
+  const command = opts.command ?? currentLauncherCommand;
   if (opts.backend === "native") {
-    const up = "HACK_NATIVE_SHARED_SOURCE=1 hack up";
+    const up = `HACK_NATIVE_SHARED_SOURCE=1 ${command(["up"])}`;
+    const open = command(["open"]);
     return {
       commands: [
         `${up}   (foreground; keep it running)`,
-        "hack open   (from another terminal)",
+        `${open}   (from another terminal)`,
       ],
-      autoCommand: `${up} (foreground; keep it running), then hack open from another terminal`,
-      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
+      autoCommand: `${up} (foreground; keep it running), then ${open} from another terminal`,
+      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with ${command(["doctor"])} --browser-url https://${opts.devHost}.`,
     };
   }
-  const command = opts.command ?? currentLauncherCommand;
   return {
     commands: [command(["up"]), command(["open"])],
     autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,
@@ -16651,7 +16659,7 @@ async function handleNativeLogs({
   const service = args.positionals.service;
   const tail = args.options.tail ?? 200;
   assertNativeLogFlags(args.options);
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const scope = {
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -16813,7 +16821,7 @@ async function handleLogs({
         : parseCsvList(args.options.profile),
     service: args.positionals.service,
     json: args.options.json,
-    follow: !args.options.noFollow,
+    follow: resolveLogsFollow(args.options),
     tail: args.options.tail,
     since: args.options.since,
     timestamps: args.options.timestamps,
@@ -16839,7 +16847,7 @@ async function handleLogs({
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const tail = args.options.tail ?? 200;
   const service = args.positionals.service;
   const native = resolveNativeRuntimeSelection();

@@ -237,19 +237,37 @@ values:
   It resolves that one variable only, so another variable's reference that
   cannot be supplied does not stop it. See
   [1Password references](#1password-references) for how.
+- `hack env exec`, `hack env shell`, `hack host exec` and `hack host shell`
+  resolve the references of the one target they run for (`global`, or the
+  service named with `--service`, for the host or for Compose) and hand the
+  values to the command they start, in its environment and nowhere else.
+  - Only that target's winning entries count. A reference another service
+    holds is not resolved and does not stop the command.
+  - In a project that holds a reference, these commands also open only their
+    own target's encrypted values. An encrypted value of another service that
+    cannot be opened (a wrong or missing key for it) no longer stops them. In
+    a project with no reference they still check every value first, as before.
+  - Every reference is resolved before the command starts. If one cannot be
+    supplied, the command is not started at all.
+  - The same reference under two names is read once. References are read one
+    at a time, so approval prompts do not pile up.
+  - A reference may not supply a variable whose name starts with `DOCKER_`,
+    `COMPOSE_`, `BUILDKIT_`, `BUILDX_` or `HACK_`. Those are settings for the
+    tools, not values for your program, and the command refuses before it
+    contacts a provider. `hack env get` of such a variable still works.
 - **Every other command records references but does not resolve them yet.** A
   command that loads the project's env values stops with
   `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
-  variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
-  `hack env exec`, `hack env materialize` and host commands.
+  variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs` and
+  `hack env materialize`.
   It stops before it reads the project key or hands any value to a process.
   That is the whole guarantee in this version. In addition, on the Compose
   engine, `up`, `restart`, `run` and `exec` check for a reference as soon as
   they know which env they will use, before they write generated Compose files,
   update the git exclude file or start anything. Steps that come before that
   point still happen: prerequisite checks, and for a `--branch` instance the
-  record of when the branch was last used. The native engine, `down`, `logs`
-  and host commands have no early check. Unattended start does not start such
+  record of when the branch was last used. The native engine, `down` and
+  `logs` have no early check. Unattended start does not start such
   a project. The message names each variable and its
   provider, never the reference. To run now, give the variable a value on this
   machine with `hack env set --local KEY`; the machine-local value wins and the

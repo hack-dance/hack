@@ -236,7 +236,12 @@ mod tests {
     use super::*;
     #[test]
     fn already_reaped_leader_loses_signal_authority() {
-        let mut job = Job::start(vec!["/bin/true".into()], vec![], "/".into(), vec![]);
+        let true_bin = if std::path::Path::new("/bin/true").exists() {
+            "/bin/true"
+        } else {
+            "/usr/bin/true"
+        };
+        let mut job = Job::start(vec![true_bin.into()], vec![], "/".into(), vec![]);
         job.leader.as_mut().unwrap().wait().unwrap();
         job.refresh();
         assert_eq!(job.inspect(), Response::Unknown {});

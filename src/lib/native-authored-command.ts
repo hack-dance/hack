@@ -759,6 +759,12 @@ function commandFailure(options: {
     if (lost) {
       throw lost;
     }
+    if (options.error instanceof NativeAuthoredLeaseReleaseRefusedError) {
+      throw new HackCliError({
+        code: "E_LIFECYCLE_FAILED",
+        message: NATIVE_AUTHORED_LEASE_RELEASE_REFUSED,
+      });
+    }
     if (isNativeAuthoredEndedBootRefusal(options.error)) {
       // HACK-2715 review round 2 (M1): plain `hack down` sends a still-running
       // owner its stop before it reports this refusal; the stop needs no pool.
@@ -1102,13 +1108,23 @@ async function releaseLeftoverLeases(input: LifecycleInput): Promise<boolean> {
     if (input.signal.aborted) {
       throw error;
     }
-    throw new HackCliError({
-      code: "E_LIFECYCLE_FAILED",
-      message:
-        "The native HTTPS lease an earlier run of this project left recorded could not be released; its record is kept and nothing else is retained. Make sure the native runtime is running, then run hack down again.",
-    });
+    throw new NativeAuthoredLeaseReleaseRefusedError();
   }
   return true;
+}
+
+const NATIVE_AUTHORED_LEASE_RELEASE_REFUSED =
+  "The native HTTPS lease an earlier run of this project left recorded could not be released; its record is kept and nothing else is retained. Make sure the native runtime is running, then run hack down again.";
+
+/**
+ * `hack down` found only a recorded HTTPS lease and could not release it
+ * (HACK-2959). A class of its own so the stop and recovery catch-all, which
+ * replaces every other error with its generic text, reports this one as it is.
+ */
+class NativeAuthoredLeaseReleaseRefusedError extends Error {
+  constructor() {
+    super(NATIVE_AUTHORED_LEASE_RELEASE_REFUSED);
+  }
 }
 
 async function runStop(input: LifecycleInput): Promise<number> {

@@ -149,6 +149,7 @@ const MACHINE_AREAS = {
   "caddy local ca": "certificates",
   "local ca trust": "certificates",
   "host tls trust": "certificates",
+  "host ca bundle": "certificates",
   "superseded caddy roots": "certificates",
   "native runtime setup": "native",
   "native https owner": "native",

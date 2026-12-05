@@ -2299,6 +2299,7 @@ async function prepareProjectReferenceDelivery(opts: {
     envName: opts.envName,
     serviceNames: await readComposeServiceNames(opts.project.composeFile),
     runsHostCommands: Object.keys(opts.cfg.lifecycle ?? {}).length > 0,
+    unattended: process.env.HACK_AUTOSTART_LOGIN === "1",
     warn: (message) => logger.warn({ message }),
   });
 }

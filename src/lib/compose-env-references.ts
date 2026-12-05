@@ -8,6 +8,7 @@ import {
   isProjectEnvControlName,
   type ProjectEnvExternalEntries,
   type ProjectEnvResolvedConfig,
+  ProjectEnvSourceUnavailableError,
   resolveProjectEnvConfig,
   resolveProjectEnvExternalEntries,
 } from "./project-env-config.ts";
@@ -255,6 +256,8 @@ export async function prepareComposeReferenceDelivery(opts: {
   readonly serviceNames: readonly string[];
   /** The project configures lifecycle commands or shared host helpers. */
   readonly runsHostCommands: boolean;
+  /** An unattended start (login autostart): refuse instead of resolving. */
+  readonly unattended: boolean;
   readonly warn: (message: string) => void;
 }): Promise<void> {
   const entries = await resolveProjectEnvExternalEntries({
@@ -277,13 +280,24 @@ export async function prepareComposeReferenceDelivery(opts: {
   ).sort((left, right) => left.localeCompare(right));
   if (opts.runsHostCommands && hostNames.length > 0) {
     opts.warn(
-      `Lifecycle commands and other host processes of this project do not receive external secret references yet: ${hostNames.join(", ")} ${hostNames.length === 1 ? "is" : "are"} left out of their environment. Services receive ${hostNames.length === 1 ? "it" : "them"}.`
+      `Lifecycle commands and other host processes of this project do not receive external secret references yet: ${hostNames.join(", ")} ${hostNames.length === 1 ? "is" : "are"} left out of their environment.`
     );
   }
   if (names.length === 0) {
     return;
   }
   assertReferencesAreNotSettings(names);
+  if (opts.unattended) {
+    // Nobody is there to approve a provider prompt, so none is started.
+    const pairs = new Map<string, { key: string; provider: string }>();
+    for (const map of Object.values(references)) {
+      for (const [key, reference] of Object.entries(map)) {
+        const provider = providerOf(reference);
+        pairs.set(`${key}\u0000${provider}`, { key, provider });
+      }
+    }
+    throw new ProjectEnvSourceUnavailableError([...pairs.values()]);
+  }
   await assertComposeFilesDoNotUseReferences({ ...opts, names });
   const distinct = new Map<
     string,

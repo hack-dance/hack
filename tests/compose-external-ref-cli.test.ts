@@ -135,7 +135,10 @@ async function opCalls(): Promise<number> {
   return text.split("\n").filter((line) => line === "call").length;
 }
 
-async function hack(args: readonly string[]) {
+async function hack(
+  args: readonly string[],
+  extraEnv: Readonly<Record<string, string>> = {}
+) {
   const child = Bun.spawn([process.execPath, CLI, ...args], {
     cwd: project,
     env: privateCliEnv({
@@ -148,6 +151,7 @@ async function hack(args: readonly string[]) {
         HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
         HACK_OP_PATH: op,
         NO_COLOR: "1",
+        ...extraEnv,
       },
     }),
     stdin: "ignore",
@@ -385,6 +389,21 @@ test.each(["DOCKER_HOST", "COMPOSE_PROJECT_NAME", "HTTPS_PROXY"])(
     expect(await opCalls()).toBe(0);
     expect(await dockerEnv("up")).toEqual([]);
     expect(await dockerEnv("down")).toEqual([]);
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "an unattended start starts no provider and no service",
+  async () => {
+    await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
+    const up = await hack(["up", "--detach", "--json"], {
+      HACK_AUTOSTART_LOGIN: "1",
+    });
+    expect(up.code).not.toBe(0);
+    expect(await opCalls()).toBe(0);
+    expect(await dockerEnv("up")).toEqual([]);
+    expect(up.all).not.toContain(VAULT_WORD);
   },
   TIMEOUT_MS
 );

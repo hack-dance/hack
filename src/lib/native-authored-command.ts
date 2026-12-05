@@ -37,6 +37,7 @@ import {
 import {
   exitNativeAuthoredOwnerLost,
   exitNativeAuthoredPoolEnded,
+  NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   releasePendingRouteLeases,
   serveNativeAuthoredProject,
@@ -94,6 +95,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -371,7 +373,31 @@ export function nativeAuthoredStartStartedNothing(
   return error.outcome === "not-started";
 }
 
+/**
+ * HACK-2972: the exit of a foreground `up` or `restart` whose run was stopped
+ * because the shared HTTPS owner ended under it, or undefined for any other
+ * failure. The run had started, so this is not a startup refusal: one line on
+ * stderr says what ended and what to do, as for a lost graph owner, and the
+ * command exits 1. No coded error is thrown, so nothing else is printed (no
+ * second copy, and no stack with `HACK_DEBUG=1`).
+ */
+export function nativeAuthoredHttpsOwnerEndedExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredHttpsOwnerEndedError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
 function startupFailure(error: unknown): number {
+  // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
+  return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
+}
+
+function startupRefusal(error: unknown): number {
   if (error instanceof NativeAuthoredProjectStartError) {
     const canceledNote = error.canceled
       ? CANCELED_STARTUP_NOTES[error.outcome]
@@ -391,27 +417,42 @@ function startupFailure(error: unknown): number {
     if (error.nativeCode === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
       throw new NativeAuthoredAttemptLimitError();
     }
-    let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-    if (error.nativeCode === "native_graph_subset") {
-      code = "E_NATIVE_PROJECT_UNSUPPORTED";
-    } else if (error.environmentName) {
-      code = error.environmentName.code;
-    }
-    throw new HackCliError({
-      code,
-      message: error.message,
-      detail: {
-        outcome: error.outcome,
-        canceled: error.canceled,
-        stage: error.stage,
-        ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
-        ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
-      },
-    });
+    throw nativeAuthoredStartRefusal(error);
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
     message: "Native authored startup selection is invalid; values omitted.",
+  });
+}
+
+/**
+ * The closed CLI error of a failed start that no more specific report covers.
+ * Its `detail` is what `hack up --json` prints as `error.detail`. For a subset
+ * refusal whose cause this frontend could name (HACK-2963) it also carries
+ * `unsupported`, the list `hack config validate --json` gives in
+ * `native_start.unsupported`, and `reasons`, one fixed sentence per cause;
+ * both are absent when no cause is known. Pure.
+ */
+export function nativeAuthoredStartRefusal(
+  error: NativeAuthoredProjectStartError
+): HackCliError {
+  let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
+  if (error.nativeCode === "native_graph_subset") {
+    code = "E_NATIVE_PROJECT_UNSUPPORTED";
+  } else if (error.environmentName) {
+    code = error.environmentName.code;
+  }
+  return new HackCliError({
+    code,
+    message: error.message,
+    detail: {
+      outcome: error.outcome,
+      canceled: error.canceled,
+      stage: error.stage,
+      ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
+      ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
+      ...nativeStartRefusalDetail(error.subsetRefusals),
+    },
   });
 }
 

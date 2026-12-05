@@ -31,6 +31,12 @@ import {
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { NativeEnvironmentNameError } from "../src/lib/native-environment-name-error.ts";
 import { refuseUnsupportedNativeUpOptions } from "../src/lib/native-up-refusals.ts";
+import {
+  authoredFormRefusalCode,
+  NATIVE_AUTHORED_UNSUPPORTED,
+  refusedOnMacosAs,
+  unsupportedEverywhere,
+} from "./helpers/native-authored-platform.ts";
 import { withOwnedProcessListeners } from "./helpers/owned-process-listeners.ts";
 
 const roots: string[] = [];
@@ -87,10 +93,7 @@ test.each([
 const unsupported: readonly Partial<NativeComposeCommandOptions>[] = [
   { operation: "restart", services: ["web"] },
   { operation: "restart", detach: true },
-  // HACK-2927: macOS runs `restart --json` as a detached restart.
-  ...(process.platform === "darwin"
-    ? []
-    : [{ operation: "restart" as const, json: true }]),
+  // `restart --json` is supported on macOS (HACK-2927); see its own case below.
   { operation: "restart", recover: true },
   { operation: "restart", unsupportedOptions: true },
   { operation: "restart", service: "web" },
@@ -165,16 +168,97 @@ test.each([
   }).catch((error: unknown) => error);
   // Where authored foreground starts are supported, a detached start gets the
   // image project's one-line E_USAGE refusal instead of the generic one.
+  // HACK-2950: both helpers check the row against macOS's form checks too.
   const detachedStart =
-    process.platform === "darwin" &&
     options.detach === true &&
     ["up", "restart"].includes(options.operation ?? "up");
   expect(result).toBeInstanceOf(HackCliError);
   expect(result).toHaveProperty(
     "code",
-    detachedStart ? "E_USAGE" : "E_NATIVE_PROJECT_UNSUPPORTED"
+    detachedStart
+      ? refusedOnMacosAs(options, "E_USAGE")
+      : unsupportedEverywhere(options)
   );
   expect(calls).toBe(0);
+  expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+});
+
+/**
+ * Runs `body` with `process.platform` reading as `platform`, so the
+ * dispatch's own platform gates can be exercised from either host. Only the
+ * form checks run before the first await in these cases.
+ */
+async function onPlatform<T>(
+  platform: NodeJS.Platform,
+  body: () => Promise<T>
+): Promise<T> {
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  if (!original) {
+    throw new Error("process.platform has no property descriptor");
+  }
+  Object.defineProperty(process, "platform", {
+    ...original,
+    value: platform,
+  });
+  try {
+    return await body();
+  } finally {
+    Object.defineProperty(process, "platform", original);
+  }
+}
+
+test("HACK-2950: restart --json passes macOS's form checks; only the platform gate refuses it elsewhere", async () => {
+  const form = { operation: "restart", json: true } as const;
+  expect(authoredFormRefusalCode(form, "darwin")).toBeNull();
+  expect(authoredFormRefusalCode(form, "linux")).toBe(
+    NATIVE_AUTHORED_UNSUPPORTED
+  );
+  for (const platform of ["darwin", "linux"] as const) {
+    const selected = await fixture();
+    const absent = join(selected.root, "absent");
+    const result = await onPlatform(platform, () =>
+      tryNativeAuthoredCommand({
+        ...selected,
+        // The detached restart resolves this root first, so on "darwin" the
+        // request stops there, past the form checks and before any launch.
+        selected: { ...selected.selected, projectRoot: absent },
+        options: { ...selected.options, ...form },
+        serve: () => Promise.reject(new Error("Must not start")),
+        stop: () => Promise.reject(new Error("Must not stop")),
+      }).catch((error: unknown) => error)
+    );
+    if (platform === "darwin") {
+      expect(result).not.toBeInstanceOf(HackCliError);
+      expect(result).toHaveProperty("code", "ENOENT");
+    } else {
+      expect(result).toHaveProperty("code", NATIVE_AUTHORED_UNSUPPORTED);
+    }
+    expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
+  }
+});
+
+test.each([
+  ...unsupported,
+])("HACK-2950: dispatch on darwin refuses %j exactly as its form checks do", async (options) => {
+  const selected = await fixture();
+  const result = await onPlatform("darwin", () =>
+    tryNativeAuthoredCommand({
+      ...selected,
+      selected: {
+        ...selected.selected,
+        projectRoot: join(selected.root, "absent"),
+      },
+      options: { ...selected.options, ...options },
+      env: { HACK_RUNTIME_BACKEND: "native" },
+      serve: () => Promise.reject(new Error("Must not start")),
+      stop: () => Promise.reject(new Error("Must not stop")),
+    }).catch((error: unknown) => error)
+  );
+  expect(result).toBeInstanceOf(HackCliError);
+  expect(result).toHaveProperty(
+    "code",
+    authoredFormRefusalCode(options, "darwin")
+  );
   expect(await readdir(join(selected.root, ".hack"))).toEqual([]);
 });
 

@@ -43,6 +43,7 @@ import {
 } from "../src/lib/native-authored-command.ts";
 import type { NativeComposeCommandOptions } from "../src/lib/native-compose-command.ts";
 import { captureCompletedJobFixtureCommand } from "./e2e/scenarios/native-compose-adoption-job-worktrees.ts";
+import { unsupportedEverywhere } from "./helpers/native-authored-platform.ts";
 
 const roots: string[] = [];
 let uncertain = false;
@@ -254,7 +255,15 @@ test.each<Partial<NativeComposeCommandOptions>>([
         throw new Error("Must not invoke");
       },
     })
-  ).rejects.toMatchObject({ code: "E_NATIVE_PROJECT_UNSUPPORTED" });
+  ).rejects.toMatchObject({
+    // HACK-2950: refused by macOS's form checks too, not only the platform gate.
+    code: unsupportedEverywhere({
+      operation: "run",
+      service: "web",
+      command,
+      ...extra,
+    }),
+  });
   expect(calls).toBe(0);
 });
 test("finite authored run preserves literal argv, binary streams and nonzero exit through the saved owner", async () =>

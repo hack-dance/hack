@@ -1206,3 +1206,60 @@ test("HACK-1312: nothing-to-recover selects only a scope that retains no recover
   }
   expect(await nothingToRecover(opts)).toBe(true);
 });
+
+test("HACK-2908: a run's HTTPS lease identity is recorded once, privately, and cleared only on request", async () => {
+  const opts = await fixture();
+  const run = "a".repeat(32);
+  const identity = {
+    version: 1 as const,
+    ownerGeneration: "1".repeat(32),
+    leaseId: "2".repeat(32),
+    owner: "f".repeat(32),
+    run,
+    attempt: "3".repeat(32),
+    namespace: "b".repeat(64),
+    planId: "4".repeat(64),
+  };
+  const recorded = async () => {
+    const found: string[] = [];
+    for (const name of await readdir(join(opts.projectDir, ".internal"), {
+      recursive: true,
+    })) {
+      if (name.endsWith(".https-lease.json")) {
+        found.push(join(opts.projectDir, ".internal", name));
+      }
+    }
+    return found;
+  };
+  await admit(opts, async (admission) => {
+    await admission.httpsLease.record(run, identity);
+    // The same identity again is accepted; a different one for the run refuses.
+    await admission.httpsLease.record(run, identity);
+    await expect(
+      admission.httpsLease.record(run, { ...identity, leaseId: "5".repeat(32) })
+    ).rejects.toThrow("unsafe");
+    // An identity of another run, or a malformed one, never reaches the file.
+    await expect(
+      admission.httpsLease.record("9".repeat(32), identity)
+    ).rejects.toThrow("unsafe");
+    await expect(
+      admission.httpsLease.record(run, { ...identity, planId: "short" })
+    ).rejects.toThrow("unsafe");
+  });
+  const [path] = await recorded();
+  if (!path) {
+    throw new Error("test requires the recorded lease");
+  }
+  expect((await stat(path)).mode & 0o777).toBe(0o600);
+  expect(JSON.parse(await Bun.file(path).text())).toEqual({
+    version: 1,
+    kind: "native-authored-https-lease",
+    identity,
+  });
+  // The record outlives the admission that wrote it, for a later recovery.
+  await admit(opts, async (admission) => {
+    await admission.httpsLease.clear(run);
+    await admission.httpsLease.clear(run);
+  });
+  expect(await recorded()).toEqual([]);
+});

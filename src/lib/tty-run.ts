@@ -9,6 +9,7 @@ import {
   isCurrentSupervisorReady,
   TTY_SUPERVISOR_ARGUMENT,
   TTY_SUPERVISOR_START_REFUSED,
+  TTY_SUPERVISOR_START_UNCONFIRMED,
 } from "./tty-supervisor.ts";
 
 /** How long the supervisor has to answer a start request. */
@@ -98,7 +99,7 @@ export async function runWithTerminalGroup(opts: {
         } else {
           // Another version of Hack answered: it would not apply the
           // command's environment the way this one expects.
-          failStartup();
+          failStartup(TTY_SUPERVISOR_START_REFUSED);
         }
       } else if (
         message.kind === "cancel" &&
@@ -171,22 +172,29 @@ export async function runWithTerminalGroup(opts: {
         hackReexec: options.hackReexec === true,
       });
     } catch {
-      failStartup();
+      // The request may or may not have reached the supervisor.
+      failStartup(TTY_SUPERVISOR_START_UNCONFIRMED);
       return;
     }
-    // The supervisor answers a start request at once, with the command's
-    // pid or with its failure. Silence means the request was lost.
-    startAcknowledgement = setTimeout(failStartup, START_ACKNOWLEDGEMENT_MS);
+    // The supervisor normally answers a start request at once, with the
+    // command's pid or with its failure. Silence does not prove the command
+    // never started: the supervisor can start it and be held up before it
+    // reports. So this failure says "not confirmed", never "not started".
+    startAcknowledgement = setTimeout(
+      () => failStartup(TTY_SUPERVISOR_START_UNCONFIRMED),
+      START_ACKNOWLEDGEMENT_MS
+    );
   }
   /**
-   * The command could not be started for a reason of Hack's own. End the
-   * supervisor and everything in its group, restore the terminal, exit 1.
+   * The command's start failed, or could not be confirmed, for a reason of
+   * Hack's own. Say which, end the supervisor and everything in its group,
+   * restore the terminal, exit 1.
    */
-  function failStartup(): void {
+  function failStartup(message: string): void {
     if (cancellationCode !== null) {
       return;
     }
-    process.stderr.write(`${TTY_SUPERVISOR_START_REFUSED}\n`);
+    process.stderr.write(`${message}\n`);
     cancel("SIGTERM", 1, true);
     if (!ready) {
       child.kill("SIGKILL");

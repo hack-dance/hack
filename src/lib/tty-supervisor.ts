@@ -30,7 +30,19 @@ export function isCurrentSupervisorReady(message: unknown): boolean {
   );
 }
 
-/** Fixed text for a start message this supervisor cannot act on. */
+/**
+ * Fixed text for a start that could not be confirmed: the request could not
+ * be sent, or the supervisor did not answer it in time. The command may have
+ * started before Hack stopped it, so this never says that nothing ran.
+ */
+export const TTY_SUPERVISOR_START_UNCONFIRMED =
+  "Hack could not confirm that the command started, and has stopped it. It may have run for a moment. Check what it did before you run it again.";
+
+/**
+ * Fixed text for a start that certainly did not happen: the other side is
+ * another version of Hack, or the start request was one this supervisor
+ * cannot act on.
+ */
 export const TTY_SUPERVISOR_START_REFUSED =
   "Hack could not start the command: the start request did not match this version of Hack. If Hack was being updated, run the command again. Nothing was started.";
 

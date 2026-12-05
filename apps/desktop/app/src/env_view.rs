@@ -1612,7 +1612,12 @@ mod tests {
                 a.config.set_root_for_test(&root.join("elsewhere"));
                 a.review_config_draft(&root, cx);
                 assert_eq!(a.tab, crate::config_view::TAB);
-                assert_eq!(a.config_root(), Some(root));
+                assert_eq!(a.config_root(), Some(root.clone()));
+                // Same checkout, but a Compose file viewed from Files.
+                a.config
+                    .set_viewing_for_test(&root.join(".hack/docker-compose.yml"));
+                a.review_config_draft(&root, cx);
+                assert!(!a.config.is_viewing());
             });
         });
     }

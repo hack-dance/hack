@@ -1147,6 +1147,13 @@ impl HackApp {
                     ..self.config.selection.clone()
                 });
             self.select_config_target(choice, cx);
+        } else if self.config.viewing.is_some() {
+            // A file opened read-only from Files is on screen: go back to
+            // the config, which reuses the patched draft.
+            self.config.viewing = None;
+            self.config.viewing_reads = None;
+            self.config.editor = None;
+            self.open_config(cx);
         }
         cx.notify();
     }
@@ -3156,6 +3163,16 @@ impl ConfigPane {
     /// Config shows this checkout.
     pub(crate) fn set_root_for_test(&mut self, root: &Path) {
         self.selection.root = root.to_path_buf();
+    }
+
+    /// A file opened read-only from Files is on screen.
+    pub(crate) fn set_viewing_for_test(&mut self, file: &Path) {
+        self.viewing = Some(file.to_path_buf());
+        self.file = file.to_path_buf();
+    }
+
+    pub(crate) fn is_viewing(&self) -> bool {
+        self.viewing.is_some()
     }
 
     /// A CLI check of the draft is queued or running.

@@ -2561,36 +2561,23 @@ identity, which the model does not represent. Nothing here ran on a real VM.
 
 `native-route-lease/RouteLease.tla` (HACK-2908) bounds the frontend of one routed
 native-format run, after its graph owner published the route and reported ready
-(`native-route-publication`). `Record` is `admission.httpsLease.record`, called
-from the lease request's `onIntent` in
-`src/backends/native-authored-route-https.ts`; `Request` is
-`acquireNativeHttpsLease` delivering the request; `Grant` is the shared owner
-admitting it after `verifyNativeHttpsLeaseGraph` saw the ready run through
-`graph native inspect`. `Announce` is `publishAuthoredReady`, which the start
-calls only after `routeHttps.acquire` returned with the host answering.
-`FrontLost` is the frontend process being killed. `Remove` is the run proven
-removed (`confirmRemoved`, or the recovery's `inspect`). `Release` is
-`releaseAfterCleanup` in the frontend's `beforeRetire`, or
-`recoverNativeHttpsLease` by the recorded identity in
-`native-authored-project-recovery.ts`; `Clear` is the record's removal after
-that; `Retire` is `admission.retire` or the recovery's `retireAdmission`.
+(`native-route-publication`): the lease identity is recorded before the request,
+the lease is held before ready and released only after removal, and the
+frontend's records retire only after the release. A refused release (HACK-2959)
+is modelled too: the frontend keeps only the lease record (`KeepLease`), and
+`hack down` with nothing else retained (`DownRelease`) or the next start
+(`StartRelease`) releases by that record; a refused `hack down` (`DownRefused`)
+keeps the record so the step can be tried again.
 
-The positive configuration explores 34 states and checks `TypeOK`,
-`NoReadyWithoutLease`, `NoReleaseBeforeRemoval`, `NoStrandedLease` (a lease
-whose frontend is gone is always found again by its record) and
-`NoRetireOverLease`. `negative.cfg` lets the request precede the record and
-must violate `NoStrandedLease` at `FrontLost`. `ready-without-lease.cfg` must
-violate `NoReadyWithoutLease` at `Announce`; `release-before-removal.cfg` must
-violate `NoReleaseBeforeRemoval` at `Release`; `retire-over-lease.cfg` must
-violate `NoRetireOverLease` at `Retire`. `settlement-reachable.cfg` must reach
-a complete settlement.
+![Route lease state chart](../../../docs/diagrams/native-route-lease.png)
+[SVG](../../../docs/diagrams/native-route-lease.svg) ·
+[Source](../../../docs/diagrams/native-route-lease.mmd)
 
-Outside the model: the shared owner's own lifetime and other projects' leases
-(see `shared-https-lifetime`), and the host check between the grant and ready.
-A refused release is not modelled: the frontend then retires its other records
-and keeps only the lease record, and the next start in the project releases it
-first (`releasePendingRouteLeases`), so `NoRetireOverLease` describes the
-ordinary path only while `NoStrandedLease` still holds. A pool boot that ended under the run is
-not modelled: the recovery's release then archives the earlier boot's shared
-owner, and the runtime's archive proves a native-format run from its own
-`removed` journal (`verify_removed_ended_boot`). Nothing here ran on a real VM.
+The positive configuration explores 106 states and checks `TypeOK`,
+`NoReadyWithoutLease`, `NoReleaseBeforeRemoval`, `NoStrandedLease`,
+`NoRetireOverLease` and `LeftoverOnlyAfterRefusal`. Five negative controls each
+break one guard, and two reachability controls reach a complete settlement and
+a `hack down` that settles the lease after an earlier refused one.
+[native-route-lease/COVERAGE.md](native-route-lease/COVERAGE.md) has the source
+mapping, the controls, the regressions, the bounds and what is not modelled.
+Nothing here ran on a real VM.

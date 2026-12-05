@@ -233,7 +233,6 @@ import {
   DEFAULT_NEW_PROJECT_TLD,
   DEFAULT_OAUTH_ALIAS_TLD,
   DEFAULT_PROJECT_TLD,
-  GLOBAL_CADDY_DIR_NAME,
   HACK_PROJECT_DIR_PRIMARY,
   PROJECT_COMPOSE_FILENAME,
   PROJECT_CONFIG_FILENAME,
@@ -494,6 +493,9 @@ import {
 import {
   appendHackHostTrustEnvironment,
   findHackHostTrustBundlePath,
+  findHackLocalCaCertPath,
+  HACK_INTERNAL_CA_CONTAINER_PATH,
+  HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH,
 } from "../lib/local-ca.ts";
 import {
   reportNativeLocalDirectories,
@@ -4488,9 +4490,11 @@ async function resolveRuntimeDevHost(opts: {
   );
 }
 
-const INTERNAL_CA_CONTAINER_DIR = "/etc/hack/ca";
-const INTERNAL_CA_CONTAINER_PATH = `${INTERNAL_CA_CONTAINER_DIR}/caddy-local-authority.crt`;
-const INTERNAL_TRUST_BUNDLE_CONTAINER_PATH = `${INTERNAL_CA_CONTAINER_DIR}/trust-bundle.pem`;
+// Adoption accepts exactly these two mounts on a container `hack up` started
+// (`resolveHackInternalTrustMounts`), so the paths have one definition.
+const INTERNAL_CA_CONTAINER_PATH = HACK_INTERNAL_CA_CONTAINER_PATH;
+const INTERNAL_TRUST_BUNDLE_CONTAINER_PATH =
+  HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH;
 
 type InternalOverrideOptions = Parameters<
   typeof renderInternalComposeOverrideText
@@ -5095,14 +5099,9 @@ async function resolveCoreDnsServer(): Promise<string | null> {
   return (await resolveGlobalIngressAddresses("fresh")).coreDns;
 }
 
-async function resolveCaddyLocalCaPath(): Promise<string | null> {
-  const certPath = resolve(
-    resolveGlobalHackDir(),
-    GLOBAL_CADDY_DIR_NAME,
-    "pki",
-    "caddy-local-authority.crt"
-  );
-  return (await pathExists(certPath)) ? certPath : null;
+/** The one source path adoption accepts for the CA mount (HACK-2982). */
+function resolveCaddyLocalCaPath(): Promise<string | null> {
+  return findHackLocalCaCertPath();
 }
 
 async function resolveBranchDevHost(opts: {

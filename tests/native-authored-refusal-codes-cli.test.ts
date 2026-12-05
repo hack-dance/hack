@@ -2,6 +2,11 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import {
+  type AuthoredForm,
+  supportedOnMacos,
+  unsupportedEverywhere,
+} from "./helpers/native-authored-platform.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 /**
@@ -12,7 +17,9 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
  *   shared option checks before the CLI knows the project is authored, with
  *   the same code image and Compose-file projects get;
  * - `E_NATIVE_PROJECT_UNSUPPORTED`: a well-formed command authored dispatch
- *   does not support yet.
+ *   does not support yet. Off macOS that is every native-engine form, so each
+ *   such row also names its options and is checked against macOS's form
+ *   checks (tests/helpers/native-authored-platform.ts, HACK-2950).
  *
  * Each row runs the source CLI with `--json` against an authored project whose
  * runtime is `/bin/false`, so no form may reach the runtime. The reference
@@ -144,35 +151,120 @@ const usage: readonly (readonly string[])[] = [
   ["restart", "--recover"],
 ];
 
-const unsupported: readonly (readonly string[])[] = [
+/**
+ * HACK-2950: each unsupported row names the options its argv reaches authored
+ * dispatch with, as run here (with `--json` where `withJson` adds it).
+ * `unsupportedEverywhere` checks that macOS's form checks refuse it too: off
+ * macOS every authored native-engine form refuses as unsupported, so this
+ * table alone would pass on Linux for a form macOS supports. Such a form gets
+ * its own case below through `supportedOnMacos`.
+ */
+type UnsupportedRow = {
+  readonly args: readonly string[];
+  readonly form: AuthoredForm;
+};
+const OPTION_ONLY = { unsupportedOptions: true } as const;
+const LOGS_JSON = { operation: "logs", json: true, logFormat: "json" } as const;
+const unsupported: readonly UnsupportedRow[] = [
   // `up SERVICE` passes native setup inspection first, which `/bin/false`
   // cannot answer; tests/native-up-already-running-authored-cli.test.ts pins it.
-  ["down", "--profile", "jobs"],
-  ["down", "--env", "staging"],
-  ["down", "--remove-data"],
-  ["down", "--prune-caches"],
-  ["down", "--yes"],
-  ["down", "--target", "local"],
-  ["down", "--recover", "--profile", "jobs"],
-  ["down", "--recover", "--env", "staging"],
-  ["ps", "--profile", "jobs"],
-  ["logs"],
-  ["logs", "web", "--tail", "5000"],
-  ["exec", "web", "--profile", "jobs", "--", "true"],
-  ["exec", "web", "--env", "staging", "--", "true"],
-  ["exec", "web", "--workdir", "relative", "--", "true"],
-  ["run", "web", "--env", "staging", "--", "true"],
-  ["restart", "web"],
-  ["restart", "--target", "local"],
+  {
+    args: ["down", "--profile", "jobs"],
+    form: { operation: "down", profiles: ["jobs"], json: true },
+  },
+  {
+    args: ["down", "--env", "staging"],
+    form: { operation: "down", overlay: "staging", json: true },
+  },
+  {
+    args: ["down", "--remove-data"],
+    form: { operation: "down", ...OPTION_ONLY, json: true },
+  },
+  {
+    args: ["down", "--prune-caches"],
+    form: { operation: "down", ...OPTION_ONLY, json: true },
+  },
+  {
+    args: ["down", "--yes"],
+    form: { operation: "down", ...OPTION_ONLY, json: true },
+  },
+  {
+    args: ["down", "--target", "local"],
+    form: { operation: "down", ...OPTION_ONLY, json: true },
+  },
+  {
+    args: ["down", "--recover", "--profile", "jobs"],
+    form: { operation: "down", recover: true, profiles: ["jobs"], json: true },
+  },
+  {
+    args: ["down", "--recover", "--env", "staging"],
+    form: { operation: "down", recover: true, overlay: "staging", json: true },
+  },
+  {
+    args: ["ps", "--profile", "jobs"],
+    form: { operation: "ps", profiles: ["jobs"], json: true },
+  },
+  { args: ["logs"], form: LOGS_JSON },
+  {
+    args: ["logs", "web", "--tail", "5000"],
+    form: { ...LOGS_JSON, service: "web", tail: 5000 },
+  },
+  {
+    args: ["exec", "web", "--profile", "jobs", "--", "true"],
+    form: {
+      operation: "exec",
+      service: "web",
+      command: ["true"],
+      profiles: ["jobs"],
+    },
+  },
+  {
+    args: ["exec", "web", "--env", "staging", "--", "true"],
+    form: {
+      operation: "exec",
+      service: "web",
+      command: ["true"],
+      overlay: "staging",
+    },
+  },
+  {
+    args: ["exec", "web", "--workdir", "relative", "--", "true"],
+    form: {
+      operation: "exec",
+      service: "web",
+      command: ["true"],
+      workdir: "relative",
+    },
+  },
+  {
+    args: ["run", "web", "--env", "staging", "--", "true"],
+    form: {
+      operation: "run",
+      service: "web",
+      command: ["true"],
+      overlay: "staging",
+    },
+  },
+  {
+    args: ["restart", "web"],
+    form: { operation: "restart", services: ["web"], json: true },
+  },
+  {
+    args: ["restart", "--target", "local"],
+    form: { operation: "restart", ...OPTION_ONLY, json: true },
+  },
 ];
 
 // Forms whose own `--json` is the refused option.
 const jsonForms = {
   usage: [["exec", "web", "--json", "--", "true"]],
   unsupported: [
-    ["down", "--json"],
-    ["down", "--recover", "--json"],
-  ],
+    { args: ["down", "--json"], form: { operation: "down", json: true } },
+    {
+      args: ["down", "--recover", "--json"],
+      form: { operation: "down", recover: true, json: true },
+    },
+  ] satisfies readonly UnsupportedRow[],
 } as const;
 
 /** `--json`, except for exec and run, where `--json` is itself a refused option. */
@@ -190,12 +282,10 @@ test.each(usage.map((args) => [args.join(" "), args] as const))(
   45_000
 );
 
-test.each(unsupported.map((args) => [args.join(" "), args] as const))(
-  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED",
-  async (_name, args) => {
-    expect(await refusalCode(withJson(args))).toBe(
-      "E_NATIVE_PROJECT_UNSUPPORTED"
-    );
+test.each(unsupported.map((row) => [row.args.join(" "), row] as const))(
+  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on every platform",
+  async (_name, { args, form }) => {
+    expect(await refusalCode(withJson(args))).toBe(unsupportedEverywhere(form));
   },
   45_000
 );
@@ -208,10 +298,12 @@ test.each(jsonForms.usage.map((args) => [args.join(" "), args] as const))(
   45_000
 );
 
-test.each(jsonForms.unsupported.map((args) => [args.join(" "), args] as const))(
-  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED",
-  async (_name, args) => {
-    expect(await refusalCode(args)).toBe("E_NATIVE_PROJECT_UNSUPPORTED");
+test.each(
+  jsonForms.unsupported.map((row) => [row.args.join(" "), row] as const)
+)(
+  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on every platform",
+  async (_name, { args, form }) => {
+    expect(await refusalCode(args)).toBe(unsupportedEverywhere(form));
   },
   45_000
 );
@@ -219,12 +311,13 @@ test.each(jsonForms.unsupported.map((args) => [args.join(" "), args] as const))(
 // HACK-2927: `restart --json` is a supported form. On macOS it passes the
 // unsupported-form checks and dispatches to the detached restart, which this
 // fixture (no saved generation, `/bin/false` runtime) ends as an incomplete
-// startup. Off macOS the native engine itself is unavailable, so every
-// native-engine lifecycle form, this one included, refuses as unsupported.
+// startup. Off macOS the platform gate refuses every native-engine form, this
+// one included, as unsupported (HACK-2950: #1422 listed it in the table above).
 test("authored restart --json is supported: it dispatches to the detached restart on macOS", async () => {
   expect(await refusalCode(["restart", "--json"])).toBe(
-    process.platform === "darwin"
-      ? "E_STARTUP_INCOMPLETE"
-      : "E_NATIVE_PROJECT_UNSUPPORTED"
+    supportedOnMacos(
+      { operation: "restart", json: true },
+      { darwin: "E_STARTUP_INCOMPLETE" }
+    )
   );
 }, 45_000);

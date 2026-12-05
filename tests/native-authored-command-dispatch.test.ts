@@ -16,6 +16,7 @@ import {
   NATIVE_RUN_EMPTY_SELECTION_REFUSAL,
 } from "../src/backends/native-project-one-off.ts";
 import { isRecord } from "../src/lib/guards.ts";
+import { unsupportedEverywhere } from "./helpers/native-authored-platform.ts";
 import { nativeSetupScriptReply } from "./helpers/native-setup-inspection.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 import { requireTestConfigCompiler } from "./helpers/test-config-compiler.ts";
@@ -205,21 +206,33 @@ test("authored logs refuses --since with --no-follow by name before input or run
   );
 });
 
+// HACK-2950: each row names the options its argv reaches authored dispatch
+// with; `unsupportedEverywhere` checks that macOS's form checks refuse it too,
+// not only the off-macOS platform gate. `restart --json` is supported on macOS
+// (HACK-2927); tests/native-authored-refusal-codes-cli.test.ts pins it.
+const RUN = { operation: "run", service: "web" } as const;
 test.each([
-  // HACK-2927: macOS runs `restart --json` as a detached restart; elsewhere
-  // the platform still refuses it.
-  ...(process.platform === "darwin" ? [] : [{ args: ["restart", "--json"] }]),
-  { args: ["run", "web"] },
-  { args: ["run", "--profile", "dev", "web", "--", "true"] },
-  { args: ["run", "--env", "base", "web", "--", "true"] },
-  { args: ["run", "--workdir", "relative", "web", "--", "true"] },
-])("source CLI native %j refuses before compiler or runtime work", async ({
+  { args: ["run", "web"], form: { ...RUN, command: [] } },
+  {
+    args: ["run", "--profile", "dev", "web", "--", "true"],
+    form: { ...RUN, command: ["true"], profiles: ["dev"] },
+  },
+  {
+    args: ["run", "--env", "base", "web", "--", "true"],
+    form: { ...RUN, command: ["true"], overlay: "base" },
+  },
+  {
+    args: ["run", "--workdir", "relative", "web", "--", "true"],
+    form: { ...RUN, command: ["true"], workdir: "relative" },
+  },
+])("source CLI native $args refuses before compiler or runtime work", async ({
   args,
+  form,
 }) => {
   const selected = await fixture();
   const value = await invoke({ selected, args, backend: "native" });
   expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(value.stdout + value.stderr).toContain(unsupportedEverywhere(form));
   expect(value.stdout + value.stderr).toContain(
     "whole-project foreground up or restart, owner-mediated down, ps, single-service logs, single-service exec or noninteractive run, or explicit stored-generation down --recover on macOS"
   );
@@ -334,7 +347,14 @@ test("source CLI native exec with a named --env reaches authored dispatch", asyn
     logger: "console",
   });
   expect(value.code).toBe(1);
-  expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
+  expect(value.stdout + value.stderr).toContain(
+    unsupportedEverywhere({
+      operation: "exec",
+      service: "web",
+      command: ["true"],
+      overlay: "staging",
+    })
+  );
   expect(value.stderr).not.toContain(NATIVE_EXEC_SELECTION_REFUSAL);
 });
 

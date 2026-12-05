@@ -698,3 +698,79 @@ test(
   },
   CLI_TEST_TIMEOUT_MS
 );
+
+test(
+  "with a terminal, a resolved value reaches the command and does not configure Hack itself",
+  async () => {
+    // With a terminal Hack starts the command through a supervisor, which is
+    // Hack's own program. `BUN_OPTIONS` makes that program load a file at
+    // start-up, so a marker written by that file shows whether the value
+    // configured Hack. It must reach only the command.
+    const project = await createProject({
+      global: {
+        BUN_OPTIONS: { ref: "op://synthetic-vault/options-item/field" },
+      },
+    });
+    const marker = join(project.root, "hack-loaded-the-value");
+    const preload = join(project.root, "preload.cjs");
+    await writeFile(
+      preload,
+      `require("node:fs").appendFileSync(${JSON.stringify(marker)}, "loaded\\n");\n`
+    );
+    const value = `--preload ${preload}`;
+    await fakeOp(project, `printf '%s' '${value}'`);
+    const out = join(project.root, "seen-by-command");
+
+    let output = "";
+    const ended = Promise.withResolvers<void>();
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        ENTRYPOINT,
+        "env",
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        `printf '%s' "$BUN_OPTIONS" > "${out}"`,
+      ],
+      {
+        cwd: project.projectRoot,
+        env: privateCliEnv({
+          root: project.root,
+          env: {
+            HACK_GLOBAL_CONFIG_PATH: join(project.root, "hack-config.json"),
+            HACK_HOME: join(project.root, "hack-home"),
+            HACK_NO_INTERACTIVE: undefined,
+            HACK_DAEMON_AUTOSTART_DISABLE: "1",
+            HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
+            NO_COLOR: "1",
+            HACK_OP_PATH: project.op,
+          },
+        }),
+        terminal: {
+          cols: 120,
+          rows: 40,
+          data(_terminal, data) {
+            output += new TextDecoder().decode(data);
+          },
+          exit() {
+            ended.resolve();
+          },
+        },
+        timeout: 30_000,
+      }
+    );
+    try {
+      expect(await child.exited).toBe(0);
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+      child.terminal?.close();
+    }
+    expect(await readFile(out, "utf8")).toBe(value);
+    expect(await Bun.file(marker).exists()).toBe(false);
+    expect(output).not.toContain(preload);
+  },
+  CLI_TEST_TIMEOUT_MS
+);

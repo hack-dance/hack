@@ -243,6 +243,10 @@ values:
   values to the command they start, in its environment and nowhere else.
   - Only that target's winning entries count. A reference another service
     holds is not resolved and does not stop the command.
+  - In a project that holds a reference, these commands also open only their
+    own target's encrypted values. An encrypted value of another service that
+    cannot be opened (a wrong or missing key for it) no longer stops them. In
+    a project with no reference they still check every value first, as before.
   - Every reference is resolved before the command starts. If one cannot be
     supplied, the command is not started at all.
   - The same reference under two names is read once. References are read one

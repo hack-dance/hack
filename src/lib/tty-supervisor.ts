@@ -10,6 +10,11 @@ export const TTY_SUPERVISOR_ARGUMENT = "--internal-tty-supervisor";
 type StartMessage = {
   readonly kind: "start";
   readonly command: string[];
+  /**
+   * The whole environment of the command. The supervisor itself runs with
+   * Hack's own environment and never applies these to its own process.
+   */
+  readonly env: Record<string, string>;
   readonly hackReexec?: boolean;
 };
 function isStartMessage(value: unknown): value is StartMessage {
@@ -21,7 +26,12 @@ function isStartMessage(value: unknown): value is StartMessage {
     "command" in value &&
     Array.isArray(value.command) &&
     value.command.length > 0 &&
-    value.command.every((part: unknown) => typeof part === "string")
+    value.command.every((part: unknown) => typeof part === "string") &&
+    "env" in value &&
+    typeof value.env === "object" &&
+    value.env !== null &&
+    !Array.isArray(value.env) &&
+    Object.values(value.env).every((entry) => typeof entry === "string")
   );
 }
 
@@ -64,8 +74,8 @@ export async function runTtySupervisor(): Promise<number> {
           stderr: "inherit",
           env:
             message.hackReexec === true
-              ? hackReexecEnvironment()
-              : childEnvironment(),
+              ? hackReexecEnvironment(message.env)
+              : childEnvironment(message.env),
         });
         process.send?.({ kind: "spawn", pid: child.pid });
         child.exited.then((code) => {

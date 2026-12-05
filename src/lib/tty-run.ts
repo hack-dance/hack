@@ -68,9 +68,11 @@ export async function runWithTerminalGroup(opts: {
     options.stdout === "stderr" ? 2 : (options.stdout ?? "inherit");
   const child = Bun.spawn([...invocation, TTY_SUPERVISOR_ARGUMENT], {
     cwd: options.cwd,
-    env: options.hackReexec
-      ? hackReexecEnvironment(options.env)
-      : childEnvironment(options.env),
+    // The supervisor is Hack itself, so it runs with Hack's own environment.
+    // The command's environment travels in the start message and is applied
+    // only to the command: a value meant for the user's program (a
+    // `NODE_OPTIONS`, a loader setting, a secret) must not configure Hack.
+    env: childEnvironment(process.env),
     stdin: options.stdin ?? "inherit",
     stdout: options.onOutput ? "pipe" : stdout,
     stderr: options.onOutput ? "pipe" : (options.stderr ?? "inherit"),
@@ -145,6 +147,10 @@ export async function runWithTerminalGroup(opts: {
     child.send({
       kind: "start",
       command: [...options.command],
+      // Over the private channel to the supervisor; never a file or argv.
+      env: options.hackReexec
+        ? hackReexecEnvironment(options.env)
+        : childEnvironment(options.env),
       hackReexec: options.hackReexec === true,
     });
   }

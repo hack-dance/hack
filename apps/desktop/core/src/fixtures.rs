@@ -28,6 +28,8 @@ pub enum Fixture {
     EnvLong,
     EnvEdit,
     EnvRevealed,
+    /// The Declared by list open as a choice, two services ticked.
+    EnvDeclare,
     // List states.
     Loading,
     Empty,
@@ -135,6 +137,7 @@ impl Fixture {
         Self::EnvLong,
         Self::EnvEdit,
         Self::EnvRevealed,
+        Self::EnvDeclare,
         Self::Loading,
         Self::Empty,
         Self::DaemonDown,
@@ -223,6 +226,7 @@ impl Fixture {
             Self::EnvLong => "env-long",
             Self::EnvEdit => "env-edit",
             Self::EnvRevealed => "env-revealed",
+            Self::EnvDeclare => "env-declare",
             Self::Loading => "loading",
             Self::Empty => "empty",
             Self::DaemonDown => "daemon-down",

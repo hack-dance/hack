@@ -337,7 +337,12 @@ type SelectionInputs = {
   /** The values Compose is given to read its own files with. */
   readonly interpolationEnv: Readonly<Record<string, string>>;
   readonly composeText: string;
-  /** Digest of everything that decides what is selected and delivered. */
+  /** The project's Compose file, exactly as read; `null` when absent. */
+  readonly composeFileText: string | null;
+  /**
+   * Digest of everything else that decides what is selected and delivered.
+   * The Compose file is kept apart because Hack itself may rewrite it.
+   */
   readonly digest: string;
 };
 
@@ -389,7 +394,6 @@ async function readSelectionInputs(opts: {
         resolved.globalEnv,
         resolved.serviceEnv,
         resolved.hostTargetEnv,
-        compose,
         dotenv,
         config,
       ])
@@ -400,6 +404,7 @@ async function readSelectionInputs(opts: {
     hostNames: sorted(Object.keys(hostReferences(resolved.externalEntries))),
     interpolationEnv: blanked(resolved.globalEnv, referenceNames(references)),
     composeText: `${compose ?? ""}\n${dotenv ?? ""}`,
+    composeFileText: compose,
     digest,
   };
 }
@@ -521,8 +526,30 @@ export async function prepareComposeReferenceDelivery(
     projectRoot: opts.projectRoot,
     references: [...distinct.values()],
   });
-  prepared = { opts, names, digest: before.digest };
+  prepared = {
+    opts,
+    names,
+    digest: before.digest,
+    composeFileText: before.composeFileText,
+  };
   await assertComposeReferenceInputsUnchanged();
+}
+
+/**
+ * Hack itself rewrote the project's Compose file (it adds OAuth alias
+ * labels during `up` and `restart`). Accept exactly that rewrite: only when
+ * the file was still the one the references were resolved for. The next
+ * {@link assertComposeReferenceInputsUnchanged} then requires the file to
+ * be exactly `after`, and checks the Compose model again. Any other change
+ * still stops the command.
+ */
+export function acceptOwnComposeFileRewrite(opts: {
+  readonly before: string;
+  readonly after: string;
+}): void {
+  if (prepared !== null && prepared.composeFileText === opts.before) {
+    prepared = { ...prepared, composeFileText: opts.after };
+  }
 }
 
 type PrepareOptions = {
@@ -547,6 +574,7 @@ let prepared: {
   readonly opts: PrepareOptions;
   readonly names: readonly string[];
   readonly digest: string;
+  readonly composeFileText: string | null;
 } | null = null;
 
 /**
@@ -567,11 +595,12 @@ export async function assertComposeReferenceInputsUnchanged(): Promise<void> {
   if (prepared === null) {
     return;
   }
-  const { opts, names, digest } = prepared;
+  const { opts, names, digest, composeFileText } = prepared;
   const now = await readSelectionInputs(opts);
   const unchanged =
     now !== null &&
     now.digest === digest &&
+    now.composeFileText === composeFileText &&
     (await composeFilesVerdict({
       composeFile: opts.composeFile,
       names,

@@ -537,6 +537,35 @@ test(
 );
 
 test(
+  "Hack's own rewrite of the Compose file does not count as a change",
+  async () => {
+    await writeLayer({ global: {}, api: { API_TOKEN: { ref: REFERENCE } } });
+    // With OAuth aliases on, `up` adds an alias host to this caddy label
+    // after the references were resolved.
+    await writeConfig({ oauth: { enabled: true } });
+    const compose = [
+      "services:",
+      "  api:",
+      "    image: alpine:3.22",
+      "    labels:",
+      "      caddy: api.composeref.hack",
+      "  worker:",
+      "    image: alpine:3.22",
+      "",
+    ].join("\n");
+    await writeCompose(compose);
+    const up = await hack(["up", "--detach", "--json"]);
+    expect({ code: up.code, all: up.all }).toMatchObject({ code: 0 });
+    expect(
+      await readFile(join(project, ".hack", "docker-compose.yml"), "utf8")
+    ).not.toBe(compose);
+    expect(await opCalls()).toBe(1);
+    expect(delivered(await dockerEnv("up")).length).toBeGreaterThan(0);
+  },
+  TIMEOUT_MS
+);
+
+test(
   "a reference in the host scope is refused when the Compose file includes others",
   async () => {
     await writeCompose(

@@ -334,6 +334,7 @@ import {
 } from "../lib/compose-env-at-rest.ts";
 import { withComposeServiceEnvFingerprints } from "../lib/compose-env-fingerprint.ts";
 import {
+  acceptOwnComposeFileRewrite,
   assertComposeReferenceInputsUnchanged,
   type ComposeReferenceMode,
   composeReferenceResolveOptions,
@@ -6235,6 +6236,9 @@ async function maybeSyncOauthAliasesInCompose(opts: {
   }
 
   await writeTextFileIfChanged(opts.project.composeFile, patched.text);
+  // Not an outside change to the inputs external references were resolved
+  // for: see acceptOwnComposeFileRewrite.
+  acceptOwnComposeFileRewrite({ before: yamlText, after: patched.text });
 }
 
 function unwrapPromptValue<T>(value: T | symbol): T {

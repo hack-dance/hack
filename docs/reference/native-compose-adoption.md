@@ -428,7 +428,23 @@ and only then commits `active`. Every pathname transition and receipt replacemen
 is checked and synchronized. Upgraded project discovery refuses pending
 publication before it can select ancestor Compose inputs or write legacy files.
 An active adopted receipt remains a selection boundary even if its candidate is
-removed; missing or edited candidates refuse execution.
+removed; a missing candidate refuses execution.
+
+The published candidate is pinned by its content, not only its inode
+(HACK-2905). A save that leaves the bytes identical, such as an editor's
+rename-over save, is accepted: the next locked operation (`hack up`, `down`,
+`exec`, `--rollback`) re-pins the new device and inode in the receipt, with the
+same atomic journal write, after re-reading both under the mutation lock. The
+file must still be a regular private file (one link, mode 0600, not a symlink).
+Changed bytes refuse every operation except rollback, with the closed
+`E_LEGACY_ADOPTION_EDITED` sentence: "This project was converted with hack config
+adopt and its file changed. Run hack config adopt --rollback to go back, or hack
+config adopt --finish to make it an ordinary native-format project." (`--finish`
+lands in a later change.) Only the active candidate gets this content rule; the
+held originals, a staged `native.publish`, a held `native.rollback`, the private
+snapshot and env inputs keep their exact pins. See the
+[state chart](../diagrams/adoption-candidate-pin.mmd) and the
+[model](../../tests/models/tla/adoption-candidate-pin/COVERAGE.md).
 
 Project commands look for an adoption before ordinary discovery. The search goes up
 from the start directory to the nearest project root or the filesystem root, as far
@@ -541,8 +557,13 @@ journals `rolling-back`, holds the installed candidate and restores both exact
 legacy originals. Link-before-unlink restoration cannot overwrite another file;
 a known two-link intermediate is recoverable. The owner verifies original
 resources before committing `rolled-back`. No volume or container is removed.
-Conflicting external bytes, invalid private files or lost bindings refuse and
-retain recovery evidence instead of overwriting edits.
+An edited active candidate does not block rollback: one rename moves it, bytes
+unchanged, to the generation's private `originals/native.edited`, and the command
+prints that path (never its contents); `--json` adds `edited_candidate_archive`.
+An interrupted rollback resumes from that archive with `--recover --rollback`.
+A symlinked or hard-linked candidate, an occupied archive slot, conflicting
+external bytes in other held files, invalid private files or lost bindings refuse
+and retain recovery evidence instead of overwriting edits.
 
 A failed or partial prepared stop keeps both legacy originals selected in its
 private journal and fences ordinary discovery. `hack config adopt --recover --stop`

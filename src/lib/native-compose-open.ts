@@ -1,7 +1,10 @@
 import { CliUsageError } from "../cli/command.ts";
 import { HackCliError } from "./cli-result.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
-import { openLegacyComposeAdoptedGenerationStore } from "./native-compose-adoption-generation.ts";
+import {
+  LegacyComposeAdoptedGenerationError,
+  openLegacyComposeAdoptedGenerationStore,
+} from "./native-compose-adoption-generation.ts";
 import { openNativeComposeGenerationStore } from "./native-compose-generation.ts";
 import { isDirectoryModeRefusal } from "./native-compose-private-state.ts";
 import { readNativeComposeRouteMetadata } from "./native-compose-route-owner.ts";
@@ -33,8 +36,13 @@ function invalidSavedRouting(error: unknown): never {
   if (error instanceof HackCliError || error instanceof CliUsageError) {
     throw error;
   }
-  if (isDirectoryModeRefusal(error)) {
-    // Keep the folder and the chmod that fixes it.
+  if (
+    isDirectoryModeRefusal(error) ||
+    (error instanceof LegacyComposeAdoptedGenerationError &&
+      error.code === "E_LEGACY_ADOPTION_EDITED")
+  ) {
+    // Keep the folder and the chmod that fixes it, or the way out of an
+    // edited adopted project file (HACK-2905); both are fixed text.
     throw new HackCliError({
       code: "E_CONFIG_INVALID",
       message: error.message,

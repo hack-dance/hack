@@ -239,6 +239,30 @@ test("compose next steps name the launcher the user ran", () => {
   });
 });
 
+test("native next steps name the launcher the user ran", () => {
+  const candidate = (args: readonly string[]) =>
+    ["~/.hack-next/bin/hack-next", ...args].join(" ");
+  const native = initNextSteps({
+    backend: "native",
+    devHost: "synthetic.hack.local",
+    command: candidate,
+  });
+  expect(native.commands).toEqual([
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up   (foreground; keep it running)",
+    "~/.hack-next/bin/hack-next open   (from another terminal)",
+  ]);
+  expect(native.autoCommand).toBe(
+    "HACK_NATIVE_SHARED_SOURCE=1 ~/.hack-next/bin/hack-next up (foreground; keep it running), then ~/.hack-next/bin/hack-next open from another terminal"
+  );
+  expect(native.routing).toContain(
+    "check one with ~/.hack-next/bin/hack-next doctor --browser-url https://synthetic.hack.local."
+  );
+  const text = [...native.commands, native.autoCommand, native.routing].join(
+    "\n"
+  );
+  expect(text).not.toMatch(/(^|[\s=,])hack (up|open|doctor)/);
+});
+
 async function runInitAuto(opts: {
   readonly root: string;
   readonly repo: string;

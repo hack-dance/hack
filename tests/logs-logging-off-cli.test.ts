@@ -242,3 +242,31 @@ test("doctor reports the stack as off, and a bad logging.enabled value as a find
     "logging.enabled must be true or false"
   );
 }, 120_000);
+
+// HACK-2938: without a terminal, plain `hack logs` prints and exits; only an
+// explicit --follow keeps following. The stub exits at once either way, so
+// the recorded Compose arguments show which was asked for.
+test("without a terminal, plain hack logs prints what exists and asks Compose not to follow", async () => {
+  const result = await runLogs(["web"]);
+  expect(result.exitCode).toBe(0);
+  expect(result.stdout).toContain("listening (from compose)");
+  const calls = await composeLogsCalls();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).not.toMatch(/(^| )(-f|--follow)( |$)/);
+}, 60_000);
+
+test("an explicit --follow still follows without a terminal", async () => {
+  const result = await runLogs(["--follow", "web"]);
+  expect(result.exitCode).toBe(0);
+  const calls = await composeLogsCalls();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatch(/(^| )(-f|--follow)( |$)/);
+}, 60_000);
+
+test("without a terminal, --until works without --no-follow", async () => {
+  const result = await runLogs(["--since", "1w", "--until", "1d", "web"]);
+  expect(result.exitCode).toBe(0);
+  expect(`${result.stdout}${result.stderr}`).not.toContain(
+    "Cannot combine --until with --follow"
+  );
+}, 60_000);

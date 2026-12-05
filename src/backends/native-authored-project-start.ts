@@ -279,6 +279,60 @@ export class NativeAuthoredProjectStartError extends Error {
   }
 }
 
+/**
+ * The line `hack up` writes when the shared HTTPS owner ended under its ready
+ * run and the run was stopped for it (HACK-2972). The run is removed, so the
+ * next `hack up` starts it again, with a new shared owner.
+ */
+export const NATIVE_AUTHORED_HTTPS_OWNER_ENDED =
+  "The shared HTTPS owner of this native run ended (it was killed or it crashed), so the project's address stopped answering; the project was stopped and its data is retained. Run hack up to start it again.";
+
+/**
+ * A ready run this frontend stopped because the shared HTTPS owner ended under
+ * it, with the run's removal confirmed (HACK-2972). It is not a failed startup:
+ * its message is the one line the command line prints,
+ * {@link NATIVE_AUTHORED_HTTPS_OWNER_ENDED}, and it carries no native code.
+ */
+export class NativeAuthoredHttpsOwnerEndedError extends NativeAuthoredProjectStartError {
+  constructor() {
+    super({ outcome: "removed", canceled: false, stage: "runtime" });
+    this.message = NATIVE_AUTHORED_HTTPS_OWNER_ENDED;
+  }
+}
+
+/**
+ * How an ended start reports the loss of the shared HTTPS owner (HACK-2972).
+ * Only a run that had reported ready and is confirmed removed gets the
+ * one-line report: "the project was stopped" must be proven. Before ready it
+ * is still a startup that did not complete, and a run whose removal is not
+ * confirmed keeps the ordinary report, which says what is retained. A start
+ * the user canceled keeps the canceled report.
+ */
+export function nativeAuthoredHttpsOwnerEndedReport(opts: {
+  /** The shared owner exited under the run and this frontend stopped the run for it. */
+  readonly httpsOwnerExited: boolean;
+  /** The run had reported ready. */
+  readonly ready: boolean;
+  readonly outcome: Outcome;
+  readonly canceled: boolean;
+}): NativeAuthoredHttpsOwnerEndedError | undefined {
+  return opts.httpsOwnerExited &&
+    opts.ready &&
+    opts.outcome === "removed" &&
+    !opts.canceled
+    ? new NativeAuthoredHttpsOwnerEndedError()
+    : undefined;
+}
+
+/** The shared HTTPS owner exited under the run, and this frontend stopped the run. */
+class HttpsOwnerExited extends Error {
+  constructor() {
+    super(
+      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
+    );
+  }
+}
+
 type Options = {
   readonly runtime: NativeRuntimeSelection;
   readonly scope: NativeAuthoredProjectRunScope;
@@ -1089,10 +1143,12 @@ async function runPreparedLifecycle(ctx: {
   } catch (error) {
     failure = error;
   }
-  if (httpsLost) {
-    failure ??= new Error(
-      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
-    );
+  if (httpsLost && (failure === undefined || !poolEnded)) {
+    // HACK-2972: the abort in `onLost` forces the graph owner down, so what
+    // the serve reported on its way out is this frontend's own stop and the
+    // cause is the lost HTTPS owner. A pool boot that ended takes the shared
+    // owner with it; that case keeps its own report.
+    failure = new HttpsOwnerExited();
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.
@@ -1262,6 +1318,15 @@ async function failedAdmission(opts: {
   ) {
     nativeCode = "native_graph_subset";
     nativeCauseCode = undefined;
+  }
+  const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedReport({
+    httpsOwnerExited: error instanceof HttpsOwnerExited,
+    ready: attempt?.ready !== undefined,
+    outcome,
+    canceled: opts.options.signal?.aborted === true,
+  });
+  if (httpsOwnerEnded) {
+    return httpsOwnerEnded;
   }
   return new NativeAuthoredProjectStartError({
     outcome,

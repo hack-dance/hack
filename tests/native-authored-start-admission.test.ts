@@ -210,6 +210,8 @@ async function runValidate(opts: {
   readonly file?: boolean;
   /** Select the native engine in the global configuration only. */
   readonly globalNative?: boolean;
+  /** Configure native HTTPS for the machine through the environment. */
+  readonly https?: boolean;
 }) {
   const home = join(directory, "home");
   const globalPath = join(directory, "global.json");
@@ -242,6 +244,13 @@ async function runValidate(opts: {
           PATH: "/usr/bin:/bin",
           HACK_LOGGER: "console",
           HACK_CONFIG_COMPILER_BINARY: compiler,
+          ...(opts.https
+            ? {
+                HACK_NATIVE_CADDY_BINARY: "/fixture/caddy",
+                HACK_NATIVE_CADDY_SHA256: "c".repeat(64),
+                HACK_NATIVE_HTTPS_PORT: "18443",
+              }
+            : {}),
           ...(opts.globalNative ? { HACK_GLOBAL_CONFIG_PATH: globalPath } : {}),
           ...(opts.backend === undefined
             ? {}
@@ -264,7 +273,11 @@ async function runValidate(opts: {
 test(
   "native engine: the served route shape validates clean, and an unserved one is reported",
   async () => {
-    const served = await runValidate({ backend: "native", shape: "served" });
+    const served = await runValidate({
+      backend: "native",
+      shape: "served",
+      https: true,
+    });
     expect(served.stderr).toBe("");
     expect(served.exit).toBe(0);
     const clean = JSON.parse(served.stdout);
@@ -272,6 +285,16 @@ test(
       "https://routed-example.hack.local"
     );
     expect(clean).not.toHaveProperty("native_start");
+    // HACK-2960: the same project on a machine without native HTTPS does
+    // not start, and validate says so before `hack up`.
+    const bare = await runValidate({ backend: "native", shape: "served" });
+    expect(bare.exit).toBe(0);
+    const reported = JSON.parse(bare.stdout);
+    expect(reported.ok).toBe(true);
+    expect(reported.native_start.unsupported).toEqual(["routes"]);
+    expect(reported.native_start.message).toContain(
+      "its route needs native HTTPS, which is not configured on this machine"
+    );
     const json = await runValidate({ backend: "native", shape: "oauth" });
     expect(json.exit).toBe(0);
     const value = JSON.parse(json.stdout);
@@ -353,3 +376,41 @@ test(
   },
   CLI_TIMEOUT_MS * 2
 );
+
+test("HACK-2960, HACK-2963: a served route still needs native HTTPS and a project without hooks, each with its own reason", () => {
+  const routed = plan({ routes: ROUTES });
+  // What the caller does not know is not reported.
+  expect(nativeStartPreview(routed, resolution(), {})).toBeUndefined();
+  expect(
+    nativeStartPreview(routed, resolution(), { https: true, hooks: false })
+  ).toBeUndefined();
+  const noHttps = nativeStartPreview(routed, resolution(), { https: false });
+  expect(noHttps?.unsupported).toEqual(["routes"]);
+  expect(noHttps?.message).toContain(
+    "its route needs native HTTPS, which is not configured on this machine"
+  );
+  const hooked = nativeStartPreview(routed, resolution(), { hooks: true });
+  expect(hooked?.message).toContain(
+    "its route cannot be published yet while the project has lifecycle hooks"
+  );
+  // Both causes are named, and the setting is listed once.
+  const both = nativeStartPreview(routed, resolution(), {
+    https: false,
+    hooks: true,
+  });
+  expect(both?.unsupported).toEqual(["routes"]);
+  expect(both?.message).toContain("native HTTPS");
+  expect(both?.message).toContain("lifecycle hooks");
+  // A shape the engine does not serve is reported as that, not as HTTPS.
+  const shaped = nativeStartPreview(
+    plan({ routes: ROUTES, open: {} }),
+    resolution(),
+    { https: false }
+  );
+  expect(shaped?.unsupported).toEqual(["routes", "open"]);
+  expect(shaped?.message).not.toContain("native HTTPS");
+  // Without a route none of this applies.
+  expect(
+    nativeStartPreview(plan({}), resolution(), { https: false, hooks: true })
+  ).toBeUndefined();
+});

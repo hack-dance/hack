@@ -68,7 +68,11 @@ removed. The lease identity is recorded beside the run record before the request
 sent, so `hack down` releases the lease of a frontend that was killed. A frontend whose
 release is refused stops the run as usual and keeps only that record; the next `hack up`
 of that project instance releases the recorded lease before it starts, and refuses if it
-still cannot. A release the shared owner already acknowledged is final for these callers.
+still cannot; `hack down` with nothing else retained releases it too. A lease of an
+owner that was retired after it exited is normally verified on the lease's own boot;
+once that boot has ended, a native-format run is verified on the current boot instead
+(its journal of the ended boot is `removed` and nothing of it is left), and
+`graph bridges` answers for such a run. A release the shared owner already acknowledged is final for these callers.
 A removed run stays readable as native-format after its journal moves to the bounded
 history (`graph inspect` still answers `graph_native_run`, and the bridge fence reads it
 with no endpoint); the history does not evict a removed run's journal while a shared HTTPS

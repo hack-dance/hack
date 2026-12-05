@@ -712,7 +712,9 @@ one aggregate acquisition deadline and cannot span the entire lifecycle.
 Canonical generated-source adoption uses private receipt version 3. It qualifies
 the exact ordered base, runtime-metadata and managed-env inputs against the
 existing writer projections and the original containers' engine-created
-`config_files` and configuration hashes. The managed default/overlay and inherited
+`config_files` and configuration hashes. Hack's internal override from `hack up`
+is accepted between the base and the runtime metadata when the containers
+record it (see "Hack's internal Compose override from `hack up`"). The managed default/overlay and inherited
 primary/current local layers use the existing precedence, tombstones and opt-out
 policy. Alternate generated fragments, branch fragments, interpolation inside
 managed values and typed local settings remain refused.
@@ -728,8 +730,9 @@ drift, unsafe managed-file permissions, generated-file identity changes, and
 original-resource drift refuse before a new
 effect; drift after an effect retains pending evidence. Rechecks do not freeze
 external editors or the engine. Rollback is the one exception: it releases the
-generated env override, which it never reads or writes, and rechecks the rest
-(see "Rollback releases the generated env override"). Old version 1/2 receipts
+generated env override and Hack's internal override, which it never reads or
+writes, and rechecks the rest (see "Rollback releases the generated env
+override"). Old version 1/2 receipts
 remain readable; earlier
 upgraded owners refuse version 3 through the existing selector boundary.
 
@@ -752,6 +755,96 @@ static fixture's exact ownership and daemon checks for cleanup.
 Use the same prerequisites and flags as above with
 `--only=native-compose-adoption-managed-worktrees`. Registration and synthetic
 fixture controls do not establish a live pass.
+
+### Hack's internal Compose override from `hack up` (HACK-2967)
+
+On the Compose backend `hack up` may pass one more Compose file that lives
+outside the project: Hack's internal override,
+`compose-overrides/<project>-<digest>/@base.yml` in Hack's home (`HACK_HOME`,
+by default `~/.hack`). It holds the DNS server, host aliases and local CA
+settings Hack adds for services on the `hack-dev` network, and `hack up`
+removes it when a project needs none of them. Compose records it in each
+container's `config_files` label after the project's Compose file and before
+the generated overrides in `.hack/.internal`. Adoption used to accept only the
+project's Compose file and those two overrides, so it refused every project
+whose containers recorded the internal override with
+`unsafe_changed_or_unavailable_binding`.
+
+Adoption now accepts that one file at that one place:
+
+- **Binding.** The path is computed from Hack's home and the project's `.hack`
+  directory, the same way `hack up` computes it. The accepted order is the
+  project's Compose file, the internal override, the runtime override, then
+  the env override. Each of the last three may be absent. Another file, another
+  project's stored override, a different order or a file the containers record
+  but verification did not expect still refuses.
+- **Proof.** Preparation binds the override's bytes and file identity in the
+  generated-source proof, with the same checks as the overrides in
+  `.hack/.internal`: a regular file owned by the user, in a folder that is not
+  writable by group or others. The proof also records that no override
+  existed, so one that appears, disappears, is rewritten or is replaced between
+  preparation and publication refuses. Its text is never copied into the
+  private store.
+- **After adoption.** Adopted commands check each retained container's Compose
+  config hash against the hash saved at preparation instead of running Compose
+  over the live files again, and require the override to match its proof. A
+  later rewrite, replacement or removal therefore shows as a change: the
+  command refuses and names `compose-overrides/<project>/@base.yml` in Hack's
+  home, without the path or any value from the file.
+- **Rollback.** Rollback never reads, runs or rewrites the internal override,
+  so it releases it together with the generated env override (see "Rollback
+  releases the generated env override"). `hack config adopt --rollback`, and
+  `--recover --rollback` for a pending switch, restore the originals whatever
+  the override holds. This includes the routing stop proofs of a routed
+  project's rollback. The containers must be stopped first; with a changed
+  override `hack down` refuses like every other adopted command, so stop them
+  with Docker directly.
+- **Time.** A routed publication or rollback runs all of its checks under one
+  clock, from its first read to its last routing proof. `hack config adopt`
+  names no deadline of its own, and that clock used to be the 15-second
+  default of a single check phase. A routed rollback repeats its ownership
+  checks around every routing proof (about 1,500 engine reads for the
+  one-service test fixture), so on a real engine it ran out of time with
+  nothing changed: `hack config adopt --rollback` failed with the caller
+  deadline message or, when the clock ran out inside the routing proof, with
+  the general "state is invalid, unsafe or changed" message. The clock is now
+  the 60-second cap whenever the caller names no bound. A bound the caller
+  names still applies. A run that reaches the clock still refuses, changes
+  nothing further and leaves the switch pending for
+  `hack config adopt --recover --rollback`; the cap is fixed, so an engine too
+  slow to finish within it still fails here.
+
+The proof version did not change (`projection_version` 1): the entry is
+optional. A generation saved before this change has no entry, its containers
+do not record the override, and it keeps loading, running and rolling back as
+before. An earlier Hack version refuses a proof that carries the entry,
+rollback included, so roll back with the version that adopted the project or a
+later one. The adoption receipt is unchanged.
+
+Limits that remain:
+
+- **Local CA mounts.** Once the local CA has been exported to Hack's home
+  (`hack global install` on macOS, `hack global trust` or `hack global ca`),
+  `hack up` also mounts it into each service through the internal override.
+  Adoption still requires the exact mounts of the Compose file, so those
+  containers are refused with `unsafe_changed_or_unavailable_binding`.
+- **Families.** Only the owners that already read the generated-source proof
+  accept the override: canonical generated-source adoption (versions 3 and 4,
+  and version 5 when it carries a proof) and retained routing (version 14).
+  The other owners still refuse generated sources.
+- **Home.** The override is looked up in the current Hack home. A project
+  started under another `HACK_HOME` is refused.
+
+Regression coverage: `native-compose-adoption-binding.test.ts` (file list and
+order), `native-compose-adoption-projection.test.ts` (proof, unsafe files,
+changes before publication, saved and released reads, earlier proofs),
+`native-compose-adoption-generation-internal-override.test.ts` (version 3
+publication, the named refusal, rollback, saved hashes),
+`native-compose-adoption-routing-generation.test.ts` (version 14 publication,
+the named refusal and rollback; publication and rollback opened without a
+bound under a slow clock, and the refusal past the cap with its recovery) and
+the `config-adopt-routed` Docker scenario, which logs each command's wall
+time.
 
 ## Retained routing contract under implementation
 
@@ -895,6 +988,7 @@ slower. No case deadline is shortened to make the split fit.
 | `native-compose-adoption-generation-jobs.test.ts` | Public static7 dispatch, completed jobs, freshness and refusal |
 | `native-compose-adoption-generation-retained.test.ts` | Ordered retained effects, aggregate deadlines, cancellation and plain-owner reprepare |
 | `native-compose-adoption-generation-managed.test.ts` | Canonical generated inputs, moved overrides and rollback of earlier literal overrides |
+| `native-compose-adoption-generation-internal-override.test.ts` | A project started by `hack up`: the bound internal override, its named change refusal, rollback and saved config hashes |
 | `native-compose-adoption-generation-recovery.test.ts` | CLI literal-input refusals, recovery and named rollback guidance |
 | `native-compose-adoption-generation-linked.test.ts` | Typed locals, linked managed inputs, branch selection and receipt compatibility |
 | `native-compose-adoption-generation-topology.test.ts` | Bridge/health ownership, crossed receipts and recovery |

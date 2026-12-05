@@ -38,7 +38,10 @@ import {
   planLegacyComposeAdoption,
   planLegacyComposeSourceBindAdoption,
 } from "../src/lib/native-compose-adoption-plan.ts";
-import { hasLegacyComposeGeneratedSources } from "../src/lib/native-compose-adoption-projection.ts";
+import {
+  hasLegacyComposeGeneratedSources,
+  legacyAdoptionInternalOverridePath,
+} from "../src/lib/native-compose-adoption-projection.ts";
 import { legacyComposeRetainedPlan } from "../src/lib/native-compose-adoption-readiness.ts";
 import { acquireNativeConfigImportInputs } from "../src/lib/native-config-import-inputs.ts";
 import { mapLegacyNativeStorageAdoption } from "../src/lib/native-config-import-plan.ts";
@@ -1295,6 +1298,78 @@ test("adoption accepts only a byte-identical foreground env alias in the canonic
   await save();
   await writeFile(alias, "services: {}\n");
   await refusal(observe());
+});
+
+test("adoption accepts hack up's file list with Hack's internal override in its place (HACK-2967)", async () => {
+  const priorHome = process.env.HACK_HOME;
+  process.env.HACK_HOME = join(root, "hack-home");
+  try {
+    const projectDir = join(projectRoot, ".hack");
+    const composeFile = join(projectDir, "docker-compose.yml");
+    const runtime = join(projectDir, ".internal/compose.runtime.override.yml");
+    const canonicalEnv = composeEnvOverridePath({ projectDir });
+    // The one path `hack up` writes for this checkout's base instance.
+    const internal = legacyAdoptionInternalOverridePath(projectRoot);
+    expect(
+      internal.startsWith(`${join(root, "hack-home/compose-overrides")}/`)
+    ).toBe(true);
+    const { intent } = planLegacyComposeAdoption({
+      configText: await readFile(join(projectDir, "hack.config.json"), "utf8"),
+      composeText: await readFile(composeFile, "utf8"),
+    });
+    if (!intent) {
+      throw new Error("expected a verified storage intent");
+    }
+    const observe = (composeFiles: readonly string[]) =>
+      inspectLegacyComposeAdoptionResources({
+        root: projectRoot,
+        intent,
+        composeFiles,
+        timeoutMs: FIXTURE_PROBE_DEADLINE_MS,
+      });
+    const recorded = async (files: readonly string[]) => {
+      container().configFiles = files.join(",");
+      await save();
+    };
+    // What a container started by `hack up` records: the project's file,
+    // Hack's internal override, then the generated overrides.
+    for (const files of [
+      [composeFile, internal, runtime],
+      [composeFile, internal, runtime, canonicalEnv],
+      [composeFile, internal],
+    ]) {
+      await recorded(files);
+      expect(await observe(files)).toMatchObject({
+        binding_version: 2,
+        composeFiles: files,
+        containers: [{ id: ID, name: "fixture-db-1", service: "db" }],
+      });
+    }
+    const upFiles = [composeFile, internal, runtime];
+    // A file the container recorded beyond the canonical list still refuses,
+    // whether or not the caller names it.
+    const extra = join(root, "extra.override.yml");
+    await recorded([...upFiles, extra]);
+    await refusal(observe(upFiles));
+    await refusal(observe([...upFiles, extra]));
+    await recorded([composeFile, extra, internal, runtime]);
+    await refusal(observe([composeFile, extra, internal, runtime]));
+    // Another project's stored override is not this checkout's.
+    const foreign = join(
+      root,
+      "hack-home/compose-overrides/other-0123456789abcdef/@base.yml"
+    );
+    await recorded([composeFile, foreign, runtime]);
+    await refusal(observe([composeFile, foreign, runtime]));
+    // Out of the place `hack up` gives it.
+    await recorded([composeFile, runtime, internal]);
+    await refusal(observe([composeFile, runtime, internal]));
+    // The container recorded it but the verified list leaves it out.
+    await recorded(upFiles);
+    await refusal(observe([composeFile, runtime]));
+  } finally {
+    restoreEnv("HACK_HOME", priorHome);
+  }
 });
 
 test("exact existing identities are private, frozen and repeatedly verified without writes", async () => {

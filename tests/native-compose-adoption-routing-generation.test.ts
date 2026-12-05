@@ -39,6 +39,8 @@ const SINGLE_OPERATION_TEST_BUDGET_MS = 180_000;
  * but well inside the product's default caller deadline: a slow but unchanged
  * operation. */
 const SLOW_OPERATION_ADVANCE_MS = 16_000;
+/** A synthetic clock advance past the product's 60 s proof cap. */
+const BEYOND_PROOF_CAP_ADVANCE_MS = 61_000;
 type RoutingFixture = Awaited<ReturnType<typeof retainedRoutingFixture>>;
 type RoutingFixtureLifetime = ReturnType<typeof retainedRoutingFixtureLifetime>;
 let h: RoutingFixture;
@@ -519,6 +521,75 @@ test(
     }
     // One full cold preparation/publication, one lifecycle cycle and rollback.
     // Canonical bracketed scans add four probes per stable binding observation.
+  },
+  { timeoutMs: COMPOUND_TEST_BUDGET_MS }
+);
+test(
+  "v14 adopts a project started by hack up, names a changed internal override and still rolls back (HACK-2967)",
+  async () => {
+    // `hack up` writes its internal override into Hack's home and both
+    // containers record it after the project's Compose file.
+    const internal = await h.recordInternalOverride(
+      "services:\n  web:\n    extra_hosts:\n      fixture.hack: 192.0.2.80\n"
+    );
+    const { phase, attribute } = compoundPhases(
+      "retained-routing-internal-override"
+    );
+    phase("prepare-enter");
+    const { store, generation } = await prepare({
+      timeoutMs: COMPOUND_STORE_TIMEOUT_MS,
+    });
+    phase("prepare-return");
+    try {
+      const active = await publishStoppedV14(phase, store, generation);
+      await store.withLease({
+        generation: active,
+        run: (input) => {
+          expect(input.retainedRouting).toBe(true);
+          return Promise.resolve();
+        },
+      });
+      phase("saved-lease-return");
+      await fs.appendFile(internal, "\n");
+      // Adopted commands refuse and name the file, without its values or path.
+      let caught: unknown;
+      try {
+        await store.withLease({
+          generation: active,
+          run: () => Promise.resolve(),
+        });
+      } catch (error: unknown) {
+        caught = error;
+      }
+      if (!(caught instanceof LegacyComposeAdoptedGenerationError)) {
+        throw new Error("Expected the named internal override refusal");
+      }
+      expect(caught.code).toBe("E_LEGACY_ADOPTION_INTERNAL_OVERRIDE");
+      expect(caught.message).toContain(
+        "compose-overrides/<project>/@base.yml in Hack's home"
+      );
+      expect(caught.message).not.toContain(h.root);
+      expect(caught.message).not.toContain("192.0.2");
+      expect((await h.receipt()).publication?.phase).toBe("active");
+      phase("changed-override-refusal-return");
+      // Rollback's reads, its routing stop proofs included, release the file.
+      await store.rollback();
+      phase("rollback-return");
+      expect(
+        await readFile(join(h.root, ".hack/hack.config.json"), "utf8")
+      ).toBe(h.config);
+      expect(
+        await readFile(join(h.root, ".hack/docker-compose.yml"), "utf8")
+      ).toBe(h.compose);
+      expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+      expectRetainedResourcesOnly();
+      phase("assertions-complete");
+    } catch (error: unknown) {
+      throw attribute(error);
+    } finally {
+      await store.close();
+      phase("store-close-return");
+    }
   },
   { timeoutMs: COMPOUND_TEST_BUDGET_MS }
 );
@@ -1720,6 +1791,108 @@ for (const phase of ["publication", "rollback"] as const) {
     { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
   );
 }
+
+// `hack config adopt` opens the store without naming a bound. A routed
+// publication or rollback then runs all of its inspection phases under one
+// clock, and that clock is the 60 s product cap, not one phase's 15 s default:
+// on a real engine a routed rollback alone took longer than 15 s with nothing
+// changed and refused (HACK-2967). The clock here is synthetic, so the operation
+// is slow but unchanged. `beyond` is the control: the cap still bounds it, and
+// the refused rollback stays recoverable.
+const unboundedRoutedClock = async (
+  phase: "publication" | "rollback",
+  advanceMs: number,
+  run: (
+    store: Awaited<ReturnType<typeof h.store>>,
+    generation: Awaited<
+      ReturnType<Awaited<ReturnType<typeof h.store>>["prepare"]>
+    >,
+    charged: () => boolean
+  ) => Promise<void>
+) => {
+  let virtualNow = Date.now();
+  const clock = spyOn(Date, "now").mockImplementation(() => virtualNow);
+  let store: Awaited<ReturnType<typeof h.store>> | undefined;
+  let restoreRename: (() => void) | undefined;
+  let charged = false;
+  try {
+    store = await h.store({ timeoutMs: null });
+    const generation = await store.prepare({ binary: h.compiler });
+    if (phase === "rollback") {
+      await store.publish({ generation, binary: h.compiler });
+    }
+    const rename = fs.rename;
+    const renameSpy = spyOn(fs, "rename").mockImplementation(
+      async (...args) => {
+        const result = await rename(...args);
+        const target = String(args[1]);
+        if (
+          !charged &&
+          (phase === "publication"
+            ? String(args[0]) === join(h.root, ".hack/hack.config.json") &&
+              target.includes("/originals/")
+            : target.endsWith("/originals/native.rollback"))
+        ) {
+          charged = true;
+          virtualNow += advanceMs;
+        }
+        return result;
+      }
+    );
+    restoreRename = () => renameSpy.mockRestore();
+    await run(store, generation, () => charged);
+  } finally {
+    restoreRename?.();
+    clock.mockRestore();
+    await store?.close();
+  }
+};
+for (const phase of ["publication", "rollback"] as const) {
+  test(
+    `a routed ${phase} opened without a bound outlasts one phase's default clock (HACK-2967)`,
+    async () => {
+      await unboundedRoutedClock(
+        phase,
+        SLOW_OPERATION_ADVANCE_MS,
+        async (store, generation, charged) => {
+          if (phase === "publication") {
+            await store.publish({ generation, binary: h.compiler });
+          } else {
+            await store.rollback();
+          }
+          expect(charged()).toBe(true);
+          expect((await h.receipt()).publication?.phase).toBe(
+            phase === "publication" ? "active" : "rolled-back"
+          );
+          expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+          expect(h.effects).toEqual([]);
+        }
+      );
+    },
+    { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
+  );
+}
+test(
+  "a routed rollback opened without a bound still refuses past the product cap and stays recoverable (HACK-2967)",
+  async () => {
+    await unboundedRoutedClock(
+      "rollback",
+      BEYOND_PROOF_CAP_ADVANCE_MS,
+      async (store, _generation, charged) => {
+        await red(store.rollback());
+        expect(charged()).toBe(true);
+        expect((await h.receipt()).publication?.phase).toBe("rolling-back");
+        expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+        // The retry gets a clock of its own; nothing advances it again.
+        await store.repairPublication({ action: "rollback" });
+        expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+        expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+        expect(h.effects).toEqual([]);
+      }
+    );
+  },
+  { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
+);
 
 // Publication's sixth saved-manifest read is the scoped routing owner's
 // entry revalidation, after its Context copy and before routing proof issuance.

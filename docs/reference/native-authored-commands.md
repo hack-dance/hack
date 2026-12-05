@@ -87,7 +87,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | `ps` | `ps` and `ps --json` for the exact saved project and explicit `--branch`. A project with no saved attempt, including one whose only remaining record is authenticated completed recovery history, reports `not_started` and exits 0 | `--profile` | `--env`; service subsets or a single service; `--recover`, `--detach`, command, workdir, follow, tail and format options |
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
-| `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; member must have no mounts | The `exec` refusals in this column; source, persistent-data or private-env mounts refuse before the one-off effect | The `exec` refusals in this column |
+| `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; the service's managed env as `exec` gets it; member must have no mounts other than its own env launcher | The `exec` refusals in this column; source, persistent-data or env-file mounts, and env values that cannot be passed, refuse before the one-off effect | The `exec` refusals in this column |
 | `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options; missing or unproven stop prevents startup | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
 
 Both backends remain experimental. This table records the refusal boundary of the
@@ -688,16 +688,48 @@ continue to observe the original member. Arguments are literal, including empty
 arguments, spaces and shell characters; no shell is inserted. Stdin is closed and
 no TTY is allocated.
 
+The command gets the same managed env as `exec`: env-layer values, secrets and
+`env_ref` remaps for that service, resolved now with the env and profile
+selection the run started with, under the names startup delivers. Another
+service's values are never sent. The values travel only as the request's private
+stdin to the owner. The owner runs the one-off behind the member's own env
+launcher: its entrypoint is the launcher, then the entrypoint the service
+started with, and the command replaces only the service's command, as Compose
+`run` does. The one-off mounts only that launcher, read-only, and is created with
+a once-only stdin that the owner attaches before the start. After the start and
+one more selection check, the owner writes the values to that stdin and closes
+it; the launcher reads them and only then starts the command. The values never
+appear in the container's configuration (`Config.Env` holds only the member's
+own public environment), arguments, logs, receipts, records or errors. The owner
+keeps the entrypoint and command each service started with in memory from its
+own start, and requires the live member to match them exactly. A service without
+managed values, or a project without env layers, runs as before. A ready run
+whose project has env layers but whose selection is not recorded refuses with
+`E_LIFECYCLE_FAILED` before anything is sent, as `exec` does.
+
+When the values cannot be passed, the one-off refuses before any record or
+container with `E_LIFECYCLE_FAILED`, status `not_run`, and says nothing ran:
+
+- `graph_authored_run_environment_unsupported`: the service started with env
+  values but none were resolved now; its launcher is from another Hack build;
+  it also mounts env files; or its owner predates one-off values (the owner
+  refuses the request before accepting it).
+  Run `hack down`, then `hack up`; for env files, use `hack exec` instead.
+- `graph_service_exec_environment_changed`: the service has env values that it
+  did not start with, for example after `hack env set`. Run `hack down`, then
+  `hack up`.
+
 The owner verifies the admitted service, full resource ownership, guest boot, image,
 container start generation and current source/data bindings before each create,
 start, wait, log read and removal transport and after completion. It publishes a
 value-free pending record for the one-off before the create effect and discards it
-only after the one-off's proven removal. A one-off whose member carries mounts
-(live source, persistent data or private environment delivery) refuses before any
-effect; its container would otherwise need its own admitted bindings. An omitted
-command, `--profile`, `--env`, service subsets, `--json`, detached execution, TTY or
-interactive input refuse before input acquisition or any owner request. This does
-not start, restart or recover a project and does not acquire managed values.
+only after the one-off's proven removal. A one-off whose member carries a live
+source or persistent data (`graph_authored_run_mounts_unsupported`), or any mount
+other than its env launcher, refuses before any effect; its container would
+otherwise need its own admitted bindings. An omitted command, `--profile`, `--env`,
+service subsets, `--json`, detached execution, TTY or interactive input refuse
+before input acquisition or any owner request. This does not start, restart or
+recover a project.
 
 One 30-second observation budget covers the identity proofs, the create, start and
 completion wait, a bounded log read and the forced removal. Known completion
@@ -711,8 +743,10 @@ not match the exact run, review, owner and token is never removed. Cancellation
 settles the local request but cannot prove guest completion; once a validated
 completion is being written, cancellation returns 130 and prevents remaining writes.
 No request is replayed and the foreground project is not stopped. Portable
-stand-in and fake-engine controls cover the derivation, record lifecycle and reap
-ordering; installed native run and live application behavior remain separate gates.
+stand-in and fake-engine controls cover the derivation, the launcher config, the
+order of checks before the values are released, the record lifecycle and reap
+ordering; installed native run, the engine's stdin attach and live application
+behavior remain separate gates.
 
 ## Finite host lifecycle hooks
 

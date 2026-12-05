@@ -9,6 +9,14 @@ import { installLifecycleSignalCleanup } from "./project-lifecycle-controller.ts
 import { exec } from "./shell.ts";
 
 /** Only platform and Docker transport settings are inputs to inspect/logs/events. */
+/**
+ * Whether `name` is one of the variables that select or reach the container
+ * engine (the set {@link dockerHelperEnvironment} passes to Docker helpers).
+ */
+export function isDockerTransportName(name: string): boolean {
+  return DOCKER_HELPER_NAMES.has(name);
+}
+
 const DOCKER_HELPER_NAMES: ReadonlySet<string> = new Set([
   "PATH",
   "HOME",

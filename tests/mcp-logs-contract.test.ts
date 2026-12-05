@@ -258,6 +258,7 @@ const counter = dir + "/invocations";
 const n = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
 writeFileSync(counter, String(n));
 appendFileSync(dir + "/pids", process.pid + "\n");
+appendFileSync(dir + "/argv", JSON.stringify(process.argv.slice(2)) + "\n");
 const line = (event) =>
   JSON.stringify({ ts: "2026-01-01T00:00:00.000Z", backend: "compose", ...event }) + "\n";
 const emit = (event) => process.stdout.write(line(event));
@@ -503,6 +504,24 @@ test("a clean end of stream is complete: ok with a null cutoff for tail and snap
     expect(logMessages(payload.data.events)).toEqual(["one", "two"]);
     expect(payload.data.count).toBe(payload.data.events.length);
   }
+});
+
+test("the tail tool asks hack logs to follow and the snapshot tool does not (HACK-2938)", async () => {
+  // `hack logs` follows only on a terminal unless --follow is given, and the
+  // MCP server reads it through a pipe.
+  const fixture = await startLogsFixture("clean");
+  const client = await fixture.connect();
+  await callLogs({ client, tool: "hack.project.logs.tail" });
+  await callLogs({ client, tool: "hack.project.logs.snapshot" });
+  const calls = (await readFile(join(fixture.stubDir, "argv"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[]);
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toContain("--follow");
+  expect(calls[0]).not.toContain("--no-follow");
+  expect(calls[1]).toContain("--no-follow");
+  expect(calls[1]).not.toContain("--follow");
 });
 
 test("maxEvents counts log events only and its cutoff is a success", async () => {

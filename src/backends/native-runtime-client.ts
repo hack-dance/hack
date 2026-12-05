@@ -57,6 +57,7 @@ const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const NATIVE_SERVICE = /^[A-Za-z0-9_.-]{1,128}$/;
 const NATIVE_TAIL = /^[1-9][0-9]{0,3}$/;
 const NATIVE_RUN = /^[a-f0-9]{32}$/;
+const NATIVE_REVIEW = /^[a-f0-9]{64}$/;
 const NATIVE_HASH = /^[a-f0-9]{64}$/;
 export interface NativeFailure {
   readonly configurationRefusals?: readonly NativeConfigurationRefusal[];
@@ -1411,7 +1412,11 @@ function nativeFailureCause(input: {
         input.cause === "graph_authored_run_lease_busy" ||
         input.cause === "graph_authored_command_not_started" ||
         // HACK-2752: a one-off of a storage-backed or live-source service.
-        input.cause === "graph_authored_run_mounts_unsupported"))
+        input.cause === "graph_authored_run_mounts_unsupported" ||
+        // HACK-2944: an exec whose service's env values could not be passed.
+        input.cause === "graph_authored_exec_environment_unsupported" ||
+        input.cause === "graph_service_exec_environment_changed" ||
+        input.cause === "graph_service_exec_launcher"))
     ? input.cause
     : undefined;
 }
@@ -1697,15 +1702,42 @@ export function rethrowNativeInputFailure(
   }
 }
 
+/**
+ * The authored exec's optional fresh-value flags after any workdir (HACK-2944):
+ * the exact review its private stdin is bound to, then `--environment-stdin`.
+ * Returns the index of `--json` and whether the flags are present, or
+ * undefined for a malformed pair.
+ */
+function authoredExecValueFlags(
+  args: readonly string[],
+  at: number
+): { readonly json: number; readonly fresh: boolean } | undefined {
+  if (args[at] !== "--expect-review") {
+    return { json: at, fresh: false };
+  }
+  return NATIVE_REVIEW.test(args[at + 1] ?? "") &&
+    args[at + 2] === "--environment-stdin"
+    ? { json: at + 3, fresh: true }
+    : undefined;
+}
+
 function validNativeAuthoredExecDrainSelection(
   args: readonly string[],
   privateInput: boolean,
   action: "exec" | "one-off"
 ): boolean {
   const workdir = args[7] === "--workdir" ? args[8] : undefined;
-  const json = workdir === undefined ? 7 : 9;
+  const flags = authoredExecValueFlags(args, workdir === undefined ? 7 : 9);
+  // Only an exec carries fresh values; a one-off run has no private input.
+  if (
+    !flags ||
+    flags.fresh !== privateInput ||
+    (flags.fresh && action !== "exec")
+  ) {
+    return false;
+  }
+  const json = flags.json;
   return (
-    !privateInput &&
     args[0] === "graph" &&
     args[1] === "native" &&
     args[2] === action &&

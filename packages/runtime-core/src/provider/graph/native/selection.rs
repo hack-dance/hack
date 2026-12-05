@@ -420,11 +420,18 @@ impl ReadPin {
             || workspace.namespace != self.review.scope().namespace
             || directory(&self.root)? != self.root_identity
             || directory(&self.root.join(".hack"))? != self.hack_identity
+            // The authored inputs are pinned by their bytes (HACK-2927): an
+            // editor's rename-over save of identical bytes keeps the live
+            // selection, and any changed byte still refuses. The private
+            // source and hook permits above stay pinned by identity.
             || document(&self.root.join(self.project_file), true)?
                 .0
-                .as_ref()
-                != Some(&self.project)
-            || document(&self.root.join(".hack/hack.local.json"), false)?.0 != self.local
+                .map(|document| document.digest)
+                != Some(self.project.digest)
+            || document(&self.root.join(".hack/hack.local.json"), false)?
+                .0
+                .map(|document| document.digest)
+                != self.local.as_ref().map(|document| document.digest)
             || git_marker(&self.root)? != self.git
         {
             return Err(refused());

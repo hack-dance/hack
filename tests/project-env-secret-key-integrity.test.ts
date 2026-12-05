@@ -123,6 +123,10 @@ test("a secret write with only HACK_ENV_SECRET_KEY never creates a shadowing key
   await expect(setValue(repo, "NEW_TOKEN", LATER, true)).rejects.toThrow(
     `${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists`
   );
+  // HACK-2938: the refusal names the one-run option, not only the key file.
+  await expect(setValue(repo, "NEW_TOKEN", LATER, true)).rejects.toThrow(
+    `retry with --key-env ${PROJECT_ENV_SECRET_KEY_ENV}`
+  );
   // Nothing was written: no new key file, the layer unchanged, and the
   // existing secret still opens.
   expect(await exists(repo.keyFile)).toBe(false);

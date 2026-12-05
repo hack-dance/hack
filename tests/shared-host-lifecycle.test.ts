@@ -90,17 +90,20 @@ afterEach(async () => {
 
 /**
  * The test's own process census, with the product's shared host hang guard.
- * It throws instead of returning `[]` when `ps` failed, so a blind census can
- * never pass as "that process is gone".
+ * A failed read (no row for this process) is no observation, so it is read
+ * again; after three failures it throws instead of returning `[]`, so a blind
+ * census can never pass as "that process is gone".
  */
 async function census() {
-  const rows = await readProcessIdentities({
-    timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
-  });
-  if (!rows.some((row) => row.pid === process.pid)) {
-    throw new Error("process census failed");
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const rows = await readProcessIdentities({
+      timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+    });
+    if (rows.some((row) => row.pid === process.pid)) {
+      return rows;
+    }
   }
-  return rows;
+  throw new Error("process census failed");
 }
 
 function childEnv(home: string): Record<string, string> {

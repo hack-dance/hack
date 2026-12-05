@@ -139,7 +139,9 @@ hack logs --follow
 ```
 
 The first command prints recent lines. The second keeps watching; Ctrl-C stops
-watching, not the project. Logs can contain secret values, so don't paste raw
+watching, not the project. Plain `hack logs` follows in a terminal; without one
+(a script, a CI job, an agent) or with `--no-interactive`, it prints what exists
+and exits unless you pass `--follow`. Logs can contain secret values, so don't paste raw
 logs into a public issue.
 
 ```sh

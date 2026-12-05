@@ -319,6 +319,11 @@ pub(super) fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, Can
         )?)
         .map_err(|_| refused());
     }
+    // HACK-2908: only a serving owner publishes a route and supervises its
+    // publisher. `run` returns at ready with no owner, so it never admits one.
+    if prepared.input().inputs().route.is_some() {
+        return Err(refused());
+    }
     serde_json::to_value(native::run_with_storage_tool(
         candidate,
         prepared,

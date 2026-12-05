@@ -3281,17 +3281,49 @@ mod cache_tests {
 
     static CACHE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    struct FixtureDir(PathBuf);
+
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct FixtureAlias(PathBuf);
+
+    impl Drop for FixtureAlias {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    struct FixtureChild(Child);
+
+    impl FixtureChild {
+        fn spawn() -> Self {
+            Self(Command::new("/bin/sleep").arg("60").spawn().unwrap())
+        }
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     struct LiveLookupFixture {
         candidate: Candidate,
-        short_home: PathBuf,
-        pub_dir: PathBuf,
         binary_path: PathBuf,
         binary_payload: Vec<u8>,
         entry: Entry,
-        child: Child,
         child_executable: PathBuf,
+        child: FixtureChild,
         _frontend: UnixDatagram,
         _control: UnixDatagram,
+        short_home: FixtureAlias,
+        pub_dir: FixtureDir,
+        _checkout: FixtureDir,
     }
 
     impl LiveLookupFixture {
@@ -3301,27 +3333,31 @@ mod cache_tests {
         }
 
         fn new_in_checkout(base: PathBuf, binary_size: usize) -> Self {
+            let checkout = FixtureDir(base);
+            let candidate = Candidate::discover(&checkout.0).unwrap();
             let seq = CACHE_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = Candidate::discover(&base).unwrap();
-            let owner_token = format!("{:016x}{:016x}", std::process::id(), seq);
-            let short_suffix = format!(
-                "{:06x}{:06x}",
-                std::process::id() & 0xff_ffff,
-                seq & 0xff_ffff
-            );
-            let short_home = PathBuf::from(format!("/private/tmp/hkl-{short_suffix}"));
+            // Nextest starts each test in a separate process. The reservation carries
+            // the PID and sequence, and the random owner prefix distinguishes PID reuse.
+            let reservation = format!("{:016x}{seq:016x}", std::process::id());
+            let mut owner_bytes = [0u8; 16];
+            File::open("/dev/urandom")
+                .unwrap()
+                .read_exact(&mut owner_bytes)
+                .unwrap();
+            let owner_token = format!("{:x}", crate::Hex(owner_bytes));
+            let short_home = PathBuf::from(format!("/private/tmp/hkl-{}", &owner_token[..12]));
             let smolvm_dir = candidate.state_root.join("run/smolvm");
             let home_dir = smolvm_dir.join("home");
             state::private_directory(&smolvm_dir).unwrap();
             state::private_directory(&home_dir).unwrap();
-            let _ = fs::remove_file(&short_home);
             symlink(&home_dir, &short_home).unwrap();
+            let short_home = FixtureAlias(short_home);
             let owner_json = serde_json::json!({
                 "version": 1,
                 "checkout": candidate.checkout,
                 "token": owner_token,
                 "machine": format!("hack-{}", &owner_token[..12]),
-                "short_home": short_home,
+                "short_home": short_home.0,
                 "created": false,
                 "phase": "running",
                 "process": null,
@@ -3340,8 +3376,8 @@ mod cache_tests {
                 owner_token
             );
 
-            let child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-            let observed_child = identity::observe(child.id() as i32).unwrap();
+            let child = FixtureChild::spawn();
+            let observed_child = identity::observe(child.0.id() as i32).unwrap();
             let child_executable = observed_child.executable.clone();
 
             let mut binary_payload = vec![0x5au8; binary_size];
@@ -3353,7 +3389,6 @@ mod cache_tests {
                 ensure_cached_binary(&candidate, &digest, &binary_payload, observed_child.uid)
                     .unwrap();
 
-            let reservation = format!("{:016x}{:016x}", 0xbeef_u64, seq);
             let mut process = observed_child;
             process.executable = binary_path.clone();
             let mut entry = Entry {
@@ -3374,14 +3409,16 @@ mod cache_tests {
 
             let pub_dir = directory(&entry);
             fs::DirBuilder::new().mode(0o700).create(&pub_dir).unwrap();
-            let dir_meta = fs::symlink_metadata(&pub_dir).unwrap();
+            // Arm cleanup only after exclusive creation succeeds.
+            let pub_dir = FixtureDir(pub_dir);
+            let dir_meta = fs::symlink_metadata(&pub_dir.0).unwrap();
             entry.directory = Some((dir_meta.dev(), dir_meta.ino()));
 
-            let frontend_path = pub_dir.join("frontend");
+            let frontend_path = pub_dir.0.join("frontend");
             let frontend = UnixDatagram::bind(&frontend_path).unwrap();
             fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
             let frontend_meta = fs::symlink_metadata(&frontend_path).unwrap();
-            let frontend_receipt = pub_dir.join("frontend.identity");
+            let frontend_receipt = pub_dir.0.join("frontend.identity");
             fs::write(
                 &frontend_receipt,
                 format!(
@@ -3395,11 +3432,11 @@ mod cache_tests {
             .unwrap();
             fs::set_permissions(&frontend_receipt, fs::Permissions::from_mode(0o600)).unwrap();
 
-            let control_path = pub_dir.join("control");
+            let control_path = pub_dir.0.join("control");
             let control = UnixDatagram::bind(&control_path).unwrap();
             fs::set_permissions(&control_path, fs::Permissions::from_mode(0o700)).unwrap();
             let control_meta = fs::symlink_metadata(&control_path).unwrap();
-            let control_receipt = pub_dir.join("control.identity");
+            let control_receipt = pub_dir.0.join("control.identity");
             fs::write(
                 &control_receipt,
                 format!(
@@ -3427,6 +3464,7 @@ mod cache_tests {
                 child_executable,
                 _frontend: frontend,
                 _control: control,
+                _checkout: checkout,
             }
         }
 
@@ -3487,16 +3525,6 @@ mod cache_tests {
         }
     }
 
-    impl Drop for LiveLookupFixture {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = fs::remove_file(&self.short_home);
-            let _ = fs::remove_dir_all(&self.pub_dir);
-            let _ = fs::remove_dir_all(&self.candidate.checkout);
-        }
-    }
-
     #[test]
     fn repeated_lookups_hit_cache_and_return_identical_route_results() {
         let fixture = LiveLookupFixture::new(64 * 1024);
@@ -3533,8 +3561,11 @@ mod cache_tests {
 
     #[test]
     fn warm_authority_lookup_refuses_aliased_ancestor_with_live_publisher_and_socket() {
-        let outer = crate::private_test_root(&std::env::temp_dir(), "hack-pub-live-ancestor");
-        let inner = outer.join("inner");
+        let outer = FixtureDir(crate::private_test_root(
+            &std::env::temp_dir(),
+            "hack-pub-live-ancestor",
+        ));
+        let inner = outer.0.join("inner");
         let checkout = inner.join("checkout");
         fs::create_dir_all(&checkout).unwrap();
         let fixture = LiveLookupFixture::new_in_checkout(checkout, 16 * 1024);
@@ -3551,7 +3582,7 @@ mod cache_tests {
 
         // Rename an ancestor above state_root and replace it with a symlink while
         // the publisher process and Unix sockets remain alive and untouched.
-        let moved = outer.join("moved");
+        let moved = outer.0.join("moved");
         fs::rename(&inner, &moved).unwrap();
         symlink(&moved, &inner).unwrap();
         let err = fixture.lookup("api.demo.hack", &mut cache).unwrap_err();
@@ -3561,7 +3592,6 @@ mod cache_tests {
         fs::remove_file(&inner).unwrap();
         fs::rename(&moved, &inner).unwrap();
         drop(fixture);
-        let _ = fs::remove_dir_all(&outer);
     }
 
     #[test]
@@ -3656,7 +3686,7 @@ mod cache_tests {
             "checkout": fixture.candidate.checkout,
             "token": other_token,
             "machine": format!("hack-{}", &other_token[..12]),
-            "short_home": fixture.short_home,
+            "short_home": fixture.short_home.0,
             "created": false,
             "phase": "running",
             "process": null,
@@ -3685,7 +3715,7 @@ mod cache_tests {
         assert_eq!(cache.binary_hash_hits, 1);
 
         // 1. Replacing the frontend socket while cache is warm must fail closed immediately.
-        let frontend_path = fixture.pub_dir.join("frontend");
+        let frontend_path = fixture.pub_dir.0.join("frontend");
         fs::remove_file(&frontend_path).unwrap();
         let replacement_sock = UnixDatagram::bind(&frontend_path).unwrap();
         fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -3698,7 +3728,7 @@ mod cache_tests {
         fs::set_permissions(&frontend_path, fs::Permissions::from_mode(0o700)).unwrap();
         let fm = fs::symlink_metadata(&frontend_path).unwrap();
         fs::write(
-            fixture.pub_dir.join("frontend.identity"),
+            fixture.pub_dir.0.join("frontend.identity"),
             format!(
                 "HKPF1 {} {} {} {}\n",
                 fixture.entry.process.pid,
@@ -3709,7 +3739,7 @@ mod cache_tests {
         )
         .unwrap();
         fs::set_permissions(
-            fixture.pub_dir.join("frontend.identity"),
+            fixture.pub_dir.0.join("frontend.identity"),
             fs::Permissions::from_mode(0o600),
         )
         .unwrap();
@@ -3732,12 +3762,12 @@ mod cache_tests {
         }
 
         // 3. Reap the dead child -> still fails closed.
-        let _ = fixture.child.wait();
+        let _ = fixture.child.0.wait();
         assert!(fixture.lookup("api.demo.hack", &mut cache).is_err());
 
         // 4. Simulate PID reuse: a new live child with the old recorded start_micros fails closed.
-        let mut reused_child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-        let reused_pid = reused_child.id() as i32;
+        let reused_child = FixtureChild::spawn();
+        let reused_pid = reused_child.0.id() as i32;
         fixture.entry.process.pid = reused_pid;
         fixture.entry.process.start_micros =
             fixture.entry.process.start_micros.saturating_sub(1).max(1);
@@ -3745,8 +3775,8 @@ mod cache_tests {
             ("frontend", "HKPF1", fixture.entry.reservation.as_str()),
             ("control", "HKPC1", fixture.entry.token.as_str()),
         ] {
-            let sm = fs::symlink_metadata(fixture.pub_dir.join(name)).unwrap();
-            let rp = fixture.pub_dir.join(format!("{name}.identity"));
+            let sm = fs::symlink_metadata(fixture.pub_dir.0.join(name)).unwrap();
+            let rp = fixture.pub_dir.0.join(format!("{name}.identity"));
             fs::write(
                 &rp,
                 format!("{kind} {reused_pid} {} {} {token}\n", sm.dev(), sm.ino()),
@@ -3758,8 +3788,6 @@ mod cache_tests {
         save(&fixture.candidate, &entries).unwrap();
         let err = fixture.lookup("api.demo.hack", &mut cache).unwrap_err();
         assert_eq!(err.code, "process_identity_mismatch");
-        let _ = reused_child.kill();
-        let _ = reused_child.wait();
     }
 
     #[test]

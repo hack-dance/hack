@@ -1,0 +1,30 @@
+stateDiagram-v2
+    [*] --> Preparing
+    Preparing --> Ready: GraphReady
+    Ready --> Reserved: Reserve
+    Reserved --> Relaying: Relay
+    Relaying --> Launched: Launch
+    Launched --> Observed: Observe
+    Observed --> Reported: Report [observed]
+    Launched --> ExitedEarly: PublisherExit
+    Observed --> ExitedEarly: PublisherExit
+    Reported --> ExitedEarly: PublisherExit
+    Preparing --> Cleaning: BeginCleanup
+    Ready --> Cleaning: BeginCleanup
+    Reserved --> Cleaning: BeginCleanup
+    Relaying --> Cleaning: BeginCleanup
+    Launched --> Cleaning: BeginCleanup
+    Observed --> Cleaning: BeginCleanup
+    Reported --> Cleaning: BeginCleanup
+    ExitedEarly --> Cleaning: BeginCleanup [bind exit]
+    Cleaning --> Released: Release
+    Released --> Stopped: StopContainers
+    Stopped --> Retired: Reap
+    Retired --> [*]
+
+    class Reported ok
+    class Observed live
+    class Launched,Relaying,Reserved wait
+    class ExitedEarly fail
+    class Cleaning,Released,Stopped idle
+    class Retired ok

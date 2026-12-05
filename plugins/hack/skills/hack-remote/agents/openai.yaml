@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Remote"
+  short_description: "Prepare a Hack project on a remote host"
+  default_prompt: "Use $hack-remote to prepare and verify this Hack project on a fresh remote machine or cloud environment."
+
+policy:
+  allow_implicit_invocation: true

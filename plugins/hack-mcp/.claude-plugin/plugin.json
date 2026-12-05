@@ -10,5 +10,11 @@
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "developer-tools", "agents", "mcp"],
+  "displayName": "Hack MCP",
+  "icon": "./assets/icon.png",
+  "documentationUrl": "https://hack.foo/docs/v5",
+  "engines": {
+    "claude-code": ">=2.1.275"
+  },
   "mcpServers": "./.mcp.json"
 }

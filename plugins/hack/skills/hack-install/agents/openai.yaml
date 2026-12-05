@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Install"
+  short_description: "Install, verify, upgrade, or roll back Hack"
+  default_prompt: "Use $hack-install to verify the installed Hack CLI and check that this machine is ready."
+
+policy:
+  allow_implicit_invocation: true

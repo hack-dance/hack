@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { isRecord } from "./guards.ts";
 import {
@@ -266,6 +266,7 @@ function materialEffectAllowed(
     return (
       state.pending.generationId === generationId &&
       (startup ||
+        operation === "seed" ||
         (operation === "run" &&
           state.current === null &&
           coldStoragePending !== null &&
@@ -417,7 +418,12 @@ type PendingReceipt = NativeComposePending &
     readonly projection?: ProjectionAnchor;
   };
 
-export type NativeComposeOperation = "up" | "restart" | "run" | "down";
+/**
+ * `seed` (HACK-2905) creates, enrolls and fills a first generation's storage
+ * and commits it current and stopped. It never holds workload ("effect")
+ * authority, so no workload can mount a target before the seed commits.
+ */
+export type NativeComposeOperation = "up" | "restart" | "run" | "down" | "seed";
 export type NativeComposePending = {
   readonly token: string;
   readonly operation: NativeComposeOperation;
@@ -666,7 +672,9 @@ function pendingValid(value: unknown): value is PendingReceipt {
     anchorValid(value) &&
     typeof value.token === "string" &&
     TOKEN.test(value.token) &&
-    ["up", "restart", "run", "down"].includes(String(value.operation)) &&
+    ["up", "restart", "run", "down", "seed"].includes(
+      String(value.operation)
+    ) &&
     (!Object.hasOwn(value, "recoveryToken") ||
       (typeof value.recoveryToken === "string" &&
         TOKEN.test(value.recoveryToken))) &&
@@ -1169,15 +1177,103 @@ function hookComplete<T>(result: {
 }): boolean {
   return result.outcome === "complete" && result.ready;
 }
+/**
+ * A seed runs only on an instance that has never had a current generation, a
+ * retained birth or a witness, or resumes its own interrupted seed. A pending
+ * seed is never started, run, stopped or recovered by another operation: only
+ * a seed resume or the abandon transition may end it, so an enrolled target
+ * that may hold a partial copy is never adopted as current by `down --recover`.
+ */
+function admitSeed<T>(
+  input: NativeComposeEffectOptions<T>,
+  state: Receipt
+): void {
+  if (input.operation !== "seed") {
+    if (state.pending?.operation === "seed") {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+    }
+    return;
+  }
+  if (
+    input.afterHooks !== undefined ||
+    input.downHooks !== undefined ||
+    input.projection !== undefined ||
+    input.beforeComplete !== undefined ||
+    input.captureStorage !== undefined ||
+    input.storageWitnesses?.kind !== "directory-xattr"
+  ) {
+    refuse();
+  }
+  if (state.current !== null || state.beforeHooks !== null) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  if (input.recoverPending === true) {
+    if (
+      state.pending?.operation !== "seed" ||
+      state.pending.generationId !== input.generation.generationId
+    ) {
+      throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+    }
+    return;
+  }
+  if (
+    state.pending !== null ||
+    (state.storage?.length ?? 0) !== 0 ||
+    (state.storageWitnesses?.length ?? 0) !== 0
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+}
+/** An uncommitted seed and only the witness entries it armed itself. */
+function unusedSeedTargets(state: Receipt): {
+  readonly pending: PendingReceipt;
+  readonly targets: readonly NativeComposeStorageWitnessState[];
+} {
+  const pending = state.pending;
+  if (
+    state.current !== null ||
+    state.beforeHooks !== null ||
+    pending === null ||
+    pending.operation !== "seed"
+  ) {
+    throw new NativeComposeGenerationError("E_NATIVE_COMPOSE_UNCERTAIN");
+  }
+  const targets = state.storageWitnesses ?? [];
+  const names = new Set(targets.map((entry) => entry.name));
+  const bound = targets.every(
+    (entry) =>
+      entry.generationId === pending.generationId &&
+      entry.pendingToken === pending.token &&
+      entry.admission === "initial-create" &&
+      entry.originalVolume === null
+  );
+  if (!(bound && (state.storage ?? []).every((v) => names.has(v.name)))) {
+    return refuse();
+  }
+  return { pending, targets };
+}
+function requireSeedTargetsDeclared(
+  document: Readonly<Record<string, unknown>>,
+  targets: readonly NativeComposeStorageWitnessState[]
+): void {
+  const declared = isRecord(document.volumes) ? document.volumes : {};
+  for (const entry of targets) {
+    const volume = declared[entry.storage];
+    if (!(isRecord(volume) && volume.name === entry.name)) {
+      refuse();
+    }
+  }
+}
 function admitEffect<T>(
   input: NativeComposeEffectOptions<T>,
   state: Receipt,
   mode: "prepare" | "saved" | undefined,
   admission: { readonly carrierRecovery: boolean }
 ): void {
-  if (!["up", "restart", "run", "down"].includes(input.operation)) {
+  if (!["up", "restart", "run", "down", "seed"].includes(input.operation)) {
     refuse();
   }
+  admitSeed(input, state);
   admitDownHooks(input, state);
   admitWitnessEffect(input.operation, input.recoverPending, state);
   if (
@@ -1209,7 +1305,7 @@ function admitEffect<T>(
   if (
     state.pending !== null &&
     !(
-      input.operation === "down" &&
+      (input.operation === "down" || input.operation === "seed") &&
       input.recoverPending === true &&
       input.generation.generationId === state.pending.generationId
     )
@@ -1231,6 +1327,10 @@ function completedReceipt(
 ): Receipt {
   if (operation === "up" || operation === "restart") {
     return { ...state, current: anchor, stopped: false, pending: null };
+  }
+  if (operation === "seed") {
+    // Filled and re-proved storage becomes current with nothing running.
+    return { ...state, current: anchor, stopped: true, pending: null };
   }
   if (operation === "run") {
     return {
@@ -1277,6 +1377,25 @@ export type NativeComposeMutation = {
     readonly outcome: "complete" | "uncertain";
     readonly value: T;
   }>;
+  /**
+   * Abandon an uncommitted seed (HACK-2905). Only a receipt whose current
+   * generation was never set and whose pending operation is `seed` qualifies:
+   * every other operation refuses while a seed is pending, so no workload can
+   * have mounted its targets. Every witness entry must be bound to that exact
+   * pending seed with `initial-create` admission. `remove` receives exactly
+   * those targets and must leave each one absent; it proves on the engine that
+   * each present volume is the one this seed provisioned and that no container
+   * references it. The store then removes their private witness slots and
+   * resets the receipt to a fresh instance. A crash at any point leaves the
+   * pending seed in place, so the transition can be run again.
+   */
+  abandonUnusedSeed(opts: {
+    readonly assertFresh: () => Promise<void>;
+    readonly remove: (input: {
+      readonly generation: NativeComposeGeneration;
+      readonly targets: readonly NativeComposeStorageWitnessState[];
+    }) => Promise<void>;
+  }): Promise<void>;
 };
 export type NativeComposeGenerationStore = {
   readonly identity: NativeComposeIdentity;
@@ -1316,7 +1435,8 @@ export type NativeComposeGenerationStore = {
  * identity without reading authored contents or managed env. It cannot publish/start.
  * Held directories and effect-time checks detect rebinding, but cannot freeze arbitrary
  * outside edits. Locks are never stolen; interrupted locks require explicit recovery.
- * No API removes generations or persistent engine data.
+ * No API removes generations or persistent engine data; only `abandonUnusedSeed`
+ * hands an uncommitted seed's own targets to its caller's removal callback.
  */
 export async function openNativeComposeGenerationStore(opts: {
   readonly projectRoot: string;
@@ -2107,6 +2227,10 @@ export async function openNativeComposeGenerationStore(opts: {
               !(
                 (effectOperation === "up" ||
                   effectOperation === "restart" ||
+                  (effectOperation === "seed" &&
+                    (!intent ||
+                      (intent.admission === "initial-create" &&
+                        intent.carrier === "directory-xattr"))) ||
                   (effectOperation === "run" &&
                     coldStoragePending !== null &&
                     JSON.stringify(activePending) ===
@@ -2824,6 +2948,55 @@ export async function openNativeComposeGenerationStore(opts: {
                 });
                 throw error;
               }
+            },
+            async abandonUnusedSeed(options) {
+              const captured = Object.freeze({ ...options });
+              await runAction(async () => {
+                requireActive();
+                if (opts.mode === "saved") {
+                  refuse();
+                }
+                const state = await receipt();
+                const { pending, targets } = unusedSeedTargets(state);
+                const generation = await load(pending.generationId, {
+                  generationId: pending.generationId,
+                  manifestHash: pending.manifestHash,
+                  manifest: pending.manifest,
+                });
+                const document = await readGenerationDocument(generation);
+                requireSeedTargetsDeclared(document, targets);
+                await assertFresh(captured.assertFresh);
+                await captured.remove({
+                  generation,
+                  targets: structuredClone(targets),
+                });
+                await assertFresh(captured.assertFresh);
+                requireActive();
+                const latest = await receipt();
+                if (JSON.stringify(latest) !== JSON.stringify(state)) {
+                  return refuse();
+                }
+                // The volumes are proven absent, so their slots no longer name
+                // any engine object. A slot left behind would refuse the next
+                // seed's exclusive slot creation for the same fixed name.
+                const slots = join(instanceRoot, "storage-witnesses");
+                for (const entry of targets) {
+                  await rm(join(slots, hash(entry.name)), {
+                    recursive: true,
+                    force: true,
+                  });
+                }
+                await check();
+                await save({
+                  version: 1,
+                  identity: ownedIdentity,
+                  checkout: checkoutAnchor,
+                  current: null,
+                  stopped: true,
+                  pending: null,
+                  beforeHooks: null,
+                });
+              });
             },
           };
           Object.defineProperty(mutation, "materialAuthority", {

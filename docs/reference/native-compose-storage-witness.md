@@ -147,3 +147,94 @@ publishing its enrolled reference. The one-volume cold-run control reaches the
 actual pre-spawn boundary after eleven helper calls rather than fourteen; it
 intercepts the workload there and does not qualify Docker execution or timing.
 Post-effect generation and final receipt proofs remain separate.
+
+## Seeding new storage from existing data (HACK-2905)
+
+`hack config adopt --finish` (wired in a later change) moves an adopted
+project's data into new Hack-owned volumes. The native owner side has two
+transitions. Neither adds a trust path: the targets are created and enrolled
+exactly as a fresh native volume is, and no original volume is ever enrolled,
+written or removed. [The model](../../tests/models/tla/native-finish-copy/COVERAGE.md)
+checks the sequence and its [state chart](../diagrams/native-finish-copy.mmd)
+shows it.
+
+### Seed
+
+`seedNativeComposeCommandStorage` runs on an instance that has never had a
+current generation, a retained birth or a witness. Its pending operation is
+`seed`:
+
+1. The pinned helper dependency is checked and every target name must be absent
+   (the same cold-absence check as a first `up`).
+2. For each declared volume in turn: `initial-create` enrollment through the
+   Docker directory-xattr carrier (provision, marker seed, three-carrier
+   proof), then the caller's `fill`, which must return only after its copy is
+   verified. No project container may exist before or after each fill.
+3. After every fill, the full witness re-proof runs on every target. A fill
+   that lost a target root's marker refuses here.
+4. The effect's normal finalization proves again and the receipt commits the
+   generation current and **stopped**. Nothing is started.
+
+A seed holds `storage-create` authority only, never workload (`effect`)
+authority. While it is pending, `up`, `restart`, `run`, `exec` and
+`down --recover` all refuse, so a target that may hold a partial copy is never
+mounted and never committed by another path.
+
+| Interrupted at | State left | Next step |
+| --- | --- | --- |
+| Before the pending intent | No intent, no volume | Seed again |
+| Enrollment of a target | Pending `seed`, an `Expected` witness or an unsettled helper journal | Seeding again refuses (`E_RECOVERY_REQUIRED`); abandon, then seed again |
+| A fill or the re-proof | Pending `seed`, every armed target `Enrolled` | Seed again with the same generation: each enrolled target is re-proved, emptied (root and marker stay) and filled again |
+| After the commit | Current and stopped | Done; abandon refuses |
+
+### Abandon an unused seed
+
+The target names are fixed by the instance and storage name, so a retry cannot
+choose new ones. `abandonNativeComposeUnusedSeed` removes them only with both
+proofs:
+
+- **Journal (generation store).** No generation was ever current, the pending
+  operation is `seed`, and every witness entry is `initial-create`, bound to
+  that exact pending generation and token. Since a seed starts only on a fresh
+  instance and blocks every other operation, no workload can have mounted a
+  target.
+- **Engine (`removeNativeComposeUnusedSeedVolumes`).** A present target must
+  carry this instance's owner, instance and storage labels and a
+  `storage-provision` nonce whose private provision record in this checkout
+  names exactly that volume; an enrolled target must also still have its
+  enrolled birth. No container, running or stopped, may reference it, and
+  `docker volume rm` runs without force. An absent target is already done.
+
+The store then removes those targets' private witness slots (otherwise the
+next seed's exclusive slot creation refuses) and writes a fresh receipt. A
+crash at any point leaves the pending seed, and abandoning again is safe. A
+leftover helper container that still references a target makes abandon refuse
+until it is gone.
+
+### Copy helper
+
+`createNativeComposeFinishCopy` runs in the pinned witness helper image (GNU
+tar 1.35, coreutils and findutils in `oven/bun:1.4.4-slim`), never pulled,
+with `--network none`, a read-only root filesystem, `no-new-privileges`, and
+only the file capabilities tar needs to keep owners and modes (`CHOWN`,
+`DAC_OVERRIDE`, `DAC_READ_SEARCH`, `FOWNER`, `FSETID`, `MKNOD`, `SETFCAP`).
+The source is mounted read-only; the target must carry this instance's owner
+labels. One container name per target fences concurrent or leftover helpers.
+
+- **Space.** `du -sB1` (allocated) and `du -sb --apparent-size` on the source,
+  `df --output=avail` on the target, measured again before each volume. It
+  refuses unless free ≥ allocated + max(10 %, 1 GiB), with
+  `E_NO_SPACE`: "Not enough free disk to copy storage db: needs 13.2 GiB
+  (14173392077 bytes), 8.0 GiB free (8589934592 bytes)."
+- **Copy.** Only into an empty target:
+  `tar --format=posix --xattrs --xattrs-include='*' --xattrs-exclude='user.hack.storage.*' --acls --numeric-owner --sparse --one-file-system -cpf - .`
+  piped to `tar … --same-owner --same-permissions -xpf -`. Extracting `./`
+  applies the source root's owner and mode to the target root but leaves its
+  witness xattr in place; the re-proof checks that.
+- **Verify.** A manifest of both sides, sorted by path bytes: type, permission
+  bits, owner, group, size, link count, hard-link group, mtime of files and
+  directories, sha256 of file bytes (or symlink target, or device number),
+  every xattr including POSIX ACLs (the target's witness marker excluded).
+  The entry counts and the manifests' sha256 must match; otherwise the target
+  is not used. Sockets are skipped on both sides, since tar does not archive
+  them.

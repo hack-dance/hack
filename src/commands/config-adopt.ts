@@ -341,13 +341,14 @@ async function apply(opts: {
     signal: opts.signal,
   });
   try {
+    let archivedEdit: string | null = null;
     if (opts.recover && !opts.stop) {
       await store.recoverInterruptedLock();
-      await store.repairPublication({
+      ({ archivedEdit } = await store.repairPublication({
         action: opts.rollback ? "rollback" : "complete",
-      });
+      }));
     } else if (opts.rollback) {
-      await store.rollback();
+      ({ archivedEdit } = await store.rollback());
     } else {
       const code = await adoptPrepared(opts, store);
       if (code !== 0) {
@@ -360,11 +361,18 @@ async function apply(opts: {
       owner: "legacy-compose",
       status,
       original_data: "retained",
+      // HACK-2905: rollback kept a changed .hack/hack.project.json; the path
+      // is private state, never its contents.
+      ...(archivedEdit ? { edited_candidate_archive: archivedEdit } : {}),
     };
     process.stdout.write(
       opts.json
         ? `${JSON.stringify(report)}\n`
-        : `Legacy adoption ${status}; original resource identities and data retained.\n`
+        : `Legacy adoption ${status}; original resource identities and data retained.\n${
+            archivedEdit
+              ? `Your edited .hack/hack.project.json was kept at ${archivedEdit}\n`
+              : ""
+          }`
     );
     return 0;
   } finally {

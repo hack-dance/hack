@@ -10,7 +10,8 @@ import {
 } from "../src/backends/native-project-one-off.ts";
 import { NativeRuntimeRequestError } from "../src/backends/native-runtime-client.ts";
 import { CliUsageError } from "../src/cli/command.ts";
-import { handleRunCliError } from "../src/cli/run.ts";
+import { handleRunCliError, usagePathFromArgv } from "../src/cli/run.ts";
+import { CLI_SPEC } from "../src/cli/spec.ts";
 import { ClosedCliError, HackCliError } from "../src/lib/cli-result.ts";
 import { refuseUnsupportedNativeUpOptions } from "../src/lib/native-up-refusals.ts";
 import { setLoggerBackendOverride } from "../src/ui/logger.ts";
@@ -287,6 +288,38 @@ test("a usage error found while parsing still prints the help", async () => {
   expect(await handleRunCliError({ error, jsonRequested: false })).toBe(1);
   expect(output).toStartWith(`ERROR: ${error.message}\n`);
   expect(output).toContain("hack <command> [options]");
+});
+
+test("a parse error under a named command prints that command's help, not the root help (HACK-2938)", async () => {
+  const error = new CliUsageError("Unknown option(s): --bogus");
+  expect(
+    await handleRunCliError({
+      error,
+      jsonRequested: false,
+      usagePath: ["host", "exec"],
+    })
+  ).toBe(1);
+  expect(output).toStartWith(`ERROR: ${error.message}\n`);
+  expect(output).toContain("hack host exec [command...]");
+  expect(output).not.toContain("Core promises");
+});
+
+test("the usage path comes from the command words in argv", () => {
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["host", "exec", "--bogus", "--", "env"])
+  ).toEqual(["host", "exec"]);
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["--no-interactive", "env", "exec", "-x"])
+  ).toEqual(["env", "exec"]);
+  expect(usagePathFromArgv(CLI_SPEC, ["--bogus"])).toEqual([]);
+  // Option values are never read as command words (review finding).
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["host", "--scope", "shell", "exec", "--bogus"])
+  ).toEqual(["host", "exec"]);
+  expect(
+    usagePathFromArgv(CLI_SPEC, ["--path", "/tmp/example", "logs", "--bogus"])
+  ).toEqual(["logs"]);
+  expect(usagePathFromArgv(CLI_SPEC, ["nosuchcommand", "--x"])).toEqual([]);
 });
 
 test("a handler's usage refusal under --json stays one E_USAGE envelope", async () => {

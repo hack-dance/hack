@@ -503,13 +503,15 @@ boundedTest(
       await expectAdoptionLoginRefused();
       context.fixture.sourceRace = true;
       await save();
+      // The race edits .hack/hack.project.json: the closed way-out sentence
+      // names rollback (HACK-2905).
       await expect(
         tryLegacyComposeAdoptedCommand({
           cwd: context.projectRoot,
           operation: "up",
           detach: true,
         })
-      ).rejects.toThrow("values omitted");
+      ).rejects.toThrow("its file changed");
       expect(await mutationCommands()).toEqual([["container", "start", ID]]);
       expect((await readReceipt()).pendingOperation.operation).toBe("start");
       await expectAdoptionLoginRefused();

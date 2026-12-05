@@ -160,7 +160,10 @@ project:
   `mise.toml`).
 
 These checks do not run for an adopted Compose project (`hack config adopt`), whose inputs
-belong to the adoption, or on the native backend, which has its own `amd64 emulation` check.
+belong to the adoption, for a native-format project, which has no Compose inputs, or on the
+native backend, which has its own `amd64 emulation` check. For a native-format project, doctor
+reports each Compose-input check as skipped with that reason and adds a `native config` check
+that validates the native file, as `hack config validate` does.
 The `dev image tags` note covers images whose name contains `node` or `bun`.
 
 `hack ps --json` adds `emulated: true` to each Compose item whose image architecture differs from

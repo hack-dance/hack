@@ -3,7 +3,10 @@ import { HACK_PROJECT_DIR_PRIMARY } from "../constants.ts";
 import { COMPOSE_BACKEND_CHECK } from "./doctor-compose-backend.ts";
 import { selectLegacyComposeAdoptedRoot } from "./native-compose-adoption-command.ts";
 import { inspectLegacyComposeAdoptionSelection } from "./native-compose-adoption-marker.ts";
-import { assertLegacyProjectDiscovery } from "./project-input-selection.ts";
+import {
+  assertLegacyProjectDiscovery,
+  discoverProjectInputs,
+} from "./project-input-selection.ts";
 
 /**
  * An adopted (`hack config adopt`) Compose project as `hack doctor` sees it.
@@ -21,6 +24,15 @@ export type DoctorAdoptedProject = {
   readonly projectDirName: typeof HACK_PROJECT_DIR_PRIMARY;
   /** `pending`: an adoption operation is in progress or was interrupted. */
   readonly state: "active" | "pending";
+  /**
+   * `native-format`: a project whose own file is native-format (HACK-2923).
+   * It has no Compose inputs either, so doctor treats it as it treats an
+   * adoption: the checks that read Compose inputs are skipped with a named
+   * reason, and its native file is validated instead.
+   */
+  readonly source: "adoption" | "native-format";
+  /** The native file, for `native-format`. */
+  readonly nativeFile?: string;
 };
 
 /**
@@ -50,6 +62,7 @@ export async function findDoctorAdoptedProject(opts: {
     projectDir: join(projectRoot, HACK_PROJECT_DIR_PRIMARY),
     projectDirName: HACK_PROJECT_DIR_PRIMARY,
     state,
+    source: "adoption",
   };
 }
 
@@ -64,10 +77,33 @@ export async function preflightDoctorProject(opts: {
   readonly startDir: string;
 }): Promise<DoctorAdoptedProject | null> {
   const adopted = await findDoctorAdoptedProject(opts);
-  if (!adopted) {
-    await assertLegacyProjectDiscovery(opts);
+  if (adopted) {
+    return adopted;
   }
-  return adopted;
+  const native = await findDoctorNativeFormatProject(opts);
+  if (native) {
+    return native;
+  }
+  await assertLegacyProjectDiscovery(opts);
+  return null;
+}
+
+/** The native-format project discovery selects from `startDir`, or null. */
+export async function findDoctorNativeFormatProject(opts: {
+  readonly startDir: string;
+}): Promise<DoctorAdoptedProject | null> {
+  const selected = await discoverProjectInputs(opts);
+  if (selected?.kind !== "native") {
+    return null;
+  }
+  return {
+    projectRoot: selected.projectRoot,
+    projectDir: join(selected.projectRoot, HACK_PROJECT_DIR_PRIMARY),
+    projectDirName: HACK_PROJECT_DIR_PRIMARY,
+    state: "active",
+    source: "native-format",
+    nativeFile: selected.nativeFile,
+  };
 }
 
 /** Doctor's `project` check for an adopted project. Closed and value-free. */
@@ -76,6 +112,13 @@ export function adoptedProjectCheckResult(project: DoctorAdoptedProject): {
   readonly status: "ok" | "warn";
   readonly message: string;
 } {
+  if (project.source === "native-format") {
+    return {
+      name: "project",
+      status: "ok",
+      message: `Native-format project at ${project.projectDir}. It has no Compose inputs, so the checks that read them are skipped; the native config check validates its file.`,
+    };
+  }
   if (project.state === "pending") {
     return {
       name: "project",
@@ -129,7 +172,9 @@ export const ADOPTED_PROJECT_NOT_APPLICABLE_MESSAGE =
  * ones. A problem the adoption owns surfaces in the `project` check
  * (`warn` for a pending adoption) or in the adopted commands.
  */
-export function adoptedProjectNotApplicableResults(): readonly {
+export function adoptedProjectNotApplicableResults(
+  source: DoctorAdoptedProject["source"] = "adoption"
+): readonly {
   readonly name: (typeof ADOPTED_PROJECT_NOT_APPLICABLE_CHECKS)[number];
   readonly status: "ok";
   readonly message: string;
@@ -137,6 +182,13 @@ export function adoptedProjectNotApplicableResults(): readonly {
   return ADOPTED_PROJECT_NOT_APPLICABLE_CHECKS.map((name) => ({
     name,
     status: "ok",
-    message: ADOPTED_PROJECT_NOT_APPLICABLE_MESSAGE,
+    message:
+      source === "native-format"
+        ? NATIVE_FORMAT_PROJECT_NOT_APPLICABLE_MESSAGE
+        : ADOPTED_PROJECT_NOT_APPLICABLE_MESSAGE,
   }));
 }
+
+/** The skip wording for a native-format project (HACK-2923). */
+export const NATIVE_FORMAT_PROJECT_NOT_APPLICABLE_MESSAGE =
+  "Skipped (native-format project: it has no Compose inputs; hack config validate checks its file)";

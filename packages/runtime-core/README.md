@@ -63,7 +63,12 @@ the same hostname the frontend reviewed. After the owner reports ready, the fron
 takes the shared HTTPS lease for the run, waits until the host answers through it, and
 only then reports the project ready; it releases the lease after the run is proven
 removed. The lease identity is recorded beside the run record before the request is
-sent, so `hack down` releases the lease of a frontend that was killed. The shared HTTPS
+sent, so `hack down` releases the lease of a frontend that was killed. A frontend whose
+release is refused ends as a crash would, keeping that record and its admission lock for
+`hack down`. When the pool boot ended under the run, the release archives the earlier
+boot's shared HTTPS owner; `runtime archive-previous-boot-shared-https` proves a
+native-format run from its own journal (`removed` on the ended boot, owner unpublished,
+no resource, bridge slot or hostname publication left). The shared HTTPS
 owner verifies a native-format run through `graph native inspect`: Compose-format
 `graph inspect` answers `graph_native_run` for such a run id. The checked model is
 `tests/models/tla/native-route-lease`

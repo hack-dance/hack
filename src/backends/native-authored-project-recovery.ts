@@ -1660,14 +1660,15 @@ export async function recoverNativeAuthoredProject(
  * HACK-2908: the lost run's route held a shared HTTPS lease. The run is proven
  * removed, so release it by its recorded identity before the frontend's
  * records are retired; a refused release keeps the record and the recovery
- * resumes here. When the run's pool boot ended under it, its shared HTTPS
- * owner belongs to that earlier boot and is archived, not asked.
+ * resumes here. As for a Compose-format recovery, the release may archive the
+ * shared HTTPS owner of an earlier pool boot: the owner decides that from the
+ * current boot and the lease's owner generation, so a resumed recovery needs
+ * no memory of whether the boot ended.
  */
 async function releaseHttpsLease(opts: {
   readonly store: Pick<Store, "httpsLease">;
   readonly run: string;
   readonly runtime: NativeRuntimeSelection;
-  readonly endedBoot: boolean;
   readonly recover: typeof recoverNativeHttpsLease;
 }): Promise<void> {
   const identity = await opts.store.httpsLease.read(opts.run);
@@ -1677,7 +1678,7 @@ async function releaseHttpsLease(opts: {
   await opts.recover({
     runtime: opts.runtime,
     identity,
-    ...(opts.endedBoot ? { archivePreviousBoot: true } : {}),
+    archivePreviousBoot: true,
   });
   await opts.store.httpsLease.remove(opts.run);
 }
@@ -1948,7 +1949,6 @@ async function recoverUsing(
               store,
               run: selected.run,
               runtime,
-              endedBoot: sameBoot === false,
               recover: opts.recoverHttps ?? recoverNativeHttpsLease,
             });
             await retireAdmission(store, retirement, lease, held);

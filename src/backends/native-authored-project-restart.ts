@@ -71,6 +71,8 @@ export type NativeAuthoredProjectRestartOptions = {
   readonly overlay?: string | null;
   /** Native HTTPS port for the start half's generated runtime metadata URLs. */
   readonly httpsPort?: ServeOptions["httpsPort"];
+  /** The native HTTPS frontend the start half serves a routed project through (HACK-2908). */
+  readonly https?: ServeOptions["https"];
   /** Budget of each half; the stop half does not lend time to the start half. */
   readonly startupTimeoutMs: number;
   /**
@@ -185,6 +187,7 @@ export async function restartNativeAuthoredProject(
         profiles: opts.profiles,
         overlay: opts.overlay,
         httpsPort: opts.httpsPort,
+        ...(opts.https === undefined ? {} : { https: opts.https }),
         startupTimeoutMs: opts.startupTimeoutMs,
         ...(opts.expectedStartTimeoutSeconds === undefined
           ? {}

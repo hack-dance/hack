@@ -285,6 +285,14 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
+   * How an owner ends when its removed run's HTTPS lease could not be released
+   * (HACK-2908): as a crash would, keeping its admission lock, the lease
+   * record and every other record, so `hack down` releases the lease and
+   * retires them. The CLI exits the process; tests observe it. Never returns
+   * normally.
+   */
+  readonly exitOnLeaseKept?: () => Promise<never>;
+  /**
    * The native HTTPS frontend this machine selected (HACK-2908). With it, a
    * project whose one route has the served shape asks the runtime's owner to
    * publish that route, and this frontend takes the shared HTTPS lease for
@@ -338,6 +346,18 @@ const POOL_ENDED_CODES = new Set([
 /** The line a live-stop owner writes before it exits as a crash would. */
 export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
   "The native pool boot of this run ended under it (runtime down --force or a crash); its owner exits and keeps the run and its data for hack down in this project.";
+
+/** The line an owner writes when it could not release its run's HTTPS lease. */
+export const NATIVE_AUTHORED_LEASE_KEPT_EXIT =
+  "The native HTTPS lease of this run could not be released after the run was removed; its owner exits and keeps the run's records. Run hack down in this project to finish.";
+
+function exitWithLeaseKept(): Promise<never> {
+  process.stderr.write(`${NATIVE_AUTHORED_LEASE_KEPT_EXIT}\n`);
+  // No unwinding, as for an ended pool boot: only an interrupted admission
+  // lock lets the dead-owner recovery select this run and release the lease
+  // by its recorded identity.
+  return process.exit(1);
+}
 
 function exitAsCrash(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
@@ -974,10 +994,17 @@ async function runPreparedLifecycle(ctx: {
   try {
     await retireAttempt({
       ...retirement,
-      // The run is confirmed removed: release the route's HTTPS lease first,
-      // so a refused release keeps every record for `hack down` to finish.
+      // The run is confirmed removed: release the route's HTTPS lease first.
+      // A refused release must keep every record and the admission lock:
+      // unwinding would retire the lock and leave records the dead-owner
+      // recovery cannot select, with the lease still held. End as a crash
+      // would instead; `hack down` then releases the lease by its record.
       beforeRetire: async (cleaned) => {
-        await ctx.routeHttps.release();
+        try {
+          await ctx.routeHttps.release();
+        } catch {
+          await (ctx.options.exitOnLeaseKept ?? exitWithLeaseKept)();
+        }
         await liveStop?.retire(cleaned);
       },
     });

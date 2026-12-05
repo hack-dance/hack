@@ -2586,6 +2586,10 @@ violate `NoRetireOverLease` at `Retire`. `settlement-reachable.cfg` must reach
 a complete settlement.
 
 Outside the model: the shared owner's own lifetime and other projects' leases
-(see `shared-https-lifetime`), a refused release and its retry, a pool boot
-that ended under the run (the recovery then archives the earlier boot's owner),
-and the host check between the grant and ready. Nothing here ran on a real VM.
+(see `shared-https-lifetime`), and the host check between the grant and ready.
+A refused release is modelled only as `FrontLost`: the frontend then ends as a
+crash would (`exitOnLeaseKept`), keeping its admission lock and the record, so
+the recovery's `Release` is the retry. A pool boot that ended under the run is
+not modelled: the recovery's release then archives the earlier boot's shared
+owner, and the runtime's archive proves a native-format run from its own
+`removed` journal (`verify_removed_ended_boot`). Nothing here ran on a real VM.

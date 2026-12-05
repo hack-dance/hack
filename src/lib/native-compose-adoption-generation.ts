@@ -338,6 +338,21 @@ export function legacyAdoptionProbePhaseMs(opts: {
 }
 
 /**
+ * The one clock of a routed publication or rollback: from its first read to its
+ * last routing proof. Each runs many inspection phases under that clock (every
+ * owner recheck inside the proof is a phase of its own), so a caller that names
+ * no bound gets the largest phase clock, not the default of a single phase.
+ * With the single-phase default, `hack config adopt --rollback` of a routed
+ * project ran out of time on a real engine with nothing changed (HACK-2967).
+ */
+function routingProofBudgetMs(ctx: Context): number {
+  return Math.min(
+    ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_MAX_MS,
+    LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
+  );
+}
+
+/**
  * A known probe timeout stays a timeout even without an aggregate deadline.
  * With a caller deadline, an unclassified failure after expiry also reports
  * deadline rather than invalid state (HACK-1458, HACK-1810).
@@ -2671,12 +2686,7 @@ async function completePublication(
     ) {
       refuse();
     }
-    const routingDeadline =
-      Date.now() +
-      Math.min(
-        ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_DEFAULT_MS,
-        LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
-      );
+    const routingDeadline = Date.now() + routingProofBudgetMs(ctx);
     stage = "publication-inputs";
     const loaded = await readInputs(ctx, publication.generation);
     // Publishing pins the bound override for the adoption's life. An earlier
@@ -2820,12 +2830,7 @@ async function completeRollback(
   if (!publication || publication.phase !== "rolling-back") {
     refuse();
   }
-  const routingDeadline =
-    Date.now() +
-    Math.min(
-      ctx.timeoutMs ?? LEGACY_ADOPTION_PROBE_PHASE_DEFAULT_MS,
-      LEGACY_ADOPTION_PROBE_PHASE_MAX_MS
-    );
+  const routingDeadline = Date.now() + routingProofBudgetMs(ctx);
   const loaded = await readInputs(
     ctx,
     publication.generation,

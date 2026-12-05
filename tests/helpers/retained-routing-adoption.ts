@@ -669,16 +669,19 @@ exec "\${0%/*}/compiler-implementation" "$@"
     },
     /** The store's proof deadline. Deadline-refusal controls keep the 15 s default;
      * a compound lifecycle test may ask for the 60 s product cap so suite load cannot
-     * expire its rollback proof. Both values are well-known product bounds. */
+     * expire its rollback proof. Both values are well-known product bounds. `null`
+     * names no bound at all, which is how `hack config adopt` opens the store. */
     store: (
       opts: {
-        readonly timeoutMs?: RetainedRoutingStoreTimeoutMs;
+        readonly timeoutMs?: RetainedRoutingStoreTimeoutMs | null;
         readonly deadline?: number;
       } = {}
     ) =>
       openLegacyComposeAdoptedGenerationStore({
         projectRoot: root,
-        timeoutMs: opts.timeoutMs ?? 15_000,
+        ...(opts.timeoutMs === null
+          ? {}
+          : { timeoutMs: opts.timeoutMs ?? 15_000 }),
         deadline: opts.deadline,
       }),
     operation: async (

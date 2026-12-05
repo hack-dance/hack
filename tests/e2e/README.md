@@ -611,6 +611,11 @@ override: the next `up` must refuse, name
 still changed, and every file outside `.git` must be byte-identical to the
 pre-adoption snapshot apart from the adoption record.
 
+The scenario logs each command's exit code and wall time. Publication and
+rollback of a routed adoption each run under a fixed 60-second proof clock
+when `hack config adopt` is the caller, so a slow engine shows in those lines
+before it shows as a refusal.
+
 `up` runs before `global ca --print` on purpose. Once the local CA has been
 exported to Hack's home, `hack up` also mounts it into each service through the
 internal override, and adoption still refuses containers with those extra

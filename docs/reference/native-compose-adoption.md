@@ -799,6 +799,20 @@ Adoption now accepts that one file at that one place:
   project's rollback. The containers must be stopped first; with a changed
   override `hack down` refuses like every other adopted command, so stop them
   with Docker directly.
+- **Time.** A routed publication or rollback runs all of its checks under one
+  clock, from its first read to its last routing proof. `hack config adopt`
+  names no deadline of its own, and that clock used to be the 15-second
+  default of a single check phase. A routed rollback repeats its ownership
+  checks around every routing proof (about 1,500 engine reads for the
+  one-service test fixture), so on a real engine it ran out of time with
+  nothing changed: `hack config adopt --rollback` failed with the caller
+  deadline message or, when the clock ran out inside the routing proof, with
+  the general "state is invalid, unsafe or changed" message. The clock is now
+  the 60-second cap whenever the caller names no bound. A bound the caller
+  names still applies. A run that reaches the clock still refuses, changes
+  nothing further and leaves the switch pending for
+  `hack config adopt --recover --rollback`; the cap is fixed, so an engine too
+  slow to finish within it still fails here.
 
 The proof version did not change (`projection_version` 1): the entry is
 optional. A generation saved before this change has no entry, its containers
@@ -827,7 +841,10 @@ changes before publication, saved and released reads, earlier proofs),
 `native-compose-adoption-generation-internal-override.test.ts` (version 3
 publication, the named refusal, rollback, saved hashes),
 `native-compose-adoption-routing-generation.test.ts` (version 14 publication,
-the named refusal and rollback) and the `config-adopt-routed` Docker scenario.
+the named refusal and rollback; publication and rollback opened without a
+bound under a slow clock, and the refusal past the cap with its recovery) and
+the `config-adopt-routed` Docker scenario, which logs each command's wall
+time.
 
 ## Retained routing contract under implementation
 

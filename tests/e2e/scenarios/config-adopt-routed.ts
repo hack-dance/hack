@@ -172,8 +172,22 @@ function fixtureProject(ctx: ScenarioContext): FixtureProject {
     name,
     devHost: `${name}.hack`,
     root,
-    cli: async (args) =>
-      await ctx.cli({ args, cwd: root, env: ENV, timeoutMs: LONG_TIMEOUT_MS }),
+    // Every command's wall time is logged: publication and rollback of a
+    // routed adoption each run under a fixed 60 s proof clock, so a slow
+    // engine shows here before it shows as a refusal.
+    cli: async (args) => {
+      const started = Date.now();
+      const result = await ctx.cli({
+        args,
+        cwd: root,
+        env: ENV,
+        timeoutMs: LONG_TIMEOUT_MS,
+      });
+      ctx.log(
+        `hack ${args.join(" ")} exit ${result.exitCode} in ${Date.now() - started} ms`
+      );
+      return result;
+    },
   };
 }
 

@@ -39,6 +39,8 @@ const SINGLE_OPERATION_TEST_BUDGET_MS = 180_000;
  * but well inside the product's default caller deadline: a slow but unchanged
  * operation. */
 const SLOW_OPERATION_ADVANCE_MS = 16_000;
+/** A synthetic clock advance past the product's 60 s proof cap. */
+const BEYOND_PROOF_CAP_ADVANCE_MS = 61_000;
 type RoutingFixture = Awaited<ReturnType<typeof retainedRoutingFixture>>;
 type RoutingFixtureLifetime = ReturnType<typeof retainedRoutingFixtureLifetime>;
 let h: RoutingFixture;
@@ -1789,6 +1791,108 @@ for (const phase of ["publication", "rollback"] as const) {
     { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
   );
 }
+
+// `hack config adopt` opens the store without naming a bound. A routed
+// publication or rollback then runs all of its inspection phases under one
+// clock, and that clock is the 60 s product cap, not one phase's 15 s default:
+// on a real engine a routed rollback alone took longer than 15 s with nothing
+// changed and refused (HACK-2967). The clock here is synthetic, so the operation
+// is slow but unchanged. `beyond` is the control: the cap still bounds it, and
+// the refused rollback stays recoverable.
+const unboundedRoutedClock = async (
+  phase: "publication" | "rollback",
+  advanceMs: number,
+  run: (
+    store: Awaited<ReturnType<typeof h.store>>,
+    generation: Awaited<
+      ReturnType<Awaited<ReturnType<typeof h.store>>["prepare"]>
+    >,
+    charged: () => boolean
+  ) => Promise<void>
+) => {
+  let virtualNow = Date.now();
+  const clock = spyOn(Date, "now").mockImplementation(() => virtualNow);
+  let store: Awaited<ReturnType<typeof h.store>> | undefined;
+  let restoreRename: (() => void) | undefined;
+  let charged = false;
+  try {
+    store = await h.store({ timeoutMs: null });
+    const generation = await store.prepare({ binary: h.compiler });
+    if (phase === "rollback") {
+      await store.publish({ generation, binary: h.compiler });
+    }
+    const rename = fs.rename;
+    const renameSpy = spyOn(fs, "rename").mockImplementation(
+      async (...args) => {
+        const result = await rename(...args);
+        const target = String(args[1]);
+        if (
+          !charged &&
+          (phase === "publication"
+            ? String(args[0]) === join(h.root, ".hack/hack.config.json") &&
+              target.includes("/originals/")
+            : target.endsWith("/originals/native.rollback"))
+        ) {
+          charged = true;
+          virtualNow += advanceMs;
+        }
+        return result;
+      }
+    );
+    restoreRename = () => renameSpy.mockRestore();
+    await run(store, generation, () => charged);
+  } finally {
+    restoreRename?.();
+    clock.mockRestore();
+    await store?.close();
+  }
+};
+for (const phase of ["publication", "rollback"] as const) {
+  test(
+    `a routed ${phase} opened without a bound outlasts one phase's default clock (HACK-2967)`,
+    async () => {
+      await unboundedRoutedClock(
+        phase,
+        SLOW_OPERATION_ADVANCE_MS,
+        async (store, generation, charged) => {
+          if (phase === "publication") {
+            await store.publish({ generation, binary: h.compiler });
+          } else {
+            await store.rollback();
+          }
+          expect(charged()).toBe(true);
+          expect((await h.receipt()).publication?.phase).toBe(
+            phase === "publication" ? "active" : "rolled-back"
+          );
+          expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+          expect(h.effects).toEqual([]);
+        }
+      );
+    },
+    { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
+  );
+}
+test(
+  "a routed rollback opened without a bound still refuses past the product cap and stays recoverable (HACK-2967)",
+  async () => {
+    await unboundedRoutedClock(
+      "rollback",
+      BEYOND_PROOF_CAP_ADVANCE_MS,
+      async (store, _generation, charged) => {
+        await red(store.rollback());
+        expect(charged()).toBe(true);
+        expect((await h.receipt()).publication?.phase).toBe("rolling-back");
+        expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+        // The retry gets a clock of its own; nothing advances it again.
+        await store.repairPublication({ action: "rollback" });
+        expect((await h.receipt()).publication?.phase).toBe("rolled-back");
+        expect(h.model.sqlRow).toBe(ROUTING_CANARY);
+        expect(h.effects).toEqual([]);
+      }
+    );
+  },
+  { timeoutMs: SINGLE_OPERATION_TEST_BUDGET_MS }
+);
 
 // Publication's sixth saved-manifest read is the scoped routing owner's
 // entry revalidation, after its Context copy and before routing proof issuance.

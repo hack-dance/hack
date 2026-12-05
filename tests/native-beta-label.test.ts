@@ -89,7 +89,7 @@ test("native selection without a bundled runtime names the supported install", (
 
 test("the preview links to the standard install guide", () => {
   expect(NATIVE_BETA_DOCS_URL).toEndWith(
-    "/docs/versions/v5/install.md#turn-on-the-native-engine-preview"
+    "/docs/versions/v5/install.md#choose-the-engine"
   );
 });
 

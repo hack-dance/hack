@@ -87,6 +87,9 @@ export async function readProjectEngine(
 
 export async function resolveCliEngine(opts: {
   readonly selectProject?: () => Promise<ProjectInputSelection | null>;
+  readonly availability?: Parameters<
+    typeof selectRuntimeEngine
+  >[0]["availability"];
 }): Promise<EngineSelection> {
   const environment = process.env.HACK_RUNTIME_BACKEND;
   if (parseRuntimeEngine(environment?.trim())) {
@@ -101,5 +104,5 @@ export async function resolveCliEngine(opts: {
   const global = requireEngineValue(
     await readGlobalConfig({ path: ENGINE_CONFIG_KEY })
   );
-  return selectRuntimeEngine({ global });
+  return selectRuntimeEngine({ global, availability: opts.availability });
 }

@@ -38,9 +38,12 @@ A **service** is one part of a project, such as a web app, API or database. Each
 instance runs its own copy of every service. Branch instances let you run
 different versions of one project side by side.
 
-A **backend** runs the containers. `hack` uses Compose behind shared
-local routing for HTTPS. Native is an opt-in preview on Apple Silicon macOS. On either
-backend, a fresh `hack init` uses `.hack.local` unless you set a global
+A **backend** runs the containers. On Apple Silicon macOS installs with the
+bundled native runtime, native is the default engine (falling back to Compose
+before startup for unsupported projects when Docker is reachable); Docker
+Compose stays the default on Linux, Intel macOS, and installs without the
+bundled native runtime, and runs behind shared local routing for HTTPS. On
+either backend, a fresh `hack init` uses `.hack.local` unless you set a global
 `default_domain` or supply `--dev-host`. Existing `.hack` names and custom
 domains keep working. Use `hack open` to find the URL for your instance rather than
 guessing a port or hostname.
@@ -116,10 +119,14 @@ Use the [CLI overview](cli.md) to choose a command and the
 
 ## Backends
 
-The Compose backend is the default on every platform and runs the examples on this
-page. The native backend is an opt-in preview on Apple Silicon macOS, installed
-through the separate `hack-next` channel. Its launcher selects native
-(`HACK_RUNTIME_BACKEND=native`) unless you set `HACK_RUNTIME_BACKEND=compose`.
-Native runs prepared projects without Docker Desktop or OrbStack. See
+On Apple Silicon macOS installs with the bundled native runtime, native is the
+default engine when no explicit override is configured (falling back to Docker
+Compose before startup for unsupported projects when Docker is reachable, and
+keeping already-running Compose projects on Compose across upgrade). Docker
+Compose stays the default on Linux, Intel macOS, and installs without the
+bundled native runtime. Pin `compose` or `native` per project with
+`hack config set runtime.engine <compose|native>`, globally with `--global`, or
+for one command with `HACK_RUNTIME_BACKEND=<compose|native>`. Native runs
+prepared projects without Docker Desktop or OrbStack. See
 [the native backend overview](native/README.md). Coming from v4? See
 [Upgrade to v5](versions/v5/upgrade.md).

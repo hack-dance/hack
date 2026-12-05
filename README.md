@@ -244,13 +244,20 @@ instance. See [agent integrations](docs/integrations.md).
 
 ## Backends
 
-**Compose is the default backend on every platform.** Hack drives Docker
-Compose; your project's `.hack/docker-compose.yml` is an ordinary Compose file.
+**Native is the default engine on Apple Silicon macOS** when Hack is installed
+with its bundled native runtime and no explicit engine override is set. It runs
+supported projects in a Linux VM that Hack manages, without a Docker app. If a
+project uses Compose features native cannot run yet, Hack falls back to Docker
+Compose before startup (when Docker is reachable) and prints a one-line notice
+showing how to pin Compose (`hack config set runtime.engine compose`). Projects
+already running on Compose stay on Compose across upgrade until stopped.
 
-**Native is an opt-in preview on Apple Silicon macOS.** It runs supported
-projects in a Linux VM that Hack manages, without a Docker app. It ships through
-a separate `hack-next` channel that installs under `~/.hack-next` and leaves
-`hack` alone. Native and Compose keep separate data. See
+**Docker Compose is the default on Linux, Intel macOS, and installs without the
+bundled native runtime.** Hack drives Docker Compose; your project's
+`.hack/docker-compose.yml` is an ordinary Compose file. Pin Compose on Apple
+Silicon with `hack config set runtime.engine compose` (project) or
+`hack config set --global runtime.engine compose` (global). Native and Compose
+keep separate data. See
 [Try native on Apple Silicon](https://hack.foo/docs/v5/native/start) and
 [native support and limits](docs/native/limits.md).
 

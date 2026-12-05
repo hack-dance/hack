@@ -22,9 +22,10 @@ Coming from v4? Follow [Upgrade from v4](upgrade.md). Using v4? See the
 [Troubleshooting](troubleshooting.md) maps common Doctor findings to their fixes.
 [What's new in 5.0](release-notes.md) summarizes the release.
 
-Hack runs your services with Docker Compose on macOS and Linux. On Apple
-Silicon Macs you can opt in to the [native backend preview](native/start.md),
-which runs the same project in a Linux VM without a Docker app.
+On Apple Silicon Macs, the bundled [native engine](native/start.md) is the
+default and runs your project in a Linux VM without a Docker app (falling back
+to Compose before startup for unsupported projects when Docker is reachable).
+Docker Compose stays the default on Linux and Intel macOS.
 
 ## Understand the project
 
@@ -59,12 +60,14 @@ which runs the same project in a Linux VM without a Docker app.
 tunnels and cleanup. Their footers identify the example source revision, and
 each page distinguishes the compatibility audit from its original execution notes.
 
-## Native engine (preview)
+## Native engine
 
-An opt-in preview included in the standard Apple Silicon install. It runs the
-same Compose file in a lightweight Linux VM
-that Hack manages, without a Docker app. Compose stays the default. We make no
-speed, memory or battery claim for native.
+Bundled in the standard Apple Silicon macOS install and selected as the default
+engine when nothing explicit is configured. It runs the same Compose file in a
+lightweight Linux VM that Hack manages, without a Docker app, and falls back to
+Compose before startup for unsupported projects when Docker is reachable.
+Compose stays the default on Linux and Intel macOS. We make no speed, memory or
+battery claim for native.
 
 - [Try native on Apple Silicon](native/start.md): enable, prepare, start and return to Compose.
 - [Overview](native/overview.md): what it is, what it is not, and why to try it.

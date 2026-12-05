@@ -19,7 +19,8 @@ import { nativeDetachedUpFailure } from "../lib/native-detached-up.ts";
 import { canPrintPathSelector } from "../lib/printed-shell-command.ts";
 import {
   type EngineSelection,
-  runtimeEngineScope,
+  type EngineSelectionTracker,
+  runTrackedRuntimeEngine,
 } from "../lib/runtime-engine.ts";
 import { logger, setLoggerBackendOverride } from "../ui/logger.ts";
 import {
@@ -68,6 +69,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   }
   // Set once argument parsing succeeded and the handler owns the request.
   let engine: EngineSelection | undefined;
+  let engineTracker: EngineSelectionTracker | undefined;
   let handlerPath: readonly string[] | undefined;
   let startSelector:
     | { readonly path?: string; readonly project?: string }
@@ -153,6 +155,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     const handler = resolved.command.handler;
     const cwd = process.cwd();
     engine = await resolveInvocationEngine({ handlerPath, cwd, opts });
+    engineTracker = engine ? { effective: engine } : undefined;
     const invoke = () =>
       handler({
         ctx: { cwd, cli },
@@ -162,7 +165,9 @@ export async function runCli(argv: readonly string[]): Promise<number> {
           raw: { argv, positionals: resolved.remainingPositionals },
         },
       });
-    return await (engine ? runtimeEngineScope.run(engine, invoke) : invoke());
+    return await (engineTracker
+      ? runTrackedRuntimeEngine(engineTracker, invoke)
+      : invoke());
   } catch (error: unknown) {
     const sensitiveError = resolveSensitiveOutputError(argv);
     if (sensitiveError !== undefined) {
@@ -171,6 +176,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       return 1;
     }
     await nativeDetachedUpFailure(error);
+    const effectiveEngine = engineTracker?.effective ?? engine;
     return await handleRunCliError({
       error,
       jsonRequested,
@@ -178,7 +184,8 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       startSelector,
       logFollowJson:
         jsonRequested &&
-        (engine?.engine ?? process.env.HACK_RUNTIME_BACKEND) === "native" &&
+        (effectiveEngine?.engine ?? process.env.HACK_RUNTIME_BACKEND) ===
+          "native" &&
         isFollowLogs(argv),
     });
   }

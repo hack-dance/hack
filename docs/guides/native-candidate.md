@@ -6,11 +6,12 @@ The [overview](../native/README.md) and
 [known limits](../native/limits.md) explain its scope. The
 [reference map](../native/reference.md) lists this page's sections by topic.
 
-Stable v5 runs projects on the Compose backend through `hack`. The native backend
-is an opt-in beta for Apple Silicon macOS only, delivered by the separate
-`hack-next` channel; see
-[Turn on the native engine (preview)](https://hack.foo/docs/v5/install#turn-on-the-native-engine-preview).
-`hack-native` is its executor. It does not replace `hack`, select a Docker context,
+On Apple Silicon macOS, the standard v5 install bundles the native engine as the
+default (falling back to Compose before startup for unsupported projects when
+Docker is reachable); Linux and Intel macOS use Compose. The separate `hack-next`
+channel delivers isolated prerelease bundles; see
+[Choose the engine](https://hack.foo/docs/v5/install#choose-the-engine).
+`hack-native` is the native executor. It does not replace `hack`, select a Docker context,
 migrate projects, or install DNS or trust automatically. Its graph commands support a
 bounded subset of Compose; it is not full application parity.
 

@@ -1,7 +1,8 @@
 # Check a Compose project for native
 
 Native preflight lists the blockers and notes that would affect a Compose-file
-project on the native backend (an opt-in preview on Apple Silicon), with a fix for each finding. It runs no VM, image
+project on the native backend (the default engine on Apple Silicon macOS with
+the bundled native runtime), with a fix for each finding. It runs no VM, image
 pull or lifecycle hook, and writes nothing to the project.
 
 ```sh
@@ -34,7 +35,7 @@ start a dotenv comment, matching Compose. See the
 
 The CLI checks the selected native adaptation and project-wide host aliases,
 then asks the selected native runtime for a read-only project-plan review.
-For the full review, [select the native engine](../install.md#turn-on-the-native-engine-preview)
+For the full review, [use the native engine](../install.md#choose-the-engine)
 on Apple Silicon. The review needs no running VM.
 The selected runtime also receives a read-only setup inspection. If setup is
 incomplete or unavailable, preflight reports a `native_runtime_setup` blocker;

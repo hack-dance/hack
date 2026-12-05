@@ -114,7 +114,7 @@ const configGetSpec = defineCommand({
   name: "get",
   summary: "Read a config value",
   description:
-    "Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.",
+    "Use runtime.engine --json to read the configured and active engine. Apple Silicon macOS defaults to native when the bundled runtime is present; other hosts default to Compose.",
   group: "Project",
   options: configGetOptions,
   positionals: configGetPositionals,
@@ -125,7 +125,7 @@ const configSetSpec = defineCommand({
   name: "set",
   summary: "Update a config value",
   description:
-    "Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.",
+    "Set runtime.engine to compose or native (default on Apple Silicon macOS when the bundled runtime is present). Stop running projects on the old engine first. Volumes and images stay with their original engine.",
   group: "Project",
   options: configSetOptions,
   positionals: configSetPositionals,

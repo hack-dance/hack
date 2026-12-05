@@ -50,14 +50,17 @@ the [v4 docs](versions/v4/index.md).
 If something is wrong, run `hack doctor` and follow the diagnosis. Review what a
 repair touches before `hack doctor --fix`.
 
-## Native backend (beta)
+## Native backend
 
-The native backend is an opt-in preview for Apple Silicon Macs: Hack starts its
-own Linux virtual machine instead of using a Docker app. It ships only through
-the separate `hack-next` channel; `hack` always runs Compose.
+On Apple Silicon Macs, the bundled native backend is the default engine when no
+explicit override is configured: Hack starts its own Linux virtual machine
+instead of using a Docker app (falling back to Compose before startup for
+unsupported projects when Docker is reachable). Docker Compose stays the
+default on Linux and Intel macOS, and remains selectable anywhere via
+`runtime.engine`.
 
-- [Try native on Apple Silicon](versions/v5/native/start.md) — install, prepare, start and return to Compose.
-- [Overview](native/README.md) — what it is, what it is not, and why to try it.
+- [Try native on Apple Silicon](versions/v5/native/start.md) — prepare, start and switch engines.
+- [Overview](native/README.md) — what it is, what it is not, and how it runs.
 - [What works and known limits](native/limits.md)
 - [Reference](native/reference.md) — the detailed pages, by topic.
 - [Preview channel](guides/candidate-install.md) — install, upgrade and remove `hack-next`.

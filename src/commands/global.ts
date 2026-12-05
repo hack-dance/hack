@@ -205,6 +205,7 @@ import {
 } from "../lib/proxy-ingress-addresses.ts";
 import { diagnoseProxyPortConflict } from "../lib/proxy-port-listeners.ts";
 import { stopRemoteCaddyRoutesStack } from "../lib/remote-caddy-routes.ts";
+import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import {
   detectDockerBackend,
   formatDockerConnectionGuidance,
@@ -1132,12 +1133,18 @@ export const DOCKER_STEPS_SKIPPED_MESSAGE =
   "Docker is not installed, so the Docker steps (networks, proxy, DNS and logging containers) were skipped. Native projects do not need them; for Compose projects, install Docker and rerun hack global install.";
 
 async function globalInstall(installBrewDeps: boolean): Promise<number> {
+  const docker = findExecutableInPath("docker") !== null;
   if (resolveNativeRuntimeSelection()) {
-    logger.error({
-      message:
-        "Native global DNS/TLS installation needs a scoped host-domain plan; hack global install would start the Docker stack and may change v4 routing. Use hack doctor --browser-url https://your-app.hack.local to verify the current native route.",
-    });
-    return 1;
+    const selection = activeRuntimeEngine();
+    // Under default-native with no Docker installed, keep the HACK-2883
+    // no-Docker skip path so `hack global install` stays non-destructive.
+    if (!(selection.engine_source === "default-native" && !docker)) {
+      logger.error({
+        message:
+          "Native engine is active; use `hack native setup` to prepare the native runtime, or run `HACK_RUNTIME_BACKEND=compose hack global install` to install the Docker Compose global stack. Use `hack doctor --browser-url https://your-app.hack.local` to verify the current native route.",
+      });
+      return 1;
+    }
   }
   const slimExit = failIfSlimMode({
     feature: "hack global install",
@@ -1150,7 +1157,6 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
 
   // HACK-2883: a native-only user has no Docker. Host DNS consent and the
   // custom-domain claim serve the Docker proxy, so they are skipped with it.
-  const docker = findExecutableInPath("docker") !== null;
   if (docker) {
     await requireGlobalBrewInstallConsent(installBrewDeps);
     await preflightCustomDomainDnsClaim();

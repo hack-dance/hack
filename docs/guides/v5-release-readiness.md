@@ -1,10 +1,12 @@
 # V5 release path and staged qualification
 
-Qualify **Compose as the default backend for v5 stable** on both macOS and
-Linux, including the upgrade from v4 with existing volumes and worktrees.
-Native is an opt-in preview on macOS arm64 through the separate `hack-next`
-channel. Record native VM results against that bundle and its provider pin. See
-[native preview installation](candidate-install.md),
+Qualify **native as the default engine on Apple Silicon macOS** (with bundled
+native runtime, pre-start Compose fallback for unsupported projects when Docker
+is reachable, and running-Compose protection across upgrade) and **Compose as
+the default backend on Linux and Intel macOS**, including the upgrade from v4
+with existing volumes and worktrees. Record native VM results against the
+reviewed bundle and its provider pin. See
+[prerelease installation](candidate-install.md),
 [native project qualification](v5-dogfooding.md) and the [native candidate contract](native-candidate.md).
 
 ## Version, channel and exact source

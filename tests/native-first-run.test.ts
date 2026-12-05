@@ -128,17 +128,103 @@ test("doctor's native source check before setup says the runtime is not set up",
   expect(check.message).not.toContain("ENOENT");
 });
 
-test("install.sh names the native path only when the archive carries the native engine, and does not hide a failed global install", () => {
-  for (const nativeBundle of [false, true]) {
-    const script = renderInstallScript({ nativeBundle });
-    expect(script).not.toContain("Install Docker before running hack.");
-    expect(script.includes("native projects (Apple Silicon) do not")).toBe(
-      nativeBundle
-    );
-    expect(script).not.toContain("global install || true");
-    expect(script).toContain("hack global install did not finish.");
-  }
+test("install.sh names the native path and runs hack native setup when bundled, and does not hide setup failures", () => {
+  const nonNative = renderInstallScript({ nativeBundle: false });
+  expect(nonNative).not.toContain("Install Docker before running hack.");
+  expect(nonNative).not.toContain(
+    "Apple Silicon macOS defaults to the bundled native engine (run hack native setup)"
+  );
+  expect(nonNative).not.toContain("global install || true");
+  expect(nonNative).toContain("hack global install did not finish.");
+
+  const bundled = renderInstallScript({ nativeBundle: true });
+  expect(bundled).not.toContain("Install Docker before running hack.");
+  expect(bundled).toContain(
+    "Apple Silicon macOS defaults to the bundled native engine (run hack native setup)"
+  );
+  expect(bundled).not.toContain("native setup || true");
+  expect(bundled).toContain('"$INSTALL_BIN/hack" native setup');
+  expect(bundled).toContain("hack native setup did not finish.");
+  expect(bundled).toContain("HACK_RUNTIME_BACKEND=compose hack global install");
 });
+
+const isAppleSilicon =
+  process.platform === "darwin" && process.arch === "arm64";
+
+test.skipIf(!isAppleSilicon)(
+  "global install under default-native skips Docker steps when no docker is on PATH and refuses with guidance when docker is installed",
+  async () => {
+    const root = await emptyHome();
+    for (const tool of ["git", "uname", "id", "sh", "bash"]) {
+      const path = Bun.which(tool);
+      if (path) {
+        await symlink(path, join(root, "bin", tool));
+      }
+    }
+    const assetsDir = join(root, "assets");
+    await mkdir(join(assetsDir, "native"), { recursive: true });
+    await Bun.write(join(assetsDir, "native", "hack-native"), "#!/bin/sh\n");
+    const { chmod } = await import("node:fs/promises");
+    await chmod(join(assetsDir, "native", "hack-native"), 0o755);
+
+    const noDocker = spawnSyncBounded(
+      [
+        process.execPath,
+        resolve(import.meta.dir, "../index.ts"),
+        "global",
+        "install",
+      ],
+      {
+        cwd: root,
+        timeout: 120_000,
+        env: {
+          HOME: join(root, "home"),
+          PATH: join(root, "bin"),
+          HACK_ASSETS_DIR: assetsDir,
+          HACK_NO_INTERACTIVE: "1",
+          HACK_DAEMON_AUTOSTART_DISABLE: "1",
+          TERM: "dumb",
+        },
+      }
+    );
+    const noDockerOut = noDocker.stdout.toString() + noDocker.stderr.toString();
+    expect(noDocker.exitCode).toBe(0);
+    expect(noDockerOut).toContain(DOCKER_STEPS_SKIPPED_MESSAGE);
+
+    const fakeDocker = join(root, "bin", "docker");
+    await Bun.write(fakeDocker, "#!/bin/sh\nexit 0\n");
+    await chmod(fakeDocker, 0o755);
+
+    const withDocker = spawnSyncBounded(
+      [
+        process.execPath,
+        resolve(import.meta.dir, "../index.ts"),
+        "global",
+        "install",
+      ],
+      {
+        cwd: root,
+        timeout: 120_000,
+        env: {
+          HOME: join(root, "home"),
+          PATH: join(root, "bin"),
+          HACK_ASSETS_DIR: assetsDir,
+          HACK_NO_INTERACTIVE: "1",
+          HACK_DAEMON_AUTOSTART_DISABLE: "1",
+          TERM: "dumb",
+        },
+      }
+    );
+    const withDockerOut =
+      withDocker.stdout.toString() + withDocker.stderr.toString();
+    expect(withDocker.exitCode).toBe(1);
+    expect(withDockerOut).toContain("hack native setup");
+    expect(withDockerOut).toContain(
+      "HACK_RUNTIME_BACKEND=compose hack global install"
+    );
+  },
+  CLI_TEST_TIMEOUT_MS
+);
 
 test("a native-format project's status before setup says the runtime is not set up", async () => {
   const { scope } = await notSetUpScope();

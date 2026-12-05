@@ -47,9 +47,11 @@ bun -e '
 '
 hack="$HACK_INSTALL_BIN/hack-real"
 "$hack" config get --global runtime.engine --json | jq -e \
-  '.data.engine == "compose" and .data.engine_source == "default" and .data.native_available'
+  '.data.engine == "native" and .data.engine_source == "default-native" and .data.engine_reason == "apple_silicon_bundled_native" and .data.native_available'
+"$hack" config set --global runtime.engine compose --json | jq -e \
+  '.data.engine == "compose" and .data.engine_source == "global" and .data.engine_reason == "global_config"'
 "$hack" config set --global runtime.engine native --json | jq -e \
-  '.data.engine == "native" and .data.engine_source == "global"'
+  '.data.engine == "native" and .data.engine_source == "global" and .data.engine_reason == "global_config"'
 if "$hack" native setup --json > "$work/setup.json"; then
   echo 'Expected the fresh install to request download consent' >&2
   exit 1
@@ -64,4 +66,4 @@ cp "$hack" "$work/relocated-bin/hack"
 cp -pR "$HACK_INSTALL_ASSETS/native" "$work/relocated-assets/native"
 HACK_ASSETS_DIR="$work/relocated-assets" HOME="$work/other-home" HACK_HOME="$work/other-hack-home" \
   "$work/relocated-bin/hack" config get --global runtime.engine --json |
-  jq -e '.data.native_available'
+  jq -e '.data.engine == "native" and .data.engine_source == "default-native" and .data.native_available'

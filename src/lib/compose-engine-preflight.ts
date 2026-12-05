@@ -36,6 +36,7 @@ import {
   dockerEngineFailureError,
 } from "./compose-ps-result.ts";
 import { isRecord } from "./guards.ts";
+import { activeRuntimeEngine } from "./runtime-engine.ts";
 
 /** Shared networks `hack global install` creates. */
 const HACK_SHARED_NETWORKS: readonly string[] = [
@@ -245,9 +246,18 @@ export async function preflightSharedNetworks(opts: {
 }
 
 function missingSharedNetworkError(network: string): HackCliError {
+  const selection = activeRuntimeEngine();
+  const installCommand =
+    selection.engine_source === "default-native" ||
+    selection.engine_source === "project" ||
+    selection.engine_reason === "native_project_unsupported_fallback" ||
+    selection.engine_reason === "compose_project_running" ||
+    selection.engine_reason === "compose_launch_unverified"
+      ? "HACK_RUNTIME_BACKEND=compose hack global install"
+      : "hack global install";
   return new HackCliError({
     code: "E_GLOBAL_INFRA_DOWN",
-    message: `This project joins Hack's shared network ${network}, which does not exist on this Docker engine yet. Run \`hack global install\` once on this machine to create it and start Hack's proxy, then retry. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped.`,
+    message: `This project joins Hack's shared network ${network}, which does not exist on this Docker engine yet. Run \`${installCommand}\` once on this machine to create it and start Hack's proxy, then retry. Creating the network and starting the proxy need no sudo; its DNS and certificate trust steps can ask for it and can be skipped.`,
     detail: { network },
   });
 }

@@ -562,7 +562,13 @@ export async function nativeDetachedUpFailure(error: unknown): Promise<void> {
   }
   // Before any VM work, a closed refusal is exactly what the foreground would
   // print (HACK-2339); anything else, and anything later, stays unconfirmed.
-  const refusal = prestart ? prestartRefusal(runtimeError) : undefined;
+  const { isPrestartNativeProjectUnsupported } = await import(
+    "./runtime-engine-fallback.ts"
+  );
+  const refusal =
+    prestart || isPrestartNativeProjectUnsupported(runtimeError)
+      ? prestartRefusal(runtimeError)
+      : undefined;
   if (refusal && isPrestartRefusal(refusal)) {
     await publishPrestartRefusal?.(refusal);
   }

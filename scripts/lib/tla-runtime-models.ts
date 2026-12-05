@@ -5095,6 +5095,87 @@ const contracts: readonly ModelContract[] = [
       },
     ],
   },
+  {
+    name: "runtime-engine-selection",
+    module: "RuntimeEngineSelection",
+    states: 1812,
+    invariant: "ExplicitPinNeverOverridden",
+    fields: [
+      'explicitPin = "explicit_native"',
+      'engine = "compose"',
+      "fellBack = TRUE",
+      'phase = "done_compose"',
+    ],
+    additionalControls: [
+      {
+        name: "partial-start-fallback",
+        negative: true,
+        invariant: "NoFallbackAfterPartialStart",
+        fields: [
+          "nativeStarted = TRUE",
+          "fellBack = TRUE",
+          'engine = "compose"',
+          'phase = "done_compose"',
+        ],
+      },
+      {
+        name: "existing-native-fallback",
+        negative: true,
+        invariant: "NoFallbackWithExistingNativeState",
+        fields: [
+          "nativeStatePresent = TRUE",
+          "fellBack = TRUE",
+          'engine = "compose"',
+          'phase = "done_compose"',
+        ],
+      },
+      {
+        name: "mid-flight-compose-switch",
+        negative: true,
+        invariant: "NoMidFlightComposeSwitch",
+        fields: [
+          'explicitPin = "none"',
+          "composeRunning = TRUE",
+          'engine = "native"',
+          'source = "default_native"',
+          "dispatchedNative = TRUE",
+        ],
+      },
+      {
+        name: "non-arm64-default",
+        negative: true,
+        invariant: "DefaultNativeRequiresEligibility",
+        fields: [
+          'explicitPin = "none"',
+          "isArm64Mac = FALSE",
+          'engine = "native"',
+          'source = "default_native"',
+        ],
+      },
+      {
+        name: "missing-bundle-default",
+        negative: true,
+        invariant: "DefaultNativeRequiresEligibility",
+        fields: [
+          'explicitPin = "none"',
+          "bundledRuntime = FALSE",
+          'engine = "native"',
+          'source = "default_native"',
+        ],
+      },
+      {
+        name: "unreachable-docker-fallback",
+        negative: true,
+        invariant: "FallbackRequiresReachableDocker",
+        fields: [
+          "dockerReachable = FALSE",
+          "fellBack = TRUE",
+          'engine = "compose"',
+          'phase = "done_compose"',
+        ],
+      },
+    ],
+  },
 ];
 
 /** A first parallel-import violation has two importers among four jobs. */

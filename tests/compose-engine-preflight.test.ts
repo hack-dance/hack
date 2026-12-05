@@ -256,6 +256,34 @@ describe("preflightSharedNetworks", () => {
     expect(error?.detail).toEqual({ network: "hack-dev" });
   });
 
+  test("a missing hack-dev network under default-native fallback qualifies hack global install", async () => {
+    const { runtimeEngineScope } = await import("../src/lib/runtime-engine.ts");
+    const { deps } = fakeDocker({
+      "docker network inspect": {
+        exitCode: 1,
+        stdout: "",
+        stderr: "Error response from daemon: network hack-dev not found\n",
+      },
+    });
+    const error = await runtimeEngineScope.run(
+      {
+        engine: "compose",
+        engine_source: "default-compose",
+        engine_reason: "native_project_unsupported_fallback",
+      },
+      () =>
+        preflightSharedNetworks({
+          composeYaml: HELLO,
+          selection: ALL,
+          deps,
+        })
+    );
+    expect(error?.code).toBe("E_GLOBAL_INFRA_DOWN");
+    expect(error?.message).toContain(
+      "HACK_RUNTIME_BACKEND=compose hack global install"
+    );
+  });
+
   test("an existing network passes", async () => {
     const { deps, calls } = fakeDocker({});
     expect(

@@ -1,6 +1,6 @@
 /** The native runtime ships in the standard Apple Silicon install as a preview. */
 export const NATIVE_BETA_DOCS_URL =
-  "https://github.com/hack-dance/hack/blob/main/docs/versions/v5/install.md#turn-on-the-native-engine-preview";
+  "https://github.com/hack-dance/hack/blob/main/docs/versions/v5/install.md#choose-the-engine";
 
 export function nativeBetaNotice(): string {
   return `Native engine (preview): Apple Silicon macOS only. Setup and limits: ${NATIVE_BETA_DOCS_URL}`;

@@ -12,6 +12,7 @@ import {
 } from "../src/lib/autostart-view.ts";
 import { ProjectInputSelectionError } from "../src/lib/project-input-selection.ts";
 import { getDefaultAutostartGlobal } from "../src/lib/projects-registry.ts";
+import { runtimeEngineScope } from "../src/lib/runtime-engine.ts";
 
 const { runNativeStatus } = __testOnlyProjectsCommand;
 const roots: string[] = [];
@@ -74,41 +75,49 @@ test("hack status under native selection observes the cwd project like native ps
   const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
   const scopes: unknown[] = [];
   const out = await captureStdout(async () => {
-    const code = await runNativeStatus({
-      serviceReady: async () => false,
-      readRegistry: async () => ({
-        version: 1,
-        projects: [
-          {
-            id: "native-example",
-            name: "example",
-            repoRoot: root,
-            projectDir: join(root, ".hack"),
-            projectDirName: ".hack",
-            createdAt: "2026-01-01T00:00:00Z",
-            autostart: {
-              branch: null,
-              paused: true,
-              lastResult: {
-                status: "skipped",
-                reason: "interactive_required",
-                at: "2026-01-01T00:00:00Z",
-              },
-              lastAttemptBootId: "boot-example",
-            },
-          },
-        ],
-      }),
-      cwd: root,
-      native,
-      projectOpt: undefined,
-      json: true,
-      authored: async () => null,
-      ps: async (opts) => {
-        scopes.push({ runtime: opts.runtime, scope: opts.scope });
-        return observed;
+    const code = await runtimeEngineScope.run(
+      {
+        engine: "native",
+        engine_source: "default-native",
+        engine_reason: "apple_silicon_bundled_native",
       },
-    });
+      () =>
+        runNativeStatus({
+          serviceReady: async () => false,
+          readRegistry: async () => ({
+            version: 1,
+            projects: [
+              {
+                id: "native-example",
+                name: "example",
+                repoRoot: root,
+                projectDir: join(root, ".hack"),
+                projectDirName: ".hack",
+                createdAt: "2026-01-01T00:00:00Z",
+                autostart: {
+                  branch: null,
+                  paused: true,
+                  lastResult: {
+                    status: "skipped",
+                    reason: "interactive_required",
+                    at: "2026-01-01T00:00:00Z",
+                  },
+                  lastAttemptBootId: "boot-example",
+                },
+              },
+            ],
+          }),
+          cwd: root,
+          native,
+          projectOpt: undefined,
+          json: true,
+          authored: async () => null,
+          ps: async (opts) => {
+            scopes.push({ runtime: opts.runtime, scope: opts.scope });
+            return observed;
+          },
+        })
+    );
     expect(code).toBe(0);
   });
   // Exactly one bounded native observation, scoped to the project and the base instance.
@@ -129,6 +138,7 @@ test("hack status under native selection observes the cwd project like native ps
     data: NativeProjectPsResult & {
       readonly engine: string;
       readonly engine_source: string;
+      readonly engine_reason: string;
       readonly provider: string | null;
       readonly autostart: unknown;
       readonly autostart_global: unknown;
@@ -138,7 +148,8 @@ test("hack status under native selection observes the cwd project like native ps
   expect(parsed.data).toEqual({
     ...observed,
     engine: "native",
-    engine_source: "default",
+    engine_source: "default-native",
+    engine_reason: "apple_silicon_bundled_native",
     provider: null,
     autostart_global: serializeAutostartGlobal(
       getDefaultAutostartGlobal(),
@@ -221,32 +232,41 @@ test("hack status under native selection dispatches a native-authored project li
   const native = { binary: "/opt/candidate/hack-native", home: nativeHome };
   const dispatched: unknown[] = [];
   let observations = 0;
-  const code = await runNativeStatus({
-    serviceReady: async () => false,
-    readRegistry: async () => ({ version: 1, projects: [] }),
-    cwd: root,
-    native,
-    projectOpt: undefined,
-    json: true,
-    authored: async (input) => {
-      expect(await input.statusMetadata?.()).toEqual({
-        engine: "native",
-        engine_source: "default",
-        provider: null,
-        autostart: serializeProjectAutostart(undefined),
-        autostart_global: serializeAutostartGlobal(
-          getDefaultAutostartGlobal(),
-          false
-        ),
-      });
-      dispatched.push(input);
-      return 7;
+  const code = await runtimeEngineScope.run(
+    {
+      engine: "native",
+      engine_source: "default-native",
+      engine_reason: "apple_silicon_bundled_native",
     },
-    ps: async () => {
-      observations++;
-      return observed;
-    },
-  });
+    () =>
+      runNativeStatus({
+        serviceReady: async () => false,
+        readRegistry: async () => ({ version: 1, projects: [] }),
+        cwd: root,
+        native,
+        projectOpt: undefined,
+        json: true,
+        authored: async (input) => {
+          expect(await input.statusMetadata?.()).toEqual({
+            engine: "native",
+            engine_source: "default-native",
+            engine_reason: "apple_silicon_bundled_native",
+            provider: null,
+            autostart: serializeProjectAutostart(undefined),
+            autostart_global: serializeAutostartGlobal(
+              getDefaultAutostartGlobal(),
+              false
+            ),
+          });
+          dispatched.push(input);
+          return 7;
+        },
+        ps: async () => {
+          observations++;
+          return observed;
+        },
+      })
+  );
   // The authored observer's exit code is the result; the legacy path never runs.
   expect(code).toBe(7);
   expect(observations).toBe(0);

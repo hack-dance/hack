@@ -201,7 +201,11 @@ test("observe runtime explicitly opts in to Docker reads without registering dis
       )
     ).toMatchObject({
       engine: "compose",
-      engine_source: "default",
+      engine_source: "default-compose",
+      engine_reason:
+        process.platform === "darwin" && process.arch === "arm64"
+          ? "bundled_native_missing"
+          : "unsupported_platform",
       provider: "OrbStack",
     });
     expect(

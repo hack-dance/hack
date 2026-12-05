@@ -1,9 +1,10 @@
-# Native engine (preview)
+# Native engine
 
-The native backend is a second way for Hack to run your project. It is an opt-in
-preview included in the standard Apple Silicon macOS install. Hack uses Compose
-by default. To change the setting, see
-[Turn on the native engine (preview)](../install.md#turn-on-the-native-engine-preview).
+The native backend is Hack's Linux-VM engine for Apple Silicon Macs, included in
+the standard Apple Silicon macOS install and selected as the default when no
+explicit engine override is set (Docker Compose stays the default on Linux and
+Intel macOS). To pin Compose or native explicitly, see
+[Choose the engine](../install.md#choose-the-engine).
 
 Native setup and live log following are **under verification**. Real-VM
 acceptance remains pending; start with disposable projects and synthetic data.
@@ -27,7 +28,8 @@ Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 
 ## What it is not
 
-- **Opt-in.** Set `runtime.engine` per project or globally on Apple Silicon macOS.
+- **Not mandatory.** It is the default on Apple Silicon macOS when bundled, and
+  you can pin Compose per project or globally with `runtime.engine`.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands

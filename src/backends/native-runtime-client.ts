@@ -1,6 +1,5 @@
-import { accessSync, constants, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   currentCandidateLauncher,
   currentLauncherCommand,
@@ -16,6 +15,10 @@ import {
   type NativeProcessRefusal,
   readNativeProcessRefusals,
 } from "../lib/native-process-wrappers.ts";
+import {
+  bundledNativeBinary,
+  installedNativeAvailable as checkInstalledNativeAvailable,
+} from "../lib/native-runtime-availability.ts";
 import { activeRuntimeEngine } from "../lib/runtime-engine.ts";
 import { stepStoreRuntimeArgs } from "../lib/step-store/location.ts";
 import type { SubprocessSignal } from "../lib/subprocess-signal.ts";
@@ -701,44 +704,10 @@ export function resolveNativeRuntimeSelection(
   return resolveNativeSetupSelection(env);
 }
 
-/** Use the real executable location so Homebrew and user symlinks work. */
-function bundledNativeBinary(
-  env: Readonly<Record<string, string | undefined>>
-): string | undefined {
-  let executable: string;
-  try {
-    executable = realpathSync(process.execPath);
-  } catch {
-    return undefined;
-  }
-  const directory = dirname(executable);
-  const configuredAssets = normalizeHomeDir(env.HACK_ASSETS_DIR);
-  const hackHome = normalizeHomeDir(env.HACK_HOME);
-  const userHome = normalizeHomeDir(env.HOME) ?? normalizeHomeDir(homedir());
-  for (const path of [
-    ...(configuredAssets ? [join(configuredAssets, "native/hack-native")] : []),
-    join(directory, "assets/native/hack-native"),
-    join(directory, "../assets/native/hack-native"),
-    join(directory, "hack-native"),
-    ...(hackHome ? [join(hackHome, "assets/native/hack-native")] : []),
-    ...(userHome ? [join(userHome, ".hack/assets/native/hack-native")] : []),
-  ]) {
-    try {
-      accessSync(path, constants.X_OK);
-      return path;
-    } catch {
-      // Try the next supported archive or installed layout.
-    }
-  }
-  return undefined;
-}
-
-export function installedNativeAvailable(): boolean {
-  return (
-    process.platform === "darwin" &&
-    process.arch === "arm64" &&
-    bundledNativeBinary(process.env) !== undefined
-  );
+export function installedNativeAvailable(
+  opts?: Parameters<typeof checkInstalledNativeAvailable>[0]
+): boolean {
+  return checkInstalledNativeAvailable(opts);
 }
 
 /** Native setup is explicit even when the project uses the Compose backend. */

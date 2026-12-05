@@ -2510,3 +2510,17 @@ last-tag deletion behavior.
 dependencies under the existing owner. TLC checks 1,229 distinct states and
 three negative controls. They drop create ownership, replace a running service,
 and report confirmed cancellation without an owner reply.
+
+## Runtime engine selection and pre-start Compose fallback
+
+[RuntimeEngineSelection](runtime-engine-selection/COVERAGE.md) checks Apple
+Silicon default resolution (`default-native` iff Apple Silicon macOS with a
+bundled native runtime and no explicit pin), running-Compose protection across
+`up`, `down`, and `status`, and pre-start-only Compose fallback when Docker is
+reachable. TLC checks 690 distinct states (746 generated, depth 4) and six
+negative controls covering explicit-pin fallback, post-partial-start fallback,
+mid-flight Compose switching, non-Apple-Silicon defaulting, missing-bundle
+defaulting, and unreachable-Docker fallback.
+
+[Runtime engine selection state chart](../../../docs/diagrams/runtime-engine-selection.svg)
+

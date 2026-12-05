@@ -1,0 +1,47 @@
+---
+title: RuntimeEngineSelection · Apple Silicon default & fallback
+---
+stateDiagram-v2
+  direction TB
+  [*] --> init
+  init --> selected : ResolveEngine
+  selected --> done_compose : ProtectRunningCompose
+  selected --> done_compose : DispatchCompose
+  selected --> done_native : DispatchNativeNonUp
+  selected --> prestart_refused : PrestartNativeRefusal
+  selected --> done_native : StartNativeSuccess
+  selected --> partial_failed : StartNativePartialFail
+  prestart_refused --> done_compose : FallbackToCompose
+  prestart_refused --> refused : RefusePrestart
+  partial_failed --> refused : RefusePartialStart
+  done_compose --> [*]
+  done_native --> [*]
+  refused --> [*]
+
+  note left of selected
+    INV DefaultNativeRequiresEligibility
+    default_native iff no pin,
+    darwin/arm64, bundled runtime.
+    INV NoMidFlightComposeSwitch
+    INV RunningComposeNoticeMatches
+  end note
+  note right of prestart_refused
+    INV ExplicitPinNeverOverridden
+    INV FallbackRequiresReachableDocker
+    INV NoFallbackWithExistingNative
+    Fallback emits 1 notice line.
+  end note
+  note right of partial_failed
+    INV NoFallbackAfterPartialStart
+    Partial start never falls back.
+  end note
+
+  classDef idle stroke-width:1.6px
+  classDef wait stroke-width:1.6px
+  classDef live stroke-width:1.6px
+  classDef ok stroke-width:1.6px
+  classDef fail stroke-width:1.6px
+  class init idle
+  class selected,prestart_refused,partial_failed wait
+  class done_native,done_compose ok
+  class refused fail

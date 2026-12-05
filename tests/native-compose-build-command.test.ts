@@ -75,7 +75,7 @@ else {
 import {appendFile} from "node:fs/promises";
 const root=${JSON.stringify(root)};const args=process.argv.slice(2);const image=root+"/image";const engine=root+"/engine";const network=root+"/network";
 await appendFile(root+"/requests",JSON.stringify(args)+"\\n");
-if(args[0]==="info") {console.log(JSON.stringify("fixture-engine:1"));process.exit(0);}
+if(args[0]==="info") {console.log(args.includes("{{.ID}}")?"fixture-engine:1":JSON.stringify("fixture-engine:1"));process.exit(0);}
 if(args[0]==="image") {
  if(args[1]==="ls") {if(await Bun.file(image).exists()) console.log("sha256:"+"d".repeat(64));process.exit(0);}
  if(args[1]==="inspect") {console.log(await Bun.file(image).text());process.exit(0);}

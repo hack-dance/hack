@@ -1,8 +1,10 @@
 # The hack-next prerelease channel
 
-Stable v5 `hack` uses the Compose backend. The native backend is an opt-in
-preview on Apple Silicon macOS and ships only through the separate `hack-next`
-channel. That channel selects native by default on Apple Silicon;
+On Apple Silicon macOS, standard v5 `hack` bundles the native engine as the
+default (falling back to Compose before startup for unsupported projects when
+Docker is reachable); Linux and Intel macOS use Compose. The separate
+`hack-next` channel lets you test prerelease builds in isolated homes alongside
+stable `hack`. On Apple Silicon, `hack-next` selects native by default;
 `HACK_RUNTIME_BACKEND=compose` runs the same project on Compose. Linux
 candidates run Compose.
 

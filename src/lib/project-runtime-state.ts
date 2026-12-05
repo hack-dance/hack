@@ -20,6 +20,23 @@ export type ProjectRuntimeStateEntry = {
   readonly updatedAt: string;
   /** Unique publication identity for a launch's failure cleanup. */
   readonly launchId?: string;
+  /** Authored Compose generation ID associated with this launch attempt. */
+  readonly launchGenerationId?: string;
+  /**
+   * True when an authored Compose `up` reused an already-published generation
+   * ID instead of minting a fresh generation, so pre-existing containers for
+   * that generation cannot prove which daemon executed an unconfirmed dispatch.
+   */
+  readonly launchGenerationReused?: boolean;
+  /**
+   * True when this authored Compose launch was admitted under Apple Silicon
+   * default-native fallback, running-Compose protection, or a temporary
+   * `HACK_RUNTIME_BACKEND=compose` override on a host with bundled native
+   * installed, so subsequent `up` calls on this copy mint a fresh generation
+   * for dispatch-bound daemon verification. Ordinary Compose defaults
+   * (`bundled_native_missing`, `unsupported_platform`) leave this unset.
+   */
+  readonly launchDefaultCompose?: boolean;
   /** Changes when a service-scoped command may have changed the running copy. */
   readonly serviceMutationId?: string;
   /** Digest of the Docker engine selection used for the launch. */
@@ -27,6 +44,13 @@ export type ProjectRuntimeStateEntry = {
   /** Digest of the responding Docker daemon's ID when it was available. */
   readonly dockerDaemonIdentity?: string;
   readonly dockerDaemonIdentityState?: "unsupported" | "unverified";
+  /**
+   * True when post-effect daemon identity verification failed due to a
+   * transient probe error rather than a confirmed daemon mismatch. Preserves
+   * `dockerDaemonIdentity` so recovery can verify ownership on the original
+   * daemon without trusting an empty listing to retire the generation.
+   */
+  readonly dockerDaemonPostEffectUnconfirmed?: boolean;
   /** Effective Compose base name when this instance last started. */
   readonly launchComposeBase?: string;
   /** Logical copy in this checkout. Missing on records predating copy association. */
@@ -275,6 +299,86 @@ export async function restoreUndispatchedRuntimeLaunch(opts: {
 }
 
 /**
+ * Mark a staged launch's daemon identity unverified if post-effect daemon
+ * drift occurred, without clobbering another writer's newer launch record.
+ */
+export async function markProjectRuntimeLaunchUnverified(opts: {
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly launchId: string;
+}): Promise<void> {
+  await mutateProjectRuntimeState(opts.projectDir, (entries) => {
+    const current = entries.find(
+      (entry) => entry.composeProject === opts.composeProject
+    );
+    if (current?.launchId !== opts.launchId) {
+      return null;
+    }
+    const {
+      dockerDaemonIdentity: _discarded,
+      dockerDaemonPostEffectUnconfirmed: _discardedUnconfirmed,
+      ...rest
+    } = current;
+    return replaceRuntimeEntry(entries, {
+      ...rest,
+      dockerDaemonIdentityState: "unverified",
+    });
+  });
+}
+
+/**
+ * Mark a staged launch as having an unconfirmed post-effect daemon identity
+ * check (transient probe failure) while preserving the captured daemon
+ * fingerprint so recovery can verify ownership on the original daemon without
+ * trusting an empty listing.
+ */
+export async function markProjectRuntimeLaunchPostEffectUnconfirmed(opts: {
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly launchId: string;
+}): Promise<void> {
+  await mutateProjectRuntimeState(opts.projectDir, (entries) => {
+    const current = entries.find(
+      (entry) => entry.composeProject === opts.composeProject
+    );
+    if (
+      current?.launchId !== opts.launchId ||
+      current.dockerDaemonIdentityState === "unverified"
+    ) {
+      return null;
+    }
+    return replaceRuntimeEntry(entries, {
+      ...current,
+      dockerDaemonPostEffectUnconfirmed: true,
+    });
+  });
+}
+
+/**
+ * Clear `dockerDaemonPostEffectUnconfirmed` after recovery confirms both the
+ * saved daemon identity and live owned resources on that daemon.
+ */
+export async function confirmProjectRuntimeLaunchDaemon(opts: {
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly launchId: string;
+}): Promise<void> {
+  await mutateProjectRuntimeState(opts.projectDir, (entries) => {
+    const current = entries.find(
+      (entry) => entry.composeProject === opts.composeProject
+    );
+    if (
+      current?.launchId !== opts.launchId ||
+      !current.dockerDaemonPostEffectUnconfirmed
+    ) {
+      return null;
+    }
+    const { dockerDaemonPostEffectUnconfirmed: _cleared, ...rest } = current;
+    return replaceRuntimeEntry(entries, rest);
+  });
+}
+
+/**
  * Refresh or forget the env digests of `services` after a service-scoped
  * (re)create, preserving the rest of the stack's entry.
  *
@@ -366,6 +470,9 @@ function parseProjectRuntimeStateEntry(
   const pinnedComposeBase = getString(value, "pinnedComposeBase");
   const launchComposeBase = getString(value, "launchComposeBase");
   const launchId = getString(value, "launchId");
+  const launchGenerationId = getString(value, "launchGenerationId");
+  const launchGenerationReused = value.launchGenerationReused === true;
+  const launchDefaultCompose = value.launchDefaultCompose === true;
   const serviceMutationId = getString(value, "serviceMutationId");
   const dockerEngineSelection = getString(value, "dockerEngineSelection");
   const dockerDaemonIdentity = getString(value, "dockerDaemonIdentity");
@@ -373,6 +480,8 @@ function parseProjectRuntimeStateEntry(
     value,
     "dockerDaemonIdentityState"
   );
+  const dockerDaemonPostEffectUnconfirmed =
+    value.dockerDaemonPostEffectUnconfirmed === true;
   const launchBranch = value.launchBranch;
   const envProjectName = getString(value, "envProjectName");
   const composeProfiles = Array.isArray(value.composeProfiles)
@@ -394,12 +503,18 @@ function parseProjectRuntimeStateEntry(
     envName,
     updatedAt,
     ...(launchId ? { launchId } : {}),
+    ...(launchGenerationId ? { launchGenerationId } : {}),
+    ...(launchGenerationReused ? { launchGenerationReused: true } : {}),
+    ...(launchDefaultCompose ? { launchDefaultCompose: true } : {}),
     ...(serviceMutationId ? { serviceMutationId } : {}),
     ...(dockerEngineSelection ? { dockerEngineSelection } : {}),
     ...(dockerDaemonIdentity ? { dockerDaemonIdentity } : {}),
     ...(dockerDaemonIdentityState === "unsupported" ||
     dockerDaemonIdentityState === "unverified"
       ? { dockerDaemonIdentityState }
+      : {}),
+    ...(dockerDaemonPostEffectUnconfirmed
+      ? { dockerDaemonPostEffectUnconfirmed: true }
       : {}),
     ...(launchComposeBase ? { launchComposeBase } : {}),
     ...(launchBranch === null || typeof launchBranch === "string"

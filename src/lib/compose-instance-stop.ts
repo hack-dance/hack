@@ -324,6 +324,13 @@ export function selectOwnedInstanceContainers(opts: {
  */
 const NOT_RUNNING_STATES = new Set(["created", "exited", "dead"]);
 
+/** True when a container may still run or restart on its own. */
+export function isInstanceContainerActive(
+  container: Pick<InstanceContainer, "state">
+): boolean {
+  return !NOT_RUNNING_STATES.has(container.state.toLowerCase());
+}
+
 /** Project networks listed by `docker network ls`, or why they could not be listed. */
 export type InstanceNetworkListing =
   | { readonly ok: true; readonly networks: readonly string[] }

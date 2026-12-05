@@ -76,8 +76,9 @@ hack down
 - [Optional agent integrations](../integrations.md)
 - [CLI reference](../reference/cli.md)
 
-## Native backend preview
+## Native backend
 
-Compose is the default everywhere. On Apple Silicon Macs you can opt in to the
-native backend preview through the separate `hack-next` channel: see
-[Try native on Apple Silicon](../versions/v5/native/start.md).
+On Apple Silicon Macs with the bundled native runtime, native is the default
+engine (falling back to Docker Compose before startup for unsupported projects
+when Docker is reachable). Docker Compose stays the default on Linux and Intel
+macOS. See [Try native on Apple Silicon](../versions/v5/native/start.md).

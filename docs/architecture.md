@@ -55,10 +55,14 @@ native backend has its own explicitly prepared routing path, described below.
 
 ## Backends
 
-The CLI reads the same `.hack/` project on either backend. Compose is the
-default on every platform. Native is an opt-in preview on Apple Silicon macOS,
-installed through the separate `hack-next` channel. It runs prepared projects
-inside a Linux VM pool with its own routing and a bounded command set.
+The CLI reads the same `.hack/` project on either backend. On Apple Silicon
+macOS installs with the bundled native runtime, native is the default engine
+when no explicit override is set; unsupported projects fall back to Compose
+before startup when Docker is reachable, and already-running Compose projects
+stay on Compose across upgrade. Docker Compose stays the default on Linux,
+Intel macOS, and installs without the bundled native runtime. Native runs
+prepared projects inside a Linux VM pool with its own routing and a bounded
+command set.
 
 ```mermaid
 ---
@@ -68,8 +72,8 @@ flowchart LR
   Repo[".hack/ project"]
   CLI["hack CLI"]
   Repo --> CLI
-  CLI -->|"hack (default)"| Compose
-  CLI -->|"hack-next on macOS arm64"| Native
+  CLI -->|"Linux, Intel macOS, or compose pin"| Compose
+  CLI -->|"Apple Silicon macOS (default)"| Native
 
   subgraph Compose["Compose backend"]
     direction TB
@@ -77,7 +81,7 @@ flowchart LR
     C1 --> GlobalCaddy["Global Caddy + CoreDNS"]
   end
 
-  subgraph Native["Native backend (preview, macOS arm64)"]
+  subgraph Native["Native backend (macOS arm64)"]
     direction TB
     Plan["Config compiler<br/>validate / plan"] --> Exec["hack-native executor"]
     Exec --> Pool["Provider VM pool"]
@@ -1229,7 +1233,10 @@ qualify the installed binary, real filesystems or an application.
 
 ## Key design choices
 
-- Compose is the default execution backend on every platform.
+- Native is the default execution engine on Apple Silicon macOS installs with
+  the bundled native runtime (falling back to Compose before startup for
+  unsupported projects when Docker is reachable); Docker Compose stays the
+  default on Linux and Intel macOS.
 - Caddy routes by container label, so no project carries reverse-proxy config.
 - CoreDNS gives containers the same `*.hack.local` namespace as the host.
 - Logs default to `docker compose logs` for speed; Loki holds history and filtering.

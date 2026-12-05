@@ -1,6 +1,15 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import type { LogOutputFormat } from "../backends/log-backend.ts";
+import { loadNativeAuthoredProjectRun } from "../backends/native-authored-project-run.ts";
 import { NATIVE_RUN_EMPTY_SELECTION_REFUSAL } from "../backends/native-project-one-off.ts";
+import {
+  loadNativeStartupRun,
+  nativeProjectStartupPending,
+} from "../backends/native-project-run.ts";
+import { resolveNativeRuntimeSelection } from "../backends/native-runtime-client.ts";
+import { nativeRuntimeFirstRun } from "../backends/native-runtime-setup-state.ts";
 import type { RuntimeBaseOptions } from "../backends/runtime-backend.ts";
 import { CliUsageError } from "../cli/command.ts";
 import { resolveRequestedEnvName } from "../cli/env-selection.ts";
@@ -25,6 +34,16 @@ import {
   resolveNativeStorageTimeoutMs,
   runNativeComposeWorkloadPhases,
 } from "./compose-startup-budget.ts";
+import {
+  createProjectDockerExec,
+  dockerDaemonIdentityFingerprint,
+  dockerEngineSelectionFingerprint,
+} from "./docker-helper-environment.ts";
+import {
+  type AdmittedDockerDaemon,
+  assertDockerLaunchEngine,
+  checkDockerLaunchIdentity,
+} from "./docker-launch-identity.ts";
 import { isRecord } from "./guards.ts";
 import { warnLocalDirectoriesNotApplied } from "./local-directories-project.ts";
 import { tryNativeAuthoredCommand } from "./native-authored-command.ts";
@@ -166,6 +185,7 @@ import { NativeConfigCompilerError } from "./native-config-compiler.ts";
 import { isNativeDetachedOwnerProcess } from "./native-detached-up.ts";
 import { renderNativeEnvironmentNameError } from "./native-environment-name-error.ts";
 import { nativeFilePlanningRequired } from "./native-file-plan-protocol.ts";
+import { installedNativeAvailable } from "./native-runtime-availability.ts";
 import { warnNativeSettingsNotApplied } from "./native-settings-not-applied.ts";
 import {
   canPrintStartSelection,
@@ -173,9 +193,30 @@ import {
 } from "./printed-shell-command.ts";
 import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
 import { enforceProjectPrerequisites } from "./project-prerequisites.ts";
+import {
+  confirmProjectRuntimeLaunchDaemon,
+  markProjectRuntimeLaunchPostEffectUnconfirmed,
+  markProjectRuntimeLaunchUnverified,
+  type ProjectRuntimeStateEntry,
+  readProjectRuntimeStateEntry,
+  removeProjectRuntimeStateEntry,
+  restoreUndispatchedRuntimeLaunch,
+  stageProjectRuntimeLaunch,
+} from "./project-runtime-state.ts";
 import { readProjectSettings } from "./project-settings.ts";
 import type { serializeProjectAutostart } from "./project-views.ts";
-import { activeRuntimeEngine, type EngineSelection } from "./runtime-engine.ts";
+import {
+  activeRuntimeEngine,
+  type EngineSelection,
+  type EngineSelectionReason,
+  runWithEffectiveRuntimeEngine,
+} from "./runtime-engine.ts";
+import {
+  decideNativeRefusalFallback,
+  formatDockerUnreachableRefusal,
+  isDockerComposeReachable,
+  isPrestartNativeProjectUnsupported,
+} from "./runtime-engine-fallback.ts";
 import { run } from "./shell.ts";
 
 type Operation = "up" | "restart" | "down" | "ps" | "logs" | "exec" | "run";
@@ -345,18 +386,19 @@ function preparedEffectOwnership(opts: {
   readonly assertFiles?: () => Promise<void>;
   readonly assertFilesAfterCompletion?: () => Promise<void>;
   readonly retireFiles?: () => Promise<void>;
+  readonly onObserved?: (observed: NativeComposeOwnershipObservation) => void;
 }) {
   let completed = false;
   const storage = retainedStorageCapture();
   return {
     ...storage,
     assertOwned: async () => {
-      storage.observeStorage(
-        await waitForNativeComposeNetworkMembers({
-          read: () => assertNativeComposeOwned(opts.selection),
-          signal: opts.selection.signal,
-        })
-      );
+      const observed = await waitForNativeComposeNetworkMembers({
+        read: () => assertNativeComposeOwned(opts.selection),
+        signal: opts.selection.signal,
+      });
+      storage.observeStorage(observed);
+      opts.onObserved?.(observed);
       if (completed) {
         await opts.assertFilesAfterCompletion?.();
       } else {
@@ -789,6 +831,218 @@ function warnSavedPsPending(state: {
   }
 }
 
+async function assertAuthoredComposeLaunchEngine(opts: {
+  readonly projectRoot: string;
+  readonly composeProject: string;
+  readonly requireVerifiedWhenActive: boolean;
+}): Promise<ProjectRuntimeStateEntry | null> {
+  const projectDir = resolve(opts.projectRoot, ".hack");
+  const record = await readProjectRuntimeStateEntry({
+    projectDir,
+    composeProject: opts.composeProject,
+  }).catch(() => null);
+  const hasEngineIdentity =
+    record !== null &&
+    (record.dockerDaemonIdentityState === "unverified" ||
+      Boolean(
+        record.launchId &&
+          (record.dockerEngineSelection || record.dockerDaemonIdentity)
+      ));
+  if (hasEngineIdentity) {
+    await assertDockerLaunchEngine({
+      record,
+      projectDir,
+      cwd: opts.projectRoot,
+      env: {},
+      executeDocker: createProjectDockerExec(),
+    });
+    return record;
+  }
+  if (
+    opts.requireVerifiedWhenActive &&
+    activeRuntimeEngine().engine_reason === "compose_launch_unverified"
+  ) {
+    throw new CliUsageError(
+      "Cannot verify that the current Docker daemon matches the daemon that started this authored Compose generation. Restore the launching Docker daemon before retrying (or force Compose with `HACK_RUNTIME_BACKEND=compose`)."
+    );
+  }
+  return record;
+}
+
+type CapturedAuthoredComposeLaunch = {
+  readonly launchId: string;
+  readonly settings: string;
+  readonly daemon: AdmittedDockerDaemon;
+  readonly previous: readonly ProjectRuntimeStateEntry[];
+};
+
+function isNativeRolloutProtectedComposeReason(
+  reason: EngineSelectionReason
+): boolean {
+  return (
+    reason === "native_project_unsupported_fallback" ||
+    reason === "compose_project_running" ||
+    reason === "compose_launch_unverified"
+  );
+}
+
+/**
+ * Mint a fresh authored Compose generation per dispatch when a later unpinned
+ * command on this host could transition to default-native if the Compose stack
+ * is retired. Ordinary Compose defaults (`unsupported_platform`,
+ * `bundled_native_missing`) and configured `runtime.engine = "compose"` keep
+ * unchanged-`up` generation reuse so healthy containers are not recreated.
+ */
+function requiresDispatchBoundAuthoredGeneration(opts?: {
+  readonly priorLaunch?: ProjectRuntimeStateEntry | null;
+}): boolean {
+  if (opts?.priorLaunch?.launchDefaultCompose) {
+    return true;
+  }
+  const selection = activeRuntimeEngine();
+  if (
+    selection.engine_source === "default-compose" &&
+    isNativeRolloutProtectedComposeReason(selection.engine_reason)
+  ) {
+    return true;
+  }
+  return (
+    selection.engine_source === "environment" &&
+    selection.engine === "compose" &&
+    installedNativeAvailable()
+  );
+}
+
+async function captureAuthoredComposeLaunchEngine(opts: {
+  readonly projectRoot: string;
+  readonly composeProject: string;
+  readonly generationId: string;
+  readonly reusedGeneration: boolean;
+  readonly overlay: string | null;
+}): Promise<CapturedAuthoredComposeLaunch> {
+  const projectDir = resolve(opts.projectRoot, ".hack");
+  const launchId = randomUUID();
+  const settings = await dockerEngineSelectionFingerprint({
+    env: {},
+    cwd: opts.projectRoot,
+    launchId,
+  });
+  const daemon = await checkDockerLaunchIdentity({
+    cwd: opts.projectRoot,
+    env: {},
+    executeDocker: createProjectDockerExec(),
+  });
+  if (daemon.kind === "refused") {
+    throw new CliUsageError(daemon.message);
+  }
+  const currentSettings = await dockerEngineSelectionFingerprint({
+    env: {},
+    cwd: opts.projectRoot,
+    launchId,
+  });
+  if (currentSettings !== settings) {
+    throw new CliUsageError(
+      "Docker connection settings changed while verifying the Docker daemon before starting this copy. Retry the command."
+    );
+  }
+  const dispatchBound = requiresDispatchBoundAuthoredGeneration();
+  const previous = await stageProjectRuntimeLaunch({
+    projectDir,
+    composeProject: opts.composeProject,
+    buildEntry: (prior) => ({
+      composeProject: opts.composeProject,
+      envName: opts.overlay,
+      updatedAt: new Date().toISOString(),
+      launchId,
+      launchGenerationId: opts.generationId,
+      ...(opts.reusedGeneration ? { launchGenerationReused: true } : {}),
+      ...(dispatchBound || prior?.launchDefaultCompose
+        ? { launchDefaultCompose: true }
+        : {}),
+      dockerEngineSelection: settings,
+      ...(daemon.kind === "verified"
+        ? {
+            dockerDaemonIdentity: dockerDaemonIdentityFingerprint(
+              daemon.id,
+              launchId
+            ),
+          }
+        : { dockerDaemonIdentityState: "unsupported" }),
+    }),
+  });
+  return { launchId, settings, daemon, previous };
+}
+
+type AuthoredLaunchVerifyFailureReason =
+  | "settings-mismatch"
+  | "daemon-mismatch"
+  | "probe-failed";
+
+type AuthoredLaunchVerifyResult =
+  | { readonly kind: "verified" }
+  | {
+      readonly kind: "refused";
+      readonly reason: AuthoredLaunchVerifyFailureReason;
+      readonly error: CliUsageError;
+    };
+
+async function verifyAuthoredComposeLaunchEngine(opts: {
+  readonly projectRoot: string;
+  readonly captured: CapturedAuthoredComposeLaunch;
+}): Promise<AuthoredLaunchVerifyResult> {
+  const checkSettings =
+    async (): Promise<AuthoredLaunchVerifyResult | null> => {
+      const currentSettings = await dockerEngineSelectionFingerprint({
+        env: {},
+        cwd: opts.projectRoot,
+        launchId: opts.captured.launchId,
+      });
+      if (currentSettings !== opts.captured.settings) {
+        return {
+          kind: "refused",
+          reason: "settings-mismatch",
+          error: new CliUsageError(
+            "This copy was started with different Docker connection settings. Restore those settings before changing the running copy."
+          ),
+        };
+      }
+      return null;
+    };
+  const beforeMismatch = await checkSettings();
+  if (beforeMismatch) {
+    return beforeMismatch;
+  }
+  if (opts.captured.daemon.kind === "verified") {
+    const daemon = await checkDockerLaunchIdentity(
+      {
+        cwd: opts.projectRoot,
+        env: {},
+        executeDocker: createProjectDockerExec(),
+      },
+      {
+        fingerprint: dockerDaemonIdentityFingerprint(
+          opts.captured.daemon.id,
+          opts.captured.launchId
+        ),
+        launchId: opts.captured.launchId,
+      }
+    );
+    if (daemon.kind === "refused") {
+      return {
+        kind: "refused",
+        reason:
+          daemon.reason === "mismatch" ? "daemon-mismatch" : "probe-failed",
+        error: new CliUsageError(daemon.message),
+      };
+    }
+    const afterMismatch = await checkSettings();
+    if (afterMismatch) {
+      return afterMismatch;
+    }
+  }
+  return { kind: "verified" };
+}
+
 async function savedCommand(opts: {
   readonly options: NativeComposeCommandOptions;
   readonly store: NativeComposeGenerationStore;
@@ -859,6 +1113,53 @@ async function savedCommand(opts: {
   if (options.operation === "down") {
     return await store.withMutation(async (mutation) => {
       const recoveryState = await store.loadCurrent();
+      const generationActive =
+        (recoveryState.generation !== null && !recoveryState.stopped) ||
+        pending !== null ||
+        recoveryState.pending !== null;
+      const launchRecord = generationActive
+        ? await assertAuthoredComposeLaunchEngine({
+            projectRoot: store.identity.checkoutRoot,
+            composeProject: generation.identity.composeProject,
+            requireVerifiedWhenActive: true,
+          })
+        : null;
+      if (launchRecord?.dockerDaemonPostEffectUnconfirmed) {
+        if (launchRecord.launchGenerationReused) {
+          throw new CliUsageError(
+            "Cannot confirm which Docker daemon executed the last Compose startup because post-startup daemon verification was incomplete and that startup reused an existing generation ID. Inspect Docker manually before retiring this generation."
+          );
+        }
+        const requiredGenerationIds = new Set<string>();
+        if (launchRecord.launchGenerationId) {
+          requiredGenerationIds.add(launchRecord.launchGenerationId);
+        }
+        if (pending) {
+          requiredGenerationIds.add(pending.generationId);
+        }
+        if (recoveryState.pending) {
+          requiredGenerationIds.add(recoveryState.pending.generationId);
+        }
+        if (requiredGenerationIds.size === 0) {
+          requiredGenerationIds.add(generation.generationId);
+        }
+        const observedBeforeStop = await assertNativeComposeOwned(selection);
+        const confirmedOnDaemon = [...requiredGenerationIds].every((genId) =>
+          observedBeforeStop.containers.some(
+            (container) => container.generationId === genId
+          )
+        );
+        if (!confirmedOnDaemon) {
+          throw new CliUsageError(
+            "Cannot confirm that this Compose generation started on this Docker daemon because post-startup daemon verification was incomplete and no owned containers for the pending generation were found here. Restore the launching Docker daemon or inspect Docker manually before retiring this generation."
+          );
+        }
+        await assertAuthoredComposeLaunchEngine({
+          projectRoot: store.identity.checkoutRoot,
+          composeProject: generation.identity.composeProject,
+          requireVerifiedWhenActive: true,
+        });
+      }
       const saved = await savedRouteDocuments(store);
       const prepared = await prepareSavedStop({
         store,
@@ -913,6 +1214,16 @@ async function savedCommand(opts: {
             }
           },
           effect: async () => {
+            if (
+              launchRecord?.dockerDaemonPostEffectUnconfirmed &&
+              launchRecord.launchId
+            ) {
+              await confirmProjectRuntimeLaunchDaemon({
+                projectDir: resolve(store.identity.checkoutRoot, ".hack"),
+                composeProject: generation.identity.composeProject,
+                launchId: launchRecord.launchId,
+              });
+            }
             const stopping: {
               files: Awaited<
                 ReturnType<typeof prepareNativeComposeSavedFileStop>
@@ -959,6 +1270,13 @@ async function savedCommand(opts: {
                 hooks: () => stopping.files?.hooks ?? {},
               });
               const observed = await assertNativeComposeOwned(selection);
+              if (generationActive) {
+                await assertAuthoredComposeLaunchEngine({
+                  projectRoot: store.identity.checkoutRoot,
+                  composeProject: generation.identity.composeProject,
+                  requireVerifiedWhenActive: true,
+                });
+              }
               prepared.setStopped(
                 code === 0 &&
                   (stopping.files === null || stopping.files.known()) &&
@@ -1000,6 +1318,10 @@ async function savedCommand(opts: {
       if (result.outcome !== "complete") {
         return reportNativeStopIncomplete(hooks?.code(), options.json === true);
       }
+      await removeProjectRuntimeStateEntry({
+        projectDir: resolve(store.identity.checkoutRoot, ".hack"),
+        composeProject: generation.identity.composeProject,
+      }).catch(() => undefined);
       if (options.json) {
         emitCliResult({
           result: okResult({
@@ -1474,6 +1796,7 @@ async function startNativeComposeWorkloads(opts: {
   readonly files: NativeComposeCommandFiles;
   readonly signal: AbortSignal;
   readonly assertOwned: () => Promise<void>;
+  readonly onComposeDispatch?: () => void;
   readonly builds: readonly NativeComposeBuildIntent[];
   /** Start-phase deadline; storage proofs in the pre-spawn guard extend it. */
   readonly deadline: () => number;
@@ -1520,7 +1843,10 @@ async function startNativeComposeWorkloads(opts: {
         stdout: options.json ? "stderr" : "inherit",
         forwardSignals: true,
       },
-      hooks: () => files?.childHooks(generation) ?? {},
+      hooks: () => {
+        opts.onComposeDispatch?.();
+        return files?.childHooks(generation) ?? {};
+      },
     });
     stage = "compose-readiness";
     const observed =
@@ -1566,6 +1892,7 @@ async function executePreparedNativeWorkloads(opts: {
   readonly signal: AbortSignal;
   readonly assertFresh: () => Promise<void>;
   readonly assertOwned: () => Promise<void>;
+  readonly onComposeDispatch?: () => void;
   readonly observeStorage: (
     observed: NativeComposeOwnershipObservation
   ) => void;
@@ -1708,6 +2035,7 @@ async function executePreparedGeneration(opts: {
   readonly acquire: () => Promise<AcquiredComposeInputs>;
   readonly projectRoot: string;
   readonly generation: NativeComposeGeneration;
+  readonly reusedGeneration: boolean;
   readonly document: PrivateDocument;
   readonly buildSource: PrivateDocument;
   readonly previous: SavedRouteDocuments;
@@ -1725,6 +2053,7 @@ async function executePreparedGeneration(opts: {
     acquire,
     projectRoot,
     generation,
+    reusedGeneration,
     document,
     buildSource,
     previous,
@@ -1805,6 +2134,23 @@ async function executePreparedGeneration(opts: {
       await store.readGenerationDocument(prior.generation);
     }
   };
+  const launchState: {
+    captured: CapturedAuthoredComposeLaunch | null;
+    effectEntered: boolean;
+    composeDispatched: boolean;
+    effectCompleted: boolean;
+    lastObserved: NativeComposeOwnershipObservation | null;
+    identityError: CliUsageError | null;
+    identityFailureReason: AuthoredLaunchVerifyFailureReason | null;
+  } = {
+    captured: null,
+    effectEntered: false,
+    composeDispatched: false,
+    effectCompleted: false,
+    lastObserved: null,
+    identityError: null,
+    identityFailureReason: null,
+  };
   const ownership = runRouting
     ? routedRunEffectOwnership({
         selection,
@@ -1817,6 +2163,9 @@ async function executePreparedGeneration(opts: {
         selection,
         routing,
         afterReadiness: after.afterReadiness,
+        onObserved: (observed) => {
+          launchState.lastObserved = observed;
+        },
         assertFiles: async () => {
           await files?.assertBeforeEffects(generation);
           await assertNativeComposeSavedFileEngines({
@@ -1862,69 +2211,219 @@ async function executePreparedGeneration(opts: {
     builds.length === 0 &&
     routing === null &&
     files === null;
-  const result = await mutation.runEffect({
-    generation,
-    operation,
-    ...(projection ? { projection } : {}),
-    assertFresh,
-    ...ownership,
-    afterHooks: after.afterHooks,
-    storageWitnesses: storage?.effectWitnesses,
-    effect: async () => {
-      let stage: NativeComposeEffectRefusal["stage"] = "storage-enrollment";
+  const reconcilePostEffectLaunchIdentity = async (): Promise<void> => {
+    if (!launchState.captured) {
+      return;
+    }
+    let failureReason = launchState.identityFailureReason;
+    if (failureReason === null) {
       try {
-        await measureNativeComposePhase("storage.enroll", async () =>
-          storage?.enroll(generation, document)
-        );
-        stage = "workload-execution";
-        // The image and start budgets begin after enrollment, one after the
-        // other. Guard storage proofs are bounded by their own storage
-        // carriers and do not consume either; their excluded total is capped
-        // per phase by a multiple of the storage budget.
-        const phases = createNativeComposeWorkloadPhases(budgets);
-        return await executePreparedNativeWorkloads({
-          options,
-          generation,
-          document,
-          selection,
-          base,
-          routing,
-          files,
-          projection,
-          builds,
+        const verification = await verifyAuthoredComposeLaunchEngine({
           projectRoot,
-          signal,
-          assertFresh,
-          phases,
-          observeStorage: ownership.observeStorage,
-          assertOwned: () =>
-            assertNativeComposeEffectOwned({
-              assertFresh,
-              assertOwned: () => ownership.assertOwned(),
-              verifyStorage: storage
-                ? nativeComposeGuardStorageProof({
-                    verify: storage.verify,
-                    generation,
-                    excludeStorage: phases.excludeStorage,
-                    takeAdjacentProof: () => {
-                      const adjacentProof = adjacentGuardProof;
-                      adjacentGuardProof = false;
-                      return adjacentProof;
-                    },
-                  })
-                : undefined,
-            }),
+          captured: launchState.captured,
         });
-      } catch (error) {
-        retainNativeComposeEffectRefusal(error, {
-          stage,
-          reason: nativeComposeEffectReason(error),
-        });
-        throw error;
+        if (verification.kind === "refused") {
+          failureReason = verification.reason;
+        }
+      } catch {
+        failureReason = "probe-failed";
       }
-    },
-  });
+    }
+    if (
+      failureReason === "daemon-mismatch" ||
+      failureReason === "settings-mismatch"
+    ) {
+      await markProjectRuntimeLaunchUnverified({
+        projectDir: resolve(projectRoot, ".hack"),
+        composeProject: store.identity.composeProject,
+        launchId: launchState.captured.launchId,
+      }).catch(() => undefined);
+    } else if (
+      failureReason === "probe-failed" ||
+      launchState.composeDispatched
+    ) {
+      await markProjectRuntimeLaunchPostEffectUnconfirmed({
+        projectDir: resolve(projectRoot, ".hack"),
+        composeProject: store.identity.composeProject,
+        launchId: launchState.captured.launchId,
+      }).catch(() => undefined);
+    }
+  };
+  const baseAssertOwned = ownership.assertOwned;
+  const launchOwnership =
+    operation === "up" || operation === "restart"
+      ? {
+          ...ownership,
+          assertOwned: async () => {
+            if (!launchState.captured) {
+              await baseAssertOwned();
+              try {
+                launchState.captured = await captureAuthoredComposeLaunchEngine(
+                  {
+                    projectRoot,
+                    composeProject: store.identity.composeProject,
+                    generationId: generation.generationId,
+                    reusedGeneration,
+                    overlay: options.overlay ?? null,
+                  }
+                );
+              } catch (error: unknown) {
+                if (error instanceof CliUsageError) {
+                  launchState.identityError = error;
+                }
+                throw error;
+              }
+              return;
+            }
+            const captured = launchState.captured;
+            const verifyLaunch = async (): Promise<void> => {
+              const verification = await verifyAuthoredComposeLaunchEngine({
+                projectRoot,
+                captured,
+              });
+              if (verification.kind === "refused") {
+                launchState.identityError = verification.error;
+                launchState.identityFailureReason = verification.reason;
+                throw verification.error;
+              }
+            };
+            if (launchState.effectCompleted && launchState.composeDispatched) {
+              // Verify before and after the final ownership snapshot sequentially
+              // so an overlapping identity probe can never pair daemon B's
+              // containers with daemon A's ID after an endpoint switch-back.
+              await verifyLaunch();
+              const clearObserved = (): void => {
+                launchState.lastObserved = null;
+              };
+              clearObserved();
+              await baseAssertOwned();
+              await verifyLaunch();
+              const observed: NativeComposeOwnershipObservation | null =
+                launchState.lastObserved;
+              if (
+                Object.keys(serviceMap(document)).length > 0 &&
+                !(
+                  observed?.containers.some(
+                    (container) =>
+                      container.generationId === generation.generationId
+                  ) ?? false
+                )
+              ) {
+                const missingError = new CliUsageError(
+                  "The Docker daemon did not report owned containers for this Compose generation during startup finalization. Restore the launching Docker daemon and inspect Docker before retrying."
+                );
+                launchState.identityError = missingError;
+                launchState.identityFailureReason = "probe-failed";
+                throw missingError;
+              }
+              return;
+            }
+            const [ownedResult, verifyResult] = await Promise.allSettled([
+              baseAssertOwned(),
+              verifyLaunch(),
+            ]);
+            if (verifyResult.status === "rejected") {
+              throw verifyResult.reason;
+            }
+            if (ownedResult.status === "rejected") {
+              throw ownedResult.reason;
+            }
+          },
+        }
+      : ownership;
+  const result = await (async () => {
+    try {
+      return await mutation.runEffect({
+        generation,
+        operation,
+        ...(projection ? { projection } : {}),
+        assertFresh,
+        ...launchOwnership,
+        afterHooks: after.afterHooks,
+        storageWitnesses: storage?.effectWitnesses,
+        effect: async () => {
+          launchState.effectEntered = true;
+          let stage: NativeComposeEffectRefusal["stage"] = "storage-enrollment";
+          try {
+            await measureNativeComposePhase("storage.enroll", async () =>
+              storage?.enroll(generation, document)
+            );
+            stage = "workload-execution";
+            // The image and start budgets begin after enrollment, one after the
+            // other. Guard storage proofs are bounded by their own storage
+            // carriers and do not consume either; their excluded total is capped
+            // per phase by a multiple of the storage budget.
+            const phases = createNativeComposeWorkloadPhases(budgets);
+            const outcome = await executePreparedNativeWorkloads({
+              options,
+              generation,
+              document,
+              selection,
+              base,
+              routing,
+              files,
+              projection,
+              builds,
+              projectRoot,
+              signal,
+              assertFresh,
+              phases,
+              onComposeDispatch: () => {
+                launchState.composeDispatched = true;
+              },
+              observeStorage: ownership.observeStorage,
+              assertOwned: () =>
+                assertNativeComposeEffectOwned({
+                  assertFresh,
+                  assertOwned: () => launchOwnership.assertOwned(),
+                  verifyStorage: storage
+                    ? nativeComposeGuardStorageProof({
+                        verify: storage.verify,
+                        generation,
+                        excludeStorage: phases.excludeStorage,
+                        takeAdjacentProof: () => {
+                          const adjacentProof = adjacentGuardProof;
+                          adjacentGuardProof = false;
+                          return adjacentProof;
+                        },
+                      })
+                    : undefined,
+                }),
+            });
+            launchState.effectCompleted = outcome.outcome === "complete";
+            return outcome;
+          } catch (error) {
+            retainNativeComposeEffectRefusal(error, {
+              stage,
+              reason: nativeComposeEffectReason(error),
+            });
+            throw error;
+          }
+        },
+      });
+    } catch (error: unknown) {
+      if (launchState.captured) {
+        if (launchState.effectEntered) {
+          await reconcilePostEffectLaunchIdentity();
+        } else {
+          await restoreUndispatchedRuntimeLaunch({
+            projectDir: resolve(projectRoot, ".hack"),
+            composeProject: store.identity.composeProject,
+            launchId: launchState.captured.launchId,
+            previous: launchState.captured.previous,
+          }).catch(() => undefined);
+        }
+      }
+      throw launchState.identityError ?? error;
+    }
+  })();
   if (result.outcome === "uncertain") {
+    if (
+      (operation === "up" || operation === "restart") &&
+      launchState.captured
+    ) {
+      await reconcilePostEffectLaunchIdentity();
+    }
     return reportNativeStartupIncomplete({
       afterHookCode: after.code(),
       options,
@@ -2040,6 +2539,7 @@ async function prepareNativeComposeDelivery(opts: {
       acquire,
       projectRoot,
       generation,
+      reusedGeneration: existing !== null && options.operation === "up",
       document,
       buildSource: rendered.document,
       previous,
@@ -2145,6 +2645,16 @@ async function prepareCommand(opts: {
         return invalid();
       }
       if (operation !== "run") {
+        if (
+          (current.generation !== null && !current.stopped) ||
+          current.pending !== null
+        ) {
+          await assertAuthoredComposeLaunchEngine({
+            projectRoot,
+            composeProject: store.identity.composeProject,
+            requireVerifiedWhenActive: true,
+          });
+        }
         assertNetworkPolicyPlanTransition({
           plan: inputs.result.plan,
           identity: store.identity,
@@ -2257,6 +2767,16 @@ async function unchangedUnroutedUp(opts: {
     opts.inputs.result.plan.routes !== undefined ||
     opts.inputs.result.plan.open !== undefined
   ) {
+    return null;
+  }
+  if (requiresDispatchBoundAuthoredGeneration()) {
+    return null;
+  }
+  const priorLaunch = await readProjectRuntimeStateEntry({
+    projectDir: resolve(opts.projectRoot, ".hack"),
+    composeProject: opts.store.identity.composeProject,
+  }).catch(() => null);
+  if (requiresDispatchBoundAuthoredGeneration({ priorLaunch })) {
     return null;
   }
   const saved = await opts.store.readGenerationDocument(generation);
@@ -2618,6 +3138,20 @@ function validateNativeOptions(options: NativeComposeCommandOptions): boolean {
   return prepare;
 }
 
+function canAuthoredComposeAcceptUp(
+  options: NativeComposeCommandOptions
+): boolean {
+  if (options.composeUsageRefusal !== undefined) {
+    return false;
+  }
+  try {
+    validateNativeOptions(options);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * An authored project's `run` refuses an empty `--env` or `--profile` with the
  * same closed E_USAGE line as a native-backend run, so every native run agrees.
@@ -2687,6 +3221,44 @@ async function composeBackendPrerequisitesMet(
   );
 }
 
+export async function hasExistingAuthoredNativeState(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+}): Promise<boolean> {
+  const runtime = resolveNativeRuntimeSelection();
+  if (!runtime) {
+    return false;
+  }
+  try {
+    const root = await realpath(opts.projectRoot);
+    const projectDir = join(root, ".hack");
+    if (
+      await nativeRuntimeFirstRun({
+        home: runtime.home,
+        projectRoot: root,
+        projectDir,
+      })
+    ) {
+      return false;
+    }
+    const scope = {
+      projectRoot: root,
+      projectDir,
+      branch: opts.instance,
+      nativeHome: runtime.home,
+    };
+    if ((await loadNativeAuthoredProjectRun(scope)) !== null) {
+      return true;
+    }
+    if ((await loadNativeStartupRun(scope)) !== null) {
+      return true;
+    }
+    return await nativeProjectStartupPending(scope);
+  } catch {
+    return true;
+  }
+}
+
 /** Dispatch native authored inputs before any legacy context or registry mutation. */
 export async function tryNativeComposeCommand(
   input: NativeComposeCommandOptions
@@ -2743,7 +3315,45 @@ async function dispatchNativeComposeCommand(
     await warnLocalDirectories();
   }
   refuseEmptyAuthoredRunSelection(input);
-  const native = await tryNativeAuthoredCommand({ options, selected });
+  let native: number | null;
+  try {
+    native = await tryNativeAuthoredCommand({ options, selected });
+  } catch (error: unknown) {
+    const selection = activeRuntimeEngine();
+    if (
+      options.operation === "up" &&
+      !isNativeDetachedOwnerProcess() &&
+      selection.engine_source === "default-native" &&
+      isPrestartNativeProjectUnsupported(error) &&
+      canAuthoredComposeAcceptUp(options) &&
+      !(await hasExistingAuthoredNativeState({
+        projectRoot: selected.projectRoot,
+        instance: options.instance ?? null,
+      }))
+    ) {
+      const dockerReachable = await isDockerComposeReachable({
+        cwd: selected.projectRoot,
+      });
+      const decision = decideNativeRefusalFallback({
+        selection,
+        error,
+        dockerReachable,
+      });
+      if (decision.action === "fallback-compose") {
+        process.stderr.write(`${decision.notice}\n`);
+        return await runWithEffectiveRuntimeEngine(decision.selection, () =>
+          dispatchNativeComposeCommand(input)
+        );
+      }
+      if (
+        decision.reason === "docker_unreachable" &&
+        error instanceof HackCliError
+      ) {
+        throw formatDockerUnreachableRefusal(error);
+      }
+    }
+    throw error;
+  }
   if (native !== null) {
     return native;
   }

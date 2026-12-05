@@ -28,6 +28,7 @@ import {
 } from "./branch-instance-identity.ts";
 import { readBranchUsage } from "./branch-usage.ts";
 import { autoWorktreeBranch, readBranchesFile } from "./branches.ts";
+import { isInstanceContainerActive } from "./compose-instance-stop.ts";
 import {
   COMPOSE_PROJECT_NAME_TIMEOUT_MS,
   resolveDesktopComposeProjectName,
@@ -223,15 +224,68 @@ export type ProjectRuntimeStatus =
   | "unavailable"
   | "not_configured";
 
+export type ProtectedComposeStatusTarget = {
+  readonly composeProject: string;
+  readonly projectDir?: string;
+  readonly projectRoot?: string;
+  readonly selection: EngineSelection;
+  /** Availability of this protected target's own Docker daemon observation. */
+  readonly runtimeOk?: boolean;
+};
+
 type BuildProjectViewsOptions = {
   readonly observeNative?: boolean;
   readonly registryProjects: readonly RegisteredProject[];
   readonly runtime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
+  /** Runtime availability for projects outside `protectedCompose` (defaults to `runtimeOk`). */
+  readonly otherRuntimeOk?: boolean;
   readonly filter: string | null;
   readonly includeUnregistered: boolean;
   readonly muxSessions?: readonly MuxSession[];
+  readonly protectedCompose?: ProtectedComposeStatusTarget;
 };
+
+function hasActiveComposeRuntime(runtime: RuntimeProject | null): boolean {
+  if (!runtime) {
+    return false;
+  }
+  for (const service of runtime.services.values()) {
+    if (service.containers.some((c) => isInstanceContainerActive(c))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesProtectedComposePaths(opts: {
+  readonly projectDir: string | null;
+  readonly repoRoot: string | null;
+  readonly runtimeProject?: string | null;
+  readonly protectedCompose: ProtectedComposeStatusTarget;
+}): boolean {
+  if (
+    opts.protectedCompose.projectDir &&
+    opts.projectDir &&
+    canonicalPath(opts.projectDir) ===
+      canonicalPath(opts.protectedCompose.projectDir)
+  ) {
+    return true;
+  }
+  if (
+    opts.protectedCompose.projectRoot &&
+    opts.repoRoot &&
+    canonicalPath(opts.repoRoot) ===
+      canonicalPath(opts.protectedCompose.projectRoot)
+  ) {
+    return true;
+  }
+  return (
+    opts.runtimeProject !== undefined &&
+    opts.runtimeProject !== null &&
+    opts.runtimeProject === opts.protectedCompose.composeProject
+  );
+}
 
 // biome-ignore lint/complexity/noExcessiveCognitiveComplexity: Project views aggregate many optional runtime signals into one read model.
 export async function buildProjectViews(
@@ -320,6 +374,16 @@ export async function buildProjectViews(
     }
 
     if (catalog) {
+      const protectedRow =
+        opts.protectedCompose !== undefined &&
+        matchesProtectedComposePaths({
+          projectDir: catalog.registration.projectDir,
+          repoRoot: catalog.registration.repoRoot,
+          protectedCompose: opts.protectedCompose,
+        });
+      const rowRuntimeOk = protectedRow
+        ? (opts.protectedCompose?.runtimeOk ?? opts.runtimeOk)
+        : (opts.otherRuntimeOk ?? opts.runtimeOk);
       out.push(
         await buildRegisteredProjectView({
           name,
@@ -330,14 +394,22 @@ export async function buildProjectViews(
               canonicalPath(catalog.registration.projectDir)
             ) ?? [],
           allRuntime: opts.runtime.filter((runtime) => {
+            if (
+              protectedRow &&
+              opts.protectedCompose?.composeProject &&
+              runtime.project === opts.protectedCompose.composeProject
+            ) {
+              return true;
+            }
             const owner = runtimeOwners.get(runtime);
             // Preserve legacy name matching only when the registration is unique.
             return owner === undefined
               ? registrationsByName.get(name) === 1
               : owner === catalog.registration.id;
           }),
-          runtimeOk: opts.runtimeOk,
+          runtimeOk: rowRuntimeOk,
           muxSessions,
+          protectedCompose: opts.protectedCompose,
         })
       );
       continue;
@@ -348,7 +420,7 @@ export async function buildProjectViews(
         buildUnregisteredProjectView({
           name,
           runtime: runtimeByName.get(name) ?? null,
-          runtimeOk: opts.runtimeOk,
+          runtimeOk: opts.otherRuntimeOk ?? opts.runtimeOk,
         })
       );
     }
@@ -374,6 +446,12 @@ export async function buildProjectViews(
   const global = parseRuntimeEngine(environment?.trim())
     ? undefined
     : parseRuntimeEngine(await readGlobalConfig({ path: ENGINE_CONFIG_KEY }));
+  const composeOnlyAvailability = {
+    platform: process.platform,
+    arch: process.arch,
+    bundledRuntimePresent: false,
+    platformRefusal: null,
+  } as const;
   const observed: ProjectView[] = [];
   // Native status reads own subprocesses; keep registry size from becoming fan-out.
   for (
@@ -386,17 +464,50 @@ export async function buildProjectViews(
         visible
           .slice(offset, offset + NATIVE_OBSERVATION_CONCURRENCY)
           .map(async (view) => {
-            const selection =
+            const rawSelection =
               view.kind === "registered"
                 ? selectRuntimeEngine({
                     environment,
                     project: view.configuredEngine,
                     global,
                   })
-                : selectRuntimeEngine({});
+                : selectRuntimeEngine({
+                    availability: composeOnlyAvailability,
+                  });
+            const protectedMatch =
+              opts.protectedCompose !== undefined &&
+              matchesProtectedComposePaths({
+                projectDir: view.projectDir,
+                repoRoot: view.repoRoot,
+                runtimeProject: view.runtime?.project ?? null,
+                protectedCompose: opts.protectedCompose,
+              });
+            const composeActive =
+              hasActiveComposeRuntime(view.runtime) ||
+              view.branchRuntime.some((branch) =>
+                hasActiveComposeRuntime(branch.runtime)
+              );
+            let selection: EngineSelection = rawSelection;
+            if (
+              rawSelection.engine === "native" &&
+              rawSelection.engine_source === "default-native"
+            ) {
+              if (protectedMatch && opts.protectedCompose) {
+                selection = opts.protectedCompose.selection;
+              } else if (composeActive) {
+                selection = {
+                  engine: "compose",
+                  engine_source: "default-compose",
+                  engine_reason: "compose_project_running",
+                };
+              }
+            }
+            const rowRuntimeOk = protectedMatch
+              ? (opts.protectedCompose?.runtimeOk ?? opts.runtimeOk)
+              : (opts.otherRuntimeOk ?? opts.runtimeOk);
             const base = projectObservation({
               view,
-              runtimeOk: opts.runtimeOk,
+              runtimeOk: rowRuntimeOk,
               nativeSelected: selection.engine === "native",
             });
             const observation =
@@ -418,8 +529,23 @@ function resolveRegisteredRuntime(opts: {
   readonly baseName: string | null;
   readonly runtimeInProjectDir: readonly RuntimeProject[];
   readonly allRuntime: readonly RuntimeProject[];
+  readonly protectedCompose?: ProtectedComposeStatusTarget;
 }): RuntimeProject | null {
-  for (const name of new Set([opts.baseName, opts.registration.name])) {
+  const protectedBase =
+    opts.protectedCompose &&
+    !opts.protectedCompose.composeProject.includes("--") &&
+    matchesProtectedComposePaths({
+      projectDir: opts.registration.projectDir,
+      repoRoot: opts.registration.repoRoot,
+      protectedCompose: opts.protectedCompose,
+    })
+      ? opts.protectedCompose.composeProject
+      : null;
+  for (const name of new Set([
+    protectedBase,
+    opts.baseName,
+    opts.registration.name,
+  ])) {
     if (name === null) {
       continue;
     }
@@ -453,6 +579,7 @@ async function buildRegisteredProjectView(opts: {
   readonly allRuntime: readonly RuntimeProject[];
   readonly runtimeOk: boolean;
   readonly muxSessions: readonly MuxSession[];
+  readonly protectedCompose?: ProtectedComposeStatusTarget;
 }): Promise<ProjectView> {
   const { catalog } = opts;
   const registration = catalog.original;
@@ -482,6 +609,43 @@ async function buildRegisteredProjectView(opts: {
     })
       .then((file) => (file ? readAuthoredProjectEngine(file) : undefined))
       .catch(() => undefined);
+    const protectedComposeMatch =
+      opts.protectedCompose !== undefined &&
+      configuredEngine !== "native" &&
+      matchesProtectedComposePaths({
+        projectDir: registration.projectDir,
+        repoRoot: registration.repoRoot,
+        protectedCompose: opts.protectedCompose,
+      });
+    if (protectedComposeMatch && opts.protectedCompose) {
+      const protectedRuntime = opts.runtimeOk
+        ? (opts.allRuntime.find(
+            (runtime) =>
+              runtime.project === opts.protectedCompose?.composeProject
+          ) ?? null)
+        : null;
+      const running = countRunningServices(protectedRuntime);
+      const runtimeStatus = resolveRuntimeStatus({
+        projectDirOk: catalog.projectDirOk,
+        composeExists: true,
+        runtimeOk: opts.runtimeOk,
+        running,
+      });
+      return {
+        ...view,
+        configuredEngine,
+        composeProject: opts.protectedCompose.composeProject,
+        runtimeConfigured: true,
+        runtimeStatus,
+        runtime: protectedRuntime,
+        inputDiagnostic: undefined,
+        status: resolveProjectStatus({
+          projectDirOk: catalog.projectDirOk,
+          runtimeOk: opts.runtimeOk,
+          running,
+        }),
+      };
+    }
     return { ...view, configuredEngine };
   }
   const { projectDirOk } = catalog;
@@ -509,7 +673,14 @@ async function buildRegisteredProjectView(opts: {
     resolveComposeName(composeNameInput),
     resolveComposeName({ ...composeNameInput, forBranch: true }),
   ]);
-  const runtime = resolveRegisteredRuntime({ ...opts, registration, baseName });
+  const runtime = opts.runtimeOk
+    ? resolveRegisteredRuntime({
+        ...opts,
+        registration,
+        baseName,
+        protectedCompose: opts.protectedCompose,
+      })
+    : null;
   const definedServices = composeDefinition?.names ?? null;
   const serviceHosts = composeExists
     ? await readComposeServiceHosts({ composeFile })

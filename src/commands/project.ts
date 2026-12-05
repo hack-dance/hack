@@ -1,5 +1,6 @@
 import type { Writable } from "node:stream";
 import { resolveNativeStartTimeoutSeconds } from "../backends/native-graph-start-budget.ts";
+import { selectEngineProject } from "../cli/runtime-engine-selection.ts";
 import { assertAutostartHostCommandsAllowed } from "../lib/autostart-refusal.ts";
 import { resolveAutostartTrustedTlsBinds } from "../lib/autostart-trust-mounts.ts";
 import {
@@ -16,6 +17,12 @@ import {
 import { resolveLifecycleRunner } from "../lib/lifecycle-runner.ts";
 import { preflightLifecycleSupervisor } from "../lib/lifecycle-supervisor.ts";
 import { childStdoutTarget } from "../lib/machine-stdout.ts";
+import { selectLegacyComposeAdoptedRoot } from "../lib/native-compose-adoption-command.ts";
+import { openLegacyComposeAdoptedGenerationStore } from "../lib/native-compose-adoption-generation.ts";
+import {
+  expectedNativeComposeProject,
+  openNativeComposeGenerationStore,
+} from "../lib/native-compose-generation.ts";
 import {
   canPrintStartSelection,
   printedShellCommand,
@@ -58,8 +65,19 @@ import {
 } from "../lib/resource-receipts.ts";
 import {
   activeRuntimeEngine,
+  runWithEffectiveRuntimeEngine,
   selectRuntimeEngine,
 } from "../lib/runtime-engine.ts";
+import {
+  type ComposeRunningObservation,
+  decideNativeRefusalFallback,
+  decideRunningComposeProtection,
+  formatDockerUnreachableRefusal,
+  isDockerComposeReachable,
+  isPrestartNativeProjectUnsupported,
+  observeRunningComposeProject,
+  type RunningComposeProtectedAction,
+} from "../lib/runtime-engine-fallback.ts";
 import { printUpTimings } from "../lib/up-timings-output.ts";
 import {
   selectLifecycleAddress,
@@ -165,6 +183,8 @@ import {
   preflightNativeRestart,
 } from "../backends/native-project-restart-preflight.ts";
 import {
+  loadNativeProjectRun,
+  loadNativeStartupRun,
   type NativeProjectRunScope,
   nativeForeignHomeRefusal,
   nativeProjectStartupPending,
@@ -191,6 +211,7 @@ import {
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
 import { requireNativeSetup } from "../backends/native-runtime-setup.ts";
+import { nativeRuntimeFirstRun } from "../backends/native-runtime-setup-state.ts";
 import type { NativeServiceExit } from "../backends/native-service-exit-monitor.ts";
 import { NativeUnknownServiceError } from "../backends/native-service-selection.ts";
 import {
@@ -424,6 +445,7 @@ import {
 } from "../lib/docker-helper-environment.ts";
 import {
   type AdmittedDockerDaemon,
+  assertDockerLaunchEngine,
   checkDockerLaunchIdentity,
 } from "../lib/docker-launch-identity.ts";
 import { parseDurationMs } from "../lib/duration.ts";
@@ -503,7 +525,10 @@ import {
   readNativeComposeDocument,
   refuseNativeComposeBackendFeatures,
 } from "../lib/native-compose-backend-features.ts";
-import { tryNativeComposeCommand } from "../lib/native-compose-command.ts";
+import {
+  hasExistingAuthoredNativeState,
+  tryNativeComposeCommand,
+} from "../lib/native-compose-command.ts";
 import { tryNativeComposeOpen } from "../lib/native-compose-open.ts";
 import {
   type NativeOwnerDiagnosticScope,
@@ -8245,6 +8270,25 @@ function nativeImageTagMode(
 async function handleUp(
   input: Parameters<typeof handleUpUnlocked>[0]
 ): Promise<number> {
+  if (!isNativeDetachedOwnerProcess()) {
+    return await withRunningComposeProtection({
+      ctx: input.ctx,
+      action: "up",
+      pathOpt: input.args.options.path,
+      projectOpt: input.args.options.project,
+      branchOpt: input.args.options.branch,
+      envOpt: input.args.options.env,
+      targetOpt: input.args.options.target,
+      expectComposeProject: input.args.options.expectComposeProject,
+      run: () => handleUpWithEngine(input),
+    });
+  }
+  return await handleUpWithEngine(input);
+}
+
+async function handleUpWithEngine(
+  input: Parameters<typeof handleUpUnlocked>[0]
+): Promise<number> {
   validateComposeExpectation(input.args.options);
   const { json, timings, timingsFile } = input.args.options;
   if (timings || timingsFile !== undefined || json) {
@@ -8371,6 +8415,740 @@ async function resolveNativeDetachedLaunchScope(opts: {
   };
 }
 
+export type ReadOnlyComposeTarget = {
+  readonly composeProject: string;
+  readonly projectDir?: string;
+  readonly projectRoot?: string;
+  readonly cwd?: string;
+  readonly dockerEnv?: Readonly<Record<string, string>>;
+  readonly hasLaunchEvidence?: boolean;
+  readonly authoredGenerationActive?: boolean;
+  readonly savedLaunchRecord?: ProjectRuntimeStateEntry | null;
+};
+
+async function resolveAdoptedComposeTargetReadOnly(opts: {
+  readonly ctx: CliContext;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly branchOpt?: string;
+  readonly expectComposeProject?: string;
+}): Promise<ReadOnlyComposeTarget | null> {
+  try {
+    const adoptedRoot = await selectLegacyComposeAdoptedRoot({
+      cwd: opts.ctx.cwd,
+      path: opts.pathOpt,
+      project: opts.projectOpt,
+    });
+    if (!adoptedRoot) {
+      return null;
+    }
+    const projectDir = resolve(adoptedRoot, ".hack");
+    const expected = opts.expectComposeProject?.trim();
+    if (expected && expected.length > 0) {
+      return {
+        composeProject: expected,
+        projectDir,
+        projectRoot: adoptedRoot,
+        cwd: adoptedRoot,
+        hasLaunchEvidence: true,
+      };
+    }
+    const store = await openLegacyComposeAdoptedGenerationStore({
+      projectRoot: adoptedRoot,
+      requestedBranch: opts.branchOpt,
+      mode: "saved",
+    });
+    try {
+      const generation = await store.loadActive();
+      if (!generation) {
+        return null;
+      }
+      const binding = await store.withLease({
+        generation,
+        material: "saved",
+        run: (input) =>
+          Promise.resolve({
+            composeProject: input.binding.composeProject,
+            projectDir: dirname(input.binding.composeFile),
+          }),
+      });
+      return {
+        composeProject: binding.composeProject,
+        projectDir: binding.projectDir,
+        projectRoot: adoptedRoot,
+        cwd: adoptedRoot,
+        hasLaunchEvidence: true,
+      };
+    } finally {
+      await store.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function hasSavedAuthoredComposeGeneration(opts: {
+  readonly projectRoot: string;
+  readonly instance: string | null;
+}): Promise<boolean> {
+  try {
+    const store = await openNativeComposeGenerationStore({
+      projectRoot: opts.projectRoot,
+      instance: opts.instance,
+      mode: "saved",
+    });
+    try {
+      const current = await store.loadCurrent();
+      return (
+        (current.generation !== null && !current.stopped) ||
+        current.pending !== null
+      );
+    } finally {
+      await store.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function resolveAuthoredComposeTargetReadOnly(opts: {
+  readonly ctx: CliContext;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly branchOpt?: string;
+  readonly expectComposeProject?: string;
+}): Promise<ReadOnlyComposeTarget | null> {
+  try {
+    const selected = await selectEngineProject({
+      cwd: opts.ctx.cwd,
+      path: opts.pathOpt,
+      project: opts.projectOpt,
+    });
+    if (selected?.kind !== "native") {
+      return null;
+    }
+    const instance = opts.branchOpt ?? null;
+    const expected = opts.expectComposeProject?.trim();
+    const composeProject =
+      expected && expected.length > 0
+        ? expected
+        : await expectedNativeComposeProject({
+            projectRoot: selected.projectRoot,
+            instance,
+          });
+    const hasLaunchEvidence = await hasSavedAuthoredComposeGeneration({
+      projectRoot: selected.projectRoot,
+      instance,
+    });
+    const savedLaunchRecord = await readProjectRuntimeStateEntry({
+      projectDir: resolve(selected.projectRoot, ".hack"),
+      composeProject,
+    }).catch(() => null);
+    return {
+      composeProject,
+      projectRoot: selected.projectRoot,
+      cwd: selected.projectRoot,
+      hasLaunchEvidence: hasLaunchEvidence || savedLaunchRecord !== null,
+      authoredGenerationActive: hasLaunchEvidence,
+      savedLaunchRecord,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function resolveLegacyComposeTargetReadOnly(opts: {
+  readonly ctx: CliContext;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly branchOpt?: string;
+  readonly envOpt?: string;
+  readonly targetOpt?: string;
+  readonly expectComposeProject?: string;
+}): Promise<ReadOnlyComposeTarget | null> {
+  const expected = opts.expectComposeProject?.trim();
+  try {
+    const project = await resolveProjectForArgs({
+      ctx: opts.ctx,
+      pathOpt: opts.pathOpt,
+      projectOpt: opts.projectOpt,
+      touchRegistration: false,
+    });
+    const cfg = await readProjectConfig(project);
+    const resolvedBranch = await resolveEffectiveBranch({
+      explicitBranch: resolveBranchSlug(opts.branchOpt),
+      projectRoot: project.projectRoot,
+      autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
+    });
+    const executeDocker = createProjectDockerExec();
+    let composeProject: string;
+    let lifecycleComposeProject: string | undefined;
+    let runtimeEnv: Readonly<Record<string, string>> | undefined;
+    let savedLaunchFound = false;
+    try {
+      const target = await resolveComposeCommandTarget({
+        project,
+        cfg,
+        branch: resolvedBranch.branch,
+        options: {
+          target: opts.targetOpt,
+          env: opts.envOpt,
+          expectComposeProject: opts.expectComposeProject,
+        },
+        readOnly: true,
+        executeProjectDocker: executeDocker,
+      });
+      composeProject = target.composeProjectName ?? target.base;
+      lifecycleComposeProject = target.lifecycle.lifecycleComposeProject;
+      savedLaunchFound = target.selected?.hasSavedLaunch === true;
+      if (target.selected) {
+        runtimeEnv = target.selected.env;
+      } else {
+        const execution = await resolveProjectExecutionEnv({
+          project,
+          projectName: target.lifecycle.projectName,
+          envName: target.envName,
+          readOnly: true,
+        });
+        runtimeEnv = execution.env;
+      }
+    } catch {
+      try {
+        const requestedEnvName = resolveRequestedEnvName({
+          envOption: opts.envOpt,
+        });
+        const execution = await resolveProjectExecutionEnv({
+          project,
+          projectName:
+            cfg.name ?? defaultProjectSlugFromPath(project.projectRoot),
+          envName: requestedEnvName,
+          readOnly: true,
+        });
+        runtimeEnv = execution.env;
+      } catch {
+        // Best-effort transport env lookup.
+      }
+      if (expected && expected.length > 0) {
+        composeProject = expected;
+      } else {
+        const configuredName = await resolveComposeProjectName({
+          project,
+          cfg,
+        });
+        composeProject =
+          resolveRestartTarget({
+            baseProjectName: configuredName,
+            branch: resolvedBranch.branch,
+          }).composeProjectName ?? configuredName;
+      }
+    }
+    const [storedLaunch, lifecycleEntries] = await Promise.all([
+      readSavedComposeLaunchRecord({
+        projectDir: project.projectDir,
+        composeProject,
+        lifecycleComposeProject,
+        branch: resolvedBranch.branch,
+        expectComposeProject: expected,
+      }),
+      readLifecycleState(project).catch(() => []),
+    ]);
+    const hasLaunchEvidence =
+      savedLaunchFound ||
+      storedLaunch !== null ||
+      lifecycleEntries.some(
+        (entry) =>
+          entry.composeProject === composeProject ||
+          (lifecycleComposeProject !== undefined &&
+            entry.composeProject === lifecycleComposeProject)
+      );
+    return {
+      composeProject,
+      projectDir: project.projectDir,
+      projectRoot: project.projectRoot,
+      cwd: dirname(project.composeFile),
+      ...(runtimeEnv
+        ? { dockerEnv: projectDockerTransportEnvironment(runtimeEnv) }
+        : {}),
+      hasLaunchEvidence,
+      savedLaunchRecord: storedLaunch,
+    };
+  } catch {
+    return expected && expected.length > 0
+      ? { composeProject: expected }
+      : null;
+  }
+}
+
+async function readSavedComposeLaunchRecord(opts: {
+  readonly projectDir: string;
+  readonly composeProject: string;
+  readonly lifecycleComposeProject?: string;
+  readonly branch: string | null;
+  readonly expectComposeProject?: string;
+}): Promise<ProjectRuntimeStateEntry | null> {
+  if (opts.lifecycleComposeProject) {
+    const byLifecycle = await readProjectRuntimeStateEntry({
+      projectDir: opts.projectDir,
+      composeProject: opts.lifecycleComposeProject,
+    }).catch(() => null);
+    if (byLifecycle) {
+      return byLifecycle;
+    }
+  }
+  const byComposeProject = await readProjectRuntimeStateEntry({
+    projectDir: opts.projectDir,
+    composeProject: opts.composeProject,
+  }).catch(() => null);
+  if (byComposeProject) {
+    return byComposeProject;
+  }
+  if (opts.expectComposeProject && opts.expectComposeProject.length > 0) {
+    return null;
+  }
+  return (
+    (await readProjectRuntimeCopyLaunch({
+      projectDir: opts.projectDir,
+      branch: opts.branch,
+    }).catch(() => null)) ?? null
+  );
+}
+
+/**
+ * Best-effort, side-effect-free Compose target and Docker transport lookup for
+ * running-Compose protection (existing or saved instances).
+ */
+export async function resolveTargetComposeProjectReadOnly(opts: {
+  readonly ctx: CliContext;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly branchOpt?: string;
+  readonly envOpt?: string;
+  readonly targetOpt?: string;
+  readonly expectComposeProject?: string;
+}): Promise<ReadOnlyComposeTarget | null> {
+  return (
+    (await resolveAdoptedComposeTargetReadOnly(opts)) ??
+    (await resolveAuthoredComposeTargetReadOnly(opts)) ??
+    (await resolveLegacyComposeTargetReadOnly(opts))
+  );
+}
+
+/**
+ * Observe a protected Compose target and verify the saved launch's Docker
+ * connection settings and daemon identity before trusting an empty listing as
+ * proof that the stack has stopped.
+ */
+export async function observeProtectedComposeTarget(
+  target: ReadOnlyComposeTarget
+): Promise<ComposeRunningObservation> {
+  const observation = await observeRunningComposeProject({
+    composeProject: target.composeProject,
+    projectDir: target.projectDir,
+    cwd: target.cwd,
+    env: target.dockerEnv,
+  });
+  if (observation.status !== "not-running") {
+    return observation;
+  }
+  const record = target.savedLaunchRecord;
+  const launchProjectDir =
+    target.projectDir ??
+    (target.projectRoot ? resolve(target.projectRoot, ".hack") : undefined);
+  const hasEngineIdentity =
+    record !== null &&
+    record !== undefined &&
+    Boolean(launchProjectDir) &&
+    (record.dockerDaemonIdentityState === "unverified" ||
+      Boolean(
+        record.launchId &&
+          (record.dockerEngineSelection || record.dockerDaemonIdentity)
+      ));
+  if (hasEngineIdentity && launchProjectDir) {
+    try {
+      await assertDockerLaunchEngine({
+        record,
+        projectDir: launchProjectDir,
+        cwd: target.cwd ?? launchProjectDir,
+        env: target.dockerEnv ?? {},
+        executeDocker: createProjectDockerExec(),
+      });
+    } catch (error: unknown) {
+      return {
+        status: "unknown",
+        reason:
+          error instanceof Error
+            ? error.message
+            : "saved Docker daemon identity could not be verified",
+      };
+    }
+  }
+  if (target.authoredGenerationActive) {
+    return {
+      status: "unknown",
+      reason: hasEngineIdentity
+        ? "saved authored Compose generation is still active; run `hack down` on the launching Docker daemon to retire it before switching engines"
+        : "saved authored Compose generation is active and cannot verify that the empty Docker listing came from the launching daemon",
+    };
+  }
+  if (record?.dockerDaemonPostEffectUnconfirmed) {
+    return {
+      status: "unknown",
+      reason:
+        "post-startup Docker daemon verification was incomplete and no running containers were found on this daemon",
+    };
+  }
+  return observation;
+}
+
+/**
+ * Side-effect-free Docker transport lookup matching what a fresh Compose `up`
+ * will resolve (requested `--env` / `HACK_ENV` or default overlay for legacy
+ * projects, or ambient shell Docker transport for authored projects — never an
+ * unrelated stopped launch's saved overlay).
+ */
+async function resolveFreshComposeUpTransportReadOnly(opts: {
+  readonly ctx: CliContext;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly envOpt?: string;
+  readonly project?: Awaited<ReturnType<typeof resolveProjectForArgs>>;
+}): Promise<
+  | {
+      readonly ok: true;
+      readonly cwd: string;
+      readonly dockerEnv?: Readonly<Record<string, string>>;
+    }
+  | { readonly ok: false }
+> {
+  try {
+    if (!opts.project) {
+      const selected = await selectEngineProject({
+        cwd: opts.ctx.cwd,
+        path: opts.pathOpt,
+        project: opts.projectOpt,
+      });
+      if (selected?.kind === "native") {
+        return {
+          ok: true,
+          cwd: selected.projectRoot,
+        };
+      }
+    }
+    const project =
+      opts.project ??
+      (await resolveProjectForArgs({
+        ctx: opts.ctx,
+        pathOpt: opts.pathOpt,
+        projectOpt: opts.projectOpt,
+        touchRegistration: false,
+      }));
+    const cfg = await readProjectConfig(project);
+    const rawComposeBase = await resolveComposeProjectName({ project, cfg });
+    const projectName = sanitizeProjectSlug(rawComposeBase);
+    const requestedEnvName = resolveRequestedEnvName({
+      envOption: opts.envOpt,
+    });
+    const execution = await resolveProjectExecutionEnv({
+      project,
+      projectName,
+      envName: requestedEnvName,
+      readOnly: true,
+    });
+    return {
+      ok: true,
+      cwd: dirname(project.composeFile),
+      dockerEnv: projectDockerTransportEnvironment(execution.env),
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * Under `default-native`, keep any already-running Compose project on Compose
+ * before engine-specific option validation or native dispatch runs.
+ */
+async function withRunningComposeProtection<T>(opts: {
+  readonly ctx: CliContext;
+  readonly action: RunningComposeProtectedAction;
+  readonly pathOpt?: string;
+  readonly projectOpt?: string;
+  readonly branchOpt?: string;
+  readonly envOpt?: string;
+  readonly targetOpt?: string;
+  readonly expectComposeProject?: string;
+  readonly run: () => Promise<T>;
+}): Promise<T> {
+  const selection = activeRuntimeEngine();
+  if (selection.engine_source !== "default-native") {
+    return await opts.run();
+  }
+  const target = await resolveTargetComposeProjectReadOnly({
+    ctx: opts.ctx,
+    pathOpt: opts.pathOpt,
+    projectOpt: opts.projectOpt,
+    branchOpt: opts.branchOpt,
+    envOpt: opts.envOpt,
+    targetOpt: opts.targetOpt,
+    expectComposeProject: opts.expectComposeProject,
+  });
+  if (!target) {
+    return await opts.run();
+  }
+  const observation = await observeProtectedComposeTarget(target);
+  const decision = decideRunningComposeProtection({
+    selection,
+    observation,
+    hasLaunchEvidence: target.hasLaunchEvidence,
+    action: opts.action,
+  });
+  if (decision.action !== "stay-compose") {
+    return await opts.run();
+  }
+  if (decision.notice) {
+    process.stderr.write(`${decision.notice}\n`);
+  }
+  return await runWithEffectiveRuntimeEngine(decision.selection, opts.run);
+}
+
+/**
+ * True when this project/branch already has a recorded, retained, pending,
+ * foreign-home, or unreadable native run state. Automatic fallback to Compose
+ * must never run alongside existing native state.
+ */
+async function hasExistingNativeProjectState(
+  scope: NativeProjectRunScope
+): Promise<boolean> {
+  if (
+    await nativeRuntimeFirstRun({
+      home: scope.nativeHome,
+      projectRoot: scope.projectRoot,
+      projectDir: scope.projectDir,
+    })
+  ) {
+    return false;
+  }
+  try {
+    if ((await loadNativeProjectRun(scope)) !== null) {
+      return true;
+    }
+    if ((await loadNativeStartupRun(scope)) !== null) {
+      return true;
+    }
+    if (await nativeProjectStartupPending(scope)) {
+      return true;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+async function hasExistingNativeProjectStateForUpArgs(opts: {
+  readonly ctx: CliContext;
+  readonly args: UpArgs;
+  readonly project?: Awaited<ReturnType<typeof resolveProjectForArgs>>;
+}): Promise<boolean> {
+  const native = resolveNativeRuntimeSelection();
+  if (!native) {
+    return false;
+  }
+  let project = opts.project;
+  if (!project) {
+    try {
+      const selected = await selectEngineProject({
+        cwd: opts.ctx.cwd,
+        path: opts.args.options.path,
+        project: opts.args.options.project,
+      });
+      if (selected?.kind === "native") {
+        return await hasExistingAuthoredNativeState({
+          projectRoot: selected.projectRoot,
+          instance: opts.args.options.branch ?? null,
+        });
+      }
+      project = await resolveProjectForArgs({
+        ctx: opts.ctx,
+        pathOpt: opts.args.options.path,
+        projectOpt: opts.args.options.project,
+        touchRegistration: false,
+      });
+    } catch {
+      return false;
+    }
+  }
+  const cfg = await readProjectConfig(project);
+  const resolved = await resolveEffectiveBranch({
+    explicitBranch: resolveBranchSlug(opts.args.options.branch),
+    projectRoot: project.projectRoot,
+    autoBranchEnabled: resolveWorktreeAutoBranch(cfg),
+  });
+  return await hasExistingNativeProjectState({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    nativeHome: native.home,
+    branch: resolved.branch,
+  });
+}
+
+/**
+ * Under `default-native`, check static Compose-file unsupported features before
+ * native setup or VM work so eligible projects can fall back to Compose cleanly.
+ */
+async function checkDefaultNativeComposeFileFallback(opts: {
+  readonly ctx: CliContext;
+  readonly args: UpArgs;
+}): Promise<ReturnType<typeof decideNativeRefusalFallback> | null> {
+  const selection = activeRuntimeEngine();
+  if (
+    selection.engine_source !== "default-native" ||
+    opts.args.options.refreshImages ||
+    opts.args.options.offline ||
+    opts.args.options.use !== undefined
+  ) {
+    return null;
+  }
+  let project: Awaited<ReturnType<typeof resolveProjectForArgs>>;
+  try {
+    project = await resolveProjectForArgs({
+      ctx: opts.ctx,
+      pathOpt: opts.args.options.path,
+      projectOpt: opts.args.options.project,
+      touchRegistration: false,
+    });
+  } catch {
+    return null;
+  }
+  if (
+    await hasExistingNativeProjectStateForUpArgs({
+      ctx: opts.ctx,
+      args: opts.args,
+      project,
+    })
+  ) {
+    return null;
+  }
+  const requestedEnvName = resolveRequestedEnvName({
+    envOption: opts.args.options.env,
+  });
+  const adaptation = await resolveNativeAdaptationSelection({
+    env: process.env,
+    projectDir: project.projectDir,
+  });
+  try {
+    await refuseNativeComposeBackendFeatures({
+      composeFile: project.composeFile,
+      adaptationCandidates: nativeAdaptationCandidates({
+        selection: adaptation,
+        requestedEnvName,
+      }),
+      restart: false,
+      targets: opts.args.positionals.services,
+      profiles: parseCsvList(opts.args.options.profile),
+      buildsEnabled: nativeBuildsEnabled(),
+      projectRoot: project.projectRoot,
+      branch:
+        typeof opts.args.options.branch === "string"
+          ? opts.args.options.branch
+          : undefined,
+      env:
+        typeof opts.args.options.env === "string"
+          ? opts.args.options.env
+          : undefined,
+    });
+    return null;
+  } catch (error: unknown) {
+    if (!isPrestartNativeProjectUnsupported(error)) {
+      throw error;
+    }
+    const transport = await resolveFreshComposeUpTransportReadOnly({
+      ctx: opts.ctx,
+      pathOpt: opts.args.options.path,
+      projectOpt: opts.args.options.project,
+      envOpt: opts.args.options.env,
+      project,
+    });
+    const dockerReachable = transport.ok
+      ? await isDockerComposeReachable({
+          env: transport.dockerEnv,
+          cwd: transport.cwd,
+        })
+      : false;
+    const decision = decideNativeRefusalFallback({
+      selection,
+      error,
+      dockerReachable,
+    });
+    if (
+      decision.action === "refuse" &&
+      decision.reason === "docker_unreachable" &&
+      error instanceof HackCliError
+    ) {
+      throw formatDockerUnreachableRefusal(error);
+    }
+    return decision;
+  }
+}
+
+async function runNativeUpWithDefaultFallback(opts: {
+  readonly ctx: CliContext;
+  readonly args: UpArgs;
+  readonly loginComposeBase?: string;
+  readonly lockedComposeName?: string;
+  readonly runNative: () => Promise<number>;
+}): Promise<number> {
+  try {
+    return await opts.runNative();
+  } catch (error: unknown) {
+    const selection = activeRuntimeEngine();
+    if (
+      !isNativeDetachedOwnerProcess() &&
+      selection.engine_source === "default-native" &&
+      isPrestartNativeProjectUnsupported(error) &&
+      !(await hasExistingNativeProjectStateForUpArgs({
+        ctx: opts.ctx,
+        args: opts.args,
+      }))
+    ) {
+      const transport = await resolveFreshComposeUpTransportReadOnly({
+        ctx: opts.ctx,
+        pathOpt: opts.args.options.path,
+        projectOpt: opts.args.options.project,
+        envOpt: opts.args.options.env,
+      });
+      const dockerReachable = transport.ok
+        ? await isDockerComposeReachable({
+            env: transport.dockerEnv,
+            cwd: transport.cwd,
+          })
+        : false;
+      const decision = decideNativeRefusalFallback({
+        selection,
+        error,
+        dockerReachable,
+      });
+      if (decision.action === "fallback-compose") {
+        process.stderr.write(`${decision.notice}\n`);
+        return await runWithEffectiveRuntimeEngine(decision.selection, () =>
+          handleUpUnlocked({
+            ctx: opts.ctx,
+            args: opts.args,
+            loginComposeBase: opts.loginComposeBase,
+            lockedComposeName: opts.lockedComposeName,
+          })
+        );
+      }
+      if (
+        decision.reason === "docker_unreachable" &&
+        error instanceof HackCliError
+      ) {
+        throw formatDockerUnreachableRefusal(error);
+      }
+    }
+    throw error;
+  }
+}
+
 async function handleUpUnlocked({
   ctx,
   args,
@@ -8382,14 +9160,37 @@ async function handleUpUnlocked({
   readonly loginComposeBase?: string;
   readonly lockedComposeName?: string;
 }): Promise<number> {
+  // Refuse a malformed --target before any project or runtime work.
+  parseRequestedTarget({ raw: args.options.target });
+  const initialSelection = activeRuntimeEngine();
+  if (
+    initialSelection.engine_source === "default-native" &&
+    !isNativeDetachedOwnerProcess()
+  ) {
+    const fallbackDecision = await checkDefaultNativeComposeFileFallback({
+      ctx,
+      args,
+    });
+    if (fallbackDecision?.action === "fallback-compose") {
+      process.stderr.write(`${fallbackDecision.notice}\n`);
+      return await runWithEffectiveRuntimeEngine(
+        fallbackDecision.selection,
+        () =>
+          handleUpUnlocked({
+            ctx,
+            args,
+            loginComposeBase,
+            lockedComposeName,
+          })
+      );
+    }
+  }
   prepareLifecycleProgress({
     action: "up",
     progress: args.options.progress,
     json: args.options.json,
     backend: activeRuntimeEngine().engine,
   });
-  // Refuse a malformed --target before any project or runtime work.
-  parseRequestedTarget({ raw: args.options.target });
   if (resolveNativeRuntimeSelection()) {
     // Once per `hack up`, whichever native start path follows (HACK-2026).
     noteNativeBackendBeta({ json: args.options.json === true });
@@ -8445,18 +9246,25 @@ async function handleUpUnlocked({
         project: args.options.project,
         json: args.options.json === true,
       });
-      return await launchNativeDetachedUp({
-        cwd: ctx.cwd,
-        args: [...childArgs, "--", ...args.positionals.services],
-        json: args.options.json === true,
-        targeted: true,
-        diagnosticScope: await resolveNativeDetachedLaunchScope({
-          ctx,
-          args,
-          native,
-          quiet: true,
-        }).catch(() => undefined),
-        scope: null,
+      return await runNativeUpWithDefaultFallback({
+        ctx,
+        args,
+        loginComposeBase,
+        lockedComposeName,
+        runNative: async () =>
+          await launchNativeDetachedUp({
+            cwd: ctx.cwd,
+            args: [...childArgs, "--", ...args.positionals.services],
+            json: args.options.json === true,
+            targeted: true,
+            diagnosticScope: await resolveNativeDetachedLaunchScope({
+              ctx,
+              args,
+              native,
+              quiet: true,
+            }).catch(() => undefined),
+            scope: null,
+          }),
       });
     }
     // The instance the child will start, for explaining an unconfirmed start.
@@ -8591,12 +9399,19 @@ async function handleUpUnlocked({
       },
     });
     ownerTiming?.();
-    return await launchNativeDetachedUp({
-      cwd: ctx.cwd,
-      args: childArgs,
-      json: args.options.json === true,
-      scope: launchScope,
-      diagnosticScope: authoredScope,
+    return await runNativeUpWithDefaultFallback({
+      ctx,
+      args,
+      loginComposeBase,
+      lockedComposeName,
+      runNative: () =>
+        launchNativeDetachedUp({
+          cwd: ctx.cwd,
+          args: childArgs,
+          json: args.options.json === true,
+          scope: launchScope,
+          diagnosticScope: authoredScope,
+        }),
     });
   }
   const authored = await tryNativeComposeCommand({
@@ -8616,7 +9431,13 @@ async function handleUpUnlocked({
     return authored;
   }
   if (native) {
-    return await handleNativeUp({ ctx, args, native });
+    return await runNativeUpWithDefaultFallback({
+      ctx,
+      args,
+      loginComposeBase,
+      lockedComposeName,
+      runNative: () => handleNativeUp({ ctx, args, native }),
+    });
   }
   const json = args.options.json === true;
   if (!json) {
@@ -10416,6 +11237,21 @@ async function handleDown(
 }
 
 async function handleDownSelected(
+  input: Parameters<typeof handleDownUnlocked>[0]
+): Promise<number> {
+  return await withRunningComposeProtection({
+    ctx: input.ctx,
+    action: "down",
+    pathOpt: input.args.options.path,
+    projectOpt: input.args.options.project,
+    branchOpt: input.args.options.branch,
+    targetOpt: input.args.options.target,
+    expectComposeProject: input.args.options.expectComposeProject,
+    run: () => handleDownSelectedWithEngine(input),
+  });
+}
+
+async function handleDownSelectedWithEngine(
   input: Parameters<typeof handleDownUnlocked>[0]
 ): Promise<number> {
   validateComposeExpectation(input.args.options);
@@ -13406,6 +14242,29 @@ async function handleRestart({
   readonly args: RestartArgs;
 }): Promise<number> {
   const recover = args.options.recoverFrontend === true;
+  if (!(recover || isNativeDetachedOwnerProcess())) {
+    return await withRunningComposeProtection({
+      ctx,
+      action: "restart",
+      pathOpt: args.options.path,
+      projectOpt: args.options.project,
+      branchOpt: args.options.branch,
+      envOpt: args.options.env,
+      expectComposeProject: args.options.expectComposeProject,
+      run: () => handleRestartWithEngine({ ctx, args }),
+    });
+  }
+  return await handleRestartWithEngine({ ctx, args });
+}
+
+async function handleRestartWithEngine({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: RestartArgs;
+}): Promise<number> {
+  const recover = args.options.recoverFrontend === true;
   const expectAttempt = args.options.expectFinalizationAttempt;
   const legacyPid = args.options.expectFrontendPid;
   validateFrontendRecoveryOptions({ recover, expectAttempt, legacyPid });
@@ -14214,57 +15073,6 @@ export async function assertSavedDockerEngine(opts: {
   await assertDockerLaunchEngine({ ...opts, record });
 }
 
-async function assertDockerLaunchEngine(opts: {
-  readonly record: ProjectRuntimeStateEntry | null;
-  readonly projectDir: string;
-  readonly env: Readonly<Record<string, string>>;
-  readonly settingsOnly?: boolean;
-  readonly captureIdentity?: boolean;
-  readonly executeDocker?: typeof exec;
-}): Promise<AdmittedDockerDaemon | undefined> {
-  const { record } = opts;
-  if (
-    record?.dockerEngineSelection &&
-    record.launchId &&
-    record.dockerEngineSelection !==
-      (await dockerEngineSelectionFingerprint({
-        env: opts.env,
-        cwd: opts.projectDir,
-        launchId: record.launchId,
-      }))
-  ) {
-    throw new CliUsageError(
-      "This copy was started with different Docker connection settings. Restore those settings before changing the running copy."
-    );
-  }
-  if (opts.settingsOnly) {
-    return undefined;
-  }
-  if (record?.dockerDaemonIdentityState === "unverified") {
-    throw new CliUsageError(
-      "The Docker daemon could not be verified when this copy started."
-    );
-  }
-  if (!(opts.captureIdentity || record?.dockerDaemonIdentity)) {
-    return undefined;
-  }
-  const selection = {
-    cwd: opts.projectDir,
-    env: opts.env,
-    executeDocker: opts.executeDocker,
-  };
-  const daemon = await checkDockerLaunchIdentity(
-    selection,
-    record?.dockerDaemonIdentity && record.launchId
-      ? { fingerprint: record.dockerDaemonIdentity, launchId: record.launchId }
-      : undefined
-  );
-  if (daemon.kind === "refused") {
-    throw new CliUsageError(daemon.message);
-  }
-  return daemon;
-}
-
 type CapturedDockerEngine = {
   readonly launchId: string;
   readonly settings: string;
@@ -14778,6 +15586,23 @@ async function handlePsSelected({
         }),
     });
   }
+  return await withRunningComposeProtection({
+    ctx,
+    action: "ps",
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    branchOpt: args.options.branch,
+    run: () => handlePsSelectedWithEngine({ ctx, args }),
+  });
+}
+
+async function handlePsSelectedWithEngine({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: PsArgs;
+}): Promise<number> {
   const authored = await tryNativeComposeCommand({
     cwd: ctx.cwd,
     path: args.options.path,
@@ -15038,6 +15863,24 @@ function refuseEmptyNativeRunSelection(args: RunArgs): void {
 }
 
 async function handleRun({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: RunArgs;
+}): Promise<number> {
+  return await withRunningComposeProtection({
+    ctx,
+    action: "run",
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    branchOpt: args.options.branch,
+    envOpt: args.options.env,
+    run: () => handleRunWithEngine({ ctx, args }),
+  });
+}
+
+async function handleRunWithEngine({
   ctx,
   args,
 }: {
@@ -15358,6 +16201,25 @@ function refuseEmptyNativeExecSelection(args: ExecArgs): void {
 }
 
 async function handleExec({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: ExecArgs;
+}): Promise<number> {
+  return await withRunningComposeProtection({
+    ctx,
+    action: "exec",
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    branchOpt: args.options.branch,
+    envOpt: args.options.env,
+    expectComposeProject: args.options.expectComposeProject,
+    run: () => handleExecWithEngine({ ctx, args }),
+  });
+}
+
+async function handleExecWithEngine({
   ctx,
   args,
 }: {
@@ -16674,6 +17536,24 @@ async function handleLogs({
   readonly ctx: CliContext;
   readonly args: LogsArgs;
 }): Promise<number> {
+  return await withRunningComposeProtection({
+    ctx,
+    action: "logs",
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    branchOpt: args.options.branch,
+    expectComposeProject: args.options.expectComposeProject,
+    run: () => handleLogsWithEngine({ ctx, args }),
+  });
+}
+
+async function handleLogsWithEngine({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: LogsArgs;
+}): Promise<number> {
   const expected = args.options.expectComposeProject;
   if (expected !== undefined && resolveNativeRuntimeSelection()) {
     throw new CliUsageError("--expect-compose-project requires Compose.");
@@ -16993,6 +17873,23 @@ function parseLogTimeRange(opts: {
 }
 
 async function handleOpen({
+  ctx,
+  args,
+}: {
+  readonly ctx: CliContext;
+  readonly args: OpenArgs;
+}): Promise<number> {
+  return await withRunningComposeProtection({
+    ctx,
+    action: "open",
+    pathOpt: args.options.path,
+    projectOpt: args.options.project,
+    branchOpt: args.options.branch,
+    run: () => handleOpenWithEngine({ ctx, args }),
+  });
+}
+
+async function handleOpenWithEngine({
   ctx,
   args,
 }: {

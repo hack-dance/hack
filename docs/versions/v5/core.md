@@ -32,22 +32,27 @@ guessing a port or hostname.
 
 ## Backends
 
-A **backend** runs the containers. Hack uses the Compose backend by default on
-every platform. The examples in these docs use Compose with shared local routing.
+A **backend** runs the containers. On Apple Silicon macOS installs that bundle
+the native runtime, the native backend is the default engine when nothing
+explicit is set. The Compose backend stays the default on Linux, Intel macOS,
+and installs without the bundled native runtime, and already-running Compose
+projects stay on Compose across upgrade. If native cannot run a project
+statically before startup and Docker is reachable, the Apple Silicon default
+falls back to Compose with a one-line notice.
 
-The standard Apple Silicon macOS install includes the native backend as an opt-in
-preview. It runs prepared projects without Docker Desktop or OrbStack. Set
-`runtime.engine` per project or globally. `hack status` and `hack doctor` show
-the active engine and where the choice came from. See
-[Try native on Apple Silicon](native/start.md) and
+Set `runtime.engine` per project or globally to pin `compose` or `native` (an
+explicit `native` pin never falls back to Compose). `hack status`, `hack doctor`,
+and `hack version --json` show the active `engine`, `engine_source`, and
+`engine_reason`. See [Try native on Apple Silicon](native/start.md) and
 [the native backend overview](native/overview.md). A Compose example does not
 imply native support for the same flag.
 
 For automation, use `hack config get runtime.engine --json` to read the saved
-value (`configured`) and the effective `engine` and `engine_source`. Use
-`hack config set runtime.engine <compose|native> --json` to update the setting.
-Add `--global` for the machine default. `hack status --json` and
-`hack projects --json` also report the detected Compose provider when available.
+value (`configured`) and the effective `engine`, `engine_source`, and
+`engine_reason`. Use `hack config set runtime.engine <compose|native> --json`
+to update the setting. Add `--global` for the machine default.
+`hack status --json` and `hack projects --json` also report the detected
+Compose provider when available.
 
 ## Start, inspect and stop
 

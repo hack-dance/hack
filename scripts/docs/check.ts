@@ -346,8 +346,8 @@ for (const [file, facts] of [
     [
       "brew install hack-dance/tap/hack",
       "releases/latest/download/hack-install.sh",
-      "Turn on the native engine (preview)",
-      "hack config set runtime.engine native",
+      "Choose the engine",
+      "hack config set runtime.engine compose",
       "HACK_RUNTIME_BACKEND=compose",
       "hack global install",
     ],

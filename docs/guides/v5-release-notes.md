@@ -3,7 +3,11 @@
 These are the full release notes, by area. The short version is
 [What's new in 5.0](../versions/v5/release-notes.md).
 
-**Compose is the default backend on every platform.** A v4 project keeps its
+**Native is the default engine on Apple Silicon macOS** when installed with the
+bundled native runtime and no explicit override is set (unsupported projects
+fall back to Docker Compose before startup when Docker is reachable, and
+already-running Compose projects stay on Compose across upgrade). **Docker
+Compose stays the default on Linux and Intel macOS.** A v4 project keeps its
 Compose file, volumes and checkout. Before upgrading, review the changes to env
 values, interactive sessions and command arguments below, then follow
 [Upgrade from v4](../versions/v5/upgrade.md).
@@ -51,16 +55,17 @@ reusing or stopping it. On supported configurations, you can opt into the
 bundled lifecycle supervisor for host processes. Interactive workspaces use
 tmux. See [shared host lifecycle](../reference/shared-host-lifecycle.md).
 
-## Native (opt-in)
+## Native (default on Apple Silicon)
 
-### Try native on Apple Silicon macOS
+### Native engine on Apple Silicon macOS
 
-Native is an opt-in preview that ships only through the separate `hack-next`
-channel. On macOS arm64 that channel selects native by default; set
-`HACK_RUNTIME_BACKEND=compose` there for Compose. Native runs supported services
-inside a Linux VM without Docker Desktop. The stable `hack` archives and the
-Homebrew formula use Compose. See
-[Try native on Apple Silicon](../versions/v5/native/start.md).
+The standard Apple Silicon macOS install bundles the native engine and selects
+it by default when no explicit `runtime.engine` or `HACK_RUNTIME_BACKEND`
+override is set (the separate `hack-next` prerelease channel also selects native
+on macOS arm64). Native runs supported services inside a Linux VM without Docker
+Desktop; set `hack config set runtime.engine compose` (or `--global`, or
+`HACK_RUNTIME_BACKEND=compose`) to pin Compose. Linux and Intel macOS use
+Compose. See [Try native on Apple Silicon](../versions/v5/native/start.md).
 
 ### Start services and wait for readiness
 

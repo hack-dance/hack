@@ -1,10 +1,13 @@
-# Qualify a project on the native preview
+# Qualify a project on the native engine
 
-Stable v5 `hack` runs on Compose. The native backend is an opt-in preview on
-Apple Silicon macOS through the separate `hack-next` channel. Use it only for
-projects you have qualified. Keep running other projects on stable `hack` until
-each project's actual workflow passes on native. Publishing a prerelease or passing hosted CI does not establish application
-compatibility, lower resource use or whole-product readiness.
+On Apple Silicon macOS installs with the bundled native runtime, native is the
+default engine (unsupported projects fall back to Compose before startup when
+Docker is reachable, and running Compose projects stay on Compose across
+upgrade); Linux and Intel macOS use Compose. The separate `hack-next` channel
+lets you test prerelease builds in isolated homes. Pin a project to Compose with
+`hack config set runtime.engine compose` until its actual workflow passes on
+native. Publishing a prerelease or passing hosted CI does not establish
+application compatibility, lower resource use or whole-product readiness.
 
 ## No forced migration
 

@@ -1,9 +1,11 @@
 # What's new in Hack 5.0
 
 Hack 5 keeps the v4 project model. Your `.hack/` folder, your encrypted env
-values, branch instances and lifecycle processes carry over. Compose is the
-default backend on every platform. Native is an opt-in preview on Apple Silicon
-macOS, included in the standard install.
+values, branch instances and lifecycle processes carry over. On Apple Silicon
+macOS installs with the bundled native runtime, native is the default engine
+(with automatic pre-start fallback to Compose for unsupported projects when
+Docker is reachable, and running Compose projects kept on Compose across
+upgrade). Compose stays the default on Linux and Intel macOS.
 
 In short:
 
@@ -11,9 +13,11 @@ In short:
   scripts for the changes in section 1.
 - **Every day:** `hack env list` hides values; starts wait for migrations;
   `exec` and `run` keep the overlay.
-- **New:** an upgrade assistant, single repairs in `hack doctor`, a history of
-  starts and stops, and background commands.
-- **Optional:** the agent plugin, and the native backend preview on Apple Silicon.
+- **New:** the bundled native engine as default on Apple Silicon, an upgrade
+  assistant, single repairs in `hack doctor`, a history of starts and stops,
+  and background commands.
+- **Optional:** the agent plugin, and pinning Compose (`runtime.engine=compose`)
+  on Apple Silicon.
 - **Gone:** hosted accounts, the dashboard, Hack Tickets and zellij.
 
 ```mermaid

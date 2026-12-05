@@ -186,6 +186,7 @@ const placeholderFile=Bun.file(root+"/restart-placeholder-next-query");
 const placeholder=await placeholderFile.exists()?await placeholderFile.json():null;
 const removed=oneoff && await Bun.file(root+"/oneoff-removed").exists();
 const oneoffName=oneoff && await Bun.file(root+"/oneoff-name").exists()?await Bun.file(root+"/oneoff-name").text():"";
+if(args[0]==="info") {console.log(args.includes("{{json .ID}}")?JSON.stringify("fixture-engine:1"):"fixture-engine:1");process.exit(0);}
 if(args[0]==="compose") {
  if(args.includes("up")) {
   if(${failedStartup}) process.exit(19);

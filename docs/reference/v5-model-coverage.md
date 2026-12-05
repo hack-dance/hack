@@ -364,3 +364,27 @@ launcher killing the old cgroup and observing that it is empty. Each violates it
 corresponding invariant. The positive run explores 6,860 distinct states. Weak fairness for child completion assumes the command eventually
 terminates. Kernel scheduling, pipe throughput, multi-job capacity and
 provider socket isolation require implementation and VM tests.
+
+### Runtime engine selection and pre-start Compose fallback
+
+![Runtime engine selection](../diagrams/runtime-engine-selection.svg) ([source](../diagrams/runtime-engine-selection.mmd))
+
+[`runtime-engine-selection/RuntimeEngineSelection.tla`](../../tests/models/tla/runtime-engine-selection/COVERAGE.md)
+checks default engine resolution on Apple Silicon macOS (`default-native` iff
+no explicit pin, Apple Silicon macOS, and bundled native runtime present),
+running-Compose protection across `up`, `down`, `restart`, and `status`
+(including quiet status output vs one-line notices on mutating commands),
+existing-native-state protection, and pre-start-only Compose fallback when a
+project is statically unsupported by native and Docker is reachable. The
+positive run exhausts 1,812 distinct states (1,956 generated, depth 4). Seven
+discriminating negative controls violate `ExplicitPinNeverOverridden`,
+`NoFallbackAfterPartialStart`, `NoFallbackWithExistingNativeState`,
+`NoMidFlightComposeSwitch`, `DefaultNativeRequiresEligibility`
+(non-Apple-Silicon and missing-bundle), and `FallbackRequiresReachableDocker`.
+Regressions in `tests/runtime-engine.test.ts`,
+`tests/runtime-engine-fallback.test.ts`, `tests/version-report.test.ts`, and
+`tests/projects-observe.test.ts` cover the TypeScript boundaries. Uncovered:
+TOCTOU races between running-Compose checks and dispatch, multi-project
+concurrent `up`/`down`, Compose startup failures after handoff, and real Apple
+Silicon VM execution.
+

@@ -5,6 +5,7 @@ import {
   PROJECT_ENV_FILENAME,
 } from "../constants.ts";
 import { resolveGlobalHackDir } from "./config-paths.ts";
+import { createProjectDockerExec } from "./docker-helper-environment.ts";
 import { pathExists } from "./fs.ts";
 import { getString, isRecord } from "./guards.ts";
 import { parseJsonLines } from "./json-lines.ts";
@@ -165,6 +166,8 @@ export async function readRuntimeProjects(opts: {
   readonly inventoryOnly?: boolean;
   readonly readOnlyLifecycle?: boolean;
   readonly profiler?: OperationTimings;
+  readonly dockerEnv?: Readonly<Record<string, string>>;
+  readonly dockerCwd?: string;
 }): Promise<RuntimeProjectsResult> {
   const profiler = opts.profiler ?? createOperationTimings();
   const checkedAtMs = Date.now();
@@ -176,11 +179,14 @@ export async function readRuntimeProjects(opts: {
       checkedAtMs,
     };
   }
+  const hasTransportOverride =
+    opts.dockerEnv !== undefined || opts.dockerCwd !== undefined;
+  const runDocker = hasTransportOverride ? createProjectDockerExec() : exec;
 
   let res: Awaited<ReturnType<typeof exec>>;
   try {
     res = await profiler.measure("docker_list_ms", () =>
-      exec(
+      runDocker(
         [
           "docker",
           "ps",
@@ -193,6 +199,8 @@ export async function readRuntimeProjects(opts: {
         ],
         {
           stdin: "ignore",
+          ...(opts.dockerCwd !== undefined ? { cwd: opts.dockerCwd } : {}),
+          ...(opts.dockerEnv !== undefined ? { env: opts.dockerEnv } : {}),
           ...(opts.inventoryOnly ? { timeoutMs: 15_000 } : {}),
         }
       )
@@ -244,8 +252,14 @@ export async function readRuntimeProjects(opts: {
                 ])
               ),
               ids,
+              dockerEnv: opts.dockerEnv,
+              dockerCwd: opts.dockerCwd,
             })
-          : await readContainerInspectData({ ids })
+          : await readContainerInspectData({
+              ids,
+              dockerEnv: opts.dockerEnv,
+              dockerCwd: opts.dockerCwd,
+            })
       );
 
   const globalRoot = resolveGlobalHackDir();
@@ -762,15 +776,22 @@ const RUNTIME_INSPECT_FORMAT =
 
 async function readContainerInspectData(opts: {
   readonly ids: readonly string[];
+  readonly dockerEnv?: Readonly<Record<string, string>>;
+  readonly dockerCwd?: string;
 }): Promise<Map<string, ContainerInspectData>> {
   if (opts.ids.length === 0) {
     return new Map();
   }
+  const hasTransportOverride =
+    opts.dockerEnv !== undefined || opts.dockerCwd !== undefined;
+  const runDocker = hasTransportOverride ? createProjectDockerExec() : exec;
 
-  const res = await exec(
+  const res = await runDocker(
     ["docker", "inspect", "--format", RUNTIME_INSPECT_FORMAT, ...opts.ids],
     {
       stdin: "ignore",
+      ...(opts.dockerCwd !== undefined ? { cwd: opts.dockerCwd } : {}),
+      ...(opts.dockerEnv !== undefined ? { env: opts.dockerEnv } : {}),
     }
   );
 
@@ -826,6 +847,8 @@ async function readCachedContainerInspectData(opts: {
   readonly forceInspect: boolean;
   readonly states: ReadonlyMap<string, string>;
   readonly ids: readonly string[];
+  readonly dockerEnv?: Readonly<Record<string, string>>;
+  readonly dockerCwd?: string;
 }): Promise<Map<string, ContainerInspectData>> {
   const currentIds = new Set(opts.ids);
   for (const cachedId of opts.cache.entries.keys()) {
@@ -853,7 +876,11 @@ async function readCachedContainerInspectData(opts: {
   if (idsToInspect.length > 0) {
     opts.cache.diagnostics.inspectCalls += 1;
     opts.cache.diagnostics.inspectIds += idsToInspect.length;
-    const inspected = await readContainerInspectData({ ids: idsToInspect });
+    const inspected = await readContainerInspectData({
+      ids: idsToInspect,
+      dockerEnv: opts.dockerEnv,
+      dockerCwd: opts.dockerCwd,
+    });
     reconcileInspectEvidence({
       cache: opts.cache,
       inspected,

@@ -721,12 +721,13 @@ export default function Home() {
         <section className="wrap">
           <div className="split flip">
             <div className="text">
-              <Fig number="12">the engine (preview)</Fig>
+              <Fig number="12">the engine</Fig>
               <h2>Its own engine. Built to not wait.</h2>
               <p>
-                On Apple Silicon, the opt-in native preview runs your containers
-                in Hack's own small Linux VM. The engine is written in Rust.
-                Compose stays the default.
+                On Apple Silicon, the bundled native engine is the default and
+                runs your containers in Hack's own small Linux VM. The engine is
+                written in Rust. Docker Compose stays the default on Linux and
+                Intel macOS, and remains selectable anywhere.
               </p>
               <ul className="plus">
                 <li>

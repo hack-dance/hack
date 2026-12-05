@@ -39,9 +39,11 @@ drift. Review each repair before `hack doctor --fix`.
 
 ## Native backend
 
-The native backend is an opt-in preview for Apple Silicon Macs. It needs more
-than `hack init`: a prepared native runtime, an explicitly adapted project and a
-private native home. Read [Try native on Apple Silicon](../native/start.md)
+The native backend is the default engine on Apple Silicon Macs when Hack is
+installed with its bundled native runtime (Compose stays the default on Linux
+and Intel macOS, and unsupported projects fall back to Compose before startup
+when Docker is reachable). Running on native needs a prepared native runtime
+(`hack native setup`). Read [Try native on Apple Silicon](../native/start.md)
 first. `hack config validate`,
 `config plan` and `config import --dry-run` preview native configuration without
 starting anything; see [Native config import](../../reference/native-config-import.md).

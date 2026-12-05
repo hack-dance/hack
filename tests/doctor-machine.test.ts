@@ -138,16 +138,24 @@ for (const native of [false, true]) {
         "checks",
         "counts",
         "engine",
+        "engine_reason",
         "engine_source",
         "schema",
         "summary",
       ]);
+      const expectedDefaultReason =
+        process.platform === "darwin" && process.arch === "arm64"
+          ? "bundled_native_missing"
+          : "unsupported_platform";
       expect(result.json).toMatchObject({
         ok: true,
         data: {
           schema: MACHINE_SCHEMAS.doctorMachine,
           engine: native ? "native" : "compose",
-          engine_source: native ? "environment" : "default",
+          engine_source: native ? "environment" : "default-compose",
+          engine_reason: native
+            ? "environment_override"
+            : expectedDefaultReason,
         },
       });
       expect([0, 1]).toContain(result.code);

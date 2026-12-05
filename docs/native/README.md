@@ -1,13 +1,15 @@
-# Native backend (beta)
+# Native backend
 
-The native backend is a second way for Hack to run your project. It is a beta for
-Apple Silicon Macs. Stable `hack` uses Compose. The separate `hack-next` preview
-channel selects native on Apple Silicon macOS.
+The native backend is Hack's Linux-VM engine for Apple Silicon Macs. On Apple
+Silicon macOS installs with the bundled native runtime, native is the default
+engine when no explicit override is set. Docker Compose stays the default on
+Linux and Intel macOS.
 
 ## What it is
 
-Hack needs something to run your services in. Today that is Docker Compose, which
-needs a Docker app running on your machine.
+Hack needs something to run your services in. On Linux, Intel macOS, or when
+Compose is pinned, that is Docker Compose, which needs a Docker app running on
+your machine.
 
 With the native backend, Hack runs admitted project workloads as containers in a
 provider-managed Linux virtual machine. You do not need Docker Desktop or OrbStack
@@ -23,11 +25,15 @@ Your project stays the same. The `.hack/` folder, the commands (`hack up`,
 
 ## What it is not
 
-- **Backend selection.** Compose is the stable v5 default. On Apple Silicon,
-  `hack-next` selects native. Set `HACK_RUNTIME_BACKEND=compose` to run project
-  commands through that launcher on Compose.
-- **Not in stable Hack.** It ships only through the separate `hack-next` channel.
-  The stable release archives and the Homebrew formula do not contain it.
+- **Backend selection.** Native is the default on Apple Silicon macOS installs
+  that bundle the native runtime (falling back to Compose before startup for
+  unsupported projects when Docker is reachable, and keeping already-running
+  Compose projects on Compose across upgrade). Compose stays the default on
+  Linux and Intel macOS. Pin Compose with `hack config set runtime.engine compose`
+  (or `--global`), or override one command with `HACK_RUNTIME_BACKEND=compose`.
+- **Not only in `hack-next`.** Standard Apple Silicon macOS installs bundle the
+  native runtime; `hack-next` remains the separate prerelease channel with
+  isolated homes.
 - **Not for every platform.** It runs on Apple Silicon macOS only. Intel Macs,
   Linux and Windows use Compose.
 - **Not a full replacement for Compose yet.** It supports a limited set of commands

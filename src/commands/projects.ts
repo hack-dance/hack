@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { nativeImageTagStatuses } from "../backends/native-image-tags.ts";
 import { nativeProjectPs } from "../backends/native-project-observe.ts";
@@ -6,6 +7,7 @@ import {
   resolveNativeRuntimeSelection,
 } from "../backends/native-runtime-client.ts";
 import {
+  type CliContext,
   CliUsageError,
   type CommandHandlerFor,
   defineCommand,
@@ -81,7 +83,10 @@ import {
 import {
   activeEngineLabel,
   activeRuntimeEngine,
+  type EngineSelection,
+  runWithEffectiveRuntimeEngine,
 } from "../lib/runtime-engine.ts";
+import { decideRunningComposeProtection } from "../lib/runtime-engine-fallback.ts";
 import type {
   RuntimeContainer,
   RuntimeProject,
@@ -96,6 +101,11 @@ import { exec } from "../lib/shell.ts";
 import { display } from "../ui/display.ts";
 import { noteNativeBackendBeta } from "./native-beta-notice.ts";
 import { displayNativePs } from "./native-ps-display.ts";
+import {
+  observeProtectedComposeTarget,
+  type ReadOnlyComposeTarget,
+  resolveTargetComposeProjectReadOnly,
+} from "./project.ts";
 
 const optDetails = defineOption({
   name: "details",
@@ -558,39 +568,85 @@ export const projectsCommand = withHandler(
   handleProjects
 );
 
-const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
-  ctx,
-  args,
-}): Promise<number> => {
-  if (!args.options.json) {
+type ProtectedComposeStatusContext = ReadOnlyComposeTarget & {
+  readonly selection: EngineSelection;
+  readonly observationUnverified?: boolean;
+  readonly unverifiedReason?: string;
+};
+
+async function runStatusAfterProtection(opts: {
+  readonly ctx: CliContext;
+  readonly args: Parameters<CommandHandlerFor<typeof statusSpec>>[0]["args"];
+  readonly protectedCompose?: ProtectedComposeStatusContext;
+}): Promise<number> {
+  if (!opts.args.options.json) {
     await display.kv({ entries: [["Engine", activeEngineLabel()]] });
   }
   const native = resolveNativeRuntimeSelection();
   if (native) {
     return await runNativeStatus({
-      cwd: ctx.cwd,
+      cwd: opts.ctx.cwd,
       native,
-      projectOpt: args.options.project,
-      json: args.options.json === true,
+      projectOpt: opts.args.options.project,
+      json: opts.args.options.json === true,
     });
   }
-  const selector = parseProjectFilter(args.options.project);
-  await touchCwdProjectRegistration({ cwd: ctx.cwd });
+  const selector = parseProjectFilter(opts.args.options.project);
+  await touchCwdProjectRegistration({ cwd: opts.ctx.cwd });
   return await runProjects({
     selector,
-    includeGlobal: args.options.includeGlobal === true,
-    includeUnregistered: args.options.all === true,
+    includeGlobal: opts.args.options.includeGlobal === true,
+    includeUnregistered: opts.args.options.all === true,
     status: true,
     details: true,
-    meta: args.options.meta === true,
-    json: args.options.json === true,
+    meta: opts.args.options.meta === true,
+    json: opts.args.options.json === true,
+    protectedCompose: opts.protectedCompose,
   });
+}
+
+const handleStatus: CommandHandlerFor<typeof statusSpec> = async ({
+  ctx,
+  args,
+}): Promise<number> => {
+  const selection = activeRuntimeEngine();
+  if (selection.engine_source === "default-native") {
+    const target = await resolveTargetComposeProjectReadOnly({
+      ctx,
+      projectOpt: args.options.project,
+    });
+    if (target) {
+      const observation = await observeProtectedComposeTarget(target);
+      const decision = decideRunningComposeProtection({
+        selection,
+        observation,
+        hasLaunchEvidence: target.hasLaunchEvidence,
+        action: "status",
+      });
+      if (decision.action === "stay-compose") {
+        const protectedCompose: ProtectedComposeStatusContext = {
+          ...target,
+          selection: decision.selection,
+          ...(observation.status === "unknown"
+            ? {
+                observationUnverified: true,
+                unverifiedReason: observation.reason,
+              }
+            : {}),
+        };
+        return await runWithEffectiveRuntimeEngine(decision.selection, () =>
+          runStatusAfterProtection({ ctx, args, protectedCompose })
+        );
+      }
+    }
+  }
+  return await runStatusAfterProtection({ ctx, args });
 };
 
 export const statusCommand = withHandler(statusSpec, handleStatus);
 
 /**
- * `hack status` under explicit native selection (HACK-1988). The Compose
+ * `hack status` under native selection (HACK-1988). The Compose
  * listing derives "running" from Docker containers, so a native graph always
  * looked stopped. Native status is the same bounded observation as `hack ps`
  * for one project: the cwd project, or `--project <name>`. The native runtime
@@ -607,9 +663,11 @@ async function runNativeStatus(opts: {
   readonly readRegistry?: typeof readProjectsRegistry;
   readonly serviceReady?: typeof readAutostartServiceReady;
 }): Promise<number> {
+  const active = activeRuntimeEngine();
   const engine = {
     engine: "native" as const,
-    engine_source: activeRuntimeEngine().engine_source,
+    engine_source: active.engine_source,
+    engine_reason: active.engine_reason,
     provider: null,
   };
   // Once, whichever native observer answers (HACK-2026).
@@ -756,9 +814,12 @@ async function runProjects(opts: {
   readonly noDaemon?: boolean;
   readonly observe?: boolean;
   readonly observeRuntime?: boolean;
+  readonly protectedCompose?: ProtectedComposeStatusContext;
 }): Promise<number> {
   const profiler = opts.profiler ?? createOperationTimings();
   const started = opts.started ?? performance.now();
+  const bypassDaemon =
+    opts.noDaemon === true || opts.protectedCompose !== undefined;
   const { filter, filterLabel, filterRedacted } = await resolveListingFilter(
     opts.selector
   );
@@ -768,18 +829,25 @@ async function runProjects(opts: {
   const provider = (): Promise<string | null> => {
     providerRead ??=
       opts.json && (!opts.observe || opts.observeRuntime)
-        ? readComposeProvider()
+        ? readComposeProvider(
+            opts.protectedCompose
+              ? {
+                  env: opts.protectedCompose.dockerEnv,
+                  cwd: opts.protectedCompose.cwd,
+                }
+              : undefined
+          )
         : Promise.resolve(null);
     return providerRead;
   };
   const daemonRuntimeMeta =
-    opts.json || opts.noDaemon ? null : await readDaemonRuntimeRecoveryMeta();
+    opts.json || bypassDaemon ? null : await readDaemonRuntimeRecoveryMeta();
 
   // The daemon echoes its `filter` query back, so a filter that may not be
   // named is matched in process only and never sent to it.
   if (
     opts.json &&
-    !opts.noDaemon &&
+    !bypassDaemon &&
     !filterRedacted &&
     (await outputDaemonProjects({
       opts,
@@ -794,7 +862,8 @@ async function runProjects(opts: {
   // The direct listing reads the runtime anyway; start the label beside it.
   const directProvider = provider();
 
-  const runtime = await readListingRuntime(opts, profiler);
+  const listing = await readListingRuntime(opts, profiler);
+  const runtime = listing.runtime;
 
   if (runtime.ok && !opts.observe) {
     await profiler.measure("auto_register_ms", () =>
@@ -802,6 +871,14 @@ async function runProjects(opts: {
     );
   }
   const registry = await profiler.measure("registry_ms", readProjectsRegistry);
+  const protectedCompose = opts.protectedCompose
+    ? {
+        ...opts.protectedCompose,
+        ...(listing.protectedRuntimeOk === undefined
+          ? {}
+          : { runtimeOk: listing.protectedRuntimeOk }),
+      }
+    : undefined;
 
   const views = await profiler.measure("project_views_ms", () =>
     buildProjectViews({
@@ -809,8 +886,10 @@ async function runProjects(opts: {
       registryProjects: registry.projects,
       runtime: runtime.runtime,
       runtimeOk: runtime.ok,
+      otherRuntimeOk: listing.otherRuntimeOk,
       filter,
       includeUnregistered: opts.includeUnregistered,
+      protectedCompose,
     })
   );
   const metaByName = opts.meta
@@ -931,23 +1010,189 @@ async function runProjects(opts: {
   return 0;
 }
 
+function canonicalPathForRuntime(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function runtimeMatchesProtectedTarget(opts: {
+  readonly entry: RuntimeProject;
+  readonly target: ProtectedComposeStatusContext;
+}): boolean {
+  if (opts.entry.project !== opts.target.composeProject) {
+    return false;
+  }
+  if (!(opts.target.projectDir && opts.entry.workingDir)) {
+    return true;
+  }
+  return (
+    canonicalPathForRuntime(opts.entry.workingDir) ===
+    canonicalPathForRuntime(opts.target.projectDir)
+  );
+}
+
+type ListingRuntimeResult = {
+  readonly runtime: Awaited<ReturnType<typeof readRuntimeProjects>>;
+  readonly protectedRuntimeOk?: boolean;
+  readonly otherRuntimeOk?: boolean;
+};
+
 /** Socket contact can activate a stopped engine; default observation must not dial it. */
 async function readListingRuntime(
   opts: Parameters<typeof runProjects>[0],
   profiler: OperationTimings
-): ReturnType<typeof readRuntimeProjects> {
+): Promise<ListingRuntimeResult> {
   if (opts.observe && !opts.observeRuntime) {
     return {
-      ok: false,
-      runtime: [],
-      error: "Runtime observation was not requested.",
-      checkedAtMs: Date.now(),
+      runtime: {
+        ok: false,
+        runtime: [],
+        error: "Runtime observation was not requested.",
+        checkedAtMs: Date.now(),
+      },
     };
   }
-  return await readRuntimeProjects({
-    includeGlobal: opts.includeGlobal,
+  const target = opts.protectedCompose;
+  if (!target) {
+    const runtime = await readRuntimeProjects({
+      includeGlobal: opts.includeGlobal,
+      profiler,
+    });
+    return { runtime };
+  }
+  if (target.observationUnverified) {
+    return await readUnverifiedProtectedListingRuntime({
+      opts,
+      profiler,
+      target,
+    });
+  }
+  const hasDockerEnvOverride =
+    target.dockerEnv !== undefined && Object.keys(target.dockerEnv).length > 0;
+  if (!hasDockerEnvOverride) {
+    const runtime = await readRuntimeProjects({
+      includeGlobal: opts.includeGlobal,
+      profiler,
+      dockerCwd: target.cwd,
+    });
+    return {
+      runtime,
+      protectedRuntimeOk: runtime.ok,
+      otherRuntimeOk: runtime.ok,
+    };
+  }
+  return await readOverlayProtectedListingRuntime({
+    opts,
     profiler,
+    target,
   });
+}
+
+async function readUnverifiedProtectedListingRuntime(input: {
+  readonly opts: Parameters<typeof runProjects>[0];
+  readonly profiler: OperationTimings;
+  readonly target: ProtectedComposeStatusContext;
+}): Promise<ListingRuntimeResult> {
+  const error =
+    input.target.unverifiedReason ??
+    "Saved Docker Compose launch could not be verified.";
+  if (input.opts.selector !== null) {
+    return {
+      runtime: {
+        ok: false,
+        runtime: [],
+        error,
+        checkedAtMs: Date.now(),
+      },
+      protectedRuntimeOk: false,
+    };
+  }
+  const shellRuntime = await readRuntimeProjects({
+    includeGlobal: input.opts.includeGlobal,
+    profiler: input.profiler,
+  });
+  const shellWithoutTarget = shellRuntime.runtime.filter(
+    (entry) => !runtimeMatchesProtectedTarget({ entry, target: input.target })
+  );
+  return {
+    runtime: {
+      ok: false,
+      runtime: shellWithoutTarget,
+      error,
+      checkedAtMs: shellRuntime.checkedAtMs,
+    },
+    protectedRuntimeOk: false,
+    otherRuntimeOk: shellRuntime.ok,
+  };
+}
+
+async function readOverlayProtectedListingRuntime(input: {
+  readonly opts: Parameters<typeof runProjects>[0];
+  readonly profiler: OperationTimings;
+  readonly target: ProtectedComposeStatusContext;
+}): Promise<ListingRuntimeResult> {
+  const targetRuntime = await readRuntimeProjects({
+    includeGlobal: input.opts.includeGlobal,
+    profiler: input.profiler,
+    dockerEnv: input.target.dockerEnv,
+    dockerCwd: input.target.cwd,
+  });
+  const matchingTarget = targetRuntime.ok
+    ? targetRuntime.runtime.filter((entry) =>
+        runtimeMatchesProtectedTarget({ entry, target: input.target })
+      )
+    : [];
+  if (input.opts.selector !== null) {
+    return {
+      runtime: {
+        ...targetRuntime,
+        runtime:
+          matchingTarget.length > 0 ? matchingTarget : targetRuntime.runtime,
+      },
+      protectedRuntimeOk: targetRuntime.ok,
+    };
+  }
+  const shellRuntime = await readRuntimeProjects({
+    includeGlobal: input.opts.includeGlobal,
+    profiler: input.profiler,
+  });
+  const shellWithoutTarget = shellRuntime.runtime.filter(
+    (entry) => !runtimeMatchesProtectedTarget({ entry, target: input.target })
+  );
+  const merged = [...shellWithoutTarget, ...matchingTarget].sort((a, b) =>
+    a.project.localeCompare(b.project)
+  );
+  const checkedAtMs = Math.max(
+    targetRuntime.checkedAtMs,
+    shellRuntime.checkedAtMs
+  );
+  if (targetRuntime.ok) {
+    return {
+      runtime: {
+        ok: true,
+        runtime: merged,
+        error: null,
+        checkedAtMs,
+      },
+      protectedRuntimeOk: true,
+      otherRuntimeOk: shellRuntime.ok,
+    };
+  }
+  return {
+    runtime: {
+      ok: false,
+      ...(targetRuntime.code ? { code: targetRuntime.code } : {}),
+      runtime: merged,
+      error: targetRuntime.error,
+      checkedAtMs,
+    },
+    protectedRuntimeOk: false,
+    otherRuntimeOk: shellRuntime.ok,
+  };
 }
 
 async function renderProjectInputDiagnostics(

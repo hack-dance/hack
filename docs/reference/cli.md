@@ -1150,7 +1150,7 @@ Read a config value
 hack config get <key> [options]
 ```
 
-Use runtime.engine --json to read the configured and active engine. Native is an Apple Silicon preview.
+Use runtime.engine --json to read the configured and active engine. Apple Silicon macOS defaults to native when the bundled runtime is present; other hosts default to Compose.
 
 ### Arguments
 
@@ -1180,7 +1180,7 @@ Update a config value
 hack config set <key> <value> [options]
 ```
 
-Set runtime.engine to compose or native (Apple Silicon preview). Stop running projects on the old engine first. Volumes and images stay with their original engine.
+Set runtime.engine to compose or native (default on Apple Silicon macOS when the bundled runtime is present). Stop running projects on the old engine first. Volumes and images stay with their original engine.
 
 ### Arguments
 

@@ -20,6 +20,7 @@ const workload=async()=>{
  return {id:"c".repeat(64),createdAt:"2026-10-08T12:00:00Z",project:doc.name,instance:doc.name,owner:tag["io.hack.native-config.owner"],version:"1",generation:tag["io.hack.native-config.generation"],carrier:null,carrierOwner:null,carrierGeneration:null,running:true,mounts:(await readRows(storageVolumes)).map(volumeMount)};
 };
 if(storageArgs[0]==="info"){
+ if(argument("--format")==="{{.ID}}"){console.log(engineId);process.exit(0);}
  emit(argument("--format").includes(".OSType")?{id:engineId,os:"linux",arch:await Bun.file(storageRoot+"/helper-wrong-platform").exists()?"amd64":"arm64"}:engineId);process.exit(0);
 }
 if(storageArgs[0]==="image"&&storageArgs[1]==="inspect"){

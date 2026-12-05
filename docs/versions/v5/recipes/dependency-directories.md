@@ -156,11 +156,12 @@ service's scope:
 
 We did not run a private registry install.
 
-## On the native preview
+## On the native engine
 
-The [native backend](../native/overview.md), an opt-in preview on Apple Silicon
-macOS, runs services in its own Linux VM without Docker. These points come from
-its [full guide](../../guides/native-candidate.md); we did not run them for this
+The [native backend](../native/overview.md), the default engine on Apple Silicon
+macOS installs with the bundled native runtime, runs services in its own Linux
+VM without Docker. These points come from its
+[full guide](../../guides/native-candidate.md); we did not run them for this
 page.
 
 - The VM is Linux arm64. An installer with another `platform` stays on the

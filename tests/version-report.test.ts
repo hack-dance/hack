@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { detectNativeDefaultAvailability } from "../src/lib/native-runtime-availability.ts";
 import { buildVersionReport } from "../src/lib/version-report.ts";
 import { machineData } from "./helpers/machine-output.ts";
 
@@ -24,19 +25,56 @@ test.each([
   ["5.0.0-next.4", "next"],
   ["5.0.0-beta.1", "prerelease"],
 ] as const)("source identity for %s reports %s without inspecting another Hack", async (version, channel) => {
+  const availability = detectNativeDefaultAvailability({
+    platform: "darwin",
+    arch: "arm64",
+    bundledRuntimePresent: false,
+  });
   expect(
     await buildVersionReport({
       version,
       executable: "/example/bun",
       compiled: false,
+      env: {},
+      availability,
+      readGlobalEngine: async () => undefined,
     })
   ).toEqual({
     version,
     channel,
     install_kind: "source",
     binary_path: "/example/bun",
-    backend:
-      process.env.HACK_RUNTIME_BACKEND === "native" ? "native" : "compose",
+    backend: "compose",
+    engine: "compose",
+    engine_source: "default-compose",
+    engine_reason: "bundled_native_missing",
+  });
+});
+
+test("version report reports default-native when Apple Silicon has bundled native runtime", async () => {
+  const availability = detectNativeDefaultAvailability({
+    platform: "darwin",
+    arch: "arm64",
+    bundledRuntimePresent: true,
+  });
+  expect(
+    await buildVersionReport({
+      version: "5.0.0",
+      executable: "/example/hack",
+      compiled: false,
+      env: {},
+      availability,
+      readGlobalEngine: async () => undefined,
+    })
+  ).toEqual({
+    version: "5.0.0",
+    channel: "stable",
+    install_kind: "source",
+    binary_path: "/example/hack",
+    backend: "native",
+    engine: "native",
+    engine_source: "default-native",
+    engine_reason: "apple_silicon_bundled_native",
   });
 });
 
@@ -83,11 +121,17 @@ test("source CLI JSON is pure, local and leaves a private home unchanged", async
     "backend",
     "binary_path",
     "channel",
+    "engine",
+    "engine_reason",
+    "engine_source",
     "install_kind",
     "schema",
     "version",
   ]);
   expect(report.backend).toBe("native");
+  expect(report.engine).toBe("native");
+  expect(report.engine_source).toBe("environment");
+  expect(report.engine_reason).toBe("environment_override");
   expect(report.install_kind).toBe("source");
   expect(report.binary_path).toBe(process.execPath);
   expect(report.version).toBeString();

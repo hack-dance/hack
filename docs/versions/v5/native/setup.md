@@ -1,11 +1,11 @@
 # Prepare the native runtime
 
-The native backend is an opt-in preview for Apple Silicon Macs. Prepare its
-runtime with `hack native setup`. Setup success does not prove that a VM
-or your application works. Use a disposable project and synthetic data. Read
-[the limits](limits.md) first.
+The native backend is the default engine on Apple Silicon Macs when installed
+with Hack's bundled native runtime. Prepare its runtime with
+`hack native setup`. Setup success does not prove that a VM or your application
+works. Read [the limits](limits.md) first.
 
-The [standard Apple Silicon installation](../install.md#turn-on-the-native-engine-preview)
+The [standard Apple Silicon installation](../install.md#choose-the-engine)
 includes the native executor and VM provider. Run `hack native setup` to
 prepare your native runtime home.
 

@@ -116,13 +116,14 @@ if(args[0]==="compose"){
  }
  await fail();
 }
-if(same(args,["info","--format","{{json .ID}}"])) {
+if(same(args,["info","--format","{{json .ID}}"])||same(args,["info","--format","{{.ID}}"])) {
  let changed=await exists(parent+"/drift");
  if(await exists(parent+"/after-retirement-drift")&&await exists(parent+"/last-document")){
   const last=await Bun.file(parent+"/last-document").json(),ref=last["x-hack-native-files"];
   if(ref){const journal=await Bun.file(ref.root+"/"+ref.generationId+"-"+ref.snapshotToken+"/journal.jsonl").text();changed=changed||journal.includes('"phase":"retired"');}
  }
- console.log(JSON.stringify(changed?"changed-engine:1":"synthetic-engine:1"));process.exit(0);
+ const engineId=changed?"changed-engine:1":"synthetic-engine:1";
+ console.log(args[2]==="{{.ID}}"?engineId:JSON.stringify(engineId));process.exit(0);
 }
 const project=doc?.name??null;
 const hasForeign=await exists(parent+"/foreign-source");

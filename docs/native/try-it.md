@@ -131,11 +131,14 @@ Ask Hack whether the project can run on native before you start it:
 "$HOME/.hack-next/bin/hack-next" doctor --path /absolute/project
 ```
 
-Compose is the default for stable v5. On Apple Silicon macOS, `hack-next`
-selects native. If the project uses a Compose
-feature that native does not support, `doctor` names it. Starting the project would
-refuse with `E_NATIVE_PROJECT_UNSUPPORTED` and change nothing. Both print the
-command that runs it on Compose instead, with the full `hack-next` path. See
+On Apple Silicon macOS, both standard v5 `hack` (when bundled with the native
+runtime) and `hack-next` select native by default. If the project uses a Compose
+feature that native does not support, `doctor` names it. Under an explicit
+native pin (`runtime.engine: native` or `HACK_RUNTIME_BACKEND=native`) or when
+Docker is unreachable, starting the project refuses with
+`E_NATIVE_PROJECT_UNSUPPORTED` and changes nothing; under `default-native` with
+Docker reachable, Hack falls back to Compose before startup with a one-line
+notice naming `hack config set runtime.engine compose`. See
 [Compose features that stay on Compose](limits.md#compose-features-that-stay-on-compose).
 
 ## 4. Run it

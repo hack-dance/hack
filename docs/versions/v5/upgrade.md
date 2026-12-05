@@ -1,9 +1,11 @@
 # Upgrade from v4
 
 This is the one guide for moving a machine and its projects from Hack v4 to v5.
-Your projects keep their `.hack/` folder and Docker volumes, and Compose stays
-the backend. Read [Breaking changes from v4](guides/breaking-changes.md) first if
-you have scripts that call `hack`.
+Your projects keep their `.hack/` folder and Docker volumes. Projects already
+running on Compose stay on Compose across the upgrade, and you can pin Compose
+globally or per project at any time. Read
+[Breaking changes from v4](guides/breaking-changes.md) first if you have scripts
+that call `hack`.
 
 Still need v4? The [v4 docs](/docs/v4) stay available.
 
@@ -26,8 +28,13 @@ flowchart TD
 
 ## What changes
 
-- **Compose stays the default backend.** Nothing moves to the native backend
-  unless you opt in to the [native preview](native/start.md) on Apple Silicon.
+- **Native is the default engine on Apple Silicon macOS** when Hack is installed
+  with its bundled native runtime and no `runtime.engine` setting is configured.
+  Compose stays the default on Linux and Intel macOS. Any project already
+  running on Compose stays on Compose for `hack up`, `hack status`, and
+  `hack down` (with a one-line notice) instead of switching mid-flight; pin
+  Compose with `hack config set runtime.engine compose` (or `--global`) to keep
+  Compose permanently. See [native setup and first start](native/start.md).
 - **Sessions need tmux.** zellij is no longer supported.
 - **Env files move to a YAML layout.** Migration is a separate, reversible step,
   and it keeps your old files until you ask it to remove them.

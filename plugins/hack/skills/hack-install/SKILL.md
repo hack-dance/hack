@@ -1,6 +1,6 @@
 ---
 name: hack-install
-description: Install, upgrade, or roll back Hack; diagnose a missing CLI or plugin MCP launch failure; select stable versus a native prerelease without mixing their runtime state. Use hack-init for project configuration and hack-remote for a fresh remote host or Codex Cloud.
+description: Install, upgrade, or roll back Hack; diagnose a missing CLI or plugin MCP launch failure; select stable versus a prerelease channel without mixing their runtime state. Use hack-init for project configuration and hack-remote for a fresh remote host or Codex Cloud.
 ---
 
 # Install and select Hack
@@ -18,14 +18,17 @@ For an existing candidate root, inspect its owned schema before choosing and
 invoking its verified absolute launcher/manager as described below. A source checkout's
 package version does not identify a published native bundle. Keep the selected
 absolute executable for subsequent commands; examples below use its usual name.
-Do not replace a working stable installation just to try v5.
+Do not replace a working stable installation just to try a prerelease.
 
 ## Stable
 
 On a Homebrew host, use the official formula `hack-dance/tap/hack`. Inspect
 `brew info hack-dance/tap/hack` before an authorized install or upgrade; use
 `brew install hack-dance/tap/hack` or `brew upgrade hack-dance/tap/hack` as
-appropriate. Run Homebrew as the user, never with sudo.
+appropriate. Run Homebrew as the user, never with sudo. Standard Apple Silicon
+macOS installs bundle the native engine as the default (with automatic pre-start
+fallback to Docker Compose for unsupported projects when Docker is reachable,
+and Compose as the default on Linux and Intel macOS).
 
 For another supported host, read the installation instructions in the Hack
 repository (see Further reading) and inspect the official release's platform
@@ -34,7 +37,7 @@ and follow its documented verification. Do not guess asset names or run an
 unreviewed download through a shell. Managed containers use the slim path in
 `hack-remote`; slim mode does not provision a full container runtime.
 
-## Native prerelease alongside stable
+## Prerelease channel alongside stable
 
 Inspect the actual installed channel schema and selected release's published
 asset inventory. The linked legacy v1/Python guide is not v2 standalone

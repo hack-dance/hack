@@ -3,8 +3,10 @@
 Start here: [1. Install](../install.md) · [2. First project](../getting-started.md) ·
 [3. Upgrade](../upgrade.md) · **4. Try native**.
 
-Native is an opt-in preview for Apple Silicon Macs. It runs services in Hack's
-Linux VM instead of Docker. Use a disposable project with synthetic data. Native
+Native is the default engine on Apple Silicon Macs when installed with Hack's
+bundled native runtime (Docker Compose stays the default on Linux and Intel
+macOS, and unsupported projects fall back to Compose before startup when Docker
+is reachable). It runs services in Hack's Linux VM instead of Docker. Native
 does not move Compose volumes or support every Compose feature. Read
 [the limits](limits.md) first.
 
@@ -28,14 +30,15 @@ stateDiagram-v2
 
 ## Prepare the runtime
 
-From your project, choose native and prepare the runtime bundled with your
-[standard Hack install](../install.md#turn-on-the-native-engine-preview).
+Prepare the native runtime bundled with your
+[standard Apple Silicon Hack install](../install.md#choose-the-engine):
 
 ```sh
-hack config set runtime.engine native
 hack native setup
 # Noninteractive downloads need explicit consent:
 hack native setup --accept-downloads --json
+# Optional: pin native explicitly (disables automatic pre-start Compose fallback)
+hack config set runtime.engine native
 ```
 
 Setup shows file sizes, download hosts, hashes and locations, then asks once for

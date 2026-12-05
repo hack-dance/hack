@@ -2,10 +2,11 @@
 
 Start here: [1. Install](install.md) → **2. First project**.
 
-You need Hack installed, `hack global install` run once on this machine, and
-Docker running. Hack runs your services with Docker Compose. Compose is the
-default backend everywhere; the native backend is a separate
-[preview for Apple Silicon](native/start.md).
+You need Hack installed and `hack global install` run once on this machine. On
+Apple Silicon macOS, the bundled [native engine](native/start.md) is the default
+(with pre-start fallback to Docker Compose for unsupported projects when Docker
+is reachable). On Linux, Intel macOS, or projects pinned to Compose, Docker must
+be running.
 
 ```mermaid
 ---

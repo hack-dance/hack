@@ -173,7 +173,16 @@ projection and retained literal build declarations that were saved. Compose,
 owned image admission and readiness checks still run, as do authored
 finite hooks. This avoids recreating healthy containers solely because of a new
 generation label. Changed inputs, stopped instances and explicit `restart` retain
-the new-generation path. Routed projects and file material remain outside this
+the new-generation path. On Apple Silicon hosts with the bundled native runtime
+installed, Compose launches admitted under default-native fallback,
+running-Compose protection or a temporary `HACK_RUNTIME_BACKEND=compose`
+override also mint a fresh generation on consecutive `up` calls so daemon
+verification and recovery stay bound to each dispatch; ordinary Compose defaults
+(`unsupported_platform`, `bundled_native_missing`) and configured
+`runtime.engine = "compose"` retain generation reuse (reused-generation launches
+cannot distinguish a same-endpoint daemon swap that happens strictly inside a
+no-op `compose up` and reverts before readiness, though post-probe-timeout
+recovery still refuses reused generations). Routed projects and file material remain outside this
 reuse slice. A file-enabled `up` acquires a fresh private snapshot even when the
 authored declarations are unchanged; file bytes may have changed independently
 of the authored input revision. Its previous material retires only after the

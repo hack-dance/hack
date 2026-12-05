@@ -196,6 +196,10 @@ if (args[0] === "compose" || ["rm", "stop", "start", "create", "remove"].include
   writeFileSync(root + "/engine-effect", "unexpected engine effect"); process.exit(98);
 }
 const format = args[args.indexOf("--format") + 1] ?? "";
+if (args[0] === "info" && args[2] === "{{.ID}}") {
+  console.log(binding.engineId);
+  process.exit(0);
+}
 if (args[0] === "info") {
   const counter = root + "/info-count";
   const count = existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0;

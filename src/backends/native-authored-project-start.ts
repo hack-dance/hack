@@ -348,7 +348,7 @@ function routeSource(
  * cannot be released refuses this start before anything of it exists; its
  * record stays, so the release is tried again. The runtime keeps the removed
  * run's journal, the proof a release needs, for as long as the shared owner
- * keeps the lease (`https_lease_outstanding` in the native history).
+ * keeps the lease (`https_lease_hold` in the native history).
  */
 export async function releasePendingRouteLeases(opts: {
   readonly runtime: NativeRuntimeSelection;

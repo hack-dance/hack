@@ -2688,6 +2688,21 @@ async function composeBackendPrerequisitesMet(
 }
 
 /** Dispatch native authored inputs before any legacy context or registry mutation. */
+/**
+ * `hack restart <service>` on a native-format project (HACK-2927): it
+ * restarts the whole project only, on either backend, so a named service is
+ * refused with a sentence that says so before any input or runtime work.
+ */
+export const NATIVE_TARGETED_RESTART_MESSAGE =
+  "hack restart <service> restarts one service, which a native-format project does not support yet. Run hack restart to restart the whole project.";
+
+export function nativeTargetedRestartRefusal(): HackCliError {
+  return new HackCliError({
+    code: "E_NATIVE_PROJECT_UNSUPPORTED",
+    message: NATIVE_TARGETED_RESTART_MESSAGE,
+  });
+}
+
 export async function tryNativeComposeCommand(
   input: NativeComposeCommandOptions
 ): Promise<number | null> {
@@ -2715,6 +2730,9 @@ async function dispatchNativeComposeCommand(
   const selected = await selectNativeComposeProject(options);
   if (!selected) {
     return null;
+  }
+  if (options.operation === "restart" && options.services?.length) {
+    throw nativeTargetedRestartRefusal();
   }
   const composeBackend = isComposeBackend();
   const warnLocalDirectories = async () => {

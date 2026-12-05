@@ -623,3 +623,34 @@ fn switching_native_file_after_selection_refuses_before_private_preparation() {
     fs::rename(&config, fixture.marker()).unwrap();
     selection_refused(selected.prepare(&fixture.candidate, &native::ManagedValues::new()));
 }
+
+#[test]
+fn identical_rewrite_of_authored_and_local_files_keeps_the_live_read_pin() {
+    let fixture = Fixture::new();
+    let local = fixture.project.join(".hack/hack.local.json");
+    fs::write(&local, "{\"schema_version\":1}").unwrap();
+    let selected = select(&fixture.candidate, fixture.options()).unwrap();
+    let pin = selected.read_pin();
+    pin.verify(&fixture.candidate).unwrap();
+    // An editor's rename-over save of the same bytes: new inode and times.
+    for path in [fixture.marker(), local.clone()] {
+        let bytes = fs::read(&path).unwrap();
+        let staged = path.with_extension("saving");
+        fs::write(&staged, &bytes).unwrap();
+        fs::rename(&staged, &path).unwrap();
+    }
+    pin.verify(&fixture.candidate).unwrap();
+    // Changed bytes in either file still refuse.
+    fs::write(
+        &local,
+        "{\"schema_version\":1,\"environment\":{\"default_overlay\":null}}",
+    )
+    .unwrap();
+    selection_refused(pin.verify(&fixture.candidate));
+    fs::write(&local, "{\"schema_version\":1}").unwrap();
+    pin.verify(&fixture.candidate).unwrap();
+    let mut value = basic();
+    value["services"]["web"]["command"] = json!({"exec":["/bin/false"]});
+    fixture.write_project(value);
+    selection_refused(pin.verify(&fixture.candidate));
+}

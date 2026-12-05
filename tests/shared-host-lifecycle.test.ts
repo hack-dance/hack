@@ -21,6 +21,7 @@ import {
   isSharedHostProcessRunning,
   parseSharedHostClaim,
   releaseSharedHostHelper,
+  SHARED_HOST_CENSUS_TIMEOUT_MS,
   SHARED_HOST_KILL_CONFIRM_MS,
   type SharedHostEvent,
   type SharedHostHelperSpec,
@@ -65,16 +66,20 @@ afterEach(async () => {
       owned.push({ pid: claim.pid, birth: claim.birth });
     }
   }
-  const census = await readProcessIdentities();
+  // Cleanup tolerates a failed census rather than masking the test's result.
+  const rows = await readProcessIdentities({
+    timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+  });
   for (const identity of owned) {
     if (
-      census.some(
+      rows.some(
         (row) => row.pid === identity.pid && row.birth === identity.birth
       )
     ) {
       await signalVerifiedProcessTree(
-        selectProcessTree(census, identity.pid),
-        "SIGKILL"
+        selectProcessTree(rows, identity.pid),
+        "SIGKILL",
+        { censusTimeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS }
       );
     }
   }
@@ -82,6 +87,21 @@ afterEach(async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+/**
+ * The test's own process census, with the product's shared host hang guard.
+ * It throws instead of returning `[]` when `ps` failed, so a blind census can
+ * never pass as "that process is gone".
+ */
+async function census() {
+  const rows = await readProcessIdentities({
+    timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+  });
+  if (!rows.some((row) => row.pid === process.pid)) {
+    throw new Error("process census failed");
+  }
+  return rows;
+}
 
 function childEnv(home: string): Record<string, string> {
   return { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home };
@@ -277,9 +297,7 @@ async function starterResult(starter: ReturnType<typeof startStarter>) {
 }
 
 async function identityOf(pid: number) {
-  const row = (await readProcessIdentities()).find(
-    (entry) => entry.pid === pid
-  );
+  const row = (await census()).find((entry) => entry.pid === pid);
   return row ? { pid: row.pid, birth: row.birth } : null;
 }
 
@@ -289,12 +307,12 @@ async function identityOf(pid: number) {
  * by init or a subreaper, which may lag behind the stop that observed its exit.
  */
 async function isAlive(identity: { pid: number; birth: string }) {
-  return isSharedHostProcessRunning(await readProcessIdentities(), identity);
+  return isSharedHostProcessRunning(await census(), identity);
 }
 
 /** Whether the exact process is still in the census at all, zombie or not. */
 async function isPresent(identity: { pid: number; birth: string }) {
-  return (await readProcessIdentities()).some(
+  return (await census()).some(
     (row) => row.pid === identity.pid && row.birth === identity.birth
   );
 }
@@ -894,7 +912,7 @@ test(
     const result = await ensureSharedHostHelper({ spec, holder: "branch-a" });
     expect(result).toMatchObject({ state: "ready", ownership: "owned" });
     const owned = await trackClaimedHelper(spec);
-    const grandchildRow = (await readProcessIdentities()).find(
+    const grandchildRow = (await census()).find(
       (row) => row.parentPid === owned.pid
     );
     expect(grandchildRow).toBeDefined();
@@ -1363,6 +1381,44 @@ test(
   TIMEOUT
 );
 
+test(
+  "a census slower than two seconds, as on a loaded host, still stops the owned helper",
+  async () => {
+    // A busy machine gives `ps` a small share of the CPU. A census that takes
+    // longer than the process-tree default guard must still be usable, not
+    // read as `census-unavailable`.
+    const root = await scratch();
+    const spec = specFor({ root, port: freePort() });
+    expect(
+      await ensureSharedHostHelper({ spec, holder: "branch-a" })
+    ).toMatchObject({ state: "ready", ownership: "owned" });
+    const owned = await trackClaimedHelper(spec);
+    const realPs = Bun.which("ps");
+    expect(realPs).not.toBeNull();
+    const bin = join(root, "bin");
+    const slowOnce = join(root, "slow-census-used");
+    await mkdir(bin);
+    await writeFile(
+      join(bin, "ps"),
+      `#!/bin/sh\nif [ ! -e '${slowOnce}' ]; then : > '${slowOnce}'; sleep 2.5; fi\nexec '${realPs}' "$@"\n`,
+      { mode: 0o755 }
+    );
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}:${savedPath ?? "/usr/bin:/bin"}`;
+    try {
+      expect(
+        await releaseSharedHostHelper({ spec, holder: "branch-a" })
+      ).toEqual({ state: "stopped" });
+    } finally {
+      restoreEnv("PATH", savedPath);
+    }
+    expect(await Bun.file(slowOnce).exists()).toBe(true);
+    expect(await isAlive(owned)).toBe(false);
+    expect(await readClaim(spec)).toBeNull();
+  },
+  TIMEOUT
+);
+
 /** Mirrors `SLOW_TERM_MS` in fixtures/shared-host-helper.ts. */
 const SLOW_TERM_MS = 600;
 
@@ -1787,7 +1843,7 @@ test(
       expect(await readClaim(spec)).toBeNull();
       // The helper really is an unreaped zombie, so this run exercised the
       // zombie path rather than an ordinary reaped exit.
-      const row = (await readProcessIdentities()).find(
+      const row = (await census()).find(
         (entry) => entry.pid === owned.pid && entry.birth === owned.birth
       );
       expect(row).toMatchObject({ parentPid: starter.proc.pid, zombie: true });
@@ -1809,7 +1865,7 @@ test(
     const root = await scratch();
     const spec = specFor({ root, port: freePort() });
     const children = async () =>
-      (await readProcessIdentities())
+      (await census())
         .filter((row) => row.parentPid === process.pid)
         .map((row) => ({ pid: row.pid, birth: row.birth }));
     const before = new Set((await children()).map((row) => row.pid));

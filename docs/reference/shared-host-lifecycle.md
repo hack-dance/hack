@@ -94,6 +94,12 @@ checkout.
 - A census that did not observe the calling process (for example `ps` failed) fails
   closed with `census-unavailable`. An empty census never reads as "every claimed
   process is gone".
+- Each census, including the one that re-checks births before a signal, may run
+  for up to `SHARED_HOST_CENSUS_TIMEOUT_MS` (10 s) before `ps` is killed and the
+  census counts as failed. `ps` usually answers in well under 100 ms, but a loaded
+  host gives it little CPU: at a load average of 250-290 on an 18-core Mac, some
+  censuses took longer than 2 s. The guard is a hang limit, not a latency target,
+  so one census can overrun a start deadline or a stop wait by up to that much.
 
 ## Start (`ensureSharedHostHelper`)
 
@@ -264,6 +270,7 @@ pass is a receipt only once that hosted job has run it.
 | lost parent after ready | The helper stays claimed; another client reuses it; the release by both holders stops it. |
 | owned descendants | Release stops the helper and its grandchild; a bystander survives. |
 | SIGTERM ignored | Release escalates to SIGKILL after the grace period: `stopped`. |
+| slow census | The first `ps` of a release takes 2.5 s (longer than the 2 s process-tree default): release still returns `stopped`, not `census-unavailable`. |
 | SIGTERM ignored briefly | A helper that keeps running for 600 ms after TERM, with a 10 s grace: release returns `stopped` only after the helper exits through its own TERM path. No KILL is sent, and the helper is no longer running when release returns. |
 | exit observed by census | Simulated census: the helper keeps running for three polls after TERM and then shows as a zombie. Release waits for the fourth poll, sends no KILL, and reports `stopped`. |
 | running PID with a new birth | Simulated census: after TERM the PID keeps running with another birth time (`lstart` drift). Release passes the member to the KILL step, waits the whole `SHARED_HOST_KILL_CONFIRM_MS`, then reports `stop-unconfirmed` and keeps the claim. The simulated signal boundary records the KILL request. In production the KILL step re-checks each birth time, so no signal reaches that PID. |

@@ -1537,7 +1537,7 @@ for (const [route, invalidMarkdown, expectedError] of [
 // supported commands remain accepted even when another token on the page is marked unsupported
 // (e.g. `hack mcp install` on Integrations, `hack help` on CLI, `hackdance/hack:slim` on Env),
 // unsupported wording inside code/HTML comments does not taint a supported token,
-// and Codex cloud limitations described in prose without naming `hack up` pass.
+// and prose limitations pass without naming an unsupported token in backticks.
 assertLlmsDescriptionMatchesPage({
   version: "v5",
   slug: "core",
@@ -1562,12 +1562,18 @@ assertLlmsDescriptionMatchesPage({
   description: "Use `hackdance/hack:slim` in managed containers.",
   pageText: markdownContents.get("/docs/v5/env.md") ?? "",
 });
+const unsupportedCommandPage = [
+  "# Example cloud environment",
+  "",
+  "Without a reachable Docker Engine, the Compose runtime is unavailable and `hack up` is unsupported; use the env-only workflow.",
+].join("\n");
+
 assertLlmsDescriptionMatchesPage({
   version: "v5",
-  slug: "guides/cloud-codex",
+  slug: "example",
   description:
-    "Status and limitations for OpenAI Codex cloud (Compose runtime unsupported without Docker; unverified slim env-only workflow).",
-  pageText: markdownContents.get("/docs/v5/guides/cloud-codex.md") ?? "",
+    "Status and limitations for the cloud environment (Compose runtime unsupported without Docker; env-only workflow).",
+  pageText: unsupportedCommandPage,
 });
 assertLlmsDescriptionMatchesPage({
   version: "v5",
@@ -1707,17 +1713,17 @@ for (const badDesc of [
   },
   {
     version: "v5" as const,
-    slug: "guides/cloud-codex",
-    description: "Run `hack up` in OpenAI Codex cloud without Docker.",
-    route: "/docs/v5/guides/cloud-codex.md",
+    slug: "example",
+    description: "Run `hack up` in the cloud environment without Docker.",
+    pageText: unsupportedCommandPage,
     expectedError: /cites `hack up`, which the page marks as unsupported/,
   },
   {
     version: "v5" as const,
-    slug: "guides/cloud-codex",
+    slug: "example",
     description:
-      "OpenAI Codex cloud no longer says that `hack up` is unsupported.",
-    route: "/docs/v5/guides/cloud-codex.md",
+      "This cloud environment no longer says that `hack up` is unsupported.",
+    pageText: unsupportedCommandPage,
     expectedError: /cites `hack up`, which the page marks as unsupported/,
   },
   {
@@ -1735,10 +1741,13 @@ for (const badDesc of [
     expectedError: /cites `remotes`, which the page marks as unsupported/,
   },
 ]) {
-  const pageText = markdownContents.get(badDesc.route);
+  const pageText =
+    "pageText" in badDesc
+      ? badDesc.pageText
+      : markdownContents.get(badDesc.route);
   if (!pageText) {
     throw new Error(
-      `Inaccurate llms.txt negative control missing generated page: ${badDesc.route}`
+      `Inaccurate llms.txt negative control missing generated page: ${"route" in badDesc ? badDesc.route : badDesc.slug}`
     );
   }
   let caughtMessage: string | null = null;

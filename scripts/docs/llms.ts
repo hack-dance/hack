@@ -731,7 +731,7 @@ const sharedSlugDescriptions: Readonly<Record<string, string>> = {
   "guides/cloud-boat": "Use Hack inside boat.dev workspaces.",
   "guides/cloud-daytona": "Use Hack inside Daytona workspaces.",
   "guides/cloud-codex":
-    "Status and limitations for OpenAI Codex cloud (Compose runtime unsupported without Docker; unverified slim env-only workflow).",
+    "Use Hack in OpenAI Codex cloud (two-tier env-only and Docker-gated full-stack setup).",
   "guides/codex-managed-environments":
     "Run Hack in managed coding-agent containers and slim execution mode.",
 

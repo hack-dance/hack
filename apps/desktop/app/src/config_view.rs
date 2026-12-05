@@ -1131,6 +1131,26 @@ impl HackApp {
         cx.notify();
     }
 
+    /// Env › Review in Config: show Config for `root`, the checkout whose
+    /// draft Env just patched, even if Config last showed another.
+    pub(crate) fn review_config_draft(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.set_tab(TAB, cx);
+        if self.config.selection.root != root {
+            let choice = self
+                .config
+                .choices
+                .iter()
+                .find(|(_, choice)| choice.root == root)
+                .map(|(_, choice)| choice.clone())
+                .unwrap_or_else(|| Selection {
+                    root: root.to_path_buf(),
+                    ..self.config.selection.clone()
+                });
+            self.select_config_target(choice, cx);
+        }
+        cx.notify();
+    }
+
     fn select_config_target(&mut self, selection: Selection, cx: &mut Context<Self>) {
         if self.config.selection == selection || self.config.restarting {
             return;
@@ -3079,6 +3099,12 @@ impl HackApp {
         let Some(buffer) = pane.buffers.get_mut(file) else {
             return Err("Hack couldn't read hack.config.json. Nothing changed.".into());
         };
+        // A clean draft may be older than the file (Config stops watching
+        // off its tab): take the disk's version first. A dirty one keeps the
+        // user's edits and Config's outside-change handling.
+        if !buffer.is_dirty() {
+            let _ = buffer.check_disk();
+        }
         if buffer.read_only() || buffer.untrusted().is_some() {
             return Err(
                 "Hack can't change hack.config.json in this checkout. Nothing changed.".into(),
@@ -3125,6 +3151,11 @@ impl ConfigPane {
         self.file = file.to_path_buf();
         self.load = Load::Ready;
         self.refresh_issues();
+    }
+
+    /// Config shows this checkout.
+    pub(crate) fn set_root_for_test(&mut self, root: &Path) {
+        self.selection.root = root.to_path_buf();
     }
 
     /// A CLI check of the draft is queued or running.

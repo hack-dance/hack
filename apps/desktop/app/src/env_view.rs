@@ -31,15 +31,18 @@ pub(crate) struct Declare {
 }
 
 impl HackApp {
-    /// Declared by reads Config's draft of `hack.config.json` when Config
-    /// holds one, so a declaration just applied shows at once; otherwise
-    /// the file on disk.
+    /// Declared by reads Config's draft of `hack.config.json` when it has
+    /// unsaved edits, so a declaration just applied shows at once;
+    /// otherwise the file on disk.
     pub(crate) fn refresh_env_usage(&mut self, root: &std::path::Path) {
         let file = hack_desktop_core::env_usage::config_file(root);
         let draft = self.config_draft_text(&file).and_then(|(text, dirty)| {
             hack_desktop_core::env_usage::from_config_draft(root, &text).map(|usage| (usage, dirty))
         });
-        self.env_usage_draft = draft.as_ref().is_some_and(|(_, dirty)| *dirty);
+        // Only unsaved edits come from the draft; a clean draft may be older
+        // than the file, so the file is read instead.
+        let draft = draft.filter(|(_, dirty)| *dirty);
+        self.env_usage_draft = draft.is_some();
         self.env_usage = draft
             .map(|(usage, _)| usage)
             .or_else(|| hack_desktop_core::env_usage::read(root));
@@ -973,7 +976,9 @@ impl HackApp {
                             .cursor_pointer()
                             .child("Review in Config")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_tab(crate::config_view::TAB, cx);
+                                if let Some((root, _)) = this.selected_root() {
+                                    this.review_config_draft(&root, cx);
+                                }
                             })),
                     ),
             );
@@ -1493,8 +1498,8 @@ mod tests {
                         hack_desktop_core::config_edit::Format::Json,
                         text,
                     ));
-                a.refresh_env_usage(&root);
-                assert!(!a.env_usage_draft, "a clean draft reads like the file");
+                // The list as Env read it from the file.
+                a.env_usage = hack_desktop_core::env_usage::parse(".hack/hack.config.json", text);
                 a.set_declare_open("LOG_LEVEL", true, cx);
                 a.toggle_declare("web", cx);
                 a.apply_declare(cx);
@@ -1550,6 +1555,64 @@ mod tests {
                 );
                 assert!(a.config.check_pending(), "the CLI check is asked again");
                 a.live = false;
+            });
+        });
+    }
+
+    /// A clean draft Config opened earlier may be older than the file: Env
+    /// reads the file, and only unsaved edits come from the draft.
+    #[test]
+    fn a_clean_cached_draft_never_hides_the_file() {
+        let (mut cx, _window, app) = app_window();
+        let root = std::env::temp_dir().join(format!(
+            "env-declare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".hack")).unwrap();
+        let file = hack_desktop_core::env_usage::config_file(&root);
+        let old = "{\"schema_version\":1,\"services\":{\"api\":{}}}";
+        std::fs::write(
+            &file,
+            "{\"schema_version\":1,\"services\":{\"api\":{\"environment\":{\"LOG_LEVEL\":{\"env_ref\":\"LOG_LEVEL\"}}}}}",
+        )
+        .unwrap();
+        cx.update(|cx| {
+            app.update(cx, |a, _| {
+                a.config
+                    .insert_draft(hack_desktop_core::config_edit::Buffer::from_text(
+                        &file,
+                        hack_desktop_core::config_edit::Format::Json,
+                        old,
+                    ));
+                a.refresh_env_usage(&root);
+                assert!(!a.env_usage_draft);
+                assert_eq!(
+                    a.env_usage.as_ref().unwrap().takers("LOG_LEVEL"),
+                    ["api".to_owned()].into_iter().collect()
+                );
+            });
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Review in Config opens the checkout whose draft was patched, even
+    /// when Config last showed another.
+    #[test]
+    fn review_in_config_opens_the_patched_checkout() {
+        let (mut cx, _window, app) = app_window();
+        cx.update(|cx| {
+            app.update(cx, |a, cx| {
+                let (root, _) = a.selected_root().expect("fixture checkout");
+                a.config
+                    .show_file(&root.join("elsewhere/.hack/hack.config.json"));
+                a.config.set_root_for_test(&root.join("elsewhere"));
+                a.review_config_draft(&root, cx);
+                assert_eq!(a.tab, crate::config_view::TAB);
+                assert_eq!(a.config_root(), Some(root));
             });
         });
     }

@@ -172,7 +172,6 @@ const jsonForms = {
   unsupported: [
     ["down", "--json"],
     ["down", "--recover", "--json"],
-    ["restart", "--json"],
   ],
 } as const;
 
@@ -216,3 +215,16 @@ test.each(jsonForms.unsupported.map((args) => [args.join(" "), args] as const))(
   },
   45_000
 );
+
+// HACK-2927: `restart --json` is a supported form. On macOS it is a detached
+// restart through the launcher, so it passes the unsupported-form checks and
+// reaches the runtime, which `/bin/false` fails as an incomplete startup. Off
+// macOS the native engine itself is unavailable, so every native-engine
+// lifecycle form, this one included, refuses as unsupported.
+test("authored restart --json is supported: it reaches the runtime on macOS", async () => {
+  expect(await refusalCode(["restart", "--json"])).toBe(
+    process.platform === "darwin"
+      ? "E_STARTUP_INCOMPLETE"
+      : "E_NATIVE_PROJECT_UNSUPPORTED"
+  );
+}, 45_000);

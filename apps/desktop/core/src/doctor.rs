@@ -134,6 +134,7 @@ pub fn classify(id: &str) -> Option<(Area, Scope)> {
         | "lifecycle hygiene"
         | "compose networks"
         | "generated files"
+        | "native config"
         | "hack gitignore"
         | "worktree instances"
         | "sessions mux"

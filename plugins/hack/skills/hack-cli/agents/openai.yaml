@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack CLI"
+  short_description: "Run services, logs, URLs, and workspaces"
+  default_prompt: "Use $hack-cli to check this Hack project's status, start its services, and show its routed URLs."
+
+policy:
+  allow_implicit_invocation: true

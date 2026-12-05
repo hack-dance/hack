@@ -81,6 +81,7 @@ const PROJECT_AREAS = {
   project: "project_files",
   "sessions mux": "project_files",
   "generated files": "project_files",
+  "native config": "project_files",
   "hack gitignore": "project_files",
   "root-owned checkout files": "project_files",
   "runtime hygiene": "engine",

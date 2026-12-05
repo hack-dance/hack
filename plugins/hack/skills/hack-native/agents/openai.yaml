@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Native"
+  short_description: "Set up and recover Hack's native engine"
+  default_prompt: "Use $hack-native to check native engine readiness and run read-only preflight before changing this project's engine."
+
+policy:
+  allow_implicit_invocation: true

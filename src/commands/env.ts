@@ -3319,17 +3319,25 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
       const mirrored = (
         await readHackEnvRuntimeConfig({ projectDir: project.projectDir })
       ).storePlaintextInBackend;
-      const backendRead = contract.contract.vars.some(
-        (entry) =>
-          entry.key === key && (entry.source === "keychain" || mirrored)
-      );
+      // A contract that cannot be read says nothing about the variable, so
+      // it counts as one Hack may read from the keychain.
+      const backendRead =
+        contract.parseError !== undefined ||
+        contract.contract.vars.some(
+          (entry) =>
+            entry.key === key && (entry.source === "keychain" || mirrored)
+        );
       const unchecked =
         "Secret store not checked: keychain access is disabled by HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK";
       if (backendRead) {
         // Hack would read this variable from the keychain, so its value may
         // still be there and come back: not a successful unset.
+        const why =
+          contract.parseError === undefined
+            ? `Hack reads ${key} from the keychain in this project`
+            : `The env contract ${contract.path} cannot be read, so Hack cannot tell whether ${key} lives in the keychain`;
         logger.error({
-          message: `${fileOutcome} • ${unchecked}. Hack reads ${key} from the keychain in this project, so its value may still be there. Run this again with keychain access enabled.`,
+          message: `${fileOutcome} • ${unchecked}. ${why}, so its value may still be there. Run this again with keychain access enabled.`,
         });
         return 1;
       }

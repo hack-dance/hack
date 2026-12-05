@@ -128,6 +128,19 @@ test(
 );
 
 test(
+  "env unset is not a success when the contract cannot be read",
+  async () => {
+    await writeFile(join(project, ".hack", "hack.env.json"), "{ not json\n");
+    await writeFile(join(project, ".hack", ".env"), `UNKNOWN_KEY=${VALUE}\n`);
+    const unset = await hack(["env", "unset", "UNKNOWN_KEY"]);
+    expect(unset.code).toBe(1);
+    expect(unset.all).not.toContain("    at ");
+    expect(unset.all).not.toContain(VALUE);
+  },
+  TIMEOUT_MS
+);
+
+test(
   "env unset is not a success when plaintext is mirrored to the keychain",
   async () => {
     await writeFile(

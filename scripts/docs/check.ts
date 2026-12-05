@@ -260,6 +260,8 @@ for (const skill of [
   "hack-branches",
   "hack-env",
   "hack-diagnose",
+  "hack-config",
+  "hack-native",
   "hack-init",
   "hack-install",
   "hack-remote",

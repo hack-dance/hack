@@ -7,6 +7,7 @@ import { readProjectConfigInDirectory } from "../lib/project.ts";
 import {
   missingProjectEnvKeyHint,
   ProjectEnvKeyMissingError,
+  ProjectEnvSourceUnavailableError,
   resolveProjectEnvConfig,
   resolveProjectEnvSelection,
   selectProjectEnvValuesForExecutionTarget,
@@ -189,6 +190,15 @@ function composeFileRefused(): Error {
  * layer diagnostics may quote file contents.
  */
 function environmentRefused(error: unknown): Error {
+  if (error instanceof ProjectEnvSourceUnavailableError) {
+    // Already closed and value-free: variable names and providers, and what
+    // to do. Kept whole, as this boundary's own refusal, so it is not replaced
+    // by the generic one.
+    return new NativeProjectInputRefusal({
+      code: error.code,
+      message: error.message,
+    });
+  }
   if (error instanceof ProjectEnvKeyMissingError) {
     return refused(
       `Hack managed env has secret entries but the project env key is missing. ${missingProjectEnvKeyHint()}`,

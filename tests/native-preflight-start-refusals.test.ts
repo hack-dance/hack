@@ -145,7 +145,7 @@ test("file-local producers match preflight entries exactly and acquired producer
     sourceRange(
       sources.get("project/execution.rs") ?? "",
       "impl Graph {",
-      "fn inspect("
+      "fn record_observation<"
     ),
     sources.get("project/capabilities.rs") ?? "",
     sourceRange(

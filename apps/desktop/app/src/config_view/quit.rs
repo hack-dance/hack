@@ -22,7 +22,19 @@ use hack_desktop_ui::{
     tokens::{space, text},
 };
 
-use super::{CliState, ConfigPane, Load, PAIRED_W, TAB, muted};
+use super::{CliState, ConfigPane, Load, PAIRED_W, Selection, TAB, muted};
+
+/// Where a draft lives, so Save all can show it again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DraftOwner {
+    /// Machine › Global config.
+    Global,
+    /// A project's Config: the instance and the checkout it showed.
+    Project {
+        key: Option<InstanceKey>,
+        selection: Selection,
+    },
+}
 use crate::{doctor_view::Pane, view::HackApp};
 
 /// How often Save all looks at the open file.
@@ -87,13 +99,16 @@ impl HackApp {
         files
     }
 
-    /// Remember which pane, and which instance, a draft belongs to, so Save
-    /// all can show it again. `None` is the global file.
+    /// Remember which pane, instance and checkout a draft belongs to, so
+    /// Save all can show it again.
     pub(super) fn note_draft_owner(&mut self, file: &Path) {
         let owner = if self.config.global {
-            None
+            DraftOwner::Global
         } else {
-            self.config.project.clone()
+            DraftOwner::Project {
+                key: self.config.project.clone(),
+                selection: self.config.selection.clone(),
+            }
         };
         self.draft_owners.insert(file.to_path_buf(), owner);
     }
@@ -222,20 +237,27 @@ impl HackApp {
     /// the Config tab. Its draft is kept by path, so it opens as it was.
     fn show_draft(&mut self, file: &Path, cx: &mut Context<Self>) {
         match self.draft_owners.get(file).cloned() {
-            Some(None) => {
+            Some(DraftOwner::Global) => {
                 self.pane = Pane::Configuration;
                 self.settle_config_pane(cx);
             }
-            Some(Some(key)) => {
+            Some(DraftOwner::Project { key, selection }) => {
                 if self.pane != Pane::Project {
                     self.pane = Pane::Project;
                     self.settle_config_pane(cx);
                 }
-                if self.model.selected_key().as_ref() != Some(&key) {
+                if let Some(key) = key
+                    && self.model.selected_key().as_ref() != Some(&key)
+                {
                     self.select_instance(key, cx);
                 }
                 self.set_tab(TAB, cx);
                 self.sync_config_tab(cx);
+                // An instance can show several checkouts (Viewing as): open
+                // the one this draft belongs to.
+                if self.config.selection.root != selection.root {
+                    self.select_config_target(selection, cx);
+                }
             }
             // Not known: Save all can't show it, so it stops there.
             None => {}
@@ -357,9 +379,9 @@ impl HackApp {
     /// "Global config", or the project (and branch) the draft belongs to.
     fn draft_label(&self, file: &Path) -> SharedString {
         match self.draft_owners.get(file) {
-            Some(None) => "Global config".into(),
-            Some(Some(key)) => instance_label(key).into(),
-            None => "Config".into(),
+            Some(DraftOwner::Global) => "Global config".into(),
+            Some(DraftOwner::Project { key: Some(key), .. }) => instance_label(key).into(),
+            _ => "Config".into(),
         }
     }
 }
@@ -586,6 +608,27 @@ mod tests {
             });
             assert!(is_open(&mut cx, handle));
             std::fs::remove_dir_all(root).unwrap();
+        }
+
+        /// Two checkouts of one instance (Viewing as): Save all opens the
+        /// checkout the draft came from, not the one on screen.
+        #[test]
+        fn save_all_opens_the_drafts_own_checkout() {
+            let root = checkout();
+            let other = checkout();
+            let (mut cx, _handle, app) = open(&root, false);
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    app.config.selection = Selection {
+                        root: other.clone(),
+                        ..Selection::default()
+                    };
+                    app.show_draft(&config_path(&root), cx);
+                    assert_eq!(app.config.selection.root, root);
+                });
+            });
+            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_dir_all(other).unwrap();
         }
 
         #[test]

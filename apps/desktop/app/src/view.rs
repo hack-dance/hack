@@ -154,7 +154,8 @@ pub struct HackApp {
     pub(crate) quit_task: Option<Task<()>>,
     /// Which pane and instance each Config draft belongs to (`None`: the
     /// global file), so Save all can show it again.
-    pub(crate) draft_owners: std::collections::HashMap<std::path::PathBuf, Option<InstanceKey>>,
+    pub(crate) draft_owners:
+        std::collections::HashMap<std::path::PathBuf, crate::config_view::DraftOwner>,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     /// The sidebar service row whose actions menu is open: instance and
     /// service, since several open copies can list the same service name.

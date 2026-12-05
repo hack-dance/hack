@@ -47,6 +47,7 @@ mod global;
 mod lifecycle;
 mod overview;
 mod quit;
+pub(crate) use quit::DraftOwner;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
 mod services;
@@ -90,7 +91,7 @@ pub(crate) enum Mode {
     Source,
 }
 
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Selection {
     cli: Option<PathBuf>,
     root: PathBuf,

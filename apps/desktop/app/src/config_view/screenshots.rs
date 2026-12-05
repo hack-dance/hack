@@ -329,7 +329,8 @@ fn setup(
                 app.parked_config
                     .buffers
                     .insert(global.to_path_buf(), other);
-                app.draft_owners.insert(global.to_path_buf(), None);
+                app.draft_owners
+                    .insert(global.to_path_buf(), super::DraftOwner::Global);
                 let files = app.dirty_drafts().len();
                 app.quit = hack_desktop_core::config_edit::quit::Flow::Asking {
                     intent: hack_desktop_core::config_edit::quit::Intent::Quit,

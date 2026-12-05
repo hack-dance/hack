@@ -513,9 +513,25 @@ export type SharedHostProcesses = {
   ) => Promise<void>;
 };
 
+/**
+ * The hang guard for each shared host census, including the one inside the
+ * signal boundary. `ps` usually answers in well under 100 ms, but on a loaded
+ * host it gets only a small share of the CPU: on an 18-core Mac at a load
+ * average of 250-290, 6 of 665 censuses outlived the 2 s process-tree default
+ * (p99 about 1.9 s). A census that is killed fails closed as
+ * `census-unavailable` (or sends no signal), so a guard that tight made a busy
+ * machine refuse to start or stop helpers. Each census can still overrun a
+ * start deadline or stop wait by up to this much.
+ */
+export const SHARED_HOST_CENSUS_TIMEOUT_MS = 10_000;
+
 const systemProcesses: SharedHostProcesses = {
-  census: readProcessIdentities,
-  signalTree: signalVerifiedProcessTree,
+  census: () =>
+    readProcessIdentities({ timeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS }),
+  signalTree: (tree, signal) =>
+    signalVerifiedProcessTree(tree, signal, {
+      censusTimeoutMs: SHARED_HOST_CENSUS_TIMEOUT_MS,
+    }),
 };
 
 /**

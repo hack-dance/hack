@@ -358,6 +358,7 @@ import {
   EMPTY_COMPOSE_ENV_REFERENCE_OVERRIDE,
   renderComposeEnvReferenceOverride,
 } from "../lib/compose-managed-env.ts";
+import { composeModelUsesOmittedValues } from "../lib/compose-omission-probe.ts";
 import {
   effectiveComposeProfiles,
   readComposeInterpolationEnv,
@@ -428,6 +429,12 @@ import {
 } from "../lib/docker-launch-identity.ts";
 import { parseDurationMs } from "../lib/duration.ts";
 import {
+  assertOmittedEncryptedNamesAreSafe,
+  type EncryptedEnvOmissionCommand,
+  encryptedEnvOmissionCommand,
+  withEncryptedEnvOmitted,
+} from "../lib/env-encrypted-omission.ts";
+import {
   isSlimExecutionMode,
   renderSlimModeUnavailableMessage,
 } from "../lib/execution-mode.ts";
@@ -495,6 +502,7 @@ import {
   resolveUseLoki,
   runLokiSnapshotWithFallback,
 } from "../lib/logs.ts";
+import { resolveLogsFollow } from "../lib/logs-follow.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
 import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
@@ -1095,13 +1103,19 @@ const optLogTimestamps = defineOption({
   description: "Include Engine timestamps in native followed logs",
 } as const);
 
+const optLogsFollow = defineOption({
+  ...optFollow,
+  description:
+    "Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given",
+} as const);
+
 const logsOptions = [
   optLogTimestamps,
   optPath,
   optProject,
   optBranch,
   optExpectComposeProject,
-  optFollow,
+  optLogsFollow,
   optNoFollow,
   optTail,
   optPretty,
@@ -1201,7 +1215,12 @@ const downSpec = defineCommand({
 
 export const downCommand = withHandler(
   downSpec,
-  withBackgroundSweep(withActivity("down", handleDown))
+  withBackgroundSweep(
+    withActivity("down", (input: Parameters<typeof handleDown>[0]) =>
+      // Stopping needs no secret values (HACK-2939).
+      withEncryptedEnvOmitted("down", () => handleDown(input))
+    )
+  )
 );
 
 const restartSpec = defineCommand({
@@ -1263,7 +1282,12 @@ const logsSpec = defineCommand({
   subcommands: [],
 } as const);
 
-export const logsCommand = withHandler(logsSpec, handleLogs);
+export const logsCommand = withHandler(
+  logsSpec,
+  (input: Parameters<typeof handleLogs>[0]) =>
+    // Reading logs needs no secret values (HACK-2939).
+    withEncryptedEnvOmitted("logs", () => handleLogs(input))
+);
 
 const openSpec = defineCommand({
   name: "open",
@@ -2270,12 +2294,31 @@ export async function resolveModernComposeEnvOverrides(opts: {
   /** See composeEnvPlainValues; absent means every added value is redacted. */
   readonly plainValues?: readonly string[];
 } | null> {
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames: opts.allServiceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
   });
+  if (modern && omission !== undefined) {
+    await assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+      modelCheck: () =>
+        composeModelUsesOmittedValues({
+          composeFile: opts.project.composeFile,
+          env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
+        }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
+    });
+  }
   // After a successful read, so a refusal stays one line.
   await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
   if (!modern) {
@@ -2405,6 +2448,24 @@ export async function resolveLifecycleEnvForProject(opts: {
   return (await resolveProjectExecutionEnv(opts)).lifecycleEnv;
 }
 
+/**
+ * Whether this read may leave encrypted values undecrypted (HACK-2939):
+ * inside `down` or `logs`, which pass no value to a new process. `down` still
+ * decrypts when the project has `down` lifecycle hooks, since those commands
+ * run with the project's env.
+ */
+async function encryptedEnvOmissionFor(
+  project: Awaited<ReturnType<typeof requireProjectContext>>
+): Promise<EncryptedEnvOmissionCommand | undefined> {
+  const command = encryptedEnvOmissionCommand();
+  if (command !== "down") {
+    return command;
+  }
+  const cfg = await readProjectConfig(project);
+  const down = cfg.lifecycle?.down;
+  return down?.before?.length || down?.after?.length ? undefined : command;
+}
+
 export async function resolveProjectExecutionEnv(opts: {
   readonly project: Awaited<ReturnType<typeof requireProjectContext>>;
   readonly projectName: string;
@@ -2427,12 +2488,31 @@ export async function resolveProjectExecutionEnv(opts: {
       serviceNames,
     });
   }
+  const omission = await encryptedEnvOmissionFor(opts.project);
   const modern = await resolveProjectEnvConfig({
     projectRoot: opts.project.projectRoot,
     projectDir: opts.project.projectDir,
     envName: opts.envName,
     serviceNames,
+    encrypted: omission === undefined ? "decrypt" : "omit-without-key",
   });
+  if (modern && omission !== undefined) {
+    await assertOmittedEncryptedNamesAreSafe({
+      command: omission,
+      omitted: modern.omittedEncrypted,
+      modelCheck: () =>
+        composeModelUsesOmittedValues({
+          composeFile: opts.project.composeFile,
+          env: modern.globalEnv,
+          omitted: modern.omittedEncrypted,
+        }),
+      composeInputsRedirected: ["COMPOSE_ENV_FILES", "COMPOSE_FILE"].some(
+        (name) =>
+          Boolean(modern.globalEnv[name]?.trim()) ||
+          Boolean(process.env[name]?.trim())
+      ),
+    });
+  }
   // After a successful read, so a refusal stays one line.
   if (!opts.readOnly) {
     await reportLooseEnvLayerModes({ projectDir: opts.project.projectDir });
@@ -5820,18 +5900,19 @@ export function initNextSteps(opts: {
   readonly autoCommand: string;
   readonly routing: string;
 } {
+  const command = opts.command ?? currentLauncherCommand;
   if (opts.backend === "native") {
-    const up = "HACK_NATIVE_SHARED_SOURCE=1 hack up";
+    const up = `HACK_NATIVE_SHARED_SOURCE=1 ${command(["up"])}`;
+    const open = command(["open"]);
     return {
       commands: [
         `${up}   (foreground; keep it running)`,
-        "hack open   (from another terminal)",
+        `${open}   (from another terminal)`,
       ],
-      autoCommand: `${up} (foreground; keep it running), then hack open from another terminal`,
-      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
+      autoCommand: `${up} (foreground; keep it running), then ${open} from another terminal`,
+      routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with ${command(["doctor"])} --browser-url https://${opts.devHost}.`,
     };
   }
-  const command = opts.command ?? currentLauncherCommand;
   return {
     commands: [command(["up"]), command(["open"])],
     autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,
@@ -16578,7 +16659,7 @@ async function handleNativeLogs({
   const service = args.positionals.service;
   const tail = args.options.tail ?? 200;
   assertNativeLogFlags(args.options);
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const scope = {
     projectRoot: project.projectRoot,
     projectDir: project.projectDir,
@@ -16740,7 +16821,7 @@ async function handleLogs({
         : parseCsvList(args.options.profile),
     service: args.positionals.service,
     json: args.options.json,
-    follow: !args.options.noFollow,
+    follow: resolveLogsFollow(args.options),
     tail: args.options.tail,
     since: args.options.since,
     timestamps: args.options.timestamps,
@@ -16766,7 +16847,7 @@ async function handleLogs({
     branchOption: args.options.branch,
     noticeToStderr: json,
   });
-  const follow = !args.options.noFollow;
+  const follow = resolveLogsFollow(args.options);
   const tail = args.options.tail ?? 200;
   const service = args.positionals.service;
   const native = resolveNativeRuntimeSelection();

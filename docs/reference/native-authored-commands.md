@@ -2,7 +2,7 @@
 
 An explicit `HACK_RUNTIME_BACKEND=native` selection delegates an authored
 `.hack/hack.project.json` project to the separate native foreground owner. The
-current command slice supports whole-project foreground or detached `up` and foreground `restart`,
+current command slice supports whole-project foreground or detached `up`, foreground `restart` and detached `restart --json`,
 owner-mediated `down` and explicit stored-generation `down --recover`, saved-run
 `ps`, live service `logs --follow`, finite `logs --no-follow`, terminal or finite service `exec` and one-off
 service `run` on macOS with an absolute `HACK_NATIVE_BINARY` and private canonical
@@ -51,8 +51,8 @@ source/storage intersections. Finite typed host lifecycle hooks use the supervis
 frontend owner described below. Unsupported intent must
 refuse before managed value resolution and provider work. Early typed input
 capability refusals retain `E_NATIVE_PROJECT_UNSUPPORTED` without exposing
-compiler diagnostics or creating native source/start/run authority. `--detach` and
-`--json` for `restart`, service subsets and unsupported lifecycle operations except
+compiler diagnostics or creating native source/start/run authority. `--detach` for
+`restart`, service subsets and unsupported lifecycle operations except
 owner-mediated `down` refuse before input acquisition. `--branch` supplies an explicit native namespace; its omission uses
 the canonical project namespace without inferring a Git branch. Profile and env
 selection keep their compiler contracts. `--env base` bypasses inherited overlays
@@ -86,7 +86,7 @@ path or project detail. The two refusal columns are separate, stable contracts:
 | `logs` | `logs SERVICE --follow` (the default), or `--no-follow`; `--tail` from 0 through 1000 with follow, 1 through 1000 with no-follow (default 200), plain or `--json`; `--since` and `--timestamps` with follow | Omitted or malformed service selection; out-of-range `--tail`; TTY-configured services in follow mode | More than one service; non-integer `--tail`; pretty format, `--until`, query filters and `--profile` (native logs refuse them for every project); `--env`, `--recover`, `--detach`, command and workdir options |
 | `exec` | `exec SERVICE -- COMMAND ARG...`; terminal input/output selects a TTY session, otherwise finite exec with closed stdin; optional absolute `--workdir` | Empty command or empty first argument, NUL bytes, more than 256 arguments, an argument over 16 KiB or 64 KiB in total, relative `--workdir`, `--profile`, `--env` | `--detach` (background commands do not run authored projects yet); `--json` (it requires `--detach`); service subsets, follow, tail and format options, `--recover` |
 | `run` | `run SERVICE -- COMMAND ARG...` through a ready foreground owner, closed stdin, no TTY, optional absolute `--workdir`; member must have no mounts | The `exec` refusals in this column; source, persistent-data or private-env mounts refuse before the one-off effect | The `exec` refusals in this column |
-| `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready | Service subsets, `--json`, `--target`, frontend recovery and other unsupported foreground options; missing or unproven stop prevents startup | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
+| `restart` | Whole-project proven stop followed by fresh foreground `up`; `--branch`, `--profile` and `--env` select the fresh generation. `--wait` is accepted and changes nothing, because the foreground restart already returns only at ready. `--json` restarts detached through the launcher and prints one JSON result | Service subsets, `--target`, frontend recovery and other unsupported foreground options; missing or unproven stop prevents startup | `--detach` (no backend accepts it); `--recover`; a malformed `--target` or frontend recovery value |
 
 Both backends remain experimental. This table records the refusal boundary of the
 current slices; it is not a parity claim against the Compose owner and does not
@@ -427,7 +427,9 @@ arrives after the proven stop and before the fresh start returns 130 with nothin
 restarted. Each half uses the configured `HACK_COMPOSE_STARTUP_TIMEOUT_MS` budget
 separately; neither renews the other.
 
-Service subsets, `--json`, `--target` and the frontend recovery options refuse
+`restart --json` runs the same stop and start as a detached restart through the
+launcher, as `up --detach --json` does, and reports one JSON lifecycle result
+(HACK-2927). Service subsets, `--target` and the frontend recovery options refuse
 with `E_NATIVE_PROJECT_UNSUPPORTED` before input acquisition or any stop request.
 `--detach` and malformed option values refuse earlier with `E_USAGE`, as on every
 backend. Portable stand-in controls cover the stop-then-start ordering,
@@ -561,15 +563,31 @@ not qualify a live provider or application log behavior.
 `exec SERVICE -- COMMAND ARG...` sends one command to an already running authored
 service through its authenticated foreground owner. Arguments are literal, including
 empty arguments, spaces and shell characters. `--workdir` selects an absolute guest
-directory; the service's existing environment and user remain in force. Without
+directory; the service's user and authored literals remain in force. Without
 terminal input and output, stdin is closed and no TTY is allocated. Env/profile overrides,
 multiple services and JSON formatting are unsupported. No shell is inserted.
+
+The command gets the same managed env as the service process: env-layer values,
+secrets and `env_ref` remaps for that service, resolved now with the env and
+profile selection the run started with, under the names startup delivers. Another
+service's values are never sent. The values travel only as the request's private
+stdin, through the owner to the service's env launcher, which reads them from that
+exec's own stdin; they never appear in arguments, logs, receipts or errors. The
+owner rechecks its selection before each Engine step until the values are
+released, so a selection that changes on the way never starts the command. A
+service without managed values, or a project without env layers, runs as before.
+A ready run whose project has env layers but whose selection is not recorded
+(startup records it after readiness) refuses with `E_LIFECYCLE_FAILED` before
+anything is sent; retry once startup finishes, or run `hack restart`.
+If the service started without the env launcher (its env changed after `up`), its
+launcher is from another Hack build, or its owner predates this delivery, the exec
+refuses before it runs and names `hack down`, then `hack up`.
 
 The owner verifies the admitted service, full resource ownership, guest boot, image,
 container start generation and current source/data bindings before each exec
 transport and after completion. The current input and hook permit remain pinned.
 A changed owner, member, source or container restart withholds the result. This does
-not start, restart or recover a project and does not acquire managed values.
+not start, restart or recover a project.
 
 One 30-second observation budget includes identity proofs and the Engine's existing
 single exec create, attached start and completion inspection. Known completion
@@ -587,8 +605,9 @@ installed native exec or live application behavior.
 
 When stdin and stdout are terminals and Hack is in the foreground, `hack exec SERVICE -- /bin/sh` opens a
 TTY session. `HACK_NO_INTERACTIVE=1` selects the finite path instead. The shell is
-explicit: Hack never inserts one. Authored commands inherit the service's startup
-environment. The authenticated owner checks the same service and generation,
+explicit: Hack never inserts one. Authored commands get the service's managed env
+as the finite exec does; the terminal child writes the values to the session's own
+stream before relaying the terminal, so the owner never receives them. The authenticated owner checks the same service and generation,
 creates and starts the exec, then hands its connected Engine stream to the native
 terminal child. The owner remains available for `down` and `restart`; no mutation
 lease is held during the session.

@@ -2,11 +2,6 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  type AuthoredForm,
-  supportedOnMacos,
-  unsupportedEverywhere,
-} from "./helpers/native-authored-platform.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
 
 /**
@@ -17,9 +12,14 @@ import { privateCliEnv } from "./helpers/private-cli-env.ts";
  *   shared option checks before the CLI knows the project is authored, with
  *   the same code image and Compose-file projects get;
  * - `E_NATIVE_PROJECT_UNSUPPORTED`: a well-formed command authored dispatch
- *   does not support yet. Off macOS that is every native-engine form, so each
- *   such row also names its options and is checked against macOS's form
- *   checks (tests/helpers/native-authored-platform.ts, HACK-2950).
+ *   does not support yet.
+ *
+ * HACK-2950: off macOS authored dispatch refuses every native-engine form as
+ * unsupported, so a host run alone cannot tell a form macOS refuses from one
+ * it supports (#1422 listed `restart --json` here). Every row therefore also
+ * runs in a child whose `process.platform` reads `darwin` (the shared
+ * tests/helpers/darwin-platform-preload.ts, passed with `--preload` to that
+ * child only), which ties the argv itself to its macOS outcome.
  *
  * Each row runs the source CLI with `--json` against an authored project whose
  * runtime is `/bin/false`, so no form may reach the runtime. The reference
@@ -69,10 +69,30 @@ afterAll(async () => {
 const PARSER_USAGE =
   /^ERROR: (Option\(s\) not valid for|Unexpected arguments)/m;
 
-/** The refusal code: the JSON error's code, or in text mode the printed one. */
-async function refusalCode(args: readonly string[]): Promise<unknown> {
+const DARWIN_PRELOAD = resolve(
+  import.meta.dir,
+  "helpers/darwin-platform-preload.ts"
+);
+
+/** The platforms each row runs on: this host, and macOS's dispatch branches. */
+const PLATFORMS = ["host", "darwin"] as const;
+type Platform = (typeof PLATFORMS)[number];
+
+/**
+ * The refusal code: the JSON error's code, or in text mode the printed one.
+ * With `darwin`, the child preloads the platform override before the CLI.
+ */
+async function refusalCode(
+  args: readonly string[],
+  platform: Platform = "host"
+): Promise<unknown> {
   const child = Bun.spawn(
-    [process.execPath, resolve(import.meta.dir, "../index.ts"), ...args],
+    [
+      process.execPath,
+      ...(platform === "darwin" ? ["--preload", DARWIN_PRELOAD] : []),
+      resolve(import.meta.dir, "../index.ts"),
+      ...args,
+    ],
     {
       cwd: project,
       env: cliEnv(),
@@ -151,120 +171,35 @@ const usage: readonly (readonly string[])[] = [
   ["restart", "--recover"],
 ];
 
-/**
- * HACK-2950: each unsupported row names the options its argv reaches authored
- * dispatch with, as run here (with `--json` where `withJson` adds it).
- * `unsupportedEverywhere` checks that macOS's form checks refuse it too: off
- * macOS every authored native-engine form refuses as unsupported, so this
- * table alone would pass on Linux for a form macOS supports. Such a form gets
- * its own case below through `supportedOnMacos`.
- */
-type UnsupportedRow = {
-  readonly args: readonly string[];
-  readonly form: AuthoredForm;
-};
-const OPTION_ONLY = { unsupportedOptions: true } as const;
-const LOGS_JSON = { operation: "logs", json: true, logFormat: "json" } as const;
-const unsupported: readonly UnsupportedRow[] = [
+const unsupported: readonly (readonly string[])[] = [
   // `up SERVICE` passes native setup inspection first, which `/bin/false`
   // cannot answer; tests/native-up-already-running-authored-cli.test.ts pins it.
-  {
-    args: ["down", "--profile", "jobs"],
-    form: { operation: "down", profiles: ["jobs"], json: true },
-  },
-  {
-    args: ["down", "--env", "staging"],
-    form: { operation: "down", overlay: "staging", json: true },
-  },
-  {
-    args: ["down", "--remove-data"],
-    form: { operation: "down", ...OPTION_ONLY, json: true },
-  },
-  {
-    args: ["down", "--prune-caches"],
-    form: { operation: "down", ...OPTION_ONLY, json: true },
-  },
-  {
-    args: ["down", "--yes"],
-    form: { operation: "down", ...OPTION_ONLY, json: true },
-  },
-  {
-    args: ["down", "--target", "local"],
-    form: { operation: "down", ...OPTION_ONLY, json: true },
-  },
-  {
-    args: ["down", "--recover", "--profile", "jobs"],
-    form: { operation: "down", recover: true, profiles: ["jobs"], json: true },
-  },
-  {
-    args: ["down", "--recover", "--env", "staging"],
-    form: { operation: "down", recover: true, overlay: "staging", json: true },
-  },
-  {
-    args: ["ps", "--profile", "jobs"],
-    form: { operation: "ps", profiles: ["jobs"], json: true },
-  },
-  { args: ["logs"], form: LOGS_JSON },
-  {
-    args: ["logs", "web", "--tail", "5000"],
-    form: { ...LOGS_JSON, service: "web", tail: 5000 },
-  },
-  {
-    args: ["exec", "web", "--profile", "jobs", "--", "true"],
-    form: {
-      operation: "exec",
-      service: "web",
-      command: ["true"],
-      profiles: ["jobs"],
-    },
-  },
-  {
-    args: ["exec", "web", "--env", "staging", "--", "true"],
-    form: {
-      operation: "exec",
-      service: "web",
-      command: ["true"],
-      overlay: "staging",
-    },
-  },
-  {
-    args: ["exec", "web", "--workdir", "relative", "--", "true"],
-    form: {
-      operation: "exec",
-      service: "web",
-      command: ["true"],
-      workdir: "relative",
-    },
-  },
-  {
-    args: ["run", "web", "--env", "staging", "--", "true"],
-    form: {
-      operation: "run",
-      service: "web",
-      command: ["true"],
-      overlay: "staging",
-    },
-  },
-  {
-    args: ["restart", "web"],
-    form: { operation: "restart", services: ["web"], json: true },
-  },
-  {
-    args: ["restart", "--target", "local"],
-    form: { operation: "restart", ...OPTION_ONLY, json: true },
-  },
+  ["down", "--profile", "jobs"],
+  ["down", "--env", "staging"],
+  ["down", "--remove-data"],
+  ["down", "--prune-caches"],
+  ["down", "--yes"],
+  ["down", "--target", "local"],
+  ["down", "--recover", "--profile", "jobs"],
+  ["down", "--recover", "--env", "staging"],
+  ["ps", "--profile", "jobs"],
+  ["logs"],
+  ["logs", "web", "--tail", "5000"],
+  ["exec", "web", "--profile", "jobs", "--", "true"],
+  ["exec", "web", "--env", "staging", "--", "true"],
+  ["exec", "web", "--workdir", "relative", "--", "true"],
+  ["run", "web", "--env", "staging", "--", "true"],
+  ["restart", "web"],
+  ["restart", "--target", "local"],
 ];
 
 // Forms whose own `--json` is the refused option.
 const jsonForms = {
   usage: [["exec", "web", "--json", "--", "true"]],
   unsupported: [
-    { args: ["down", "--json"], form: { operation: "down", json: true } },
-    {
-      args: ["down", "--recover", "--json"],
-      form: { operation: "down", recover: true, json: true },
-    },
-  ] satisfies readonly UnsupportedRow[],
+    ["down", "--json"],
+    ["down", "--recover", "--json"],
+  ],
 } as const;
 
 /** `--json`, except for exec and run, where `--json` is itself a refused option. */
@@ -274,36 +209,45 @@ function withJson(args: readonly string[]): string[] {
     : [...args, "--json"];
 }
 
-test.each(usage.map((args) => [args.join(" "), args] as const))(
-  "authored %s refuses with E_USAGE, as on every native project",
-  async (_name, args) => {
-    expect(await refusalCode(withJson(args))).toBe("E_USAGE");
+/** Every row, named, on each platform. */
+function cases(rows: readonly (readonly string[])[]) {
+  return rows.flatMap((args) =>
+    PLATFORMS.map((platform) => [args.join(" "), platform, args] as const)
+  );
+}
+
+test.each(cases(usage))(
+  "authored %s refuses with E_USAGE on %s, as on every native project",
+  async (_name, platform, args) => {
+    expect(await refusalCode(withJson(args), platform)).toBe("E_USAGE");
   },
   45_000
 );
 
-test.each(unsupported.map((row) => [row.args.join(" "), row] as const))(
-  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on every platform",
-  async (_name, { args, form }) => {
-    expect(await refusalCode(withJson(args))).toBe(unsupportedEverywhere(form));
+test.each(cases(unsupported))(
+  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on %s",
+  async (_name, platform, args) => {
+    expect(await refusalCode(withJson(args), platform)).toBe(
+      "E_NATIVE_PROJECT_UNSUPPORTED"
+    );
   },
   45_000
 );
 
-test.each(jsonForms.usage.map((args) => [args.join(" "), args] as const))(
-  "authored %s refuses with E_USAGE: --json requires --detach",
-  async (_name, args) => {
-    expect(await refusalCode(args)).toBe("E_USAGE");
+test.each(cases(jsonForms.usage))(
+  "authored %s refuses with E_USAGE on %s: --json requires --detach",
+  async (_name, platform, args) => {
+    expect(await refusalCode(args, platform)).toBe("E_USAGE");
   },
   45_000
 );
 
-test.each(
-  jsonForms.unsupported.map((row) => [row.args.join(" "), row] as const)
-)(
-  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on every platform",
-  async (_name, { args, form }) => {
-    expect(await refusalCode(args)).toBe(unsupportedEverywhere(form));
+test.each(cases(jsonForms.unsupported))(
+  "authored %s refuses with E_NATIVE_PROJECT_UNSUPPORTED on %s",
+  async (_name, platform, args) => {
+    expect(await refusalCode(args, platform)).toBe(
+      "E_NATIVE_PROJECT_UNSUPPORTED"
+    );
   },
   45_000
 );
@@ -313,11 +257,13 @@ test.each(
 // fixture (no saved generation, `/bin/false` runtime) ends as an incomplete
 // startup. Off macOS the platform gate refuses every native-engine form, this
 // one included, as unsupported (HACK-2950: #1422 listed it in the table above).
-test("authored restart --json is supported: it dispatches to the detached restart on macOS", async () => {
-  expect(await refusalCode(["restart", "--json"])).toBe(
-    supportedOnMacos(
-      { operation: "restart", json: true },
-      { darwin: "E_STARTUP_INCOMPLETE" }
-    )
+// The darwin child fakes only the platform check, so on this host it pins that
+// the argv passes macOS's form checks and reaches the detached restart.
+test.each(
+  PLATFORMS
+)("authored restart --json is supported: on %s it gives macOS's detached-restart outcome", async (platform) => {
+  const darwin = platform === "darwin" || process.platform === "darwin";
+  expect(await refusalCode(["restart", "--json"], platform)).toBe(
+    darwin ? "E_STARTUP_INCOMPLETE" : "E_NATIVE_PROJECT_UNSUPPORTED"
   );
 }, 45_000);

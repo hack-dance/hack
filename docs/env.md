@@ -1929,8 +1929,9 @@ list `.env` in `env_file`.
 
 With `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1` and the keychain as the secret store, a
 legacy `hack env unset KEY` still removes the key from `.hack/.env` and reports that the
-secret store was not checked. When the contract keeps that variable in the keychain, the
-command exits 1, because the secret itself may still be there.
+secret store was not checked. When Hack reads that variable from the keychain in this
+project (the contract declares it as a secret, or declares it at all while plaintext is
+mirrored to the backend), the command exits 1, because the value may still be there.
 
 Values migrated from `.hack/.env` live in the machine-local layer, and a later layer wins
 over a more specific scope in an earlier one. So to override a migrated key for one service,

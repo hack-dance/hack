@@ -121,8 +121,41 @@ test(
     const unset = await hack(["env", "unset", "KEPT_SECRET"]);
     expect(unset.code).toBe(1);
     expect(unset.all).toContain("Secret store not checked");
-    expect(unset.all).toContain("its secret may still be there");
+    expect(unset.all).toContain("its value may still be there");
     expect(unset.all).not.toContain("    at ");
+  },
+  TIMEOUT_MS
+);
+
+test(
+  "env unset is not a success when plaintext is mirrored to the keychain",
+  async () => {
+    await writeFile(
+      join(project, ".hack", "hack.config.json"),
+      `${JSON.stringify({
+        name: "legacyunread",
+        internal: { dns: false, tls: false },
+        controlPlane: {
+          secrets: { backend: "keychain", storePlaintextInBackend: true },
+        },
+      })}\n`
+    );
+    await writeFile(
+      join(project, ".hack", "hack.env.json"),
+      `${JSON.stringify({
+        version: 1,
+        vars: [{ key: "MIRRORED", source: "plain_env", required: false }],
+      })}\n`
+    );
+    await writeFile(join(project, ".hack", ".env"), `MIRRORED=${VALUE}\n`);
+    const unset = await hack(["env", "unset", "MIRRORED"]);
+    expect(unset.code).toBe(1);
+    expect(unset.all).toContain("its value may still be there");
+    expect(unset.all).not.toContain(VALUE);
+    // The file is still cleaned.
+    expect(
+      await readFile(join(project, ".hack", ".env"), "utf8")
+    ).not.toContain("MIRRORED");
   },
   TIMEOUT_MS
 );

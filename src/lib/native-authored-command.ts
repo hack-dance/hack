@@ -37,6 +37,7 @@ import {
 import {
   exitNativeAuthoredOwnerLost,
   exitNativeAuthoredPoolEnded,
+  NativeAuthoredEndedAfterReadyError,
   NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   releasePendingRouteLeases,
@@ -392,6 +393,24 @@ export function nativeAuthoredHttpsOwnerEndedExit(
   return 1;
 }
 
+/**
+ * HACK-2978: the exit of a foreground `up` or `restart` whose run failed after
+ * the project was reported ready, or undefined for any other failure. The
+ * project had started, so this is not a startup refusal: one line on stderr
+ * says what happened to the run and what to do, and the command exits 1. No
+ * coded error is thrown, so nothing else is printed.
+ */
+export function nativeAuthoredEndedAfterReadyExit(
+  error: unknown,
+  write: (line: string) => unknown = (line) => process.stderr.write(line)
+): number | undefined {
+  if (!(error instanceof NativeAuthoredEndedAfterReadyError)) {
+    return;
+  }
+  write(`${error.message}\n`);
+  return 1;
+}
+
 function startupFailure(error: unknown): number {
   // HACK-2972: a ready run stopped for a lost HTTPS owner is not a refusal.
   return nativeAuthoredHttpsOwnerEndedExit(error) ?? startupRefusal(error);
@@ -410,6 +429,11 @@ function startupRefusal(error: unknown): number {
       // Only `up` enters the phase (see `tryNativeAuthoredCommand`); this
       // only leaves it, so restart keeps its own unconfirmed-start report.
       nativeDetachedUpPrestart(false);
+    }
+    // After a canceled note: a Ctrl-C that stopped a ready run keeps its 130.
+    const endedAfterReady = nativeAuthoredEndedAfterReadyExit(error);
+    if (endedAfterReady !== undefined) {
+      return endedAfterReady;
     }
     if (nativeCodesReportRuntimeNotRunning(error)) {
       throw stoppedRuntimeStartup(error);

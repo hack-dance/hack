@@ -112,30 +112,68 @@ pub(super) fn select(
     ))
 }
 
-/// Whether the shared HTTPS owner of this home still keeps a lease file that
-/// names `run` (HACK-2908). A routed native-format run's lease is released
-/// only against this journal: the owner, and the archive of an earlier boot's
+/// Whether a shared HTTPS lease that names `run` is still unsettled in this
+/// home (HACK-2908). A routed native-format run's lease is settled only
+/// against this journal: the owner, and the archive of an earlier boot's
 /// owner, prove the run `removed` from it. A release that was refused is
 /// retried later, so the journal must outlive the lease; history pressure
-/// evicts another run instead. The owner's files are read without its locks:
-/// an entry that cannot be read as a lease names no run here, and a lease
-/// file that appears after this look belongs to a run that is not `removed`.
+/// evicts another run instead.
+///
+/// A lease is unsettled while the live owner keeps its file, and, once an
+/// earlier boot's owner was archived with it, until that lease has its own
+/// `complete` or `member` record (the archive's selected lease and every other
+/// lease of the same owner). The owner's files are read without its locks: an
+/// entry that cannot be read as a lease names no run here. A lease file is
+/// written at acquire, for a run the owner just saw ready; eviction needs the
+/// run removed, moved to the history and then outlived by a full history of
+/// other runs, so a lease file cannot appear for a journal chosen here.
 fn https_lease_outstanding(candidate: &Candidate, run: &str) -> Result<bool, CandidateError> {
-    let leases = candidate.checkout.join("native-https/shared-owner/leases");
-    let entries = match fs::read_dir(&leases) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(state::io(error)),
+    let storage = candidate.checkout.join("native-https");
+    let entries = |path: &Path| match fs::read_dir(path) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()).map_err(state::io))
+            .collect::<Result<Vec<_>, _>>(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(state::io(error)),
     };
-    for entry in entries {
-        let path = entry.map_err(state::io)?.path();
-        let named = fs::metadata(&path)
-            .ok()
-            .filter(|metadata| metadata.is_file() && metadata.len() <= 65_536)
-            .and_then(|_| fs::read(&path).ok())
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .is_some_and(|lease| lease["run"] == run);
-        if named {
+    let settled = |lease: &Value| {
+        let (Some(generation), Some(id)) =
+            (lease["ownerGeneration"].as_str(), lease["leaseId"].as_str())
+        else {
+            return false;
+        };
+        ["complete", "member"].iter().any(|kind| {
+            storage
+                .join(format!(
+                    "previous-boot-shared-owner-{generation}-{id}.{kind}.json"
+                ))
+                .is_file()
+        })
+    };
+    // Leases naming this run in one owner directory; `archived` owners count
+    // only the ones not yet settled.
+    let names = |owner: &Path, archived: bool| -> Result<bool, CandidateError> {
+        for path in entries(&owner.join("leases"))? {
+            let lease = fs::metadata(&path)
+                .ok()
+                .filter(|metadata| metadata.is_file() && metadata.len() <= 65_536)
+                .and_then(|_| fs::read(&path).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if lease.is_some_and(|lease| lease["run"] == run && !(archived && settled(&lease))) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    if names(&storage.join("shared-owner"), false)? {
+        return Ok(true);
+    }
+    for owner in entries(&storage)? {
+        let archived = owner
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("archived-previous-boot-shared-owner-"));
+        if archived && names(&owner, true)? {
             return Ok(true);
         }
     }
@@ -227,6 +265,41 @@ mod lease_tests {
         assert!(https_lease_outstanding(&candidate, &run).unwrap());
         assert!(https_lease_outstanding(&candidate, &other).unwrap());
         fs::remove_file(own).unwrap();
+        assert!(!https_lease_outstanding(&candidate, &run).unwrap());
+
+        // An earlier boot's owner archived with this run's lease still keeps
+        // the journal, until that lease has its own member or complete record.
+        let generation = "c".repeat(32);
+        let id = "d".repeat(32);
+        let storage = checkout.join("native-https");
+        let archived = storage
+            .join(format!(
+                "archived-previous-boot-shared-owner-{generation}-{}",
+                "e".repeat(32)
+            ))
+            .join("leases");
+        fs::create_dir_all(&archived).unwrap();
+        fs::write(
+            archived.join(format!("{id}.json")),
+            serde_json::json!({"version":1,"ownerGeneration":generation,"leaseId":id,"run":run})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(https_lease_outstanding(&candidate, &run).unwrap());
+        // Another lease's record does not settle this one.
+        fs::write(
+            storage.join(format!(
+                "previous-boot-shared-owner-{generation}-{}.complete.json",
+                "e".repeat(32)
+            )),
+            "{}",
+        )
+        .unwrap();
+        assert!(https_lease_outstanding(&candidate, &run).unwrap());
+        let member = storage.join(format!(
+            "previous-boot-shared-owner-{generation}-{id}.member.json"
+        ));
+        fs::write(&member, "{}").unwrap();
         assert!(!https_lease_outstanding(&candidate, &run).unwrap());
         fs::remove_dir_all(&checkout).unwrap();
     }

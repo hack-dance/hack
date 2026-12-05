@@ -247,6 +247,19 @@ impl HackApp {
             Some(DraftOwner::Global) => {
                 self.pane = Pane::Configuration;
                 self.settle_config_pane(cx);
+                // The draft may be another CLI's global file (the selected
+                // CLI changed since): show that draft, not a fresh read of
+                // the current CLI's file.
+                if self.config.global
+                    && self.config.file != file
+                    && self.config.buffers.contains_key(file)
+                {
+                    self.config.load_task = None;
+                    self.config.file = file.to_path_buf();
+                    self.config.load = Load::Ready;
+                    self.config.editor = None;
+                    self.config.refresh_issues();
+                }
             }
             Some(DraftOwner::Project { key, selection }) => {
                 if self.pane != Pane::Project {
@@ -695,6 +708,31 @@ mod tests {
                     app.config.file = compose;
                     app.show_draft(&config_path(&root), cx);
                     assert!(app.config.viewing.is_none());
+                });
+            });
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        /// A global draft from a CLI that is no longer selected: Save all
+        /// shows that draft rather than the current CLI's global file.
+        #[test]
+        fn save_all_reopens_an_earlier_clis_global_draft() {
+            let root = checkout();
+            let (mut cx, _handle, app) = open(&root, false);
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    let earlier = root.join("earlier-home/hack.config.json");
+                    let mut draft = Buffer::from_text(&earlier, Format::Json, "{}\n");
+                    draft.set_text("{ \"sessions\": { \"mux\": \"none\" } }\n");
+                    app.pane = Pane::Configuration;
+                    app.settle_config_pane(cx);
+                    app.config.buffers.insert(earlier.clone(), draft);
+                    app.draft_owners.insert(earlier.clone(), DraftOwner::Global);
+                    app.config.file = root.join("current-home/hack.config.json");
+                    app.show_draft(&earlier, cx);
+                    assert!(app.config.global);
+                    assert_eq!(app.config.file, earlier);
+                    assert!(app.config.load == Load::Ready);
                 });
             });
             std::fs::remove_dir_all(root).unwrap();

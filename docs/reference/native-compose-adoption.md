@@ -804,7 +804,8 @@ Adoption now accepts that one file at that one place:
   names no deadline of its own, and that clock used to be the 15-second
   default of a single check phase. A routed rollback repeats its ownership
   checks around every routing proof (about 1,500 engine reads for the
-  one-service test fixture), so on a real engine it ran out of time with
+  two-service test fixture then, about 740 since HACK-2981; see "Engine reads
+  in a routed adoption"), so on a real engine it ran out of time with
   nothing changed: `hack config adopt --rollback` failed with the caller
   deadline message or, when the clock ran out inside the routing proof, with
   the general "state is invalid, unsafe or changed" message. The clock is now
@@ -929,6 +930,102 @@ With current compiled artifacts, cached fixture images and an exclusively
 coordinated Docker lane, select it using the same prerequisites above and
 `--only=native-compose-adoption-routing-worktrees`. Its source and pure controls
 are separate from a completed live TLS/SQL run.
+
+### Engine reads in a routed adoption (HACK-2981)
+
+A routed command repeats its ownership reads around every routing proof, and
+each read is one Docker CLI call. Four changes lower the number of reads. None
+removes the proof next to an effect. The saved proof, the receipt and their
+versions are unchanged.
+
+1. **Rollback's stop proof before the handoff.** Rollback used to run the stop
+   proof by itself and then again inside the save that records the
+   `releasing` handoff. Only the staged receipt write lay between the two.
+   The save now carries the only one. When that proof refuses, the staged
+   write is removed, the receipt keeps its earlier content and no claim is
+   released. A retried handoff, whose receipt already says `releasing`, has
+   no such save and keeps its direct proof.
+2. **Rollback's later stop proofs.** The proof before the claim release and
+   the proof before the final receipt each enter with the closing observation
+   of the proof before them, as publication's proofs already entered with an
+   observation their caller held. Between two such proofs Hack commits its
+   own receipt and removes its own claim records. Neither changes a fact the
+   handed-over observation holds: the original resources and the runtime
+   configuration. Source, manifest, receipt, claims, stopped state and
+   routing are still read fresh inside each proof, and each proof still ends
+   with a complete fresh read that is compared with the saved binding.
+3. **Anchored ingress reads.** An ingress observation that is given an
+   earlier observation reads once and compares every field with it. Without
+   one it still reads twice and requires both reads to agree.
+4. **Folded creation times.** The proxy's and the ingress network's creation
+   times come from the inspect that returns their identity, not from a second
+   inspect by ID. A routing observation opens with two folded reads that must
+   agree and closes with one that is compared with them field by field,
+   creation times included.
+
+`hack up` and `hack down` keep both of their proofs, around the claim
+transition and before the receipt; only changes 3 and 4 reach them. The
+service state read stays a separate call from the binding read, so the stop
+read nearest each effect is unchanged.
+
+Docker reads per step of the two-service, one-route test fixture:
+
+| Step | Before | After |
+| --- | ---: | ---: |
+| Preparation | 627 | 459 |
+| Stop after preparation | 970 | 698 |
+| Publication | 718 | 518 |
+| Saved read | 91 | 67 |
+| Start | 970 | 698 |
+| Stop | 970 | 698 |
+| Rollback | 1,524 | 742 |
+
+`native-compose-adoption-routing-reads.test.ts` pins the "After" column as
+upper bounds: a new read fails there until its bound is raised in the same
+change.
+
+Docker reads and wall time per command of the `config-adopt-routed` Docker
+scenario on one private Linux engine:
+
+| Command | Reads before | Reads after | Time before | Time after |
+| --- | ---: | ---: | ---: | ---: |
+| `hack config adopt --dry-run --stop` | 303 | 223 | 10 s | 8 s |
+| `hack config adopt --stop` | 1,942 | 1,406 | 85 s | 70 s |
+| `hack up --detach` | 895 | 647 | 39 s | 32 s |
+| `hack down` | 887 | 639 | 49 s | 40 s |
+| `hack config adopt --rollback` | 1,279 | 623 | 49 s | 27 s |
+
+With every read delayed by about 14 ms, the rollback finished in 37 seconds
+of its 60-second proof clock; before the change it ran past the clock and
+refused after 64 seconds. The publication part of `hack config adopt --stop`
+took at most 28 seconds of the same clock with that delay. These are single
+runs on one host. They show the direction, not a bound for another engine.
+
+No TLA+ model or state chart covers the order of these proofs. The same test
+file checks these interleavings on a synthetic engine instead:
+
+- A container started after rollback's last read before the `releasing`
+  save, and one started while the receipt write is staged. Both are refused
+  with the receipt unchanged, no staged file left and no claim released, and
+  the same rollback completes once the container is stopped again.
+- A resource replaced right after the `releasing` commit, and one replaced
+  right after the first claim record is removed. The closing read of the
+  entered proof refuses both: the first before any claim is released, the
+  second before the final receipt.
+- Hack's own receipt commit and claim release between rollback's proofs, and
+  its hold, install and staged receipt between publication's. Both are
+  accepted, and the number of complete reads on each side is checked.
+- A proxy or ingress change seen only by the second or only by the closing
+  folded read. Each is refused at that read.
+
+A generation adopted before this change holds the same proof text for the
+same Docker facts, so it still loads, runs and rolls back. A test pins that
+text, and the Docker scenario passes when the earlier build adopts the
+project and this one runs and rolls it back. Not covered: a process killed
+between the commit and the claim release beyond the existing handoff
+recovery tests, a second Hack process, and an engine slower than the
+measured delay.
+
 ## Retained directory binds
 
 Version 12 is a distinct retained source-directory owner. It accepts literal

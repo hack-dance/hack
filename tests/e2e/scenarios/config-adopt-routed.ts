@@ -63,6 +63,14 @@ export const configAdoptRoutedScenario: Scenario = {
   summary:
     "routed Compose project converts with config adopt, serves HTTPS through the global proxy, and rolls back byte-identical",
   run: async (ctx) => {
+    // The harness never forwards DOCKER_CONTEXT to the CLI, so with it set
+    // this scenario's own Docker checks and cleanup could look at another
+    // engine than the one `hack global install` changes.
+    if (process.env.DOCKER_CONTEXT?.trim()) {
+      ctx.skip(
+        "DOCKER_CONTEXT is set; the CLI does not receive it, so ownership checks would target another engine"
+      );
+    }
     await requireDockerPreconditions({ ctx });
     if ((await proxyContainers(ctx)).length > 0) {
       ctx.skip(

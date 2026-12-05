@@ -1,4 +1,5 @@
 import { test as boundedTest, expect } from "bun:test";
+import { createHash } from "node:crypto";
 import {
   link,
   lstat,
@@ -238,24 +239,143 @@ test("CLI rollback of an edited candidate names the archive path, never its cont
   await expectOriginals(original);
 });
 
-test("an interrupted edited rollback resumes from the archive with --recover --rollback", async () => {
-  const original = await originalSnapshots();
+/** The journal record a rollback writes before archiving an edit. */
+async function editedRecordOf(path: string) {
+  const info = await lstat(path);
+  return {
+    dev: info.dev,
+    ino: info.ino,
+    hash: createHash("sha256")
+      .update(await readFile(path))
+      .digest("hex"),
+    mode: info.mode,
+    nlink: 1,
+  };
+}
+
+/** Journal `rolling-back`, optionally with the edit record, as a crash leaves it. */
+async function journalRollingBack(
+  edited?: Awaited<ReturnType<typeof editedRecordOf>>
+) {
+  const receipt = await readReceipt();
+  receipt.publication.phase = "rolling-back";
+  if (edited) {
+    receipt.publication.edited = edited;
+  }
+  await writeReceipt(receipt);
+  return receipt;
+}
+
+for (const boundary of ["recorded", "archived"] as const) {
+  test(`an interrupted edited rollback resumes through its journal record (${boundary})`, async () => {
+    const original = await originalSnapshots();
+    const { store, generation } = await prepared();
+    try {
+      const binary = await compiler();
+      await store.publish({ generation, binary });
+      await writeFile(activePath(), CANARY);
+      // Crash after the record was journaled, before or after the rename.
+      const record = await editedRecordOf(activePath());
+      await journalRollingBack(record);
+      const archive = await artifactPath("originals/native.edited");
+      if (boundary === "archived") {
+        await rename(activePath(), archive);
+      }
+      expect(
+        await store.repairPublication({ action: "rollback", binary })
+      ).toEqual({ archivedEdit: archive });
+      expect(await readFile(archive, "utf8")).toBe(CANARY);
+      expect((await readReceipt()).publication).toMatchObject({
+        phase: "rolled-back",
+        edited: record,
+      });
+      await expectOriginals(original);
+    } finally {
+      await store.close();
+    }
+  });
+}
+
+test("a rollback journals the exact edit before archiving it", async () => {
+  const { store, generation } = await prepared();
+  try {
+    await store.publish({ generation, binary: await compiler() });
+    await writeFile(activePath(), CANARY);
+    const record = await editedRecordOf(activePath());
+    await store.rollback();
+    expect((await readReceipt()).publication.edited).toEqual(record);
+  } finally {
+    await store.close();
+  }
+});
+
+test("an unrelated native.edited is never accepted as the preserved edit", async () => {
   const { store, generation } = await prepared();
   try {
     const binary = await compiler();
     await store.publish({ generation, binary });
-    await writeFile(activePath(), CANARY);
-    // Crash after the journal and the archive rename, before any restore.
-    const receipt = await readReceipt();
-    receipt.publication.phase = "rolling-back";
-    await writeReceipt(receipt);
+    // No record: rolling-back journaled, archival never ran, an unrelated
+    // archive file exists and the active candidate vanished.
+    const before = await journalRollingBack();
     const archive = await artifactPath("originals/native.edited");
-    await rename(activePath(), archive);
-    expect(
-      await store.repairPublication({ action: "rollback", binary })
-    ).toEqual({ archivedEdit: archive });
+    await writeFile(archive, CANARY, { mode: 0o600 });
+    await rm(activePath());
+    await refusal(store.repairPublication({ action: "rollback", binary }));
+    expect(await readReceipt()).toEqual(before);
     expect(await readFile(archive, "utf8")).toBe(CANARY);
-    await expectOriginals(original);
+    for (const name of ["hack.config.json", "docker-compose.yml"]) {
+      expect(
+        await Bun.file(join(context.projectRoot, ".hack", name)).exists()
+      ).toBe(false);
+    }
+  } finally {
+    await store.close();
+  }
+});
+
+for (const change of ["bytes", "inode"] as const) {
+  test(`an archive replaced after an interrupted archival refuses recovery (${change})`, async () => {
+    const { store, generation } = await prepared();
+    try {
+      const binary = await compiler();
+      await store.publish({ generation, binary });
+      await writeFile(activePath(), CANARY);
+      const before = await journalRollingBack(
+        await editedRecordOf(activePath())
+      );
+      const archive = await artifactPath("originals/native.edited");
+      await rename(activePath(), archive);
+      if (change === "bytes") {
+        await writeFile(archive, `${CANARY}-replaced`);
+      } else {
+        const swap = `${archive}.swap`;
+        await writeFile(swap, CANARY, { mode: 0o600 });
+        await rename(swap, archive);
+      }
+      await refusal(
+        store.repairPublication({ action: "rollback", binary }),
+        "E_LEGACY_ADOPTION_CHANGED"
+      );
+      expect(await readReceipt()).toEqual(before);
+      expect(
+        await Bun.file(
+          join(context.projectRoot, ".hack/hack.config.json")
+        ).exists()
+      ).toBe(false);
+    } finally {
+      await store.close();
+    }
+  });
+}
+
+test("an edit record outside a rollback is an invalid receipt", async () => {
+  const { store, generation } = await prepared();
+  try {
+    await store.publish({ generation, binary: await compiler() });
+    const receipt = await readReceipt();
+    receipt.publication.edited = await editedRecordOf(activePath());
+    await writeReceipt(receipt);
+    await refusal(store.loadActive());
   } finally {
     await store.close();
   }

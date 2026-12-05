@@ -71,6 +71,7 @@ import {
   type Anchor,
   type Artifact,
   type Checkout,
+  type EditedArtifact,
   type FileIdentity,
   type Publication,
   type Receipt,
@@ -2156,7 +2157,55 @@ type ActiveCandidate =
   /** Same bytes in a new private file, e.g. an editor's rename-over save. */
   | { readonly kind: "drifted"; readonly native: Artifact }
   /** Different bytes in a regular, singly linked, caller-owned file. */
-  | { readonly kind: "edited"; readonly info: Stats };
+  | { readonly kind: "edited"; readonly record: EditedArtifact };
+/** Exact identity and content of an edited candidate or its archive. */
+function editedRecord(info: Stats, bytes: Uint8Array): EditedArtifact {
+  return {
+    ...fileIdentity(info),
+    hash: createHash("sha256").update(bytes).digest("hex"),
+    mode: info.mode,
+    nlink: 1,
+  };
+}
+function sameEdited(
+  left: EditedArtifact | undefined,
+  right: EditedArtifact | undefined
+): boolean {
+  if (!(left && right)) {
+    return left === right;
+  }
+  return (
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.hash === right.hash &&
+    left.mode === right.mode &&
+    left.nlink === right.nlink
+  );
+}
+/** Reads a regular, singly linked, caller-owned file (O_NOFOLLOW) as a record. */
+async function observeEdited(
+  ctx: Context,
+  path: string
+): Promise<EditedArtifact> {
+  const read = await readNativeConfigImportSourceFile({
+    path,
+    signal: ctx.signal,
+  });
+  if (read.info.uid !== process.getuid?.() || read.info.nlink !== 1) {
+    refuse();
+  }
+  return editedRecord(read.info, read.bytes);
+}
+/** The archive must be exactly the journaled edit, never any file there. */
+async function requireJournaledEdit(
+  ctx: Context,
+  path: string,
+  record: EditedArtifact | undefined
+) {
+  if (!(record && sameEdited(await observeEdited(ctx, path), record))) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+}
 /**
  * Classifies the published `.hack/hack.project.json` against its pin
  * (HACK-2905). Only content identity decides "same configuration": identical
@@ -2179,7 +2228,7 @@ async function classifyActiveCandidate(
     refuse();
   }
   if (createHash("sha256").update(read.bytes).digest("hex") !== native.hash) {
-    return { kind: "edited", info: read.info };
+    return { kind: "edited", record: editedRecord(read.info, read.bytes) };
   }
   const pinned = await readPrivate(path, NATIVE_CONFIG_INPUT_LIMIT);
   if (hash(pinned.text) !== native.hash) {
@@ -2385,77 +2434,136 @@ async function finishArchivedCandidate(
   }
   await readArtifact(held, native);
 }
-/** The archived edit stays a regular, singly linked, caller-owned file. */
-async function requireEditedArchive(path: string, expected?: Stats) {
-  const info = await lstat(path);
-  if (
-    !info.isFile() ||
-    info.nlink !== 1 ||
-    info.uid !== process.getuid?.() ||
-    (expected !== undefined && !sameFile(info, expected))
-  ) {
-    refuse();
-  }
-}
 /**
  * Rollback keeps a changed active candidate instead of refusing (HACK-2905):
  * one atomic rename moves the same inode, bytes unchanged, into the
  * generation's private archive next to where `native.rollback` would hold the
- * published bytes. A rerun after a crash finds the archive and continues.
+ * published bytes. The edit's exact identity and hash are journaled first
+ * ({@link journalEditedCandidate}); the rename moves only that file, and the
+ * archive must equal the record afterwards.
  */
-async function archiveEditedCandidate(
-  ctx: Context,
-  active: string,
-  edited: string,
-  info: Stats
-) {
-  await requireEditedArchive(active, info);
-  await ctx.check();
-  await rename(active, edited);
-  await requireEditedArchive(edited, info);
+async function archiveEditedCandidate(opts: {
+  readonly ctx: Context;
+  readonly active: string;
+  readonly edited: string;
+  readonly observed: EditedArtifact;
+  readonly record: EditedArtifact | undefined;
+}) {
+  if (!sameEdited(opts.observed, opts.record)) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  await requireJournaledEdit(opts.ctx, opts.active, opts.record);
+  await opts.ctx.check();
+  await rename(opts.active, opts.edited);
+  await requireJournaledEdit(opts.ctx, opts.edited, opts.record);
 }
 /**
- * Without a staged pair the active file must be the pinned candidate or an
- * edit; an edit is archived (true). Drift was re-pinned before the journal.
+ * Without a staged pair the active file must be the pinned candidate or the
+ * journaled edit; an edit is archived (true). Drift was re-pinned before the
+ * journal, and a pinned candidate must not carry an edit record.
  */
 async function archiveIfEdited(opts: {
   readonly ctx: Context;
-  readonly native: Artifact | null;
+  readonly publication: Publication;
   readonly active: string;
   readonly edited: string;
 }): Promise<boolean> {
-  if (!opts.native) {
+  const native = opts.publication.native;
+  if (!native) {
     refuse();
   }
-  const current = await classifyActiveCandidate(opts.ctx, opts.native);
+  const current = await classifyActiveCandidate(opts.ctx, native);
   if (current.kind === "edited") {
-    await archiveEditedCandidate(
-      opts.ctx,
-      opts.active,
-      opts.edited,
-      current.info
-    );
+    await archiveEditedCandidate({
+      ctx: opts.ctx,
+      active: opts.active,
+      edited: opts.edited,
+      observed: current.record,
+      record: opts.publication.edited,
+    });
     return true;
   }
-  if (current.kind !== "pinned") {
+  if (current.kind !== "pinned" || opts.publication.edited) {
     refuse();
   }
   return false;
 }
-/** An earlier rollback attempt already archived the edited file (only it). */
-async function editedAlreadyArchived(paths: {
+/**
+ * An earlier attempt already archived the journaled edit. Only a recorded
+ * edit counts, and the archive must match that record exactly; an occupied
+ * `native.edited` without a record is never proof of archival.
+ */
+async function editedAlreadyArchived(opts: {
+  readonly ctx: Context;
+  readonly record: EditedArtifact | undefined;
   readonly held: string;
   readonly staged: string;
   readonly edited: string;
 }): Promise<boolean> {
-  if (
-    !((await absent(paths.held)) && (await absent(paths.staged))) ||
-    (await absent(paths.edited))
-  ) {
+  if (!opts.record) {
     return false;
   }
-  await requireEditedArchive(paths.edited);
+  if (!((await absent(opts.held)) && (await absent(opts.staged)))) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  await requireJournaledEdit(opts.ctx, opts.edited, opts.record);
   return true;
+}
+/**
+ * Journals the exact edited candidate before rollback archives it
+ * (HACK-2905), using the receipt's atomic write; the observation repeats
+ * before commit. A changed file before the rename replaces the record, but
+ * never while `native.edited` is occupied. Callers hold the mutation lock.
+ */
+async function journalEditedCandidate(
+  ctx: Context,
+  state: Receipt
+): Promise<Receipt> {
+  const publication = state.publication;
+  if (publication?.phase !== "rolling-back" || !publication.native) {
+    return state;
+  }
+  const native = publication.native,
+    originals = join(
+      ctx.generationsRoot,
+      publication.generation.id,
+      "originals"
+    );
+  if (
+    (await absent(join(ctx.root, ACTIVE_CANDIDATE))) ||
+    !(await absent(join(originals, "native.publish"))) ||
+    !(await absent(join(originals, "native.rollback")))
+  ) {
+    return state;
+  }
+  const observe = async () => {
+    const current = await classifyActiveCandidate(ctx, native);
+    return current.kind === "edited" ? current.record : undefined;
+  };
+  const wanted = await observe();
+  if (sameEdited(wanted, publication.edited)) {
+    return state;
+  }
+  if (
+    !(await absent(
+      join(ctx.generationsRoot, publication.generation.id, EDITED_CANDIDATE)
+    ))
+  ) {
+    refuse("E_LEGACY_ADOPTION_CHANGED");
+  }
+  const { edited: _previous, ...rest } = publication;
+  return await save(
+    ctx,
+    { ...state, publication: wanted ? { ...rest, edited: wanted } : rest },
+    state,
+    {
+      beforeCommit: async () => {
+        if (!sameEdited(await observe(), wanted)) {
+          refuse("E_LEGACY_ADOPTION_CHANGED");
+        }
+      },
+    }
+  );
 }
 async function archiveCandidate(
   ctx: Context,
@@ -2473,7 +2581,15 @@ async function archiveCandidate(
         selected.id,
         "originals/native.publish"
       );
-      if (!(await editedAlreadyArchived({ held, staged, edited }))) {
+      if (
+        !(await editedAlreadyArchived({
+          ctx,
+          record: publication.edited,
+          held,
+          staged,
+          edited,
+        }))
+      ) {
         await finishArchivedCandidate(ctx, held, staged, publication.native);
       }
     }
@@ -2500,9 +2616,7 @@ async function archiveCandidate(
     ) {
       refuse();
     }
-  } else if (
-    await archiveIfEdited({ ctx, native: publication.native, active, edited })
-  ) {
+  } else if (await archiveIfEdited({ ctx, publication, active, edited })) {
     return;
   }
   await ctx.check();
@@ -2727,6 +2841,11 @@ async function completeRollback(
       publication = { ...publication, native };
       current = await save(transaction, { ...state, publication }, state);
     }
+    current = await journalEditedCandidate(transaction, current);
+    if (current.publication?.phase !== "rolling-back") {
+      refuse();
+    }
+    publication = current.publication;
     await archiveCandidate(
       transaction,
       publication.generation,
@@ -2815,7 +2934,12 @@ async function completeRollback(
       publication.generation.id,
       EDITED_CANDIDATE
     );
-    const archivedEdit = (await absent(edited)) ? null : edited;
+    // Only the journaled edit, matched exactly, is reported as preserved.
+    let archivedEdit: string | null = null;
+    if (publication.edited) {
+      await requireJournaledEdit(transaction, edited, publication.edited);
+      archivedEdit = edited;
+    }
     await save(
       transaction,
       {

@@ -13,6 +13,8 @@ stateDiagram-v2
     state "up refused, way-out sentence" as refused
     state "linked or symlink, refused" as linked
     state "rolling back (journaled)" as rolling
+    state "edit recorded in receipt" as recorded
+    state "recovery refused" as stuck
     state "rolled back, published kept" as rbPublished
     state "rolled back, edit kept" as rbEdited
 
@@ -31,16 +33,17 @@ stateDiagram-v2
     published --> rolling : rollback [shape regular]
     drifted --> rolling : rollback, re-pin first
     edited --> rolling : rollback [shape regular]
-    rolling --> archive : archive step
-    state archive <<choice>>
-    archive --> rbPublished : [bytes = published]
-    archive --> rbEdited : [bytes edited]
+    rolling --> recorded : journal edit record
+    recorded --> rbEdited : archive [matches record]
+    rolling --> rbPublished : archive [bytes = published]
+    rolling --> stuck : [slot foreign, no record]
+    recorded --> stuck : [archive not the record]
 
     note right of rbEdited
-        native.edited keeps the
-        edit; the originals are
-        restored and the command
-        prints the archive path.
+        native.edited is the
+        recorded edit; originals
+        restored; the path is
+        printed only on a match.
     end note
 
     class published ok
@@ -50,3 +53,5 @@ stateDiagram-v2
     class rolling wait
     class refused fail
     class linked fail
+    class recorded wait
+    class stuck fail

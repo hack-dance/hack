@@ -557,10 +557,14 @@ journals `rolling-back`, holds the installed candidate and restores both exact
 legacy originals. Link-before-unlink restoration cannot overwrite another file;
 a known two-link intermediate is recoverable. The owner verifies original
 resources before committing `rolled-back`. No volume or container is removed.
-An edited active candidate does not block rollback: one rename moves it, bytes
-unchanged, to the generation's private `originals/native.edited`, and the command
-prints that path (never its contents); `--json` adds `edited_candidate_archive`.
-An interrupted rollback resumes from that archive with `--recover --rollback`.
+An edited active candidate does not block rollback. Rollback first journals its
+exact identity and hash (device, inode, mode, one link, SHA-256) as
+`publication.edited` in the receipt, then one rename moves it, bytes unchanged,
+to the generation's private `originals/native.edited`. The command prints that
+path (never its contents) only when the archive matches the record; `--json`
+adds `edited_candidate_archive`. An interrupted rollback resumes with
+`--recover --rollback` only through that record: an unrelated `native.edited`
+without a record, or an archive whose bytes or inode changed, refuses.
 A symlinked or hard-linked candidate, an occupied archive slot, conflicting
 external bytes in other held files, invalid private files or lost bindings refuse
 and retain recovery evidence instead of overwriting edits.

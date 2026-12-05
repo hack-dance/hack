@@ -76,6 +76,8 @@ export function createNativeAuthoredRouteHttps(opts: {
   readonly clear: () => Promise<void>;
   /** Milliseconds left of the start's own budget; throws once it is spent. */
   readonly remaining: () => number;
+  /** The start's own stop (a cancel, a stop request, its deadline). */
+  readonly signal?: AbortSignal;
   /** Test seams; production uses the shared owner. */
   readonly acquireLease?: typeof acquireNativeHttpsLease;
   readonly recoverLease?: typeof recoverNativeHttpsLease;
@@ -84,6 +86,8 @@ export function createNativeAuthoredRouteHttps(opts: {
   let lease: NativeHttpsLease | undefined;
   let intent: NativeHttpsLeaseIdentity | undefined;
   let releasing = false;
+  /** An acquisition this start stopped waiting for; it may still commit. */
+  let abandoned: Promise<NativeHttpsLease | undefined> | undefined;
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
 
   /**
@@ -125,7 +129,7 @@ export function createNativeAuthoredRouteHttps(opts: {
       if (!opts.selection || lease || intent) {
         throw refused();
       }
-      lease = await (opts.acquireLease ?? acquireNativeHttpsLease)({
+      const acquiring = (opts.acquireLease ?? acquireNativeHttpsLease)({
         runtime: opts.runtime,
         ...opts.selection,
         pool: { owner: receipt.owner, bootId: receipt.boot },
@@ -140,6 +144,32 @@ export function createNativeAuthoredRouteHttps(opts: {
           await opts.record(identity);
         },
       });
+      // The shared owner has its own waits (up to two minutes for a request).
+      // This start's budget and its stop bound the wait here instead: the
+      // graph is already stopping, and the recorded intent lets the release
+      // settle whatever the abandoned request did.
+      const settled = acquiring.then(
+        (held) => held,
+        () => undefined
+      );
+      const stopped = Promise.withResolvers<"stopped">();
+      const stop = () => stopped.resolve("stopped");
+      const timer = setTimeout(stop, Math.max(1, opts.remaining()));
+      opts.signal?.addEventListener("abort", stop, { once: true });
+      if (opts.signal?.aborted) {
+        stop();
+      }
+      try {
+        const first = await Promise.race([acquiring, stopped.promise]);
+        if (first === "stopped") {
+          abandoned = settled;
+          throw refused();
+        }
+        lease = first;
+      } finally {
+        clearTimeout(timer);
+        opts.signal?.removeEventListener("abort", stop);
+      }
       for (const hostname of route.hostnames) {
         await answers(lease, hostname);
       }
@@ -156,6 +186,11 @@ export function createNativeAuthoredRouteHttps(opts: {
     },
     release: async () => {
       releasing = true;
+      // An abandoned acquisition that has finished by now is released as a
+      // held lease; one still in flight is settled by its recorded intent.
+      if (!lease && abandoned) {
+        lease = await Promise.race([abandoned, sleep(0).then(() => undefined)]);
+      }
       if (lease) {
         await lease.releaseAfterCleanup();
         // If the shared owner had exited, that release fell back to a

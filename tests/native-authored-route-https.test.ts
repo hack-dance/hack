@@ -296,6 +296,7 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
         events.push(`recover ${request.identity.run[0]}`);
         return Promise.reject(new Error("owner refused"));
       },
+      forgotten: () => Promise.resolve(false),
     })
   ).rejects.toThrow("owner refused");
   // The refused record is kept, and the later one is not attempted.
@@ -337,4 +338,90 @@ test("a refused confirmation after a successful release does not fail the stop",
   await route.acquire(receipt(true));
   await route.release();
   expect(events).toEqual(["release", "confirm", "clear"]);
+});
+
+test("a recorded lease whose run the runtime no longer keeps is dropped, so the start is not refused for ever", async () => {
+  // The runtime's history keeps a removed run's journal while a shared HTTPS
+  // lease naming it is unsettled, so a forgotten run has none outstanding:
+  // the record is of a request the owner never admitted.
+  const run = "a".repeat(32);
+  const events: string[] = [];
+  const write = process.stderr.write;
+  const lines: string[] = [];
+  process.stderr.write = ((text: string) => {
+    lines.push(text);
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    await releasePendingRouteLeases({
+      runtime: { binary: "/fixture/native", home: "/fixture/home" },
+      admission: {
+        httpsLease: {
+          record: () => Promise.resolve(),
+          pending: () =>
+            Promise.resolve([
+              { run, identity: { ...identity("3".repeat(32)), run } },
+            ]),
+          clear: (cleared: string) => {
+            events.push(`clear ${cleared[0]}`);
+            return Promise.resolve();
+          },
+        },
+      },
+      recover: () => Promise.reject(new Error("owner refused")),
+      forgotten: (asked) => {
+        events.push(`forgotten? ${asked[0]}`);
+        return Promise.resolve(true);
+      },
+    });
+  } finally {
+    process.stderr.write = write;
+  }
+  expect(events).toEqual(["forgotten? a", "clear a"]);
+  expect(lines.join("")).toContain("can no longer be settled");
+});
+
+test("a stalled lease request does not outlast the start's stop; its intent settles it afterwards", async () => {
+  const events: string[] = [];
+  const stop = new AbortController();
+  const stalled = Promise.withResolvers<NativeHttpsLease>();
+  const route = createNativeAuthoredRouteHttps({
+    runtime: { binary: "/fixture/native", home: "/fixture/home" },
+    run: RUN,
+    review: REVIEW,
+    selection: SELECTION,
+    record: (value) => {
+      events.push(`record ${value.leaseId}`);
+      return Promise.resolve();
+    },
+    clear: () => {
+      events.push("clear");
+      return Promise.resolve();
+    },
+    remaining: () => 60_000,
+    signal: stop.signal,
+    sleep: () => Promise.resolve(),
+    acquireLease: async (request) => {
+      await request.onIntent?.(identity(request.lease.attempt));
+      events.push("requested");
+      return await stalled.promise;
+    },
+    recoverLease: (request) => {
+      events.push(`recover ${request.identity.leaseId}`);
+      return Promise.resolve();
+    },
+  });
+  const acquiring = route.acquire(receipt(true));
+  await Promise.resolve();
+  await Promise.resolve();
+  stop.abort();
+  await expect(acquiring).rejects.toThrow("unavailable");
+  // The request never answered: the release goes by the recorded intent.
+  await route.release();
+  expect(events).toEqual([
+    `record ${"2".repeat(32)}`,
+    "requested",
+    `recover ${"2".repeat(32)}`,
+    "clear",
+  ]);
 });

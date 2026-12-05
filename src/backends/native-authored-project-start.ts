@@ -349,28 +349,74 @@ function routeSource(
   };
 }
 
+/** The line a start writes when it drops a recorded lease whose run left no journal. */
+export const NATIVE_AUTHORED_LEASE_UNPROVABLE =
+  "An earlier run of this project left a native HTTPS lease record that can no longer be settled: the runtime keeps no journal of that run any more, which it does only when no shared HTTPS lease for the run is outstanding. The record is dropped. Starting.";
+
+/**
+ * Whether the runtime keeps no journal of this run and no owner of it is
+ * published (`native_graph_unreserved`, answered before any guest access).
+ * Any other answer, a receipt included, is not this proof.
+ */
+async function runtimeForgotRun(
+  runtime: NativeRuntimeSelection,
+  run: string
+): Promise<boolean> {
+  try {
+    await invokeNativeRuntime({
+      runtime,
+      cwd: runtime.home,
+      args: ["graph", "native", "inspect", "--run-id", run, "--json"],
+      timeoutMs: 30_000,
+    });
+    return false;
+  } catch (refusal) {
+    return (
+      refusal instanceof NativeRuntimeRequestError &&
+      refusal.nativeCode === NATIVE_GRAPH_UNRESERVED
+    );
+  }
+}
+
 /**
  * HACK-2908: release every HTTPS lease an earlier owner of this project
  * instance left recorded (its release was refused, or it never finished). The
  * shared owner proves each run removed before it releases, and may archive the
  * shared owner of an earlier pool boot, as a recovery does. A lease that still
  * cannot be released refuses this start before anything of it exists; its
- * record stays, so the release is tried again. The runtime keeps the removed
- * run's journal, the proof a release needs, for as long as the shared owner
- * keeps the lease (`https_lease_hold` in the native history).
+ * record stays, so the release is tried again.
+ *
+ * The runtime keeps the removed run's journal, the proof a release needs, for
+ * as long as a shared HTTPS lease naming the run is unsettled
+ * (`https_lease_hold` in the native history). So a journal the runtime no
+ * longer keeps means no such lease is outstanding: the record is one whose
+ * request the shared owner never admitted, or whose settlement was already
+ * recorded. Nothing is left to release; the start says so, drops the record
+ * and continues, rather than refuse for ever.
  */
 export async function releasePendingRouteLeases(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly admission: Pick<NativeAuthoredProjectAdmission, "httpsLease">;
   readonly recover: typeof recoverNativeHttpsLease;
+  /** Test seam; production asks the runtime. */
+  readonly forgotten?: (run: string) => Promise<boolean>;
 }): Promise<void> {
+  const forgotten =
+    opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
   for (const { run, identity } of await opts.admission.httpsLease.pending()) {
-    await opts.recover({
-      runtime: opts.runtime,
-      identity,
-      archivePreviousBoot: true,
-      releasedIsFinal: true,
-    });
+    try {
+      await opts.recover({
+        runtime: opts.runtime,
+        identity,
+        archivePreviousBoot: true,
+        releasedIsFinal: true,
+      });
+    } catch (refusal) {
+      if (!(await forgotten(run))) {
+        throw refusal;
+      }
+      process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);
+    }
     await opts.admission.httpsLease.clear(run);
   }
 }
@@ -1597,6 +1643,7 @@ export async function serveNativeAuthoredProject(
                 admission.httpsLease.record(opts.run, identity),
               clear: () => admission.httpsLease.clear(opts.run),
               remaining,
+              signal: graphSignal.signal,
               ...opts.routeHttps,
             }),
           });

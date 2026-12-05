@@ -63,6 +63,14 @@ export const configAdoptRoutedScenario: Scenario = {
   summary:
     "routed Compose project converts with config adopt, serves HTTPS through the global proxy, and rolls back byte-identical",
   run: async (ctx) => {
+    // `global install` also bootstraps host DNS. On macOS that writes
+    // Homebrew's dnsmasq config outside HACK_HOME; on Linux, without a
+    // prompt, it only reports the plan and changes nothing on the host.
+    if (process.platform !== "linux") {
+      ctx.skip(
+        "global install changes host DNS outside HACK_HOME on this platform; runs on Linux only"
+      );
+    }
     // The harness never forwards DOCKER_CONTEXT to the CLI, so with it set
     // this scenario's own Docker checks and cleanup could look at another
     // engine than the one `hack global install` changes.

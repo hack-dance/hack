@@ -601,8 +601,11 @@ published proxy port with `curl --resolve`, verifying TLS against the CA from
 outside `.git` must be byte-identical to the pre-adoption snapshot apart from
 the adoption record.
 
-It skips when the engine already has a `hack-dev-proxy` container or data
-volume, because it installs and removes its own proxy. Cleanup removes the
+It runs on Linux only: `global install` also bootstraps host DNS, which on
+macOS writes Homebrew's dnsmasq config outside `HACK_HOME`, while on Linux
+without a prompt it only reports the plan. It skips when `DOCKER_CONTEXT` is set
+(the CLI never receives it) and when the engine already has a `hack-dev-proxy`
+container or data volume, because it installs and removes its own proxy. Cleanup removes the
 fixture's containers, volume and network and the proxy containers and volume;
 the shared `hack-dev` network stays. It needs free host ports 80 and 443, so run
 it on a clean runner rather than a machine whose proxy ports are taken:

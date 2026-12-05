@@ -1991,6 +1991,38 @@ describe("a shared owner that exited while serving", () => {
     expect(next.ownerGeneration).not.toBe(generation);
   }, 25_000);
 
+  test("a native-format caller records the retired owner's verified release, so a retry does not verify again", async () => {
+    // HACK-2908: the retry may come after the runtime's bounded history
+    // dropped the run's journal, the only proof a second verification accepts.
+    const { f, identity, started } = await killedOwner();
+    const verified: string[] = [];
+    const recover = () =>
+      recoverNativeHttpsLease({
+        runtime: f.binding.runtime,
+        identity,
+        releasedIsFinal: true,
+        verifyReleased: (_binding, _lease, phase) => {
+          verified.push(phase);
+          return Promise.resolve();
+        },
+        exitedOwner: {
+          poolBoot: async () => f.binding.pool.bootId,
+          retireChildren: async ({ beforeRemoval }) => {
+            await beforeRemoval();
+          },
+        },
+      });
+    await recover();
+    expect(verified).toEqual(["release"]);
+    const release = JSON.parse(
+      await readFile(nativeHttpsLeaseReleasePath(f.home, identity), "utf8")
+    );
+    expect(release.identity).toEqual(identity);
+    expect(release.binding).toEqual(started.configuration.binding);
+    await recover();
+    expect(verified).toEqual(["release"]);
+  }, 25_000);
+
   /**
    * The VM row at 52d10ea4: after the kill, the frontend's release went to its
    * closed owner connection and waited out the request's 120 s timer, so the

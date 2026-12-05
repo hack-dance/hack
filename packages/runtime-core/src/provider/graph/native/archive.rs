@@ -117,15 +117,16 @@ pub(super) fn select(
 enum LeaseHold {
     /// No lease file names the run.
     None,
-    /// Only leases archived with an earlier boot's owner name it, and each has
-    /// its own `complete` or `member` record. The runtime wrote that record
+    /// Only leases of an archived or exited owner name it, and each has its
+    /// own record: `complete` or `member` from an earlier boot's archive, or
+    /// the release record of a retired owner's verified release. The runtime wrote that record
     /// after it proved the run from this journal; a native-format caller
     /// whose reply was lost takes the record as final and does not ask for
     /// the proof again, so the journal is no longer needed.
     Settled,
-    /// The live owner keeps the lease, or an archived owner's lease has no
-    /// record of its own yet. A release or an archive still has to prove the
-    /// run from this journal: never evicted.
+    /// The live owner keeps the lease, or the lease of an archived or exited
+    /// owner has no record of its own yet. A release or an archive still has
+    /// to prove the run from this journal: never evicted.
     Unsettled,
 }
 
@@ -165,7 +166,12 @@ fn https_lease_hold(candidate: &Candidate, run: &str) -> Result<LeaseHold, Candi
         // The archive that selected a lease writes `complete` and only then
         // retires its admission barrier; until then it may still be resumed,
         // and a resume proves the run from this journal again.
-        record("member")
+        // A retired owner's lease is settled by the release record a
+        // native-format recovery writes after it verified the run.
+        storage
+            .join(format!("released-leases/{generation}/{id}.json"))
+            .is_file()
+            || record("member")
             || (record("complete")
                 && fs::symlink_metadata(storage.join("shared-owner-admission.lock"))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
@@ -191,6 +197,11 @@ fn https_lease_hold(candidate: &Candidate, run: &str) -> Result<LeaseHold, Candi
         Ok(strongest)
     };
     let mut strongest = hold(&storage.join("shared-owner"), false)?;
+    // An owner that exited while serving is retired with its whole root kept
+    // as evidence, lease files included; each lease is still verified per run.
+    for generation in entries(&storage.join("released-leases"))? {
+        strongest = strongest.max(hold(&generation.join("exited-owner"), true)?);
+    }
     for owner in entries(&storage)? {
         let archived = owner
             .file_name()
@@ -325,6 +336,25 @@ mod lease_tests {
         fs::remove_dir(&barrier).unwrap();
         assert!(!held(&candidate, &run));
         fs::remove_file(&complete).unwrap();
+        // An owner that exited while serving keeps its lease files as
+        // evidence; the lease holds the journal until its release is recorded.
+        let exited_run = "9".repeat(32);
+        let exited_id = "8".repeat(32);
+        let exited = storage.join(format!("released-leases/{generation}/exited-owner/leases"));
+        fs::create_dir_all(&exited).unwrap();
+        fs::write(
+            exited.join(format!("{exited_id}.json")),
+            serde_json::json!({"version":1,"ownerGeneration":generation,"leaseId":exited_id,"run":exited_run})
+                .to_string(),
+        )
+        .unwrap();
+        assert!(held(&candidate, &exited_run));
+        fs::write(
+            storage.join(format!("released-leases/{generation}/{exited_id}.json")),
+            "{}",
+        )
+        .unwrap();
+        assert!(!held(&candidate, &exited_run));
         // Another lease's record does not settle this one.
         fs::write(
             storage.join(format!(

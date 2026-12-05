@@ -39,6 +39,7 @@ import {
   nativeHttpsReadFile,
   nativeHttpsReadRelease,
   nativeHttpsReadRetiredOwner,
+  nativeHttpsRecordRelease,
   nativeHttpsRecordRetiredOwner,
   nativeHttpsWriteNew,
 } from "./native-https-owner-storage.ts";
@@ -1297,6 +1298,18 @@ export async function recoverNativeHttpsLease(opts: {
       opts.identity,
       "release"
     );
+    // A retired owner acknowledges no lease itself. A native-format caller
+    // records this verified release as the owner would have, so a retry whose
+    // caller never cleared its own record finds it final, and the runtime's
+    // history knows the run's journal is no longer needed for this lease.
+    if (opts.releasedIsFinal === true) {
+      await nativeHttpsRecordRelease({
+        version: 1,
+        identity: opts.identity,
+        binding: retired.binding,
+        finalOwner: false,
+      });
+    }
     return;
   } catch (error) {
     if (!isRecord(error) || error.code !== "ENOENT") {

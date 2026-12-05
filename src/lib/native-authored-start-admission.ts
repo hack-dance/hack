@@ -127,8 +127,11 @@ export function nativeAuthoredRoute(opts: {
 export type NativeStartContext = {
   /** Whether native HTTPS is configured on this machine (HACK-2960). */
   readonly https?: boolean;
-  /** Whether the project has lifecycle hooks, which cannot publish a route yet. */
-  readonly hooks?: boolean;
+  /**
+   * Whether the project needs a host owner (lifecycle hooks or host
+   * processes); such a project cannot publish a route yet.
+   */
+  readonly hostOwner?: boolean;
 };
 
 type Refusal = {
@@ -141,7 +144,7 @@ type Refusal = {
  * per cause, in a fixed order. Empty when it starts. `open` is refused whole.
  * `routes` is refused unless {@link nativeAuthoredRoute} accepts its shape,
  * and then still needs native HTTPS on the machine and a project without
- * hooks. Without a routing resolution (validation of one explicit file) the
+ * lifecycle hooks or host processes. Without a routing resolution (validation of one explicit file) the
  * shape cannot be judged and is not reported. This covers only these
  * refusals, not the rest of the native subset (images, mounts, readiness).
  */
@@ -171,11 +174,11 @@ export function nativeStartRefusals(
             "its route needs native HTTPS, which is not configured on this machine",
         });
       }
-      if (context.hooks === true) {
+      if (context.hostOwner === true) {
         found.push({
           setting: "routes",
           reason:
-            "its route cannot be published yet while the project has lifecycle hooks",
+            "its route cannot be published yet while the project has lifecycle hooks or host processes",
         });
       }
     }

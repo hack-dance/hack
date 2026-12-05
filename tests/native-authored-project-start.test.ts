@@ -56,7 +56,7 @@ const configurationRefusals = Array.from({ length: 12 }, (_, index) =>
 test("HACK-2963: a subset refusal says what the engine does not support, and no other refusal does", () => {
   const reasons = [
     "its route needs native HTTPS, which is not configured on this machine",
-    "its route cannot be published yet while the project has lifecycle hooks",
+    "its route cannot be published yet while the project has lifecycle hooks or host processes",
   ];
   const refused = new NativeAuthoredProjectStartError({
     outcome: "not-started",

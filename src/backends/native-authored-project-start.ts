@@ -1545,7 +1545,7 @@ export async function serveNativeAuthoredProject(
             inputs.result.routing_resolution,
             {
               https: opts.https !== undefined,
-              hooks: hookOwner !== undefined,
+              hostOwner: hookOwner !== undefined,
             }
           ).map((refusal) => refusal.reason);
           stage = "native-plan";

@@ -325,11 +325,18 @@ async function nativeHttpsConfigured(opts: {
     return;
   }
   try {
+    // Machine settings are granted to the project's own root, not to the
+    // directory the command was run in: validate from a subdirectory must
+    // answer as validate from the root, and as `hack up`, does.
+    const project = await discoverProjectInputs({ startDir: opts.startDir });
+    if (project === null) {
+      return;
+    }
     return (
       (await resolveNativeHttpsSelection({
         env: process.env,
         projectName: name,
-        projectRoot: opts.startDir,
+        projectRoot: project.projectRoot,
       })) !== undefined
     );
   } catch {

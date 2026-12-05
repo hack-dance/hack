@@ -3406,11 +3406,12 @@ const contracts: readonly ModelContract[] = [
   {
     // The frontend of one routed native-format run and its shared HTTPS lease
     // (HACK-2908): recorded before the request, held before ready, released
-    // only after removal, records retired only after the release; see
-    // tests/models/tla/README.md.
+    // only after removal, records retired only after the release or a refused
+    // one that keeps the record, which `hack down` then releases (HACK-2959);
+    // see tests/models/tla/native-route-lease/COVERAGE.md.
     name: "native-route-lease",
     module: "RouteLease",
-    states: 34,
+    states: 106,
     invariant: "NoStrandedLease",
     fields: ['front = "dead"', "record = FALSE"],
     additionalControls: [
@@ -3437,6 +3438,23 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverSettled",
         fields: ["retired = TRUE", 'lease = "released"', "record = FALSE"],
+      },
+      {
+        // A refused `hack down` that dropped the record strands the lease.
+        name: "refused-down-drops-record",
+        negative: true,
+        invariant: "NoStrandedLease",
+        fields: ["retired = TRUE", "record = FALSE", "downRefused = 1"],
+      },
+      {
+        // The retry is reached: a refused `hack down`, then one that settles.
+        name: "down-retry-reachable",
+        negative: true,
+        invariant: "NeverDownRetry",
+        fields: ['via = "down"', "record = FALSE", "downRefused = 1"],
+        alternativeWitnesses: [
+          ['via = "down"', "record = FALSE", "downRefused = 2"],
+        ],
       },
     ],
   },

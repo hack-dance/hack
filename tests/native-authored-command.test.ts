@@ -1375,6 +1375,52 @@ macTest(
 
 macTest.each([
   {
+    setting: "routes" as const,
+    reason:
+      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route needs native HTTPS, which is not configured on this machine",
+  },
+  {
+    setting: "routes" as const,
+    reason:
+      "its route cannot be published yet while the project has lifecycle hooks or host processes",
+  },
+])(
+  "HACK-2963: up and restart report the cause of a subset refusal in the error detail: $reason",
+  async (refusal) => {
+    const selected = await fixture();
+    for (const operation of ["up", "restart"] as const) {
+      const value = await tryNativeAuthoredCommand({
+        ...selected,
+        options: { ...selected.options, operation },
+        stop: () => Promise.resolve(),
+        serve: () =>
+          Promise.reject(
+            new NativeAuthoredProjectStartError({
+              outcome: "not-started",
+              canceled: false,
+              stage: "native-plan",
+              nativeCode: "native_graph_subset",
+              subsetRefusals: [refusal],
+            })
+          ),
+      }).catch((error: unknown) => error);
+      expect(value).toBeInstanceOf(HackCliError);
+      expect(value).toHaveProperty("code", "E_NATIVE_PROJECT_UNSUPPORTED");
+      expect(value).toHaveProperty("detail.nativeCode", "native_graph_subset");
+      expect(value).toHaveProperty("detail.unsupported", [refusal.setting]);
+      expect(value).toHaveProperty("detail.reasons", [refusal.reason]);
+      expect(String(value)).toContain(refusal.reason);
+    }
+  }
+);
+
+macTest.each([
+  {
     outcome: "not-started" as const,
     stage: "reservation" as const,
     nativeCode: "runtime_not_running",

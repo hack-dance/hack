@@ -134,7 +134,8 @@ export type NativeStartContext = {
   readonly hostOwner?: boolean;
 };
 
-type Refusal = {
+/** One cause of a refused start: the setting to change and a fixed sentence. */
+export type NativeStartRefusal = {
   readonly setting: NativeStartRefusedSetting;
   readonly reason: string;
 };
@@ -152,13 +153,13 @@ export function nativeStartRefusals(
   plan: unknown,
   resolution?: unknown,
   context: NativeStartContext = {}
-): readonly Refusal[] {
+): readonly NativeStartRefusal[] {
   if (!isRecord(plan)) {
     return [];
   }
   const present = (key: string) =>
     plan[key] !== undefined && plan[key] !== null;
-  const found: Refusal[] = [];
+  const found: NativeStartRefusal[] = [];
   if (present("routes") && resolution !== undefined) {
     if (nativeAuthoredRoute({ plan, resolution }) === undefined) {
       found.push({
@@ -200,13 +201,37 @@ export function nativeStartRefusedSettings(
   resolution?: unknown,
   context?: NativeStartContext
 ): readonly NativeStartRefusedSetting[] {
-  return [
-    ...new Set(
-      nativeStartRefusals(plan, resolution, context).map(
-        (refusal) => refusal.setting
-      )
-    ),
-  ];
+  return unsupportedSettings(nativeStartRefusals(plan, resolution, context));
+}
+
+function unsupportedSettings(
+  refusals: readonly NativeStartRefusal[]
+): readonly NativeStartRefusedSetting[] {
+  return [...new Set(refusals.map((refusal) => refusal.setting))];
+}
+
+/**
+ * The machine-readable members `hack up --json` adds to `error.detail` of a
+ * subset refusal (HACK-2963): `unsupported` is the list `config validate
+ * --json` gives in `native_start.unsupported`, and `reasons` has one fixed
+ * sentence per cause, in the order of the message. Undefined when no cause is
+ * known here, so the members are absent rather than empty.
+ */
+export function nativeStartRefusalDetail(
+  refusals: readonly NativeStartRefusal[] | undefined
+):
+  | {
+      readonly unsupported: readonly NativeStartRefusedSetting[];
+      readonly reasons: readonly string[];
+    }
+  | undefined {
+  if (refusals === undefined || refusals.length === 0) {
+    return;
+  }
+  return {
+    unsupported: unsupportedSettings(refusals),
+    reasons: refusals.map((refusal) => refusal.reason),
+  };
 }
 
 /** The validate preview for a plan, or undefined when the start is not refused here. */
@@ -222,7 +247,7 @@ export function nativeStartPreview(
   return {
     supported: false,
     code: NATIVE_START_SUBSET_CODE,
-    unsupported: [...new Set(refusals.map((refusal) => refusal.setting))],
+    unsupported: unsupportedSettings(refusals),
     message: `This project will not start on the native engine yet: ${refusals
       .map((refusal) => refusal.reason)
       .join(

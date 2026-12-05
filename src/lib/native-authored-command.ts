@@ -95,6 +95,7 @@ import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
 import { isRecord } from "./guards.ts";
+import { nativeStartRefusalDetail } from "./native-authored-start-admission.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -416,27 +417,42 @@ function startupRefusal(error: unknown): number {
     if (error.nativeCode === NATIVE_AUTHORED_ATTEMPT_LIMIT) {
       throw new NativeAuthoredAttemptLimitError();
     }
-    let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
-    if (error.nativeCode === "native_graph_subset") {
-      code = "E_NATIVE_PROJECT_UNSUPPORTED";
-    } else if (error.environmentName) {
-      code = error.environmentName.code;
-    }
-    throw new HackCliError({
-      code,
-      message: error.message,
-      detail: {
-        outcome: error.outcome,
-        canceled: error.canceled,
-        stage: error.stage,
-        ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
-        ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
-      },
-    });
+    throw nativeAuthoredStartRefusal(error);
   }
   throw new HackCliError({
     code: "E_CONFIG_INVALID",
     message: "Native authored startup selection is invalid; values omitted.",
+  });
+}
+
+/**
+ * The closed CLI error of a failed start that no more specific report covers.
+ * Its `detail` is what `hack up --json` prints as `error.detail`. For a subset
+ * refusal whose cause this frontend could name (HACK-2963) it also carries
+ * `unsupported`, the list `hack config validate --json` gives in
+ * `native_start.unsupported`, and `reasons`, one fixed sentence per cause;
+ * both are absent when no cause is known. Pure.
+ */
+export function nativeAuthoredStartRefusal(
+  error: NativeAuthoredProjectStartError
+): HackCliError {
+  let code: HackCliError["code"] = "E_STARTUP_INCOMPLETE";
+  if (error.nativeCode === "native_graph_subset") {
+    code = "E_NATIVE_PROJECT_UNSUPPORTED";
+  } else if (error.environmentName) {
+    code = error.environmentName.code;
+  }
+  return new HackCliError({
+    code,
+    message: error.message,
+    detail: {
+      outcome: error.outcome,
+      canceled: error.canceled,
+      stage: error.stage,
+      ...(error.compilerCode ? { compilerCode: error.compilerCode } : {}),
+      ...(error.nativeCode ? { nativeCode: error.nativeCode } : {}),
+      ...nativeStartRefusalDetail(error.subsetRefusals),
+    },
   });
 }
 

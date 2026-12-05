@@ -38,6 +38,21 @@ const RELEASE_BUDGET_MS = 60_000;
  * cancelled; a caller with a deadline or a stop stops waiting instead and
  * gets the usual refusal. The work goes on; a later failure of it is ignored.
  * Every lease wait in the native-format path goes through this.
+ *
+ * Two bounds are accepted as they stand (HACK-2965):
+ *
+ * - A stop waits `RELEASE_BUDGET_MS` (60 s) for a release, and as long again
+ *   for the confirmation after it. That is a fixed bound, not a share of any
+ *   caller's budget.
+ * - A recovery (`hack down`) and a start's leftover-lease sweep wait only for
+ *   what is left of their own budget, which can be shorter than slow work
+ *   that is still legitimate: each runtime request of the release may take
+ *   30 s, and the archive of an earlier pool boot's shared owner up to 90 s.
+ *
+ * When the wait ends first, the caller stops waiting and reports the usual
+ * refusal. The lease record stays, so nothing is stranded: the recovery can
+ * be resumed by running it again, and it releases by the same recorded
+ * identity whether or not the abandoned work finished.
  */
 export async function boundedLeaseWait<T>(opts: {
   readonly work: Promise<T>;

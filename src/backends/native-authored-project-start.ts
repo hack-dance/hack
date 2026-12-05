@@ -6,6 +6,7 @@ import {
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
 import {
+  type NativeStartRefusal,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "../lib/native-authored-start-admission.ts";
@@ -152,22 +153,35 @@ function compilerDiagnostic(error: unknown): string | undefined {
   return error instanceof NativeConfigCompilerError ? error.code : undefined;
 }
 
-/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
-/** The extra line of a subset refusal that names what to change (HACK-2963). */
-function subsetReasonText(
+/**
+ * The causes of a subset refusal as this error keeps them (HACK-2963): only
+ * with `native_graph_subset`, and only the two fixed members of each entry.
+ */
+function subsetRefusalsOf(
   nativeCode: string | undefined,
-  reasons: readonly string[] | undefined
-): string {
+  refusals: readonly NativeStartRefusal[] | undefined
+): readonly NativeStartRefusal[] | undefined {
   if (
     nativeCode !== "native_graph_subset" ||
-    reasons === undefined ||
-    reasons.length === 0
+    refusals === undefined ||
+    refusals.length === 0
   ) {
-    return "";
+    return;
   }
-  return `\nThis project will not start on the native engine yet: ${reasons.join("; and ")}. Run hack config validate to check it before hack up.`;
+  return refusals.map(({ setting, reason }) => ({ setting, reason }));
 }
 
+/** The extra line of a subset refusal that names what to change (HACK-2963). */
+function subsetReasonText(
+  refusals: readonly NativeStartRefusal[] | undefined
+): string {
+  if (refusals === undefined) {
+    return "";
+  }
+  return `\nThis project will not start on the native engine yet: ${refusals.map((refusal) => refusal.reason).join("; and ")}. Run hack config validate to check it before hack up.`;
+}
+
+/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
   readonly canceled: boolean;
@@ -185,6 +199,12 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly code: "E_CONFIG_INVALID";
     readonly reason: "environment_name_not_portable";
   };
+  /**
+   * Why the native engine refuses this project (HACK-2963), when this
+   * frontend could name it. Set only with `native_graph_subset` and never
+   * empty; `hack up --json` reports it in `error.detail`.
+   */
+  readonly subsetRefusals?: readonly NativeStartRefusal[];
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -201,7 +221,7 @@ export class NativeAuthoredProjectStartError extends Error {
      * frontend worked it out from the plan before asking the runtime. Fixed
      * sentences only; used with `native_graph_subset` and nothing else.
      */
-    readonly subsetReasons?: readonly string[];
+    readonly subsetRefusals?: readonly NativeStartRefusal[];
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -256,7 +276,8 @@ export class NativeAuthoredProjectStartError extends Error {
           `${item.service ? `Service ${item.service}, ` : ""}${item.field}: ${item.message} ${item.fix}`
       )
       .join("\n");
-    const reasons = subsetReasonText(nativeCode, opts.subsetReasons);
+    const subsetRefusals = subsetRefusalsOf(nativeCode, opts.subsetRefusals);
+    const reasons = subsetReasonText(subsetRefusals);
     super(
       `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
@@ -276,6 +297,9 @@ export class NativeAuthoredProjectStartError extends Error {
     this.stage = stage;
     this.compilerCode = compilerCode;
     this.nativeConfigurationRefusals = configuration;
+    if (subsetRefusals) {
+      this.subsetRefusals = subsetRefusals;
+    }
   }
 }
 
@@ -1295,7 +1319,7 @@ async function failedAdmission(opts: {
   readonly hookOwner: NativeAuthoredHookOwner | undefined;
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
-  readonly subsetReasons: readonly string[] | undefined;
+  readonly subsetRefusals: readonly NativeStartRefusal[] | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
@@ -1346,7 +1370,7 @@ async function failedAdmission(opts: {
     stage: opts.stage,
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
-    subsetReasons: opts.subsetReasons,
+    subsetRefusals: opts.subsetRefusals,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1502,7 +1526,7 @@ export async function serveNativeAuthoredProject(
         let nativeCode: string | undefined;
         // HACK-2963: what this frontend can already say about a subset
         // refusal, so the user is told which setting to change.
-        let subsetReasons: readonly string[] | undefined;
+        let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
@@ -1641,14 +1665,14 @@ export async function serveNativeAuthoredProject(
               processes: await hostProcesses?.proof(false),
             }),
           });
-          subsetReasons = nativeStartRefusals(
+          subsetRefusals = nativeStartRefusals(
             inputs.result.plan,
             inputs.result.routing_resolution,
             {
               https: opts.https !== undefined,
               hostOwner: hookOwner !== undefined,
             }
-          ).map((refusal) => refusal.reason);
+          );
           stage = "native-plan";
           const planned = await invokeNativeRuntime({
             runtime: opts.runtime,
@@ -1821,7 +1845,7 @@ export async function serveNativeAuthoredProject(
             nativeCode,
             nativeCauseCode,
             hookOwner,
-            subsetReasons,
+            subsetRefusals,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };

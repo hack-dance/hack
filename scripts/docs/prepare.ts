@@ -4,14 +4,11 @@ import { curateCliReference } from "./curate-cli";
 import { embedDiagrams } from "./diagrams";
 import { pinInstallerExamples } from "./installer-pin";
 import {
-  definitionLinkPattern,
-  inlineLinkPattern,
   type LlmsPageEntry,
-  maskInlineCodeSpans,
   renderLlmsIndex,
   renderMarkdownDocument,
-  splitMarkdownBlocks,
-  unmaskInlineCodeSpans,
+  rewriteMarkdownLinks,
+  stripLeadingMarkdownH1,
 } from "./llms";
 import versions from "./versions.json";
 
@@ -22,7 +19,6 @@ export const repositoryRoot = resolve(import.meta.dir, "../..");
 const canonicalDocsRoot = resolve(repositoryRoot, "docs");
 const output = resolve(repositoryRoot, "site/content/docs");
 const markdownOutput = resolve(repositoryRoot, "site/public/docs");
-const heading = /^#\s+(.+)$/m;
 const privatePath =
   /(?:^|\/)(?:_docs|\.hack-local|\.claude|\.codex|test-execution|node_modules|_internal|internal|evidence)(?:\/|$)/i;
 const external = /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i;
@@ -117,45 +113,16 @@ export function rewriteTarget(target: string, source: string): string {
   return `https://github.com/hack-dance/hack/${isFile ? "blob" : "tree"}/${activeRevision}/${encoded}${suffix}`;
 }
 
-function rewriteProseLinks(chunk: string, source: string): string {
-  let rewritten = chunk;
-  for (const pattern of [inlineLinkPattern, definitionLinkPattern]) {
-    rewritten = rewritten.replace(
-      pattern,
-      (full, prefix: string, rawTarget: string, suffix: string) => {
-        if (!rawTarget) {
-          return full;
-        }
-        const isAngle = rawTarget.startsWith("<") && rawTarget.endsWith(">");
-        const inner = isAngle ? rawTarget.slice(1, -1) : rawTarget;
-        const replacement = rewriteTarget(inner, source);
-        // Repository blob pages are navigable sources, not browser image assets.
-        // Keep the source available without publishing a broken image embed.
-        const publishedPrefix =
-          prefix.startsWith("!") && external.test(replacement)
-            ? `View image: ${prefix.slice(1)}`
-            : prefix;
-        const formattedTarget = isAngle ? `<${replacement}>` : replacement;
-        return `${publishedPrefix}${formattedTarget}${suffix}`;
-      }
-    );
-  }
-  return rewritten;
-}
-
-/** Rewrite prose links outside fenced and inline code to canonical site or pinned GitHub routes. */
+/** Rewrite prose links outside code and HTML blocks to canonical site or pinned GitHub routes. */
 export function rewriteLinks(content: string, source: string): string {
   // Keep command/code examples byte-for-byte. Only prose links are navigational.
-  return splitMarkdownBlocks(content)
-    .map((block) => {
-      if (block.fenced) {
-        return block.text;
-      }
-      const { masked, codeSpans } = maskInlineCodeSpans(block.text);
-      const rewritten = rewriteProseLinks(masked, source);
-      return unmaskInlineCodeSpans(rewritten, codeSpans);
-    })
-    .join("\n");
+  // Repository blob pages are navigable sources, not browser image assets.
+  return rewriteMarkdownLinks(content, {
+    rewriteAutolinks: false,
+    transform: (target) => rewriteTarget(target, source),
+    shouldConvertImageToLink: (_rawTarget, replacement) =>
+      external.test(replacement),
+  });
 }
 
 async function writeOrCheck(
@@ -502,7 +469,7 @@ async function stageVersion(
       ? `Editorial source: ${entry.snapshot}; based on ${entry.source.revision}${editorialProvenanceLabel(entry.source)}`
       : `Original: ${entry.file}; revision: ${manifest.revision}; SHA-256: ${entry.sha256}${additions.provenance}`;
     const page = await embedDiagrams(
-      text.replace(heading, "").trim(),
+      stripLeadingMarkdownH1(text),
       diagrams,
       `${version}/${entry.slug}`
     );

@@ -31,6 +31,7 @@ import { composeConfigHashDriftScenario } from "./scenarios/compose-config-hash-
 import { composeForegroundSignalScenario } from "./scenarios/compose-foreground-signal.ts";
 import { composeLongOneshotScenario } from "./scenarios/compose-long-oneshot.ts";
 import { composeShortOneshotScenario } from "./scenarios/compose-short-oneshot.ts";
+import { configAdoptRoutedScenario } from "./scenarios/config-adopt-routed.ts";
 import { dataExportScenario } from "./scenarios/data-export.ts";
 import { dataImportScenario } from "./scenarios/data-import.ts";
 import { dependencyCacheScenario } from "./scenarios/dependency-cache.ts";
@@ -175,6 +176,7 @@ export const ALL_SCENARIOS: readonly Scenario[] = [
   nativeComposeAdoptionJobWorktreesScenario,
   nativeComposeAdoptionRoutingWorktreesScenario,
   nativeComposeAdoptionSourceBindWorktreesScenario,
+  configAdoptRoutedScenario,
   lifecycleHostProcessScenario,
   worktreeParallelUpScenario,
   composeBranchScaleScenario,

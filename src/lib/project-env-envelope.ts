@@ -28,6 +28,7 @@ import {
   hkdfSync,
   randomBytes,
 } from "node:crypto";
+import { ProjectEnvValueDecryptError } from "./project-env-decrypt-error.ts";
 
 export const PROJECT_ENV_V2_KEY_PREFIX = "hack-env-key-v2:";
 export const PROJECT_ENV_V2_VALUE_PREFIX = "v2";
@@ -83,7 +84,7 @@ export class ProjectEnvValueTextError extends Error {
 }
 
 function invalidValue(): Error {
-  return new Error("Invalid secure env value.");
+  return new ProjectEnvValueDecryptError();
 }
 
 /** Decode unpadded base64url that re-encodes to itself and has `bytes` bytes. */

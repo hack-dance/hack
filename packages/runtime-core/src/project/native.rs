@@ -48,6 +48,8 @@ pub struct NativeInputs {
     pub host: Option<hack_config_compiler::host::HostConfig>,
     /// Destination keys only; values cannot enter public engine configuration or receipts.
     pub managed_environment: ManagedValues,
+    /// The one route a publishing graph owner admitted; see [`RoutePermit`].
+    pub route: Option<RouteIntent>,
 }
 
 /// Compiler-selected logical topology, without physical engine identities.
@@ -434,6 +436,7 @@ pub fn compile(options: CompileOptions<'_>) -> Result<NativeInputs, CandidateErr
             options.profiles,
             Some(options.managed_values),
             None,
+            None,
         )
     })
 }
@@ -448,7 +451,41 @@ pub(crate) fn review_inputs(
     request: &[u8],
     profiles: &[String],
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, None)
+    compile_inputs(request, profiles, None, None, None)
+}
+
+/// Admits the one supported route shape (see [`route_intent`]) into
+/// [`NativeInputs`]. Issued only by a graph owner that publishes the route and
+/// reports ready after it, so the ordinary [`compile`] and [`review`] entry
+/// points keep refusing every project that sets `routes`.
+pub(crate) struct RoutePermit(());
+impl RoutePermit {
+    pub(crate) fn publishing_owner() -> Self {
+        Self(())
+    }
+}
+/// [`compile`] for a graph owner that publishes the project's route.
+pub(crate) fn compile_routed(
+    options: CompileOptions<'_>,
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    crate::timings::measure(crate::timings::Step::PlanCompile, None, |_| {
+        compile_inputs(
+            options.request,
+            options.profiles,
+            Some(options.managed_values),
+            None,
+            Some(permit),
+        )
+    })
+}
+/// [`review_inputs`] for a graph owner that publishes the project's route.
+pub(crate) fn review_routed(
+    request: &[u8],
+    profiles: &[String],
+    permit: &RoutePermit,
+) -> Result<NativeInputs, CandidateError> {
+    compile_inputs(request, profiles, None, None, Some(permit))
 }
 
 /// Issued only after the tagged frontend source permit has been verified.
@@ -483,6 +520,7 @@ pub(crate) fn compile_frontend(
         options.profiles,
         Some(options.managed_values),
         Some(hooks),
+        None,
     )
 }
 pub(crate) fn review_frontend(
@@ -490,7 +528,7 @@ pub(crate) fn review_frontend(
     profiles: &[String],
     hooks: &FrontendHooks,
 ) -> Result<NativeInputs, CandidateError> {
-    compile_inputs(request, profiles, None, Some(hooks))
+    compile_inputs(request, profiles, None, Some(hooks), None)
 }
 
 #[cfg(test)]
@@ -510,12 +548,14 @@ fn compile_inputs(
     profiles: &[String],
     managed_values: Option<&ManagedValues>,
     frontend: Option<&FrontendHooks>,
+    publishing: Option<&RoutePermit>,
 ) -> Result<NativeInputs, CandidateError> {
     let PlanResult::Success {
         plan,
         semantic_hash,
         local_resolution,
         environment_plan,
+        routing_resolution,
         ..
     } = hack_config_compiler::environment::plan(request, profiles)
     else {
@@ -566,10 +606,16 @@ fn compile_inputs(
     if topology.is_some() && !plan.storage.is_empty() {
         return Err(refused());
     }
+    // Only a publishing owner admits a route, and only the one supported shape;
+    // any other routing refuses here before a private copy is made.
+    let route = match publishing {
+        Some(_) => route_intent(&plan, routing_resolution.as_deref())?,
+        None => None,
+    };
     if plan.source.root != "."
         || !plan.configs.is_empty()
         || !plan.secrets.is_empty()
-        || plan.routes.is_some()
+        || plan.routes.is_some() != route.is_some()
         || plan.open.is_some()
         || (plan.host_bindings.is_some() && frontend.is_none_or(|owner| owner.processes.is_none()))
         || (plan.host.is_some() && frontend.is_none())
@@ -740,6 +786,7 @@ fn compile_inputs(
         topology,
         host: plan.host,
         managed_environment,
+        route,
     })
 }
 

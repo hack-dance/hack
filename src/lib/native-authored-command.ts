@@ -64,7 +64,10 @@ import {
 } from "../backends/native-authored-unreserved-start.ts";
 import { nativeRuntimeUnavailableMessage } from "../backends/native-beta.ts";
 import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
-import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
+import {
+  NativeAuthoredExecSelectionUnknownError,
+  resolveNativeAuthoredExecStaleEnvWarning,
+} from "../backends/native-exec-stale-env.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
@@ -297,7 +300,8 @@ function assertForegroundOptions(options: NativeComposeCommandOptions): void {
     process.platform !== "darwin" ||
     !["up", "down", "restart"].includes(options.operation) ||
     options.detach ||
-    options.json ||
+    // `restart --json` is a detached restart through the launcher (HACK-2927).
+    (options.json && options.operation !== "restart") ||
     options.recover ||
     options.unsupportedOptions ||
     options.services?.length ||
@@ -1509,7 +1513,12 @@ export async function tryNativeAuthoredCommand(
       branch: options.instance ?? null,
       authored: true,
     };
-    if ((await loadNativeAuthoredProjectRun(scope))?.record.detached) {
+    // `--json` restarts detached, as for an image project: the launcher
+    // reports the result as one JSON value (HACK-2927).
+    if (
+      options.json ||
+      (await loadNativeAuthoredProjectRun(scope))?.record.detached
+    ) {
       // The detached owner's output is not shown: refuse the cap here.
       await assertNativeAuthoredStartTimeoutWithinCap({ projectRoot, env });
       return await startNativeDetachedUp({
@@ -1524,7 +1533,7 @@ export async function tryNativeAuthoredCommand(
             env: options.overlay,
           },
         }),
-        json: false,
+        json: options.json === true,
         diagnosticScope: scope,
       });
     }
@@ -1612,6 +1621,13 @@ export function nativeAuthoredCommandFailure(input: {
       code: "E_LIFECYCLE_FAILED",
       message: pending ? contract.pending : contract.notStarted,
       detail: { status: pending ? "pending" : "not_started" },
+    });
+  }
+  if (input.error instanceof NativeAuthoredExecSelectionUnknownError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message: input.error.message,
+      detail: { status: "not_run" },
     });
   }
   if (

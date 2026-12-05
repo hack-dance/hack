@@ -192,19 +192,26 @@ test("post-effect context drift retains pending ownership; exact same-inode byte
     await store.close();
   }
 });
-test("candidate build edits refuse before any retained effect or rollback overwrite", async () => {
+test("candidate build edits refuse execution and rollback archives them without retained effects", async () => {
   const { store, generation } = await prepared();
   try {
     await store.publish({ generation, binary: h.compiler });
     const path = join(h.root, ".hack/hack.project.json");
     const original = await readFile(path, "utf8");
-    await writeFile(
-      path,
-      original.replace('"context":"."', '"context":"changed"')
-    );
-    await red(store.loadActive());
-    await red(store.rollback());
-    expect((await h.receipt()).publication?.phase).toBe("active");
+    const edited = original.replace('"context":"."', '"context":"changed"');
+    await writeFile(path, edited);
+    await expect(store.loadActive()).rejects.toMatchObject({
+      code: "E_LEGACY_ADOPTION_EDITED",
+    });
+    // HACK-2905: rollback keeps the edit in the private archive, never
+    // overwriting it, and restores the originals.
+    const { archivedEdit } = await store.rollback();
+    if (!archivedEdit) {
+      throw new Error("missing archived edit");
+    }
+    expect(await readFile(archivedEdit, "utf8")).toBe(edited);
+    expect(await Bun.file(path).exists()).toBe(false);
+    expect((await h.receipt()).publication?.phase).toBe("rolled-back");
     await assertNoAllocation();
   } finally {
     await store.close();

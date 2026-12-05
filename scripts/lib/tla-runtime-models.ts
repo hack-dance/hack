@@ -3060,26 +3060,27 @@ const contracts: readonly ModelContract[] = [
     // apps/desktop/core/src/config_edit/buffer.rs: the desktop Config draft.
     // A save replaces only the version the user saw (Base or the version
     // chosen with Keep mine), a dirty draft is never reloaded quietly, and
-    // an unchanged draft writes nothing.
+    // an unchanged draft writes nothing, and quitting with edits needs
+    // Discard or a Save all that left the draft clean.
     name: "config-draft",
     module: "ConfigDraft",
-    states: 752,
+    states: 2702,
     invariant: "NoBlindOverwrite",
-    fields: ["draft = 2", "blind = TRUE", "base = 2", "disk = 2", "mine = -3"],
+    fields: ["draft = 3", "blind = TRUE", "base = 3", "disk = 3", "mine = -3"],
     additionalControls: [
       {
         name: "quiet-reload-dirty",
         negative: true,
         workers: 1,
         invariant: "EditsKept",
-        fields: ["draft = 3", "base = 3", "mine = 2", "disk = 3"],
+        fields: ["draft = 2", "base = 2", "mine = 3", "disk = 2"],
       },
       {
         name: "keep-mine-any",
         negative: true,
         workers: 1,
         invariant: "NoBlindOverwrite",
-        fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 2"],
+        fields: ["blind = TRUE", "armed = -1", "chosen = -1", "disk = 3"],
       },
       {
         name: "noop-writes",
@@ -3087,6 +3088,19 @@ const contracts: readonly ModelContract[] = [
         workers: 1,
         invariant: "NoopWritesNothing",
         fields: ["draft = 1", "bogus = TRUE", "disk = 1"],
+      },
+      {
+        name: "quit-before-clean",
+        negative: true,
+        workers: 1,
+        invariant: "QuitKeepsEdits",
+        fields: [
+          'quit = "exited"',
+          "discarded = FALSE",
+          "draft = 3",
+          "base = 1",
+          "outside = 2",
+        ],
       },
     ],
   },
@@ -3343,6 +3357,49 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverStaleStop",
         fields: ['opc = "failed"', 'lease = "free"'],
+      },
+    ],
+  },
+  {
+    // One native-format run with one HTTP route (HACK-2908): the owner
+    // publishes before it reports ready, and the run's cleanup releases the
+    // publication, relay and slot before any container stops; see
+    // tests/models/tla/README.md.
+    name: "native-route-publication",
+    module: "RoutePublication",
+    states: 83,
+    invariant: "NoReadyWithoutRoute",
+    fields: ["unsafeReady = TRUE", "reported = TRUE"],
+    additionalControls: [
+      {
+        name: "stop-before-release",
+        negative: true,
+        invariant: "NoStopBeforeRelease",
+        fields: ['graph = "stopped"', 'cleanup = "stopped"'],
+        workers: 1,
+      },
+      {
+        name: "unbound-exit",
+        negative: true,
+        invariant: "NoUnboundExit",
+        fields: [
+          "earlyExit = TRUE",
+          "proof = FALSE",
+          'cleanup = "released"',
+          'owner = "alive"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "retirement-reachable",
+        negative: true,
+        invariant: "NeverRetired",
+        fields: [
+          'graph = "stopped"',
+          'slot = "free"',
+          'claim = "none"',
+          'child = "reaped"',
+        ],
       },
     ],
   },
@@ -4907,6 +4964,86 @@ const contracts: readonly ModelContract[] = [
         negative: true,
         invariant: "NeverHits",
         ...statKeyedHits({ withCtime: true, stale: false }),
+      },
+    ],
+  },
+  {
+    // HACK-2905: the adopted project's published candidate is pinned by its
+    // bytes. Up runs only on the published bytes (an identical save is
+    // re-pinned); rollback journals the exact edit, archives it and restores
+    // the originals. `negative` checks identity only, `up-no-check` nothing;
+    // `discard-edit` drops an edit; `unbound-archive` accepts any file in the
+    // edit slot. Witnesses are the violating states.
+    name: "adoption-candidate-pin",
+    module: "CandidatePin",
+    states: 474,
+    invariant: "NoRunOnEditedBytes",
+    fields: [
+      'ranBytes = "edited"',
+      'bytes = "edited"',
+      'ident = "pinned"',
+      'lastUp = "ran"',
+      'phase = "active"',
+      'shape = "regular"',
+    ],
+    additionalControls: [
+      {
+        name: "up-no-check",
+        negative: true,
+      },
+      {
+        name: "discard-edit",
+        negative: true,
+        invariant: "NoLostEdit",
+        fields: [
+          'phase = "rolledBack"',
+          'rolledFrom = "edited"',
+          'editSlot = "empty"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "rolledBack"',
+            'rolledFrom = "edited"',
+            'editSlot = "foreign"',
+            'originals = "restored"',
+            'bytes = "absent"',
+          ],
+        ],
+      },
+      {
+        name: "unbound-archive",
+        negative: true,
+        invariant: "ArchiveIsTheEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "foreign"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "UpNeverRuns",
+        fields: [
+          'ranBytes = "published"',
+          'lastUp = "ran"',
+          'phase = "active"',
+        ],
+      },
+      {
+        name: "edit-reported",
+        negative: true,
+        invariant: "NeverReportsEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "edited"',
+          "record = TRUE",
+        ],
       },
     ],
   },

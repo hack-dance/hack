@@ -204,6 +204,18 @@ impl ExecutionContext {
     pub fn for_conversion(&self) -> Result<Self, String> {
         self.with_controlled_path()?.with_backend("compose")
     }
+    /// `hack init` for the terminal drawer, bound like the other commands the
+    /// drawer runs later: only controlled `PATH` directories, so a directory
+    /// another account can write never chooses a tool `init` runs.
+    ///
+    /// # Errors
+    /// `program` isn't absolute, or the context fails its checks.
+    pub fn init_command(&self, program: &str) -> Result<CommandSpec, String> {
+        self.with_controlled_path()?.bind(&CommandSpec {
+            program: program.into(),
+            args: vec!["init".into()],
+        })
+    }
     /// The same context with `PATH` reduced to directories no other user can
     /// change; with none left, the context's system default PATH applies.
     pub fn with_controlled_path(&self) -> Result<Self, String> {

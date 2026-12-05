@@ -426,9 +426,20 @@ impl Receipt {
                 return Err(refused());
             }
         }
-        for (index, (name, _)) in self.readiness.iter().enumerate() {
+        // At most one service carries a route, in the reviewed Compose-format shape.
+        let mut routed = 0;
+        for (index, (name, ready)) in self.readiness.iter().enumerate() {
             let key = format!("container:{name}");
             let resource = self.resources.get(&key).ok_or_else(refused)?;
+            if let Some(route) = &resource.routing {
+                routed += 1;
+                if routed > 1
+                    || *ready == Condition::Completed
+                    || !super::super::routes::valid_intent(route)
+                {
+                    return Err(refused());
+                }
+            }
             let expected_networks = self.topology.as_ref().map_or_else(
                 || vec!["default".to_owned()],
                 |topology| topology.attachments[name].keys().cloned().collect(),
@@ -440,7 +451,6 @@ impl Receipt {
                     .image
                     .as_deref()
                     .is_none_or(|image| !image_id(image))
-                || resource.routing.is_some()
                 || !resource.loopback_ports.is_empty()
                 || resource.networks.as_ref() != Some(&expected_networks)
                 || resource.outbound
@@ -648,6 +658,11 @@ pub(super) fn reserve(candidate: &Candidate, receipt: &Receipt) -> Result<PathBu
     let run = receipt.review.scope().run;
     let root = directory(candidate, run)?;
     if !directory_absent(candidate, &super::archive::directory(candidate, run)?)? {
+        return Err(refused());
+    }
+    // HACK-2908: bridge slots and host publications are keyed by run id alone.
+    // An id that already names a Compose-format run is never reused here.
+    if super::super::compose_journal_exists(candidate, run) {
         return Err(refused());
     }
     state::private_directory(root.parent().ok_or_else(refused)?)?;

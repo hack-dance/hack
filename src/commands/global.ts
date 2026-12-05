@@ -1128,9 +1128,16 @@ async function warnIfSessionsMuxUnavailable(): Promise<void> {
   }
 }
 
-/** The one line `hack global install` prints when no docker executable is on PATH. */
-export const DOCKER_STEPS_SKIPPED_MESSAGE =
-  "Docker is not installed, so the Docker steps (networks, proxy, DNS and logging containers) were skipped. Native projects do not need them; for Compose projects, install Docker and rerun hack global install.";
+/**
+ * The one line `hack global install` prints when no docker executable is on
+ * PATH. The rerun command names the launcher the user ran (`hack`, or the
+ * candidate's `hack-next`), so it runs as pasted.
+ */
+export function dockerStepsSkippedMessage(
+  command: (args: readonly string[]) => string = currentLauncherCommand
+): string {
+  return `Docker is not installed, so the Docker steps (networks, proxy, DNS and logging containers) were skipped. Native projects do not need them; for Compose projects, install Docker and rerun ${command(["global", "install"])}.`;
+}
 
 /**
  * The closing "Next:" note of `hack global install`. Commands name the
@@ -1180,7 +1187,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
   await ensureOptionalInstallDependencies({ spinner: s, installBrewDeps });
   await warnIfSessionsMuxUnavailable();
   if (!docker) {
-    logger.info({ message: DOCKER_STEPS_SKIPPED_MESSAGE });
+    logger.info({ message: dockerStepsSkippedMessage() });
     return 0;
   }
   const useStaticIps = await ensureGlobalDockerNetworks({ spinner: s });

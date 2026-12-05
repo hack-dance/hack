@@ -22,7 +22,7 @@ service, have their own codes.
 | Command | Supported on native | Refusal for unsupported forms | What a Compose project can use that native lacks |
 | --- | --- | --- | --- |
 | `hack up` | Whole project or selected services from a Compose file, in the foreground, with `--detach`, or with `--json` (detached) | `E_USAGE` for `--target`; authored native projects still refuse service selection | See the configuration gaps below. |
-| `hack restart` | Whole project in the foreground. Compose-backed projects also support detached restart through `--json`. | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms and for `--json`. The parser rejects `--detach` on either backend. | Restart selected services. |
+| `hack restart` | Whole project in the foreground. Detached restart through `--json` on Compose-backed projects and, on macOS, on authored projects (HACK-2927). | `E_USAGE` for service selection or `--target` on Compose-backed projects. Authored projects return `E_NATIVE_PROJECT_UNSUPPORTED` for those forms. The parser rejects `--detach` on either backend. | Restart selected services. |
 | `hack down`, `hack down --recover` | Whole-project stop and explicit recovery for an interrupted native run | `E_NATIVE_PROJECT_UNSUPPORTED` for authored `down --json` or env/profile overrides | Use JSON for ordinary stops with an authored project. Native recovery applies to native owners. |
 | `hack ps` | Status and `--json` | `E_NATIVE_PROJECT_UNSUPPORTED` for an authored `ps --profile` | Select Compose profiles when listing services. |
 | `hack logs` | Finite snapshots and live follow under verification. Compose-backed projects accept a service name or all services. Authored projects require one service. | `E_USAGE` for `--loki`, `--services`, `--query`, `--until` and `--pretty`. Authored projects without a service return `E_NATIVE_PROJECT_UNSUPPORTED`. | Query Loki history, choose several services with `--services`, and use Compose log formatting and line-size controls. |
@@ -47,6 +47,14 @@ for other frontend operations.
   or override it with `HACK_NATIVE_START_TIMEOUT_SECONDS`. Values must be whole
   seconds from 60 to 600. Invalid settings give `E_CONFIG_INVALID`. The
   runtime reports expiry as `graph_timeout`.
+- A native-format project restarts as a whole: `hack restart <service>`
+  refuses with `E_NATIVE_PROJECT_UNSUPPORTED` and says to run `hack restart`
+  (both backends). On the native engine, `hack restart --json` is a detached
+  restart that reports one JSON value, as for an image project.
+- While a native-format project runs, `exec`, `run` and `logs` check that its
+  file (and `.hack/hack.local.json`) still has the bytes it started with. An
+  editor's save of the same bytes keeps working; any changed byte refuses until
+  `hack restart`.
 - Authored native startup uses `HACK_COMPOSE_STARTUP_TIMEOUT_MS` with a
   90,000 ms default and a 300,000 ms maximum. Out-of-range values give
   `E_USAGE`. This is separate from the detached launcher ceiling.

@@ -133,13 +133,20 @@ fn current(
     )?;
     let resource = targets
         .receipt
+        .as_ref()
+        .ok_or_else(refused)?
         .resources
         .get(&format!("container:{}", selected.previous.service))
         .ok_or_else(refused)?;
     let endpoint = targets.endpoint(&selected.previous).ok_or_else(refused)?;
     restart_policy::verify_admitted(
         resource,
-        &inspect_resource(engine, &targets.receipt, resource)?.ok_or_else(refused)?,
+        &inspect_resource(
+            engine,
+            targets.receipt.as_ref().ok_or_else(refused)?,
+            resource,
+        )?
+        .ok_or_else(refused)?,
     )?;
     if !eligible(
         &selected.previous,
@@ -198,6 +205,8 @@ pub(in crate::provider::graph) fn changed_publications(
             for (&slot, assignment) in assignments {
                 let resource = targets
                     .receipt
+                    .as_ref()
+                    .ok_or_else(refused)?
                     .resources
                     .get(&format!("container:{}", assignment.service))
                     .ok_or_else(refused)?;

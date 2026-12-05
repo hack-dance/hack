@@ -261,7 +261,7 @@ pass is a receipt only once that hosted job has run it.
 | child exits during start | `child-exited`; the claim is removed. |
 | cancel before the gate | Abort after the claim: `cancelled`, the gate never opens, the gate exits, no claim, nothing served. |
 | cancel during retry | Abort after three retries: `cancelled`, the owned placeholder is stopped, the claim is removed, and a bystander survives. |
-| cancel during backoff | With a 5 s backoff, an abort returns within 2.5 s. |
+| cancel during backoff | With a 60 s backoff, an abort returns within 15 s (stopping the owned child included). |
 | placeholder is not readiness | A live non-listening child hits `deadline` within its bound and is stopped. |
 | deadline spent in the lock wait | `deadline`, not `foreign-listener`; a healthy matching helper is not adopted and survives. |
 | probe cut by the deadline | A silent listener gives `deadline` when the deadline shortened the probe, and `foreign-listener` after a full-length probe. |

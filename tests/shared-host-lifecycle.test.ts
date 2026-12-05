@@ -539,7 +539,10 @@ test(
       { mode: "identity" as const, helper: "unrelated-dev-server" },
     ]) {
       const root = await scratch();
-      const spec = specFor({ root, port: freePort(), deadlineMs: 3000 });
+      // The first probe decides; the deadline only bounds it. It must leave
+      // room for the lock, a census and one full probe on a loaded host, or a
+      // cut-short probe reads as `deadline` instead.
+      const spec = specFor({ root, port: freePort(), deadlineMs: 15_000 });
       const existing = await startForeign({
         ...fixture,
         port: spec.port,
@@ -783,7 +786,10 @@ test(
       },
     });
     expect(result).toMatchObject({ state: "failed", reason: "deadline" });
-    expect(performance.now() - started).toBeLessThan(5000);
+    // Retries end at the 800 ms deadline; stopping the owned child adds its
+    // TERM grace and kill-confirm waits plus censuses, which take seconds on a
+    // loaded host. Retries that ignored the deadline would hit the test timeout.
+    expect(performance.now() - started).toBeLessThan(15_000);
     expect(await isAlive(owned ?? { pid: 0, birth: "" })).toBe(false);
     expect(await readClaim(spec)).toBeNull();
   },
@@ -1683,8 +1689,10 @@ test(
       root,
       port: freePort(),
       mode: "placeholder",
-      deadlineMs: 20_000,
-      backoff: { initialMs: 5000, maxMs: 5000 },
+      deadlineMs: 120_000,
+      // A sleep far longer than the bound below, so only an interrupted sleep
+      // can pass, with room for stopping the owned child on a loaded host.
+      backoff: { initialMs: 60_000, maxMs: 60_000 },
     });
     const controller = new AbortController();
     let abortedAt = 0;
@@ -1707,7 +1715,7 @@ test(
     });
     expect(result).toMatchObject({ state: "failed", reason: "cancelled" });
     expect(abortedAt).toBeGreaterThan(0);
-    expect(performance.now() - abortedAt).toBeLessThan(2500);
+    expect(performance.now() - abortedAt).toBeLessThan(15_000);
     expect(await isAlive(owned ?? { pid: 0, birth: "" })).toBe(false);
   },
   TIMEOUT

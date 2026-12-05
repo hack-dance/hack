@@ -4968,6 +4968,86 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // HACK-2905: the adopted project's published candidate is pinned by its
+    // bytes. Up runs only on the published bytes (an identical save is
+    // re-pinned); rollback journals the exact edit, archives it and restores
+    // the originals. `negative` checks identity only, `up-no-check` nothing;
+    // `discard-edit` drops an edit; `unbound-archive` accepts any file in the
+    // edit slot. Witnesses are the violating states.
+    name: "adoption-candidate-pin",
+    module: "CandidatePin",
+    states: 474,
+    invariant: "NoRunOnEditedBytes",
+    fields: [
+      'ranBytes = "edited"',
+      'bytes = "edited"',
+      'ident = "pinned"',
+      'lastUp = "ran"',
+      'phase = "active"',
+      'shape = "regular"',
+    ],
+    additionalControls: [
+      {
+        name: "up-no-check",
+        negative: true,
+      },
+      {
+        name: "discard-edit",
+        negative: true,
+        invariant: "NoLostEdit",
+        fields: [
+          'phase = "rolledBack"',
+          'rolledFrom = "edited"',
+          'editSlot = "empty"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+        alternativeWitnesses: [
+          [
+            'phase = "rolledBack"',
+            'rolledFrom = "edited"',
+            'editSlot = "foreign"',
+            'originals = "restored"',
+            'bytes = "absent"',
+          ],
+        ],
+      },
+      {
+        name: "unbound-archive",
+        negative: true,
+        invariant: "ArchiveIsTheEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "foreign"',
+          'originals = "restored"',
+          'bytes = "absent"',
+        ],
+      },
+      {
+        name: "reachability",
+        negative: true,
+        invariant: "UpNeverRuns",
+        fields: [
+          'ranBytes = "published"',
+          'lastUp = "ran"',
+          'phase = "active"',
+        ],
+      },
+      {
+        name: "edit-reported",
+        negative: true,
+        invariant: "NeverReportsEdit",
+        fields: [
+          'phase = "rolledBack"',
+          "reported = TRUE",
+          'editSlot = "edited"',
+          "record = TRUE",
+        ],
+      },
+    ],
+  },
+  {
     name: "native-image-archive-budget",
     module: "ArchiveBudget",
     states: 168,

@@ -7,6 +7,33 @@ import { openTerminalControl } from "./tty-process-group.ts";
 
 export const TTY_SUPERVISOR_ARGUMENT = "--internal-tty-supervisor";
 
+/**
+ * The version of the messages the wrapper and the supervisor exchange. The
+ * supervisor is started from a path on disk, so an update between the two
+ * launches can pair different versions of Hack. The supervisor states this
+ * number when it is ready, and the wrapper starts nothing unless it matches.
+ *
+ * 2: the start message carries the command's whole environment, which the
+ *    supervisor applies to the command only.
+ */
+export const TTY_SUPERVISOR_PROTOCOL = 2;
+
+/** Whether a supervisor's `ready` message is from this version's protocol. */
+export function isCurrentSupervisorReady(message: unknown): boolean {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    "kind" in message &&
+    message.kind === "ready" &&
+    "protocol" in message &&
+    message.protocol === TTY_SUPERVISOR_PROTOCOL
+  );
+}
+
+/** Fixed text for a start message this supervisor cannot act on. */
+export const TTY_SUPERVISOR_START_REFUSED =
+  "Hack could not start the command: the start request did not match this version of Hack. If Hack was being updated, run the command again. Nothing was started.";
+
 type StartMessage = {
   readonly kind: "start";
   readonly command: string[];
@@ -65,6 +92,21 @@ export async function runTtySupervisor(): Promise<number> {
     if (message === "ack" && completed !== null && !cancelled) {
       result.resolve(completed);
     }
+    if (
+      !started &&
+      typeof message === "object" &&
+      message !== null &&
+      "kind" in message &&
+      message.kind === "start" &&
+      !isStartMessage(message)
+    ) {
+      // A start request from another version of Hack, for example one with
+      // no environment. Say so and end, instead of waiting for ever.
+      started = true;
+      process.stderr.write(`${TTY_SUPERVISOR_START_REFUSED}\n`);
+      result.resolve(1);
+      return;
+    }
     if (!started && isStartMessage(message)) {
       started = true;
       try {
@@ -95,7 +137,7 @@ export async function runTtySupervisor(): Promise<number> {
       }
     }
   });
-  process.send({ kind: "ready" });
+  process.send({ kind: "ready", protocol: TTY_SUPERVISOR_PROTOCOL });
   const code = await result.promise;
   terminal.close();
   return code;

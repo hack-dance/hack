@@ -5,7 +5,14 @@ import {
 } from "./child-environment.ts";
 import type { RunExitEvent, RunOptions } from "./shell.ts";
 import { openTerminalControl, signalOwnedGroup } from "./tty-process-group.ts";
-import { TTY_SUPERVISOR_ARGUMENT } from "./tty-supervisor.ts";
+import {
+  isCurrentSupervisorReady,
+  TTY_SUPERVISOR_ARGUMENT,
+  TTY_SUPERVISOR_START_REFUSED,
+} from "./tty-supervisor.ts";
+
+/** How long the supervisor has to answer a start request. */
+const START_ACKNOWLEDGEMENT_MS = 10_000;
 
 /** Own descendants before starting the command while preserving its real TTY. */
 export async function runWithTerminalGroup(opts: {
@@ -42,6 +49,7 @@ export async function runWithTerminalGroup(opts: {
   let cancellationCode: number | null = null;
   let escalation: ReturnType<typeof setTimeout> | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
+  let startAcknowledgement: ReturnType<typeof setTimeout> | undefined;
   let spawnObservation: Promise<void> = Promise.resolve();
   let observationError: unknown;
   const measurements: {
@@ -85,7 +93,13 @@ export async function runWithTerminalGroup(opts: {
         return;
       }
       if (message.kind === "ready") {
-        startCommand();
+        if (isCurrentSupervisorReady(message)) {
+          startCommand();
+        } else {
+          // Another version of Hack answered: it would not apply the
+          // command's environment the way this one expects.
+          failStartup();
+        }
       } else if (
         message.kind === "cancel" &&
         "signal" in message &&
@@ -97,8 +111,10 @@ export async function runWithTerminalGroup(opts: {
         "pid" in message &&
         typeof message.pid === "number"
       ) {
+        clearTimeout(startAcknowledgement);
         observeSpawn(message.pid);
       } else if (message.kind === "done") {
+        clearTimeout(startAcknowledgement);
         finishCommand(message);
       } else if (message.kind === "stop") {
         suspend();
@@ -144,15 +160,37 @@ export async function runWithTerminalGroup(opts: {
       cancel("SIGTERM", 1, true);
       return;
     }
-    child.send({
-      kind: "start",
-      command: [...options.command],
-      // Over the private channel to the supervisor; never a file or argv.
-      env: options.hackReexec
-        ? hackReexecEnvironment(options.env)
-        : childEnvironment(options.env),
-      hackReexec: options.hackReexec === true,
-    });
+    try {
+      child.send({
+        kind: "start",
+        command: [...options.command],
+        // Over the private channel to the supervisor; never a file or argv.
+        env: options.hackReexec
+          ? hackReexecEnvironment(options.env)
+          : childEnvironment(options.env),
+        hackReexec: options.hackReexec === true,
+      });
+    } catch {
+      failStartup();
+      return;
+    }
+    // The supervisor answers a start request at once, with the command's
+    // pid or with its failure. Silence means the request was lost.
+    startAcknowledgement = setTimeout(failStartup, START_ACKNOWLEDGEMENT_MS);
+  }
+  /**
+   * The command could not be started for a reason of Hack's own. End the
+   * supervisor and everything in its group, restore the terminal, exit 1.
+   */
+  function failStartup(): void {
+    if (cancellationCode !== null) {
+      return;
+    }
+    process.stderr.write(`${TTY_SUPERVISOR_START_REFUSED}\n`);
+    cancel("SIGTERM", 1, true);
+    if (!ready) {
+      child.kill("SIGKILL");
+    }
   }
   function cancel(
     signal: "SIGINT" | "SIGTERM",
@@ -232,6 +270,7 @@ export async function runWithTerminalGroup(opts: {
   } finally {
     clearTimeout(timeout);
     clearTimeout(escalation);
+    clearTimeout(startAcknowledgement);
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
     process.off("SIGTSTP", suspend);

@@ -82,6 +82,7 @@ import {
   confirmSafe,
   requireInteractive,
 } from "../lib/interactivity.ts";
+import { isKeychainDisabled } from "../lib/keychain.ts";
 import { appendHackHostTrustEnvironment } from "../lib/local-ca.ts";
 import { MACHINE_SCHEMAS, machineSuccess } from "../lib/machine-output.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
@@ -2874,6 +2875,20 @@ const handleEnvSet: CommandHandlerFor<typeof setSpec> = async ({
       .filter((entry): entry is string => typeof entry === "string")
       .join(" • "),
   });
+  // Hack reads the legacy `.hack/.env` only for variables the legacy
+  // contract (`hack.env.json`) declares. Without that, the write above
+  // succeeds and Hack itself never sees the value (HACK-2961): say so.
+  const contract = await readHackEnvContract({
+    projectDir: project.projectDir,
+  });
+  if (
+    contract.parseError === undefined &&
+    !contract.contract.vars.some((entry) => entry.key === key)
+  ) {
+    logger.warn({
+      message: `Hack will not read ${key} from ${envFile}: this project has no env layers, and its legacy env contract does not declare ${key}. \`hack env get\`, \`hack env explain\`, \`hack env exec\` and services do not receive it; only Compose's own \${${key}} substitution in the Compose file reads that file. Hack manages and delivers values that live in env layers; \`hack env migrate --json\` shows whether this project can be moved to them and what would change.`,
+    });
+  }
   return 0;
 };
 
@@ -3259,19 +3274,32 @@ const handleEnvUnset: CommandHandlerFor<typeof unsetSpec> = async ({
       envName,
     });
     await assertLegacyDotenvGitPrivate({ project, envFile });
+    // With keychain access switched off the keychain cannot be asked. The
+    // file is still cleaned, and the result says the keychain was not
+    // checked instead of failing with a stack trace (HACK-2961).
     const [dotenvResult, secretDeleted] = await Promise.all([
       removeDotEnvKey({ envFile, key }),
-      store.delete({
-        key: resolveEnvSecretKey({ key, envName }),
-      }),
+      store
+        .delete({ key: resolveEnvSecretKey({ key, envName }) })
+        .catch((error: unknown) => {
+          if (isKeychainDisabled()) {
+            return "unchecked" as const;
+          }
+          throw error;
+        }),
     ]);
 
+    let secretOutcome = "No secret entry";
+    if (secretDeleted === "unchecked") {
+      secretOutcome =
+        "Secret store not checked: keychain access is disabled by HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK";
+    } else if (secretDeleted) {
+      secretOutcome = `Deleted from ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}`;
+    }
     logger.success({
       message: [
         dotenvResult.changed ? `Updated ${envFile}` : `No ${key} in ${envFile}`,
-        secretDeleted
-          ? `Deleted from ${formatSecretStoreDescriptor({ descriptor: store.descriptor })}`
-          : "No secret entry",
+        secretOutcome,
       ].join(" • "),
     });
     return 0;

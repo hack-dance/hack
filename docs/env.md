@@ -1915,6 +1915,19 @@ env layers first. Preview with `hack env migrate --json`, then use
 `hack env migrate --apply`, which also converts projects with only `.hack/.env`.
 Then set or unset the service-scoped value.
 
+Hack reads the legacy `.hack/.env` only for variables that the legacy contract
+(`hack.env.json`) declares. In a project with no env layers, `hack env set KEY value` for a
+variable the contract does not declare (or with no contract at all) still writes
+`.hack/.env`, and then warns that Hack will not read it: `hack env get`, `hack env explain`,
+`hack env exec` and services do not receive the value, and only Compose's own `${KEY}`
+substitution in the Compose file reads that file. Hack manages and delivers values that live
+in env layers; `hack env migrate --json` shows whether the project can be moved to them. That
+migration refuses when it would change what a service receives, for example when a service
+does not list `.env` in `env_file`.
+
+With `HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK=1`, a legacy `hack env unset KEY` still removes
+the key from `.hack/.env` and reports that the secret store was not checked.
+
 Values migrated from `.hack/.env` live in the machine-local layer, and a later layer wins
 over a more specific scope in an earlier one. So to override a migrated key for one service,
 add `--local`: `hack env set KEY --service api --local`. Without it the new value goes to the

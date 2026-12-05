@@ -44,7 +44,7 @@ use hack_desktop_ui::icons::Glyph;
 use hack_desktop_ui::status::{Status, service_label};
 use hack_desktop_ui::tokens::{Mode, Palette, radius, size, space, text};
 
-gpui_kit::actions!(hack_desktop, [FocusSearch]);
+gpui_kit::actions!(hack_desktop, [FocusSearch, QuitApp]);
 
 /// The search shortcut: Cmd-K on macOS, Ctrl-K elsewhere.
 #[cfg(target_os = "macos")]
@@ -66,6 +66,11 @@ pub(crate) const ALWAYS_ON_REASON: &str =
 /// The window's key bindings.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(SEARCH_KEY, FocusSearch, SEARCH_CONTEXT)]);
+    // macOS only: Linux quits by closing the window, and Ctrl-Q belongs to
+    // the terminal there.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+    }
     crate::service_view::bind_keys(cx);
     crate::project_header::bind_keys(cx);
     #[cfg(hack_terminal)]
@@ -142,6 +147,14 @@ pub struct HackApp {
     /// The Config pane not on screen: the project's while Machine › Global
     /// config is open, the global one otherwise (`settle_config_pane`).
     pub(crate) parked_config: crate::config_view::ConfigPane,
+    /// Quitting or closing the window with unsaved Config drafts.
+    pub(crate) quit: hack_desktop_core::config_edit::quit::Flow,
+    /// Discard chose to close the window: the close hook lets it go.
+    pub(crate) quit_close_allowed: bool,
+    pub(crate) quit_task: Option<Task<()>>,
+    /// Which pane and instance each Config draft belongs to (`None`: the
+    /// global file), so Save all can show it again.
+    pub(crate) draft_owners: std::collections::HashMap<std::path::PathBuf, Option<InstanceKey>>,
     pub(crate) resource_inventory: crate::resource_inventory_view::InventoryPane,
     /// The sidebar service row whose actions menu is open: instance and
     /// service, since several open copies can list the same service name.
@@ -292,6 +305,10 @@ impl HackApp {
             tab: 0,
             config: Default::default(),
             parked_config: Default::default(),
+            quit: Default::default(),
+            quit_close_allowed: false,
+            quit_task: None,
+            draft_owners: Default::default(),
             resource_inventory: Default::default(),
             sidebar_menu: None,
             archived_open: false,
@@ -450,6 +467,12 @@ impl HackApp {
     /// Track window visibility; when it becomes visible again, refresh a
     /// missing, old or stale doctor result.
     pub fn watch_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Closing the window with unsaved Config drafts asks first.
+        let this = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |app, cx| app.window_should_close(window, cx))
+                .unwrap_or(true)
+        });
         self.window_visible = window.is_visible();
         self._visibility = Some(cx.observe_window_visibility(
             window,
@@ -2379,6 +2402,9 @@ impl Render for HackApp {
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
+            .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
+                this.request_quit(window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &crate::project_header::ShowServices, _, cx| {
                     this.set_tab(crate::project_header::TAB_SERVICES, cx);
@@ -2422,7 +2448,10 @@ impl Render for HackApp {
         // Setup renders independently of the project list phase.
         if self.pane == Pane::Setup {
             crate::follow_up_view::reconcile(self, &list);
-            return root.child(crate::setup_screen::render(self, &ui, window, cx));
+            let prompt = self.quit_prompt(&ui, cx);
+            return root
+                .child(crate::setup_screen::render(self, &ui, window, cx))
+                .children(prompt);
         }
         let follow_up = if self.pane == Pane::Project {
             crate::follow_up_view::render(self, &list, &ui, cx)
@@ -2544,6 +2573,7 @@ impl Render for HackApp {
         .when(!sheet, |d| {
             d.child(self.status_bar_with_cli(&list, &ui, cx))
         })
+        .children(self.quit_prompt(&ui, cx))
     }
 }
 

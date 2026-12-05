@@ -91,7 +91,7 @@ const FULL: &str = r#"{
 }
 "#;
 
-const FRAMES: [&str; 32] = [
+const FRAMES: [&str; 34] = [
     "config-overview",
     "config-lifecycle",
     "config-add-step",
@@ -120,6 +120,8 @@ const FRAMES: [&str; 32] = [
     "config-convert-ready",
     "config-convert-done",
     "config-converted-read-only",
+    "config-quit-prompt",
+    "config-quit-stopped",
     "global-config",
     "global-config-invalid",
     "global-config-add-option",
@@ -298,6 +300,42 @@ fn setup(
                 .expect("fixture edit");
             install(app, draft);
             app.config.section = Section::Lifecycle;
+        }
+        "config-quit-prompt" | "config-quit-stopped" => {
+            let mut draft = buffer(LEGACY);
+            let stopped = frame == "config-quit-stopped";
+            draft
+                .edit(Op::Set {
+                    path: JsonPath::parse("/lifecycle/up/before/1/command"),
+                    value: json!("bun run db:migrate:dev"),
+                })
+                .expect("fixture edit");
+            install(app, draft);
+            app.note_draft_owner(&config_path(Path::new(ROOT)));
+            app.config.section = Section::Lifecycle;
+            if stopped {
+                // Save all's save didn't land (a raced write): the quit was
+                // cancelled and Config shows the file, still dirty.
+                app.config.error = Some(super::quit::STOPPED.into());
+            } else {
+                // A second draft: the global file, waiting in the other pane.
+                let global = Path::new(super::global::FIXTURE_PATH);
+                let mut other = Buffer::from_text(
+                    global,
+                    Format::Json,
+                    "{\n  \"sessions\": { \"mux\": \"tmux\" }\n}\n",
+                );
+                other.set_text("{\n  \"sessions\": { \"mux\": \"none\" }\n}\n");
+                app.parked_config
+                    .buffers
+                    .insert(global.to_path_buf(), other);
+                app.draft_owners.insert(global.to_path_buf(), None);
+                let files = app.dirty_drafts().len();
+                app.quit = hack_desktop_core::config_edit::quit::Flow::Asking {
+                    intent: hack_desktop_core::config_edit::quit::Intent::Quit,
+                    files,
+                };
+            }
         }
         "config-saved" => {
             install(app, buffer(NATIVE));

@@ -46,6 +46,7 @@ mod convert;
 mod global;
 mod lifecycle;
 mod overview;
+mod quit;
 #[cfg(feature = "screenshots")]
 pub(crate) mod screenshots;
 mod services;
@@ -781,6 +782,7 @@ impl HackApp {
             .retain(|_, buffer| buffer.is_dirty() || !buffer.moved());
         if let Some(buffer) = self.config.buffers.get_mut(&file) {
             buffer.recheck_access();
+            self.note_draft_owner(&file);
             self.config.load = Load::Ready;
             self.config.editor = None;
             self.config.refresh_issues();
@@ -829,6 +831,7 @@ impl HackApp {
             if let Some(buffer) = self.config.buffers.get_mut(&file) {
                 buffer.recheck_access();
             }
+            self.note_draft_owner(&file);
             self.config.file = file;
             self.config.load = Load::Ready;
             self.config.editor = None;
@@ -874,6 +877,7 @@ impl HackApp {
         self.config.editor = None;
         match result {
             Ok(buffer) => {
+                self.note_draft_owner(&file);
                 self.config.buffers.insert(file, buffer);
                 self.config.load = Load::Ready;
                 self.refresh_checkout_trust();

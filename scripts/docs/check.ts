@@ -1228,17 +1228,15 @@ const unsupportedStatusValuePattern =
   /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
 const bareUnsupportedBadgePattern =
   /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)$/i;
-const supportedStatusValuePattern =
-  /^(?:supported|yes)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|with|under)\b))/i;
 const statusHeaderPattern =
   /\b(?:status|support(?:ed)?|availability|state|compatibility)\b/i;
-const supportedHeaderPattern = /\bsupported\??$/i;
+const booleanSupportHeaderPattern = /\bsupport(?:ed)?\b|\bavailable\b|\?$/i;
 const noStatusValuePattern =
   /^no(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
 const tableNotesHeaderPattern =
   /\b(?:notes?|details?|description|explanation|reason|fix|example|examples|remarks?|comments?|caveats?|form|forms)\b/i;
 const tableReplacementHeaderPattern =
-  /\b(?:replacement|replacements|alternative|alternatives|instead|migration|successor|recommended|preferred|new)\b/i;
+  /\b(?:replacement|replacements|replaced|alternative|alternatives|instead|migration|successor|recommended|preferred|new)\b/i;
 const tableSubjectHeaderPattern =
   /\b(?:command|commands|subcommand|subcommands|flag|flags|option|options|field|fields|key|keys|feature|features|workflow|workflows|tool|tools|api|apis|target|targets|name|names|item|items|surface|action|actions|capability|capabilities)\b/i;
 const inlineCodeSpanPattern = /`([^`]+)`/g;
@@ -1246,17 +1244,15 @@ const tokenSeparatorOnlyPattern =
   /^[\s,;/|&–—-]*(?:(?:and|or)[\s,;/|&–—-]*)*$/i;
 const tokenBoundaryDelimiterPattern = /^[\s,.;:()/—–-]/;
 
-function isStatusHeader(header: string): boolean {
-  return (
-    statusHeaderPattern.test(header) && !tableNotesHeaderPattern.test(header)
-  );
-}
-
 function isNonSubjectHeader(header: string): boolean {
   return (
     tableNotesHeaderPattern.test(header) ||
     tableReplacementHeaderPattern.test(header)
   );
+}
+
+function isStatusHeader(header: string): boolean {
+  return statusHeaderPattern.test(header) && !isNonSubjectHeader(header);
 }
 
 function isUnsupportedStatusValue(
@@ -1270,12 +1266,15 @@ function isUnsupportedStatusValue(
   if (unsupportedStatusValuePattern.test(cell)) {
     return true;
   }
-  return supportedHeaderPattern.test(header) && noStatusValuePattern.test(cell);
+  return (
+    booleanSupportHeaderPattern.test(header) && noStatusValuePattern.test(cell)
+  );
 }
 
-function resolveTableStatusIndices(row: MarkdownTableRow): {
+function resolveTableStatusColumns(row: MarkdownTableRow): {
   readonly indices: number[];
   readonly bareOnly: boolean;
+  readonly matchMode: "all" | "any";
 } {
   const explicit: number[] = [];
   for (let i = 0; i < row.cells.length; i += 1) {
@@ -1284,18 +1283,27 @@ function resolveTableStatusIndices(row: MarkdownTableRow): {
     }
   }
   if (explicit.length > 0) {
-    return { indices: explicit, bareOnly: false };
+    return { indices: explicit, bareOnly: false, matchMode: "all" };
   }
-  if (row.cells.length !== 2) {
-    return { indices: [], bareOnly: true };
-  }
-  const fallback: number[] = [];
+  const nonSubject: number[] = [];
   for (let i = 0; i < row.cells.length; i += 1) {
-    if (!tableNotesHeaderPattern.test(row.headers[i] ?? "")) {
-      fallback.push(i);
+    const header = row.headers[i] ?? "";
+    if (
+      !(isNonSubjectHeader(header) || tableSubjectHeaderPattern.test(header))
+    ) {
+      nonSubject.push(i);
     }
   }
-  return { indices: fallback, bareOnly: true };
+  if (nonSubject.length > 0 && nonSubject.length < row.cells.length) {
+    return { indices: nonSubject, bareOnly: true, matchMode: "all" };
+  }
+  if (row.cells.length === 2) {
+    const fallback = [0, 1].filter(
+      (i) => !isNonSubjectHeader(row.headers[i] ?? "")
+    );
+    return { indices: fallback, bareOnly: true, matchMode: "any" };
+  }
+  return { indices: [], bareOnly: true, matchMode: "all" };
 }
 
 function tableSubjectCellNamesToken(cell: string, token: string): boolean {
@@ -1346,25 +1354,29 @@ function isTokenMarkedUnsupportedInTableRow(
   row: MarkdownTableRow,
   token: string
 ): boolean {
-  const { indices, bareOnly } = resolveTableStatusIndices(row);
+  const { indices, bareOnly, matchMode } = resolveTableStatusColumns(row);
   if (indices.length === 0) {
     return false;
   }
   const unsupportedIndices: number[] = [];
+  let nonEmptyCount = 0;
   for (const i of indices) {
-    const header = row.headers[i] ?? "";
     const cell = row.cells[i] ?? "";
-    if (!bareOnly && supportedStatusValuePattern.test(cell)) {
-      return false;
+    if (!cell) {
+      continue;
     }
-    if (isUnsupportedStatusValue(header, cell, bareOnly)) {
+    nonEmptyCount += 1;
+    if (isUnsupportedStatusValue(row.headers[i] ?? "", cell, bareOnly)) {
       unsupportedIndices.push(i);
     }
   }
   if (unsupportedIndices.length === 0) {
     return false;
   }
-  const statusSet = new Set(bareOnly ? unsupportedIndices : indices);
+  if (matchMode === "all" && unsupportedIndices.length !== nonEmptyCount) {
+    return false;
+  }
+  const statusSet = new Set(matchMode === "any" ? unsupportedIndices : indices);
   const subjectIndices = resolveTableSubjectIndices(row, statusSet);
   return subjectIndices.some((k) =>
     tableSubjectCellNamesToken(row.cells[k] ?? "", token)
@@ -1819,14 +1831,46 @@ for (const tableCase of [
     ].join("\n"),
   },
   {
-    name: "multi-status table with partial support",
+    name: "multi-status table with qualified partial support",
     pageText: [
       "# Example",
       "",
       "Command | Local status | Cloud status",
       "--- | --- | ---",
-      "`hack ok` | Supported | Unsupported",
+      "`hack ok` | Supported only on macOS | Unsupported",
       "`hack old` | Unsupported | Unsupported",
+    ].join("\n"),
+  },
+  {
+    name: "Legacy command | Legacy status | Replacement | Replacement status table",
+    pageText: [
+      "# Example",
+      "",
+      "Legacy command | Legacy status | Replacement | Replacement status",
+      "--- | --- | --- | ---",
+      "`hack old` | Unsupported | `hack ok` | Supported",
+    ].join("\n"),
+  },
+  {
+    name: "platform-qualified support question columns",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Supported on Linux? | Supported on macOS?",
+      "--- | --- | ---",
+      "`hack old` | No | No",
+      "`hack ok` | Yes | No",
+    ].join("\n"),
+  },
+  {
+    name: "platform columns without Status header",
+    pageText: [
+      "# Example",
+      "",
+      "Command | macOS | Linux",
+      "--- | --- | ---",
+      "`hack old` | Unsupported | Unsupported",
+      "`hack ok` | Supported | Unsupported",
     ].join("\n"),
   },
 ]) {

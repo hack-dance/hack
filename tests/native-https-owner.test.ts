@@ -472,6 +472,69 @@ esac
   expect(calls.at(-1)).toContain(`--expect-plan ${identity.planId}`);
 });
 
+test("a native-format caller takes the runtime's record of an earlier-boot archive as final", async () => {
+  // HACK-2908: the archive settled this lease and its reply was lost. The
+  // retry must not ask the runtime again: the proof it would need is the run's
+  // journal, which the runtime's bounded history may have dropped by then.
+  const f = await fixture();
+  const old = await ensureNativeHttpsOwner({
+    binding: f.binding,
+    spawnOwner: async () => {},
+  });
+  const identity = nativeHttpsLeaseIdentity(old, lease("b"));
+  const selectedBinary = join(f.home, "selected-native");
+  const callsPath = join(f.home, "native-calls");
+  await writeFile(
+    selectedBinary,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${callsPath}'
+exit 1
+`,
+    { mode: 0o700 }
+  );
+  const runtime = { home: f.home, binary: selectedBinary };
+  const record = (kind: string) =>
+    join(
+      f.home,
+      "native-https",
+      `previous-boot-shared-owner-${identity.ownerGeneration}-${identity.leaseId}.${kind}.json`
+    );
+  const settled = {
+    version: 1,
+    run: identity.run,
+    owner_generation: identity.ownerGeneration,
+    lease_id: identity.leaseId,
+  };
+  for (const kind of ["member", "complete"]) {
+    await writeFile(record(kind), JSON.stringify(settled), { mode: 0o600 });
+    await recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    });
+    // A Compose-format caller keeps asking the runtime.
+    await expect(
+      recoverNativeHttpsLease({ runtime, identity, archivePreviousBoot: true })
+    ).rejects.toThrow();
+    await rm(record(kind));
+  }
+  // A record of another run is not this lease's settlement.
+  await writeFile(
+    record("member"),
+    JSON.stringify({ ...settled, run: "f".repeat(32) }),
+    { mode: 0o600 }
+  );
+  await expect(
+    recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    })
+  ).rejects.toThrow();
+});
+
 // HACK-2813 (seen on a real VM): main and a `--branch` instance shared one
 // owner when the VM died. Main's recovery archived that dead owner with both
 // leases and started a new owner. The branch instance's lease now names the

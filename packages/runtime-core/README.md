@@ -72,8 +72,8 @@ history (`graph inspect` still answers `graph_native_run`, and the bridge fence 
 with no endpoint); the history does not evict a removed run's journal while a shared HTTPS
 lease naming that run is unsettled (the live owner keeps it, or it was archived with an
 earlier boot's owner and has no record of its own yet), so a refused release can be
-retried however many other runs come and go; a journal whose leases are all settled goes
-only when no unheld journal is left. When the pool boot ended under the run, the release archives the earlier
+retried however many other runs come and go. A settlement the runtime recorded in such
+an archive is final for these callers, so a retry after a lost reply needs no journal. When the pool boot ended under the run, the release archives the earlier
 boot's shared HTTPS owner; `runtime archive-previous-boot-shared-https` proves a
 native-format run from its own journal (`removed` on the ended boot, owner unpublished,
 no resource, bridge slot or hostname publication left). The shared HTTPS

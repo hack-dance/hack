@@ -118,11 +118,14 @@ enum LeaseHold {
     /// No lease file names the run.
     None,
     /// Only leases archived with an earlier boot's owner name it, and each has
-    /// its own `complete` or `member` record. A retry whose reply was lost
-    /// still reads the journal, so it is kept while anything else can go.
+    /// its own `complete` or `member` record. The runtime wrote that record
+    /// after it proved the run from this journal; a native-format caller
+    /// whose reply was lost takes the record as final and does not ask for
+    /// the proof again, so the journal is no longer needed.
     Settled,
     /// The live owner keeps the lease, or an archived owner's lease has no
-    /// record of its own yet. Never evicted.
+    /// record of its own yet. A release or an archive still has to prove the
+    /// run from this journal: never evicted.
     Unsettled,
 }
 
@@ -218,23 +221,17 @@ pub(super) fn make_room(candidate: &Candidate, source: PathBuf) -> Result<(), Ca
     }
     let history = storage_inventory::bounded_runs(&archived, LIMIT)?;
     if history.len() == LIMIT {
-        // Journals no lease needs go first. Only when none is left does a
-        // journal whose leases are all settled go; an unsettled one never does.
-        let victim_held = |hold: LeaseHold| {
-            oldest(history.iter().map(|run| archived.join(run)), |path| {
-                let run = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(refused)?;
-                let (receipt, root) = journal::load_at(candidate, run, None, path.to_path_buf())?;
-                persistent_data::tool::require_idle(&root)?;
-                Ok(eligible(&receipt) && https_lease_hold(candidate, run)? == hold)
-            })
-        };
-        let victim = match victim_held(LeaseHold::None)? {
-            Some(victim) => victim,
-            None => victim_held(LeaseHold::Settled)?.ok_or_else(refused)?,
-        };
+        let victims = history.iter().map(|run| archived.join(run));
+        let victim = oldest(victims, |path| {
+            let run = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(refused)?;
+            let (receipt, root) = journal::load_at(candidate, run, None, path.to_path_buf())?;
+            persistent_data::tool::require_idle(&root)?;
+            Ok(eligible(&receipt) && https_lease_hold(candidate, run)? != LeaseHold::Unsettled)
+        })?
+        .ok_or_else(refused)?;
         fs::rename(victim, &expired).map_err(state::io)?;
         sync(run_root)?;
         sync(&archived)?;

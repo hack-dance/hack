@@ -1146,6 +1146,53 @@ async function retireExitedNativeHttpsOwner(opts: {
 }
 
 /**
+ * Whether the runtime already recorded this lease's settlement in an archive
+ * of an earlier boot's shared owner (HACK-2908): the archive's own `complete`
+ * record for the lease it selected, or a `member` record for another lease of
+ * the same owner. The runtime writes either only after it proved the lease's
+ * run from its journal, so a caller whose first reply was lost takes the
+ * record as final and does not ask for the proof again, which the runtime's
+ * bounded history may no longer hold. A record that names another lease or
+ * run refuses.
+ */
+async function nativeHttpsLeaseArchiveSettled(
+  home: string,
+  identity: NativeHttpsLeaseIdentity
+): Promise<boolean> {
+  for (const kind of ["complete", "member"]) {
+    let text: string;
+    try {
+      text = (
+        await nativeHttpsReadFile(
+          join(
+            home,
+            "native-https",
+            `previous-boot-shared-owner-${identity.ownerGeneration}-${identity.leaseId}.${kind}.json`
+          )
+        )
+      ).bytes.toString("utf8");
+    } catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") {
+        continue;
+      }
+      throw error;
+    }
+    const value: unknown = JSON.parse(text);
+    if (
+      !isRecord(value) ||
+      value.version !== 1 ||
+      value.run !== identity.run ||
+      value.owner_generation !== identity.ownerGeneration ||
+      value.lease_id !== identity.leaseId
+    ) {
+      throw nativeHttpsOwnerRefused();
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
  * Whether the lease has a durable release record and is no longer active.
  * The record's graph is verified once more, unless the caller takes the
  * owner's own verification as final (`releasedIsFinal`). No record: false.
@@ -1193,8 +1240,9 @@ export async function recoverNativeHttpsLease(opts: {
    * shared owner writes that record only after it verified the run removed,
    * so the caller does not verify again. Without this, a retry after the pool
    * rebooted re-verified against the released lease's ended boot and refused
-   * for ever. Native-format callers set it; Compose-format recovery keeps its
-   * second verification.
+   * for ever. The same holds for the runtime's record of this lease in an
+   * archive of an earlier boot's owner. Native-format callers set it;
+   * Compose-format recovery keeps its second verification.
    */
   readonly releasedIsFinal?: true;
   /** Test seam for the exited-owner retirement; production observes the host. */
@@ -1202,6 +1250,12 @@ export async function recoverNativeHttpsLease(opts: {
 }): Promise<void> {
   if (!isNativeHttpsLeaseIdentity(opts.identity)) {
     throw nativeHttpsOwnerRefused();
+  }
+  if (
+    opts.releasedIsFinal === true &&
+    (await nativeHttpsLeaseArchiveSettled(opts.runtime.home, opts.identity))
+  ) {
+    return;
   }
   if (await nativeHttpsLeaseAlreadyReleased(opts)) {
     return;

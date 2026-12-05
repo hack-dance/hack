@@ -12,7 +12,10 @@ import { join } from "node:path";
 import type { recoverNativeAuthoredProject } from "../src/backends/native-authored-project-recovery.ts";
 import type { stopNativeAuthoredProject } from "../src/backends/native-authored-project-run.ts";
 import {
+  NATIVE_AUTHORED_ENDED_AFTER_READY,
+  NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT,
   NATIVE_AUTHORED_HTTPS_OWNER_ENDED,
+  NativeAuthoredEndedAfterReadyError,
   NativeAuthoredHttpsOwnerEndedError,
   NativeAuthoredProjectStartError,
   type serveNativeAuthoredProject,
@@ -27,6 +30,7 @@ import { CliUsageError } from "../src/cli/command.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import {
   nativeAuthoredCommandFailure,
+  nativeAuthoredEndedAfterReadyExit,
   nativeAuthoredHttpsOwnerEndedExit,
   nativeAuthoredStartStartedNothing,
   tryNativeAuthoredCommand,
@@ -1531,6 +1535,115 @@ macTest(
       expect(lines.join("")).not.toMatch(
         /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
       );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+// HACK-2978: any other failure after "Project is ready" was reported as
+// `E_STARTUP_INCOMPLETE: Native authored startup failed`, a coded error. The
+// project had started, so the command line prints one line instead.
+test("HACK-2978: a run that failed after ready prints one line and throws no coded error", () => {
+  const written: string[] = [];
+  const write = (line: string) => written.push(line);
+  const removed = new NativeAuthoredEndedAfterReadyError({
+    outcome: "removed",
+    canceled: false,
+    nativeCode: "native_graph_foreground",
+  });
+  const kept = new NativeAuthoredEndedAfterReadyError({
+    outcome: "retained",
+    canceled: false,
+  });
+  expect(nativeAuthoredEndedAfterReadyExit(removed, write)).toBe(1);
+  expect(nativeAuthoredEndedAfterReadyExit(kept, write)).toBe(1);
+  expect(written).toEqual([
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY} Reported cause: native_graph_foreground.\n`,
+    `${NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT}\n`,
+  ]);
+  for (const text of written) {
+    expect(text.trimEnd()).not.toContain("\n");
+    // No error code, no error class name and no stack frame.
+    expect(text).not.toMatch(/E_[A-Z_]+|HackCliError|startup failed|^\s+at /m);
+  }
+  // A failure before ready, and any other error, keeps its own report.
+  for (const other of [
+    new NativeAuthoredProjectStartError({
+      outcome: "removed",
+      canceled: false,
+      stage: "runtime",
+    }),
+    new NativeAuthoredHttpsOwnerEndedError(),
+    new Error(NATIVE_AUTHORED_ENDED_AFTER_READY),
+  ]) {
+    expect(nativeAuthoredEndedAfterReadyExit(other, write)).toBeUndefined();
+  }
+  expect(written).toHaveLength(2);
+});
+
+macTest.each([
+  ["removed", NATIVE_AUTHORED_ENDED_AFTER_READY],
+  ["retained", NATIVE_AUTHORED_ENDED_AFTER_READY_KEPT],
+] as const)(
+  "HACK-2978: native up exits 1 with one stderr line when its ready run failed (%s)",
+  async (outcome, line) => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      // The command resolves: no coded error reaches the top-level printer.
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome,
+                canceled: false,
+              })
+            ),
+        })
+      ).toBe(1);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      expect(
+        lines.filter((text) => text.includes("had started and was ready"))
+      ).toEqual([`${line}\n`]);
+      expect(lines.join("")).not.toMatch(
+        /E_STARTUP_INCOMPLETE|HackCliError|startup failed|^\s+at /m
+      );
+    } finally {
+      stderr.mockRestore();
+    }
+  }
+);
+
+macTest(
+  "HACK-2978: a Ctrl-C that stopped a ready run keeps its canceled note and exit 130",
+  async () => {
+    const selected = await fixture();
+    const stderr = spyOn(process.stderr, "write").mockImplementation(
+      () => true
+    );
+    try {
+      expect(
+        await tryNativeAuthoredCommand({
+          ...selected,
+          serve: () =>
+            Promise.reject(
+              new NativeAuthoredEndedAfterReadyError({
+                outcome: "removed",
+                canceled: true,
+              })
+            ),
+        })
+      ).toBe(130);
+      expect(
+        stderr.mock.calls
+          .map(([chunk]) => String(chunk))
+          .filter((text) => text.includes("had started and was ready"))
+      ).toEqual([]);
     } finally {
       stderr.mockRestore();
     }

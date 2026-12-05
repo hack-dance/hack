@@ -28,6 +28,11 @@ export async function composeModelUsesOmittedValues(opts: {
   readonly env: Readonly<Record<string, string>>;
   /** The names left undecrypted. */
   readonly omitted: readonly string[];
+  /**
+   * Also `uses` when Compose's variable list for the model holds any name
+   * with this prefix (a whole family of names Hack leaves out).
+   */
+  readonly omittedPrefix?: string;
   readonly executeDocker?: typeof exec;
 }): Promise<"clean" | "uses" | "unknown"> {
   const cwd = dirname(opts.composeFile);
@@ -39,12 +44,19 @@ export async function composeModelUsesOmittedValues(opts: {
   if (opts.omitted.some((name) => mentions(text, name))) {
     return "uses";
   }
-  if (includesOtherProjects(compose ?? "")) {
+  if (composeIncludesOtherProjects(compose ?? "")) {
     return "unknown";
   }
   const variables = await modelVariables({ ...opts, cwd });
   if (variables === null) {
     return "unknown";
+  }
+  const prefix = opts.omittedPrefix;
+  if (
+    prefix !== undefined &&
+    [...variables].some((name) => name.startsWith(prefix))
+  ) {
+    return "uses";
   }
   return opts.omitted.some((name) => variables.has(name)) ? "uses" : "clean";
 }
@@ -54,7 +66,7 @@ export async function composeModelUsesOmittedValues(opts: {
  * (quoted keys and JSON-form files included). A document that does not parse
  * counts as including, so the caller refuses.
  */
-function includesOtherProjects(text: string): boolean {
+export function composeIncludesOtherProjects(text: string): boolean {
   if (text.trim() === "") {
     return false;
   }

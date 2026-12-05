@@ -255,23 +255,72 @@ values:
     `COMPOSE_`, `BUILDKIT_`, `BUILDX_` or `HACK_`. Those are settings for the
     tools, not values for your program, and the command refuses before it
     contacts a provider. `hack env get` of such a variable still works.
-- **Every other command records references but does not resolve them yet.** A
-  command that loads the project's env values stops with
-  `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
-  variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs` and
-  `hack env materialize`.
-  It stops before it reads the project key or hands any value to a process.
-  That is the whole guarantee in this version. In addition, on the Compose
-  engine, `up`, `restart`, `run` and `exec` check for a reference as soon as
-  they know which env they will use, before they write generated Compose files,
-  update the git exclude file or start anything. Steps that come before that
-  point still happen: prerequisite checks, and for a `--branch` instance the
-  record of when the branch was last used. The native engine, `down` and
-  `logs` have no early check. Unattended start does not start such
-  a project. The message names each variable and its
-  provider, never the reference. To run now, give the variable a value on this
-  machine with `hack env set --local KEY`; the machine-local value wins and the
-  shared reference stays in the file.
+- On the Compose engine, `hack up`, `hack restart` and `hack run` resolve the
+  references of the project's services and deliver them to the containers.
+  - They resolve every reference that any service in the Compose file
+    receives, not only the services you name, because the generated env file
+    covers the whole project. Each different reference is read once per
+    command, one at a time.
+  - This is the first thing these commands do with the env: before they write
+    generated Compose files, update the git exclude file, run a lifecycle
+    command or start anything. If a reference cannot be supplied, nothing is
+    started and the project is left as it was. Steps that come before that
+    point still happen: prerequisite checks, and for a `--branch` instance
+    the record of when the branch was last used.
+  - A resolved value reaches a container through a generated `HACK_ENV_*`
+    variable in the environment of the `docker compose` process, the same way
+    as every other managed value (see [Runtime behavior](#runtime-behavior)).
+    It is never written to a file.
+  - **Your own Compose files cannot use a reference-backed variable.** Hack
+    never exports a resolved reference under its own name (the name is set
+    to an empty string for Compose on every command), so `${API_TOKEN}`
+    in `docker-compose.yml`, in a file it extends or in the `.env` beside it
+    would silently become an empty string. `up`, `restart` and `run` refuse
+    instead, before they contact a provider, when the Compose files use such
+    a variable or when Hack cannot tell (the file `include`s other projects,
+    `COMPOSE_FILE` or `COMPOSE_ENV_FILES` is set, or Compose cannot list the
+    model's variables). The service still gets the variable in its
+    environment; only substitution into the Compose file is unavailable. A
+    Compose file that names a `HACK_ENV_*` variable is refused too.
+  - **Lifecycle commands and other host processes do not receive references
+    yet.** A reference in the `global` scope is set to an empty string in the
+    environment of `lifecycle` hooks and processes (also for `hack down`
+    hooks), and the command prints one line that names the variables. It is
+    empty rather than absent so that a variable of the same name in your
+    shell does not stand in for it. A reference may not supply a variable
+    that a shared host helper reads (`upstreamEnv` or `env` of
+    `lifecycle.sharedHelpers`); `up`, `restart` and `run` refuse that before
+    they contact a provider.
+  - The env files, the Compose file, the `.env` beside it and the project
+    config are read before the first provider call and again after the last.
+    If any of them changed while a provider was answering (an approval can
+    take a while), the values are discarded and the command stops with
+    "changed while this command was running". Run it again.
+  - A reference in a scope that is not a service of the project's Compose
+    file is resolved and checked like any other, because a Compose file can
+    take services from other files.
+  - A changed secret in the provider is not noticed. Containers get the new
+    value on the next `hack restart`, or the next `hack up` that recreates
+    them. The stale-env warning of `hack exec` compares the reference text,
+    never the value, so it reports a changed reference and not a changed
+    secret.
+  - A reference may not supply a variable whose name starts with `DOCKER_`,
+    `COMPOSE_`, `BUILDKIT_`, `BUILDX_` or `HACK_`, or a variable Hack passes
+    on to Docker (proxy and TLS settings such as `HTTPS_PROXY`). Every
+    Compose command of the project refuses while such a reference is in use
+    by a service or in the `global` scope.
+- `hack exec`, `hack ps`, `hack logs`, `hack down`, `hack pull` and the
+  `hack data` commands start no provider. They leave references out, which
+  changes nothing for them: a running container already has its value, and
+  Hack never gives a reference to Compose to address the project with. So
+  stopping a project never depends on a provider or a sign-in.
+- **Not resolved yet:** the native engine, `hack env materialize`, unattended
+  (login) start, and a project that uses remote prerequisites. These stop
+  with `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for
+  a variable they would load, and hand no value to any process. The message
+  names each variable and its provider, never the reference. To run now, give
+  the variable a value on this machine with `hack env set --local KEY`; the
+  machine-local value wins and the shared reference stays in the file.
 - Commands that only read the env files never resolve a reference and start no
   provider program: `hack env list` (it shows `<external:provider>` with
   `--show-values`, and an `external` field with `--json`), `hack env explain`,

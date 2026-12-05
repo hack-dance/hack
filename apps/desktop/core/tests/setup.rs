@@ -683,3 +683,47 @@ fn the_conversion_context_keeps_only_controlled_path_directories() {
     assert_eq!(context.value("HACK_RUNTIME_BACKEND"), Some("compose"));
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Config's `hack init` runs later in the drawer: like Convert and the other
+/// bound commands, a PATH directory another user can write is dropped.
+#[test]
+fn the_init_command_keeps_only_controlled_path_directories() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!(
+        "init-path-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let shared = root.join("shared");
+    let own = root.join("own");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let spec = hack_desktop_core::execution::ExecutionContext::from_values(&[
+        ("HOME".into(), "/private/home".into()),
+        (
+            "PATH".into(),
+            format!("{}:{}", shared.display(), own.display()),
+        ),
+    ])
+    .unwrap()
+    .init_command("/checked/hack")
+    .unwrap();
+    assert!(
+        spec.args.contains(&format!("PATH={}", own.display())),
+        "{:?}",
+        spec.args
+    );
+    assert!(
+        !spec.args.iter().any(|arg| arg.contains("shared")),
+        "{:?}",
+        spec.args
+    );
+    assert_eq!(spec.args[spec.args.len() - 2..], ["/checked/hack", "init"]);
+    let _ = std::fs::remove_dir_all(root);
+}

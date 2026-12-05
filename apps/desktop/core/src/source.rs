@@ -3187,14 +3187,11 @@ impl Source for LiveSource {
         let program = runner
             .resolve_program()
             .map_err(|_| "The Hack CLI is unavailable.")?;
-        let context = crate::execution::ExecutionContext::capture(&runner)?;
-        context.bind(&crate::terminal::CommandSpec {
-            program: program
+        crate::execution::ExecutionContext::capture(&runner)?.init_command(
+            program
                 .to_str()
-                .ok_or("The Hack CLI path is unavailable.")?
-                .into(),
-            args: vec!["init".into()],
-        })
+                .ok_or("The Hack CLI path is unavailable.")?,
+        )
     }
 
     fn config_check_draft(

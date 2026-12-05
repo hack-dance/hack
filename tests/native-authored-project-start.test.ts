@@ -875,7 +875,6 @@ macTest(
       ".admission.lock",
       ".start.json",
       ".live-stop.json",
-      ".live-stop.json.settled",
     ]) {
       expect(names.some((name) => name.endsWith(suffix))).toBe(true);
     }

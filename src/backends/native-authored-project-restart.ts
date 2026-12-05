@@ -73,6 +73,8 @@ export type NativeAuthoredProjectRestartOptions = {
   readonly httpsPort?: ServeOptions["httpsPort"];
   /** The native HTTPS frontend the start half serves a routed project through (HACK-2908). */
   readonly https?: ServeOptions["https"];
+  /** How the start half ends when its graph owner is lost under a ready run. */
+  readonly exitOnOwnerLost?: ServeOptions["exitOnOwnerLost"];
   /** Budget of each half; the stop half does not lend time to the start half. */
   readonly startupTimeoutMs: number;
   /**
@@ -188,6 +190,9 @@ export async function restartNativeAuthoredProject(
         overlay: opts.overlay,
         httpsPort: opts.httpsPort,
         ...(opts.https === undefined ? {} : { https: opts.https }),
+        ...(opts.exitOnOwnerLost === undefined
+          ? {}
+          : { exitOnOwnerLost: opts.exitOnOwnerLost }),
         startupTimeoutMs: opts.startupTimeoutMs,
         ...(opts.expectedStartTimeoutSeconds === undefined
           ? {}

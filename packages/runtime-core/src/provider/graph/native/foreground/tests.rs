@@ -1411,6 +1411,7 @@ fn finite_one_off_wire_authenticates_owner_member_fresh_container_and_binary_non
                 "web",
                 &["tool".into(), "$literal; space".into(), "".into()],
                 Some("/app"),
+                None,
             )
             .unwrap()
         });
@@ -1498,7 +1499,7 @@ fn finite_one_off_wire_authenticates_owner_member_fresh_container_and_binary_non
         assert_eq!(value["result"]["one_off"]["name"], name);
     });
     publication.finish().unwrap();
-    assert!(one_off(&fixture.candidate, RUN, "web", &["true".into()], None).is_err());
+    assert!(one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None).is_err());
 }
 
 #[test]
@@ -1708,7 +1709,7 @@ fn a_requester_whose_owner_is_gone_before_the_write_answers_not_started() {
     // No publication: the owner's pin does not exist.
     for result in [
         exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
-        one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+        one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
     ] {
         let error = result.err().unwrap();
         assert_eq!(error.code, "native_graph_foreground", "{}", error.message);
@@ -1789,7 +1790,7 @@ fn a_command_left_in_the_backlog_of_an_owner_that_ended_through_cleanup_is_not_s
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
                 Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             pending_connection(&publication);
             end_through_cleanup(publication, &root, &receipt);
@@ -1886,7 +1887,7 @@ fn a_command_the_owner_took_but_never_accepted_is_not_started() {
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
                 Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             let (stream, input) = taken(&publication, &receipt.review);
             assert_eq!(input.version, ACCEPTING_VERSION);
@@ -2138,7 +2139,7 @@ fn an_owner_from_before_the_upgrade_still_runs_exec_and_run() {
         std::thread::scope(|scope| {
             let caller = scope.spawn(|| match action {
                 Action::Exec => exec(&fixture.candidate, RUN, "web", &["true".into()], None, None),
-                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None),
+                _ => one_off(&fixture.candidate, RUN, "web", &["true".into()], None, None),
             });
             let (mut stream, input) = taken(&publication, &receipt.review);
             // The version an old owner validates: it would close on any other.
@@ -2273,6 +2274,7 @@ fn the_owner_loop_accepts_a_command_before_any_effect() {
                     read_pin: &read_pin,
                     pending: &pending,
                     clean: &clean,
+                    wrapped: &runtime::WrappedProcesses::new(),
                 };
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let stream = loop {
@@ -2422,10 +2424,37 @@ fn fresh_exec_values_require_their_own_version_and_action_form() {
     let mut finite_marker = request(ENVIRONMENT_VERSION, Action::Exec);
     finite_marker.terminal_environment = true;
     assert!(finite_marker.validate(review).is_err());
-    // No other action carries values: a one-off run keeps its plain form.
+    // A one-off run carries its values only in its own version (HACK-2948), so
+    // an exec-environment owner refuses it before acceptance, as any older one.
     let mut run = request(ENVIRONMENT_VERSION, Action::Run);
     run.environment = private();
     assert!(run.validate(review).is_err());
+    let mut run_fresh = request(RUN_ENVIRONMENT_VERSION, Action::Run);
+    run_fresh.environment = private();
+    assert!(run_fresh.validate(review).is_ok());
+    for version in [2, ACCEPTING_VERSION, RUN_ENVIRONMENT_VERSION + 1] {
+        let mut wrong = request(version, Action::Run);
+        wrong.environment = private();
+        assert!(wrong.validate(review).is_err(), "{version}");
+    }
+    assert!(
+        request(RUN_ENVIRONMENT_VERSION, Action::Run)
+            .validate(review)
+            .is_err()
+    );
+    let mut exec_in_run_version = request(RUN_ENVIRONMENT_VERSION, Action::Exec);
+    exec_in_run_version.environment = private();
+    assert!(exec_in_run_version.validate(review).is_err());
+    let mut run_marker = request(RUN_ENVIRONMENT_VERSION, Action::Run);
+    run_marker.terminal_environment = true;
+    assert!(run_marker.validate(review).is_err());
+    // An exec-environment owner's version check, which predates the run form.
+    let older = |request: &Request| match (request.action, request.environment.is_some()) {
+        (Action::Exec, true) => request.version == ENVIRONMENT_VERSION,
+        (_, false) => request.version == 2 || request.version == ACCEPTING_VERSION,
+        _ => false,
+    };
+    assert!(!older(&run_fresh));
     // The values never appear in what the requester can serialize back.
     let wire = serde_json::to_value(&fresh).unwrap();
     assert!(wire.get("environment").is_some());
@@ -2455,4 +2484,21 @@ fn fresh_exec_values_require_their_own_version_and_action_form() {
     }
     assert!(serde_json::from_value::<OlderRequest>(wire).is_err());
     assert!(serde_json::from_value::<OlderRequest>(plain).is_ok());
+}
+
+/// HACK-2949: a one-off whose values cannot be delivered reaches the CLI under
+/// the owner's own pre-effect code, whichever side refused it; an exec keeps
+/// its own code.
+#[test]
+fn a_one_off_without_value_delivery_names_the_owners_own_pre_effect_code() {
+    let run = environment_unsupported(Action::Run);
+    assert_eq!(run.code, "native_graph_foreground");
+    assert_eq!(
+        run.cause_code.as_deref(),
+        Some("graph_authored_run_environment_unsupported")
+    );
+    assert_eq!(
+        environment_unsupported(Action::Exec).cause_code.as_deref(),
+        Some(EXEC_ENVIRONMENT_UNSUPPORTED)
+    );
 }

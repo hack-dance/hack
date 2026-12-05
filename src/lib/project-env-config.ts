@@ -549,6 +549,20 @@ export type ProjectEnvResolvedConfig = ProjectEnvResolvedMetadata & {
    * and Compose project, sorted. Empty otherwise.
    */
   readonly omittedEncrypted: readonly string[];
+  /** The external references that win in each delivered map. */
+  readonly externalEntries: ProjectEnvExternalEntries;
+};
+
+/**
+ * The winning external references of each delivered map: variable name to
+ * reference text. `compose.global` and `compose[service]` are what Compose
+ * services receive; `host.global` and `host[service]` are what host commands
+ * and lifecycle processes receive. A map with no reference is absent. This
+ * holds stored text only, never a value.
+ */
+export type ProjectEnvExternalEntries = {
+  readonly compose: Readonly<Record<string, Readonly<Record<string, string>>>>;
+  readonly host: Readonly<Record<string, Readonly<Record<string, string>>>>;
 };
 
 /** Select names and flags with the same scope refusal as value selection. */
@@ -3590,6 +3604,11 @@ function projectEnvScopeProjection(opts: {
  */
 const PROJECT_ENV_CONTROL_NAME = /^(?:DOCKER|COMPOSE|BUILDKIT|BUILDX|HACK)_/;
 
+/** Whether `name` is one of the settings an external reference may not supply. */
+export function isProjectEnvControlName(name: string): boolean {
+  return PROJECT_ENV_CONTROL_NAME.test(name);
+}
+
 /** One variable whose winning entry is an external reference. */
 export type ProjectEnvExternalEntry = {
   readonly key: string;
@@ -3719,6 +3738,14 @@ export async function resolveProjectEnvConfig(
      * to a process passes `omit`.
      */
     readonly external?: ProjectEnvExternalMode;
+    /**
+     * Values a command has already resolved, by reference text. A winning
+     * reference found here is delivered with that value in every map; one
+     * that is not found is handled by `external` as before. The caller
+     * resolved them first, for exactly the maps it delivers, and checks
+     * `externalEntries` of the result against what it resolved.
+     */
+    readonly externalValues?: ReadonlyMap<string, string>;
   }
 ): Promise<ProjectEnvResolvedConfig | null> {
   const layers = await readProjectEnvLayers(opts);
@@ -3731,11 +3758,14 @@ export async function resolveProjectEnvConfig(
     serviceNames: opts.serviceNames,
   });
   const external = opts.external ?? "refuse";
+  const externalValues = opts.externalValues;
   if (external === "refuse") {
-    // Refuse once, naming every winning reference, before any key is read.
+    // Refuse once, naming every winning reference that has no value, before
+    // any key is read.
     assertNoWinningExternalEntries({
       layers: envLayers,
       scopeSets: deliveredProjectEnvScopeSets(projection),
+      resolved: externalValues,
     });
   }
   // The key is touched only when a winning entry is encrypted. Every winning
@@ -3762,6 +3792,7 @@ export async function resolveProjectEnvConfig(
       scopeNames,
       keyText,
       external,
+      externalValues,
       omit,
       omitted: selectsTarget ? omitted : undefined,
     });
@@ -3794,7 +3825,79 @@ export async function resolveProjectEnvConfig(
     hostTargetEnv,
     serviceEnv,
     omittedEncrypted: [...omitted].sort(),
+    externalEntries: projectEnvExternalEntries({
+      layers: envLayers,
+      projection,
+    }),
   };
+}
+
+/** The winning references of every delivered map; reads no key and no value. */
+function projectEnvExternalEntries(opts: {
+  readonly layers: readonly (ProjectEnvConfig | null)[];
+  readonly projection: {
+    readonly globalHostScopeNames: readonly string[];
+    readonly serviceTargets: readonly {
+      readonly serviceName: string;
+      readonly composeScopeNames: readonly string[];
+      readonly hostScopeNames: readonly string[];
+    }[];
+  };
+}): ProjectEnvExternalEntries {
+  const references = (
+    scopeNames: readonly string[]
+  ): Record<string, string> | null => {
+    const found: Record<string, string> = {};
+    for (const [key, entry] of Object.entries(
+      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames })
+    )) {
+      if (isProjectEnvReferenceValue(entry.value)) {
+        found[key] = entry.value.ref;
+      }
+    }
+    return Object.keys(found).length > 0 ? found : null;
+  };
+  const compose: Record<string, Record<string, string>> = {};
+  const host: Record<string, Record<string, string>> = {};
+  const add = (
+    into: Record<string, Record<string, string>>,
+    name: string,
+    scopeNames: readonly string[]
+  ): void => {
+    const found = references(scopeNames);
+    if (found !== null) {
+      into[name] = found;
+    }
+  };
+  add(compose, "global", ["global"]);
+  add(host, "global", opts.projection.globalHostScopeNames);
+  for (const target of opts.projection.serviceTargets) {
+    add(compose, target.serviceName, target.composeScopeNames);
+    add(host, target.serviceName, target.hostScopeNames);
+  }
+  return { compose, host };
+}
+
+/**
+ * Which variables are external references in each delivered map, without
+ * reading a key or opening a value. A command that delivers values calls
+ * this first to learn what it has to resolve. `null` when the project has no
+ * env layers.
+ */
+export async function resolveProjectEnvExternalEntries(
+  opts: ProjectEnvResolveOptions
+): Promise<ProjectEnvExternalEntries | null> {
+  const layers = await readProjectEnvLayers(opts);
+  if (!layers) {
+    return null;
+  }
+  return projectEnvExternalEntries({
+    layers: layers.envLayers,
+    projection: projectEnvProjection({
+      layers,
+      serviceNames: opts.serviceNames,
+    }),
+  });
 }
 
 /**
@@ -3820,40 +3923,6 @@ function deliveredProjectEnvScopeSets(projection: {
 }
 
 /**
- * Early check for a command that delivers env values: refuse an external
- * reference before the command prepares anything, so a refusal leaves the
- * project as it was. It reads the env layers only: no key, no value, no
- * Compose file. The resolver makes the same check again when it runs.
- *
- * Every scope the layers declare is checked, without the Compose service
- * list: a service with no scope of its own receives the `global` map, which
- * is checked, so this refuses whenever the resolver would. Any other problem
- * with the layers is left for the resolver to report in its usual place.
- */
-export async function assertProjectEnvDeliverable(opts: {
-  readonly projectRoot: string;
-  readonly projectDir: string;
-  readonly envName?: string | null;
-}): Promise<void> {
-  try {
-    const layers = await readProjectEnvLayers(opts);
-    if (!layers) {
-      return;
-    }
-    assertNoWinningExternalEntries({
-      layers: layers.envLayers,
-      scopeSets: deliveredProjectEnvScopeSets(
-        projectEnvProjection({ layers, serviceNames: [] })
-      ),
-    });
-  } catch (error: unknown) {
-    if (error instanceof ProjectEnvSourceUnavailableError) {
-      throw error;
-    }
-  }
-}
-
-/**
  * Refuse once when any of these delivered maps has an external reference as
  * a winning entry, naming every variable and provider pair. It reads no key
  * and opens no value, so callers run it before both.
@@ -3861,12 +3930,15 @@ export async function assertProjectEnvDeliverable(opts: {
 function assertNoWinningExternalEntries(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeSets: readonly (readonly string[])[];
+  /** References the caller already holds a value for; these do not refuse. */
+  readonly resolved?: ReadonlyMap<string, string>;
 }): void {
   // Two scopes can give one name to different providers; keep both pairs.
   const found = new Map<string, { key: string; provider: string }>();
   for (const scopeNames of opts.scopeSets) {
     for (const entry of externalEntryNames(
-      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames })
+      resolveEffectiveStoredEntries({ layers: opts.layers, scopeNames }),
+      opts.resolved
     )) {
       found.set(`${entry.key}\u0000${entry.provider}`, entry);
     }
@@ -3928,19 +4000,26 @@ function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
   readonly external: ProjectEnvExternalMode;
+  /** Values the caller already resolved, by reference text. */
+  readonly externalValues?: ReadonlyMap<string, string>;
   /** Leave encrypted entries undecrypted, as the placeholder. */
   readonly omit?: boolean;
   /** Where to record the names left undecrypted, if anywhere. */
   readonly omitted?: Set<string>;
 }): Record<string, string> {
   const entries = resolveEffectiveStoredEntries(opts);
-  const external = externalEntryNames(entries);
+  const external = externalEntryNames(entries, opts.externalValues);
   if (external.length > 0 && opts.external === "refuse") {
     throw new ProjectEnvSourceUnavailableError(external);
   }
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(entries)) {
     if (isProjectEnvReferenceValue(entry.value)) {
+      // Delivered only with a value the caller resolved; otherwise left out.
+      const value = opts.externalValues?.get(entry.value.ref);
+      if (value !== undefined) {
+        out[key] = value;
+      }
       continue;
     }
     if (opts.omit && isProjectEnvSecretValue(entry.value)) {
@@ -4064,20 +4143,24 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\` and \`hack host shell\` do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this command does not resolve them yet. In this version \`hack env get <KEY>\`, \`hack env exec\`, \`hack env shell\`, \`hack host exec\`, \`hack host shell\`, and \`hack up\`, \`hack restart\` and \`hack run\` on the Compose engine do. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }
 }
 
-/** The external references among winning entries, as names and providers. */
+/**
+ * The external references among winning entries, as names and providers,
+ * leaving out those the caller already holds a value for.
+ */
 function externalEntryNames(
   entries: Readonly<
     Record<string, { value: Exclude<ProjectEnvStoredValue, null> }>
-  >
+  >,
+  resolved?: ReadonlyMap<string, string>
 ): { key: string; provider: string }[] {
   return Object.entries(entries).flatMap(([key, entry]) =>
-    isProjectEnvReferenceValue(entry.value)
+    isProjectEnvReferenceValue(entry.value) && !resolved?.has(entry.value.ref)
       ? [{ key, provider: projectEnvReferenceProvider(entry.value) }]
       : []
   );

@@ -778,6 +778,24 @@ Adoption now accepts that one file at that one place:
   the env override. Each of the last three may be absent. Another file, another
   project's stored override, a different order or a file the containers record
   but verification did not expect still refuses.
+- **Local CA mounts (HACK-2982).** Once the local CA has been exported to
+  Hack's home (`hack global install` on macOS, `hack global trust` or
+  `hack global ca`), the internal override also mounts it read-only into every
+  service at `/etc/hack/ca/caddy-local-authority.crt`, and the trust bundle at
+  `/etc/hack/ca/trust-bundle.pem` once `hack global trust` has written one.
+  Adoption compared each container's mounts with the project's Compose file
+  alone, so on a machine with the CA exported it refused every project
+  `hack up` had started, again with `unsafe_changed_or_unavailable_binding`.
+  Adoption now accepts those two mounts, and only when the verified file list
+  holds the internal override. Each must be a read-only bind of this home's
+  `caddy/pki/caddy-local-authority.crt` or
+  `caddy/pki/caddy-host-trust-bundle.pem` at its one target, the bundle only
+  together with the CA, and every service must carry the same set. Another
+  source path, a writable mount or a volume at either target, the bundle
+  without the CA, a set that differs between services, any other extra mount,
+  and either mount on a project without the internal override still refuse.
+  `hack up` and adoption take the paths from one definition
+  (`resolveHackInternalTrustMounts`).
 - **Proof.** Preparation binds the override's bytes and file identity in the
   generated-source proof, with the same checks as the overrides in
   `.hack/.internal`: a regular file owned by the user, in a folder that is not
@@ -821,30 +839,38 @@ before. An earlier Hack version refuses a proof that carries the entry,
 rollback included, so roll back with the version that adopted the project or a
 later one. The adoption receipt is unchanged.
 
+Accepting the local CA mounts changed no saved shape either. The internal
+override declares them and its bytes are already in the proof; Compose's
+config hash over the ordered files, checked at preparation, ties each
+container to that declaration; and the binding saves the same fields as
+before. A generation adopted before the CA was exported has containers
+without the mounts and loads as before.
+
 Limits that remain:
 
-- **Local CA mounts.** Once the local CA has been exported to Hack's home
-  (`hack global install` on macOS, `hack global trust` or `hack global ca`),
-  `hack up` also mounts it into each service through the internal override.
-  Adoption still requires the exact mounts of the Compose file, so those
-  containers are refused with `unsafe_changed_or_unavailable_binding`.
+- **Local CA files.** Adoption checks where the two mounts come from and where
+  they go, not what the CA or the bundle holds. `hack global trust` rewrites
+  the bundle, so binding its bytes would refuse an adopted project after an
+  ordinary trust refresh.
 - **Families.** Only the owners that already read the generated-source proof
   accept the override: canonical generated-source adoption (versions 3 and 4,
   and version 5 when it carries a proof) and retained routing (version 14).
   The other owners still refuse generated sources.
-- **Home.** The override is looked up in the current Hack home. A project
-  started under another `HACK_HOME` is refused.
+- **Home.** The override and the two CA files are looked up in the current
+  Hack home. A project started under another `HACK_HOME` is refused.
 
 Regression coverage: `native-compose-adoption-binding.test.ts` (file list and
-order), `native-compose-adoption-projection.test.ts` (proof, unsafe files,
+order; the local CA mounts and one case per refused variant),
+`internal-tls-environment.test.ts` (the override renders exactly the accepted
+mounts), `native-compose-adoption-projection.test.ts` (proof, unsafe files,
 changes before publication, saved and released reads, earlier proofs),
 `native-compose-adoption-generation-internal-override.test.ts` (version 3
 publication, the named refusal, rollback, saved hashes),
 `native-compose-adoption-routing-generation.test.ts` (version 14 publication,
 the named refusal and rollback; publication and rollback opened without a
 bound under a slow clock, and the refusal past the cap with its recovery) and
-the `config-adopt-routed` Docker scenario, which logs each command's wall
-time.
+the `config-adopt-routed` Docker scenario, which exports the CA and places a
+trust bundle before `hack up` and logs each command's wall time.
 
 ## Retained routing contract under implementation
 

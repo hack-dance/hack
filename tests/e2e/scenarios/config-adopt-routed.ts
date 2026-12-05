@@ -28,12 +28,15 @@ import { requireDockerPreconditions } from "./docker-shared.ts";
  * the desktop app's Convert action runs, on the Compose backend and with this
  * scenario's own isolated home:
  *
- * 1. `global install` starts this home's Caddy and CoreDNS, then `up`. With
- *    the proxy running, `hack up` passes Compose its internal override from
- *    Hack's home (`compose-overrides/<project>/@base.yml`) between the
- *    project's Compose file and the generated overrides. The containers must
- *    record that file, or the scenario fails: it is what the adoption has to
- *    accept and bind.
+ * 1. `global install` starts this home's Caddy and CoreDNS. The home's local
+ *    CA is then exported (`global ca --print`) and a trust bundle is placed
+ *    beside it, which is the state `global trust` leaves (HACK-2982). Then
+ *    `up`: with the proxy running, `hack up` passes Compose its internal
+ *    override from Hack's home (`compose-overrides/<project>/@base.yml`)
+ *    between the project's Compose file and the generated overrides, and
+ *    that override mounts the CA and the bundle read-only into every
+ *    service. The containers must record that file and carry both mounts, or
+ *    the scenario fails: they are what the adoption has to accept and bind.
  * 2. `config import --dry-run --json` and `config adopt --dry-run --stop --json`
  *    report their verdicts and write nothing. The import preview refuses
  *    routes by design and must match its fixture exactly; the adoption
@@ -45,10 +48,6 @@ import { requireDockerPreconditions } from "./docker-shared.ts";
  *    says the override changed and names the file.
  * 5. `config adopt --rollback` still leaves the tree byte-identical to the
  *    pre-adoption snapshot apart from the adoption record.
- *
- * `up` runs before this home's CA is exported (`global ca --print` in step 3).
- * Once the CA file exists, `hack up` also mounts it into every service, and
- * adoption does not accept those mounts yet.
  *
  * The scenario owns the global proxy it starts: it skips when the engine
  * already has one (a developer machine), and removes the proxy containers and
@@ -74,6 +73,9 @@ const IMPORT_FIXTURE_PATH = join(
   "../../fixtures/config-adopt-routed/import-preview.json"
 );
 const IMPORT_FIXTURE = readFixture(IMPORT_FIXTURE_PATH);
+/** Where `hack up` mounts the home's local CA and trust bundle in a service. */
+const CA_TARGET = "/etc/hack/ca/caddy-local-authority.crt";
+const BUNDLE_TARGET = "/etc/hack/ca/trust-bundle.pem";
 /** Compose's record of the `-f` files a container was created from. */
 const CONFIG_FILES_LABEL = "com.docker.compose.project.config_files";
 const ENV = {
@@ -146,7 +148,8 @@ export const configAdoptRoutedScenario: Scenario = {
         result: install,
       });
 
-      await convertRoutedProject({ ctx, project });
+      const caFile = await exportLocalCa({ ctx, project });
+      await convertRoutedProject({ ctx, project, caFile });
     } catch (error: unknown) {
       failed = true;
       throw error;
@@ -229,7 +232,76 @@ async function startWithInternalOverride(opts: {
       "containers started by hack up should record Hack's stored internal override right after the project's Compose file",
     result: labels,
   });
+  const pki = join(ctx.hackHome, "caddy/pki");
+  const mounts = await docker(ctx, [
+    "container",
+    "inspect",
+    "--format",
+    "{{range .Mounts}}{{.Type}} {{.Source}} {{.Destination}} {{.RW}};{{end}}",
+    ...(await fixtureContainers(ctx, project.name)),
+  ]);
+  const perContainer = mounts.stdout.split("\n").filter((line) => line.trim());
+  expect({
+    that:
+      mounts.exitCode === 0 &&
+      perContainer.length === 2 &&
+      perContainer.every(
+        (line) =>
+          line.includes(
+            `bind ${join(pki, "caddy-local-authority.crt")} ${CA_TARGET} false;`
+          ) &&
+          line.includes(
+            `bind ${join(pki, "caddy-host-trust-bundle.pem")} ${BUNDLE_TARGET} false;`
+          )
+      ),
+    message:
+      "with the CA exported, hack up should mount the home's CA and trust bundle read-only into every service",
+    result: mounts,
+  });
   return internal;
+}
+
+/**
+ * Exports this home's local CA before the project starts and places a trust
+ * bundle beside it, as `hack global trust` leaves it. That command writes
+ * the bundle from the system roots plus the CA and changes host trust; the
+ * scenario writes the CA alone into its own home instead, which is enough for
+ * `hack up` to mount it. Returns a copy of the CA for the HTTPS check.
+ */
+async function exportLocalCa(opts: {
+  readonly ctx: ScenarioContext;
+  readonly project: FixtureProject;
+}): Promise<string> {
+  const { ctx, project } = opts;
+  let ca = await project.cli(["global", "ca", "--print"]);
+  // Caddy creates its local authority shortly after it starts.
+  for (
+    let attempt = 1;
+    attempt < ROUTE_ATTEMPTS && !ca.stdout.includes("BEGIN CERTIFICATE");
+    attempt += 1
+  ) {
+    await Bun.sleep(ROUTE_RETRY_MS);
+    ca = await project.cli(["global", "ca", "--print"]);
+  }
+  expect({
+    that: ca.exitCode === 0 && ca.stdout.includes("BEGIN CERTIFICATE"),
+    message: "hack global ca --print should export this home's Caddy CA",
+    result: ca,
+  });
+  const exported = join(ctx.hackHome, "caddy/pki/caddy-local-authority.crt");
+  expect({
+    that: await Bun.file(exported).exists(),
+    message: "the exported CA should be in this home's caddy/pki folder",
+    result: ca,
+  });
+  await writeFile(
+    join(ctx.hackHome, "caddy/pki/caddy-host-trust-bundle.pem"),
+    ca.stdout,
+    { mode: 0o644 }
+  );
+  const caFile = join(ctx.tempRoot, "caddy-local-ca.pem");
+  await writeFile(caFile, ca.stdout, { mode: 0o600 });
+  return caFile;
 }
 
 /**
@@ -240,8 +312,9 @@ async function startWithInternalOverride(opts: {
 async function convertRoutedProject(opts: {
   readonly ctx: ScenarioContext;
   readonly project: FixtureProject;
+  readonly caFile: string;
 }): Promise<void> {
-  const { ctx, project } = opts;
+  const { ctx, project, caFile } = opts;
   const { root, devHost, cli } = project;
   const internal = await startWithInternalOverride(opts);
   const original = await fixtureContainers(ctx, project.name);
@@ -307,14 +380,6 @@ async function convertRoutedProject(opts: {
       "the converted project should run its original containers, not replacements",
   });
 
-  const ca = await cli(["global", "ca", "--print"]);
-  expect({
-    that: ca.exitCode === 0 && ca.stdout.includes("BEGIN CERTIFICATE"),
-    message: "hack global ca --print should export this home's Caddy CA",
-    result: ca,
-  });
-  const caFile = join(ctx.tempRoot, "caddy-local-ca.pem");
-  await writeFile(caFile, ca.stdout, { mode: 0o600 });
   const status = await routeStatus({ ctx, devHost, caFile });
   expect({
     that: status === "200",

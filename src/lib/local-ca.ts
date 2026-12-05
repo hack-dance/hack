@@ -8,6 +8,13 @@ export const HACK_HOST_TRUST_BUNDLE_FILENAME =
   "caddy-host-trust-bundle.pem" as const;
 export const HACK_HOST_TRUST_ENV_FILENAME = "caddy-host-trust-env.sh" as const;
 
+/** Where `hack up` mounts the local CA in every service. */
+export const HACK_INTERNAL_CA_CONTAINER_PATH =
+  "/etc/hack/ca/caddy-local-authority.crt" as const;
+/** Where `hack up` mounts the host trust bundle in every service. */
+export const HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH =
+  "/etc/hack/ca/trust-bundle.pem" as const;
+
 interface HackHostTrustEnvironment {
   readonly NODE_EXTRA_CA_CERTS: string;
   readonly HACK_LOCAL_CA_CERT: string;
@@ -77,6 +84,28 @@ export function resolveHackHostTrustEnvScriptPath(input?: {
     "pki",
     HACK_HOST_TRUST_ENV_FILENAME
   );
+}
+
+/**
+ * The read-only binds `hack up` adds to every service through its internal
+ * Compose override once the local CA is exported: the CA, and the trust bundle
+ * only together with it. The sources are this home's own files; nothing is
+ * read here.
+ */
+export function resolveHackInternalTrustMounts(): {
+  readonly ca: { readonly source: string; readonly target: string };
+  readonly bundle: { readonly source: string; readonly target: string };
+} {
+  return {
+    ca: {
+      source: resolveHackLocalCaCertPath(),
+      target: HACK_INTERNAL_CA_CONTAINER_PATH,
+    },
+    bundle: {
+      source: resolveHackHostTrustBundlePath(),
+      target: HACK_INTERNAL_TRUST_BUNDLE_CONTAINER_PATH,
+    },
+  };
 }
 
 export function buildHackHostTrustEnvironment(input: {

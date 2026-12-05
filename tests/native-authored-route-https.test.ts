@@ -3,6 +3,7 @@ import type {
   NativeAuthoredReceipt,
   NativeAuthoredReview,
 } from "../src/backends/native-authored-graph-protocol.ts";
+import { releasePendingRouteLeases } from "../src/backends/native-authored-project-start.ts";
 import {
   createNativeAuthoredRouteHttps,
   nativeAuthoredReceiptRoute,
@@ -242,4 +243,49 @@ test("a second acquisition in one lifetime refuses", async () => {
   await expect(route.acquire(receipt(true))).rejects.toThrow(
     "Native route HTTPS is unavailable"
   );
+});
+
+test("a start releases every lease an earlier owner left recorded, and stops at the first refusal", async () => {
+  const runs = ["a".repeat(32), "b".repeat(32)];
+  const pending = runs.map((run) => ({
+    run,
+    identity: { ...identity("3".repeat(32)), run },
+  }));
+  const events: string[] = [];
+  const admission = (left: typeof pending) => ({
+    httpsLease: {
+      record: () => Promise.resolve(),
+      pending: () => Promise.resolve(left),
+      clear: (run: string) => {
+        events.push(`clear ${run[0]}`);
+        return Promise.resolve();
+      },
+    },
+  });
+  const runtime = { binary: "/fixture/native", home: "/fixture/home" };
+  await releasePendingRouteLeases({
+    runtime,
+    admission: admission(pending),
+    recover: (request) => {
+      // As a recovery does: the earlier boot's shared owner may be archived.
+      expect(request.archivePreviousBoot).toBe(true);
+      events.push(`recover ${request.identity.run[0]}`);
+      return Promise.resolve();
+    },
+  });
+  expect(events).toEqual(["recover a", "clear a", "recover b", "clear b"]);
+
+  events.length = 0;
+  await expect(
+    releasePendingRouteLeases({
+      runtime,
+      admission: admission(pending),
+      recover: (request) => {
+        events.push(`recover ${request.identity.run[0]}`);
+        return Promise.reject(new Error("owner refused"));
+      },
+    })
+  ).rejects.toThrow("owner refused");
+  // The refused record is kept, and the later one is not attempted.
+  expect(events).toEqual(["recover a"]);
 });

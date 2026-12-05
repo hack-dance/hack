@@ -73,6 +73,7 @@ import {
   type NativeConfigurationRefusal,
   readNativeConfigurationRefusals,
 } from "./native-configuration-refusals.ts";
+import { recoverNativeHttpsLease } from "./native-https-owner.ts";
 import {
   NATIVE_GRAPH_OWNER_STOP_ALLOWANCE_MS,
   type NativeExitDiagnostic,
@@ -103,6 +104,7 @@ const STAGES = [
   "selection",
   "admission",
   "retained-state",
+  "route-lease",
   "inputs",
   "storage-tool",
   "source",
@@ -199,17 +201,27 @@ export class NativeAuthoredProjectStartError extends Error {
     // HACK-2715 review round 4: a start refused because an earlier run is still
     // retained (for example after its pool stopped under it and its owner ended
     // as a crash would) names the command that clears it.
-    const detail =
+    const retainedDetail =
       stage === "retained-state" && opts.outcome === "retained"
         ? "an earlier run of this project is retained; run hack down in this project first, then start again"
-        : {
-            "not-started": "no native consumer was started",
-            removed: "exact native cleanup was confirmed",
-            unreserved:
-              "native runtime state was never reserved; the startup intent was retired and nothing is retained",
-            retained:
-              "startup evidence is retained; inspect owned state before retrying",
-          }[opts.outcome];
+        : undefined;
+    // HACK-2908: an earlier run's HTTPS lease is still recorded and its
+    // release was refused again; nothing of this start exists yet.
+    const leaseDetail =
+      stage === "route-lease"
+        ? "the native HTTPS lease of an earlier run of this project could not be released, so nothing was started; make sure the native runtime is running, then start again"
+        : undefined;
+    const detail =
+      retainedDetail ??
+      leaseDetail ??
+      {
+        "not-started": "no native consumer was started",
+        removed: "exact native cleanup was confirmed",
+        unreserved:
+          "native runtime state was never reserved; the startup intent was retired and nothing is retained",
+        retained:
+          "startup evidence is retained; inspect owned state before retrying",
+      }[opts.outcome];
     const configuration = readNativeConfigurationRefusals(
       opts.configurationRefusals
     );
@@ -285,14 +297,6 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
-   * How an owner ends when its removed run's HTTPS lease could not be released
-   * (HACK-2908): as a crash would, keeping its admission lock, the lease
-   * record and every other record, so `hack down` releases the lease and
-   * retires them. The CLI exits the process; tests observe it. Never returns
-   * normally.
-   */
-  readonly exitOnLeaseKept?: () => Promise<never>;
-  /**
    * The native HTTPS frontend this machine selected (HACK-2908). With it, a
    * project whose one route has the served shape asks the runtime's owner to
    * publish that route, and this frontend takes the shared HTTPS lease for
@@ -336,6 +340,28 @@ function routeSource(
   };
 }
 
+/**
+ * HACK-2908: release every HTTPS lease an earlier owner of this project left
+ * recorded (its release was refused, or it never finished). The shared owner
+ * proves each run removed before it releases, and may archive the shared
+ * owner of an earlier pool boot, as a recovery does. A lease that still
+ * cannot be released refuses this start before anything of it exists.
+ */
+export async function releasePendingRouteLeases(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly admission: Pick<NativeAuthoredProjectAdmission, "httpsLease">;
+  readonly recover: typeof recoverNativeHttpsLease;
+}): Promise<void> {
+  for (const { run, identity } of await opts.admission.httpsLease.pending()) {
+    await opts.recover({
+      runtime: opts.runtime,
+      identity,
+      archivePreviousBoot: true,
+    });
+    await opts.admission.httpsLease.clear(run);
+  }
+}
+
 /** The graph owner's exit codes that mean its pool boot ended under the run. */
 const POOL_ENDED_CODES = new Set([
   "native_graph_pool_ended",
@@ -348,16 +374,8 @@ export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
   "The native pool boot of this run ended under it (runtime down --force or a crash); its owner exits and keeps the run and its data for hack down in this project.";
 
 /** The line an owner writes when it could not release its run's HTTPS lease. */
-export const NATIVE_AUTHORED_LEASE_KEPT_EXIT =
-  "The native HTTPS lease of this run could not be released after the run was removed; its owner exits and keeps the run's records. Run hack down in this project to finish.";
-
-function exitWithLeaseKept(): Promise<never> {
-  process.stderr.write(`${NATIVE_AUTHORED_LEASE_KEPT_EXIT}\n`);
-  // No unwinding, as for an ended pool boot: only an interrupted admission
-  // lock lets the dead-owner recovery select this run and release the lease
-  // by its recorded identity.
-  return process.exit(1);
-}
+export const NATIVE_AUTHORED_LEASE_KEPT =
+  "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; the next hack up in this project releases it before it starts.";
 
 function exitAsCrash(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
@@ -1005,16 +1023,17 @@ async function runPreparedLifecycle(ctx: {
   try {
     await retireAttempt({
       ...retirement,
-      // The run is confirmed removed: release the route's HTTPS lease first.
-      // A refused release must keep every record and the admission lock:
-      // unwinding would retire the lock and leave records the dead-owner
-      // recovery cannot select, with the lease still held. End as a crash
-      // would instead; `hack down` then releases the lease by its record.
+      // The run is confirmed removed: release the route's HTTPS lease. The
+      // shared owner verifies the removal itself, so a release needs none of
+      // this frontend's records. A refused release therefore keeps only the
+      // lease record: the run's other records retire as usual (leaving them
+      // without the admission lock would be a state `hack down` cannot
+      // select), and the next start releases the recorded lease first.
       beforeRetire: async (cleaned) => {
         try {
           await ctx.routeHttps.release();
         } catch {
-          await (ctx.options.exitOnLeaseKept ?? exitWithLeaseKept)();
+          process.stderr.write(`${NATIVE_AUTHORED_LEASE_KEPT}\n`);
         }
         await liveStop?.retire(cleaned);
       },
@@ -1274,6 +1293,12 @@ export async function serveNativeAuthoredProject(
               "Native startup evidence is retained; values omitted."
             );
           }
+          stage = "route-lease";
+          await releasePendingRouteLeases({
+            runtime: opts.runtime,
+            admission,
+            recover: opts.routeHttps?.recoverLease ?? recoverNativeHttpsLease,
+          });
           stage = "inputs";
           // Every acquisition under the startup signal (the first, the hook
           // runner's and the one after up.before) must carry the start

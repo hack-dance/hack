@@ -1256,9 +1256,12 @@ test("HACK-2908: a run's HTTPS lease identity is recorded once, privately, and c
     kind: "native-authored-https-lease",
     identity,
   });
-  // The record outlives the admission that wrote it, for a later recovery.
+  // The record outlives the admission that wrote it, for a later recovery,
+  // and a later start finds it as a lease still to release.
   await admit(opts, async (admission) => {
+    expect(await admission.httpsLease.pending()).toEqual([{ run, identity }]);
     await admission.httpsLease.clear(run);
+    expect(await admission.httpsLease.pending()).toEqual([]);
     await admission.httpsLease.clear(run);
   });
   expect(await recorded()).toEqual([]);

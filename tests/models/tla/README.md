@@ -2587,9 +2587,10 @@ a complete settlement.
 
 Outside the model: the shared owner's own lifetime and other projects' leases
 (see `shared-https-lifetime`), and the host check between the grant and ready.
-A refused release is modelled only as `FrontLost`: the frontend then ends as a
-crash would (`exitOnLeaseKept`), keeping its admission lock and the record, so
-the recovery's `Release` is the retry. A pool boot that ended under the run is
+A refused release is not modelled: the frontend then retires its other records
+and keeps only the lease record, and the next start in the project releases it
+first (`releasePendingRouteLeases`), so `NoRetireOverLease` describes the
+ordinary path only while `NoStrandedLease` still holds. A pool boot that ended under the run is
 not modelled: the recovery's release then archives the earlier boot's shared
 owner, and the runtime's archive proves a native-format run from its own
 `removed` journal (`verify_removed_ended_boot`). Nothing here ran on a real VM.

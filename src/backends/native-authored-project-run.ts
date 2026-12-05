@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { link, lstat, mkdir, realpath, unlink } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  unlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../lib/guards.ts";
 import {
@@ -197,7 +204,9 @@ export type NativeAuthoredProjectAdmission = {
    * The run's shared HTTPS lease identity (HACK-2908), recorded before the
    * lease request is delivered and cleared only after its release is
    * confirmed, so a recovery after a lost frontend can release it by
-   * identity. Recording the same identity again is accepted.
+   * identity. Recording the same identity again is accepted. `pending` lists
+   * every record still present: a lease whose release an earlier owner could
+   * not confirm, which the next start releases before it begins.
    */
   readonly httpsLease: {
     readonly record: (
@@ -205,8 +214,15 @@ export type NativeAuthoredProjectAdmission = {
       identity: NativeHttpsLeaseIdentity
     ) => Promise<void>;
     readonly clear: (run: string) => Promise<void>;
+    readonly pending: () => Promise<
+      readonly {
+        readonly run: string;
+        readonly identity: NativeHttpsLeaseIdentity;
+      }[]
+    >;
   };
 };
+const HTTPS_LEASE_FILE = /^([a-f0-9]{32})\.https-lease\.json$/;
 function refused(): never {
   throw new Error(
     "Native authored run artifact is unsafe, changed, or owned by another run; inspect native state before retrying. Values omitted."
@@ -1544,6 +1560,28 @@ export async function withNativeAuthoredProjectAdmission<T>(
               }
               await synchronizeDirectories(store.held);
             });
+          },
+          pending: async () => {
+            await assertHeld();
+            const found: {
+              run: string;
+              identity: NativeHttpsLeaseIdentity;
+            }[] = [];
+            for (const name of (await readdir(store.root.path)).sort()) {
+              const run = HTTPS_LEASE_FILE.exec(name)?.[1];
+              if (run === undefined) {
+                continue;
+              }
+              const identity = await readHttpsLease(
+                httpsLeasePath(store.root.path, run),
+                run
+              );
+              if (identity !== null) {
+                found.push({ run, identity });
+              }
+            }
+            await assertHeld();
+            return found;
           },
         },
         async reserve(input) {

@@ -64,7 +64,10 @@ import {
 } from "../backends/native-authored-unreserved-start.ts";
 import { nativeRuntimeUnavailableMessage } from "../backends/native-beta.ts";
 import { isNativeCommandNotRun } from "../backends/native-command-lease.ts";
-import { resolveNativeAuthoredExecStaleEnvWarning } from "../backends/native-exec-stale-env.ts";
+import {
+  NativeAuthoredExecSelectionUnknownError,
+  resolveNativeAuthoredExecStaleEnvWarning,
+} from "../backends/native-exec-stale-env.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
@@ -1618,6 +1621,13 @@ export function nativeAuthoredCommandFailure(input: {
       code: "E_LIFECYCLE_FAILED",
       message: pending ? contract.pending : contract.notStarted,
       detail: { status: pending ? "pending" : "not_started" },
+    });
+  }
+  if (input.error instanceof NativeAuthoredExecSelectionUnknownError) {
+    return new HackCliError({
+      code: "E_LIFECYCLE_FAILED",
+      message: input.error.message,
+      detail: { status: "not_run" },
     });
   }
   if (

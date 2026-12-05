@@ -18,7 +18,10 @@
  * wait ends in a pre-effect code that also reads as "nothing ran".
  */
 import { noteNativeExitConfirmed } from "../lib/background-command/native-exit.ts";
-import { NativeRuntimeRequestError } from "./native-runtime-client.ts";
+import {
+  NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE,
+  NativeRuntimeRequestError,
+} from "./native-runtime-client.ts";
 import {
   NATIVE_START_LEASE_WAIT_SECONDS,
   nativeLeaseHolderPhrase,
@@ -243,6 +246,45 @@ export function nativeRunMountsUnsupportedMessage(): string {
   ].join("\n");
 }
 
+/**
+ * An authored exec whose service's env values its owner cannot take
+ * (HACK-2944): the owner predates them, or stopped or changed before it took
+ * the request. The requester sends values only in a form an older owner
+ * refuses unread, so nothing ran.
+ */
+export const NATIVE_OWNER_AUTHORED_EXEC_ENVIRONMENT_UNSUPPORTED =
+  "graph_authored_exec_environment_unsupported";
+
+/** The authored owner's refusal of an exec whose member mounts an older env launcher. */
+export const NATIVE_OWNER_EXEC_LAUNCHER = "graph_service_exec_launcher";
+
+/** The authored owner's refusal of values its member did not start with (HACK-2740). */
+export const NATIVE_OWNER_EXEC_ENVIRONMENT_CHANGED =
+  "graph_service_exec_environment_changed";
+
+/**
+ * The lines of an authored exec refused before it ran because its service's
+ * env values could not be passed (HACK-2944), or undefined for another code.
+ */
+function nativeExecEnvironmentMessage(code: string): string | undefined {
+  if (code === NATIVE_OWNER_AUTHORED_EXEC_ENVIRONMENT_UNSUPPORTED) {
+    return [
+      `hack exec did not start: the project's owner could not take this service's env values; it was started by an earlier hack, or it stopped or changed (${code}); nothing ran.`,
+      "Run hack down, then hack up, then retry hack exec.",
+    ].join("\n");
+  }
+  if (code === NATIVE_OWNER_EXEC_LAUNCHER) {
+    return [
+      `hack exec did not start: the service's container does not mount this hack's env launcher (${code}); nothing ran.`,
+      "Run hack down, then hack up, to restart the service with it.",
+    ].join("\n");
+  }
+  if (code === NATIVE_OWNER_EXEC_ENVIRONMENT_CHANGED) {
+    return NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE;
+  }
+  return;
+}
+
 const OWNER_LEASE_CODES: readonly string[] = [
   NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY,
   NATIVE_OWNER_AUTHORED_RUN_LEASE_BUSY,
@@ -269,6 +311,11 @@ export function nativeOwnerPreEffectMessage(
 ): string | undefined {
   if (code === NATIVE_OWNER_AUTHORED_COMMAND_NOT_STARTED) {
     return nativeCommandNotStartedMessage(command);
+  }
+  const environment =
+    command === "hack exec" ? nativeExecEnvironmentMessage(code) : undefined;
+  if (environment) {
+    return environment;
   }
   if (
     code === NATIVE_OWNER_AUTHORED_RUN_MOUNTS_UNSUPPORTED &&

@@ -639,8 +639,10 @@ describe("authored native exec stale env check", () => {
       },
     });
 
+    // HACK-2944: the exec itself receives the values resolved now; only the
+    // running service still has the env it started with.
     expect(warning).toBe(
-      buildStaleNativeEnvWarning({ service: "web", exec: "started" })
+      buildStaleNativeEnvWarning({ service: "web", exec: "fresh" })
     );
     // The same public selectors startup used are resolved again.
     expect(selections).toEqual([{ overlay: "qa", profiles: ["extra"] }]);

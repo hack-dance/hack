@@ -293,8 +293,11 @@ type Options = {
   /**
    * How a live-stop owner ends once its pool boot ended under its ready run
    * (HACK-2715 review round 2): as a crash would, keeping its admission lock
-   * and every record for the dead-owner recovery. The CLI exits the process;
-   * tests observe it. Never returns normally.
+   * and every record for the dead-owner recovery. The CLI passes
+   * {@link exitNativeAuthoredPoolEnded}; tests observe it. It never returns
+   * normally. Without it the start goes on to its retirement, which refuses
+   * with "retained": nothing in this module ends the process on its own
+   * account, so a caller that forgets the hook is refused, not ended.
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
@@ -471,7 +474,11 @@ export function exitNativeAuthoredOwnerLost(): Promise<never> {
   return process.exit(1);
 }
 
-function exitAsCrash(): Promise<never> {
+/**
+ * The command line's `exitOnPoolEnd`: say why, then end the process with no
+ * unwinding. Never the library's default (see `exitOnPoolEnd`).
+ */
+export function exitNativeAuthoredPoolEnded(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
   // No unwinding: the admission lock, the live-stop record and its settlement
   // proof stay exactly as the dead-owner recovery selects them after a crash.
@@ -1067,6 +1074,7 @@ async function runPreparedLifecycle(ctx: {
     );
   }
   if (
+    ctx.options.exitOnPoolEnd !== undefined &&
     (ctx.hookOwner !== undefined || liveStop !== undefined) &&
     ctx.admitted.ready !== undefined &&
     poolEnded
@@ -1090,7 +1098,7 @@ async function runPreparedLifecycle(ctx: {
       // group absent itself (`recoverGraphChild` → `requireAbsentGroup`) before
       // it retires anything.
     }
-    await (ctx.options.exitOnPoolEnd ?? exitAsCrash)();
+    await ctx.options.exitOnPoolEnd();
   }
   ctx.hookOwner?.graphSettled();
   const retirement = {

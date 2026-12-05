@@ -516,7 +516,17 @@ test("HACK-2962: only the command line asks the start to end the process when it
   expect(await read("lib/native-authored-command.ts")).toContain(
     "exitOnOwnerLost: exitNativeAuthoredOwnerLost,"
   );
-  expect(await read("backends/native-authored-project-restart.ts")).toContain(
-    "{ exitOnOwnerLost: opts.exitOnOwnerLost }"
+  const restart = await read("backends/native-authored-project-restart.ts");
+  expect(restart).toContain("{ exitOnOwnerLost: opts.exitOnOwnerLost }");
+  // The same holds for a pool boot that ended under a ready run: no default
+  // exit in the library, the command line passes the hook, restart forwards.
+  expect(start).toContain("ctx.options.exitOnPoolEnd !== undefined &&");
+  expect(start).toContain("await ctx.options.exitOnPoolEnd();");
+  expect(start).not.toContain("exitOnPoolEnd ??");
+  expect(await read("lib/native-authored-command.ts")).toContain(
+    "exitOnPoolEnd: exitNativeAuthoredPoolEnded,"
   );
+  expect(restart).toContain("{ exitOnPoolEnd: opts.exitOnPoolEnd }");
+  // Nothing else in the start ends the process.
+  expect(start.match(/process\.exit\(/g)).toHaveLength(2);
 });

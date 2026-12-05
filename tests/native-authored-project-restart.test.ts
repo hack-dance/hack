@@ -210,6 +210,13 @@ macTest(
       })
     );
     expect(seams.startups[1]?.exitOnOwnerLost).toBe(exit);
+    await restartNativeAuthoredProject(
+      selection({
+        exitOnPoolEnd: exit,
+        dependencies: { stop: seams.stop, serve: seams.serve },
+      })
+    );
+    expect(seams.startups[2]?.exitOnPoolEnd).toBe(exit);
   }
 );
 

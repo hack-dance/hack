@@ -1416,7 +1416,9 @@ function nativeFailureCause(input: {
         // HACK-2944: an exec whose service's env values could not be passed.
         input.cause === "graph_authored_exec_environment_unsupported" ||
         input.cause === "graph_service_exec_environment_changed" ||
-        input.cause === "graph_service_exec_launcher"))
+        input.cause === "graph_service_exec_launcher" ||
+        // HACK-2949: a one-off whose service's env values could not be passed.
+        input.cause === "graph_authored_run_environment_unsupported"))
     ? input.cause
     : undefined;
 }
@@ -1703,8 +1705,9 @@ export function rethrowNativeInputFailure(
 }
 
 /**
- * The authored exec's optional fresh-value flags after any workdir (HACK-2944):
- * the exact review its private stdin is bound to, then `--environment-stdin`.
+ * The authored exec's or one-off's optional fresh-value flags after any workdir
+ * (HACK-2944, HACK-2948): the exact review its private stdin is bound to, then
+ * `--environment-stdin`.
  * Returns the index of `--json` and whether the flags are present, or
  * undefined for a malformed pair.
  */
@@ -1728,12 +1731,8 @@ function validNativeAuthoredExecDrainSelection(
 ): boolean {
   const workdir = args[7] === "--workdir" ? args[8] : undefined;
   const flags = authoredExecValueFlags(args, workdir === undefined ? 7 : 9);
-  // Only an exec carries fresh values; a one-off run has no private input.
-  if (
-    !flags ||
-    flags.fresh !== privateInput ||
-    (flags.fresh && action !== "exec")
-  ) {
+  // Private input is exactly the fresh values of an exec or a one-off run.
+  if (!flags || flags.fresh !== privateInput) {
     return false;
   }
   const json = flags.json;

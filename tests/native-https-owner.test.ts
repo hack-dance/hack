@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmod,
   lstat,
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -403,6 +404,22 @@ test("historical HTTPS release revalidates across a new bundle generation withou
   ).toEqual(f.current);
 });
 
+test("a native-format caller takes an acknowledged release as final and does not verify it again", async () => {
+  // HACK-2908: the owner wrote the release record after it verified the run
+  // removed. A retry after a pool reboot must not re-verify against the
+  // released lease's ended boot, which would refuse for ever.
+  const f = await historicalReleaseFixture();
+  const before = await f.snapshot();
+  await recoverNativeHttpsLease({
+    runtime: f.binding.runtime,
+    identity: f.identity,
+    releasedIsFinal: true,
+    verifyReleased: () =>
+      Promise.reject(new Error("the released lease's boot has ended")),
+  });
+  expect(await f.snapshot()).toEqual(before);
+});
+
 test("explicit prior-boot frontend recovery selects the exact native archive contract", async () => {
   const f = await fixture();
   const old = await ensureNativeHttpsOwner({
@@ -454,6 +471,90 @@ esac
   expect(calls.at(-1)).toContain(`--expect-owner ${identity.owner}`);
   expect(calls.at(-1)).toContain(`--expect-namespace ${identity.namespace}`);
   expect(calls.at(-1)).toContain(`--expect-plan ${identity.planId}`);
+});
+
+test("a native-format caller takes the runtime's record of an earlier-boot archive as final", async () => {
+  // HACK-2908: the archive settled this lease and its reply was lost. The
+  // retry must not ask the runtime again: the proof it would need is the run's
+  // journal, which the runtime's bounded history may have dropped by then.
+  const f = await fixture();
+  const old = await ensureNativeHttpsOwner({
+    binding: f.binding,
+    spawnOwner: async () => {},
+  });
+  const identity = nativeHttpsLeaseIdentity(old, lease("b"));
+  const selectedBinary = join(f.home, "selected-native");
+  const callsPath = join(f.home, "native-calls");
+  await writeFile(
+    selectedBinary,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> '${callsPath}'
+exit 1
+`,
+    { mode: 0o700 }
+  );
+  const runtime = { home: f.home, binary: selectedBinary };
+  const record = (kind: string) =>
+    join(
+      f.home,
+      "native-https",
+      `previous-boot-shared-owner-${identity.ownerGeneration}-${identity.leaseId}.${kind}.json`
+    );
+  const settled = {
+    version: 1,
+    run: identity.run,
+    owner_generation: identity.ownerGeneration,
+    lease_id: identity.leaseId,
+  };
+  for (const kind of ["member", "complete"]) {
+    await writeFile(record(kind), JSON.stringify(settled), { mode: 0o600 });
+    await recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    });
+    // A Compose-format caller keeps asking the runtime.
+    await expect(
+      recoverNativeHttpsLease({ runtime, identity, archivePreviousBoot: true })
+    ).rejects.toThrow();
+    await rm(record(kind));
+  }
+  // The selecting archive wrote `complete` but still holds its admission
+  // barrier: it is unfinished, so the runtime is asked to resume it.
+  const barrier = join(f.home, "native-https", "shared-owner-admission.lock");
+  await writeFile(record("complete"), JSON.stringify(settled), { mode: 0o600 });
+  await mkdir(barrier, { mode: 0o700 });
+  await expect(
+    recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    })
+  ).rejects.toThrow();
+  await rm(barrier, { recursive: true });
+  await recoverNativeHttpsLease({
+    runtime,
+    identity,
+    archivePreviousBoot: true,
+    releasedIsFinal: true,
+  });
+  await rm(record("complete"));
+  // A record of another run is not this lease's settlement.
+  await writeFile(
+    record("member"),
+    JSON.stringify({ ...settled, run: "f".repeat(32) }),
+    { mode: 0o600 }
+  );
+  await expect(
+    recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    })
+  ).rejects.toThrow();
 });
 
 // HACK-2813 (seen on a real VM): main and a `--branch` instance shared one
@@ -1133,6 +1234,129 @@ test("native release proof rejects live compute, pending journals, bridges, and 
   ).rejects.toThrow();
 });
 
+test("HACK-2908: a native-format run is verified through its own inspection, under the same conditions", async () => {
+  const bootId = "12345678-abcd-abcd-abcd-123456789abc";
+  const binding = {
+    runtime: { home: "/unused", binary: "/unused/native" },
+    pool: { owner: "a".repeat(32), bootId },
+  } as NativeHttpsOwnerBinding;
+  const selected = lease("b");
+  const snapshot = (phase: string) => ({
+    receipt: {
+      kind: "native-graph-runtime",
+      owner: binding.pool.owner,
+      boot: bootId,
+      review: {
+        provenance: { run: selected.run, namespace: selected.namespace },
+        review_id: selected.planId,
+      },
+      phase,
+      resources: {
+        "container:web": { phase: phase === "removed" ? "removed" : "started" },
+        "network:default": {
+          phase: phase === "removed" ? "removed" : "created",
+        },
+      },
+    },
+    observations: { web: phase === "removed" ? null : { state: "running" } },
+  });
+  let native: unknown = snapshot("ready-observed");
+  let bridges: unknown = { run: selected.run, slots: {} };
+  let claims: unknown[] = [];
+  const calls: string[] = [];
+  const invoke: typeof invokeNativeRuntime = async ({ args }) => {
+    calls.push(args.slice(0, 3).join(" "));
+    if (args[1] === "status") {
+      return { phase: "running", process_alive: true, guest_boot_id: bootId };
+    }
+    if (args[1] === "inspect") {
+      // The Compose-format inspection names a native-format run.
+      throw new NativeRuntimeRequestError({
+        message: "graph_native_run",
+        nativeCode: "graph_native_run",
+      });
+    }
+    if (args[1] === "native") {
+      if (native === undefined) {
+        throw new Error("native_graph_ownership");
+      }
+      return native;
+    }
+    if (args[1] === "bridges") {
+      return bridges;
+    }
+    return { scope: "durable-ownership-only", claims };
+  };
+  await verifyNativeHttpsLeaseGraph(binding, selected, "acquire", invoke);
+  expect(calls).toContain("graph inspect --run-id");
+  expect(calls).toContain("graph native inspect");
+  // Acquire needs a ready run of this exact owner, boot, namespace and review.
+  const ready = snapshot("ready-observed");
+  for (const changed of [
+    snapshot("preparing"),
+    snapshot("removed"),
+    { ...ready, receipt: { ...ready.receipt, owner: "c".repeat(32) } },
+    { ...ready, receipt: { ...ready.receipt, boot: "other" } },
+    { ...ready, receipt: { ...ready.receipt, kind: "other" } },
+    {
+      ...ready,
+      receipt: {
+        ...ready.receipt,
+        review: { ...ready.receipt.review, review_id: "d".repeat(64) },
+      },
+    },
+    {
+      ...ready,
+      receipt: {
+        ...ready.receipt,
+        review: {
+          ...ready.receipt.review,
+          provenance: { run: selected.run, namespace: "e".repeat(64) },
+        },
+      },
+    },
+    undefined,
+  ]) {
+    native = changed;
+    await expect(
+      verifyNativeHttpsLeaseGraph(binding, selected, "acquire", invoke)
+    ).rejects.toThrow();
+  }
+  // Release needs a removed run, no slot and no claim.
+  const removed = snapshot("removed");
+  native = removed;
+  await verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke);
+  for (const changed of [
+    snapshot("ready-observed"),
+    { ...removed, observations: { web: { state: "running" } } },
+    {
+      ...removed,
+      receipt: {
+        ...removed.receipt,
+        resources: {
+          ...removed.receipt.resources,
+          "container:web": { phase: "stopped" },
+        },
+      },
+    },
+  ]) {
+    native = changed;
+    await expect(
+      verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+    ).rejects.toThrow();
+  }
+  native = removed;
+  bridges = { run: selected.run, slots: { 0: {} } };
+  await expect(
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+  ).rejects.toThrow();
+  bridges = { run: selected.run, slots: {} };
+  claims = [{ run: selected.run }];
+  await expect(
+    verifyNativeHttpsLeaseGraph(binding, selected, "release", invoke)
+  ).rejects.toThrow();
+});
+
 /**
  * HACK-2669 rows 1, 3 and 4, HACK-2708 and HACK-2709: every leased read the
  * shared owner makes for an acquire or a release refused `provider_busy` at
@@ -1765,6 +1989,38 @@ describe("a shared owner that exited while serving", () => {
       spawnOwner: async () => undefined,
     });
     expect(next.ownerGeneration).not.toBe(generation);
+  }, 25_000);
+
+  test("a native-format caller records the retired owner's verified release, so a retry does not verify again", async () => {
+    // HACK-2908: the retry may come after the runtime's bounded history
+    // dropped the run's journal, the only proof a second verification accepts.
+    const { f, identity, started } = await killedOwner();
+    const verified: string[] = [];
+    const recover = () =>
+      recoverNativeHttpsLease({
+        runtime: f.binding.runtime,
+        identity,
+        releasedIsFinal: true,
+        verifyReleased: (_binding, _lease, phase) => {
+          verified.push(phase);
+          return Promise.resolve();
+        },
+        exitedOwner: {
+          poolBoot: async () => f.binding.pool.bootId,
+          retireChildren: async ({ beforeRemoval }) => {
+            await beforeRemoval();
+          },
+        },
+      });
+    await recover();
+    expect(verified).toEqual(["release"]);
+    const release = JSON.parse(
+      await readFile(nativeHttpsLeaseReleasePath(f.home, identity), "utf8")
+    );
+    expect(release.identity).toEqual(identity);
+    expect(release.binding).toEqual(started.configuration.binding);
+    await recover();
+    expect(verified).toEqual(["release"]);
   }, 25_000);
 
   /**

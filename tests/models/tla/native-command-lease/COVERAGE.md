@@ -309,6 +309,26 @@ waits but are not lease behaviour, so the model is unchanged:
   `finite_exec_proves_the_data_witness_only_before_and_after_its_command`,
   `run_tests.rs` `a_one_off_proves_the_data_witness_only_before_and_after_its_command`).
 
+## One-off env values (HACK-2948, HACK-2949)
+
+A one-off `run` now carries its service's env values, as exec does (HACK-2944).
+The lease behaviour and the one-off's stored record are unchanged, so the model
+is unchanged:
+
+- The requester sends the values only in request version 5. Every older owner
+  refuses that version before its acceptance byte, which is the model's
+  `not-run` close with no byte.
+- `run::execute_with_environment` refused a one-off of a service with the env
+  launcher's mounts with the plain `refused()`; the CLI said "unconfirmed". It
+  now answers `graph_authored_run_environment_unsupported` before any record or
+  container when the values cannot be passed (`run_tests.rs`
+  `a_one_off_that_cannot_get_its_values_is_refused_by_name_before_any_effect`).
+- With values, the owner's selection check runs before each engine step until
+  the values are released (`service_exec.rs`
+  `a_private_one_off_never_releases_after_a_failed_check_or_without_its_stdin_launcher`).
+  The record is published before the create and discarded after the proven
+  removal, as before.
+
 ## The owner's acceptance of a command (HACK-2742 review)
 
 Codex found that "not started" after the request was sent rested on the

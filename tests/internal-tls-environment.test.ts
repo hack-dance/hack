@@ -4,6 +4,8 @@ import {
   buildInternalTlsEnvironment,
   renderInternalOverride,
 } from "../src/commands/project.ts";
+import { resolveHackInternalTrustMounts } from "../src/lib/local-ca.ts";
+import { restoreEnv } from "./helpers/env.ts";
 
 const REPLACE_SEMANTICS_VARS = [
   "SSL_CERT_FILE",
@@ -84,5 +86,35 @@ describe("container TLS trust environment", () => {
     expect(yaml).not.toContain("trust-bundle.pem");
     expect(yaml).not.toContain("SSL_CERT_FILE");
     expect(yaml).not.toContain("REQUESTS_CA_BUNDLE");
+  });
+
+  test("the mounts adoption accepts are the ones the override renders (HACK-2982)", () => {
+    const priorHome = process.env.HACK_HOME;
+    process.env.HACK_HOME = "/tmp/hack-home";
+    try {
+      const { ca, bundle } = resolveHackInternalTrustMounts();
+      expect(ca).toEqual({
+        source: "/tmp/hack-home/caddy/pki/caddy-local-authority.crt",
+        target: "/etc/hack/ca/caddy-local-authority.crt",
+      });
+      expect(bundle).toEqual({
+        source: "/tmp/hack-home/caddy/pki/caddy-host-trust-bundle.pem",
+        target: "/etc/hack/ca/trust-bundle.pem",
+      });
+      const yaml = renderInternalOverride({
+        services: [{ name: "api", enableInternalDns: true }],
+        dnsServer: null,
+        extraHosts: {},
+        caPath: ca.source,
+        trustBundlePath: bundle.source,
+      });
+      // Exactly these two volumes, read-only, and no third.
+      expect(yaml.match(/^ {6}- .*:\/etc\/hack\/ca\/.*$/gm)).toEqual([
+        `      - ${ca.source}:${ca.target}:ro`,
+        `      - ${bundle.source}:${bundle.target}:ro`,
+      ]);
+    } finally {
+      restoreEnv("HACK_HOME", priorHome);
+    }
   });
 });

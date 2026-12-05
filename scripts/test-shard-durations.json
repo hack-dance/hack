@@ -237,7 +237,7 @@
     "tests/native-ca-rotation-wire.test.ts": 0.2,
     "tests/native-candidate-authored-artifact.test.ts": 0.2,
     "tests/native-candidate-launcher.test.ts": 1.1,
-    "tests/native-compose-adoption-binding.test.ts": 57.9,
+    "tests/native-compose-adoption-binding.test.ts": 61.3,
     "tests/native-compose-adoption-branch-fixture.test.ts": 2.5,
     "tests/native-compose-adoption-branch.test.ts": 0.8,
     "tests/native-compose-adoption-build-diagnostics.test.ts": 0.1,

@@ -459,7 +459,7 @@ fn ordinary_persistent_start_refuses_before_provider_or_any_owner_publication() 
     let fixture = Fixture::new(project);
     let prepared = fixture.prepared(json!({"web":{}}), &BTreeMap::new());
     assert_eq!(
-        run_guarded(&fixture.candidate, prepared, None, None, None)
+        run_guarded(&fixture.candidate, prepared, None, None, None, None)
             .unwrap_err()
             .code,
         "native_graph_storage_unqualified"
@@ -630,7 +630,7 @@ fn foreground_guard_refuses_before_provider_connection_or_graph_reservation() {
     let prepared = fixture.prepared(json!({"web":{}}), &BTreeMap::new());
     let guard = || Err(error("native_graph_canceled", "canceled"));
     assert_eq!(
-        run_guarded(&fixture.candidate, prepared, Some(&guard), None, None)
+        run_guarded(&fixture.candidate, prepared, Some(&guard), None, None, None)
             .unwrap_err()
             .code,
         "native_graph_canceled"

@@ -203,7 +203,7 @@ pub(super) struct FreshValues<'a> {
 
 /// The current verified launcher's source, where this build carries one.
 #[cfg(target_os = "macos")]
-fn current_launcher() -> Result<String, CandidateError> {
+pub(super) fn current_launcher() -> Result<String, CandidateError> {
     #[cfg(feature = "environment-launcher")]
     {
         Ok(crate::provider::graph::launcher::current_source())

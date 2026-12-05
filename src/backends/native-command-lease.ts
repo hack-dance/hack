@@ -285,6 +285,38 @@ function nativeExecEnvironmentMessage(code: string): string | undefined {
   return;
 }
 
+/**
+ * The authored owner's refusal of a one-off `hack run` whose service's env
+ * values it cannot pass (HACK-2949): none were resolved for a service started
+ * with them, its owner or service was started by an earlier hack, or the
+ * service also mounts env files. The requester gives the same code for an
+ * owner that predates one-off values. Decided before any record or container,
+ * so nothing ran; it used to be reported as an unconfirmed completion.
+ */
+export const NATIVE_OWNER_AUTHORED_RUN_ENVIRONMENT_UNSUPPORTED =
+  "graph_authored_run_environment_unsupported";
+
+/**
+ * The lines of an authored one-off refused before it ran because its service's
+ * env values could not be passed (HACK-2948, HACK-2949), or undefined for
+ * another code.
+ */
+function nativeRunEnvironmentMessage(code: string): string | undefined {
+  if (code === NATIVE_OWNER_AUTHORED_RUN_ENVIRONMENT_UNSUPPORTED) {
+    return [
+      `hack run did not start: the service's env values cannot be passed to a one-off; the project or its owner was started by an earlier hack, or the service also mounts env files (${code}); nothing ran.`,
+      "Run hack down, then hack up, then retry hack run. For a service with env files, run the command in its own container: hack exec <service> -- <command>.",
+    ].join("\n");
+  }
+  if (code === NATIVE_OWNER_EXEC_ENVIRONMENT_CHANGED) {
+    return [
+      `hack run did not start: the service has env values that this run did not start with, for example after hack env set (${code}); nothing ran.`,
+      "Run hack down, then hack up, to start with them.",
+    ].join("\n");
+  }
+  return;
+}
+
 const OWNER_LEASE_CODES: readonly string[] = [
   NATIVE_OWNER_AUTHORED_EXEC_LEASE_BUSY,
   NATIVE_OWNER_AUTHORED_RUN_LEASE_BUSY,
@@ -313,7 +345,9 @@ export function nativeOwnerPreEffectMessage(
     return nativeCommandNotStartedMessage(command);
   }
   const environment =
-    command === "hack exec" ? nativeExecEnvironmentMessage(code) : undefined;
+    command === "hack exec"
+      ? nativeExecEnvironmentMessage(code)
+      : nativeRunEnvironmentMessage(code);
   if (environment) {
     return environment;
   }

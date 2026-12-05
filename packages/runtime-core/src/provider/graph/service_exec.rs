@@ -58,7 +58,7 @@ fn started_with_environment(attached: bool, mounted: Option<&str>) -> Result<(),
     not(all(target_os = "macos", feature = "environment-launcher")),
     allow(dead_code)
 )]
-fn environment_changed() -> CandidateError {
+pub(super) fn environment_changed() -> CandidateError {
     error(
         "graph_service_exec_environment_changed",
         "The service has env values that this run did not start with, for example after hack env set. Run hack down, then hack up, to start with them. No command was started.",

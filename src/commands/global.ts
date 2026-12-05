@@ -76,6 +76,7 @@ import {
   inspectCaddyCaIdentity,
 } from "../lib/caddy-ca-identity.ts";
 import { observeGlobalCaddyIp } from "../lib/caddy-hosts.ts";
+import { currentLauncherCommand } from "../lib/candidate-launcher.ts";
 import {
   emitCliResult,
   errorResult,
@@ -1136,6 +1137,25 @@ async function warnIfSessionsMuxUnavailable(): Promise<void> {
 export const DOCKER_STEPS_SKIPPED_MESSAGE =
   "Docker is not installed, so the Docker steps (networks, proxy, DNS and logging containers) were skipped. Native projects do not need them; for Compose projects, install Docker and rerun hack global install.";
 
+/**
+ * The closing "Next:" note of `hack global install`. Commands name the
+ * launcher the user ran (`hack`, or the candidate's `hack-next`), so they run
+ * as pasted.
+ */
+export function globalInstallNextSteps(opts: {
+  readonly loggingEnabled: boolean;
+  readonly command?: (args: readonly string[]) => string;
+}): string {
+  const command = opts.command ?? currentLauncherCommand;
+  return [
+    "Next:",
+    opts.loggingEnabled
+      ? `- Open https://${DEFAULT_GRAFANA_HOST}`
+      : `- Logs: ${command(["logs"])} (for Loki and Grafana: ${command(["global", "up", "--logging"])})`,
+    `- Start a repo with: ${command(["init"])} && ${command(["up"])}`,
+  ].join("\n");
+}
+
 async function globalInstall(installBrewDeps: boolean): Promise<number> {
   if (resolveNativeRuntimeSelection()) {
     logger.error({
@@ -1147,7 +1167,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
   const slimExit = failIfSlimMode({
     feature: "hack global install",
     alternative:
-      "Use `bash scripts/install-codex-slim.sh` for managed Codex or CI environments.",
+      "Slim mode runs no proxy, so there is nothing to install. Use `hack env exec --service <service> -- <command>` to run host commands with the project's env. See https://hack.foo/docs/v5/guides/cloud-codex",
   });
   if (slimExit !== null) {
     return slimExit;
@@ -1185,8 +1205,7 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
     // Host DNS and trust steps would point at a proxy that is not running;
     // stop before them and before the success next steps (HACK-2328).
     logger.error({
-      message:
-        "Global install did not finish: the global proxy (Caddy and CoreDNS) did not start. Fix the problem above, then rerun: hack global install",
+      message: `Global install did not finish: the global proxy (Caddy and CoreDNS) did not start. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
     });
     return up.exit;
   }
@@ -1197,19 +1216,12 @@ async function globalInstall(installBrewDeps: boolean): Promise<number> {
   if (up.failedStage === "logging") {
     // Routing works, so DNS and trust were set up; the logs URL would not.
     logger.error({
-      message:
-        "Global install did not finish: the proxy is up, but the logging stack (Grafana, Loki, Alloy) did not start. Fix the problem above, then rerun: hack global install",
+      message: `Global install did not finish: the proxy is up, but the logging stack (Grafana, Loki, Alloy) did not start. Fix the problem above, then rerun: ${currentLauncherCommand(["global", "install"])}`,
     });
     return up.exit;
   }
   note(
-    [
-      "Next:",
-      logging.enabled
-        ? `- Open https://${DEFAULT_GRAFANA_HOST}`
-        : `- Logs: hack logs (for Loki and Grafana: ${LOGGING_ENABLE_COMMAND})`,
-      "- Start a repo with: hack init && hack up",
-    ].join("\n"),
+    globalInstallNextSteps({ loggingEnabled: logging.enabled }),
     "Global install"
   );
 

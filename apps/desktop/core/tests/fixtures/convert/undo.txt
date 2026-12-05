@@ -1,0 +1,1 @@
+Legacy adoption rolled-back; original resource identities and data retained.

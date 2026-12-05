@@ -1,0 +1,7 @@
+interface:
+  display_name: "Hack Init"
+  short_description: "Onboard a repository to run with Hack"
+  default_prompt: "Use $hack-init to configure this repository to run with Hack."
+
+policy:
+  allow_implicit_invocation: true

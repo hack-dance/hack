@@ -512,6 +512,7 @@ import {
 } from "../lib/logs.ts";
 import { MissingProjectContextError } from "../lib/missing-project-error.ts";
 import { nativeAppendRollbackMessage } from "../lib/native-append-cancellation.ts";
+import { assertNativeAuthoredStartTimeoutWithinCap } from "../lib/native-authored-start-timeout.ts";
 import { nativeCommandTruncatedMessage } from "../lib/native-command-output.ts";
 import { withNativeCommandTimings } from "../lib/native-command-timings.ts";
 import {
@@ -565,6 +566,7 @@ import {
   sanitizeProjectSlug,
 } from "../lib/project.ts";
 import {
+  assertProjectEnvDeliverable,
   describeUnmigratedLegacyDotenv,
   discoverComposeServiceNames,
   ensureHackDirGitignore,
@@ -5906,6 +5908,12 @@ export function resolveInitComposeBackend(
 export function initNextSteps(opts: {
   readonly backend: InitComposeBackend;
   readonly devHost: string;
+  /**
+   * Renders a command for the launcher the user ran (default
+   * {@link currentLauncherCommand}): `hack` for stable, the `hack-next`
+   * launcher for a candidate, so the printed steps run as pasted.
+   */
+  readonly command?: (args: readonly string[]) => string;
 }): {
   readonly commands: readonly string[];
   readonly autoCommand: string;
@@ -5922,10 +5930,11 @@ export function initNextSteps(opts: {
       routing: `Routes for ${opts.devHost} need the optional native HTTPS frontend (HACK_NATIVE_CADDY_BINARY, HACK_NATIVE_CADDY_SHA256, HACK_NATIVE_HTTPS_PORT); check one with hack doctor --browser-url https://${opts.devHost}.`,
     };
   }
+  const command = opts.command ?? currentLauncherCommand;
   return {
-    commands: ["hack up", "hack open"],
-    autoCommand: "hack up --detach && hack open",
-    routing: `Check DNS/TLS for ${opts.devHost}; hack global install configures managed global domains (needs sudo).`,
+    commands: [command(["up"]), command(["open"])],
+    autoCommand: `${command(["up", "--detach"])} && ${command(["open"])}`,
+    routing: `Check DNS/TLS for ${opts.devHost}; ${command(["global", "install"])} configures managed global domains (needs sudo).`,
   };
 }
 
@@ -8469,6 +8478,16 @@ async function launchNativeDetachedUp(opts: {
     typeof explainUnconfirmedNativeDetachedStart
   >[0]["scope"];
 }): Promise<number> {
+  // The detached owner's output is not shown, so a native-format project's
+  // start deadline over the native engine's cap refuses here (HACK-2854).
+  const projectRoot =
+    opts.diagnosticScope?.projectRoot ?? opts.scope?.projectRoot;
+  if (projectRoot !== undefined) {
+    await assertNativeAuthoredStartTimeoutWithinCap({
+      projectRoot,
+      env: process.env,
+    });
+  }
   try {
     return await startNativeDetachedUp({
       cwd: opts.cwd,
@@ -8907,6 +8926,12 @@ async function runUpCommand({
   budgets = await withProjectComposeBudgets({ budgets, detach, project });
   const envName = resolveRequestedEnvName({
     envOption: args.options.env,
+  });
+  // Before anything is recorded, rewritten or started.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
   });
   const branchIdentity = await resolveEffectiveBranchIdentityForCommand({
     project,
@@ -13835,6 +13860,12 @@ async function runLocalRestart({
     envName: effectiveEnvName,
   } = compose;
   const { projectName, lifecycleComposeProject } = lifecycle;
+  // Before any override file is rewritten or any service is touched.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName: effectiveEnvName,
+  });
   if (
     resolveLifecycleRunner({ runner: cfg.lifecycle?.runner }) === "supervisor"
   ) {
@@ -15293,6 +15324,12 @@ async function handleRun({
     lifecycle,
     envName,
   } = compose;
+  // Before any generated Compose file is written.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
+  });
   // One-offs without a saved base launch retain Compose's default selection.
   const composeProjectName =
     branch || compose.selected?.hasSavedLaunch ? selectedName : null;
@@ -15615,6 +15652,12 @@ async function handleExec({
     lifecycle,
     envName,
   } = compose;
+  // Before any generated Compose file is written.
+  await assertProjectEnvDeliverable({
+    projectRoot: project.projectRoot,
+    projectDir: project.projectDir,
+    envName,
+  });
   // The container already exists: DNS, host entries, trust and runtime
   // labels were applied when it was created, and Compose only needs the
   // service in its file list to find it. Pass the generated files `up` left

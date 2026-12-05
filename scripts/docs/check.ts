@@ -1228,13 +1228,16 @@ function escapeRegExp(value: string): string {
 
 const unsupportedStatusValuePattern =
   /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
-const bareUnsupportedBadgePattern =
-  /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)$/i;
-const statusHeaderPattern =
-  /\b(?:status|support(?:ed)?|availability|state|compatibility)\b/i;
-const booleanSupportHeaderPattern = /\bsupport(?:ed)?\b|\bavailable\b|\?$/i;
 const noStatusValuePattern =
   /^no(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
+const positiveSupportClausePattern =
+  /(?<!\bnot\s+(?:yet\s+)?)(?<!\b(?:a|an|the)\s+)\b(?:supported|yes)\b/i;
+const statusCellLikeValuePattern =
+  /^(?:supported|yes|no|unsupported|not\s+(?:yet\s+)?supported|partial|experimental|beta|preview|available)\b/i;
+const statusHeaderPattern =
+  /\b(?:status|support(?:ed)?|availab(?:le|ility)|state|compatibility)\b|\?$/i;
+const platformStatusHeaderPattern =
+  /\b(?:macos|darwin|linux|windows|wsl|docker|cloud|codex|local|native|compose|host|ci|arm64|x86|sandbox)\b/i;
 const tableNotesHeaderPattern =
   /\b(?:notes?|details?|description|explanation|reason|fix|example|examples|remarks?|comments?|caveats?|form|forms)\b/i;
 const tableReplacementHeaderPattern =
@@ -1257,55 +1260,80 @@ function isStatusHeader(header: string): boolean {
   return statusHeaderPattern.test(header) && !isNonSubjectHeader(header);
 }
 
-function isUnsupportedStatusValue(
-  header: string,
-  cell: string,
-  bareOnly: boolean
-): boolean {
-  if (bareOnly) {
-    return bareUnsupportedBadgePattern.test(cell);
+function isUnconditionalUnsupportedStatusValue(cell: string): boolean {
+  const unsupportedMatch = unsupportedStatusValuePattern.exec(cell);
+  const noMatch = unsupportedMatch ? null : noStatusValuePattern.exec(cell);
+  const match = unsupportedMatch ?? noMatch;
+  if (!match) {
+    return false;
   }
-  if (unsupportedStatusValuePattern.test(cell)) {
-    return true;
-  }
-  return (
-    booleanSupportHeaderPattern.test(header) && noStatusValuePattern.test(cell)
-  );
+  const remainder = cell.slice(match[0].length);
+  return !positiveSupportClausePattern.test(remainder);
 }
 
-function resolveTableStatusColumns(row: MarkdownTableRow): {
-  readonly indices: number[];
-  readonly bareOnly: boolean;
+interface TableColumnLayout {
+  readonly subjectIndices: number[];
+  readonly statusIndices: number[];
   readonly matchMode: "all" | "any";
+}
+
+function classifyTableColumns(row: MarkdownTableRow): {
+  readonly explicitSubject: number[];
+  readonly explicitStatus: number[];
+  readonly unclassified: number[];
 } {
-  const explicit: number[] = [];
-  for (let i = 0; i < row.cells.length; i += 1) {
-    if (isStatusHeader(row.headers[i] ?? "")) {
-      explicit.push(i);
-    }
-  }
-  if (explicit.length > 0) {
-    return { indices: explicit, bareOnly: false, matchMode: "all" };
-  }
-  const nonSubject: number[] = [];
+  const explicitSubject: number[] = [];
+  const explicitStatus: number[] = [];
+  const unclassified: number[] = [];
   for (let i = 0; i < row.cells.length; i += 1) {
     const header = row.headers[i] ?? "";
-    if (
-      !(isNonSubjectHeader(header) || tableSubjectHeaderPattern.test(header))
-    ) {
-      nonSubject.push(i);
+    if (isNonSubjectHeader(header)) {
+      continue;
+    }
+    if (isStatusHeader(header)) {
+      explicitStatus.push(i);
+    } else if (tableSubjectHeaderPattern.test(header)) {
+      explicitSubject.push(i);
+    } else {
+      unclassified.push(i);
     }
   }
-  if (nonSubject.length > 0 && nonSubject.length < row.cells.length) {
-    return { indices: nonSubject, bareOnly: true, matchMode: "all" };
+  return { explicitSubject, explicitStatus, unclassified };
+}
+
+function resolveTableColumnLayout(row: MarkdownTableRow): TableColumnLayout {
+  const { explicitSubject, explicitStatus, unclassified } =
+    classifyTableColumns(row);
+  if (explicitSubject.length > 0) {
+    const extraStatus =
+      explicitStatus.length > 0
+        ? unclassified.filter(
+            (i) =>
+              platformStatusHeaderPattern.test(row.headers[i] ?? "") ||
+              statusCellLikeValuePattern.test(row.cells[i] ?? "")
+          )
+        : unclassified;
+    return {
+      subjectIndices: explicitSubject,
+      statusIndices: [...explicitStatus, ...extraStatus],
+      matchMode: "all",
+    };
   }
-  if (row.cells.length === 2) {
-    const fallback = [0, 1].filter(
-      (i) => !isNonSubjectHeader(row.headers[i] ?? "")
-    );
-    return { indices: fallback, bareOnly: true, matchMode: "any" };
+  if (explicitStatus.length > 0) {
+    return {
+      subjectIndices: unclassified.length === 1 ? unclassified : [],
+      statusIndices: explicitStatus,
+      matchMode: "all",
+    };
   }
-  return { indices: [], bareOnly: true, matchMode: "all" };
+  if (row.cells.length === 2 && unclassified.length === 2) {
+    return {
+      subjectIndices: unclassified,
+      statusIndices: unclassified,
+      matchMode: "any",
+    };
+  }
+  return { subjectIndices: [], statusIndices: [], matchMode: "all" };
 }
 
 function tableSubjectCellNamesToken(cell: string, token: string): boolean {
@@ -1330,56 +1358,39 @@ function tableSubjectCellNamesToken(cell: string, token: string): boolean {
   );
 }
 
-function resolveTableSubjectIndices(
-  row: MarkdownTableRow,
-  statusIndices: ReadonlySet<number>
-): number[] {
-  const candidates: number[] = [];
-  const named: number[] = [];
-  for (let k = 0; k < row.cells.length; k += 1) {
-    const header = row.headers[k] ?? "";
-    if (statusIndices.has(k) || isNonSubjectHeader(header)) {
-      continue;
-    }
-    candidates.push(k);
-    if (tableSubjectHeaderPattern.test(header)) {
-      named.push(k);
-    }
-  }
-  if (named.length > 0) {
-    return named;
-  }
-  return candidates.length === 1 ? candidates : [];
-}
-
 function isTokenMarkedUnsupportedInTableRow(
   row: MarkdownTableRow,
   token: string
 ): boolean {
-  const { indices, bareOnly, matchMode } = resolveTableStatusColumns(row);
-  if (indices.length === 0) {
+  const layout = resolveTableColumnLayout(row);
+  if (layout.statusIndices.length === 0 || layout.subjectIndices.length === 0) {
     return false;
   }
   const unsupportedIndices: number[] = [];
   let nonEmptyCount = 0;
-  for (const i of indices) {
+  for (const i of layout.statusIndices) {
     const cell = row.cells[i] ?? "";
     if (!cell) {
       continue;
     }
     nonEmptyCount += 1;
-    if (isUnsupportedStatusValue(row.headers[i] ?? "", cell, bareOnly)) {
+    if (isUnconditionalUnsupportedStatusValue(cell)) {
       unsupportedIndices.push(i);
     }
   }
   if (unsupportedIndices.length === 0) {
     return false;
   }
-  if (matchMode === "all" && unsupportedIndices.length !== nonEmptyCount) {
+  if (
+    layout.matchMode === "all" &&
+    unsupportedIndices.length !== nonEmptyCount
+  ) {
     return false;
   }
-  const statusSet = new Set(matchMode === "any" ? unsupportedIndices : indices);
-  const subjectIndices = resolveTableSubjectIndices(row, statusSet);
+  const subjectIndices =
+    layout.matchMode === "any"
+      ? layout.subjectIndices.filter((k) => !unsupportedIndices.includes(k))
+      : layout.subjectIndices;
   return subjectIndices.some((k) =>
     tableSubjectCellNamesToken(row.cells[k] ?? "", token)
   );
@@ -1873,6 +1884,50 @@ for (const tableCase of [
       "--- | --- | ---",
       "`hack old` | Unsupported | Unsupported",
       "`hack ok` | Supported | Unsupported",
+    ].join("\n"),
+  },
+  {
+    name: "availability question columns",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Available on Linux? | Available on macOS?",
+      "--- | --- | ---",
+      "`hack old` | No | No",
+      "`hack ok` | Yes | No",
+    ].join("\n"),
+  },
+  {
+    name: "mixed explicit and bare platform columns",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Supported on Linux? | macOS",
+      "--- | --- | ---",
+      "`hack old` | No | Unsupported",
+      "`hack ok` | No | Supported",
+    ].join("\n"),
+  },
+  {
+    name: "single cell with partial platform support",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Status",
+      "--- | ---",
+      "`hack old` | Unsupported on Windows; not supported on Linux",
+      "`hack ok` | Unsupported on Windows; supported on Linux",
+    ].join("\n"),
+  },
+  {
+    name: "status table with non-status metadata column",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Status | Owner",
+      "--- | --- | ---",
+      "`hack old` | Unsupported | Platform team",
+      "`hack ok` | Supported | Platform team",
     ].join("\n"),
   },
 ]) {

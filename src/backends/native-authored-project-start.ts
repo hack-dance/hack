@@ -808,6 +808,7 @@ async function runPreparedLifecycle(ctx: {
   let original: NativeAuthoredProcessIncarnation | undefined;
   let liveStopRequested = false;
   let poolEnded = false;
+  let httpsLost = false;
   try {
     code = await serveNativeAuthoredProjectGraph({
       runtime: ctx.options.runtime,
@@ -880,7 +881,12 @@ async function runPreparedLifecycle(ctx: {
       onReady: async (receipt, assertRunning, refreshRunning, publishReady) => {
         // HACK-2908: the owner has published the route. Take the shared HTTPS
         // lease and see the host answer before the project is reported ready.
-        await ctx.routeHttps.acquire(receipt);
+        // If the shared HTTPS owner later exits under the ready run, its
+        // address no longer answers: stop the run and report the failure.
+        await ctx.routeHttps.acquire(receipt, () => {
+          httpsLost = true;
+          ctx.graph.abort();
+        });
         await publishAuthoredReady(
           {
             run: ctx.options.run,
@@ -923,6 +929,11 @@ async function runPreparedLifecycle(ctx: {
     });
   } catch (error) {
     failure = error;
+  }
+  if (httpsLost) {
+    failure ??= new Error(
+      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
+    );
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.

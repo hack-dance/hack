@@ -63,7 +63,9 @@ function harness(opts: {
   const events: string[] = [];
   const statuses = [...(opts.statuses ?? [200])];
   let requested: Record<string, unknown> | undefined;
+  const exited = Promise.withResolvers<{ component: string; code: number }>();
   const lease = {
+    exited: exited.promise,
     verifyHostname: (hostname: string, path: string) => {
       events.push(`verify ${hostname}${path}`);
       const next = statuses.length > 1 ? statuses.shift() : statuses[0];
@@ -108,8 +110,37 @@ function harness(opts: {
       return Promise.resolve();
     },
   });
-  return { route, events, requested: () => requested };
+  return {
+    route,
+    events,
+    requested: () => requested,
+    ownerExits: async () => {
+      exited.resolve({ component: "caddy", code: 1 });
+      await Promise.resolve();
+      await Promise.resolve();
+    },
+  };
 }
+
+test("an owner that exits under the held lease is reported once, and never after a release began", async () => {
+  const lost = harness({});
+  let calls = 0;
+  await lost.route.acquire(receipt(true), () => {
+    calls += 1;
+  });
+  expect(calls).toBe(0);
+  await lost.ownerExits();
+  expect(calls).toBe(1);
+
+  const released = harness({});
+  let late = 0;
+  await released.route.acquire(receipt(true), () => {
+    late += 1;
+  });
+  await released.route.release();
+  await released.ownerExits();
+  expect(late).toBe(0);
+});
 
 test("a routed run records its intent, takes the lease, sees the host answer, and releases after removal", async () => {
   const { route, events, requested } = harness({

@@ -43,9 +43,14 @@ function refused(): Error {
 export type NativeAuthoredRouteHttps = {
   /**
    * Called with the runtime's ready receipt, before the frontend publishes
-   * ready. A run without a route takes no lease.
+   * ready. A run without a route takes no lease. `onLost` is called once if
+   * the shared HTTPS owner exits while the lease is held and no release has
+   * begun: the route no longer answers, so the caller stops the run.
    */
-  readonly acquire: (receipt: NativeAuthoredReceipt) => Promise<void>;
+  readonly acquire: (
+    receipt: NativeAuthoredReceipt,
+    onLost?: () => void
+  ) => Promise<void>;
   /**
    * Called once the run is confirmed removed: releases the lease, or recovers
    * an intent whose acquisition never completed, then clears the record. A
@@ -78,6 +83,7 @@ export function createNativeAuthoredRouteHttps(opts: {
 }): NativeAuthoredRouteHttps {
   let lease: NativeHttpsLease | undefined;
   let intent: NativeHttpsLeaseIdentity | undefined;
+  let releasing = false;
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
 
   /** Any HTTP answer below 500 proves Caddy, the publisher and the service. */
@@ -104,7 +110,7 @@ export function createNativeAuthoredRouteHttps(opts: {
   };
 
   return {
-    acquire: async (receipt) => {
+    acquire: async (receipt, onLost) => {
       const route = nativeAuthoredReceiptRoute(receipt);
       if (!route) {
         return;
@@ -132,8 +138,19 @@ export function createNativeAuthoredRouteHttps(opts: {
       for (const hostname of route.hostnames) {
         await answers(lease, hostname);
       }
+      // Compose-format starts stop their graph when the shared owner exits
+      // under them; a native-format run does the same through `onLost`.
+      lease.exited.then(
+        () => {
+          if (!releasing) {
+            onLost?.();
+          }
+        },
+        () => undefined
+      );
     },
     release: async () => {
+      releasing = true;
       if (lease) {
         await lease.releaseAfterCleanup();
       } else if (intent) {

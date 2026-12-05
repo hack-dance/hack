@@ -12,6 +12,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -105,7 +106,8 @@ async function opCalls(project: Project): Promise<string[][]> {
 function spawnHack(
   project: Project,
   args: readonly string[],
-  env: Readonly<Record<string, string | undefined>> = {}
+  env: Readonly<Record<string, string | undefined>> = {},
+  stdin?: string
 ) {
   return Bun.spawn([process.execPath, ENTRYPOINT, ...args], {
     cwd: project.projectRoot,
@@ -122,7 +124,7 @@ function spawnHack(
         ...env,
       },
     }),
-    stdin: "ignore",
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -131,9 +133,10 @@ function spawnHack(
 async function runHack(
   project: Project,
   args: readonly string[],
-  env: Readonly<Record<string, string | undefined>> = {}
+  env: Readonly<Record<string, string | undefined>> = {},
+  stdin?: string
 ) {
-  const proc = spawnHack(project, args, env);
+  const proc = spawnHack(project, args, env, stdin);
   const [stdout, stderr, exitCode] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -479,6 +482,219 @@ test(
       // The program was gone before the command was.
       expect(() => process.kill(pid, 0)).toThrow();
     }
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+/** A fake `op` that answers each reference with `value-of:<item name>`. */
+const ANSWERING_OP = [
+  `case "$4" in *missing-item*) exit 1 ;; esac`,
+  "item=${4#op://synthetic-vault/}",
+  `printf 'value-of:%s' "\${item%%/*}"`,
+].join("\n");
+
+/** Every file under `directory` that contains `needle`. */
+async function filesContaining(
+  directory: string,
+  needle: string
+): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(directory, {
+    recursive: true,
+    withFileTypes: true,
+  })) {
+    if (!entry.isFile()) {
+      continue;
+    }
+    const path = join(entry.parentPath, entry.name);
+    if ((await readFile(path)).includes(needle)) {
+      found.push(path);
+    }
+  }
+  return found;
+}
+
+test(
+  "env exec resolves the references of its one target and hands the values to the command",
+  async () => {
+    const project = await createProject({
+      global: {
+        PLAIN: "plain",
+        SHARED_TOKEN: { ref: "op://synthetic-vault/shared-item/field" },
+        // The same reference under a second name: one provider call.
+        SHARED_AGAIN: { ref: "op://synthetic-vault/shared-item/field" },
+      },
+      api: { API_TOKEN: { ref: "op://synthetic-vault/api-item/field" } },
+      // Another service's reference, which would fail: not this target's.
+      web: { WEB_TOKEN: { ref: "op://synthetic-vault/missing-item/field" } },
+    });
+    await writeFile(
+      resolve(project.projectDir, "docker-compose.yml"),
+      "services:\n  api:\n    image: alpine:3.20\n  web:\n    image: alpine:3.20\n"
+    );
+    await fakeOp(project, ANSWERING_OP);
+    const out = join(project.root, "seen-by-command");
+
+    const run = await runHack(project, [
+      "env",
+      "exec",
+      "--service",
+      "api",
+      "--",
+      "sh",
+      "-c",
+      `printf '%s|%s|%s|%s|%s' "$PLAIN" "$SHARED_TOKEN" "$SHARED_AGAIN" "$API_TOKEN" "\${WEB_TOKEN:-unset}" > "${out}"`,
+    ]);
+    expect(run.exitCode).toBe(0);
+    expect(await readFile(out, "utf8")).toBe(
+      "plain|value-of:shared-item|value-of:shared-item|value-of:api-item|unset"
+    );
+    // One call per distinct reference of this target, and none for `web`.
+    expect((await opCalls(project)).map((call) => call.at(-1)).sort()).toEqual([
+      "arg=op://synthetic-vault/api-item/field",
+      "arg=op://synthetic-vault/shared-item/field",
+    ]);
+
+    // The values reached the command and nothing else: no file Hack wrote,
+    // in the project or in its own home, holds one.
+    await rm(out);
+    for (const value of ["value-of:shared-item", "value-of:api-item"]) {
+      expect(await filesContaining(project.root, value)).toEqual([]);
+    }
+    expect(await keyExists(project)).toBe(false);
+
+    // The global target has no service reference to resolve.
+    await rm(project.calls, { force: true });
+    const global = await runHack(project, [
+      "env",
+      "exec",
+      "--",
+      "sh",
+      "-c",
+      `printf '%s|%s' "$SHARED_TOKEN" "\${API_TOKEN:-unset}" > "${out}"`,
+    ]);
+    expect(global.exitCode).toBe(0);
+    expect(await readFile(out, "utf8")).toBe("value-of:shared-item|unset");
+    expect((await opCalls(project)).length).toBe(1);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "env exec runs nothing when one of its references cannot be supplied",
+  async () => {
+    const project = await createProject({
+      global: {
+        FIRST: { ref: "op://synthetic-vault/first-item/field" },
+        SECOND: { ref: "op://synthetic-vault/missing-item/field" },
+        THIRD: { ref: "op://synthetic-vault/third-item/field" },
+      },
+    });
+    await fakeOp(project, ANSWERING_OP);
+    const ran = join(project.root, "command-ran");
+    const result = await runHack(project, [
+      "env",
+      "exec",
+      "--",
+      "sh",
+      "-c",
+      `echo ran > "${ran}"`,
+    ]);
+    expect(result.exitCode).not.toBe(0);
+    const output = `${result.stdout}${result.stderr}`;
+    expect(output).toContain("E_ENV_SOURCE_UNAVAILABLE");
+    expect(output).toContain("SECOND");
+    for (const hidden of [VAULT_WORD, "value-of:", "//"]) {
+      expect(output).not.toContain(hidden);
+    }
+    expect(await Bun.file(ran).exists()).toBe(false);
+    // Nothing is tried after the failure.
+    expect(
+      (await opCalls(project)).some((call) =>
+        (call.at(-1) ?? "").includes("third-item")
+      )
+    ).toBe(false);
+  },
+  CLI_TEST_TIMEOUT_MS
+);
+
+test(
+  "a reference may not supply a setting that Docker, Compose or Hack reads",
+  async () => {
+    for (const name of [
+      "DOCKER_HOST",
+      "COMPOSE_PROJECT_NAME",
+      "BUILDKIT_HOST",
+      "BUILDX_BUILDER",
+      "HACK_RUNTIME_BACKEND",
+    ]) {
+      const project = await createProject({
+        global: {
+          [name]: { ref: "op://synthetic-vault/setting-item/field" },
+        },
+      });
+      await fakeOp(project, ANSWERING_OP);
+      const ran = join(project.root, "command-ran");
+      const result = await runHack(project, [
+        "env",
+        "exec",
+        "--",
+        "sh",
+        "-c",
+        `echo ran > "${ran}"`,
+      ]);
+      expect(result.exitCode).not.toBe(0);
+      const output = `${result.stdout}${result.stderr}`;
+      expect(output).toContain(name);
+      expect(output).not.toContain(VAULT_WORD);
+      expect(await Bun.file(ran).exists()).toBe(false);
+      // Refused before any provider was contacted.
+      expect(await opCalls(project)).toEqual([]);
+      // Printing that one value is still allowed.
+      expect(await runHack(project, ["env", "get", name])).toMatchObject({
+        exitCode: 0,
+        stdout: "value-of:setting-item",
+      });
+    }
+  },
+  CLI_TEST_TIMEOUT_MS * 2
+);
+
+test(
+  "host exec gets the references that win for the host, and an encrypted value beside them",
+  async () => {
+    const project = await createProject({
+      global: { TOKEN: { ref: "op://synthetic-vault/global-item/field" } },
+      // The host scope wins over global for commands on the host.
+      host: { TOKEN: { ref: "op://synthetic-vault/host-item/field" } },
+    });
+    await fakeOp(project, ANSWERING_OP);
+    expect(
+      (
+        await runHack(
+          project,
+          ["env", "set", "--secret", "--value-stdin", "SEALED"],
+          {},
+          "synthetic-sealed-value"
+        )
+      ).exitCode
+    ).toBe(0);
+    const out = join(project.root, "seen-by-command");
+    const result = await runHack(project, [
+      "host",
+      "exec",
+      "--",
+      "sh",
+      "-c",
+      `printf '%s|%s' "$TOKEN" "$SEALED" > "${out}"`,
+    ]);
+    expect(result.exitCode).toBe(0);
+    expect(await readFile(out, "utf8")).toBe(
+      "value-of:host-item|synthetic-sealed-value"
+    );
+    expect((await opCalls(project)).map((call) => call.at(-1))).toEqual([
+      "arg=op://synthetic-vault/host-item/field",
+    ]);
   },
   CLI_TEST_TIMEOUT_MS
 );

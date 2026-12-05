@@ -181,11 +181,19 @@ hack env get API_TOKEN
   lies inside the project or its repository. On failure it names the variable
   and a fixed reason; 1Password's own message is never shown.
 
+- `hack env exec -- <command>` (and `hack env shell`, `hack host exec`,
+  `hack host shell`) resolves the references of the one target it runs for
+  and hands the values to that command only. All of them are resolved before
+  the command starts; if one cannot be supplied, the command is not started.
+  A reference another service holds does not stop it. A reference may not
+  supply a variable named `DOCKER_*`, `COMPOSE_*`, `BUILDKIT_*`, `BUILDX_*` or
+  `HACK_*`.
+
 Every other command records and lists references but does not resolve them
 yet:
 
 - A command that loads the project's env values (`up`, `restart`, `run`,
-  `exec`, `down`, `logs`, `hack env exec`,
+  `exec`, `down`, `logs`,
   `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
   reads the project key or hands any value to a process. On the Compose
   engine, `up`, `restart`, `run` and `exec` also check before they write

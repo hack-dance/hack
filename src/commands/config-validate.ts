@@ -40,7 +40,7 @@ const spec = defineCommand({
   summary: "Validate project configuration without starting workloads",
   group: "Project",
   description:
-    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project that sets routes or open is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
+    "With --stdin and --json, checks a Compose config patch read from stdin. Otherwise checks the on-disk configuration and never reads stdin, using the matching bundled Rust compiler for native projects. Without --file, discovers a Compose or native project. Native validation resolves permitted worktree-local overlay and routing settings. --file validates only the explicit document. With the native engine selected, a selected workload image that is not a sha256: content ID refuses with the native consumer's native_graph_admission code, and a native-format project whose routes are not the one shape the native engine serves, or that sets open, is reported as not starting on the native engine yet (native_start in --json). Neither mode decrypts env secrets, writes state, or starts workloads.",
   options: [
     defineOption({
       name: "file",
@@ -313,7 +313,12 @@ function reportValidation(opts: {
 }): void {
   const nativeStart =
     opts.result.ok && opts.engine === "native"
-      ? nativeStartPreview(opts.result.plan)
+      ? nativeStartPreview(
+          opts.result.plan,
+          "routing_resolution" in opts.result
+            ? opts.result.routing_resolution
+            : undefined
+        )
       : undefined;
   renderValidationResult({
     result: opts.result,

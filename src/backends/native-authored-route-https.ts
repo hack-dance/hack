@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type {
   NativeAuthoredReceipt,
   NativeAuthoredReview,
+  NativeAuthoredRoute,
 } from "./native-authored-graph-protocol.ts";
 import {
   acquireNativeHttpsLease,
@@ -56,7 +57,7 @@ export type NativeAuthoredRouteHttps = {
 /** The one routed service of a receipt, if any. */
 export function nativeAuthoredReceiptRoute(
   receipt: NativeAuthoredReceipt
-): { readonly hostnames: readonly string[] } | undefined {
+): NativeAuthoredRoute | undefined {
   return Object.values(receipt.resources).find((resource) => resource.routing)
     ?.routing;
 }

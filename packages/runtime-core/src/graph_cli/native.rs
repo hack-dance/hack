@@ -322,7 +322,10 @@ pub(super) fn command(candidate: &Candidate, args: &[&str]) -> Result<Value, Can
     // HACK-2908: only a serving owner publishes a route and supervises its
     // publisher. `run` returns at ready with no owner, so it never admits one.
     if prepared.input().inputs().route.is_some() {
-        return Err(refused());
+        return Err(CandidateError::new(
+            "native_graph_route_owner",
+            "A routed native-format run needs a serving owner that publishes its route; use graph native serve. Nothing was started.",
+        ));
     }
     serde_json::to_value(native::run_with_storage_tool(
         candidate,

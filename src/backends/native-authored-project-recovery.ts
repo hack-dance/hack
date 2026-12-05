@@ -1927,6 +1927,9 @@ async function recoverUsing(
               await (opts.recoverHttps ?? recoverNativeHttpsLease)({
                 runtime,
                 identity: httpsLease,
+                // The run's pool boot ended under it: its shared HTTPS owner
+                // belongs to that earlier boot and is archived, not asked.
+                ...(sameBoot === false ? { archivePreviousBoot: true } : {}),
               });
               await store.httpsLease.remove(selected.run);
             }

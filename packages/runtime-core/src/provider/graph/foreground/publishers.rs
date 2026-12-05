@@ -303,6 +303,26 @@ fn command(
     command
 }
 
+/// The same publisher command for a native-format run's owner (HACK-2908).
+#[cfg(feature = "native-config-plan")]
+pub(in crate::provider::graph) fn route_command(
+    executable: &Path,
+    checkout: &Path,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    hostnames: &[String],
+) -> Command {
+    command(
+        executable,
+        checkout,
+        run,
+        slot,
+        reservation,
+        Frontend::Hostnames(hostnames),
+    )
+}
+
 impl Publishers {
     pub(super) fn reap_resumed(
         &mut self,
@@ -1066,7 +1086,7 @@ fn published(candidate: &Candidate, owned: &Owned) -> Result<(), CandidateError>
     Ok(())
 }
 
-fn matches_publication(
+pub(in crate::provider::graph) fn matches_publication(
     value: &serde_json::Value,
     hostname: &str,
     run: &str,

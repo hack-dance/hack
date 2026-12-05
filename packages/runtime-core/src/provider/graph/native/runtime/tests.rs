@@ -73,6 +73,7 @@ impl Fixture {
                 explicit_overlay: None,
                 metadata,
                 deadline: Instant::now() + RUN_BUDGET,
+                publish_route: false,
             },
         )
         .unwrap()
@@ -3420,6 +3421,7 @@ mod live_source {
                 explicit_overlay: None,
                 metadata,
                 deadline,
+                publish_route: false,
             },
         )
         .unwrap()

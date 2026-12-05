@@ -224,7 +224,19 @@ export async function verifyNativeHttpsLeaseGraph(
   lease: NativeHttpsLeaseRequest,
   phase: "acquire" | "release",
   invoke: typeof invokeNativeRuntime = invokeNativeRuntime,
-  opts: { readonly signal?: AbortSignal; readonly busyWaitMs?: number } = {}
+  opts: {
+    readonly signal?: AbortSignal;
+    readonly busyWaitMs?: number;
+    /**
+     * HACK-2966: verify the release of a native-format run whose pool boot
+     * has ended, for a lease of an owner that is already retired. The pool
+     * must be running a *different* boot than the lease's; the run's own
+     * journal must be of the lease's boot and `removed`, with nothing of it
+     * observed in the current boot, no bridge slot and no hostname claim.
+     * Only a native-format run qualifies: a Compose-format receipt refuses.
+     */
+    readonly endedBoot?: true;
+  } = {}
 ): Promise<void> {
   const deadline =
     performance.now() + (opts.busyWaitMs ?? INSPECT_BUSY_WAIT_MS);
@@ -247,7 +259,10 @@ export async function verifyNativeHttpsLeaseGraph(
       !isRecord(status) ||
       status.phase !== "running" ||
       status.process_alive !== true ||
-      status.guest_boot_id !== binding.pool.bootId
+      typeof status.guest_boot_id !== "string" ||
+      // The pool runs one boot at a time: another boot means the lease's ended.
+      (status.guest_boot_id === binding.pool.bootId) ===
+        (opts.endedBoot === true)
     ) {
       throw nativeHttpsOwnerRefused();
     }
@@ -287,6 +302,7 @@ export async function verifyNativeHttpsLeaseGraph(
       return;
     }
     if (
+      opts.endedBoot === true ||
       !isRecord(value) ||
       value.journal_incomplete !== false ||
       !isRecord(value.receipt) ||

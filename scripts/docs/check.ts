@@ -1224,22 +1224,78 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const unsupportedCellPattern =
-  /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)\b/i;
-const supportedHeaderPattern = /^supported\??$/i;
-const noCellPattern = /^no\b/i;
+const unsupportedStatusValuePattern =
+  /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
+const bareUnsupportedBadgePattern =
+  /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)$/i;
+const supportedStatusValuePattern =
+  /^(?:supported|yes)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|with|under)\b))/i;
+const statusHeaderPattern =
+  /\b(?:status|support(?:ed)?|availability|state|compatibility)\b/i;
+const supportedHeaderPattern = /\bsupported\??$/i;
+const noStatusValuePattern =
+  /^no(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
+const tableNotesHeaderPattern =
+  /\b(?:notes?|details?|description|explanation|reason|fix|example|examples|remarks?|comments?|caveats?|form|forms)\b/i;
+const tableReplacementHeaderPattern =
+  /\b(?:replacement|replacements|alternative|alternatives|instead|migration|successor|recommended|preferred|new)\b/i;
 const tableSubjectHeaderPattern =
-  /^(?:command|commands|subcommand|subcommands|flag|flags|option|options|field|fields|key|keys|feature|features|workflow|workflows|tool|tools|api|apis|target|targets|name|names|item|items|surface|action|actions|capability|capabilities)$/i;
+  /\b(?:command|commands|subcommand|subcommands|flag|flags|option|options|field|fields|key|keys|feature|features|workflow|workflows|tool|tools|api|apis|target|targets|name|names|item|items|surface|action|actions|capability|capabilities)\b/i;
 const inlineCodeSpanPattern = /`([^`]+)`/g;
 const tokenSeparatorOnlyPattern =
   /^[\s,;/|&–—-]*(?:(?:and|or)[\s,;/|&–—-]*)*$/i;
 const tokenBoundaryDelimiterPattern = /^[\s,.;:()/—–-]/;
 
-function isUnsupportedStatusCell(header: string, cell: string): boolean {
-  if (unsupportedCellPattern.test(cell)) {
+function isStatusHeader(header: string): boolean {
+  return (
+    statusHeaderPattern.test(header) && !tableNotesHeaderPattern.test(header)
+  );
+}
+
+function isNonSubjectHeader(header: string): boolean {
+  return (
+    tableNotesHeaderPattern.test(header) ||
+    tableReplacementHeaderPattern.test(header)
+  );
+}
+
+function isUnsupportedStatusValue(
+  header: string,
+  cell: string,
+  bareOnly: boolean
+): boolean {
+  if (bareOnly) {
+    return bareUnsupportedBadgePattern.test(cell);
+  }
+  if (unsupportedStatusValuePattern.test(cell)) {
     return true;
   }
-  return supportedHeaderPattern.test(header) && noCellPattern.test(cell);
+  return supportedHeaderPattern.test(header) && noStatusValuePattern.test(cell);
+}
+
+function resolveTableStatusIndices(row: MarkdownTableRow): {
+  readonly indices: number[];
+  readonly bareOnly: boolean;
+} {
+  const explicit: number[] = [];
+  for (let i = 0; i < row.cells.length; i += 1) {
+    if (isStatusHeader(row.headers[i] ?? "")) {
+      explicit.push(i);
+    }
+  }
+  if (explicit.length > 0) {
+    return { indices: explicit, bareOnly: false };
+  }
+  if (row.cells.length !== 2) {
+    return { indices: [], bareOnly: true };
+  }
+  const fallback: number[] = [];
+  for (let i = 0; i < row.cells.length; i += 1) {
+    if (!tableNotesHeaderPattern.test(row.headers[i] ?? "")) {
+      fallback.push(i);
+    }
+  }
+  return { indices: fallback, bareOnly: true };
 }
 
 function tableSubjectCellNamesToken(cell: string, token: string): boolean {
@@ -1266,44 +1322,53 @@ function tableSubjectCellNamesToken(cell: string, token: string): boolean {
 
 function resolveTableSubjectIndices(
   row: MarkdownTableRow,
-  statusIndex: number
+  statusIndices: ReadonlySet<number>
 ): number[] {
+  const candidates: number[] = [];
   const named: number[] = [];
   for (let k = 0; k < row.cells.length; k += 1) {
-    if (
-      k !== statusIndex &&
-      tableSubjectHeaderPattern.test(row.headers[k] ?? "")
-    ) {
+    const header = row.headers[k] ?? "";
+    if (statusIndices.has(k) || isNonSubjectHeader(header)) {
+      continue;
+    }
+    candidates.push(k);
+    if (tableSubjectHeaderPattern.test(header)) {
       named.push(k);
     }
   }
   if (named.length > 0) {
     return named;
   }
-  const fallbackIndex = statusIndex === 0 ? 1 : 0;
-  return fallbackIndex < row.cells.length ? [fallbackIndex] : [];
+  return candidates.length === 1 ? candidates : [];
 }
 
 function isTokenMarkedUnsupportedInTableRow(
   row: MarkdownTableRow,
   token: string
 ): boolean {
-  for (let statusIndex = 0; statusIndex < row.cells.length; statusIndex += 1) {
-    const header = row.headers[statusIndex] ?? "";
-    const cell = row.cells[statusIndex] ?? "";
-    if (!isUnsupportedStatusCell(header, cell)) {
-      continue;
+  const { indices, bareOnly } = resolveTableStatusIndices(row);
+  if (indices.length === 0) {
+    return false;
+  }
+  const unsupportedIndices: number[] = [];
+  for (const i of indices) {
+    const header = row.headers[i] ?? "";
+    const cell = row.cells[i] ?? "";
+    if (!bareOnly && supportedStatusValuePattern.test(cell)) {
+      return false;
     }
-    const subjectIndices = resolveTableSubjectIndices(row, statusIndex);
-    if (
-      subjectIndices.some((k) =>
-        tableSubjectCellNamesToken(row.cells[k] ?? "", token)
-      )
-    ) {
-      return true;
+    if (isUnsupportedStatusValue(header, cell, bareOnly)) {
+      unsupportedIndices.push(i);
     }
   }
-  return false;
+  if (unsupportedIndices.length === 0) {
+    return false;
+  }
+  const statusSet = new Set(bareOnly ? unsupportedIndices : indices);
+  const subjectIndices = resolveTableSubjectIndices(row, statusSet);
+  return subjectIndices.some((k) =>
+    tableSubjectCellNamesToken(row.cells[k] ?? "", token)
+  );
 }
 
 function isTokenMarkedUnsupportedInPage(
@@ -1730,6 +1795,38 @@ for (const tableCase of [
       "Command | Status | Replacement",
       "--- | --- | ---",
       "`hack old` | Unsupported | `hack ok`",
+    ].join("\n"),
+  },
+  {
+    name: "Command | Status | Notes with Unsupported note on Supported row",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Status | Notes",
+      "--- | --- | ---",
+      "`hack ok` | Supported | Unsupported options are ignored",
+      "`hack old` | Unsupported | Removed in v5",
+    ].join("\n"),
+  },
+  {
+    name: "Replacement | Status | Legacy command table",
+    pageText: [
+      "# Example",
+      "",
+      "Replacement | Status | Legacy command",
+      "--- | --- | ---",
+      "`hack ok` | Unsupported | `hack old`",
+    ].join("\n"),
+  },
+  {
+    name: "multi-status table with partial support",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Local status | Cloud status",
+      "--- | --- | ---",
+      "`hack ok` | Supported | Unsupported",
+      "`hack old` | Unsupported | Unsupported",
     ].join("\n"),
   },
 ]) {

@@ -6,6 +6,7 @@ import {
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
 import {
+  type NativeStartRefusal,
   nativeAuthoredRoute,
   nativeStartRefusals,
 } from "../lib/native-authored-start-admission.ts";
@@ -152,22 +153,35 @@ function compilerDiagnostic(error: unknown): string | undefined {
   return error instanceof NativeConfigCompilerError ? error.code : undefined;
 }
 
-/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
-/** The extra line of a subset refusal that names what to change (HACK-2963). */
-function subsetReasonText(
+/**
+ * The causes of a subset refusal as this error keeps them (HACK-2963): only
+ * with `native_graph_subset`, and only the two fixed members of each entry.
+ */
+function subsetRefusalsOf(
   nativeCode: string | undefined,
-  reasons: readonly string[] | undefined
-): string {
+  refusals: readonly NativeStartRefusal[] | undefined
+): readonly NativeStartRefusal[] | undefined {
   if (
     nativeCode !== "native_graph_subset" ||
-    reasons === undefined ||
-    reasons.length === 0
+    refusals === undefined ||
+    refusals.length === 0
   ) {
-    return "";
+    return;
   }
-  return `\nThis project will not start on the native engine yet: ${reasons.join("; and ")}. Run hack config validate to check it before hack up.`;
+  return refusals.map(({ setting, reason }) => ({ setting, reason }));
 }
 
+/** The extra line of a subset refusal that names what to change (HACK-2963). */
+function subsetReasonText(
+  refusals: readonly NativeStartRefusal[] | undefined
+): string {
+  if (refusals === undefined) {
+    return "";
+  }
+  return `\nThis project will not start on the native engine yet: ${refusals.map((refusal) => refusal.reason).join("; and ")}. Run hack config validate to check it before hack up.`;
+}
+
+/** Fixed diagnostics only; neither values nor arbitrary child/callback errors escape. */
 export class NativeAuthoredProjectStartError extends Error {
   readonly outcome: Outcome;
   readonly canceled: boolean;
@@ -185,6 +199,12 @@ export class NativeAuthoredProjectStartError extends Error {
     readonly code: "E_CONFIG_INVALID";
     readonly reason: "environment_name_not_portable";
   };
+  /**
+   * Why the native engine refuses this project (HACK-2963), when this
+   * frontend could name it. Set only with `native_graph_subset` and never
+   * empty; `hack up --json` reports it in `error.detail`.
+   */
+  readonly subsetRefusals?: readonly NativeStartRefusal[];
 
   constructor(opts: {
     readonly outcome: Outcome;
@@ -201,7 +221,7 @@ export class NativeAuthoredProjectStartError extends Error {
      * frontend worked it out from the plan before asking the runtime. Fixed
      * sentences only; used with `native_graph_subset` and nothing else.
      */
-    readonly subsetReasons?: readonly string[];
+    readonly subsetRefusals?: readonly NativeStartRefusal[];
   }) {
     const environmentName = renderNativeEnvironmentNameError(
       opts.environmentName
@@ -256,7 +276,8 @@ export class NativeAuthoredProjectStartError extends Error {
           `${item.service ? `Service ${item.service}, ` : ""}${item.field}: ${item.message} ${item.fix}`
       )
       .join("\n");
-    const reasons = subsetReasonText(nativeCode, opts.subsetReasons);
+    const subsetRefusals = subsetRefusalsOf(nativeCode, opts.subsetRefusals);
+    const reasons = subsetReasonText(subsetRefusals);
     super(
       `Native authored startup failed${nativeCode ? ` (${nativeCode})` : ""}; stage ${stage}${compilerCode ? ` (${compilerCode})` : ""}; ${detail}. Values omitted.${reasons}${findings ? `\n${findings}` : ""}${environmentName ? `\n${environmentName}` : ""}`
     );
@@ -276,7 +297,78 @@ export class NativeAuthoredProjectStartError extends Error {
     this.stage = stage;
     this.compilerCode = compilerCode;
     this.nativeConfigurationRefusals = configuration;
+    if (subsetRefusals) {
+      this.subsetRefusals = subsetRefusals;
+    }
   }
+}
+
+/**
+ * The line `hack up` writes when the shared HTTPS owner ended under its ready
+ * run and the run was stopped for it (HACK-2972). The run is removed, so the
+ * next `hack up` starts it again, with a new shared owner.
+ */
+export const NATIVE_AUTHORED_HTTPS_OWNER_ENDED =
+  "The shared HTTPS owner of this native run ended (it was killed or it crashed), so the project's address stopped answering; the project was stopped and its data is retained. Run hack up to start it again.";
+
+/**
+ * A ready run this frontend stopped because the shared HTTPS owner ended under
+ * it, with the run's removal confirmed (HACK-2972). It is not a failed startup:
+ * its message is the one line the command line prints,
+ * {@link NATIVE_AUTHORED_HTTPS_OWNER_ENDED}, and it carries no native code.
+ */
+export class NativeAuthoredHttpsOwnerEndedError extends NativeAuthoredProjectStartError {
+  constructor() {
+    super({ outcome: "removed", canceled: false, stage: "runtime" });
+    this.message = NATIVE_AUTHORED_HTTPS_OWNER_ENDED;
+  }
+}
+
+/**
+ * How an ended start reports the loss of the shared HTTPS owner (HACK-2972).
+ * Only a run that had reported ready and is confirmed removed gets the
+ * one-line report: "the project was stopped" must be proven. Before ready it
+ * is still a startup that did not complete, and a run whose removal is not
+ * confirmed keeps the ordinary report, which says what is retained. A start
+ * the user canceled keeps the canceled report.
+ */
+export function nativeAuthoredHttpsOwnerEndedReport(opts: {
+  /** The shared owner exited under the run and this frontend stopped the run for it. */
+  readonly httpsOwnerExited: boolean;
+  /** The run had reported ready. */
+  readonly ready: boolean;
+  readonly outcome: Outcome;
+  readonly canceled: boolean;
+}): NativeAuthoredHttpsOwnerEndedError | undefined {
+  return opts.httpsOwnerExited &&
+    opts.ready &&
+    opts.outcome === "removed" &&
+    !opts.canceled
+    ? new NativeAuthoredHttpsOwnerEndedError()
+    : undefined;
+}
+
+/** The shared HTTPS owner exited under the run, and this frontend stopped the run. */
+class HttpsOwnerExited extends Error {
+  constructor() {
+    super(
+      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
+    );
+  }
+}
+
+/**
+ * The failure of a run whose shared HTTPS owner exited under it (HACK-2972).
+ * The abort in `onLost` forces the graph owner down, so what the serve
+ * reported on its way out is this frontend's own stop and the cause is the
+ * lost HTTPS owner. A pool boot that ended takes the shared owner with it;
+ * a failure reported for that keeps its own report.
+ */
+function httpsOwnerExitedFailure(
+  failure: unknown,
+  poolEnded: boolean
+): unknown {
+  return failure !== undefined && poolEnded ? failure : new HttpsOwnerExited();
 }
 
 type Options = {
@@ -1090,9 +1182,7 @@ async function runPreparedLifecycle(ctx: {
     failure = error;
   }
   if (httpsLost) {
-    failure ??= new Error(
-      "Native HTTPS owner exited under the run; the project was stopped. Values omitted."
-    );
+    failure = httpsOwnerExitedFailure(failure, poolEnded);
   }
   if (ctx.hookOwner === undefined && !processSettled) {
     // Removed guest resources cannot prove this original host group is absent.
@@ -1229,7 +1319,7 @@ async function failedAdmission(opts: {
   readonly hookOwner: NativeAuthoredHookOwner | undefined;
   readonly nativeCode: string | undefined;
   readonly nativeCauseCode: string | undefined;
-  readonly subsetReasons: readonly string[] | undefined;
+  readonly subsetRefusals: readonly NativeStartRefusal[] | undefined;
 }): Promise<NativeAuthoredProjectStartError> {
   const { error, source, attempt, hookOwner } = opts;
   let outcome = await removeUnstartedSource(source, attempt, opts.outcome);
@@ -1263,6 +1353,15 @@ async function failedAdmission(opts: {
     nativeCode = "native_graph_subset";
     nativeCauseCode = undefined;
   }
+  const httpsOwnerEnded = nativeAuthoredHttpsOwnerEndedReport({
+    httpsOwnerExited: error instanceof HttpsOwnerExited,
+    ready: attempt?.ready !== undefined,
+    outcome,
+    canceled: opts.options.signal?.aborted === true,
+  });
+  if (httpsOwnerEnded) {
+    return httpsOwnerEnded;
+  }
   return new NativeAuthoredProjectStartError({
     outcome,
     canceled: opts.options.signal?.aborted === true,
@@ -1271,7 +1370,7 @@ async function failedAdmission(opts: {
     stage: opts.stage,
     compilerCode: compilerDiagnostic(error),
     environmentName: error,
-    subsetReasons: opts.subsetReasons,
+    subsetRefusals: opts.subsetRefusals,
     // These entries have already passed the runtime decoder. Restore only its
     // literal-text marker for the startup error's independently checked boundary.
     configurationRefusals:
@@ -1427,7 +1526,7 @@ export async function serveNativeAuthoredProject(
         let nativeCode: string | undefined;
         // HACK-2963: what this frontend can already say about a subset
         // refusal, so the user is told which setting to change.
-        let subsetReasons: readonly string[] | undefined;
+        let subsetRefusals: readonly NativeStartRefusal[] | undefined;
         let nativeCauseCode: string | undefined;
         let hookOwner: NativeAuthoredHookOwner | undefined;
         let hostProcesses: NativeAuthoredHostProcesses | undefined;
@@ -1566,14 +1665,14 @@ export async function serveNativeAuthoredProject(
               processes: await hostProcesses?.proof(false),
             }),
           });
-          subsetReasons = nativeStartRefusals(
+          subsetRefusals = nativeStartRefusals(
             inputs.result.plan,
             inputs.result.routing_resolution,
             {
               https: opts.https !== undefined,
               hostOwner: hookOwner !== undefined,
             }
-          ).map((refusal) => refusal.reason);
+          );
           stage = "native-plan";
           const planned = await invokeNativeRuntime({
             runtime: opts.runtime,
@@ -1746,7 +1845,7 @@ export async function serveNativeAuthoredProject(
             nativeCode,
             nativeCauseCode,
             hookOwner,
-            subsetReasons,
+            subsetRefusals,
           });
           outcome = failure.outcome;
           return { ok: false as const, error: failure };

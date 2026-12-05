@@ -269,6 +269,7 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
     recover: (request) => {
       // As a recovery does: the earlier boot's shared owner may be archived.
       expect(request.archivePreviousBoot).toBe(true);
+      expect(request.releasedIsFinal).toBe(true);
       events.push(`recover ${request.identity.run[0]}`);
       return Promise.resolve();
     },

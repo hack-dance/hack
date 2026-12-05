@@ -357,6 +357,7 @@ export async function releasePendingRouteLeases(opts: {
       runtime: opts.runtime,
       identity,
       archivePreviousBoot: true,
+      releasedIsFinal: true,
     });
     await opts.admission.httpsLease.clear(run);
   }

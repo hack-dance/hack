@@ -1145,19 +1145,17 @@ async function retireExitedNativeHttpsOwner(opts: {
   }
 }
 
-/** Recovery never treats absent/dead helper state as permission to adopt its children. */
-export async function recoverNativeHttpsLease(opts: {
+/**
+ * Whether the lease has a durable release record and is no longer active.
+ * The record's graph is verified once more, unless the caller takes the
+ * owner's own verification as final (`releasedIsFinal`). No record: false.
+ */
+async function nativeHttpsLeaseAlreadyReleased(opts: {
   readonly runtime: NativeRuntimeSelection;
   readonly identity: NativeHttpsLeaseIdentity;
   readonly verifyReleased?: typeof verifyNativeHttpsLeaseGraph;
-  /** Only an explicit v3 dead-frontend recovery may select prior-boot archival. */
-  readonly archivePreviousBoot?: true;
-  /** Test seam for the exited-owner retirement; production observes the host. */
-  readonly exitedOwner?: Partial<ExitedNativeHttpsOwnerInspection>;
-}): Promise<void> {
-  if (!isNativeHttpsLeaseIdentity(opts.identity)) {
-    throw nativeHttpsOwnerRefused();
-  }
+  readonly releasedIsFinal?: true;
+}): Promise<boolean> {
   try {
     const released = await nativeHttpsReadRelease(
       opts.runtime.home,
@@ -1166,22 +1164,47 @@ export async function recoverNativeHttpsLease(opts: {
     if (released.binding.runtime.binary !== opts.runtime.binary) {
       throw nativeHttpsOwnerRefused();
     }
-    const activeLease = await hasActiveNativeHttpsLease(
-      opts.runtime,
-      opts.identity
-    );
-    if (!activeLease) {
-      await (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph)(
-        released.binding,
-        opts.identity,
-        "release"
-      );
-      return;
+    if (await hasActiveNativeHttpsLease(opts.runtime, opts.identity)) {
+      return false;
     }
+    // A native-format caller takes the owner's own verification as final.
+    const verify = opts.releasedIsFinal
+      ? undefined
+      : (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph);
+    await verify?.(released.binding, opts.identity, "release");
+    return true;
   } catch (error) {
     if (!isRecord(error) || error.code !== "ENOENT") {
       throw error;
     }
+    return false;
+  }
+}
+
+/** Recovery never treats absent/dead helper state as permission to adopt its children. */
+export async function recoverNativeHttpsLease(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly identity: NativeHttpsLeaseIdentity;
+  readonly verifyReleased?: typeof verifyNativeHttpsLeaseGraph;
+  /** Only an explicit v3 dead-frontend recovery may select prior-boot archival. */
+  readonly archivePreviousBoot?: true;
+  /**
+   * A durable release record of an inactive lease is final (HACK-2908). The
+   * shared owner writes that record only after it verified the run removed,
+   * so the caller does not verify again. Without this, a retry after the pool
+   * rebooted re-verified against the released lease's ended boot and refused
+   * for ever. Native-format callers set it; Compose-format recovery keeps its
+   * second verification.
+   */
+  readonly releasedIsFinal?: true;
+  /** Test seam for the exited-owner retirement; production observes the host. */
+  readonly exitedOwner?: Partial<ExitedNativeHttpsOwnerInspection>;
+}): Promise<void> {
+  if (!isNativeHttpsLeaseIdentity(opts.identity)) {
+    throw nativeHttpsOwnerRefused();
+  }
+  if (await nativeHttpsLeaseAlreadyReleased(opts)) {
+    return;
   }
   // An owner generation whose startup failed having admitted nothing, or that
   // ran and then exited without its cleanup (HACK-2720), is retired first; the

@@ -1679,6 +1679,7 @@ async function releaseHttpsLease(opts: {
     runtime: opts.runtime,
     identity,
     archivePreviousBoot: true,
+    releasedIsFinal: true,
   });
   await opts.store.httpsLease.remove(opts.run);
 }

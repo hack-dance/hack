@@ -403,6 +403,22 @@ test("historical HTTPS release revalidates across a new bundle generation withou
   ).toEqual(f.current);
 });
 
+test("a native-format caller takes an acknowledged release as final and does not verify it again", async () => {
+  // HACK-2908: the owner wrote the release record after it verified the run
+  // removed. A retry after a pool reboot must not re-verify against the
+  // released lease's ended boot, which would refuse for ever.
+  const f = await historicalReleaseFixture();
+  const before = await f.snapshot();
+  await recoverNativeHttpsLease({
+    runtime: f.binding.runtime,
+    identity: f.identity,
+    releasedIsFinal: true,
+    verifyReleased: () =>
+      Promise.reject(new Error("the released lease's boot has ended")),
+  });
+  expect(await f.snapshot()).toEqual(before);
+});
+
 test("explicit prior-boot frontend recovery selects the exact native archive contract", async () => {
   const f = await fixture();
   const old = await ensureNativeHttpsOwner({

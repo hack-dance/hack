@@ -1256,6 +1256,10 @@ test("HACK-2908: a run's HTTPS lease identity is recorded once, privately, and c
     kind: "native-authored-https-lease",
     identity,
   });
+  // Another instance of the project shares the directory and lists none of it.
+  await admit({ ...opts, branch: "other" }, async (admission) => {
+    expect(await admission.httpsLease.pending()).toEqual([]);
+  });
   // The record outlives the admission that wrote it, for a later recovery,
   // and a later start finds it as a lease still to release.
   await admit(opts, async (admission) => {

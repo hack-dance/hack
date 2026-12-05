@@ -157,6 +157,7 @@ export function createNativeAuthoredRouteHttps(opts: {
         await (opts.recoverLease ?? recoverNativeHttpsLease)({
           runtime: opts.runtime,
           identity: intent,
+          releasedIsFinal: true,
         });
       } else {
         return;

@@ -222,18 +222,30 @@ export type NativeAuthoredProjectAdmission = {
     >;
   };
 };
-const HTTPS_LEASE_FILE = /^([a-f0-9]{32})\.https-lease\.json$/;
+const HTTPS_LEASE_FILE = /^([a-f0-9]{64})\.([a-f0-9]{32})\.https-lease\.json$/;
 function refused(): never {
   throw new Error(
     "Native authored run artifact is unsafe, changed, or owned by another run; inspect native state before retrying. Values omitted."
   );
 }
-/** The per-run record of a shared HTTPS lease identity, beside the run's other records. */
-function httpsLeasePath(root: string, run: string): string {
+/**
+ * The per-run record of a shared HTTPS lease identity, beside the run's other
+ * records. The store directory is shared by every instance of the project, so
+ * the name starts with the instance's branch key, as its hook record does: an
+ * instance lists and releases only its own leases.
+ */
+function httpsLeasePath(
+  store: { readonly root: { readonly path: string } },
+  branch: unknown,
+  run: string
+): string {
   if (!HEX32.test(run)) {
     return refused();
   }
-  return join(root, `${run}.https-lease.json`);
+  return join(
+    store.root.path,
+    `${digest(JSON.stringify(branch))}.${run}.https-lease.json`
+  );
 }
 function httpsLeaseText(
   run: string,
@@ -834,7 +846,7 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
       httpsLease: {
         read: async (run) => {
           const identity = await readHttpsLease(
-            httpsLeasePath(store.root.path, run),
+            httpsLeasePath(store, opts.branch, run),
             run
           );
           await store.check();
@@ -843,7 +855,7 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
         remove: async (run) => {
           await store.check();
           try {
-            await unlink(httpsLeasePath(store.root.path, run));
+            await unlink(httpsLeasePath(store, opts.branch, run));
           } catch (error) {
             if (hasCode(error, "ENOENT")) {
               return;
@@ -1531,7 +1543,7 @@ export async function withNativeAuthoredProjectAdmission<T>(
         },
         httpsLease: {
           record: async (run, identity) => {
-            const path = httpsLeasePath(store.root.path, run);
+            const path = httpsLeasePath(store, opts.branch, run);
             const text = httpsLeaseText(run, identity);
             await withMutation(async (check) => {
               const current = await readHttpsLease(path, run);
@@ -1551,7 +1563,7 @@ export async function withNativeAuthoredProjectAdmission<T>(
             await withMutation(async (check) => {
               await check();
               try {
-                await unlink(httpsLeasePath(store.root.path, run));
+                await unlink(httpsLeasePath(store, opts.branch, run));
               } catch (error) {
                 if (hasCode(error, "ENOENT")) {
                   return;
@@ -1568,12 +1580,15 @@ export async function withNativeAuthoredProjectAdmission<T>(
               identity: NativeHttpsLeaseIdentity;
             }[] = [];
             for (const name of (await readdir(store.root.path)).sort()) {
-              const run = HTTPS_LEASE_FILE.exec(name)?.[1];
-              if (run === undefined) {
+              const [, key, run] = HTTPS_LEASE_FILE.exec(name) ?? [];
+              if (
+                run === undefined ||
+                key !== digest(JSON.stringify(opts.branch))
+              ) {
                 continue;
               }
               const identity = await readHttpsLease(
-                httpsLeasePath(store.root.path, run),
+                httpsLeasePath(store, opts.branch, run),
                 run
               );
               if (identity !== null) {

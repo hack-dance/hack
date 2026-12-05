@@ -178,6 +178,41 @@ macTest(
   }
 );
 
+macTest(
+  "the start half receives the HTTPS selection of a routed project",
+  async () => {
+    // HACK-2908: without it the replacement run omits its route publication and
+    // the runtime refuses the routed project the stop half just stopped.
+    const seams = recorder();
+    const https = {
+      caddyBinary: "/absolute/caddy",
+      caddySha256: "c".repeat(64),
+      httpsPort: 18_443,
+    };
+    expect(
+      await restartNativeAuthoredProject(
+        selection({
+          httpsPort: https.httpsPort,
+          https,
+          dependencies: { stop: seams.stop, serve: seams.serve },
+        })
+      )
+    ).toBe(19);
+    expect(seams.startups).toHaveLength(1);
+    expect(seams.startups[0]?.https).toEqual(https);
+    expect(seams.startups[0]?.httpsPort).toBe(18_443);
+    // HACK-2962: the command line's owner-lost exit reaches the start half too.
+    const exit = () => Promise.reject(new Error("never called here"));
+    await restartNativeAuthoredProject(
+      selection({
+        exitOnOwnerLost: exit,
+        dependencies: { stop: seams.stop, serve: seams.serve },
+      })
+    );
+    expect(seams.startups[1]?.exitOnOwnerLost).toBe(exit);
+  }
+);
+
 macTest("the fresh start waits for the stop owner to settle", async () => {
   const seams = recorder();
   const settled = Promise.withResolvers<void>();

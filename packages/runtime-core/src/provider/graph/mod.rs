@@ -513,11 +513,18 @@ fn directory(candidate: &Candidate, run: &str) -> Result<PathBuf, CandidateError
     }
     Ok(candidate.state_root.join("run/graphs").join(run))
 }
-/// Whether a native-format run keeps a journal under this run id. Anything
-/// other than a confirmed absence counts as present.
+/// Whether a native-format run keeps a journal under this run id, live or in
+/// the bounded history of removed runs (`run/native-graph-archive`): a removed
+/// run moves there once other runs are created, and a caller holding only its
+/// id (a shared HTTPS lease still to release) must keep reading it as
+/// native-format. Anything other than a confirmed absence counts as present.
 fn native_journal_exists(candidate: &Candidate, run: &std::ffi::OsStr) -> bool {
-    !fs::symlink_metadata(candidate.state_root.join("run/native-graphs").join(run))
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    ["run/native-graphs", "run/native-graph-archive"]
+        .iter()
+        .any(|parent| {
+            !fs::symlink_metadata(candidate.state_root.join(parent).join(run))
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
 }
 /// Whether a Compose-format run keeps a journal under this run id. Anything
 /// other than a confirmed absence counts as present.
@@ -3626,6 +3633,15 @@ pub fn inspect_with_startup_wait(
     run: &str,
     startup_wait: bool,
 ) -> Result<Snapshot, CandidateError> {
+    // HACK-2908: a native-format run keeps its own journal. Name that
+    // plainly, so a caller that holds only a run id (the shared HTTPS owner)
+    // knows to ask `graph native inspect` instead of reading this as absent.
+    if native_journal_exists(candidate, std::ffi::OsStr::new(run)) {
+        return Err(error(
+            "graph_native_run",
+            "This run is a native-format run; inspect it with graph native inspect.",
+        ));
+    }
     #[cfg(target_os = "macos")]
     if unreserved(candidate, run)? {
         return Err(error(

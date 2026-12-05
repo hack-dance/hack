@@ -33,9 +33,11 @@ import {
   stopNativeAuthoredProject,
 } from "../backends/native-authored-project-run.ts";
 import {
+  exitNativeAuthoredOwnerLost,
   NativeAuthoredProjectStartError,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
+import type { NativeAuthoredHttpsSelection } from "../backends/native-authored-route-https.ts";
 import { NativeAuthoredProjectNotStartedError } from "../backends/native-authored-runtime-binary.ts";
 import {
   NativeAuthoredDownBeforeFailedError,
@@ -69,6 +71,7 @@ import {
   resolveNativeAuthoredExecStaleEnvWarning,
 } from "../backends/native-exec-stale-env.ts";
 import { nativeRecoveryRuntimeStartedNote } from "../backends/native-project-runtime-up.ts";
+import { resolveNativeHttpsSelection } from "../backends/native-project-settings.ts";
 import { parseNativeHttpsSelection } from "../backends/native-project-start.ts";
 import {
   isNativeRuntimeNotRunning,
@@ -85,6 +88,7 @@ import { psServiceState, renderPs } from "../ui/ps-output.ts";
 import { currentLauncherCommand } from "./candidate-launcher.ts";
 import { emitCliResult, HackCliError, okResult } from "./cli-result.ts";
 import { resolveComposeStartupTimeoutMs } from "./compose-startup-budget.ts";
+import { isRecord } from "./guards.ts";
 import {
   assertNativeAuthoredStartTimeoutWithinCap,
   nativeStartTimeoutEnvWins,
@@ -94,6 +98,7 @@ import {
 import { nativeCommandTruncatedMessage } from "./native-command-output.ts";
 import type { NativeComposeCommandOptions } from "./native-compose-command.ts";
 import type { NativeComposeSelection } from "./native-compose-selection.ts";
+import { readNativeConfigInput } from "./native-config-compiler.ts";
 import { retireNativeOwnerStderr } from "./native-detached-stderr.ts";
 import {
   isNativeDetachedOwnerProcess,
@@ -114,6 +119,7 @@ import {
   nativeForegroundDetachRefusal,
 } from "./native-up-refusals.ts";
 import { scopedHackCommand } from "./printed-shell-command.ts";
+import { inspectProjectInputsAtRoot } from "./project-input-selection.ts";
 import { activeRuntimeEngine } from "./runtime-engine.ts";
 import { runtimeHostMetadataComposeProject } from "./runtime-host-metadata.ts";
 
@@ -1123,9 +1129,46 @@ export function nativeAuthoredUpReadyData(opts: {
  * delivered env selection is captured as value-free digests and recorded once
  * the run is ready, so exec can warn when the env resolved later differs.
  */
+/**
+ * The native HTTPS frontend for this project (HACK-2908): the environment,
+ * then the machine settings file kept under the project's name, then the
+ * setup Caddy, as for a Compose-format project. A project whose name cannot
+ * be read here keeps the environment-only selection; its start reports the
+ * unreadable input itself.
+ */
+async function authoredHttpsSelection(
+  input: LifecycleInput
+): Promise<NativeAuthoredHttpsSelection | undefined> {
+  const projectName = await (async () => {
+    const selected = await inspectProjectInputsAtRoot({
+      projectRoot: input.scope.projectRoot,
+    });
+    if (selected?.kind !== "native") {
+      return;
+    }
+    const document: unknown = JSON.parse(
+      new TextDecoder().decode(
+        await readNativeConfigInput({ path: selected.nativeFile })
+      )
+    );
+    return isRecord(document) && typeof document.name === "string"
+      ? document.name
+      : undefined;
+  })().catch(() => undefined);
+  if (projectName === undefined) {
+    return parseNativeHttpsSelection(input.env);
+  }
+  return await resolveNativeHttpsSelection({
+    env: input.env,
+    projectName,
+    projectRoot: input.scope.projectRoot,
+  });
+}
+
 function startupSelection(
   input: LifecycleInput,
-  envFingerprints: NativeEnvFingerprintSession
+  envFingerprints: NativeEnvFingerprintSession,
+  https: NativeAuthoredHttpsSelection | undefined
 ): Parameters<typeof serveNativeAuthoredProject>[0] {
   const run = randomBytes(16).toString("hex");
   return {
@@ -1152,7 +1195,11 @@ function startupSelection(
       );
       return undefined;
     },
-    httpsPort: nativeHttpsPort(input.env),
+    httpsPort: https?.httpsPort ?? null,
+    ...(https ? { https } : {}),
+    // HACK-2962: a graph owner killed under a ready run ends this command as
+    // a crash would, so `hack down` can recover the run.
+    exitOnOwnerLost: exitNativeAuthoredOwnerLost,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}
@@ -1187,7 +1234,11 @@ async function runStart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
     const code = await (input.seams.serve ?? serveNativeAuthoredProject)(
-      startupSelection(input, envFingerprints)
+      startupSelection(
+        input,
+        envFingerprints,
+        await authoredHttpsSelection(input)
+      )
     );
     // A hook project's stop after a closed terminal completes normally; it
     // exits 129 as Compose `hack up` and the no-hook path do (HACK-2780).
@@ -1201,7 +1252,11 @@ async function runRestart(input: LifecycleInput): Promise<number> {
   const envFingerprints = envFingerprintSession(input);
   try {
     return await restartNativeAuthoredProject({
-      ...startupSelection(input, envFingerprints),
+      ...startupSelection(
+        input,
+        envFingerprints,
+        await authoredHttpsSelection(input)
+      ),
       stopTimeoutMs: input.stopTimeoutMs,
       onStopped: () => {
         // The stopped run's record is stale; a failed start leaves none.

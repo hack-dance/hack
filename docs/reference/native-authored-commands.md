@@ -44,8 +44,10 @@ but refuses replacement of its inode. Selected path/ancestor aliases, identity
 or permission changes refuse, while exact owned shutdown remains possible after
 the host source is moved or deleted and preserves host data.
 
-Writable source mounts, source acquisition, file inputs and routing
-remain outside this bounded frontend. The existing
+Writable source mounts, source acquisition and file inputs
+remain outside this bounded frontend. Routing is limited to one HTTP route on the
+project hostname, published through native HTTPS for a project without hooks; every
+other routed project refuses. The existing
 closed two-owned-bridge graph capability keeps its separate receipt and refuses
 source/storage intersections. Finite typed host lifecycle hooks use the supervised
 frontend owner described below. Unsupported intent must

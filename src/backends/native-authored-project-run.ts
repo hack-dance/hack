@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import { link, lstat, mkdir, realpath, unlink } from "node:fs/promises";
+import {
+  link,
+  lstat,
+  mkdir,
+  readdir,
+  realpath,
+  unlink,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { isRecord } from "../lib/guards.ts";
 import {
@@ -70,6 +77,10 @@ import {
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
 import {
+  isNativeHttpsLeaseIdentity,
+  type NativeHttpsLeaseIdentity,
+} from "./native-https-owner-protocol.ts";
+import {
   NATIVE_GRAPH_UNRESERVED,
   NativeRuntimeRequestError,
 } from "./native-runtime-client.ts";
@@ -134,6 +145,13 @@ type SourceOptions = {
   readonly profiles?: readonly string[];
   readonly overlay?: string | null;
   readonly hookPermit?: NativeHookFilePin;
+  /**
+   * The frontend takes an HTTPS lease for the project's one route, so the
+   * runtime's owner may admit and publish it (HACK-2908). Never with hooks.
+   */
+  readonly publishRoute?: boolean;
+  /** The machine's routing domain the frontend's own compile received. */
+  readonly globalDomain?: string;
 };
 export type NativeAuthoredProjectAdmission = {
   readonly assertHeld: () => Promise<void>;
@@ -182,11 +200,94 @@ export type NativeAuthoredProjectAdmission = {
     readonly expectedStart: NativeAuthoredProjectStartSelection;
     readonly refusal: unknown;
   }) => Promise<void>;
+  /**
+   * The run's shared HTTPS lease identity (HACK-2908), recorded before the
+   * lease request is delivered and cleared only after its release is
+   * confirmed, so a recovery after a lost frontend can release it by
+   * identity. Recording the same identity again is accepted. `pending` lists
+   * every record still present: a lease whose release an earlier owner could
+   * not confirm, which the next start releases before it begins.
+   */
+  readonly httpsLease: {
+    readonly record: (
+      run: string,
+      identity: NativeHttpsLeaseIdentity
+    ) => Promise<void>;
+    readonly clear: (run: string) => Promise<void>;
+    readonly pending: () => Promise<
+      readonly {
+        readonly run: string;
+        readonly identity: NativeHttpsLeaseIdentity;
+      }[]
+    >;
+  };
 };
+const HTTPS_LEASE_FILE = /^([a-f0-9]{64})\.([a-f0-9]{32})\.https-lease\.json$/;
 function refused(): never {
   throw new Error(
     "Native authored run artifact is unsafe, changed, or owned by another run; inspect native state before retrying. Values omitted."
   );
+}
+/**
+ * The per-run record of a shared HTTPS lease identity, beside the run's other
+ * records. The store directory is shared by every instance of the project, so
+ * the name starts with the instance's branch key, as its hook record does: an
+ * instance lists and releases only its own leases.
+ */
+function httpsLeasePath(
+  store: { readonly root: { readonly path: string } },
+  branch: unknown,
+  run: string
+): string {
+  if (!HEX32.test(run)) {
+    return refused();
+  }
+  return join(
+    store.root.path,
+    `${digest(JSON.stringify(branch))}.${run}.https-lease.json`
+  );
+}
+function httpsLeaseText(
+  run: string,
+  identity: NativeHttpsLeaseIdentity
+): string {
+  if (!isNativeHttpsLeaseIdentity(identity) || identity.run !== run) {
+    return refused();
+  }
+  return JSON.stringify({
+    version: 1,
+    kind: "native-authored-https-lease",
+    identity,
+  });
+}
+/** The recorded identity, `null` when the run recorded none; anything else refuses. */
+async function readHttpsLease(
+  path: string,
+  run: string
+): Promise<NativeHttpsLeaseIdentity | null> {
+  let text: string;
+  try {
+    text = (await readPrivate(path, 4096)).text;
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) {
+      return null;
+    }
+    throw error;
+  }
+  const value: unknown = JSON.parse(text);
+  if (
+    !(
+      isRecord(value) &&
+      keys(value, "identity,kind,version") &&
+      value.version === 1 &&
+      value.kind === "native-authored-https-lease" &&
+      isNativeHttpsLeaseIdentity(value.identity) &&
+      value.identity.run === run
+    )
+  ) {
+    return refused();
+  }
+  return value.identity;
 }
 function selected(value: unknown): NativeAuthoredProjectRun {
   if (
@@ -315,6 +416,34 @@ function validHookPin(value: unknown): value is NativeHookFilePin {
     HEX64.test(value.sha256)
   );
 }
+/** Absent, or a bounded string; the compiler owns its syntax. */
+function validGlobalDomain(value: unknown): value is string | undefined {
+  return (
+    value === undefined ||
+    (typeof value === "string" && value.length > 0 && value.length <= 253)
+  );
+}
+/** The exact key set of a stored source: the fixed keys plus the optional ones present. */
+function sourceKeys(value: Record<string, unknown>, hook: boolean): boolean {
+  const optional = hook ? [] : ["global_domain", "publish_route"];
+  const expected = [
+    "branch",
+    "env_metadata",
+    "kind",
+    "overlay",
+    "profiles",
+    "project",
+    "run",
+    "version",
+    ...(hook ? ["hook_permit"] : []),
+    ...optional.filter((key) => Object.hasOwn(value, key)),
+  ];
+  return (
+    keys(value, expected.sort().join(",")) &&
+    (value.publish_route === undefined || value.publish_route === true) &&
+    validGlobalDomain(value.global_domain)
+  );
+}
 function sourceText(store: Store, input: SourceOptions) {
   // Only envelope projection is done here; authored grammar and capability
   // admission remain in the compiler and native runtime plan request.
@@ -339,7 +468,11 @@ function sourceText(store: Store, input: SourceOptions) {
       !(
         validHookPin(input.hookPermit) &&
         nativeHookPermitIssued(input.hookPermit)
-      ))
+      )) ||
+    // The runtime refuses both fields on a hook source.
+    (input.hookPermit !== undefined &&
+      (input.publishRoute === true || input.globalDomain !== undefined)) ||
+    !validGlobalDomain(input.globalDomain)
   ) {
     return refused();
   }
@@ -358,6 +491,11 @@ function sourceText(store: Store, input: SourceOptions) {
     ...(input.hookPermit === undefined
       ? {}
       : { hook_permit: input.hookPermit }),
+    // Present only when set, so every other source keeps its bytes.
+    ...(input.publishRoute === true ? { publish_route: true } : {}),
+    ...(input.globalDomain === undefined
+      ? {}
+      : { global_domain: input.globalDomain }),
   });
   if (Buffer.byteLength(text) > SOURCE_LIMIT) {
     return refused();
@@ -611,6 +749,11 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
      * only a run that carries it may resume a takeover from its removed
      * receipt, never one whose owner kept its publication.
      */
+    /** The lost run's recorded HTTPS lease identity, if it held one (HACK-2908). */
+    readonly httpsLease: {
+      readonly read: (run: string) => Promise<NativeHttpsLeaseIdentity | null>;
+      readonly remove: (run: string) => Promise<void>;
+    };
     readonly takeoverMark: {
       readonly write: (run: string) => Promise<void>;
       readonly present: (run: string) => Promise<boolean>;
@@ -700,6 +843,28 @@ export async function withNativeAuthoredProjectRecoveryStorage<T>(
           run,
           assertFresh: store.check,
         }),
+      httpsLease: {
+        read: async (run) => {
+          const identity = await readHttpsLease(
+            httpsLeasePath(store, opts.branch, run),
+            run
+          );
+          await store.check();
+          return identity;
+        },
+        remove: async (run) => {
+          await store.check();
+          try {
+            await unlink(httpsLeasePath(store, opts.branch, run));
+          } catch (error) {
+            if (hasCode(error, "ENOENT")) {
+              return;
+            }
+            throw error;
+          }
+          await synchronizeDirectories(store.held);
+        },
+      },
       takeoverMark: {
         write: async (run) => {
           const path = takeoverMarkPath(run);
@@ -791,12 +956,7 @@ async function readRetainedSource(store: Store, path: string, run: string) {
   if (
     !(
       isRecord(value) &&
-      keys(
-        value,
-        value.version === 3 || value.version === 5
-          ? "branch,env_metadata,hook_permit,kind,overlay,profiles,project,run,version"
-          : "branch,env_metadata,kind,overlay,profiles,project,run,version"
-      ) &&
+      sourceKeys(value, value.version === 3 || value.version === 5) &&
       (value.version === 2 ||
         ((value.version === 3 || value.version === 5) &&
           validHookPin(value.hook_permit)))
@@ -1380,6 +1540,64 @@ export async function withNativeAuthoredProjectAdmission<T>(
               });
             },
           });
+        },
+        httpsLease: {
+          record: async (run, identity) => {
+            const path = httpsLeasePath(store, opts.branch, run);
+            const text = httpsLeaseText(run, identity);
+            await withMutation(async (check) => {
+              const current = await readHttpsLease(path, run);
+              if (current !== null) {
+                if (httpsLeaseText(run, current) !== text) {
+                  return refused();
+                }
+                return;
+              }
+              await check();
+              await writeExclusive(path, text);
+              await check();
+              await synchronizeDirectories(store.held);
+            });
+          },
+          clear: async (run) => {
+            await withMutation(async (check) => {
+              await check();
+              try {
+                await unlink(httpsLeasePath(store, opts.branch, run));
+              } catch (error) {
+                if (hasCode(error, "ENOENT")) {
+                  return;
+                }
+                throw error;
+              }
+              await synchronizeDirectories(store.held);
+            });
+          },
+          pending: async () => {
+            await assertHeld();
+            const found: {
+              run: string;
+              identity: NativeHttpsLeaseIdentity;
+            }[] = [];
+            for (const name of (await readdir(store.root.path)).sort()) {
+              const [, key, run] = HTTPS_LEASE_FILE.exec(name) ?? [];
+              if (
+                run === undefined ||
+                key !== digest(JSON.stringify(opts.branch))
+              ) {
+                continue;
+              }
+              const identity = await readHttpsLease(
+                httpsLeasePath(store, opts.branch, run),
+                run
+              );
+              if (identity !== null) {
+                found.push({ run, identity });
+              }
+            }
+            await assertHeld();
+            return found;
+          },
         },
         async reserve(input) {
           const record = started({

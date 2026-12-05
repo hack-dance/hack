@@ -1,0 +1,57 @@
+---
+title: CandidatePin · adopted project file after a save
+---
+stateDiagram-v2
+    direction TB
+    classDef ok stroke-width:1.6px
+    classDef wait stroke-width:1.6px
+    classDef fail stroke-width:1.6px
+
+    state "published (pinned)" as published
+    state "identity drifted, same bytes" as drifted
+    state "edited bytes" as edited
+    state "up refused, way-out sentence" as refused
+    state "linked or symlink, refused" as linked
+    state "rolling back (journaled)" as rolling
+    state "edit recorded in receipt" as recorded
+    state "recovery refused" as stuck
+    state "rolled back, published kept" as rbPublished
+    state "rolled back, edit kept" as rbEdited
+
+    [*] --> published : hack config adopt
+    published --> drifted : identical rename-over save
+    published --> edited : save with new bytes
+    drifted --> edited : save with new bytes
+    edited --> published : save published bytes
+    drifted --> published : up [bytes = published]
+    published --> published : up [bytes = published]
+    edited --> refused : up [bytes edited]
+    refused --> edited : nothing changed
+    published --> linked : symlink or extra link
+    edited --> linked : symlink or extra link
+    linked --> published : regular file again
+    published --> rolling : rollback [shape regular]
+    drifted --> rolling : rollback, re-pin first
+    edited --> rolling : rollback [shape regular]
+    rolling --> recorded : journal edit record
+    recorded --> rbEdited : archive [matches record]
+    rolling --> rbPublished : archive [bytes = published]
+    rolling --> stuck : [slot foreign, no record]
+    recorded --> stuck : [archive not the record]
+
+    note right of rbEdited
+        native.edited is the
+        recorded edit; originals
+        restored; the path is
+        printed only on a match.
+    end note
+
+    class published ok
+    class rbPublished ok
+    class rbEdited ok
+    class drifted wait
+    class rolling wait
+    class refused fail
+    class linked fail
+    class recorded wait
+    class stuck fail

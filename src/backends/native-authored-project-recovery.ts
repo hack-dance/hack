@@ -1679,6 +1679,8 @@ async function releaseHttpsLease(opts: {
   if (!identity) {
     return;
   }
+  // The budget is read before the work starts (HACK-2965).
+  const ms = opts.remaining();
   await boundedLeaseWait({
     work: opts.recover({
       runtime: opts.runtime,
@@ -1686,7 +1688,7 @@ async function releaseHttpsLease(opts: {
       archivePreviousBoot: true,
       releasedIsFinal: true,
     }),
-    ms: opts.remaining(),
+    ms,
     signal: opts.signal,
   });
   await opts.store.httpsLease.remove(opts.run);

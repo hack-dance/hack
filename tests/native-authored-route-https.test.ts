@@ -501,3 +501,37 @@ test("the start's leftover-lease sweep stops waiting when the start is stopped, 
   // A stopped start decides nothing about the record.
   expect(events).toEqual([]);
 });
+
+test("HACK-2965: a start whose budget is already spent starts no lease work in its sweep", async () => {
+  const events: string[] = [];
+  await expect(
+    releasePendingRouteLeases({
+      runtime: { binary: "/fixture/native", home: "/fixture/home" },
+      remaining: () => {
+        throw new Error("budget spent");
+      },
+      admission: {
+        httpsLease: {
+          record: () => Promise.resolve(),
+          pending: () =>
+            Promise.resolve([
+              {
+                run: "a".repeat(32),
+                identity: { ...identity("3".repeat(32)), run: "a".repeat(32) },
+              },
+            ]),
+          clear: () => Promise.resolve(),
+        },
+      },
+      recover: () => {
+        events.push("recover");
+        return Promise.reject(new Error("unhandled if started"));
+      },
+      forgotten: () => {
+        events.push("forgotten?");
+        return Promise.resolve(false);
+      },
+    })
+  ).rejects.toThrow("budget spent");
+  expect(events).toEqual([]);
+});

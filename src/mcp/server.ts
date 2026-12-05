@@ -942,6 +942,9 @@ function registerTools(opts: {
         ...buildBranchArgs({ branch: input.branch }),
         ...buildProfileArgs({ profiles: input.profiles }),
         "--json",
+        // The tool collects live events until maxEvents or maxMs. Its stdout is
+        // a pipe, so `hack logs` follows only when asked (HACK-2938).
+        "--follow",
         ...buildLogSelectionArgs(input),
       ];
 

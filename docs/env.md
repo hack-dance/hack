@@ -228,11 +228,20 @@ values:
   never two of them. References work in `version: 1` and `version: 2` layers and
   need no project key.
 - Hack treats a reference as a secret everywhere it reports on values.
-- **This version records references but does not resolve them yet.** Any
+- Store one with `hack env set --ref KEY=<reference>` (or
+  `hack env set --ref KEY <reference>`), with `--service` and `--local` as for
+  any value. It checks the form of the reference and writes it as given. It
+  contacts no provider and needs no project key. `hack env unset KEY` removes
+  it, and setting a value for the same name replaces it.
+- `hack env get KEY` resolves a reference and prints the value, byte for byte.
+  It resolves that one variable only, so another variable's reference that
+  cannot be supplied does not stop it. See
+  [1Password references](#1password-references) for how.
+- **Every other command records references but does not resolve them yet.** A
   command that loads the project's env values stops with
   `E_ENV_SOURCE_UNAVAILABLE` while a reference is the winning entry for a
   variable it would load: `up`, `restart`, `run`, `exec`, `down`, `logs`,
-  `hack env get`, `hack env exec`, `hack env materialize` and host commands.
+  `hack env exec`, `hack env materialize` and host commands.
   It stops before it reads the project key or hands any value to a process.
   That is the whole guarantee in this version. In addition, on the Compose
   engine, `up`, `restart`, `run` and `exec` check for a reference as soon as
@@ -250,6 +259,54 @@ values:
   `--show-values`, and an `external` field with `--json`), `hack env explain`,
   the env checks in `hack doctor`, and project metadata. A reference can name a
   vault or an item, so only `hack env explain KEY` prints the reference itself.
+
+#### 1Password references
+
+A reference that starts with `op://` is read with the 1Password command line
+tool, `op`, which you install and sign in to yourself. Hack never asks for,
+reads or stores a 1Password credential. If 1Password asks you to approve the
+read, that prompt is 1Password's own.
+
+- Form: `op://<vault>/<item>/<field>` or
+  `op://<vault>/<item>/<section>/<field>`, each part 1 to 255 bytes, optionally
+  ending in `?attribute=` followed by one of `otp`, `type`, `value`, `title`,
+  `id`, `purpose`, `section`. Anything else is refused before a program runs.
+- What runs: `op read --no-newline -- <reference>`, with nothing on its
+  standard input, in a directory that is not your project, with your own
+  environment minus Hack's keys. Its output is the value, unchanged. Hack
+  allows it 10 seconds and 64 KiB.
+- Which `op`: the file named by `HACK_OP_PATH` when that is set (it must be an
+  absolute path), otherwise the first `op` in the absolute entries of your
+  `PATH`. Relative and empty `PATH` entries are skipped. An `op` that lies
+  inside the project, or inside any checkout of its repository, is never run,
+  directly or through a link: a repository must not be able to supply the
+  program that reads your vault. "Any checkout" means every checkout found
+  going up from the project folder (so a submodule or a nested repository does
+  not hide the repository around it), and for each of those its main checkout
+  and its linked worktrees. Hack reads that from the repositories' own files
+  and does not run `git` for it. If a repository is there but its layout
+  cannot be followed all the way, Hack runs no provider program and says so.
+  One case that always ends that way: a linked worktree of a repository made
+  with `git init --separate-git-dir`, because git records nowhere which folder
+  the main checkout is.
+  - If your home directory, or another folder above the project, is itself a
+    git checkout, an `op` anywhere under it is refused too. Install `op`
+    outside it, for example in a system directory.
+  - A separate clone of the same repository somewhere else on disk is not
+    covered.
+  - This rule is about which program Hack will use as the secret provider.
+    Hack still runs other tools, such as `git`, from your `PATH` as it always
+    has. Do not put a repository's own directories on your `PATH`.
+- When it fails, Hack says which variable and gives one of a few fixed
+  reasons: the program was not found, it did not answer in time, or it did not
+  return the value. 1Password's own message is never shown, logged or stored,
+  because it can contain what you asked for. "Did not return the value" covers
+  signed out, not allowed and no such item; run the same `op read` yourself to
+  see which.
+- Interrupting the command (Ctrl-C) ends `op` first.
+- A value that changed in 1Password is read again on the next
+  `hack env get`. Nothing is cached between commands and nothing is written
+  to disk.
 
 A layer that holds secrets written under a v2 project key has `version: 2` and an
 `id`:
@@ -641,8 +698,8 @@ into a host command, and `--target` on env and host commands chooses the `host` 
 | `hack env materialize` | `--env`, `--service` | Writes `.hack/.env` once, at invocation. | Rerun `hack env materialize`. | Compatibility output for external tools; runtime injection does not depend on it. |
 | `hack env exec` | `--env`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
 | `hack env shell` | `--env`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
-| `hack host exec` | `--env`, `--scope`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
-| `hack host shell` | `--env`, `--scope`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
+| `hack host exec` | `--env`, `--scope`, `--service`, `--target` | Per invocation, into one host command (host view by default). | Each invocation resolves again. | Runs on the host, not in a container. |
+| `hack host shell` | `--env`, `--scope`, `--service`, `--target` | When the shell starts. | Start a new shell. | Runs on the host, not in a container. |
 | `hack config show` | `--env` | Reads the selected Compose checkout's layers and winning values. Secrets are shown as markers. | Rerun to read current files. | Compose projects. Requires `--json`. No runtime required. |
 | `hack config validate` | `--env` | Checks a Compose patch on stdin against the selected layers without decrypting env secrets. Patch mode requires `--stdin` and `--json` and omits `--file`, `--profile` and `--domain`. | Not needed. | Native validation with `--env` resolves the selection without reading managed env documents. It requires an authored project and cannot be combined with `--file`. |
 | `hack config apply` | `--env` | Checks and writes the Compose patch against the selected layers. | Env edits take effect the next time services start. | Compose projects. Requires `--json` and a patch on stdin. Does not restart services. |
@@ -1333,9 +1390,16 @@ with the original key. Copy `.hack.secret.key` from a machine that has it, or se
 `HACK_ENV_SECRET_KEY` to the same key. Do not run `hack env add --secret` there to
 "generate" a key: a new key cannot decrypt the existing values. When a command needs
 the key and finds none, its error says this instead of suggesting a new key.
+`hack down` and `hack logs` use the key when they find one, and otherwise leave
+encrypted values undecrypted, unless an encrypted global value could select the
+Docker engine or Compose project (Docker connection variables, `COMPOSE_*`), or
+the project's Compose files may use it (it appears in the Compose file or `.env`,
+or in `docker compose config --variables`), or, for `down`, the project has
+`down` lifecycle hooks.
 `hack env add --secret` and `hack env set --secret` refuse, before writing anything,
 when `HACK_ENV_SECRET_KEY` is set but no `.hack.secret.key` exists (a new key file
-would be used instead of that key), and when a secret already in the layer does not
+would be used instead of that key; pass `--key-env HACK_ENV_SECRET_KEY` to use the
+environment's key for that run), and when a secret already in the layer does not
 open under the key readers use (the layer would end up with mixed keys). Replacing
 the one entry being set is allowed. `hack doctor`'s `secret integrity` check reports
 a layer whose secrets do not all open under one key, naming the secrets that do not

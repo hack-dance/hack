@@ -184,6 +184,8 @@ async function runHack(project: Project, args: readonly string[]) {
         HACK_DAEMON_AUTOSTART_DISABLE: "1",
         HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
         NO_COLOR: "1",
+        // The only `op` these commands may find is this test's own fake.
+        HACK_OP_PATH: join(project.fakeBin, "op"),
         PATH: [project.fakeBin, process.env.PATH ?? "/usr/bin:/bin"].join(
           delimiter
         ),
@@ -229,6 +231,8 @@ async function runHackInTerminal(
         HACK_DAEMON_AUTOSTART_DISABLE: "1",
         HACK_SECRETS_DISABLE_KEYCHAIN_FALLBACK: "1",
         NO_COLOR: "1",
+        // The only `op` these commands may find is this test's own fake.
+        HACK_OP_PATH: join(project.fakeBin, "op"),
         PATH: [project.fakeBin, process.env.PATH ?? "/usr/bin:/bin"].join(
           delimiter
         ),
@@ -742,19 +746,15 @@ test(
 );
 
 test(
-  "get and exec refuse a reference by name, start nothing and run no command",
+  "env exec refuses a reference by name, starts nothing and runs no command",
   async () => {
     const project = await createProject({
       global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
     });
     const ran = resolve(project.root, "command-ran");
 
-    const got = await runHack(project, ["env", "get", "API_TOKEN"]);
-    expect(got.exitCode).toBe(1);
-    expect(got.stdout).toBe("");
-    expect(got.stderr).toContain("E_ENV_SOURCE_UNAVAILABLE");
-    expect(got.stderr).toContain("API_TOKEN (op)");
-    expect(got.stderr).not.toContain(VAULT_WORD);
+    // `env get` of a reference resolves it; tests/env-external-ref-cli.test.ts
+    // covers that. A plain value next to a reference still reads directly.
     const plain = await runHack(project, ["env", "get", "PLAIN"]);
     expect(plain).toMatchObject({ exitCode: 0, stdout: "plain" });
 

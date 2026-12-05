@@ -198,10 +198,9 @@ test("a seeded target is a verified copy of its source and keeps its witness mar
   if (!dataTarget) {
     throw new Error("Expected the data target");
   }
-  expect(await copy.verify({ source: data, target: dataTarget.name })).toEqual({
-    count: results.data?.count,
-    sha256: results.data?.sha256,
-  });
+  const verified = await copy.verify({ source: data, target: dataTarget.name });
+  expect(verified.count).toBe(results.data?.count ?? -1);
+  expect(verified.sha256).toBe(results.data?.sha256 ?? "");
   // Holes stay holes: the target allocates what the source allocates.
   const copied = await copy.measure({ source: dataTarget.name });
   await report(

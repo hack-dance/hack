@@ -308,13 +308,19 @@ async function runDocker(opts: {
   try {
     const chunks: Uint8Array[] = [];
     let size = 0;
-    for await (const chunk of child.stdout) {
-      size += chunk.byteLength;
-      if (size > OUTPUT_LIMIT) {
-        stop();
+    const reader = child.stdout.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
         break;
       }
-      chunks.push(chunk);
+      size += value.byteLength;
+      if (size > OUTPUT_LIMIT) {
+        stop();
+        await reader.cancel();
+        break;
+      }
+      chunks.push(value);
     }
     const exitCode = await child.exited;
     if (size > OUTPUT_LIMIT || child.signalCode !== null) {

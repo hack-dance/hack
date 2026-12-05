@@ -303,7 +303,14 @@ type Options = {
    * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
    * release the admission lock and leave ready, start and live-stop records
    * the dead-owner recovery cannot select, with the run still up. The CLI
-   * exits the process; tests observe it. Never returns normally.
+   * passes {@link exitNativeAuthoredOwnerLost}; tests observe it. It never
+   * returns normally. Without it the start refuses with "retained" as it did
+   * before: nothing in this module ends the process on its own account here.
+   *
+   * It applies when the owner's process has settled and a fresh, authenticated
+   * inspection answered that the run is not removed. An inspection that
+   * refuses (no journal, a foreign receipt) proves nothing about the run and
+   * keeps the "retained" refusal.
    */
   readonly exitOnOwnerLost?: () => Promise<never>;
   /**
@@ -451,7 +458,13 @@ export const NATIVE_AUTHORED_LEASE_KEPT =
 export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
   "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
 
-function exitAfterOwnerLost(): Promise<never> {
+/**
+ * The command line's `exitOnOwnerLost`: say why, then end the process with no
+ * unwinding. Never the library's default: a caller that does not ask for it
+ * (every test that forgets to) gets the "retained" refusal instead of having
+ * its own process ended.
+ */
+export function exitNativeAuthoredOwnerLost(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_OWNER_LOST_EXIT}\n`);
   // No unwinding, as for an ended pool boot: the dead-owner recovery selects
   // the run by this owner's interrupted admission lock.
@@ -1132,6 +1145,7 @@ async function runPreparedLifecycle(ctx: {
     });
   } catch (refusal) {
     if (
+      ctx.options.exitOnOwnerLost !== undefined &&
       refusal instanceof NativeAuthoredRunNotRemovedError &&
       liveStop !== undefined &&
       ctx.admitted.ready !== undefined
@@ -1142,7 +1156,7 @@ async function runPreparedLifecycle(ctx: {
       // Keep every record and the admission lock for `hack down`, whose
       // dead-owner recovery stops the run (and its route publisher) and
       // releases its HTTPS lease.
-      await (ctx.options.exitOnOwnerLost ?? exitAfterOwnerLost)();
+      await ctx.options.exitOnOwnerLost();
     }
     if (
       ctx.hookOwner !== undefined ||

@@ -501,3 +501,22 @@ test("the start's leftover-lease sweep stops waiting when the start is stopped, 
   // A stopped start decides nothing about the record.
   expect(events).toEqual([]);
 });
+
+test("HACK-2962: only the command line asks the start to end the process when its graph owner is lost", async () => {
+  // The start ends the process only through the hook it is given. A caller
+  // that passes none (every test that forgets to) gets the "retained"
+  // refusal, so a test can never end its own runner this way.
+  const read = (path: string) =>
+    Bun.file(new URL(`../src/${path}`, import.meta.url)).text();
+  const start = await read("backends/native-authored-project-start.ts");
+  expect(start).toContain("ctx.options.exitOnOwnerLost !== undefined &&");
+  expect(start).toContain("await ctx.options.exitOnOwnerLost();");
+  expect(start).not.toContain("exitOnOwnerLost ??");
+  // The command line passes it for `up`, and restart forwards it.
+  expect(await read("lib/native-authored-command.ts")).toContain(
+    "exitOnOwnerLost: exitNativeAuthoredOwnerLost,"
+  );
+  expect(await read("backends/native-authored-project-restart.ts")).toContain(
+    "{ exitOnOwnerLost: opts.exitOnOwnerLost }"
+  );
+});

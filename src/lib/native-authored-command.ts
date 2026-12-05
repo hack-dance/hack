@@ -33,6 +33,7 @@ import {
   stopNativeAuthoredProject,
 } from "../backends/native-authored-project-run.ts";
 import {
+  exitNativeAuthoredOwnerLost,
   NativeAuthoredProjectStartError,
   serveNativeAuthoredProject,
 } from "../backends/native-authored-project-start.ts";
@@ -1196,6 +1197,9 @@ function startupSelection(
     },
     httpsPort: https?.httpsPort ?? null,
     ...(https ? { https } : {}),
+    // HACK-2962: a graph owner killed under a ready run ends this command as
+    // a crash would, so `hack down` can recover the run.
+    exitOnOwnerLost: exitNativeAuthoredOwnerLost,
     startupTimeoutMs: input.startupTimeoutMs,
     ...(input.expectedStartTimeoutSeconds === undefined
       ? {}

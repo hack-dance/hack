@@ -10,10 +10,8 @@ import {
   extractLeadingMarkdownH1,
   extractMarkdownHeadingSlugs,
   extractMarkdownLinkTargets,
-  extractMarkdownProse,
+  extractMarkdownProseBlocks,
   getCuratedLlmsDescription,
-  type MarkdownProseExtract,
-  type MarkdownTableRow,
   normalizeMarkdownTitle,
   renderMarkdownDocument,
   rewriteMarkdownExportLinks,
@@ -1226,178 +1224,8 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const unsupportedStatusValuePattern =
-  /^(?:(?:currently|still|experimental\s+and)\s+)?(?:unsupported|not\s+(?:yet\s+)?supported)(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
-const noStatusValuePattern =
-  /^no(?:$|\s*(?:[—–:;.,(/-]|(?:on|in|for|without|under|with|when|until|outside)\b))/i;
-const positiveSupportClausePattern =
-  /(?<!\bnot\s+(?:yet\s+)?)(?<!\b(?:a|an|the)\s+)\b(?:supported|yes)\b/i;
-const statusCellLikeValuePattern =
-  /^(?:supported|yes|no|unsupported|not\s+(?:yet\s+)?supported|partial|experimental|beta|preview|available)\b/i;
-const statusHeaderPattern =
-  /\b(?:status|support(?:ed)?|availab(?:le|ility)|state|compatibility)\b|\?$/i;
-const platformStatusHeaderPattern =
-  /\b(?:macos|darwin|linux|windows|wsl|docker|cloud|codex|local|native|compose|host|ci|arm64|x86|sandbox)\b/i;
-const tableNotesHeaderPattern =
-  /\b(?:notes?|details?|description|explanation|reason|fix|example|examples|remarks?|comments?|caveats?|form|forms)\b/i;
-const tableReplacementHeaderPattern =
-  /\b(?:replacement|replacements|replaced|alternative|alternatives|instead|migration|successor|recommended|preferred|new)\b/i;
-const tableSubjectHeaderPattern =
-  /\b(?:command|commands|subcommand|subcommands|flag|flags|option|options|field|fields|key|keys|feature|features|workflow|workflows|tool|tools|api|apis|target|targets|name|names|item|items|surface|action|actions|capability|capabilities)\b/i;
-const inlineCodeSpanPattern = /`([^`]+)`/g;
-const tokenSeparatorOnlyPattern =
-  /^[\s,;/|&–—-]*(?:(?:and|or)[\s,;/|&–—-]*)*$/i;
-const tokenBoundaryDelimiterPattern = /^[\s,.;:()/—–-]/;
-
-function isNonSubjectHeader(header: string): boolean {
-  return (
-    tableNotesHeaderPattern.test(header) ||
-    tableReplacementHeaderPattern.test(header)
-  );
-}
-
-function isStatusHeader(header: string): boolean {
-  return statusHeaderPattern.test(header) && !isNonSubjectHeader(header);
-}
-
-function isUnconditionalUnsupportedStatusValue(cell: string): boolean {
-  const unsupportedMatch = unsupportedStatusValuePattern.exec(cell);
-  const noMatch = unsupportedMatch ? null : noStatusValuePattern.exec(cell);
-  const match = unsupportedMatch ?? noMatch;
-  if (!match) {
-    return false;
-  }
-  const remainder = cell.slice(match[0].length);
-  return !positiveSupportClausePattern.test(remainder);
-}
-
-interface TableColumnLayout {
-  readonly subjectIndices: number[];
-  readonly statusIndices: number[];
-  readonly matchMode: "all" | "any";
-}
-
-function classifyTableColumns(row: MarkdownTableRow): {
-  readonly explicitSubject: number[];
-  readonly explicitStatus: number[];
-  readonly unclassified: number[];
-} {
-  const explicitSubject: number[] = [];
-  const explicitStatus: number[] = [];
-  const unclassified: number[] = [];
-  for (let i = 0; i < row.cells.length; i += 1) {
-    const header = row.headers[i] ?? "";
-    if (isNonSubjectHeader(header)) {
-      continue;
-    }
-    if (isStatusHeader(header)) {
-      explicitStatus.push(i);
-    } else if (tableSubjectHeaderPattern.test(header)) {
-      explicitSubject.push(i);
-    } else {
-      unclassified.push(i);
-    }
-  }
-  return { explicitSubject, explicitStatus, unclassified };
-}
-
-function resolveTableColumnLayout(row: MarkdownTableRow): TableColumnLayout {
-  const { explicitSubject, explicitStatus, unclassified } =
-    classifyTableColumns(row);
-  if (explicitSubject.length > 0) {
-    const extraStatus =
-      explicitStatus.length > 0
-        ? unclassified.filter(
-            (i) =>
-              platformStatusHeaderPattern.test(row.headers[i] ?? "") ||
-              statusCellLikeValuePattern.test(row.cells[i] ?? "")
-          )
-        : unclassified;
-    return {
-      subjectIndices: explicitSubject,
-      statusIndices: [...explicitStatus, ...extraStatus],
-      matchMode: "all",
-    };
-  }
-  if (explicitStatus.length > 0) {
-    return {
-      subjectIndices: unclassified.length === 1 ? unclassified : [],
-      statusIndices: explicitStatus,
-      matchMode: "all",
-    };
-  }
-  if (row.cells.length === 2 && unclassified.length === 2) {
-    return {
-      subjectIndices: unclassified,
-      statusIndices: unclassified,
-      matchMode: "any",
-    };
-  }
-  return { subjectIndices: [], statusIndices: [], matchMode: "all" };
-}
-
-function tableSubjectCellNamesToken(cell: string, token: string): boolean {
-  const cellTokens = Array.from(cell.matchAll(inlineCodeSpanPattern), (m) =>
-    (m[1] ?? "").trim()
-  ).filter((value) => value.length > 0);
-  if (!cellTokens.includes(token)) {
-    return false;
-  }
-  if (cellTokens.length === 1) {
-    return true;
-  }
-  const withoutTokens = cell.replace(inlineCodeSpanPattern, "");
-  if (tokenSeparatorOnlyPattern.test(withoutTokens)) {
-    return true;
-  }
-  const backtickToken = `\`${token}\``;
-  return (
-    cell === backtickToken ||
-    (cell.startsWith(backtickToken) &&
-      tokenBoundaryDelimiterPattern.test(cell.slice(backtickToken.length)))
-  );
-}
-
-function isTokenMarkedUnsupportedInTableRow(
-  row: MarkdownTableRow,
-  token: string
-): boolean {
-  const layout = resolveTableColumnLayout(row);
-  if (layout.statusIndices.length === 0 || layout.subjectIndices.length === 0) {
-    return false;
-  }
-  const unsupportedIndices: number[] = [];
-  let nonEmptyCount = 0;
-  for (const i of layout.statusIndices) {
-    const cell = row.cells[i] ?? "";
-    if (!cell) {
-      continue;
-    }
-    nonEmptyCount += 1;
-    if (isUnconditionalUnsupportedStatusValue(cell)) {
-      unsupportedIndices.push(i);
-    }
-  }
-  if (unsupportedIndices.length === 0) {
-    return false;
-  }
-  if (
-    layout.matchMode === "all" &&
-    unsupportedIndices.length !== nonEmptyCount
-  ) {
-    return false;
-  }
-  const subjectIndices =
-    layout.matchMode === "any"
-      ? layout.subjectIndices.filter((k) => !unsupportedIndices.includes(k))
-      : layout.subjectIndices;
-  return subjectIndices.some((k) =>
-    tableSubjectCellNamesToken(row.cells[k] ?? "", token)
-  );
-}
-
 function isTokenMarkedUnsupportedInPage(
-  prose: MarkdownProseExtract,
+  proseBlocks: readonly string[],
   token: string
 ): boolean {
   const escaped = escapeRegExp(`\`${token}\``);
@@ -1409,16 +1237,9 @@ function isTokenMarkedUnsupportedInPage(
     `${escaped}\\s+(?:is|are)\\s+(?:currently\\s+|still\\s+|experimental\\s+and\\s+)?unsupported\\b`,
     "i"
   );
-  if (
-    prose.blocks.some(
-      (block) =>
-        preTokenUnsupported.test(block) || postTokenUnsupported.test(block)
-    )
-  ) {
-    return true;
-  }
-  return prose.tableRows.some((row) =>
-    isTokenMarkedUnsupportedInTableRow(row, token)
+  return proseBlocks.some(
+    (block) =>
+      preTokenUnsupported.test(block) || postTokenUnsupported.test(block)
   );
 }
 
@@ -1426,9 +1247,11 @@ function isTokenMarkedUnsupportedInPage(
  * Mechanical fidelity check for `llms.txt` index descriptions:
  * 1. v5 descriptions must not name retired v4 automation commands.
  * 2. Every backticked code token named in a description must appear in the page.
- * 3. Descriptions must not cite a backticked token that page prose or a GFM table row
+ * 3. Descriptions must not cite a backticked token that a prose block or table cell
  *    explicitly marks as `unsupported` (describe limitations in prose rather than indexing
- *    an unsupported command in backticks or relying on prose-polarity heuristics).
+ *    an unsupported command in backticks or relying on prose-polarity or cross-column
+ *    table-schema heuristics; GFM tables are parsed via `mdast-util-gfm-table` so cells
+ *    stay isolated across rows).
  * 4. High-signal feature/platform claims (`descriptionClaimRules`) must appear in the page.
  */
 function assertLlmsDescriptionMatchesPage(input: {
@@ -1444,17 +1267,15 @@ function assertLlmsDescriptionMatchesPage(input: {
     );
   }
   const tokens = extractBacktickCodeTokens(input.description);
-  const prose: MarkdownProseExtract =
-    tokens.length > 0
-      ? extractMarkdownProse(input.pageText)
-      : { blocks: [], tableRows: [] };
+  const proseBlocks =
+    tokens.length > 0 ? extractMarkdownProseBlocks(input.pageText) : [];
   for (const token of tokens) {
     if (!normalizedPage.includes(token)) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} names \`${token}\`, which does not appear in the page`
       );
     }
-    if (isTokenMarkedUnsupportedInPage(prose, token)) {
+    if (isTokenMarkedUnsupportedInPage(proseBlocks, token)) {
       throw new Error(
         `llms.txt description for ${input.version}/${input.slug} cites \`${token}\`, which the page marks as unsupported; describe the limitation in prose without naming \`${token}\` in backticks`
       );
@@ -1765,199 +1586,76 @@ assertLlmsDescriptionMatchesPage({
   ].join("\n"),
 });
 
-// GFM table controls: pipe-less, piped, reversed, boolean Supported, and replacement-column tables
-// must reject the unsupported subject command while accepting the supported/replacement command.
-for (const tableCase of [
-  {
-    name: "pipe-less table",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Status",
-      "--- | ---",
-      "`hack old` | unsupported",
-      "`hack ok` | supported",
-    ].join("\n"),
-  },
-  {
-    name: "piped table",
-    pageText: [
-      "# Example",
-      "",
-      "| Command | Status |",
-      "| --- | --- |",
-      "| `hack old` | unsupported |",
-      "| `hack ok` | supported |",
-    ].join("\n"),
-  },
-  {
-    name: "reversed Status | Command table",
-    pageText: [
-      "# Example",
-      "",
-      "Status | Command",
-      "--- | ---",
-      "Unsupported | `hack old`",
-      "Supported | `hack ok`",
-    ].join("\n"),
-  },
-  {
-    name: "Supported No/Yes table",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Supported",
-      "--- | ---",
-      "`hack old` | No",
-      "`hack ok` | Yes",
-    ].join("\n"),
-  },
-  {
-    name: "3-column Replacement table",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Status | Replacement",
-      "--- | --- | ---",
-      "`hack old` | Unsupported | `hack ok`",
-    ].join("\n"),
-  },
-  {
-    name: "Command | Status | Notes with Unsupported note on Supported row",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Status | Notes",
-      "--- | --- | ---",
-      "`hack ok` | Supported | Unsupported options are ignored",
-      "`hack old` | Unsupported | Removed in v5",
-    ].join("\n"),
-  },
-  {
-    name: "Replacement | Status | Legacy command table",
-    pageText: [
-      "# Example",
-      "",
-      "Replacement | Status | Legacy command",
-      "--- | --- | ---",
-      "`hack ok` | Unsupported | `hack old`",
-    ].join("\n"),
-  },
-  {
-    name: "multi-status table with qualified partial support",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Local status | Cloud status",
-      "--- | --- | ---",
-      "`hack ok` | Supported only on macOS | Unsupported",
-      "`hack old` | Unsupported | Unsupported",
-    ].join("\n"),
-  },
-  {
-    name: "Legacy command | Legacy status | Replacement | Replacement status table",
-    pageText: [
-      "# Example",
-      "",
-      "Legacy command | Legacy status | Replacement | Replacement status",
-      "--- | --- | --- | ---",
-      "`hack old` | Unsupported | `hack ok` | Supported",
-    ].join("\n"),
-  },
-  {
-    name: "platform-qualified support question columns",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Supported on Linux? | Supported on macOS?",
-      "--- | --- | ---",
-      "`hack old` | No | No",
-      "`hack ok` | Yes | No",
-    ].join("\n"),
-  },
-  {
-    name: "platform columns without Status header",
-    pageText: [
-      "# Example",
-      "",
-      "Command | macOS | Linux",
-      "--- | --- | ---",
-      "`hack old` | Unsupported | Unsupported",
-      "`hack ok` | Supported | Unsupported",
-    ].join("\n"),
-  },
-  {
-    name: "availability question columns",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Available on Linux? | Available on macOS?",
-      "--- | --- | ---",
-      "`hack old` | No | No",
-      "`hack ok` | Yes | No",
-    ].join("\n"),
-  },
-  {
-    name: "mixed explicit and bare platform columns",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Supported on Linux? | macOS",
-      "--- | --- | ---",
-      "`hack old` | No | Unsupported",
-      "`hack ok` | No | Supported",
-    ].join("\n"),
-  },
-  {
-    name: "single cell with partial platform support",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Status",
-      "--- | ---",
-      "`hack old` | Unsupported on Windows; not supported on Linux",
-      "`hack ok` | Unsupported on Windows; supported on Linux",
-    ].join("\n"),
-  },
-  {
-    name: "status table with non-status metadata column",
-    pageText: [
-      "# Example",
-      "",
-      "Command | Status | Owner",
-      "--- | --- | ---",
-      "`hack old` | Unsupported | Platform team",
-      "`hack ok` | Supported | Platform team",
-    ].join("\n"),
-  },
+// GFM table cell-isolation controls: pipe-less and piped GFM tables parsed via
+// mdast-util-gfm-table never bleed `unsupported` from one row into the next row,
+// non-support boolean tables (e.g. `Requires Docker?: No`) never cause false rejections,
+// and an explicit unsupported statement inside a single table cell is still rejected.
+for (const safeTable of [
+  [
+    "# Example",
+    "",
+    "Command | Status",
+    "--- | ---",
+    "`hack old` | unsupported",
+    "`hack ok` | supported",
+  ].join("\n"),
+  [
+    "# Example",
+    "",
+    "| Command | Status |",
+    "| --- | --- |",
+    "| `hack old` | unsupported |",
+    "| `hack ok` | supported |",
+  ].join("\n"),
+  [
+    "# Example",
+    "",
+    "Command | Requires Docker?",
+    "--- | ---",
+    "`hack ok` | No",
+  ].join("\n"),
+  [
+    "# Example",
+    "",
+    "Command | Status | Notes",
+    "--- | --- | ---",
+    "`hack ok` | Supported | Unsupported options are ignored",
+  ].join("\n"),
 ]) {
   assertLlmsDescriptionMatchesPage({
     version: "v5",
     slug: "example",
     description: "Run `hack ok` safely.",
-    pageText: tableCase.pageText,
+    pageText: safeTable,
   });
-  let tableError: string | null = null;
-  try {
-    assertLlmsDescriptionMatchesPage({
-      version: "v5",
-      slug: "example",
-      description: "Run `hack old` safely.",
-      pageText: tableCase.pageText,
-    });
-  } catch (error) {
-    tableError = error instanceof Error ? error.message : String(error);
-  }
-  if (
-    !(
-      tableError &&
-      /cites `hack old`, which the page marks as unsupported/.test(tableError)
-    )
-  ) {
-    throw new Error(
-      `GFM table negative control failed (${tableCase.name}): got ${tableError ?? "no error"}`
-    );
-  }
+}
+let tableCellError: string | null = null;
+try {
+  assertLlmsDescriptionMatchesPage({
+    version: "v5",
+    slug: "example",
+    description: "Run `hack old` safely.",
+    pageText: [
+      "# Example",
+      "",
+      "Command | Notes",
+      "--- | ---",
+      "`hack old` | `hack old` is unsupported in v5.",
+      "`hack ok` | Supported.",
+    ].join("\n"),
+  });
+} catch (error) {
+  tableCellError = error instanceof Error ? error.message : String(error);
+}
+if (
+  !(
+    tableCellError &&
+    /cites `hack old`, which the page marks as unsupported/.test(tableCellError)
+  )
+) {
+  throw new Error(
+    `GFM table in-cell unsupported negative control failed: got ${tableCellError ?? "no error"}`
+  );
 }
 
 // Negative controls: inaccurate llms.txt descriptions must fail for the expected reason.

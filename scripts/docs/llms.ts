@@ -588,16 +588,6 @@ export function extractBacktickCodeTokens(text: string): string[] {
   return tokens;
 }
 
-export interface MarkdownTableRow {
-  readonly headers: readonly string[];
-  readonly cells: readonly string[];
-}
-
-export interface MarkdownProseExtract {
-  readonly blocks: readonly string[];
-  readonly tableRows: readonly MarkdownTableRow[];
-}
-
 function serializeMdastProse(node: MdastNode): string {
   if (node.type === "code" || node.type === "html") {
     return "";
@@ -618,35 +608,30 @@ function normalizeProseText(node: MdastNode): string {
   return serializeMdastProse(node).replace(/\s+/g, " ").trim();
 }
 
-function collectMarkdownTableProse(
+function collectMarkdownTableCells(
   tableNode: MdastNode,
-  blocks: string[],
-  tableRows: MarkdownTableRow[]
+  blocks: string[]
 ): void {
   const rows = (tableNode.children ?? []).filter(
     (child) => child.type === "tableRow"
   );
-  const headers = (rows[0]?.children ?? []).map(normalizeProseText);
   for (const row of rows.slice(1)) {
-    const cells = (row.children ?? []).map(normalizeProseText);
-    for (const cell of cells) {
+    for (const cellNode of row.children ?? []) {
+      const cell = normalizeProseText(cellNode);
       if (cell) {
         blocks.push(cell);
       }
-    }
-    if (cells.length > 0) {
-      tableRows.push({ headers, cells });
     }
   }
 }
 
 /**
- * Extract prose blocks and GFM table rows (excluding code and HTML blocks)
- * with inline code spans preserved using the same GFM table grammar as Fumadocs.
+ * Extract isolated prose blocks (paragraphs, headings, and individual GFM table body cells,
+ * excluding code and HTML blocks) with inline code spans preserved using the same GFM table
+ * grammar as Fumadocs so table cells never bleed across rows.
  */
-export function extractMarkdownProse(content: string): MarkdownProseExtract {
+export function extractMarkdownProseBlocks(content: string): string[] {
   const blocks: string[] = [];
-  const tableRows: MarkdownTableRow[] = [];
   const tree = fromMarkdown(content, {
     extensions: [gfmTable()],
     mdastExtensions: [gfmTableFromMarkdown()],
@@ -660,10 +645,10 @@ export function extractMarkdownProse(content: string): MarkdownProseExtract {
       return;
     }
     if (node.type === "table") {
-      collectMarkdownTableProse(node, blocks, tableRows);
+      collectMarkdownTableCells(node, blocks);
     }
   });
-  return { blocks, tableRows };
+  return blocks;
 }
 
 /** Build the raw Markdown document served at `<page-url>.md`. */

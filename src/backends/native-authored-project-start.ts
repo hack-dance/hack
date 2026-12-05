@@ -297,6 +297,15 @@ type Options = {
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
   /**
+   * How a live-stop owner ends once its ready run's graph owner ended without
+   * stopping the run (killed or crashed; seen on a real VM for HACK-2908): as
+   * a crash would, for the same reason as `exitOnPoolEnd`. Returning would
+   * release the admission lock and leave ready, start and live-stop records
+   * the dead-owner recovery cannot select, with the run still up. The CLI
+   * exits the process; tests observe it. Never returns normally.
+   */
+  readonly exitOnOwnerLost?: () => Promise<never>;
+  /**
    * The native HTTPS frontend this machine selected (HACK-2908). With it, a
    * project whose one route has the served shape asks the runtime's owner to
    * publish that route, and this frontend takes the shared HTTPS lease for
@@ -380,6 +389,17 @@ export const NATIVE_AUTHORED_POOL_ENDED_EXIT =
 /** The line an owner writes when it could not release its run's HTTPS lease. */
 export const NATIVE_AUTHORED_LEASE_KEPT =
   "The native HTTPS lease of this run could not be released after the run was removed. The run is stopped and its lease is recorded; the next hack up in this project releases it before it starts.";
+
+/** The line a live-stop owner writes when its graph owner ended without stopping the run. */
+export const NATIVE_AUTHORED_OWNER_LOST_EXIT =
+  "The graph owner of this native run ended without stopping it (it was killed or it crashed); this owner exits and keeps the run and its data for hack down in this project.";
+
+function exitAfterOwnerLost(): Promise<never> {
+  process.stderr.write(`${NATIVE_AUTHORED_OWNER_LOST_EXIT}\n`);
+  // No unwinding, as for an ended pool boot: the dead-owner recovery selects
+  // the run by this owner's interrupted admission lock.
+  return process.exit(1);
+}
 
 function exitAsCrash(): Promise<never> {
   process.stderr.write(`${NATIVE_AUTHORED_POOL_ENDED_EXIT}\n`);
@@ -617,9 +637,20 @@ async function confirmRemoved(opts: {
       (observation) => observation !== null
     )
   ) {
-    throw new Error("Native cleanup is unconfirmed; values omitted.");
+    throw new NativeAuthoredRunNotRemovedError();
   }
   return snapshot.receipt;
+}
+
+/**
+ * A fresh, authenticated inspection answered and the run is not removed: its
+ * graph owner ended without stopping it. Distinct from an inspection that
+ * could not be read, which says nothing about the run.
+ */
+class NativeAuthoredRunNotRemovedError extends Error {
+  constructor() {
+    super("Native cleanup is unconfirmed; values omitted.");
+  }
 }
 
 async function retireAttempt(opts: {
@@ -1043,6 +1074,19 @@ async function runPreparedLifecycle(ctx: {
       },
     });
   } catch (refusal) {
+    if (
+      refusal instanceof NativeAuthoredRunNotRemovedError &&
+      liveStop !== undefined &&
+      ctx.admitted.ready !== undefined
+    ) {
+      // The ready run's graph owner is gone (its process is settled) and a
+      // fresh inspection says the run is still there: the owner was killed or
+      // crashed before any cleanup. This frontend sends no cleanup itself.
+      // Keep every record and the admission lock for `hack down`, whose
+      // dead-owner recovery stops the run (and its route publisher) and
+      // releases its HTTPS lease.
+      await (ctx.options.exitOnOwnerLost ?? exitAfterOwnerLost)();
+    }
     if (
       ctx.hookOwner !== undefined ||
       liveStop !== undefined ||

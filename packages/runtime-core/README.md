@@ -47,7 +47,9 @@ owner reserves a bridge slot, starts the guest relay, launches the same
 publication is observed. It reports ready only then. The run's cleanup retires the
 publication, the relay and the slot before any container stops, for the owner and for the
 dead-owner recovery alike. A publisher that exits under a ready run stops the run with
-`native_graph_route_lost`. `graph bridges --run-id` reads a native run through its own
+`native_graph_route_lost`. The publisher runs in a session of its own, so the
+recovery after a killed owner, which first proves that owner's session and group empty,
+is not refused by the publisher its own cleanup is about to stop. `graph bridges --run-id` reads a native run through its own
 journal. The route is admitted while the service meets its own readiness (started, or its
 exec readiness healthy); there is no separate HTTP route probe yet. A killed publisher
 is noticed in about ten seconds. The ownerless `graph native run` refuses a publishing

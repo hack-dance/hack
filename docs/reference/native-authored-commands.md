@@ -570,8 +570,13 @@ secrets and `env_ref` remaps for that service, resolved now with the env and
 profile selection the run started with, under the names startup delivers. Another
 service's values are never sent. The values travel only as the request's private
 stdin, through the owner to the service's env launcher, which reads them from that
-exec's own stdin; they never appear in arguments, logs, receipts or errors. A run
-with no recorded selection, or a service without managed values, runs as before.
+exec's own stdin; they never appear in arguments, logs, receipts or errors. The
+owner rechecks its selection before each Engine step until the values are
+released, so a selection that changes on the way never starts the command. A
+service without managed values, or a project without env layers, runs as before.
+A ready run whose project has env layers but whose selection is not recorded
+(startup records it after readiness) refuses with `E_LIFECYCLE_FAILED` before
+anything is sent; retry once startup finishes, or run `hack restart`.
 If the service started without the env launcher (its env changed after `up`), its
 launcher is from another Hack build, or its owner predates this delivery, the exec
 refuses before it runs and names `hack down`, then `hack up`.

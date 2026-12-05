@@ -323,6 +323,8 @@ fn service_exec_inner(
                 deadline,
                 managed.deadline(),
                 values,
+                // The Compose-format exec has no owner selection to recheck.
+                &|| Ok(()),
             )?
         }
         #[cfg(not(all(target_os = "macos", feature = "environment-launcher")))]

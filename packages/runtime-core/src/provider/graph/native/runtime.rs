@@ -337,9 +337,8 @@ impl Backend for OwnedBackend<'_> {
         deadline: Instant,
         fresh: &dyn Fn() -> Result<(), CandidateError>,
     ) -> Result<ExecCompletion, CandidateError> {
-        // The private exec has no per-transport callback; the selection is checked
-        // immediately before it and, by the guarded caller, after its response.
-        fresh()?;
+        // The selection is checked before each step until the values are released
+        // and, by the guarded caller, after the response.
         self.engine
             .service_exec_private(
                 id,
@@ -348,6 +347,7 @@ impl Backend for OwnedBackend<'_> {
                 deadline,
                 command.values_deadline,
                 command.values,
+                fresh,
             )
             .map(|v| {
                 let dropped = Dropped {

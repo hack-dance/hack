@@ -1,3 +1,4 @@
+import { readdir } from "node:fs/promises";
 import { buildStaleNativeEnvWarning } from "../lib/compose-env-fingerprint.ts";
 import {
   evaluateNativeServiceEnvFreshness,
@@ -191,13 +192,50 @@ async function resolveAuthoredServiceValues(opts: {
 }
 
 /**
+ * `hack exec` on a ready authored run whose env selection is not recorded
+ * (HACK-2944 review). Startup records the run's public env and profile
+ * selectors after readiness, and that write is advisory; without it the exec
+ * cannot resolve the values the service started with, so it refuses before
+ * sending anything rather than run without them. Value-free.
+ */
+export class NativeAuthoredExecSelectionUnknownError extends Error {
+  constructor() {
+    super(
+      [
+        "hack exec cannot resolve the service's env values: the env selection this run started with is not recorded; nothing ran.",
+        "If the project has just started, retry in a moment. Otherwise run hack restart, then retry.",
+      ].join("\n")
+    );
+    this.name = "NativeAuthoredExecSelectionUnknownError";
+  }
+}
+
+const ENV_LAYER = /^hack\.env\..+\.yaml$/;
+
+/**
+ * Whether the project has any env layer (`.hack/hack.env.*.yaml`), the only
+ * source of managed values. Unreadable counts as present (fail closed).
+ */
+async function hasEnvLayers(projectDir: string): Promise<boolean> {
+  try {
+    return (await readdir(projectDir)).some((name) => ENV_LAYER.test(name));
+  } catch {
+    return true;
+  }
+}
+
+/**
  * One authored service's managed values for `hack exec` (HACK-2944), resolved
  * with the env and profile selectors its ready run started with (from the
  * run's value-free record) and named exactly as startup delivers them.
- * Undefined when the service has no managed values, or no record of the
- * current run exists (the exec then runs as before, with authored literals
- * only). A failed resolution throws its own value-free error. Values never
- * leave the returned object except as the exec's private stdin.
+ * Undefined when the service has no managed values, when no ready run exists
+ * (the exec then refuses as not started), or when the project has no env
+ * layer, so no managed values exist. A ready run with env layers but no record
+ * of its selection refuses with {@link NativeAuthoredExecSelectionUnknownError}:
+ * guessing the selection could deliver the wrong values, and running without
+ * them is the bug this fixes. A failed resolution throws its own value-free
+ * error. Values never leave the returned object except as the exec's private
+ * stdin.
  */
 export async function resolveNativeAuthoredExecEnvironment(opts: {
   readonly scope: NativeAuthoredProjectRunScope;
@@ -221,7 +259,13 @@ export async function resolveNativeAuthoredExecEnvironment(opts: {
   const current = await (opts.currentReview ?? currentAuthoredReview)(
     opts.scope
   );
-  if (!(entry && current) || current.run !== entry.run) {
+  if (!current) {
+    return;
+  }
+  if (entry?.run !== current.run) {
+    if (await hasEnvLayers(opts.scope.projectDir)) {
+      throw new NativeAuthoredExecSelectionUnknownError();
+    }
     return;
   }
   const values = await (opts.resolveValues ?? resolveAuthoredServiceValues)({

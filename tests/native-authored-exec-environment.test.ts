@@ -4,6 +4,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -25,12 +26,14 @@ import {
   nativeAuthoredCommandNotRunRefusal,
   nativeOwnerPreEffectMessage,
 } from "../src/backends/native-command-lease.ts";
+import { NativeAuthoredExecSelectionUnknownError } from "../src/backends/native-exec-stale-env.ts";
 import {
   NATIVE_EXEC_ENVIRONMENT_CHANGED_MESSAGE,
   NativeRuntimeRequestError,
 } from "../src/backends/native-runtime-client.ts";
 import { PROJECT_ENV_KEY_FILENAME } from "../src/constants.ts";
 import { withComposeServiceEnvFingerprints } from "../src/lib/compose-env-fingerprint.ts";
+import { nativeAuthoredCommandFailure } from "../src/lib/native-authored-command.ts";
 import {
   createNativeEnvFingerprintEntry,
   saveNativeEnvFingerprint,
@@ -338,8 +341,59 @@ test("authored exec of another service sends only that service's values", async 
   expect(JSON.stringify(envelope)).not.toContain(SECRET);
 });
 
-test("without a recorded run selection the exec is unchanged: no flag and no private input", async () => {
+test("a ready run with env layers but no recorded selection refuses before anything is sent", async () => {
   const f = await project({ record: false });
+  let invoked = false;
+  const error = await nativeAuthoredProjectExec({
+    ...f,
+    service: "web",
+    command: COMMAND,
+    invoke: async () => {
+      invoked = true;
+      return f.reply;
+    },
+  }).catch((caught: unknown) => caught);
+  expect(invoked).toBe(false);
+  expect(error).toBeInstanceOf(NativeAuthoredExecSelectionUnknownError);
+  const failure = nativeAuthoredCommandFailure({ error, operation: "exec" });
+  expect(failure.code).toBe("E_LIFECYCLE_FAILED");
+  expect(failure.message).toContain("nothing ran");
+  expect(failure.message).toContain("hack restart");
+  expect(failure.detail).toEqual({ status: "not_run" });
+  expect(JSON.stringify(failure)).not.toContain(SECRET);
+});
+
+test("a recorded selection from another run refuses like a missing one", async () => {
+  const f = await project({ record: false });
+  await saveNativeEnvFingerprint(
+    { projectDir: f.scope.projectDir, owner: "authored", branch: null },
+    createNativeEnvFingerprintEntry({
+      owner: "authored",
+      run: "f".repeat(32),
+      fingerprint: withComposeServiceEnvFingerprints({
+        existing: undefined,
+        services: ["web"],
+        envByService: { web: {} },
+      }),
+      selection: {},
+    })
+  );
+  const error = await nativeAuthoredProjectExec({
+    ...f,
+    service: "web",
+    command: COMMAND,
+    invoke: async () => f.reply,
+  }).catch((caught: unknown) => caught);
+  expect(error).toBeInstanceOf(NativeAuthoredExecSelectionUnknownError);
+});
+
+test("without env layers and without a record the exec is unchanged: no flag and no private input", async () => {
+  const f = await project({ record: false });
+  for (const name of await readdir(f.scope.projectDir)) {
+    if (/^hack\.env\..+\.yaml$/.test(name)) {
+      await rm(join(f.scope.projectDir, name));
+    }
+  }
   await nativeAuthoredProjectExec({
     ...f,
     service: "web",

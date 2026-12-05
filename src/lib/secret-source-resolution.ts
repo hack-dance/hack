@@ -436,6 +436,61 @@ export async function resolveExternalEnvReferences(opts: {
   readonly references: readonly ExternalEnvReference[];
   readonly env?: Readonly<Record<string, string | undefined>>;
 }): Promise<ReadonlyMap<string, string>> {
+  const values = await resolveExternalReferenceValues(opts);
+  return new Map(
+    opts.references.map((entry) => [
+      entry.key,
+      values.get(entry.reference) ?? "",
+    ])
+  );
+}
+
+/**
+ * Values this command has already resolved, by reference text. One command
+ * is one process, so this lives exactly as long as the command: in memory,
+ * never written anywhere, gone when the process ends.
+ */
+const resolvedForThisCommand = new Map<string, string>();
+
+/**
+ * The values this command has resolved so far, by reference text. A command
+ * resolves everything it will deliver in one early step with
+ * {@link resolveExternalEnvValuesOnce}; later steps read them from here and
+ * contact no provider again.
+ */
+export function externalEnvValuesOfThisCommand(): ReadonlyMap<string, string> {
+  return resolvedForThisCommand;
+}
+
+/**
+ * Resolve these references unless this command already has, and keep the
+ * values for the rest of the command. Each distinct reference is read at
+ * most once per command, whichever step asks for it and under whichever
+ * variable names. A failure throws and keeps nothing new.
+ */
+export async function resolveExternalEnvValuesOnce(opts: {
+  readonly projectRoot: string;
+  readonly references: readonly ExternalEnvReference[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): Promise<void> {
+  const wanted = opts.references.filter(
+    (entry) => !resolvedForThisCommand.has(entry.reference)
+  );
+  const values = await resolveExternalReferenceValues({
+    ...opts,
+    references: wanted,
+  });
+  for (const [reference, value] of values) {
+    resolvedForThisCommand.set(reference, value);
+  }
+}
+
+/** As {@link resolveExternalEnvReferences}, but by reference text. */
+async function resolveExternalReferenceValues(opts: {
+  readonly projectRoot: string;
+  readonly references: readonly ExternalEnvReference[];
+  readonly env?: Readonly<Record<string, string | undefined>>;
+}): Promise<ReadonlyMap<string, string>> {
   if (opts.references.length === 0) {
     return new Map();
   }
@@ -494,12 +549,8 @@ export async function resolveExternalEnvReferences(opts: {
         failure: result.failure.code,
       });
     }
-    return new Map(
-      opts.references.map((entry) => [
-        entry.key,
-        result.values.get(entry.reference) ?? "",
-      ])
-    );
+    // A copy: the session clears its own map when it ends.
+    return new Map(result.values);
   } finally {
     session.end();
     process.removeListener("SIGINT", onInterrupt);

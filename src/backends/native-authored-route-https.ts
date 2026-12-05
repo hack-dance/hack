@@ -158,6 +158,19 @@ export function createNativeAuthoredRouteHttps(opts: {
       releasing = true;
       if (lease) {
         await lease.releaseAfterCleanup();
+        // If the shared owner had exited, that release fell back to a
+        // recovery that verifies the run but records nothing for the lease.
+        // Confirm it once more as a native-format caller: after an ordinary
+        // release this finds the owner's record and returns; after an exited
+        // owner it records the settlement, so the runtime's history stops
+        // keeping the run's journal for a lease nobody will settle again.
+        // The lease itself is already released, so a refusal here only costs
+        // that journal its place in the history; it must not fail the stop.
+        await (opts.recoverLease ?? recoverNativeHttpsLease)({
+          runtime: opts.runtime,
+          identity: lease.identity,
+          releasedIsFinal: true,
+        }).catch(() => undefined);
       } else if (intent) {
         await (opts.recoverLease ?? recoverNativeHttpsLease)({
           runtime: opts.runtime,

@@ -67,6 +67,7 @@ function harness(opts: {
   let requested: Record<string, unknown> | undefined;
   const exited = Promise.withResolvers<{ component: string; code: number }>();
   const lease = {
+    identity: identity("f".repeat(32)),
     exited: exited.promise,
     verifyHostname: (hostname: string, path: string) => {
       events.push(`verify ${hostname}${path}`);
@@ -112,6 +113,8 @@ function harness(opts: {
       return lease;
     },
     recoverLease: (request) => {
+      // Every recovery this adapter asks for is a native-format one.
+      expect(request.releasedIsFinal).toBe(true);
       events.push(`recover ${request.identity.leaseId}`);
       return Promise.resolve();
     },
@@ -179,10 +182,10 @@ test("a routed run records its intent, takes the lease, sees the host answer, an
   ]);
   events.length = 0;
   await route.release();
-  expect(events).toEqual(["release", "clear"]);
+  expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);
   // Released once: a second call has nothing to do.
   await route.release();
-  expect(events).toEqual(["release", "clear"]);
+  expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);
 });
 
 test("a redirect or a client error counts as an answer; only 5xx and silence wait", async () => {
@@ -232,7 +235,7 @@ test("a host that never answers fails the start with a closed message and keeps 
   expect(events).not.toContain("release");
   events.length = 0;
   await route.release();
-  expect(events).toEqual(["release", "clear"]);
+  expect(events).toEqual(["release", `recover ${"2".repeat(32)}`, "clear"]);
 });
 
 test("a routed receipt without a selected HTTPS frontend is never reported ready", async () => {
@@ -297,4 +300,41 @@ test("a start releases every lease an earlier owner left recorded, and stops at 
   ).rejects.toThrow("owner refused");
   // The refused record is kept, and the later one is not attempted.
   expect(events).toEqual(["recover a"]);
+});
+
+test("a refused confirmation after a successful release does not fail the stop", async () => {
+  const events: string[] = [];
+  const route = createNativeAuthoredRouteHttps({
+    runtime: { binary: "/fixture/native", home: "/fixture/home" },
+    run: RUN,
+    review: REVIEW,
+    selection: SELECTION,
+    record: () => Promise.resolve(),
+    clear: () => {
+      events.push("clear");
+      return Promise.resolve();
+    },
+    remaining: () => 60_000,
+    sleep: () => Promise.resolve(),
+    acquireLease: async (request) => {
+      await request.onIntent?.(identity(request.lease.attempt));
+      return {
+        identity: identity(request.lease.attempt),
+        exited: new Promise(() => undefined),
+        verifyHostname: () =>
+          Promise.resolve({ statusCode: 200, upstreamVerified: true }),
+        releaseAfterCleanup: () => {
+          events.push("release");
+          return Promise.resolve();
+        },
+      } as unknown as NativeHttpsLease;
+    },
+    recoverLease: () => {
+      events.push("confirm");
+      return Promise.reject(new Error("owner refused"));
+    },
+  });
+  await route.acquire(receipt(true));
+  await route.release();
+  expect(events).toEqual(["release", "confirm", "clear"]);
 });

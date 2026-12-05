@@ -344,7 +344,10 @@ test("Loki follow backend notices an empty tail on stderr and keeps following", 
     })}\n`
   );
   // `--tail` is a selector the follow hint must carry (HACK-1379).
-  const child = spawnLogs(["--tail", "5", "migrate"], { cwd: projectRoot });
+  // Without a terminal, plain `hack logs` no longer follows (HACK-2938).
+  const child = spawnLogs(["--follow", "--tail", "5", "migrate"], {
+    cwd: projectRoot,
+  });
   const stdoutText = new Response(child.stdout).text();
   const reader = child.stderr.getReader();
   const decoder = new TextDecoder();
@@ -588,9 +591,13 @@ for (const format of ["plain", "--pretty", "--json"]) {
     await writeFile(path, "");
     const opened = Promise.withResolvers<void>();
     onTailOpen = opened.resolve;
-    const child = spawnLogs(format === "plain" ? [] : [format], {
-      cwd: projectRoot,
-    });
+    // Without a terminal, plain `hack logs` no longer follows (HACK-2938).
+    const child = spawnLogs(
+      format === "plain" ? ["--follow"] : ["--follow", format],
+      {
+        cwd: projectRoot,
+      }
+    );
     const marker = "host follow after Loki connected";
     let output = "";
     const seen = Promise.withResolvers<void>();

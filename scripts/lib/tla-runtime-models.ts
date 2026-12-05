@@ -3361,6 +3361,49 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // One native-format run with one HTTP route (HACK-2908): the owner
+    // publishes before it reports ready, and the run's cleanup releases the
+    // publication, relay and slot before any container stops; see
+    // tests/models/tla/README.md.
+    name: "native-route-publication",
+    module: "RoutePublication",
+    states: 83,
+    invariant: "NoReadyWithoutRoute",
+    fields: ["unsafeReady = TRUE", "reported = TRUE"],
+    additionalControls: [
+      {
+        name: "stop-before-release",
+        negative: true,
+        invariant: "NoStopBeforeRelease",
+        fields: ['graph = "stopped"', 'cleanup = "stopped"'],
+        workers: 1,
+      },
+      {
+        name: "unbound-exit",
+        negative: true,
+        invariant: "NoUnboundExit",
+        fields: [
+          "earlyExit = TRUE",
+          "proof = FALSE",
+          'cleanup = "released"',
+          'owner = "alive"',
+        ],
+        workers: 1,
+      },
+      {
+        name: "retirement-reachable",
+        negative: true,
+        invariant: "NeverRetired",
+        fields: [
+          'graph = "stopped"',
+          'slot = "free"',
+          'claim = "none"',
+          'child = "reaped"',
+        ],
+      },
+    ],
+  },
+  {
     // Bridge slots shared by two project runs in one running pool (U13): the
     // early free-slot check is advisory, reservation is all or none and takes
     // only free slots; see tests/models/tla/README.md.

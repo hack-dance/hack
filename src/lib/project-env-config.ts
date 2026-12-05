@@ -124,6 +124,7 @@ import {
   parseEnvConfigSelection,
   readProjectDefaultEnvConfig,
 } from "./project.ts";
+import { ProjectEnvValueDecryptError } from "./project-env-decrypt-error.ts";
 import {
   decryptProjectEnvValueV2,
   encryptProjectEnvValueV2,
@@ -542,6 +543,12 @@ export type ProjectEnvResolvedConfig = ProjectEnvResolvedMetadata & {
   readonly serviceEnv: Readonly<
     Record<string, Readonly<Record<string, string>>>
   >;
+  /**
+   * With `encrypted: "omit-without-key"` and no key: the names left
+   * undecrypted in the global and host-global env, which select the engine
+   * and Compose project, sorted. Empty otherwise.
+   */
+  readonly omittedEncrypted: readonly string[];
 };
 
 /** Select names and flags with the same scope refusal as value selection. */
@@ -2008,6 +2015,17 @@ export async function resolveProjectEnvValue(opts: {
   readonly serviceNames: readonly string[];
   readonly scope?: string;
   readonly key: string;
+  /**
+   * Called when the winning entry is an external reference, to get its
+   * value. Only this one key's reference is ever passed, so another
+   * variable's unavailable reference cannot block this read. Without it, a
+   * reference is refused by name.
+   */
+  readonly resolveReference?: (entry: {
+    readonly key: string;
+    readonly provider: string;
+    readonly reference: string;
+  }) => Promise<string>;
 }): Promise<{ readonly value: string | null } | null> {
   const layers = await readProjectEnvLayers(opts);
   if (!layers) {
@@ -2039,12 +2057,17 @@ export async function resolveProjectEnvValue(opts: {
     return { value: null };
   }
   if (isProjectEnvReferenceValue(entry.value)) {
-    throw new ProjectEnvSourceUnavailableError([
-      {
+    const provider = projectEnvReferenceProvider(entry.value);
+    if (!opts.resolveReference) {
+      throw new ProjectEnvSourceUnavailableError([{ key: opts.key, provider }]);
+    }
+    return {
+      value: await opts.resolveReference({
         key: opts.key,
-        provider: projectEnvReferenceProvider(entry.value),
-      },
-    ]);
+        provider,
+        reference: entry.value.ref,
+      }),
+    };
   }
   const keyText = isProjectEnvSecretValue(entry.value)
     ? await resolveProjectEnvKey({
@@ -2066,6 +2089,15 @@ type ProjectEnvResolveOptions = {
   readonly projectDir: string;
   readonly envName?: string | null;
   readonly serviceNames: readonly string[];
+  /**
+   * `"decrypt"` (default) opens every encrypted entry and needs the project
+   * env key when any exists. `"omit-without-key"` (HACK-2939) behaves the
+   * same when a key is found; when none is, encrypted entries are not
+   * decrypted, resolve to {@link OMITTED_ENCRYPTED_PLACEHOLDER}, and the names
+   * omitted from the global and host-global env come back in
+   * `omittedEncrypted`. For commands that pass no value to a new process.
+   */
+  readonly encrypted?: "decrypt" | "omit-without-key";
 };
 
 type ProjectEnvLayers = NonNullable<
@@ -3586,17 +3618,26 @@ export async function resolveProjectEnvConfig(
   const keyText = needsKey
     ? await resolveProjectEnvKey({
         projectRoot: opts.projectRoot,
-        required: true,
+        // "omit-without-key" (HACK-2939) reads a key when there is one and
+        // otherwise leaves encrypted entries undecrypted.
+        required: opts.encrypted !== "omit-without-key",
       })
     : null;
-  const resolveScopes = (scopeNames: readonly string[]) =>
+  const omit = needsKey && keyText === null;
+  const omitted = new Set<string>();
+  const resolveScopes = (
+    scopeNames: readonly string[],
+    selectsTarget = false
+  ) =>
     resolveLayeredProjectEnvValuesForScopes({
       layers: envLayers,
       scopeNames,
       keyText,
       external,
+      omit,
+      omitted: selectsTarget ? omitted : undefined,
     });
-  const globalEnv = resolveScopes(["global"]);
+  const globalEnv = resolveScopes(["global"], true);
   // The bare `host` scope on its own is a description of the overrides, not a
   // delivered map, so a reference in it is left out rather than refused.
   const hostEnv = resolveLayeredProjectEnvValuesForScopes({
@@ -3604,6 +3645,7 @@ export async function resolveProjectEnvConfig(
     scopeNames: projection.hostScopeNames,
     keyText,
     external: "omit",
+    omit,
   });
   const serviceEnv: Record<string, Record<string, string>> = {};
   const hostTargetEnv: Record<string, Record<string, string>> = {};
@@ -3615,7 +3657,7 @@ export async function resolveProjectEnvConfig(
     serviceEnv[serviceName] = resolveScopes(composeScopeNames);
     hostTargetEnv[serviceName] = resolveScopes(hostScopeNames);
   }
-  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames);
+  hostTargetEnv.global = resolveScopes(projection.globalHostScopeNames, true);
   return {
     ...projection.metadata,
     merged,
@@ -3623,6 +3665,7 @@ export async function resolveProjectEnvConfig(
     hostEnv,
     hostTargetEnv,
     serviceEnv,
+    omittedEncrypted: [...omitted].sort(),
   };
 }
 
@@ -3744,11 +3787,23 @@ function mergeProjectEnvConfigLayers(opts: {
  * overlay global value. Each winning entry is opened with the context of the
  * layer and scope it came from.
  */
+/**
+ * What an encrypted value resolves to when it is left undecrypted. Not empty,
+ * so a Compose file's `${NAME:?}` still parses while `down` or `logs` work
+ * without the key; it is never a value any container receives.
+ */
+export const OMITTED_ENCRYPTED_PLACEHOLDER =
+  "hack-encrypted-value-not-decrypted";
+
 function resolveLayeredProjectEnvValuesForScopes(opts: {
   readonly layers: readonly (ProjectEnvConfig | null)[];
   readonly scopeNames: readonly string[];
   readonly keyText: string | null;
   readonly external: ProjectEnvExternalMode;
+  /** Leave encrypted entries undecrypted, as the placeholder. */
+  readonly omit?: boolean;
+  /** Where to record the names left undecrypted, if anywhere. */
+  readonly omitted?: Set<string>;
 }): Record<string, string> {
   const entries = resolveEffectiveStoredEntries(opts);
   const external = externalEntryNames(entries);
@@ -3758,6 +3813,11 @@ function resolveLayeredProjectEnvValuesForScopes(opts: {
   const out: Record<string, string> = {};
   for (const [key, entry] of Object.entries(entries)) {
     if (isProjectEnvReferenceValue(entry.value)) {
+      continue;
+    }
+    if (opts.omit && isProjectEnvSecretValue(entry.value)) {
+      opts.omitted?.add(key);
+      out[key] = OMITTED_ENCRYPTED_PLACEHOLDER;
       continue;
     }
     out[key] = decryptProjectEnvStoredValue({
@@ -3876,7 +3936,7 @@ export class ProjectEnvSourceUnavailableError extends HackCliError {
       .map((entry) => `${entry.key} (${entry.provider})`);
     super({
       code: "E_ENV_SOURCE_UNAVAILABLE",
-      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and this version of Hack does not resolve external references yet. To run now, override each with a local value: hack env set --local <KEY>. Hack read no key and handed no value to any process.`,
+      message: `Cannot supply ${names.length === 1 ? "this env value" : "these env values"}: ${names.join(", ")}. ${names.length === 1 ? "It is an external secret reference" : "They are external secret references"}, and in this version only \`hack env get <KEY>\` resolves one; this command does not yet. To run now, override each with a local value: hack env set --local <KEY> <value>. Hack read no key and handed no value to any process.`,
     });
     this.name = "ProjectEnvSourceUnavailableError";
   }
@@ -4299,7 +4359,17 @@ export type ProjectEnvLayerChange = {
   readonly scope: string;
   readonly key: string;
 } & (
-  | { readonly op: "set"; readonly value: string; readonly secret: boolean }
+  | {
+      readonly op: "set";
+      readonly value: string;
+      readonly secret: boolean;
+      /**
+       * `value` is an external reference to store as `{ ref }`, not a value.
+       * Never together with `secret`: a reference is not encrypted and needs
+       * no key.
+       */
+      readonly reference?: boolean;
+    }
   | { readonly op: "unset" }
 );
 
@@ -4359,6 +4429,45 @@ export async function setProjectEnvValue(
         key: opts.key,
         value: opts.value,
         secret: opts.secret,
+      },
+    ],
+  });
+  return { ...result, scope, local: opts.local === true };
+}
+
+/** Whether `reference` has the stored shape `<provider>:<rest>`. Syntax only. */
+export function isProjectEnvReference(reference: string): boolean {
+  return isProjectEnvReferenceText(reference);
+}
+
+/**
+ * Store an external reference for a variable, replacing whatever the layer
+ * held for it. It checks the stored shape only: no provider is contacted, no
+ * project key is read or created, and the reference is written as given.
+ */
+export async function setProjectEnvReference(
+  opts: ProjectEnvLayerTarget & {
+    readonly scope: string;
+    readonly key: string;
+    readonly reference: string;
+  }
+): Promise<ProjectEnvMutationResult> {
+  if (!isProjectEnvReferenceText(opts.reference)) {
+    throw new ClosedCliError(
+      "Refusing to store this external reference: it must be <provider>:<reference> on one printable line of at most 1,024 bytes. Nothing was written."
+    );
+  }
+  const scope = assertValidProjectEnvScopeName({ scopeName: opts.scope });
+  const result = await mutateProjectEnvLayer({
+    ...opts,
+    changes: [
+      {
+        op: "set",
+        scope,
+        key: opts.key,
+        value: opts.reference,
+        secret: false,
+        reference: true,
       },
     ],
   });
@@ -4591,7 +4700,13 @@ function applyProjectEnvLayerChange(opts: {
 }): boolean {
   const { values, change } = opts;
   const entries = { ...values[change.scope] };
-  if (change.op === "set") {
+  if (change.op === "set" && change.reference === true) {
+    const previous = entries[change.key] ?? null;
+    if (isProjectEnvReferenceValue(previous) && previous.ref === change.value) {
+      return false;
+    }
+    entries[change.key] = { ref: change.value };
+  } else if (change.op === "set") {
     entries[change.key] =
       change.secret && opts.keyText !== null
         ? stableProjectEnvSecretValue({
@@ -5044,7 +5159,7 @@ function projectEnvSetKeyRefusal(
 ): ProjectEnvKeyRefusalError {
   if (reason === "key_env_only") {
     return new ProjectEnvKeyRefusalError(
-      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. Store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry; nothing was written.`
+      `Refusing to store a secret: ${PROJECT_ENV_SECRET_KEY_ENV} is set but no ${PROJECT_ENV_KEY_FILENAME} exists. A new key file would be used instead of that key, so existing secrets would stop decrypting. To use that key for this run, retry with --key-env ${PROJECT_ENV_SECRET_KEY_ENV}; to keep it, store the same key in ${PROJECT_ENV_KEY_FILENAME} (owner-only, untracked) and retry. Nothing was written.`
     );
   }
   return new ProjectEnvKeyRefusalError(
@@ -7385,7 +7500,7 @@ function encryptProjectEnvValue(opts: {
 }
 
 function invalidSecureEnvValueError(): Error {
-  return new Error("Invalid secure env value.");
+  return new ProjectEnvValueDecryptError();
 }
 
 /**

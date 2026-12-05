@@ -155,13 +155,20 @@ fn https_lease_hold(candidate: &Candidate, run: &str) -> Result<LeaseHold, Candi
         else {
             return false;
         };
-        ["complete", "member"].iter().any(|kind| {
+        let record = |kind: &str| {
             storage
                 .join(format!(
                     "previous-boot-shared-owner-{generation}-{id}.{kind}.json"
                 ))
                 .is_file()
-        })
+        };
+        // The archive that selected a lease writes `complete` and only then
+        // retires its admission barrier; until then it may still be resumed,
+        // and a resume proves the run from this journal again.
+        record("member")
+            || (record("complete")
+                && fs::symlink_metadata(storage.join("shared-owner-admission.lock"))
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
     };
     // The strongest hold among the leases naming this run in one owner directory.
     let hold = |owner: &Path, archived: bool| -> Result<LeaseHold, CandidateError> {
@@ -306,6 +313,18 @@ mod lease_tests {
         )
         .unwrap();
         assert!(held(&candidate, &run));
+        // The lease's own complete record settles it only once the archive's
+        // admission barrier is gone.
+        let complete = storage.join(format!(
+            "previous-boot-shared-owner-{generation}-{id}.complete.json"
+        ));
+        let barrier = storage.join("shared-owner-admission.lock");
+        fs::write(&complete, "{}").unwrap();
+        fs::create_dir(&barrier).unwrap();
+        assert!(held(&candidate, &run));
+        fs::remove_dir(&barrier).unwrap();
+        assert!(!held(&candidate, &run));
+        fs::remove_file(&complete).unwrap();
         // Another lease's record does not settle this one.
         fs::write(
             storage.join(format!(

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmod,
   lstat,
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -519,6 +520,27 @@ exit 1
     ).rejects.toThrow();
     await rm(record(kind));
   }
+  // The selecting archive wrote `complete` but still holds its admission
+  // barrier: it is unfinished, so the runtime is asked to resume it.
+  const barrier = join(f.home, "native-https", "shared-owner-admission.lock");
+  await writeFile(record("complete"), JSON.stringify(settled), { mode: 0o600 });
+  await mkdir(barrier, { mode: 0o700 });
+  await expect(
+    recoverNativeHttpsLease({
+      runtime,
+      identity,
+      archivePreviousBoot: true,
+      releasedIsFinal: true,
+    })
+  ).rejects.toThrow();
+  await rm(barrier, { recursive: true });
+  await recoverNativeHttpsLease({
+    runtime,
+    identity,
+    archivePreviousBoot: true,
+    releasedIsFinal: true,
+  });
+  await rm(record("complete"));
   // A record of another run is not this lease's settlement.
   await writeFile(
     record("member"),

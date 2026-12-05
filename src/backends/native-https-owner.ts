@@ -1153,7 +1153,8 @@ async function retireExitedNativeHttpsOwner(opts: {
  * run from its journal, so a caller whose first reply was lost takes the
  * record as final and does not ask for the proof again, which the runtime's
  * bounded history may no longer hold. A record that names another lease or
- * run refuses.
+ * run refuses. A `complete` record counts only once the archive's admission
+ * barrier is gone; a `member` record changed nothing shared and has none.
  */
 async function nativeHttpsLeaseArchiveSettled(
   home: string,
@@ -1187,7 +1188,15 @@ async function nativeHttpsLeaseArchiveSettled(
     ) {
       throw nativeHttpsOwnerRefused();
     }
-    return true;
+    // The archive that selected this lease writes `complete` and only then
+    // retires its admission barrier. While that barrier is still there the
+    // archive is not finished: ask the runtime, which resumes it.
+    return (
+      kind === "member" ||
+      (await nativeHttpsPathAbsent(
+        join(home, "native-https", "shared-owner-admission.lock")
+      ))
+    );
   }
   return false;
 }

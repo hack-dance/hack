@@ -9,5 +9,6 @@
   "repository": "https://github.com/hack-dance/hack",
   "license": "MIT",
   "keywords": ["local-development", "docker", "developer-tools", "agents"],
+  "logo": "assets/logo.svg",
   "skills": "./skills/"
 }

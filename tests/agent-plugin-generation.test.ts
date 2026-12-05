@@ -31,7 +31,14 @@ import {
   pluginBrandMarkCells,
   renderPluginBrandAssets,
 } from "../src/agents/plugin-brand.ts";
+import {
+  PLUGIN_ICON_PNG_PATH,
+  PLUGIN_ICON_PNG_SIZE,
+  renderPluginIconPng,
+} from "../src/agents/plugin-icon-png.ts";
 import { renderHackRemoteSkill } from "../src/agents/remote-bootstrap-skill.ts";
+import { renderPluginSkillOpenAiYamls } from "../src/agents/skill-openai-yaml.ts";
+import type { PluginSkillName } from "../src/agents/skill-references.ts";
 import { isRecord } from "../src/lib/guards.ts";
 import { fixtureChildren } from "./helpers/fixture-children.ts";
 
@@ -80,7 +87,7 @@ async function seedPluginManifests(pluginRoot: string): Promise<void> {
   }
 }
 
-/** Every file under a directory, keyed by its relative path. */
+/** Every file under a directory, keyed by its relative path as base64 bytes. */
 async function snapshotTree(root: string): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   const glob = new Bun.Glob("**/*");
@@ -89,7 +96,9 @@ async function snapshotTree(root: string): Promise<Record<string, string>> {
     dot: true,
     onlyFiles: true,
   })) {
-    files[relative] = await Bun.file(join(root, relative)).text();
+    files[relative] = Buffer.from(
+      await Bun.file(join(root, relative)).arrayBuffer()
+    ).toString("base64");
   }
   return files;
 }
@@ -479,6 +488,13 @@ test("portable presentation preserves prompts and effective OpenAI hooks and app
     mcpServers: "./.mcp.json",
     hooks: "./hooks/hooks.json",
     apps: "./.app.json",
+    requires_local_executor: true,
+    extensions: {
+      "com.openai": {
+        onboardingSkill: "./skills/hack-install/SKILL.md",
+        publication: { release_notes: "Initial release." },
+      },
+    },
     interface: {
       shortDescription: "Run projects with Hack",
       defaultPrompt: prompts,
@@ -489,8 +505,12 @@ test("portable presentation preserves prompts and effective OpenAI hooks and app
   expect(manifest).not.toHaveProperty("interface");
   expect(manifest).not.toHaveProperty("hooks");
   expect(manifest).not.toHaveProperty("apps");
+  expect(manifest).not.toHaveProperty("requires_local_executor");
   expect(manifest.extensions).toEqual({
     "com.openai": {
+      requires_local_executor: true,
+      onboardingSkill: "./skills/hack-install/SKILL.md",
+      publication: { release_notes: "Initial release." },
       hooks: "./hooks/hooks.json",
       apps: "./.app.json",
       interface: {
@@ -787,6 +807,8 @@ test("generated guidance surfaces never pin models, override permissions or run 
     "plugins/hack/.claude-plugin/plugin.json",
     "plugins/hack/.cursor-plugin/plugin.json",
     "plugins/hack/skills/hack-cli/SKILL.md",
+    "plugins/hack/skills/hack-cli/agents/openai.yaml",
+    "plugins/hack/skills/hack-install/agents/openai.yaml",
     ".claude-plugin/marketplace.json",
     ".cursor-plugin/marketplace.json",
     ".agents/plugins/marketplace.json",
@@ -1096,6 +1118,114 @@ test("plugin listing images come from the desktop mark and every OpenAI interfac
       )
     )) {
       expect(await Bun.file(join(root, reference)).exists()).toBe(true);
+    }
+  }
+});
+
+test("plugin manifests carry OpenAI desktop-only metadata, skill openai.yaml, PNG icon, and client fields", async () => {
+  const hackRoot = join(repoRoot, "plugins", HACK_PLUGIN_NAME);
+  const codex = await readJsonObject(
+    join(hackRoot, ".codex-plugin/plugin.json")
+  );
+  const portable = await readJsonObject(join(hackRoot, "plugin.json"));
+  const openai = isRecord(portable.extensions)
+    ? portable.extensions["com.openai"]
+    : undefined;
+  if (!(isRecord(openai) && isRecord(openai.interface))) {
+    throw new Error("Expected extensions.com.openai.interface in plugin.json");
+  }
+
+  // Both Codex overlay and portable plugin.json declare desktop-only skills-only shape.
+  const codexOpenAi = isRecord(codex.extensions)
+    ? codex.extensions["com.openai"]
+    : undefined;
+  expect(codex.requires_local_executor).toBe(true);
+  expect(openai.requires_local_executor).toBe(true);
+  expect(isRecord(codexOpenAi) ? codexOpenAi.onboardingSkill : undefined).toBe(
+    "./skills/hack-install/SKILL.md"
+  );
+  expect(openai.onboardingSkill).toBe("./skills/hack-install/SKILL.md");
+  expect(
+    await Bun.file(
+      join(hackRoot, String(openai.onboardingSkill).replace(/^\.\//, ""))
+    ).exists()
+  ).toBe(true);
+  expect(isRecord(openai.publication)).toBe(true);
+  expect(
+    isRecord(openai.publication) &&
+      typeof openai.publication.release_notes === "string" &&
+      openai.publication.release_notes.length > 0
+  ).toBe(true);
+  expect(Array.isArray(openai.interface.defaultPrompt)).toBe(true);
+  expect(
+    Array.isArray(openai.interface.defaultPrompt)
+      ? openai.interface.defaultPrompt.length
+      : 0
+  ).toBe(3);
+
+  for (const forbidden of ["review", "mcpServers", "hooks", "apps"]) {
+    expect(codex).not.toHaveProperty(forbidden);
+    expect(portable).not.toHaveProperty(forbidden);
+    expect(openai).not.toHaveProperty(forbidden);
+  }
+
+  // Every packaged skill ships agents/openai.yaml matching the renderer.
+  const skillNames = (
+    await readdir(join(hackRoot, "skills"), { withFileTypes: true })
+  )
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name as PluginSkillName)
+    .sort();
+  const expectedYamls = renderPluginSkillOpenAiYamls(skillNames);
+  expect(expectedYamls.size).toBe(10);
+  for (const [relative, content] of expectedYamls) {
+    expect(await Bun.file(join(hackRoot, relative)).text()).toBe(content);
+  }
+
+  // Deterministic 512x512 PNG icon + Claude/Cursor fields + no bin/ or ${VAR} placeholders.
+  const expectedPng = renderPluginIconPng();
+  expect(expectedPng.subarray(0, 8)).toEqual(
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  );
+  const view = new DataView(
+    expectedPng.buffer,
+    expectedPng.byteOffset,
+    expectedPng.byteLength
+  );
+  expect(view.getUint32(16, false)).toBe(PLUGIN_ICON_PNG_SIZE);
+  expect(view.getUint32(20, false)).toBe(PLUGIN_ICON_PNG_SIZE);
+
+  for (const plugin of [HACK_PLUGIN_NAME, HACK_MCP_PLUGIN_NAME]) {
+    const root = join(repoRoot, "plugins", plugin);
+    const pngBytes = new Uint8Array(
+      await Bun.file(join(root, PLUGIN_ICON_PNG_PATH)).arrayBuffer()
+    );
+    expect(pngBytes).toEqual(expectedPng);
+
+    const claude = await readJsonObject(
+      join(root, ".claude-plugin/plugin.json")
+    );
+    expect(typeof claude.displayName).toBe("string");
+    expect(claude.icon).toBe(`./${PLUGIN_ICON_PNG_PATH}`);
+    expect(claude.documentationUrl).toBe("https://hack.foo/docs/v5");
+    expect(claude.engines).toEqual({ "claude-code": ">=2.1.275" });
+
+    const cursor = await readJsonObject(
+      join(root, ".cursor-plugin/plugin.json")
+    );
+    expect(cursor.logo).toBe("assets/logo.svg");
+
+    const topEntries = await readdir(root);
+    expect(topEntries).not.toContain("bin");
+
+    for (const manifestFile of [
+      "plugin.json",
+      ".codex-plugin/plugin.json",
+      ".claude-plugin/plugin.json",
+      ".cursor-plugin/plugin.json",
+    ]) {
+      const raw = await Bun.file(join(root, manifestFile)).text();
+      expect(raw).not.toMatch(/\$\{[A-Z0-9_]+\}/);
     }
   }
 });

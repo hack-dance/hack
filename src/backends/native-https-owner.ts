@@ -1293,11 +1293,24 @@ export async function recoverNativeHttpsLease(opts: {
     ) {
       throw nativeHttpsOwnerRefused();
     }
-    await (opts.verifyReleased ?? verifyNativeHttpsLeaseGraph)(
-      retired.binding,
-      opts.identity,
-      "release"
-    );
+    const verify = opts.verifyReleased ?? verifyNativeHttpsLeaseGraph;
+    try {
+      await verify(retired.binding, opts.identity, "release");
+    } catch (refusal) {
+      // HACK-2966: the owner was retired but this lease was not settled
+      // before its pool boot ended. The ordinary verification needs that
+      // boot running and can never pass again; nothing else settles a lease
+      // of a retired owner (the earlier-boot archive moves a live owner
+      // directory, and this one was already moved aside). A native-format
+      // run is then verified against the current boot instead: its own
+      // journal of the ended boot is `removed` and nothing of it is left.
+      if (opts.releasedIsFinal !== true) {
+        throw refusal;
+      }
+      await verify(retired.binding, opts.identity, "release", undefined, {
+        endedBoot: true,
+      });
+    }
     // A retired owner acknowledges no lease itself. A native-format caller
     // records this verified release as the owner would have, so a retry whose
     // caller never cleared its own record finds it final, and the runtime's

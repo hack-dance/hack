@@ -37,7 +37,22 @@ pub(in crate::provider::graph) fn route_targets(
             pids: BTreeMap::new(),
         }));
     }
-    let (receipt, root) = journal::load(candidate, run, engine.incarnation(), boot)?;
+    let (receipt, root, which) =
+        journal::load_any_boot(candidate, run, engine.incarnation(), boot)?;
+    if which == journal::ReceiptBoot::Ended {
+        // A removed run of an ended boot still answers (HACK-2966): it has no
+        // endpoint, so a release of its shared HTTPS lease in the new boot can
+        // see that it holds no bridge slot. Any other run of another boot is
+        // refused, as before.
+        if receipt.phase != Phase::Removed {
+            return Err(refused());
+        }
+        return Ok(Some(NativeTargets {
+            resources: receipt.resources,
+            endpoints: BTreeMap::new(),
+            pids: BTreeMap::new(),
+        }));
+    }
     let mut targets = NativeTargets {
         resources: receipt.resources.clone(),
         endpoints: BTreeMap::new(),

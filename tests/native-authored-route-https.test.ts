@@ -520,3 +520,37 @@ test("HACK-2962: only the command line asks the start to end the process when it
     "{ exitOnOwnerLost: opts.exitOnOwnerLost }"
   );
 });
+
+test("HACK-2965: a start whose budget is already spent starts no lease work in its sweep", async () => {
+  const events: string[] = [];
+  await expect(
+    releasePendingRouteLeases({
+      runtime: { binary: "/fixture/native", home: "/fixture/home" },
+      remaining: () => {
+        throw new Error("budget spent");
+      },
+      admission: {
+        httpsLease: {
+          record: () => Promise.resolve(),
+          pending: () =>
+            Promise.resolve([
+              {
+                run: "a".repeat(32),
+                identity: { ...identity("3".repeat(32)), run: "a".repeat(32) },
+              },
+            ]),
+          clear: () => Promise.resolve(),
+        },
+      },
+      recover: () => {
+        events.push("recover");
+        return Promise.reject(new Error("unhandled if started"));
+      },
+      forgotten: () => {
+        events.push("forgotten?");
+        return Promise.resolve(false);
+      },
+    })
+  ).rejects.toThrow("budget spent");
+  expect(events).toEqual([]);
+});

@@ -417,11 +417,15 @@ export async function releasePendingRouteLeases(opts: {
     opts.forgotten ?? ((run: string) => runtimeForgotRun(opts.runtime, run));
   // Neither wait outlasts the start's budget or its stop; a spent budget
   // refuses the start at this stage with every record kept.
-  const bounded = <T>(work: Promise<T>) =>
-    boundedLeaseWait({ work, ms: opts.remaining(), signal: opts.signal });
+  // The budget is read before the work starts (HACK-2965): a spent budget
+  // throws here, and must not leave started work whose failure nobody handles.
+  const bounded = <T>(work: () => Promise<T>) => {
+    const ms = opts.remaining();
+    return boundedLeaseWait({ work: work(), ms, signal: opts.signal });
+  };
   for (const { run, identity } of await opts.admission.httpsLease.pending()) {
     try {
-      await bounded(
+      await bounded(() =>
         opts.recover({
           runtime: opts.runtime,
           identity,
@@ -430,7 +434,7 @@ export async function releasePendingRouteLeases(opts: {
         })
       );
     } catch (refusal) {
-      if (opts.signal?.aborted || !(await bounded(forgotten(run)))) {
+      if (opts.signal?.aborted || !(await bounded(() => forgotten(run)))) {
         throw refusal;
       }
       process.stderr.write(`${NATIVE_AUTHORED_LEASE_UNPROVABLE}\n`);

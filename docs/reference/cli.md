@@ -911,7 +911,7 @@ hack logs [service] [options]
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--branch <name>` | Run against a branch-specific instance (compose name + hostnames) |
 | `--expect-compose-project <name>` | Require this exact local Compose project |
-| `--follow, -f` | Follow logs (default for `hack logs`) |
+| `--follow, -f` | Follow logs. Default in a terminal; without a TTY or with --no-interactive, logs print and exit unless --follow is given |
 | `--no-follow` | Print logs and exit (do not follow) |
 | `--tail <n>` | Tail last N log lines (default: 200) |
 | `--pretty` | Pretty-print logs (best-effort JSON parsing + formatting) |
@@ -4017,6 +4017,7 @@ Run a one-off command on the host with the selected Hack env overlay injected. U
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--shell <command>` | Run a shell command string via /bin/sh -lc after env injection so `$VAR` expansion happens inside the child shell |
 | `--timeout <seconds>` | Bound a non-TTY host command; terminate its process group and return 124 on expiry |
@@ -4045,6 +4046,7 @@ Start an interactive host shell with the selected Hack env overlay injected. Use
 | `--project <name>` | Target a registered project by name (from ~/.hack/projects.json) |
 | `--env <name|base|default>` | Select an env overlay by name, or use 'base' or 'default' for base layers only; omitted selection follows the command's documented behavior |
 | `--scope <global|service>` | Resolve values for one env scope while still running the command on the host |
+| `--service <global|service>` | Same as --scope: the name `hack env` commands use |
 | `--target <host|compose>` | Env view for host commands (default: host rewrites container-oriented addresses for local host execution) |
 | `--no-interactive` | Never prompt: apply documented defaults or fail with E_INTERACTIVE_REQUIRED (also via HACK_NO_INTERACTIVE=1) |
 | `--help, -h` | Show help |

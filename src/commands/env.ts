@@ -274,6 +274,33 @@ const optScope = defineOption({
     "Resolve values for one env scope while still running the command on the host",
 } as const);
 
+/**
+ * `host exec` and `host shell` call the env scope `--scope`; every `hack env`
+ * command calls it `--service`. Both names work on the host commands
+ * (HACK-2938), so a command copied from `env exec` runs as typed.
+ */
+const optHostService = defineOption({
+  ...optService,
+  description: "Same as --scope: the name `hack env` commands use",
+} as const);
+
+/** The scope from `--scope` or `--service`; both at once must agree. */
+export function hostScopeName(options: {
+  readonly scope?: string;
+  readonly service?: string;
+}): string | undefined {
+  if (
+    options.scope !== undefined &&
+    options.service !== undefined &&
+    options.scope !== options.service
+  ) {
+    throw new CliUsageError(
+      "--scope and --service name the same env scope; pass one of them."
+    );
+  }
+  return options.scope ?? options.service;
+}
+
 const optTarget = defineOption({
   name: "target",
   type: "string",
@@ -569,6 +596,7 @@ const hostExecSpec = defineCommand({
     optProject,
     optEnv,
     optScope,
+    optHostService,
     optTarget,
     optShellCommand,
     optHostTimeout,
@@ -586,7 +614,7 @@ const hostShellSpec = defineCommand({
   group: "Project",
   description:
     "Start an interactive host shell with the selected Hack env overlay injected. Use --scope when you want service-scoped values without running inside that service container.",
-  options: [optPath, optProject, optEnv, optScope, optTarget],
+  options: [optPath, optProject, optEnv, optScope, optHostService, optTarget],
   positionals: [],
   subcommands: [],
 } as const);
@@ -3104,7 +3132,7 @@ const handleHostExec: CommandHandlerFor<typeof hostExecSpec> = async ({
     pathOpt: args.options.path,
     projectOpt: args.options.project,
     envOpt: args.options.env,
-    scopeName: args.options.scope,
+    scopeName: hostScopeName(args.options),
     targetOpt: args.options.target,
     command: args.positionals.command,
     shellCommandOpt: args.options.shellCommand,
@@ -3122,7 +3150,7 @@ const handleHostShell: CommandHandlerFor<typeof hostShellSpec> = async ({
     pathOpt: args.options.path,
     projectOpt: args.options.project,
     envOpt: args.options.env,
-    scopeName: args.options.scope,
+    scopeName: hostScopeName(args.options),
     targetOpt: args.options.target,
   });
 };

@@ -561,15 +561,26 @@ not qualify a live provider or application log behavior.
 `exec SERVICE -- COMMAND ARG...` sends one command to an already running authored
 service through its authenticated foreground owner. Arguments are literal, including
 empty arguments, spaces and shell characters. `--workdir` selects an absolute guest
-directory; the service's existing environment and user remain in force. Without
+directory; the service's user and authored literals remain in force. Without
 terminal input and output, stdin is closed and no TTY is allocated. Env/profile overrides,
 multiple services and JSON formatting are unsupported. No shell is inserted.
+
+The command gets the same managed env as the service process: env-layer values,
+secrets and `env_ref` remaps for that service, resolved now with the env and
+profile selection the run started with, under the names startup delivers. Another
+service's values are never sent. The values travel only as the request's private
+stdin, through the owner to the service's env launcher, which reads them from that
+exec's own stdin; they never appear in arguments, logs, receipts or errors. A run
+with no recorded selection, or a service without managed values, runs as before.
+If the service started without the env launcher (its env changed after `up`), its
+launcher is from another Hack build, or its owner predates this delivery, the exec
+refuses before it runs and names `hack down`, then `hack up`.
 
 The owner verifies the admitted service, full resource ownership, guest boot, image,
 container start generation and current source/data bindings before each exec
 transport and after completion. The current input and hook permit remain pinned.
 A changed owner, member, source or container restart withholds the result. This does
-not start, restart or recover a project and does not acquire managed values.
+not start, restart or recover a project.
 
 One 30-second observation budget includes identity proofs and the Engine's existing
 single exec create, attached start and completion inspection. Known completion
@@ -587,8 +598,9 @@ installed native exec or live application behavior.
 
 When stdin and stdout are terminals and Hack is in the foreground, `hack exec SERVICE -- /bin/sh` opens a
 TTY session. `HACK_NO_INTERACTIVE=1` selects the finite path instead. The shell is
-explicit: Hack never inserts one. Authored commands inherit the service's startup
-environment. The authenticated owner checks the same service and generation,
+explicit: Hack never inserts one. Authored commands get the service's managed env
+as the finite exec does; the terminal child writes the values to the session's own
+stream before relaying the terminal, so the owner never receives them. The authenticated owner checks the same service and generation,
 creates and starts the exec, then hands its connected Engine stream to the native
 terminal child. The owner remains available for `down` and `restart`; no mutation
 lease is held during the session.

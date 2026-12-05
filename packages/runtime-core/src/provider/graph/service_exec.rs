@@ -376,7 +376,7 @@ fn service_exec_inner(
     })
 }
 
-#[cfg(any(all(target_os = "macos", feature = "environment-launcher"), test))]
+#[cfg(any(target_os = "macos", test))]
 fn require_current_launcher(container: &Value, source: &str) -> Result<(), CandidateError> {
     let mounts = container["HostConfig"]["Mounts"]
         .as_array()
@@ -396,6 +396,69 @@ fn require_current_launcher(container: &Value, source: &str) -> Result<(), Candi
         ));
     }
     Ok(())
+}
+
+/// How a native authored exec receives its fresh values (HACK-2944): a finite
+/// exec on the exec's own stdin, an interactive one on its attached terminal
+/// stream ahead of the terminal relay. Both mirror the Compose-format modes above.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FreshDelivery {
+    Stdin,
+    Terminal,
+}
+
+/// The argv of a native authored exec that receives fresh values for its service
+/// (HACK-2944). The exact inspected container must mount the current verified
+/// launcher; a container started without any launcher started without private
+/// delivery, so the values are new since `up` and only a fresh start applies
+/// them (HACK-2740). Values never enter argv: the launcher reads them from the
+/// exec's private stream.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn fresh_environment_argv(
+    container: &Value,
+    source: &str,
+    argv: &[String],
+    delivery: FreshDelivery,
+) -> Result<Vec<String>, CandidateError> {
+    const LAUNCHER: &str = "/run/hack-environment-launcher";
+    let mounts = container["HostConfig"]["Mounts"]
+        .as_array()
+        .ok_or_else(refused)?;
+    if !mounts.iter().any(|m| m["Target"] == LAUNCHER) {
+        return Err(environment_changed());
+    }
+    require_current_launcher(container, source)?;
+    let mut wrapped = vec![
+        LAUNCHER.to_owned(),
+        match delivery {
+            FreshDelivery::Stdin => "--exec-environment-stdin-v1",
+            FreshDelivery::Terminal => "--exec-environment-tty-v2",
+        }
+        .to_owned(),
+    ];
+    wrapped.extend_from_slice(argv);
+    Ok(wrapped)
+}
+
+/// The one selected service's nonempty fresh values. Another service's values,
+/// more than one service, file members or an empty map refuse (HACK-2944).
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "environment-launcher")),
+    allow(dead_code)
+)]
+pub(super) fn selected_fresh_values<'a>(
+    managed: &'a crate::provider::managed_environment::Managed,
+    service: &str,
+) -> Result<&'a BTreeMap<String, String>, CandidateError> {
+    if managed.values().len() != 1 || !managed.files().is_empty() {
+        return Err(refused());
+    }
+    managed
+        .values()
+        .get(service)
+        .filter(|values| !values.is_empty())
+        .ok_or_else(refused)
 }
 
 /// A peer service's allocation cannot require fresh delivery for this container.
@@ -545,6 +608,90 @@ mod tests {
         let mut writable = valid;
         writable["ReadOnly"] = json!(false);
         assert!(require_current_launcher(&container(json!([writable])), &source).is_err());
+    }
+    #[test]
+    fn native_fresh_exec_wraps_argv_only_behind_the_current_launcher() {
+        // HACK-2944: values reach the launcher on a private stream; argv keeps
+        // the literal command after the fixed mode flag.
+        let source = format!("/storage/hack-environment-launcher/{}", "a".repeat(64));
+        let launcher = json!({"Type":"bind","Target":"/run/hack-environment-launcher","Source":source,"ReadOnly":true});
+        let payload = json!({"Type":"bind","Target":"/run/hack-environment.json","Source":"/run/hack-env-lease-x/values.json","ReadOnly":true});
+        let container = |mounts: Value| json!({"HostConfig":{"Mounts":mounts}});
+        let argv: Vec<String> = vec!["printenv".into(), "$TOKEN; literal".into()];
+        let wrapped = fresh_environment_argv(
+            &container(json!([payload.clone(), launcher.clone()])),
+            &source,
+            &argv,
+            FreshDelivery::Stdin,
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped,
+            [
+                "/run/hack-environment-launcher",
+                "--exec-environment-stdin-v1",
+                "printenv",
+                "$TOKEN; literal"
+            ]
+        );
+        let terminal = fresh_environment_argv(
+            &container(json!([launcher.clone()])),
+            &source,
+            &argv,
+            FreshDelivery::Terminal,
+        )
+        .unwrap();
+        assert_eq!(terminal[1], "--exec-environment-tty-v2");
+        assert_eq!(&terminal[2..], argv.as_slice());
+        // A service started without private delivery: its values are new since up.
+        assert_eq!(
+            fresh_environment_argv(&container(json!([])), &source, &argv, FreshDelivery::Stdin)
+                .unwrap_err()
+                .code,
+            "graph_service_exec_environment_changed"
+        );
+        // An older or writable launcher, or two of them, needs a restart.
+        let mut old = launcher.clone();
+        old["Source"] = json!("/storage/hack-environment-launcher/old");
+        let mut writable = launcher.clone();
+        writable["ReadOnly"] = json!(false);
+        for mounts in [
+            json!([old]),
+            json!([writable]),
+            json!([launcher.clone(), launcher]),
+        ] {
+            assert_eq!(
+                fresh_environment_argv(&container(mounts), &source, &argv, FreshDelivery::Stdin)
+                    .unwrap_err()
+                    .code,
+                "graph_service_exec_launcher"
+            );
+        }
+        assert!(fresh_environment_argv(&json!({}), &source, &argv, FreshDelivery::Stdin).is_err());
+    }
+    #[test]
+    fn native_fresh_values_are_exactly_the_selected_services_nonempty_map() {
+        let decode = |services: Value| {
+            crate::provider::managed_environment::decode_for_test(
+                &serde_json::to_vec(&json!({"version":1,"plan":"a".repeat(64),"run":"b".repeat(32),"lifetime_seconds":60,"services":services})).unwrap(),
+                &"a".repeat(64),
+                &"b".repeat(32),
+            )
+        };
+        let one = decode(json!({"web":{"TOKEN":"synthetic-private-canary"}})).unwrap();
+        assert_eq!(
+            selected_fresh_values(&one, "web").unwrap()["TOKEN"],
+            "synthetic-private-canary"
+        );
+        // Values for another service than the selected one.
+        assert!(selected_fresh_values(&one, "worker").is_err());
+        // More than one service, even when the selected one is among them.
+        let two = decode(json!({"web":{"TOKEN":"a"},"worker":{"OTHER":"b"}})).unwrap();
+        assert!(selected_fresh_values(&two, "web").is_err());
+        // An empty selection carries nothing to deliver.
+        if let Ok(empty) = decode(json!({"web":{}})) {
+            assert!(selected_fresh_values(&empty, "web").is_err());
+        }
     }
     #[test]
     fn managed_exec_reuses_only_exact_readonly_bound_mounts() {

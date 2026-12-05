@@ -222,6 +222,148 @@ fn finite_exec_refuses_changed_member_or_data_before_command_and_withholds_resta
     }
 }
 
+/// HACK-2944: a finite exec with fresh values runs only behind the member's
+/// current launcher, through the private exec, with the values on that exec's
+/// stdin and never in argv. A member started without any launcher, or with an
+/// older one, refuses before the command; without values nothing changes.
+struct Private<'a> {
+    backend: &'a Fake,
+    plain: Cell<usize>,
+    private: Cell<usize>,
+}
+impl Backend for Private<'_> {
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, CandidateError> {
+        self.backend.request(method, path, body)
+    }
+    fn verify_source_until(
+        &self,
+        receipt: &Receipt,
+        deadline: Instant,
+    ) -> Result<(), CandidateError> {
+        self.backend.verify_source_until(receipt, deadline)
+    }
+    fn verify_data(
+        &self,
+        receipt: &Receipt,
+        deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<(), CandidateError> {
+        self.backend.verify_data(receipt, deadline, fresh)
+    }
+    fn exec(
+        &self,
+        _id: &str,
+        _selected: &ExecSelection,
+        _deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        fresh()?;
+        self.plain.set(self.plain.get() + 1);
+        Ok((0, Vec::new(), Vec::new(), Default::default()))
+    }
+    fn exec_private(
+        &self,
+        _id: &str,
+        command: &PrivateCommand<'_>,
+        _deadline: Instant,
+        fresh: &dyn Fn() -> Result<(), CandidateError>,
+    ) -> Result<ExecCompletion, CandidateError> {
+        fresh()?;
+        assert_eq!(
+            command.argv,
+            [
+                "/run/hack-environment-launcher",
+                "--exec-environment-stdin-v1",
+                "tool",
+                "$literal; value",
+                ""
+            ]
+        );
+        assert!(
+            command
+                .argv
+                .iter()
+                .all(|arg| !arg.contains("synthetic-private-canary"))
+        );
+        assert_eq!(command.workdir, Some("/app"));
+        assert_eq!(command.values["TOKEN"], "synthetic-private-canary");
+        assert!(command.values_deadline > Instant::now());
+        self.private.set(self.private.get() + 1);
+        Ok((3, b"out".to_vec(), Vec::new(), Default::default()))
+    }
+}
+#[test]
+fn finite_exec_with_fresh_values_runs_privately_behind_the_current_launcher() {
+    let source = format!("/storage/hack-environment-launcher/{}", "a".repeat(64));
+    let values = BTreeMap::from([("TOKEN".to_owned(), "synthetic-private-canary".to_owned())]);
+    for mode in ["current", "plain", "absent", "old"] {
+        let fixture = Fixture::new(basic());
+        let (graph, mut session) =
+            fixture.session(fixture.prepared(json!({"web":{}}), &BTreeMap::new()));
+        ready(&mut session, &graph);
+        if mode != "absent" {
+            let mut state = session.backend.state.borrow_mut();
+            let value = state.containers.values_mut().next().unwrap();
+            let launcher = if mode == "old" {
+                "/storage/hack-environment-launcher/old".to_owned()
+            } else {
+                source.clone()
+            };
+            value["HostConfig"]["Mounts"] = json!([{"Type":"bind","Target":"/run/hack-environment-launcher","Source":launcher,"ReadOnly":true}]);
+        }
+        let backend = Private {
+            backend: &session.backend,
+            plain: Cell::new(0),
+            private: Cell::new(0),
+        };
+        let fresh = exec::FreshValues {
+            values: &values,
+            deadline: Instant::now() + Duration::from_secs(60),
+            launcher: &source,
+        };
+        let result = exec::execute_with_environment(
+            &backend,
+            session.receipt.clone(),
+            &selected(),
+            Instant::now() + RUN_BUDGET,
+            (mode != "plain").then_some(&fresh),
+        );
+        match mode {
+            "current" => {
+                let result = result.unwrap();
+                assert_eq!(result.exit_code, 3);
+                assert_eq!((backend.plain.get(), backend.private.get()), (0, 1));
+                let reply = serde_json::to_string(&result).unwrap();
+                assert!(!reply.contains("synthetic-private-canary"));
+            }
+            // Without values: the plain exec, as before.
+            "plain" => {
+                assert_eq!(result.unwrap().exit_code, 0);
+                assert_eq!((backend.plain.get(), backend.private.get()), (1, 0));
+            }
+            _ => {
+                let error = result.err().unwrap();
+                assert_eq!(
+                    error.code,
+                    if mode == "absent" {
+                        "graph_service_exec_environment_changed"
+                    } else {
+                        "graph_service_exec_launcher"
+                    },
+                    "{mode}"
+                );
+                assert!(!error.message.contains("synthetic-private-canary"));
+                assert_eq!((backend.plain.get(), backend.private.get()), (0, 0));
+            }
+        }
+    }
+}
+
 /// HACK-2739 and HACK-2742: only the owner's expired lease wait and its own
 /// refused check get pre-effect codes, and those codes pass the requester's
 /// closed reply-code filter unchanged.

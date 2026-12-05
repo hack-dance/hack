@@ -2,10 +2,15 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { NativeAuthoredProjectStartError } from "../src/backends/native-authored-project-start.ts";
+import { errorResultFromUnknown } from "../src/lib/cli-result.ts";
+import { nativeAuthoredStartRefusal } from "../src/lib/native-authored-command.ts";
 import {
   NATIVE_START_SUBSET_CODE,
+  type NativeStartContext,
   nativeAuthoredRoute,
   nativeStartPreview,
+  nativeStartRefusals,
   nativeStartRefusedSettings,
 } from "../src/lib/native-authored-start-admission.ts";
 import { privateCliEnv } from "./helpers/private-cli-env.ts";
@@ -440,4 +445,133 @@ test("HACK-2960, HACK-2963: a served route still needs native HTTPS and a projec
       hostOwner: true,
     })
   ).toBeUndefined();
+});
+
+/**
+ * HACK-2963: with `--json`, a `hack up` the native engine refuses carries its
+ * cause as data. Each case goes the way the start does: the causes from the
+ * plan, the start's error, then the CLI's error envelope.
+ */
+test.each([
+  {
+    name: "a route shape the engine does not serve",
+    plan: () => plan({ routes: ROUTES }),
+    resolution: () => resolution({ branch: "b1" }),
+    context: { https: true, hostOwner: false },
+    unsupported: ["routes"],
+    reasons: [
+      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+    ],
+  },
+  {
+    name: "no native HTTPS on the machine",
+    plan: () => plan({ routes: ROUTES }),
+    resolution: () => resolution(),
+    context: { https: false, hostOwner: false },
+    unsupported: ["routes"],
+    reasons: [
+      "its route needs native HTTPS, which is not configured on this machine",
+    ],
+  },
+  {
+    name: "lifecycle hooks or host processes",
+    plan: () => plan({ routes: ROUTES }),
+    resolution: () => resolution(),
+    context: { https: true, hostOwner: true },
+    unsupported: ["routes"],
+    reasons: [
+      "its route cannot be published yet while the project has lifecycle hooks or host processes",
+    ],
+  },
+  {
+    name: "two causes and a second setting",
+    plan: () => plan({ routes: ROUTES, open: {} }),
+    resolution: () => resolution(),
+    context: { https: false, hostOwner: true },
+    unsupported: ["routes", "open"],
+    reasons: [
+      "its routes are not the one shape the native engine serves yet (one HTTP route on the project hostname, with no alias, oauth, open preference or branch instance)",
+      "it sets open, which the native engine does not support for a native-format project",
+    ],
+  },
+] satisfies readonly {
+  name: string;
+  plan: () => unknown;
+  resolution: () => unknown;
+  context: NativeStartContext;
+  unsupported: readonly string[];
+  reasons: readonly string[];
+}[])("HACK-2963: hack up --json names the cause of a subset refusal as data: $name", (selected) => {
+  const refusals = nativeStartRefusals(
+    selected.plan(),
+    selected.resolution(),
+    selected.context
+  );
+  const envelope = errorResultFromUnknown({
+    error: nativeAuthoredStartRefusal(
+      new NativeAuthoredProjectStartError({
+        outcome: "not-started",
+        canceled: false,
+        stage: "native-plan",
+        nativeCode: NATIVE_START_SUBSET_CODE,
+        subsetRefusals: refusals,
+      })
+    ),
+  });
+  // What the CLI prints is JSON: read it back as a reader would.
+  const printed: unknown = JSON.parse(JSON.stringify(envelope));
+  expect(printed).toMatchObject({
+    ok: false,
+    error: {
+      code: "E_NATIVE_PROJECT_UNSUPPORTED",
+      detail: {
+        outcome: "not-started",
+        stage: "native-plan",
+        nativeCode: "native_graph_subset",
+        unsupported: selected.unsupported,
+        reasons: selected.reasons,
+      },
+    },
+  });
+  // The same list `config validate --json` gives in `native_start`.
+  expect(selected.unsupported).toEqual([
+    ...(nativeStartPreview(
+      selected.plan(),
+      selected.resolution(),
+      selected.context
+    )?.unsupported ?? []),
+  ]);
+  // The message still says it in words, one sentence per cause.
+  for (const reason of selected.reasons) {
+    expect(envelope.error.message).toContain(reason);
+  }
+});
+
+test("HACK-2963: a start refusal with no cause named here carries neither member", () => {
+  for (const error of [
+    // A subset refusal this frontend cannot explain (an image, a mount).
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: NATIVE_START_SUBSET_CODE,
+      subsetRefusals: [],
+    }),
+    // Another refusal never takes the causes worked out for a subset one.
+    new NativeAuthoredProjectStartError({
+      outcome: "not-started",
+      canceled: false,
+      stage: "native-plan",
+      nativeCode: "native_graph_admission",
+      subsetRefusals: nativeStartRefusals(
+        plan({ routes: ROUTES }),
+        resolution(),
+        { https: false }
+      ),
+    }),
+  ]) {
+    const detail = nativeAuthoredStartRefusal(error).detail;
+    expect(detail).not.toHaveProperty("unsupported");
+    expect(detail).not.toHaveProperty("reasons");
+  }
 });

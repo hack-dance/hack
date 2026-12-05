@@ -64,10 +64,11 @@ impl ConfigPane {
         {
             return Readiness::Clean;
         }
-        let busy = self.load_task.is_some()
-            || self.check_task.is_some()
-            || self.source_task.is_some()
-            || matches!(self.cli, CliState::Checking);
+        // A finished check keeps its task handle; only one that hasn't
+        // answered yet (debouncing or running) is pending.
+        let checking = matches!(self.cli, CliState::Checking)
+            || (self.check_task.is_some() && matches!(self.cli, CliState::Idle));
+        let busy = self.load_task.is_some() || self.source_task.is_some() || checking;
         if self.file != file || self.load != Load::Ready {
             return if busy || self.load == Load::Loading {
                 Readiness::Waiting
@@ -142,6 +143,12 @@ impl HackApp {
             Next::Go(Intent::CloseWindow) => true,
             Next::Go(Intent::Quit) => {
                 self.leave(Intent::Quit, window, cx);
+                false
+            }
+            Next::Ask => {
+                // Keyboard-modal too: focus leaves the editor for the prompt.
+                window.focus(&self.quit_focus, cx);
+                cx.notify();
                 false
             }
             _ => {
@@ -257,6 +264,13 @@ impl HackApp {
                 // the one this draft belongs to.
                 if self.config.selection.root != selection.root {
                     self.select_config_target(selection, cx);
+                } else if self.config.viewing.is_some() || self.config.file != file {
+                    // A file opened read-only from Files is on screen: go
+                    // back to the config the draft belongs to.
+                    self.config.viewing = None;
+                    self.config.viewing_reads = None;
+                    self.config.editor = None;
+                    self.open_config(cx);
                 }
             }
             // Not known: Save all can't show it, so it stops there.
@@ -339,6 +353,21 @@ impl HackApp {
             });
         let card = div()
             .id("quit-prompt")
+            .track_focus(&self.quit_focus)
+            .key_context("QuitPrompt")
+            // Escape is Cancel; no other key reaches the app behind it.
+            .on_key_down(
+                cx.listener(move |app, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        if busy {
+                            app.quit_stop(cx);
+                        } else {
+                            app.quit_cancel(cx);
+                        }
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .w(PROMPT_W)
             .p(space::S7)
             .rounded(px(8.))
@@ -477,6 +506,28 @@ mod tests {
             result: hack_desktop_core::config_edit::validate::CliCheck::Valid,
         };
         assert_eq!(pane.quit_readiness(&path()), Readiness::Ready);
+    }
+
+    /// A check that answered with problems keeps its task handle; Save all
+    /// stops at once instead of waiting it out.
+    #[test]
+    fn a_finished_check_with_problems_blocks_at_once() {
+        let mut pane = pane(NATIVE);
+        pane.buffer_mut()
+            .unwrap()
+            .set_text(&NATIVE.replace("acme-web", "acme"));
+        pane.refresh_issues();
+        pane.check_task = Some(gpui_kit::Task::ready(()));
+        assert_eq!(
+            pane.quit_readiness(&path()),
+            Readiness::Waiting,
+            "not answered yet"
+        );
+        pane.cli = CliState::Checked {
+            at: std::time::SystemTime::now(),
+            result: hack_desktop_core::config_edit::validate::CliCheck::Problems(Vec::new()),
+        };
+        assert_ne!(pane.quit_readiness(&path()), Readiness::Waiting);
     }
 
     #[test]
@@ -629,6 +680,41 @@ mod tests {
             });
             std::fs::remove_dir_all(root).unwrap();
             std::fs::remove_dir_all(other).unwrap();
+        }
+
+        /// A Compose file opened read-only from Files is on screen: Save all
+        /// goes back to the draft's config instead of stopping.
+        #[test]
+        fn save_all_leaves_a_viewed_file_for_the_draft() {
+            let root = checkout();
+            let (mut cx, _handle, app) = open(&root, false);
+            cx.update(|cx| {
+                app.update(cx, |app, cx| {
+                    let compose = root.join(".hack/docker-compose.yml");
+                    app.config.viewing = Some(compose.clone());
+                    app.config.file = compose;
+                    app.show_draft(&config_path(&root), cx);
+                    assert!(app.config.viewing.is_none());
+                });
+            });
+            std::fs::remove_dir_all(root).unwrap();
+        }
+
+        /// The prompt takes keyboard focus, so typing can't reach the draft.
+        #[test]
+        fn the_prompt_takes_keyboard_focus() {
+            let root = checkout();
+            let (mut cx, handle, app) = open(&root, false);
+            assert!(!close(&mut cx, handle, &app));
+            let focused = cx
+                .update_window(handle, |_, window, cx| {
+                    use gpui_kit::test::TestWindowExt as _;
+                    window.render_frame(cx);
+                    app.read(cx).quit_focus.is_focused(window)
+                })
+                .unwrap();
+            assert!(focused);
+            std::fs::remove_dir_all(root).unwrap();
         }
 
         #[test]

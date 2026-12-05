@@ -152,6 +152,8 @@ pub struct HackApp {
     /// Discard chose to close the window: the close hook lets it go.
     pub(crate) quit_close_allowed: bool,
     pub(crate) quit_task: Option<Task<()>>,
+    /// The quit prompt takes keyboard focus while it is open.
+    pub(crate) quit_focus: gpui_kit::FocusHandle,
     /// Which pane and instance each Config draft belongs to (`None`: the
     /// global file), so Save all can show it again.
     pub(crate) draft_owners:
@@ -309,6 +311,7 @@ impl HackApp {
             quit: Default::default(),
             quit_close_allowed: false,
             quit_task: None,
+            quit_focus: cx.focus_handle(),
             draft_owners: Default::default(),
             resource_inventory: Default::default(),
             sidebar_menu: None,
@@ -2401,6 +2404,10 @@ impl Render for HackApp {
             .id("hack-window")
             .key_context("HackWindow")
             .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                // The quit prompt keeps focus until it closes.
+                if this.quit.is_active() {
+                    return;
+                }
                 this.search.update(cx, |s, cx| s.focus(window, cx));
             }))
             .on_action(cx.listener(|this, _: &QuitApp, window, cx| {

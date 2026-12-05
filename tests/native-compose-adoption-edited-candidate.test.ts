@@ -10,6 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
+import { configAdoptCommand } from "../src/commands/config-adopt.ts";
 import { HackCliError } from "../src/lib/cli-result.ts";
 import { tryLegacyComposeAdoptedCommand } from "../src/lib/native-compose-adoption-command.ts";
 import { LegacyComposeAdoptedGenerationError } from "../src/lib/native-compose-adoption-generation.ts";
@@ -39,7 +40,7 @@ const {
 } = context;
 
 const EDITED_MESSAGE =
-  "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back, or hack config adopt --finish to make it an ordinary native-format project.";
+  "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back; it keeps your edited file in Hack's adoption archive and prints its path.";
 
 function activePath() {
   return join(context.projectRoot, ".hack/hack.project.json");
@@ -217,6 +218,24 @@ for (const how of ["in-place", "rename-over"] as const) {
     }
   });
 }
+
+// HACK-2905: the refusal must name only options `hack config adopt` has.
+test("the edited-candidate refusal names only existing hack config adopt options", async () => {
+  const message = new LegacyComposeAdoptedGenerationError(
+    "E_LEGACY_ADOPTION_EDITED"
+  ).message;
+  expect(message).toBe(EDITED_MESSAGE);
+  const named = [...message.matchAll(/hack config adopt((?: --[a-z-]+)+)/g)]
+    .flatMap((match) => (match[1] ?? "").trim().split(" "))
+    .filter((flag) => flag.length > 0);
+  expect(named).toContain("--rollback");
+  const known = new Set<string>(
+    configAdoptCommand.options.map((option) => option.long)
+  );
+  for (const flag of named) {
+    expect(known.has(flag)).toBe(true);
+  }
+});
 
 test("CLI rollback of an edited candidate names the archive path, never its contents", async () => {
   const original = await originalSnapshots();

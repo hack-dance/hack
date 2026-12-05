@@ -248,10 +248,10 @@ export class LegacyComposeAdoptedGenerationError extends Error {
         E_LEGACY_ADOPTION_LITERAL_ENV:
           "Legacy adoption refused: this generation is bound to a .hack/.internal/compose.env.override.yml that holds literal env values written by an earlier Hack version, and publishing it would keep them on disk. Run 'hack config adopt --recover --rollback' to release it. Values omitted.",
         // The active .hack/hack.project.json bytes differ from the published
-        // candidate (HACK-2905). `--finish` arrives in HACK-2905 PR 2; the
-        // sentence names it now as the lead approved.
+        // candidate (HACK-2905). It names only what works today; the
+        // `--finish` change adds its own way out to this sentence.
         E_LEGACY_ADOPTION_EDITED:
-          "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back, or hack config adopt --finish to make it an ordinary native-format project.",
+          "This project was converted with hack config adopt and its file changed. Run hack config adopt --rollback to go back; it keeps your edited file in Hack's adoption archive and prints its path.",
       }[code]
     );
     this.name = "LegacyComposeAdoptedGenerationError";

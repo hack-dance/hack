@@ -202,7 +202,7 @@ fn frame(
 fn expiry_seconds(remaining: Duration) -> u64 {
     remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
 }
-fn deliver(
+pub(super) fn deliver(
     stream: &mut UnixStream,
     deadline: Instant,
     values: &BTreeMap<String, String>,
@@ -301,7 +301,7 @@ const INSPECT_GRACE: Duration = Duration::from_secs(5);
 /// for `idle_grace`, or keeps going past `ceiling`, is uncertain. Retained output is the
 /// streaming capture's first 1 MiB of each stream; the rest is read and counted
 /// (HACK-2759: a 4 MiB bound on the raw stream failed a larger output as uncertain).
-fn read_capture(
+pub(super) fn read_capture(
     stream: &UnixStream,
     deadline: Instant,
 ) -> Result<super::service_exec::Capture, CandidateError> {

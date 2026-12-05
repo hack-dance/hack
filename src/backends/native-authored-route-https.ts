@@ -1,0 +1,151 @@
+import { randomBytes } from "node:crypto";
+import type {
+  NativeAuthoredReceipt,
+  NativeAuthoredReview,
+} from "./native-authored-graph-protocol.ts";
+import {
+  acquireNativeHttpsLease,
+  type NativeHttpsLease,
+  type NativeHttpsLeaseIdentity,
+  recoverNativeHttpsLease,
+} from "./native-https-owner.ts";
+import type { NativeRuntimeSelection } from "./native-runtime-client.ts";
+
+/** The native HTTPS frontend a routed native-format project is served through. */
+export type NativeAuthoredHttpsSelection = {
+  readonly caddyBinary: string;
+  readonly caddySha256: string;
+  readonly httpsPort: number;
+};
+
+/** How long a published route may take to answer through the HTTPS frontend. */
+const ROUTE_ANSWER_BUDGET_MS = 30_000;
+const ROUTE_ANSWER_POLL_MS = 250;
+
+function refused(): Error {
+  return new Error(
+    "Native route HTTPS is unavailable or its host did not answer; values omitted."
+  );
+}
+
+/**
+ * The shared HTTPS lease of a native-format run with one published route
+ * (HACK-2908). The run's graph owner publishes the route before it reports
+ * ready; this frontend then takes the lease, so the shared Caddy serves the
+ * host, and waits until the host answers before the project is reported ready.
+ *
+ * The lease identity is recorded (`record`) before the lease request can be
+ * delivered and cleared (`clear`) only after its release is confirmed. A
+ * frontend that dies in between leaves that record for `hack down`, which
+ * releases the lease by identity once the run is proven removed.
+ */
+export type NativeAuthoredRouteHttps = {
+  /**
+   * Called with the runtime's ready receipt, before the frontend publishes
+   * ready. A run without a route takes no lease.
+   */
+  readonly acquire: (receipt: NativeAuthoredReceipt) => Promise<void>;
+  /**
+   * Called once the run is confirmed removed: releases the lease, or recovers
+   * an intent whose acquisition never completed, then clears the record. A
+   * run that never reached `acquire` is a no-op.
+   */
+  readonly release: () => Promise<void>;
+};
+
+/** The one routed service of a receipt, if any. */
+export function nativeAuthoredReceiptRoute(
+  receipt: NativeAuthoredReceipt
+): { readonly hostnames: readonly string[] } | undefined {
+  return Object.values(receipt.resources).find((resource) => resource.routing)
+    ?.routing;
+}
+
+export function createNativeAuthoredRouteHttps(opts: {
+  readonly runtime: NativeRuntimeSelection;
+  readonly run: string;
+  readonly review: NativeAuthoredReview;
+  readonly selection: NativeAuthoredHttpsSelection | undefined;
+  readonly record: (identity: NativeHttpsLeaseIdentity) => Promise<void>;
+  readonly clear: () => Promise<void>;
+  /** Milliseconds left of the start's own budget; throws once it is spent. */
+  readonly remaining: () => number;
+  /** Test seams; production uses the shared owner. */
+  readonly acquireLease?: typeof acquireNativeHttpsLease;
+  readonly recoverLease?: typeof recoverNativeHttpsLease;
+  readonly sleep?: (ms: number) => Promise<void>;
+}): NativeAuthoredRouteHttps {
+  let lease: NativeHttpsLease | undefined;
+  let intent: NativeHttpsLeaseIdentity | undefined;
+  const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
+
+  /** Any HTTP answer below 500 proves Caddy, the publisher and the service. */
+  const answers = async (held: NativeHttpsLease, hostname: string) => {
+    const deadline =
+      performance.now() + Math.min(opts.remaining(), ROUTE_ANSWER_BUDGET_MS);
+    while (true) {
+      const response = await held
+        .verifyHostname(hostname, "/")
+        .catch(() => undefined);
+      if (
+        response &&
+        Number.isInteger(response.statusCode) &&
+        response.statusCode < 500
+      ) {
+        return;
+      }
+      opts.remaining();
+      if (performance.now() >= deadline) {
+        throw refused();
+      }
+      await sleep(ROUTE_ANSWER_POLL_MS);
+    }
+  };
+
+  return {
+    acquire: async (receipt) => {
+      const route = nativeAuthoredReceiptRoute(receipt);
+      if (!route) {
+        return;
+      }
+      // The source asked the owner to publish only with a selection; a routed
+      // receipt without one cannot be served and must not be reported ready.
+      if (!opts.selection || lease || intent) {
+        throw refused();
+      }
+      lease = await (opts.acquireLease ?? acquireNativeHttpsLease)({
+        runtime: opts.runtime,
+        ...opts.selection,
+        pool: { owner: receipt.owner, bootId: receipt.boot },
+        lease: {
+          run: opts.run,
+          attempt: randomBytes(16).toString("hex"),
+          namespace: opts.review.provenance.namespace,
+          planId: opts.review.review_id,
+        },
+        onIntent: async (identity) => {
+          intent = identity;
+          await opts.record(identity);
+        },
+      });
+      for (const hostname of route.hostnames) {
+        await answers(lease, hostname);
+      }
+    },
+    release: async () => {
+      if (lease) {
+        await lease.releaseAfterCleanup();
+      } else if (intent) {
+        await (opts.recoverLease ?? recoverNativeHttpsLease)({
+          runtime: opts.runtime,
+          identity: intent,
+        });
+      } else {
+        return;
+      }
+      lease = undefined;
+      intent = undefined;
+      await opts.clear();
+    },
+  };
+}

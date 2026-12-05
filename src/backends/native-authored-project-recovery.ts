@@ -59,6 +59,7 @@ import {
   NativeAuthoredStopOwnerStillStoppingError,
   NativeAuthoredTakeoverRequiredError,
 } from "./native-authored-stop-errors.ts";
+import { recoverNativeHttpsLease } from "./native-https-owner.ts";
 import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -856,6 +857,8 @@ type RecoveryOptions = {
    * with `NativeAuthoredTakeoverRequiredError`.
    */
   readonly takeover?: NativeAuthoredStopTakeover;
+  /** Test seam for releasing the lost run's HTTPS lease; production passes none. */
+  readonly recoverHttps?: typeof recoverNativeHttpsLease;
 };
 
 /**
@@ -1915,6 +1918,18 @@ async function recoverUsing(
             await store.retireHooks(selected.run);
             await retireLiveStop(store, retirement, remaining);
             await retireFiles(store, retirement);
+            // HACK-2908: the lost run's route held a shared HTTPS lease. The
+            // run is proven removed, so release it by its recorded identity
+            // before the frontend's records are retired; a refused release
+            // keeps the record and this recovery resumes here.
+            const httpsLease = await store.httpsLease.read(selected.run);
+            if (httpsLease) {
+              await (opts.recoverHttps ?? recoverNativeHttpsLease)({
+                runtime,
+                identity: httpsLease,
+              });
+              await store.httpsLease.remove(selected.run);
+            }
             await retireAdmission(store, retirement, lease, held);
             const removed = await inspect();
             await bindings(store, saved.record, remaining, held);

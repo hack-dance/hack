@@ -5,6 +5,7 @@ import {
   withComposeServiceEnvFingerprints,
 } from "../lib/compose-env-fingerprint.ts";
 import { deepFreeze } from "../lib/guards.ts";
+import { nativeAuthoredRoute } from "../lib/native-authored-start-admission.ts";
 import { assertCompiledNativeStartTimeout } from "../lib/native-authored-start-timeout.ts";
 import { NativeComposeHostHookError } from "../lib/native-compose-host-contract.ts";
 import {
@@ -58,6 +59,11 @@ import {
   type NativeAuthoredProjectSource,
   withNativeAuthoredProjectAdmission,
 } from "./native-authored-project-run.ts";
+import {
+  createNativeAuthoredRouteHttps,
+  type NativeAuthoredHttpsSelection,
+  type NativeAuthoredRouteHttps,
+} from "./native-authored-route-https.ts";
 import {
   type NativeAuthoredStorageTool,
   nativeAuthoredStorageToolRequired,
@@ -278,7 +284,49 @@ type Options = {
    * tests observe it. Never returns normally.
    */
   readonly exitOnPoolEnd?: () => Promise<never>;
+  /**
+   * The native HTTPS frontend this machine selected (HACK-2908). With it, a
+   * project whose one route has the served shape asks the runtime's owner to
+   * publish that route, and this frontend takes the shared HTTPS lease for
+   * it. Without it, a routed project is refused by the runtime as before.
+   */
+  readonly https?: NativeAuthoredHttpsSelection;
+  /** Test seams for the shared HTTPS owner; production passes none. */
+  readonly routeHttps?: Pick<
+    Parameters<typeof createNativeAuthoredRouteHttps>[0],
+    "acquireLease" | "recoverLease" | "sleep"
+  >;
 };
+
+/**
+ * What the graph source says about the project's route: the owner publishes
+ * it only when the machine selected native HTTPS, the project has no hooks
+ * (a hook source cannot carry it yet), and the route has the served shape.
+ * The machine's routing domain travels with it, so the runtime's own review
+ * resolves the hostname this frontend resolved.
+ */
+function routeSource(
+  inputs: Inputs,
+  options: Options,
+  hooked: boolean
+): { readonly publishRoute?: true; readonly globalDomain?: string } {
+  if (
+    hooked ||
+    options.https === undefined ||
+    nativeAuthoredRoute({
+      plan: inputs.result.plan,
+      resolution: inputs.result.routing_resolution,
+    }) === undefined
+  ) {
+    return {};
+  }
+  return {
+    publishRoute: true,
+    ...(inputs.globalDomain === undefined
+      ? {}
+      : { globalDomain: inputs.globalDomain }),
+  };
+}
 
 /** The graph owner's exit codes that mean its pool boot ended under the run. */
 const POOL_ENDED_CODES = new Set([
@@ -728,6 +776,8 @@ async function runPreparedLifecycle(ctx: {
   readonly nativeCode: (
     diagnostic: Pick<NativeExitDiagnostic, "nativeCode" | "nativeCauseCode">
   ) => void;
+  /** The shared HTTPS lease of the run's one route, when it has one. */
+  readonly routeHttps: NativeAuthoredRouteHttps;
 }): Promise<number> {
   const review = ctx.review;
   let downBefore = false;
@@ -807,8 +857,11 @@ async function runPreparedLifecycle(ctx: {
         ctx.admitted.observed = receipt;
         return undefined;
       },
-      onReady: (receipt, assertRunning, refreshRunning, publishReady) =>
-        publishAuthoredReady(
+      onReady: async (receipt, assertRunning, refreshRunning, publishReady) => {
+        // HACK-2908: the owner has published the route. Take the shared HTTPS
+        // lease and see the host answer before the project is reported ready.
+        await ctx.routeHttps.acquire(receipt);
+        await publishAuthoredReady(
           {
             run: ctx.options.run,
             recordInventoryOwner: () =>
@@ -845,7 +898,8 @@ async function runPreparedLifecycle(ctx: {
           assertRunning,
           refreshRunning,
           publishReady
-        ),
+        );
+      },
     });
   } catch (error) {
     failure = error;
@@ -918,7 +972,15 @@ async function runPreparedLifecycle(ctx: {
     ctx.hookRetired();
   }
   try {
-    await retireAttempt({ ...retirement, beforeRetire: liveStop?.retire });
+    await retireAttempt({
+      ...retirement,
+      // The run is confirmed removed: release the route's HTTPS lease first,
+      // so a refused release keeps every record for `hack down` to finish.
+      beforeRetire: async (cleaned) => {
+        await ctx.routeHttps.release();
+        await liveStop?.retire(cleaned);
+      },
+    });
   } catch (refusal) {
     if (
       ctx.hookOwner !== undefined ||
@@ -1271,6 +1333,7 @@ export async function serveNativeAuthoredProject(
             metadata: inputs.metadata,
             profiles: opts.profiles,
             overlay: opts.overlay,
+            ...routeSource(inputs, opts, hookOwner !== undefined),
             hookPermit: await hookOwner?.permit({
               role: "preflight",
               semanticHash: inputs.result.semantic_hash,
@@ -1414,6 +1477,17 @@ export async function serveNativeAuthoredProject(
               nativeCode = value.nativeCode;
               nativeCauseCode = value.nativeCauseCode;
             },
+            routeHttps: createNativeAuthoredRouteHttps({
+              runtime: opts.runtime,
+              run: opts.run,
+              review,
+              selection: opts.https,
+              record: (identity) =>
+                admission.httpsLease.record(opts.run, identity),
+              clear: () => admission.httpsLease.clear(opts.run),
+              remaining,
+              ...opts.routeHttps,
+            }),
           });
           return { ok: true as const, code };
         } catch (error) {

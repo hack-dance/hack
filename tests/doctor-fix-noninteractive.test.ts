@@ -592,6 +592,40 @@ test("doctor --fix removes a literal Compose env override and keeps a reference-
   // Two full doctor --fix runs; the default 5 s budget is too tight on CI.
 }, 30_000);
 
+test("doctor --fix removes a literal Compose env override from a native-format project and leaves its file alone (HACK-2923)", async () => {
+  const projectRoot = await createProjectWithStaleDaemonPid();
+  // The same checkout as native-format: its own file, no Compose inputs.
+  await rm(resolve(projectRoot, ".hack", "docker-compose.yml"));
+  const nativeFile = resolve(projectRoot, ".hack", "hack.config.json");
+  const native = JSON.stringify({
+    schema_version: 1,
+    name: "native-fix",
+    services: { api: { image: `sha256:${"a".repeat(64)}` } },
+  });
+  await writeFile(nativeFile, native);
+  const internal = resolve(projectRoot, ".hack", ".internal");
+  const path = resolve(internal, "compose.env.override.yml");
+  await mkdir(internal, { recursive: true });
+  await writeFile(
+    path,
+    renderManagedComposeEnvOverride({
+      targetServices: ["api"],
+      globalEnv: {},
+      serviceEnv: { api: { TOKEN: "native-fix-canary" } },
+    }) ?? "",
+    { mode: 0o600 }
+  );
+  const { runCli } = await import("../src/cli/run.ts");
+  expect(
+    await runCli(["doctor", "--fix", "--no-interactive", "--path", projectRoot])
+  ).toBe(0);
+  expect(await lstat(path).catch(() => null)).toBeNull();
+  expect(noteCalls.join("\n")).toContain(
+    "Removed .hack/.internal/compose.env.override.yml (values omitted)."
+  );
+  expect(await readFile(nativeFile, "utf8")).toBe(native);
+}, 30_000);
+
 test("doctor --fix leaves a file behind a symlinked .hack/.internal untouched (HACK-1316)", async () => {
   const projectRoot = await createProjectWithStaleDaemonPid();
   if (!tempDir) {

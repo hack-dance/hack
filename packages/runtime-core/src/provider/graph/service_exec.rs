@@ -376,7 +376,13 @@ fn service_exec_inner(
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    all(
+        target_os = "macos",
+        any(feature = "environment-launcher", feature = "native-config-plan")
+    ),
+    test
+))]
 fn require_current_launcher(container: &Value, source: &str) -> Result<(), CandidateError> {
     let mounts = container["HostConfig"]["Mounts"]
         .as_array()
@@ -401,7 +407,7 @@ fn require_current_launcher(container: &Value, source: &str) -> Result<(), Candi
 /// How a native authored exec receives its fresh values (HACK-2944): a finite
 /// exec on the exec's own stdin, an interactive one on its attached terminal
 /// stream ahead of the terminal relay. Both mirror the Compose-format modes above.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum FreshDelivery {
     Stdin,
@@ -414,7 +420,7 @@ pub(super) enum FreshDelivery {
 /// delivery, so the values are new since `up` and only a fresh start applies
 /// them (HACK-2740). Values never enter argv: the launcher reads them from the
 /// exec's private stream.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
 pub(super) fn fresh_environment_argv(
     container: &Value,
     source: &str,

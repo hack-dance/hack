@@ -746,17 +746,20 @@ test(
 );
 
 test(
-  "env exec refuses a reference by name, starts nothing and runs no command",
+  "env exec runs no command when its reference cannot be supplied",
   async () => {
     const project = await createProject({
       global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
     });
     const ran = resolve(project.root, "command-ran");
 
-    // `env get` of a reference resolves it; tests/env-external-ref-cli.test.ts
-    // covers that. A plain value next to a reference still reads directly.
+    // `env get` and `env exec` resolve references;
+    // tests/env-external-ref-cli.test.ts covers the working cases. Here the
+    // fake provider always fails. A plain value next to a reference still
+    // reads directly, with no provider.
     const plain = await runHack(project, ["env", "get", "PLAIN"]);
     expect(plain).toMatchObject({ exitCode: 0, stdout: "plain" });
+    expect(await providerStarted(project)).toBe(false);
 
     const executed = await runHack(project, [
       "env",
@@ -767,11 +770,14 @@ test(
       `echo ran > "${ran}"`,
     ]);
     expect(executed.exitCode).not.toBe(0);
-    expect(`${executed.stdout}${executed.stderr}`).toContain("API_TOKEN (op)");
-    expect(`${executed.stdout}${executed.stderr}`).not.toContain(VAULT_WORD);
+    const output = `${executed.stdout}${executed.stderr}`;
+    expect(output).toContain("E_ENV_SOURCE_UNAVAILABLE");
+    expect(output).toContain("API_TOKEN");
+    expect(output).not.toContain(VAULT_WORD);
     expect(await Bun.file(ran).exists()).toBe(false);
 
-    expect(await providerStarted(project)).toBe(false);
+    // The provider was asked, failed, and the command was never started.
+    expect(await providerStarted(project)).toBe(true);
     expect(await keyExists(project)).toBe(false);
   },
   CLI_TEST_TIMEOUT_MS

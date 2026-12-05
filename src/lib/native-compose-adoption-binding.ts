@@ -39,6 +39,7 @@ import {
 import {
   hasLegacyComposeGeneratedSources,
   LegacyComposeAdoptionProjection,
+  legacyAdoptionInternalOverridePath,
 } from "./native-compose-adoption-projection.ts";
 import { legacyComposeRetainedPlan } from "./native-compose-adoption-readiness.ts";
 import {
@@ -436,15 +437,18 @@ function canonicalComposeFiles(
     requireValue(JSON.stringify(files) === JSON.stringify([base, selected]));
     return [...files];
   }
+  // `hack up` passes Hack's internal override (kept in Hack's home) between
+  // the project's file and the generated runtime override.
   const allowed = [
     base,
+    legacyAdoptionInternalOverridePath(root),
     resolve(root, ".hack/.internal/compose.runtime.override.yml"),
     resolve(root, ".hack/.internal/compose.env.override.yml"),
   ];
   requireValue(
     Array.isArray(files) &&
       files.length > 0 &&
-      files.length <= 3 &&
+      files.length <= allowed.length &&
       files[0] === base
   );
   requireValue(

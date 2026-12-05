@@ -3588,6 +3588,8 @@ async function checkProjectEnvOverlayWarnings({
       projectDir: ctx.projectDir,
       envName: undefined,
       serviceNames,
+      // Doctor only looks; it never resolves an external reference.
+      external: "omit",
     });
     if (!modern || modern.unknownScopes.length === 0) {
       return {

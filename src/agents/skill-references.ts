@@ -13,6 +13,8 @@ export type PluginSkillName =
   | "hack-branches"
   | "hack-env"
   | "hack-diagnose"
+  | "hack-config"
+  | "hack-native"
   | "hack-feedback"
   | "hack-init"
   | "hack-install"

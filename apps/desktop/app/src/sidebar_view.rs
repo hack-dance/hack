@@ -513,9 +513,20 @@ impl HackApp {
                     .focusable()
                     .tab_stop(true)
                     .child(name(service.name.clone(), selected, ui))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_service(service_key.clone(), service_name.clone(), window, cx);
-                    }))
+                    .on_click(
+                        cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                            this.select_service(
+                                service_key.clone(),
+                                service_name.clone(),
+                                window,
+                                cx,
+                            );
+                            // A double click is Edit service.
+                            if event.click_count() >= 2 {
+                                this.edit_service_in_config(service_name.clone(), false, cx);
+                            }
+                        }),
+                    )
                     .test_support(),
             )
             .children(
@@ -548,6 +559,18 @@ impl HackApp {
         let p = ui.p;
         let url = service_url(svc);
         let items = [
+            (
+                ServiceCommand::EditService,
+                Glyph::Pencil,
+                "Edit service".into(),
+                true,
+            ),
+            (
+                ServiceCommand::EditRoute,
+                Glyph::Link,
+                "Edit route".into(),
+                true,
+            ),
             (
                 ServiceCommand::Open,
                 Glyph::ExternalLink,
@@ -604,7 +627,10 @@ impl HackApp {
             })
             .hairline(p.border);
         for (i, (command, glyph, label, enabled)) in items.into_iter().enumerate() {
-            if matches!(command, ServiceCommand::Restart | ServiceCommand::Copy) {
+            if matches!(
+                command,
+                ServiceCommand::Open | ServiceCommand::Restart | ServiceCommand::Copy
+            ) {
                 menu = menu.child(div().mx(space::S4).my(space::S2).hairline_t(p.border));
             }
             let mut item = sidebar_row(ui)
@@ -640,7 +666,15 @@ impl HackApp {
             }
             menu = menu.child(item.test_support());
         }
-        menu
+        menu.child(div().mx(space::S4).my(space::S2).hairline_t(p.border))
+            .child(
+                div()
+                    .px(space::S4)
+                    .py(space::S2)
+                    .type_step(hack_desktop_ui::tokens::text::SMALL)
+                    .text_color(p.text_muted)
+                    .child("Edits write hack.config.json"),
+            )
     }
 
     fn service_command(
@@ -664,6 +698,14 @@ impl HackApp {
             return;
         }
         match command {
+            ServiceCommand::EditService | ServiceCommand::EditRoute => {
+                self.select_service(key, service.clone(), window, cx);
+                self.edit_service_in_config(
+                    service,
+                    matches!(command, ServiceCommand::EditRoute),
+                    cx,
+                );
+            }
             ServiceCommand::Open => {
                 if let Some(url) = url {
                     cx.open_url(url);
@@ -699,6 +741,8 @@ impl HackApp {
 
 #[derive(Clone, Copy)]
 enum ServiceCommand {
+    EditService,
+    EditRoute,
     Open,
     Logs,
     Shell,

@@ -103,6 +103,30 @@ pub enum Event<'a> {
     AllStarted,
     Ready,
 }
+/// Maximum number of independent sibling services started or observed
+/// concurrently within a single dependency wave.
+pub const MAX_WAVE_CONCURRENCY: usize = 8;
+
+/// Outcome of one sibling service inside [`Driver::start_wave`].
+#[derive(Debug)]
+pub enum WaveStartOutcome {
+    /// The sibling completed its start effects cleanly and should be recorded `Started`.
+    Started,
+    /// The sibling failed during create or start and should be recorded `StartUncertain`.
+    Failed(CandidateError),
+    /// The sibling was not started because an earlier phase in the wave failed; its
+    /// last durable journal phase remains accurate without marking it `StartUncertain`.
+    AbortedBeforeStart,
+}
+
+/// Durable journal update to record for one sibling after [`Driver::start_wave`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaveRecordOutcome {
+    Started,
+    Uncertain,
+    AbortedBeforeStart,
+}
+
 /// `record(StartIntent)` must durably reserve the service before `start`, rejecting any prior
 /// unresolved intent. `start` must verify ownership, perform one attempt, and retain its identity.
 /// `observe` must verify the same identity. Implementations must bound every operation's duration.
@@ -119,6 +143,58 @@ pub trait Driver {
     /// event existed. The default is no.
     fn reports_started(&self) -> bool {
         false
+    }
+    /// Whether independent sibling services in the same dependency wave should be
+    /// batched and started/observed concurrently via [`Self::start_wave`] and
+    /// [`Self::observe_wave`]. Drivers that leave this `false` execute serially.
+    fn supports_parallel_waves(&self) -> bool {
+        false
+    }
+    /// Durably record start intent for every sibling in a dependency wave before
+    /// any engine effect begins. Persistent drivers override this to coalesce the
+    /// wave into a single atomic journal commit.
+    fn record_start_wave_intent(&mut self, services: &[&str]) -> Result<(), CandidateError> {
+        for service in services {
+            self.record(Event::StartIntent { service })?;
+        }
+        Ok(())
+    }
+    /// Start every sibling in a dependency wave (at most [`MAX_WAVE_CONCURRENCY`]
+    /// services, all with satisfied dependencies) and return one outcome per
+    /// service in the exact input order. Implementations must join all worker
+    /// threads before returning, and return `Err` directly on journal or
+    /// publication durability failures so the first error is never masked.
+    fn start_wave(&mut self, services: &[&str]) -> Result<Vec<WaveStartOutcome>, CandidateError> {
+        Ok(services
+            .iter()
+            .map(|service| match self.start(service) {
+                Ok(()) => WaveStartOutcome::Started,
+                Err(failure) => WaveStartOutcome::Failed(failure),
+            })
+            .collect())
+    }
+    /// Durably record post-start outcomes for every sibling in a wave. Persistent
+    /// drivers override this to coalesce the wave into a single atomic commit.
+    fn record_start_wave_outcomes(
+        &mut self,
+        outcomes: &[(&str, WaveRecordOutcome)],
+    ) -> Result<(), CandidateError> {
+        for &(service, outcome) in outcomes {
+            match outcome {
+                WaveRecordOutcome::Started => self.record(Event::Started { service })?,
+                WaveRecordOutcome::Uncertain => self.record(Event::StartUncertain { service })?,
+                WaveRecordOutcome::AbortedBeforeStart => {}
+            }
+        }
+        Ok(())
+    }
+    /// Observe a batch of already-started services (at most [`MAX_WAVE_CONCURRENCY`]
+    /// services) and return one observation per service in the exact input order.
+    fn observe_wave(&mut self, services: &[&str]) -> Result<Vec<Observation>, CandidateError> {
+        services
+            .iter()
+            .map(|service| self.observe(service))
+            .collect()
     }
     fn start(&mut self, service: &str) -> Result<(), CandidateError>;
     fn observe(&mut self, service: &str) -> Result<Observation, CandidateError>;
@@ -292,23 +368,38 @@ struct Seen {
     ready: BTreeSet<String>,
     all_started: bool,
 }
-fn inspect(
+struct PassState<'a, F> {
+    seen: &'a mut Seen,
+    pass: &'a mut BTreeMap<String, Observation>,
+    deadline: Instant,
+    now: &'a mut F,
+}
+
+fn record_observation<F: FnMut() -> Instant>(
     driver: &mut impl Driver,
     name: &str,
-    seen: &mut Seen,
+    goal: Condition,
+    state: Observation,
+    ctx: &mut PassState<'_, F>,
 ) -> Result<Observation, CandidateError> {
-    driver.check_cancelled()?;
-    let state = driver.observe(name)?;
-    if seen.observations.get(name) != Some(&state) {
+    if ctx.seen.observations.get(name) != Some(&state) {
         driver.record(Event::Observed {
             service: name,
             observation: state,
         })?;
-        seen.observations.insert(name.into(), state);
+        ctx.seen.observations.insert(name.into(), state);
     }
     if state.failed() {
         return Err(driver.service_failure(name, state));
     }
+    before_deadline(ctx.deadline, (ctx.now)())?;
+    driver.check_cancelled()?;
+    if state.satisfies(goal) && !ctx.seen.ready.contains(name) {
+        before_deadline(ctx.deadline, (ctx.now)())?;
+        driver.record(Event::ServiceReady { service: name })?;
+        ctx.seen.ready.insert(name.into());
+    }
+    ctx.pass.insert(name.into(), state);
     Ok(state)
 }
 /// Observe a started service, then check the deadline and cancellation. Only an
@@ -317,25 +408,39 @@ fn inspect(
 /// The cancellation check can wait (a driver may verify guest state there), so the
 /// deadline is checked again before the event.
 /// Each observation is kept in `pass` for this evaluation pass (see `run_with_clock`).
-fn observe_started(
+fn observe_started<F: FnMut() -> Instant>(
     driver: &mut impl Driver,
     name: &str,
     goal: Condition,
-    seen: &mut Seen,
-    pass: &mut BTreeMap<String, Observation>,
-    deadline: Instant,
-    now: &mut impl FnMut() -> Instant,
+    ctx: &mut PassState<'_, F>,
 ) -> Result<Observation, CandidateError> {
-    let state = inspect(driver, name, seen)?;
-    before_deadline(deadline, now())?;
     driver.check_cancelled()?;
-    if state.satisfies(goal) && !seen.ready.contains(name) {
-        before_deadline(deadline, now())?;
-        driver.record(Event::ServiceReady { service: name })?;
-        seen.ready.insert(name.into());
+    let state = driver.observe(name)?;
+    record_observation(driver, name, goal, state, ctx)
+}
+/// Observe a batch of started services concurrently (in chunks of
+/// [`MAX_WAVE_CONCURRENCY`]) and process their outcomes in deterministic order.
+fn observe_wave_started<F: FnMut() -> Instant>(
+    driver: &mut impl Driver,
+    names: &[&str],
+    graph: &Graph,
+    ctx: &mut PassState<'_, F>,
+) -> Result<(), CandidateError> {
+    if names.len() <= 1 {
+        for &name in names {
+            observe_started(driver, name, graph.services[name].ready, ctx)?;
+        }
+        return Ok(());
     }
-    pass.insert(name.into(), state);
-    Ok(state)
+    for chunk in names.chunks(MAX_WAVE_CONCURRENCY) {
+        driver.check_cancelled()?;
+        let states = driver.observe_wave(chunk)?;
+        debug_assert_eq!(states.len(), chunk.len());
+        for (&name, state) in chunk.iter().zip(states) {
+            record_observation(driver, name, graph.services[name].ready, state, ctx)?;
+        }
+    }
+    Ok(())
 }
 /// The value-free failure for an owned service observed as failed: it names the
 /// service and its exit code, death or health, never its output or configuration.
@@ -419,6 +524,44 @@ fn run_with_clock(
     run_with_clock_seeded(graph, driver, timeout, wait, now, &BTreeSet::new())
 }
 
+fn dependencies_satisfied<F: FnMut() -> Instant>(
+    service: &Service,
+    graph: &Graph,
+    driver: &mut impl Driver,
+    started: &BTreeSet<String>,
+    existing: &BTreeSet<String>,
+    ctx: &mut PassState<'_, F>,
+) -> Result<bool, CandidateError> {
+    for (dependency, condition) in &service.dependencies {
+        if !started.contains(dependency) {
+            return Ok(false);
+        }
+        let goal = graph.services[dependency].ready;
+        if ctx
+            .pass
+            .get(dependency)
+            .is_some_and(|state: &Observation| !state.satisfies(*condition))
+        {
+            return Ok(false);
+        }
+        let state = if existing.contains(dependency) {
+            let observation = driver.observe(dependency)?;
+            before_deadline(ctx.deadline, (ctx.now)())?;
+            ctx.pass.insert(dependency.clone(), observation);
+            if observation.failed() {
+                return Err(driver.service_failure(dependency, observation));
+            }
+            observation
+        } else {
+            observe_started(driver, dependency, goal, ctx)?
+        };
+        if !state.satisfies(*condition) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn run_with_clock_seeded(
     graph: &Graph,
     driver: &mut impl Driver,
@@ -440,6 +583,7 @@ fn run_with_clock_seeded(
     let all_ready = timings::start(Step::ServicesReady, None);
     let mut started = existing.clone();
     let mut seen = Seen::default();
+    let parallel_waves = driver.supports_parallel_waves();
     let result = (|| loop {
         before_deadline(deadline, now())?;
         driver.check_cancelled()?;
@@ -448,92 +592,175 @@ fn run_with_clock_seeded(
         // asking the engine again (several dependents often wait on one slow health
         // goal); an edge about to allow a start always observes afresh.
         let mut pass = BTreeMap::new();
+        let mut ctx = PassState {
+            seen: &mut seen,
+            pass: &mut pass,
+            deadline,
+            now: &mut now,
+        };
         // Every started service is observed on every pass, so its own goal is
         // reported while siblings are still starting.
-        for name in started.difference(existing) {
-            let goal = graph.services[name].ready;
-            observe_started(driver, name, goal, &mut seen, &mut pass, deadline, &mut now)?;
+        if parallel_waves {
+            let active: Vec<&str> = started.difference(existing).map(String::as_str).collect();
+            observe_wave_started(driver, &active, graph, &mut ctx)?;
+        } else {
+            for name in started.difference(existing) {
+                let goal = graph.services[name].ready;
+                observe_started(driver, name, goal, &mut ctx)?;
+            }
         }
-        for name in &order {
-            let name = *name;
-            let service = &graph.services[name];
-            if started.contains(name) {
-                continue;
-            }
-            let mut ready = true;
-            for (dependency, condition) in &service.dependencies {
-                if !started.contains(dependency) {
-                    ready = false;
-                    break;
-                }
-                let goal = graph.services[dependency].ready;
-                if pass
-                    .get(dependency)
-                    .is_some_and(|state: &Observation| !state.satisfies(*condition))
-                {
-                    ready = false;
-                    break;
-                }
-                let state = if existing.contains(dependency) {
-                    let observation = driver.observe(dependency)?;
-                    before_deadline(deadline, now())?;
-                    pass.insert(dependency.clone(), observation);
-                    if observation.failed() {
-                        return Err(driver.service_failure(dependency, observation));
-                    }
-                    observation
-                } else {
-                    observe_started(
-                        driver, dependency, goal, &mut seen, &mut pass, deadline, &mut now,
-                    )?
+        if parallel_waves {
+            let deps_satisfied_in_pass =
+                |service_name: &str,
+                 started: &BTreeSet<String>,
+                 pass: &BTreeMap<String, Observation>| {
+                    graph.services[service_name]
+                        .dependencies
+                        .iter()
+                        .all(|(dep, cond)| {
+                            started.contains(dep)
+                                && pass.get(dep).is_some_and(|obs| obs.satisfies(*cond))
+                        })
                 };
-                if !state.satisfies(*condition) {
-                    ready = false;
+            loop {
+                let mut wave: Vec<&str> = Vec::new();
+                for name in &order {
+                    let name = *name;
+                    if started.contains(name) {
+                        continue;
+                    }
+                    let service = &graph.services[name];
+                    if dependencies_satisfied(service, graph, driver, &started, existing, &mut ctx)?
+                    {
+                        wave.push(name.as_str());
+                        if wave.len() == MAX_WAVE_CONCURRENCY {
+                            break;
+                        }
+                    }
+                }
+                // A later sibling in the same scan can observe a shared dependency
+                // regress (e.g. `Healthy` -> `Restarting`). Drop every queued
+                // candidate whose dependency no longer satisfies its gate before
+                // committing or dispatching the wave.
+                wave.retain(|service| deps_satisfied_in_pass(service, &started, ctx.pass));
+                if wave.is_empty() {
                     break;
                 }
+                // Retain a fresh edge check at dispatch for every dependency of the
+                // surviving wave before recording intent or starting any sibling.
+                let mut non_existing_deps: Vec<&str> = Vec::new();
+                let mut existing_deps: Vec<&str> = Vec::new();
+                let mut seen_deps: BTreeSet<&str> = BTreeSet::new();
+                for &service in &wave {
+                    for dep in graph.services[service].dependencies.keys() {
+                        if seen_deps.insert(dep.as_str()) {
+                            if existing.contains(dep) {
+                                existing_deps.push(dep.as_str());
+                            } else {
+                                non_existing_deps.push(dep.as_str());
+                            }
+                        }
+                    }
+                }
+                if !non_existing_deps.is_empty() {
+                    observe_wave_started(driver, &non_existing_deps, graph, &mut ctx)?;
+                }
+                for dep in existing_deps {
+                    driver.check_cancelled()?;
+                    let observation = driver.observe(dep)?;
+                    before_deadline(ctx.deadline, (ctx.now)())?;
+                    ctx.pass.insert(dep.to_owned(), observation);
+                    if observation.failed() {
+                        return Err(driver.service_failure(dep, observation));
+                    }
+                }
+                wave.retain(|service| deps_satisfied_in_pass(service, &started, ctx.pass));
+                if wave.is_empty() {
+                    break;
+                }
+                before_deadline(ctx.deadline, (ctx.now)())?;
+                driver.check_cancelled()?;
+                driver.record_start_wave_intent(&wave)?;
+                before_deadline(ctx.deadline, (ctx.now)())?;
+                driver.check_cancelled()?;
+                let results = driver.start_wave(&wave)?;
+                debug_assert_eq!(results.len(), wave.len());
+                let mut outcomes = Vec::with_capacity(wave.len());
+                let mut first_failure = None;
+                for (&service, outcome) in wave.iter().zip(results) {
+                    match outcome {
+                        WaveStartOutcome::Started => {
+                            outcomes.push((service, WaveRecordOutcome::Started));
+                        }
+                        WaveStartOutcome::Failed(failure) => {
+                            outcomes.push((service, WaveRecordOutcome::Uncertain));
+                            if first_failure.is_none() {
+                                first_failure = Some(failure);
+                            }
+                        }
+                        WaveStartOutcome::AbortedBeforeStart => {
+                            outcomes.push((service, WaveRecordOutcome::AbortedBeforeStart));
+                        }
+                    }
+                }
+                driver.record_start_wave_outcomes(&outcomes)?;
+                if let Some(failure) = first_failure {
+                    return Err(failure);
+                }
+                for &service in &wave {
+                    started.insert(service.to_owned());
+                }
+                observe_wave_started(driver, &wave, graph, &mut ctx)?;
             }
-            if !ready {
-                continue;
+        } else {
+            for name in &order {
+                let name = *name;
+                let service = &graph.services[name];
+                if started.contains(name) {
+                    continue;
+                }
+                if !dependencies_satisfied(service, graph, driver, &started, existing, &mut ctx)? {
+                    continue;
+                }
+                before_deadline(ctx.deadline, (ctx.now)())?;
+                driver.check_cancelled()?;
+                driver.record(Event::StartIntent { service: name })?;
+                before_deadline(ctx.deadline, (ctx.now)())?;
+                driver.check_cancelled()?;
+                if let Err(failure) = driver.start(name) {
+                    driver.record(Event::StartUncertain { service: name })?;
+                    return Err(failure);
+                }
+                driver.record(Event::Started { service: name })?;
+                started.insert(name.clone());
+                observe_started(driver, name, service.ready, &mut ctx)?;
             }
-            before_deadline(deadline, now())?;
-            driver.check_cancelled()?;
-            driver.record(Event::StartIntent { service: name })?;
-            before_deadline(deadline, now())?;
-            driver.check_cancelled()?;
-            if let Err(failure) = driver.start(name) {
-                driver.record(Event::StartUncertain { service: name })?;
-                return Err(failure);
-            }
-            driver.record(Event::Started { service: name })?;
-            started.insert(name.clone());
-            observe_started(
-                driver,
-                name,
-                service.ready,
-                &mut seen,
-                &mut pass,
-                deadline,
-                &mut now,
-            )?;
         }
         if started.len() == graph.services.len() {
             let mut ready = true;
             let mut all_started = true;
-            for (name, service) in &graph.services {
-                if existing.contains(name) {
-                    continue;
+            if parallel_waves {
+                let targets: Vec<&str> = graph
+                    .services
+                    .keys()
+                    .filter(|name| !existing.contains(*name))
+                    .map(String::as_str)
+                    .collect();
+                observe_wave_started(driver, &targets, graph, &mut ctx)?;
+                for name in targets {
+                    let state = ctx.pass[name];
+                    ready &= state.satisfies(graph.services[name].ready);
+                    all_started &= state.satisfies(Condition::Started);
                 }
-                let state = observe_started(
-                    driver,
-                    name,
-                    service.ready,
-                    &mut seen,
-                    &mut pass,
-                    deadline,
-                    &mut now,
-                )?;
-                ready &= state.satisfies(service.ready);
-                all_started &= state.satisfies(Condition::Started);
+            } else {
+                for (name, service) in &graph.services {
+                    if existing.contains(name) {
+                        continue;
+                    }
+                    let state = observe_started(driver, name, service.ready, &mut ctx)?;
+                    ready &= state.satisfies(service.ready);
+                    all_started &= state.satisfies(Condition::Started);
+                }
             }
             // Every observation above passed the deadline and cancellation checks;
             // the deadline is checked once more right before the event, as for
@@ -1793,5 +2020,212 @@ mod below_goal_tests {
         ]);
         assert_eq!(outcome.unwrap_err().code, "graph_service_failed");
         assert!(below.is_none());
+    }
+}
+
+#[cfg(test)]
+mod parallel_wave_gate_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    const HEALTHY: Observation = Observation::Running {
+        health: Health::Healthy,
+    };
+
+    struct ScriptedParallelDriver {
+        sequences: BTreeMap<String, VecDeque<Observation>>,
+        started_waves: Rc<RefCell<Vec<Vec<String>>>>,
+        intent_waves: Rc<RefCell<Vec<Vec<String>>>>,
+        outcomes_recorded: usize,
+        fail_start_wave_with: Option<CandidateError>,
+    }
+
+    impl ScriptedParallelDriver {
+        fn new(sequences: BTreeMap<String, VecDeque<Observation>>) -> Self {
+            Self {
+                sequences,
+                started_waves: Rc::new(RefCell::new(Vec::new())),
+                intent_waves: Rc::new(RefCell::new(Vec::new())),
+                outcomes_recorded: 0,
+                fail_start_wave_with: None,
+            }
+        }
+    }
+
+    impl Driver for ScriptedParallelDriver {
+        fn supports_parallel_waves(&self) -> bool {
+            true
+        }
+        fn record(&mut self, _: Event<'_>) -> Result<(), CandidateError> {
+            Ok(())
+        }
+        fn record_start_wave_intent(&mut self, services: &[&str]) -> Result<(), CandidateError> {
+            self.intent_waves
+                .borrow_mut()
+                .push(services.iter().map(|s| (*s).to_owned()).collect());
+            Ok(())
+        }
+        fn start_wave(
+            &mut self,
+            services: &[&str],
+        ) -> Result<Vec<WaveStartOutcome>, CandidateError> {
+            if let Some(err) = self.fail_start_wave_with.take() {
+                return Err(err);
+            }
+            self.started_waves
+                .borrow_mut()
+                .push(services.iter().map(|s| (*s).to_owned()).collect());
+            Ok(services.iter().map(|_| WaveStartOutcome::Started).collect())
+        }
+        fn record_start_wave_outcomes(
+            &mut self,
+            _: &[(&str, WaveRecordOutcome)],
+        ) -> Result<(), CandidateError> {
+            self.outcomes_recorded += 1;
+            Ok(())
+        }
+        fn start(&mut self, _: &str) -> Result<(), CandidateError> {
+            unreachable!("parallel wave driver must dispatch via start_wave")
+        }
+        fn observe(&mut self, service: &str) -> Result<Observation, CandidateError> {
+            let queue = self.sequences.get_mut(service).expect("scripted service");
+            Ok(if queue.len() > 1 {
+                queue.pop_front().unwrap()
+            } else {
+                queue[0]
+            })
+        }
+    }
+
+    fn two_siblings_graph() -> Graph {
+        let healthy_dep = Service {
+            dependencies: BTreeMap::from([("db".into(), Condition::Healthy)]),
+            ready: Condition::Started,
+        };
+        Graph::from_services(BTreeMap::from([
+            (
+                "db".into(),
+                Service {
+                    dependencies: BTreeMap::new(),
+                    ready: Condition::Healthy,
+                },
+            ),
+            ("api".into(), healthy_dep.clone()),
+            ("web".into(), healthy_dep),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn parallel_wave_revalidates_shared_dependency_regression_before_sibling_start() {
+        // After `db` starts:
+        // 1. post-start observe("db") -> Healthy
+        // 2. `api` edge check("db") -> Healthy (queues `api`)
+        // 3. `web` edge check("db") -> Restarting (updates pass to Restarting, skips `web`)
+        // Revalidation must drop `api` before any wave intent or start effect.
+        // Next pass: `db` recovers to Healthy and both siblings start together.
+        let mut driver = ScriptedParallelDriver::new(BTreeMap::from([
+            (
+                "db".into(),
+                VecDeque::from([HEALTHY, HEALTHY, Observation::Restarting, HEALTHY]),
+            ),
+            ("api".into(), VecDeque::from([HEALTHY])),
+            ("web".into(), VecDeque::from([HEALTHY])),
+        ]));
+        let intent_waves = Rc::clone(&driver.intent_waves);
+        let started_waves = Rc::clone(&driver.started_waves);
+        let mut waits = 0usize;
+        run_with_wait(
+            &two_siblings_graph(),
+            &mut driver,
+            Duration::from_secs(5),
+            |_| {
+                waits += 1;
+                if waits == 1 {
+                    // At the end of pass 1, neither sibling may have recorded intent or started.
+                    assert_eq!(*intent_waves.borrow(), vec![vec!["db".to_owned()]]);
+                    assert_eq!(*started_waves.borrow(), vec![vec!["db".to_owned()]]);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(waits, 1);
+        assert_eq!(
+            *started_waves.borrow(),
+            vec![
+                vec!["db".to_owned()],
+                vec!["api".to_owned(), "web".to_owned()]
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_wave_fresh_dispatch_edge_check_blocks_regression_before_intent() {
+        // Both `api` and `web` see `db` Healthy during scan, then the fresh
+        // dispatch edge check observes `db` Restarting before `record_start_wave_intent`.
+        let mut driver = ScriptedParallelDriver::new(BTreeMap::from([
+            (
+                "db".into(),
+                VecDeque::from([
+                    HEALTHY,                 // post-start observe after `db` wave
+                    HEALTHY,                 // `api` scan edge
+                    HEALTHY,                 // `web` scan edge
+                    Observation::Restarting, // fresh dispatch edge check
+                    HEALTHY,                 // pass 2 onwards
+                ]),
+            ),
+            ("api".into(), VecDeque::from([HEALTHY])),
+            ("web".into(), VecDeque::from([HEALTHY])),
+        ]));
+        let intent_waves = Rc::clone(&driver.intent_waves);
+        let started_waves = Rc::clone(&driver.started_waves);
+        let mut waits = 0usize;
+        run_with_wait(
+            &two_siblings_graph(),
+            &mut driver,
+            Duration::from_secs(5),
+            |_| {
+                waits += 1;
+                if waits == 1 {
+                    assert_eq!(*intent_waves.borrow(), vec![vec!["db".to_owned()]]);
+                    assert_eq!(*started_waves.borrow(), vec![vec!["db".to_owned()]]);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(waits, 1);
+        assert_eq!(
+            *started_waves.borrow(),
+            vec![
+                vec!["db".to_owned()],
+                vec!["api".to_owned(), "web".to_owned()]
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_wave_durability_error_from_start_wave_is_not_masked() {
+        let mut driver =
+            ScriptedParallelDriver::new(BTreeMap::from([("db".into(), VecDeque::from([HEALTHY]))]));
+        driver.fail_start_wave_with = Some(error(
+            "receipt_write_failed",
+            "Simulated partial-create receipt durability failure.",
+        ));
+        let graph = Graph::from_services(BTreeMap::from([(
+            "db".into(),
+            Service {
+                dependencies: BTreeMap::new(),
+                ready: Condition::Started,
+            },
+        )]))
+        .unwrap();
+        let err = run_with_wait(&graph, &mut driver, Duration::from_secs(5), |_| {}).unwrap_err();
+        assert_eq!(err.code, "receipt_write_failed");
+        assert_eq!(
+            driver.outcomes_recorded, 0,
+            "record_start_wave_outcomes must not run and mask a start_wave durability error"
+        );
     }
 }

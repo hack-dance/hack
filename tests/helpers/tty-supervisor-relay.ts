@@ -18,8 +18,16 @@ let ready: unknown;
 const child = Bun.spawn(
   [process.execPath, entrypoint, TTY_SUPERVISOR_ARGUMENT],
   {
-    // The supervisor's own environment: whatever the test gave this helper.
-    env: process.env,
+    // The supervisor's own environment, named variable by variable: never
+    // the runner's whole environment or its HOME. The second one exists so
+    // a test can show it does not leak into the command.
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      // A private, empty home the test made for this run.
+      HOME: process.env.SUPERVISOR_TEST_HOME ?? "/nonexistent",
+      ONLY_IN_SUPERVISOR: process.env.ONLY_IN_SUPERVISOR ?? "",
+      HACK_DAEMON_AUTOSTART_DISABLE: "1",
+    },
     stdin: "inherit",
     stdout: "inherit",
     stderr: "inherit",

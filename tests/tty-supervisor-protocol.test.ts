@@ -5,8 +5,10 @@
  * two launches can pair different versions of Hack. Neither side may wait
  * for ever on, or act on, a message from another version.
  */
-import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
   isCurrentSupervisorReady,
   TTY_SUPERVISOR_PROTOCOL,
@@ -14,6 +16,14 @@ import {
 } from "../src/lib/tty-supervisor.ts";
 
 const RELAY = resolve(import.meta.dir, "helpers", "tty-supervisor-relay.ts");
+
+const homes: string[] = [];
+
+afterEach(async () => {
+  for (const home of homes.splice(0)) {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 test("the wrapper accepts only a ready message of its own protocol", () => {
   expect(
@@ -49,9 +59,13 @@ async function sendToSupervisor(request: unknown): Promise<{
   readonly output: string;
 }> {
   let output = "";
+  const home = await mkdtemp(join(tmpdir(), "hack-tty-supervisor-"));
+  homes.push(home);
   const child = Bun.spawn([process.execPath, RELAY, JSON.stringify(request)], {
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
+      // The private home the relay gives the supervisor.
+      SUPERVISOR_TEST_HOME: home,
       // In the supervisor's own environment, and never in a request.
       ONLY_IN_SUPERVISOR: "supervisor-own-value",
     },

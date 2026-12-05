@@ -47,12 +47,42 @@ owner reserves a bridge slot, starts the guest relay, launches the same
 publication is observed. It reports ready only then. The run's cleanup retires the
 publication, the relay and the slot before any container stops, for the owner and for the
 dead-owner recovery alike. A publisher that exits under a ready run stops the run with
-`native_graph_route_lost`. `graph bridges --run-id` reads a native run through its own
+`native_graph_route_lost`. The publisher runs in a session of its own, so the
+recovery after a killed owner, which first proves that owner's session and group empty,
+is not refused by the publisher its own cleanup is about to stop. `graph bridges --run-id` reads a native run through its own
 journal. The route is admitted while the service meets its own readiness (started, or its
-exec readiness healthy); there is no separate HTTP route probe yet. The CLI does not set
-`publish_route` yet, so `hack up` still refuses a routed native-format project. The
-checked model is `tests/models/tla/native-route-publication`
+exec readiness healthy); there is no separate HTTP route probe yet. A killed publisher
+is noticed in about ten seconds. The ownerless `graph native run` refuses a publishing
+source with `native_graph_route_owner`. The checked model is
+`tests/models/tla/native-route-publication`
 ([chart](../../docs/reference/state-charts/native-route-publication.svg)).
+
+`hack up` sets `publish_route` for a native-format project whose routes are that one
+shape, when native HTTPS is configured and the project has no frontend hooks; every
+other routed project still refuses. The source also carries the frontend's
+`"global_domain"` (the machine's `default_domain`), so the runtime's review resolves
+the same hostname the frontend reviewed. After the owner reports ready, the frontend
+takes the shared HTTPS lease for the run, waits until the host answers through it, and
+only then reports the project ready; it releases the lease after the run is proven
+removed. The lease identity is recorded beside the run record before the request is
+sent, so `hack down` releases the lease of a frontend that was killed. A frontend whose
+release is refused stops the run as usual and keeps only that record; the next `hack up`
+of that project instance releases the recorded lease before it starts, and refuses if it
+still cannot. A release the shared owner already acknowledged is final for these callers.
+A removed run stays readable as native-format after its journal moves to the bounded
+history (`graph inspect` still answers `graph_native_run`, and the bridge fence reads it
+with no endpoint); the history does not evict a removed run's journal while a shared HTTPS
+lease naming that run is unsettled (the live owner keeps it, or it was archived with an
+earlier boot's owner and has no record of its own yet), so a refused release can be
+retried however many other runs come and go. A settlement the runtime recorded in such
+an archive is final for these callers, so a retry after a lost reply needs no journal. When the pool boot ended under the run, the release archives the earlier
+boot's shared HTTPS owner; `runtime archive-previous-boot-shared-https` proves a
+native-format run from its own journal (`removed` on the ended boot, owner unpublished,
+no resource, bridge slot or hostname publication left). The shared HTTPS
+owner verifies a native-format run through `graph native inspect`: Compose-format
+`graph inspect` answers `graph_native_run` for such a run id. The checked model is
+`tests/models/tla/native-route-lease`
+([chart](../../docs/reference/state-charts/native-route-lease.svg)).
 
 `project::native::review` validates the same subset without acquiring private values.
 Its hash-only identity includes the authored semantic hash, local-resolution hash,

@@ -201,16 +201,27 @@ hack env get API_TOKEN
   supply a variable named `DOCKER_*`, `COMPOSE_*`, `BUILDKIT_*`, `BUILDX_*` or
   `HACK_*`.
 
-Every other command records and lists references but does not resolve them
-yet:
+- On the Compose engine, `hack up`, `hack restart` and `hack run` resolve the
+  references of every service in the project, each one once, before they
+  write or start anything, and give the values to the containers. If one
+  cannot be supplied, nothing is started.
+  - Your own Compose files cannot substitute a reference-backed variable
+    (`${API_TOKEN}` in `docker-compose.yml`). The service gets it in its
+    environment only, and these commands refuse when the Compose files use
+    one.
+  - Lifecycle commands do not receive references yet. The command says which
+    variables it set to an empty string for them.
+  - If the env files or Compose files change while a provider is answering,
+    the command stops; run it again.
+  - Containers get a changed secret on the next `hack restart`.
+- `hack exec`, `hack ps`, `hack logs` and `hack down` start no provider, so
+  stopping a project never needs a sign-in.
 
-- A command that loads the project's env values (`up`, `restart`, `run`,
-  `exec`, `down`, `logs`,
-  `hack env materialize`) stops with `E_ENV_SOURCE_UNAVAILABLE` before it
-  reads the project key or hands any value to a process. On the Compose
-  engine, `up`, `restart`, `run` and `exec` also check before they write
-  generated Compose files or start anything. The message names the variable
-  and its provider, not the reference.
+Not resolved yet:
+
+- The native engine, `hack env materialize` and unattended (login) start stop
+  with `E_ENV_SOURCE_UNAVAILABLE` and hand no value to any process. The
+  message names the variable and its provider, not the reference.
 - To run now, set the value on your machine with
   `hack env set --local KEY <value>`.
   The local value wins and the shared reference stays in the file.

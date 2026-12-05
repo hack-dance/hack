@@ -74,6 +74,7 @@ impl Fixture {
                 metadata,
                 deadline: Instant::now() + RUN_BUDGET,
                 publish_route: false,
+                global_domain: None,
             },
         )
         .unwrap()
@@ -3422,6 +3423,7 @@ mod live_source {
                 metadata,
                 deadline,
                 publish_route: false,
+                global_domain: None,
             },
         )
         .unwrap()

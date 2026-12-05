@@ -449,9 +449,77 @@ pub(crate) fn publisher_command(binary: &std::path::Path) -> Command {
     command
 }
 
+/// The publisher of a native-format run's route (HACK-2908), in a session of
+/// its own. A native-format owner keeps its publisher alive until the run's
+/// cleanup stops it through its control channel, also when that cleanup is a
+/// recovery after the owner was killed. The frontend's recovery first proves
+/// that no process of the dead owner's session or group is left; a publisher
+/// that only had its own group stayed in that session, so every recovery of a
+/// routed run refused before it could stop anything (seen on a real VM). A new
+/// session also makes the child its own group leader, so it survives a signal
+/// to the owner's group exactly as [`publisher_command`] does.
+#[cfg(any(all(target_os = "macos", feature = "native-config-plan"), test))]
+pub(crate) fn session_publisher_command(binary: &std::path::Path) -> Command {
+    let mut command = Command::new(binary);
+    // SAFETY: runs in the forked child before exec; setsid is async-signal-safe
+    // and the closure allocates nothing on its success path.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The session and group of a spawned `/bin/cat`, read while it is still
+    /// this process's unreaped child.
+    fn session_and_group(mut command: Command) -> (i32, i32, i32) {
+        let mut child = command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        // SAFETY: observes this direct, unreaped child only.
+        let observed = unsafe { (pid, libc::getsid(pid), libc::getpgid(pid)) };
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        observed
+    }
+
+    #[test]
+    fn a_native_route_publisher_leaves_its_owners_session() {
+        // SAFETY: getsid(0) reads this process's own session.
+        let own = unsafe { libc::getsid(0) };
+        let cat = std::path::Path::new("/bin/cat");
+        // The Compose-format publisher keeps its owner's session (its own group
+        // only). That was the native-format route publisher too, and it made
+        // the dead-owner recovery's session census refuse.
+        let (pid, session, group) = session_and_group(publisher_command(cat));
+        assert_eq!((session, group), (own, pid));
+        // The native-format route publisher leads a session of its own.
+        let (pid, session, group) = session_and_group(session_publisher_command(cat));
+        assert_eq!((session, group), (pid, pid));
+        assert_ne!(session, own);
+    }
+
+    #[test]
+    fn the_native_route_publisher_command_starts_its_own_session() {
+        // The owner's route publisher must not be built from the group-only
+        // command again: a recovery after a killed owner would refuse.
+        let source = include_str!("graph/foreground/publishers.rs");
+        let start = source.find("fn route_command(").unwrap();
+        let body = &source[start..start + source[start..].find("\n}\n").unwrap()];
+        assert!(body.contains("session_publisher_command(executable)"));
+        assert!(!body.contains("    command(\n"));
+    }
 
     #[test]
     fn publisher_survives_owner_group_interrupt() {

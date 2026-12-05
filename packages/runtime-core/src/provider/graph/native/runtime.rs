@@ -1627,6 +1627,58 @@ pub fn inspect(candidate: &Candidate, run: &str) -> Result<Snapshot, CandidateEr
     };
     snapshot(&backend, receipt)
 }
+/// Whether a native journal, live or archived, is kept under this run id.
+#[cfg(target_os = "macos")]
+pub(in crate::provider::graph) fn recorded(
+    candidate: &Candidate,
+    run: &str,
+) -> Result<bool, CandidateError> {
+    Ok(super::archive::inspection_directory(candidate, run)?.is_some())
+}
+
+/// The proof a prior-boot shared HTTPS archive needs from a native-format run
+/// (HACK-2908): its journal is `removed`, written by this pool owner on the
+/// boot that ended (`old_boot`, not the connected one), for exactly this
+/// namespace and review; its owner is unpublished; no write is staged; and
+/// every network and container it named is absent in the connected boot. The
+/// caller holds the provider lease through `engine`.
+#[cfg(target_os = "macos")]
+pub(in crate::provider::graph) fn verify_removed_ended_boot(
+    candidate: &Candidate,
+    engine: &Engine<'_>,
+    run: &str,
+    owner: &str,
+    namespace: &str,
+    plan: &str,
+    old_boot: &str,
+) -> Result<(), CandidateError> {
+    super::foreground::require_unpublished(candidate, run)?;
+    let current = engine.guest().boot_id();
+    let (receipt, root) =
+        super::archive::load_inspection(candidate, run, engine.guest().incarnation(), current)?;
+    let scope = receipt.review.scope();
+    let staged = !fs::symlink_metadata(root.join("state.pending"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if receipt.phase != Phase::Removed
+        || receipt.owner != owner
+        || old_boot.is_empty()
+        || receipt.boot != old_boot
+        || old_boot == current
+        || scope.run != run
+        || scope.namespace != namespace
+        || receipt.review.review_id() != plan
+        || staged
+    {
+        return Err(refused());
+    }
+    if service_observations(engine, &receipt)?
+        .values()
+        .any(Option::is_some)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub receipt: Receipt,

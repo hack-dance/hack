@@ -105,7 +105,20 @@ type Invocation = {
   readonly args: readonly string[];
   readonly backend?: string;
   readonly logger?: "console";
+  /**
+   * `darwin` preloads tests/helpers/darwin-platform-preload.ts into the child,
+   * so authored dispatch takes its macOS branches on any host (HACK-2950).
+   */
+  readonly platform?: Platform;
 };
+
+/** The platforms a platform-explicit row runs on. */
+const PLATFORMS = ["host", "darwin"] as const;
+type Platform = (typeof PLATFORMS)[number];
+const DARWIN_PRELOAD = resolve(
+  import.meta.dir,
+  "helpers/darwin-platform-preload.ts"
+);
 
 function invoke(opts: Invocation) {
   const controller = new AbortController();
@@ -122,6 +135,7 @@ async function invokeSourceCli(opts: Invocation, controller: AbortController) {
   const child = Bun.spawn(
     [
       process.execPath,
+      ...(opts.platform === "darwin" ? ["--preload", DARWIN_PRELOAD] : []),
       resolve(import.meta.dir, "../index.ts"),
       "--path",
       root,
@@ -205,19 +219,24 @@ test("authored logs refuses --since with --no-follow by name before input or run
   );
 });
 
-test.each([
-  // HACK-2927: macOS runs `restart --json` as a detached restart; elsewhere
-  // the platform still refuses it.
-  ...(process.platform === "darwin" ? [] : [{ args: ["restart", "--json"] }]),
-  { args: ["run", "web"] },
-  { args: ["run", "--profile", "dev", "web", "--", "true"] },
-  { args: ["run", "--env", "base", "web", "--", "true"] },
-  { args: ["run", "--workdir", "relative", "web", "--", "true"] },
-])("source CLI native %j refuses before compiler or runtime work", async ({
+// HACK-2950: off macOS authored dispatch refuses every native-engine form as
+// unsupported, so each row also runs in a darwin child: the argv itself must be
+// refused on macOS too, not only by the off-macOS platform gate. `restart
+// --json` is supported on macOS (HACK-2927);
+// tests/native-authored-refusal-codes-cli.test.ts pins it.
+test.each(
+  [
+    ["run", "web"],
+    ["run", "--profile", "dev", "web", "--", "true"],
+    ["run", "--env", "base", "web", "--", "true"],
+    ["run", "--workdir", "relative", "web", "--", "true"],
+  ].flatMap((args) => PLATFORMS.map((platform) => ({ args, platform })))
+)("source CLI native $args on $platform refuses before compiler or runtime work", async ({
   args,
+  platform,
 }) => {
   const selected = await fixture();
-  const value = await invoke({ selected, args, backend: "native" });
+  const value = await invoke({ selected, args, backend: "native", platform });
   expect(value.code).toBe(1);
   expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
   expect(value.stdout + value.stderr).toContain(
@@ -325,15 +344,19 @@ test.each(
   ]);
 });
 
-test("source CLI native exec with a named --env reaches authored dispatch", async () => {
+test.each(
+  PLATFORMS
+)("source CLI native exec with a named --env reaches authored dispatch on %s", async (platform) => {
   const selected = await fixture();
   const value = await invoke({
     selected,
     args: ["exec", "--env", "staging", "web", "--", "true"],
     backend: "native",
     logger: "console",
+    platform,
   });
   expect(value.code).toBe(1);
+  // HACK-2950: the darwin child shows macOS refuses it too.
   expect(value.stdout + value.stderr).toContain("E_NATIVE_PROJECT_UNSUPPORTED");
   expect(value.stderr).not.toContain(NATIVE_EXEC_SELECTION_REFUSAL);
 });

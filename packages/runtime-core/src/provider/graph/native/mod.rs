@@ -22,6 +22,8 @@ pub(super) use runtime::reservations;
 pub(super) use runtime::reservations_except;
 pub use runtime::run_with_storage_tool;
 pub use runtime::{Snapshot, cleanup, inspect, run};
+#[cfg(target_os = "macos")]
+pub(super) use runtime::{recorded, verify_removed_ended_boot};
 
 /// True only when this pool owner's run has fully retired: its journal passes the
 /// strict same-owner read, no staging file or data-tool intent remains, and its phase

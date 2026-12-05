@@ -3404,6 +3404,43 @@ const contracts: readonly ModelContract[] = [
     ],
   },
   {
+    // The frontend of one routed native-format run and its shared HTTPS lease
+    // (HACK-2908): recorded before the request, held before ready, released
+    // only after removal, records retired only after the release; see
+    // tests/models/tla/README.md.
+    name: "native-route-lease",
+    module: "RouteLease",
+    states: 34,
+    invariant: "NoStrandedLease",
+    fields: ['front = "dead"', "record = FALSE"],
+    additionalControls: [
+      {
+        name: "ready-without-lease",
+        negative: true,
+        invariant: "NoReadyWithoutLease",
+        fields: ["unsafeReady = TRUE", "announced = TRUE"],
+      },
+      {
+        name: "release-before-removal",
+        negative: true,
+        invariant: "NoReleaseBeforeRemoval",
+        fields: ['run = "ready"', 'lease = "released"'],
+      },
+      {
+        name: "retire-over-lease",
+        negative: true,
+        invariant: "NoRetireOverLease",
+        fields: ["retired = TRUE", "record = TRUE"],
+      },
+      {
+        name: "settlement-reachable",
+        negative: true,
+        invariant: "NeverSettled",
+        fields: ["retired = TRUE", 'lease = "released"', "record = FALSE"],
+      },
+    ],
+  },
+  {
     // Bridge slots shared by two project runs in one running pool (U13): the
     // early free-slot check is advisory, reservation is all or none and takes
     // only free slots; see tests/models/tla/README.md.

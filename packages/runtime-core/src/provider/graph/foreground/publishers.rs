@@ -278,7 +278,25 @@ fn command(
     reservation: &str,
     frontend: Frontend<'_>,
 ) -> Command {
-    let mut command = crate::provider::process::publisher_command(executable);
+    arguments(
+        crate::provider::process::publisher_command(executable),
+        checkout,
+        run,
+        slot,
+        reservation,
+        frontend,
+    )
+}
+
+/// The publisher's environment, streams and arguments on a prepared command.
+fn arguments(
+    mut command: Command,
+    checkout: &Path,
+    run: &str,
+    slot: u8,
+    reservation: &str,
+    frontend: Frontend<'_>,
+) -> Command {
     command
         .env_clear()
         .stdin(Stdio::null())
@@ -303,7 +321,9 @@ fn command(
     command
 }
 
-/// The same publisher command for a native-format run's owner (HACK-2908).
+/// The same publisher command for a native-format run's owner (HACK-2908),
+/// started in a session of its own: see
+/// [`crate::provider::process::session_publisher_command`].
 #[cfg(feature = "native-config-plan")]
 pub(in crate::provider::graph) fn route_command(
     executable: &Path,
@@ -313,8 +333,8 @@ pub(in crate::provider::graph) fn route_command(
     reservation: &str,
     hostnames: &[String],
 ) -> Command {
-    command(
-        executable,
+    arguments(
+        crate::provider::process::session_publisher_command(executable),
         checkout,
         run,
         slot,

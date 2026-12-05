@@ -30,6 +30,7 @@ import {
   protectProjectEnvEntries,
   resolveProjectEnvConfig,
   resolveProjectEnvConfigPath,
+  resolveProjectEnvExternalEntries,
   resolveProjectEnvLocalConfigPath,
   resolveProjectEnvMetadata,
   resolveProjectEnvMetadataWithPlaintext,
@@ -481,6 +482,105 @@ test("a reference is refused before a missing key is noticed", async () => {
   expect(error.message).not.toContain("SEALED");
 });
 
+test("the references of each delivered map are listed without a key or a value", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", SHARED: { ref: REFERENCE } },
+    api: { API_TOKEN: { ref: OTHER_REFERENCE } },
+    host: { HOST_ONLY: { ref: "op://synthetic-vault/host-item/field" } },
+  });
+  // A key path that cannot be read: listing must not look for it.
+  await mkdir(resolve(project.projectRoot, PROJECT_ENV_KEY_FILENAME));
+  const entries = await resolveProjectEnvExternalEntries(target(project));
+  // What Compose services receive: the host scope takes no part.
+  expect(entries?.compose.global).toEqual({ SHARED: REFERENCE });
+  expect(entries?.compose.api).toEqual({
+    SHARED: REFERENCE,
+    API_TOKEN: OTHER_REFERENCE,
+  });
+  expect(entries?.compose.web).toEqual({ SHARED: REFERENCE });
+  // What host commands receive: the host scope on top.
+  expect(entries?.host.global).toEqual({
+    SHARED: REFERENCE,
+    HOST_ONLY: "op://synthetic-vault/host-item/field",
+  });
+  expect(entries?.host.api).toEqual({
+    SHARED: REFERENCE,
+    API_TOKEN: OTHER_REFERENCE,
+    HOST_ONLY: "op://synthetic-vault/host-item/field",
+  });
+  // Every map the resolver builds is listed, and no other.
+  const config = await resolveProjectEnvConfig({
+    ...target(project),
+    external: "omit",
+  });
+  expect(Object.keys(entries?.compose ?? {}).sort()).toEqual(
+    ["global", ...Object.keys(config?.serviceEnv ?? {})].sort()
+  );
+  expect(config?.externalEntries).toEqual(entries as never);
+
+  // A later layer's plain value takes the reference out of the list.
+  await writeLayer(project, { global: { SHARED: "local" } }, { local: true });
+  const overridden = await resolveProjectEnvExternalEntries(target(project));
+  expect(overridden?.compose.global).toBeUndefined();
+  expect(overridden?.compose.api).toEqual({ API_TOKEN: OTHER_REFERENCE });
+});
+
+test("values a command already resolved are delivered, and only those", async () => {
+  const project = await createProject({
+    global: { PLAIN: "plain", SHARED: { ref: REFERENCE } },
+    api: { API_TOKEN: { ref: OTHER_REFERENCE } },
+  });
+  const resolved = new Map([[REFERENCE, "resolved-shared"]]);
+
+  // One reference still has no value: the default refuses, and names only it.
+  const error = await refusal(() =>
+    resolveProjectEnvConfig({ ...target(project), externalValues: resolved })
+  );
+  expect(error.message).toContain("API_TOKEN (op)");
+  expect(error.message).not.toContain("SHARED");
+
+  // In the unresolved view the one with a value is delivered; the other is
+  // left out, and the result still says it is a reference.
+  const partial = await resolveProjectEnvConfig({
+    ...target(project),
+    external: "omit",
+    externalValues: resolved,
+  });
+  expect(partial?.globalEnv).toEqual({
+    PLAIN: "plain",
+    SHARED: "resolved-shared",
+  });
+  expect(partial?.serviceEnv.api).toEqual({
+    PLAIN: "plain",
+    SHARED: "resolved-shared",
+  });
+  expect(partial?.externalEntries.compose.api).toEqual({
+    SHARED: REFERENCE,
+    API_TOKEN: OTHER_REFERENCE,
+  });
+
+  // With every value present nothing refuses and every map is complete.
+  resolved.set(OTHER_REFERENCE, "resolved-api");
+  const complete = await resolveProjectEnvConfig({
+    ...target(project),
+    externalValues: resolved,
+  });
+  expect(complete?.serviceEnv.api).toEqual({
+    PLAIN: "plain",
+    SHARED: "resolved-shared",
+    API_TOKEN: "resolved-api",
+  });
+  expect(complete?.serviceEnv.web).toEqual({
+    PLAIN: "plain",
+    SHARED: "resolved-shared",
+  });
+  expect(complete?.hostTargetEnv.global).toEqual({
+    PLAIN: "plain",
+    SHARED: "resolved-shared",
+  });
+  expect(await keyExists(project)).toBe(false);
+});
+
 test("the unresolved view keeps ordinary values and leaves references out", async () => {
   const project = await createProject({
     global: { PLAIN: "plain", API_TOKEN: { ref: REFERENCE } },
@@ -799,17 +899,18 @@ async function tree(directory: string): Promise<Record<string, string>> {
 }
 
 test(
-  "up, restart, run and exec refuse a reference before they prepare anything",
+  "up, restart and run prepare nothing when a reference cannot be supplied",
   async () => {
     const project = await createProject({
       global: { PLAIN: "plain" },
       api: { API_TOKEN: { ref: REFERENCE } },
     });
-    // A stand-in engine that only records how it was called.
+    // A stand-in engine that only records how it was called, and lists no
+    // variable when asked which ones the Compose model uses.
     const engineLog = resolve(project.root, "engine-calls.log");
     await writeFile(
       resolve(project.fakeBin, "docker"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\nexit 0\n`
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> "${engineLog}"\ncase " $* " in *" config "*) echo '{}' ;; esac\nexit 0\n`
     );
     await chmod(resolve(project.fakeBin, "docker"), 0o755);
     await writeFile(
@@ -823,8 +924,8 @@ test(
     );
 
     // A git repository: `up` adds Hack's entries to `.git/info/exclude`
-    // while it prepares, which is the earliest thing it writes. The refusal
-    // must come before that.
+    // while it prepares, which is the earliest thing it writes. The provider
+    // is asked, and fails, before that.
     const init = await runFixtureGit({
       args: ["init", "--quiet", "-b", "main"],
       cwd: project.projectRoot,
@@ -836,13 +937,12 @@ test(
       ["up", "--detach", "--json"],
       ["restart", "--json"],
       ["run", "api", "true"],
-      ["exec", "api", "true"],
     ]) {
       const result = await runHack(project, args);
       const output = `${result.stdout}${result.stderr}`;
       expect(result.exitCode).not.toBe(0);
       expect(output).toContain("E_ENV_SOURCE_UNAVAILABLE");
-      expect(output).toContain("API_TOKEN (op)");
+      expect(output).toContain("API_TOKEN");
       expect(output).not.toContain(VAULT_WORD);
       expect(await tree(project.projectRoot)).toEqual(before);
     }
@@ -852,7 +952,7 @@ test(
       ? await readFile(engineLog, "utf8")
       : "";
     expect(calls).not.toMatch(/\b(up|run|exec|create|start|restart)\b/);
-    expect(await providerStarted(project)).toBe(false);
+    expect(await providerStarted(project)).toBe(true);
     expect(await keyExists(project)).toBe(false);
   },
   CLI_TEST_TIMEOUT_MS * 2

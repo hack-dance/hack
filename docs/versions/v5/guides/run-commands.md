@@ -189,8 +189,10 @@ session when stdin and stdout are terminals. Otherwise, or with
 shell yourself; Hack never adds one. Native `exec` refuses
 `--env`. Native `run` accepts only the overlay the project started with and
 refuses any other. Both use that overlay. For a project with a native project
-document, `exec` also gets the service's env values and secrets, as the service
-process does, and never another service's. A one-off `run` has
-closed stdin and no terminal, and it refuses a service with source or data
-mounts, or with env values or secrets. See
+document, `exec` and `run` also get the service's env values and secrets, as the
+service process does, and never another service's. A one-off `run` has
+closed stdin and no terminal. It refuses a service with source or data mounts or
+env files, and says nothing ran. If the service's env values changed since
+`hack up`, or the project was started by an earlier Hack, `exec` and `run` refuse
+and ask you to run `hack down`, then `hack up`. See
 [Native authored commands](../../reference/native-authored-commands.md).

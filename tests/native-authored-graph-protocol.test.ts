@@ -1171,3 +1171,63 @@ test("graph source and persistent families refuse every cross-family field", () 
   expect(parseNativeAuthoredReceipt(source).version).toBe(3);
   expect(parseNativeAuthoredReceipt(persistent).version).toBe(4);
 });
+
+test("HACK-2908: a service container may carry one reviewed route, and nothing else may", () => {
+  const routing = { hostnames: ["fixture.hack.local"], port: 80 };
+  const routed = () => {
+    const bound = receipt();
+    return {
+      ...bound,
+      resources: {
+        ...bound.resources,
+        "container:a.peer": { ...bound.resources["container:a.peer"], routing },
+      },
+    };
+  };
+  const parsed = parseNativeAuthoredReceipt(routed());
+  expect(parsed.resources["container:a.peer"]?.routing).toEqual(routing);
+  // The route is part of the admitted binding; an unrouted receipt keeps its bytes.
+  expect(nativeAuthoredReceiptBinding(parsed)).toContain('"routing"');
+  expect(
+    nativeAuthoredReceiptBinding(parseNativeAuthoredReceipt(receipt()))
+  ).not.toContain("routing");
+  for (const broken of [
+    {},
+    { hostnames: [], port: 80 },
+    { hostnames: ["Fixture.hack.local"], port: 80 },
+    { hostnames: ["b.test", "a.test"], port: 80 },
+    { hostnames: ["a.test", "a.test"], port: 80 },
+    { hostnames: ["a.test:8443"], port: 80 },
+    { hostnames: ["a.test"], port: 0 },
+    { hostnames: ["a.test"], port: 65_536 },
+    { hostnames: ["a.test"], port: 80, extra: true },
+    {
+      hostnames: Array.from({ length: 9 }, (_, index) => `h${index}.test`),
+      port: 80,
+    },
+  ]) {
+    const bound = routed();
+    expect(() =>
+      parseNativeAuthoredReceipt({
+        ...bound,
+        resources: {
+          ...bound.resources,
+          "container:a.peer": {
+            ...bound.resources["container:a.peer"],
+            routing: broken,
+          },
+        },
+      })
+    ).toThrow("invalid");
+  }
+  const network = routed();
+  expect(() =>
+    parseNativeAuthoredReceipt({
+      ...network,
+      resources: {
+        ...network.resources,
+        "network:default": { ...network.resources["network:default"], routing },
+      },
+    })
+  ).toThrow("invalid");
+});

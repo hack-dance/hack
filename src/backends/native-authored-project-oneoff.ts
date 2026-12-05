@@ -7,6 +7,7 @@ import {
   parseNativeAuthoredReceipt,
 } from "./native-authored-graph-protocol.ts";
 import {
+  authoredExecDelivery,
   type NativeOutputDrops,
   nativeCommandReplyKeys,
   nativeOutputDrops,
@@ -26,6 +27,7 @@ import {
   nativeAuthoredCommandNotRun,
   nativeCommandLeaseWaitReporter,
 } from "./native-command-lease.ts";
+import { resolveNativeAuthoredExecEnvironment } from "./native-exec-stale-env.ts";
 import {
   invokeNativeRuntime,
   NativeRuntimeRequestError,
@@ -133,9 +135,12 @@ export function parseNativeAuthoredOneOff(
 }
 /**
  * One finite noninteractive command in a fresh one-off container through the live
- * owner; no input acquisition or fallback. The owner derives the container from the
- * exact admitted member and reaps it after exit; an interrupted one-off is retained
- * with a pending record that `down` or `down --recover` removes.
+ * owner; no fallback. The owner derives the container from the exact admitted
+ * member and reaps it after exit; an interrupted one-off is retained with a
+ * pending record that `down` or `down --recover` removes. The service's managed
+ * values, resolved with the run's own selection, reach the one-off only as the
+ * request's private stdin, which the owner writes to the one-off's own launcher
+ * (HACK-2948).
  */
 export async function nativeAuthoredProjectRun(input: {
   readonly runtime: NativeRuntimeSelection;
@@ -149,6 +154,8 @@ export async function nativeAuthoredProjectRun(input: {
   readonly withStatus?: typeof withNativeAuthoredProjectStatus;
   /** The lease-wait progress line; the CLI prints it once (HACK-2742). */
   readonly onLeaseWait?: (holder: string) => void;
+  /** Value seam; production resolves the run's own selection (HACK-2948). */
+  readonly resolveEnvironment?: typeof resolveNativeAuthoredExecEnvironment;
 }): Promise<NativeAuthoredOneOff> {
   const runtime = { ...input.runtime },
     scope = { ...input.scope },
@@ -171,6 +178,12 @@ export async function nativeAuthoredProjectRun(input: {
   ) {
     return refused();
   }
+  // Resolved before the held status read, which reports any failure thrown
+  // inside it as unconfirmed: nothing has been sent yet.
+  const values = await (
+    input.resolveEnvironment ?? resolveNativeAuthoredExecEnvironment
+  )({ scope, service, signal, command: "hack run" });
+  active();
   const result = await withStatus(scope, async (saved) => {
     active();
     // A never-started selection is a closed refusal, not an unknown outcome.
@@ -192,6 +205,13 @@ export async function nativeAuthoredProjectRun(input: {
         await check();
         // No await separates this final path/descriptor admission from real spawn.
         pin.checkSync();
+        // Built last and synchronously; the request's `finally` zeroes it.
+        const delivery = authoredExecDelivery(
+          values,
+          receipt,
+          service,
+          refused
+        );
         let value: unknown;
         try {
           value = await invoke({
@@ -206,6 +226,7 @@ export async function nativeAuthoredProjectRun(input: {
               "--service",
               service,
               ...(workdir === undefined ? [] : ["--workdir", workdir]),
+              ...delivery.args,
               "--json",
               "--",
               ...command,
@@ -217,6 +238,7 @@ export async function nativeAuthoredProjectRun(input: {
             signal,
             onLeaseWait,
             boundNativeAuthoredOneOffDrain: true,
+            privateInput: delivery.payload,
           });
         } catch (error) {
           // Returned, not thrown: the held saved-status owner reports any
@@ -226,6 +248,8 @@ export async function nativeAuthoredProjectRun(input: {
             return notRun;
           }
           throw error;
+        } finally {
+          delivery.payload?.fill(0);
         }
         await check();
         const result = parseNativeAuthoredOneOff(value, receipt, service);

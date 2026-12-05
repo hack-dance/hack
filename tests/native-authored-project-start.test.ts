@@ -832,6 +832,57 @@ macTest(
   CASE_TIMEOUT_MS
 );
 
+// HACK-2908 (seen on a real VM at 528d0d0649): the graph owner of a ready run
+// was killed while its frontend lived. The frontend sends no cleanup; it used
+// to return, which released its admission lock and left ready, start and
+// live-stop records with the run still up, so `hack down` and `hack up` both
+// refused until the pool was forced down. It now ends as a crash would, as for
+// an ended pool boot, so the dead-owner recovery can select the run.
+macTest(
+  "HACK-2908: a ready live-stop owner whose graph owner was killed exits as a crash would, keeping its records and admission lock",
+  async () => {
+    const selected = await fixture({
+      liveStop: true,
+      ownerKilledAfterReady: true,
+    });
+    const runs = join(
+      selected.scope.projectDir,
+      ".internal",
+      "native-authored-runs"
+    );
+    const ended = new Error("ended as a crash would");
+    let kept: string[] | undefined;
+    const result = await serveNativeAuthoredProject({
+      ...selected,
+      run,
+      startupTimeoutMs: STARTUP_TIMEOUT_MS,
+      onReady: () => {
+        void writeFile(join(selected.root, "owner-killed"), "killed", {
+          mode: 0o600,
+        });
+        return undefined;
+      },
+      exitOnOwnerLost: async () => {
+        kept = (await readdir(runs)).sort();
+        throw ended;
+      },
+    }).catch((error: unknown) => error);
+    // The real exit never returns; the test seam throws, and the start reports it retained.
+    expect(result).toBeInstanceOf(NativeAuthoredProjectStartError);
+    expect(kept).toBeDefined();
+    const names = kept ?? [];
+    for (const suffix of [
+      ".admission.lock",
+      ".start.json",
+      ".live-stop.json",
+    ]) {
+      expect(names.some((name) => name.endsWith(suffix))).toBe(true);
+    }
+    expect(names).toContain(`${run}.source.json`);
+  },
+  CASE_TIMEOUT_MS
+);
+
 // HACK-2715 review round 4 (High): a project with lifecycle hooks takes the hook
 // path once its pool boot ended. That path's `confirmRemoved` cannot succeed on
 // an ended pool, and unwinding released the admission lock, the same root cause

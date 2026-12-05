@@ -577,9 +577,12 @@ test(
       starterResult(first),
       starterResult(second),
     ]);
+    // Whole results first, so a failure shows its reason.
+    expect(results).toMatchObject([
+      { state: "ready", ownership: "owned" },
+      { state: "ready", ownership: "owned" },
+    ]);
     const owned = await trackClaimedHelper(spec);
-    expect(results.map((entry) => entry.state)).toEqual(["ready", "ready"]);
-    expect(results.map((entry) => entry.ownership)).toEqual(["owned", "owned"]);
     expect(results.map((entry) => entry.pid)).toEqual([owned.pid, owned.pid]);
     expect(results.filter((entry) => entry.spawned === true)).toHaveLength(1);
     const spawnedEvents = [first, second].filter((starter) =>

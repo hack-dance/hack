@@ -49,10 +49,25 @@ publication, the relay and the slot before any container stops, for the owner an
 dead-owner recovery alike. A publisher that exits under a ready run stops the run with
 `native_graph_route_lost`. `graph bridges --run-id` reads a native run through its own
 journal. The route is admitted while the service meets its own readiness (started, or its
-exec readiness healthy); there is no separate HTTP route probe yet. The CLI does not set
-`publish_route` yet, so `hack up` still refuses a routed native-format project. The
-checked model is `tests/models/tla/native-route-publication`
+exec readiness healthy); there is no separate HTTP route probe yet. A killed publisher
+is noticed in about ten seconds. The ownerless `graph native run` refuses a publishing
+source with `native_graph_route_owner`. The checked model is
+`tests/models/tla/native-route-publication`
 ([chart](../../docs/reference/state-charts/native-route-publication.svg)).
+
+`hack up` sets `publish_route` for a native-format project whose routes are that one
+shape, when native HTTPS is configured and the project has no frontend hooks; every
+other routed project still refuses. The source also carries the frontend's
+`"global_domain"` (the machine's `default_domain`), so the runtime's review resolves
+the same hostname the frontend reviewed. After the owner reports ready, the frontend
+takes the shared HTTPS lease for the run, waits until the host answers through it, and
+only then reports the project ready; it releases the lease after the run is proven
+removed. The lease identity is recorded beside the run record before the request is
+sent, so `hack down` releases the lease of a frontend that was killed. The shared HTTPS
+owner verifies a native-format run through `graph native inspect`: Compose-format
+`graph inspect` answers `graph_native_run` for such a run id. The checked model is
+`tests/models/tla/native-route-lease`
+([chart](../../docs/reference/state-charts/native-route-lease.svg)).
 
 `project::native::review` validates the same subset without acquiring private values.
 Its hash-only identity includes the authored semantic hash, local-resolution hash,

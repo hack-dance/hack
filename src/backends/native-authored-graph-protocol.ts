@@ -464,6 +464,20 @@ function condition(value: unknown): value is Condition {
 function phase(value: unknown): value is Phase {
   return PHASES.some((allowed) => allowed === value);
 }
+/**
+ * The `routing` member of a decoded resource: absent without a route. Only a
+ * service container carries one; a network never does.
+ */
+function resourceRoute(
+  value: unknown,
+  container: boolean
+): { readonly routing?: NativeAuthoredRoute } {
+  if (value === undefined || value === null) {
+    return {};
+  }
+  return container ? { routing: route(value) } : refused();
+}
+
 function resource(
   value: unknown,
   run: string,
@@ -488,18 +502,11 @@ function resource(
     typeof value.phase !== "string" ||
     ["cache", "cache_provenance"].some(
       (key) => value[key] !== undefined && value[key] !== null
-    ) ||
-    // Only a service container carries a route; a network never does.
-    (service === undefined &&
-      value.routing !== undefined &&
-      value.routing !== null)
+    )
   ) {
     return refused();
   }
-  const routing =
-    value.routing === undefined || value.routing === null
-      ? undefined
-      : route(value.routing);
+  const routed = resourceRoute(value.routing, service !== undefined);
   if (service) {
     if (
       value.kind !== "container" ||
@@ -546,7 +553,7 @@ function resource(
       phase: value.phase,
       networks: [...service.networks],
       outbound: false,
-      ...(routing ? { routing } : {}),
+      ...routed,
     };
   }
   if (

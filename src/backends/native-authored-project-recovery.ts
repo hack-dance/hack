@@ -1656,6 +1656,32 @@ export async function recoverNativeAuthoredProject(
   await awaitLostFrontendOwner(opts);
   return await recoverUsing(opts);
 }
+/**
+ * HACK-2908: the lost run's route held a shared HTTPS lease. The run is proven
+ * removed, so release it by its recorded identity before the frontend's
+ * records are retired; a refused release keeps the record and the recovery
+ * resumes here. When the run's pool boot ended under it, its shared HTTPS
+ * owner belongs to that earlier boot and is archived, not asked.
+ */
+async function releaseHttpsLease(opts: {
+  readonly store: Pick<Store, "httpsLease">;
+  readonly run: string;
+  readonly runtime: NativeRuntimeSelection;
+  readonly endedBoot: boolean;
+  readonly recover: typeof recoverNativeHttpsLease;
+}): Promise<void> {
+  const identity = await opts.store.httpsLease.read(opts.run);
+  if (!identity) {
+    return;
+  }
+  await opts.recover({
+    runtime: opts.runtime,
+    identity,
+    ...(opts.endedBoot ? { archivePreviousBoot: true } : {}),
+  });
+  await opts.store.httpsLease.remove(opts.run);
+}
+
 async function recoverUsing(
   opts: RecoveryOptions,
   held?: NativeComposeMutationLease
@@ -1918,21 +1944,13 @@ async function recoverUsing(
             await store.retireHooks(selected.run);
             await retireLiveStop(store, retirement, remaining);
             await retireFiles(store, retirement);
-            // HACK-2908: the lost run's route held a shared HTTPS lease. The
-            // run is proven removed, so release it by its recorded identity
-            // before the frontend's records are retired; a refused release
-            // keeps the record and this recovery resumes here.
-            const httpsLease = await store.httpsLease.read(selected.run);
-            if (httpsLease) {
-              await (opts.recoverHttps ?? recoverNativeHttpsLease)({
-                runtime,
-                identity: httpsLease,
-                // The run's pool boot ended under it: its shared HTTPS owner
-                // belongs to that earlier boot and is archived, not asked.
-                ...(sameBoot === false ? { archivePreviousBoot: true } : {}),
-              });
-              await store.httpsLease.remove(selected.run);
-            }
+            await releaseHttpsLease({
+              store,
+              run: selected.run,
+              runtime,
+              endedBoot: sameBoot === false,
+              recover: opts.recoverHttps ?? recoverNativeHttpsLease,
+            });
             await retireAdmission(store, retirement, lease, held);
             const removed = await inspect();
             await bindings(store, saved.record, remaining, held);

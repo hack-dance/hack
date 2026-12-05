@@ -438,9 +438,8 @@ same atomic journal write, after re-reading both under the mutation lock. The
 file must still be a regular private file (one link, mode 0600, not a symlink).
 Changed bytes refuse every operation except rollback, with the closed
 `E_LEGACY_ADOPTION_EDITED` sentence: "This project was converted with hack config
-adopt and its file changed. Run hack config adopt --rollback to go back, or hack
-config adopt --finish to make it an ordinary native-format project." (`--finish`
-lands in a later change.) Only the active candidate gets this content rule; the
+adopt and its file changed. Run hack config adopt --rollback to go back; it keeps
+your edited file in Hack's adoption archive and prints its path." Only the active candidate gets this content rule; the
 held originals, a staged `native.publish`, a held `native.rollback`, the private
 snapshot and env inputs keep their exact pins. See the
 [state chart](../diagrams/adoption-candidate-pin.mmd) and the
